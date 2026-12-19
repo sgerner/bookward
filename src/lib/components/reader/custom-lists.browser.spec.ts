@@ -1,0 +1,454 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  CdpBrowserSession,
+  compileSvelteClientBundle,
+} from "../svelte-dom-test-harness";
+
+describe("Curated personal lists picker and reorderable panel in Chromium", () => {
+  let session: CdpBrowserSession;
+
+  beforeAll(async () => {
+    const bundle = await compileSvelteClientBundle({
+      entryFile: "src/lib/components/reader/__virtual_custom_lists_entry.ts",
+      files: {
+        "src/lib/components/reader/__virtual_CustomListsHost.svelte": `
+          <script lang="ts">
+            import CustomListPicker from './CustomListPicker.svelte';
+            import CustomListsPanel from './CustomListsPanel.svelte';
+            import type { CustomListSummary } from '#lib/custom-lists.js';
+
+            let lists = $state<CustomListSummary[]>([]);
+            let selectedListId = $state<number | null>(null);
+            let panelRef = $state<{ reloadDetail: (id?: number | null) => Promise<void> } | null>(null);
+
+            async function refreshLists() {
+              const res = await fetch('/api/lists');
+              const data = await res.json();
+              lists = data.lists ?? [];
+              if (panelRef) {
+                await panelRef.reloadDetail(selectedListId ?? lists[0]?.id ?? null);
+              }
+            }
+
+            (window as unknown as Record<string, unknown>).__listsHost = {
+              refreshLists,
+              getListsCount: () => lists.length,
+            };
+
+            $effect(() => {
+              void refreshLists();
+            });
+          </script>
+
+          <main>
+            <section data-shortlist-card>
+              <h2>The Dispossessed</h2>
+              <CustomListPicker
+                target={{ kind: 'candidate', id: 101, title: 'The Dispossessed' }}
+                {lists}
+                profileHeaders={{}}
+                onListsChanged={refreshLists}
+                onOpenList={(id) => (selectedListId = id)}
+              />
+            </section>
+            <section data-read-card>
+              <h2>The Left Hand of Darkness</h2>
+              <CustomListPicker
+                target={{ kind: 'read', id: 202, title: 'The Left Hand of Darkness' }}
+                {lists}
+                profileHeaders={{}}
+                onListsChanged={refreshLists}
+                onOpenList={(id) => (selectedListId = id)}
+              />
+            </section>
+            <CustomListsPanel
+              bind:this={panelRef}
+              {lists}
+              {selectedListId}
+              profileHeaders={{}}
+              onSelectList={(id) => (selectedListId = id)}
+              onListsChanged={refreshLists}
+            />
+          </main>
+        `,
+        "src/lib/components/reader/__virtual_custom_lists_entry.ts": `
+          import { mount } from 'svelte';
+          import Host from './__virtual_CustomListsHost.svelte';
+
+          type MockItem = {
+            id: number;
+            list_id: number;
+            book_type: 'read' | 'candidate';
+            candidate_id: number | null;
+            read_id: number | null;
+            position: number;
+            note: string;
+            title: string;
+            author: string;
+            status: string;
+            rating: number | null;
+            read_at: string | null;
+            cover_url: string;
+            created_at: string;
+            updated_at: string;
+          };
+          type MockList = {
+            id: number;
+            name: string;
+            description: string;
+            items: MockItem[];
+            created_at: string;
+            updated_at: string;
+          };
+
+          let nextListId = 2;
+          let nextItemId = 12;
+          let failNextCreate = false;
+
+          const booksByCandidate: Record<number, { title: string; author: string; status: string }> = {
+            101: { title: 'The Dispossessed', author: 'Ursula K. Le Guin', status: 'saved' },
+          };
+          const booksByRead: Record<number, { title: string; author: string; rating: number }> = {
+            202: { title: 'The Left Hand of Darkness', author: 'Ursula K. Le Guin', rating: 5 },
+          };
+
+          const dbLists: MockList[] = [
+            {
+              id: 1,
+              name: '2026 Sci-Fi',
+              description: 'Cross-status sci-fi',
+              created_at: '2026-01-01',
+              updated_at: '2026-01-01',
+              items: [
+                {
+                  id: 10,
+                  list_id: 1,
+                  book_type: 'read',
+                  candidate_id: null,
+                  read_id: 202,
+                  position: 1,
+                  note: 'Finished classic',
+                  title: 'The Left Hand of Darkness',
+                  author: 'Ursula K. Le Guin',
+                  status: 'read',
+                  rating: 5,
+                  read_at: '2026-01-10',
+                  cover_url: '',
+                  created_at: '2026-01-01',
+                  updated_at: '2026-01-01',
+                },
+                {
+                  id: 11,
+                  list_id: 1,
+                  book_type: 'candidate',
+                  candidate_id: 101,
+                  read_id: null,
+                  position: 2,
+                  note: 'Up next',
+                  title: 'The Dispossessed',
+                  author: 'Ursula K. Le Guin',
+                  status: 'saved',
+                  rating: null,
+                  read_at: null,
+                  cover_url: '',
+                  created_at: '2026-01-01',
+                  updated_at: '2026-01-01',
+                },
+              ],
+            },
+          ];
+
+          function summaryFor(list: MockList) {
+            return {
+              id: list.id,
+              name: list.name,
+              description: list.description,
+              item_count: list.items.length,
+              members: list.items.map((item) => ({
+                id: item.id,
+                candidate_id: item.candidate_id,
+                read_id: item.read_id,
+                position: item.position,
+                note: item.note,
+              })),
+              created_at: list.created_at,
+              updated_at: list.updated_at,
+            };
+          }
+
+          (window as unknown as Record<string, unknown>).__setFailNextCreate = (flag: boolean) => {
+            failNextCreate = flag;
+          };
+
+          window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const method = (init?.method ?? 'GET').toUpperCase();
+            const body = init?.body ? JSON.parse(String(init.body)) : {};
+
+            if (url === '/api/lists' && method === 'GET') {
+              return new Response(
+                JSON.stringify({ lists: dbLists.map(summaryFor) }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }
+            if (url === '/api/lists' && method === 'POST') {
+              if (failNextCreate) {
+                failNextCreate = false;
+                return new Response(
+                  JSON.stringify({ message: 'A list with that name already exists.' }),
+                  { status: 400, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              const created: MockList = {
+                id: nextListId++,
+                name: String(body.name ?? '').trim(),
+                description: String(body.description ?? '').trim(),
+                items: [],
+                created_at: '2026-01-02',
+                updated_at: '2026-01-02',
+              };
+              dbLists.push(created);
+              return new Response(JSON.stringify({ ...created, item_count: 0 }), {
+                status: 201,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+
+            const detailMatch = url.match(/^\\/api\\/lists\\/(\\d+)$/);
+            if (detailMatch) {
+              const listId = Number(detailMatch[1]);
+              const list = dbLists.find((l) => l.id === listId);
+              if (!list) {
+                return new Response(JSON.stringify({ message: 'Not found' }), { status: 404 });
+              }
+              if (method === 'GET') {
+                return new Response(
+                  JSON.stringify({ ...list, item_count: list.items.length }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              if (method === 'PUT') {
+                if (typeof body.name === 'string') list.name = body.name.trim();
+                if (typeof body.description === 'string') list.description = body.description.trim();
+                return new Response(
+                  JSON.stringify({ ...list, item_count: list.items.length }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              if (method === 'DELETE') {
+                const idx = dbLists.findIndex((l) => l.id === listId);
+                dbLists.splice(idx, 1);
+                return new Response(JSON.stringify({ deleted: true, id: listId }), { status: 200 });
+              }
+            }
+
+            const addItemMatch = url.match(/^\\/api\\/lists\\/(\\d+)\\/items$/);
+            if (addItemMatch && method === 'POST') {
+              const list = dbLists.find((l) => l.id === Number(addItemMatch[1]));
+              if (!list) return new Response(JSON.stringify({ message: 'Not found' }), { status: 404 });
+              const isRead = body.read_id != null;
+              const book = isRead ? booksByRead[body.read_id] : booksByCandidate[body.candidate_id];
+              const newItem: MockItem = {
+                id: nextItemId++,
+                list_id: list.id,
+                book_type: isRead ? 'read' : 'candidate',
+                candidate_id: isRead ? null : Number(body.candidate_id),
+                read_id: isRead ? Number(body.read_id) : null,
+                position: list.items.length + 1,
+                note: String(body.note ?? ''),
+                title: book?.title ?? 'Book',
+                author: book?.author ?? 'Author',
+                status: isRead ? 'read' : (book?.status ?? 'saved'),
+                rating: isRead ? (book?.rating ?? null) : null,
+                read_at: isRead ? '2026-01-10' : null,
+                cover_url: '',
+                created_at: '2026-01-02',
+                updated_at: '2026-01-02',
+              };
+              list.items.push(newItem);
+              return new Response(
+                JSON.stringify({ item: newItem, list: { ...list, item_count: list.items.length } }),
+                { status: 201, headers: { 'content-type': 'application/json' } },
+              );
+            }
+
+            const posMatch = url.match(/^\\/api\\/lists\\/(\\d+)\\/items\\/(\\d+)\\/position$/);
+            if (posMatch && method === 'PUT') {
+              const list = dbLists.find((l) => l.id === Number(posMatch[1]));
+              const itemId = Number(posMatch[2]);
+              if (!list) return new Response(JSON.stringify({ message: 'Not found' }), { status: 404 });
+              const idx = list.items.findIndex((i) => i.id === itemId);
+              if (idx === -1) return new Response(JSON.stringify({ message: 'Not found' }), { status: 404 });
+              const [moved] = list.items.splice(idx, 1);
+              const clamped = Math.max(1, Math.min(Number(body.position), list.items.length + 1));
+              list.items.splice(clamped - 1, 0, moved);
+              list.items.forEach((item, i) => (item.position = i + 1));
+              return new Response(
+                JSON.stringify({
+                  id: itemId,
+                  list_id: list.id,
+                  position: clamped,
+                  positions: list.items.map((i) => ({ id: i.id, position: i.position })),
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }
+
+            const itemMatch = url.match(/^\\/api\\/lists\\/(\\d+)\\/items\\/(\\d+)$/);
+            if (itemMatch) {
+              const list = dbLists.find((l) => l.id === Number(itemMatch[1]));
+              const itemId = Number(itemMatch[2]);
+              if (!list) return new Response(JSON.stringify({ message: 'Not found' }), { status: 404 });
+              if (method === 'PUT') {
+                const item = list.items.find((i) => i.id === itemId);
+                if (!item) return new Response(JSON.stringify({ message: 'Not found' }), { status: 404 });
+                if (typeof body.note === 'string') item.note = body.note;
+                return new Response(
+                  JSON.stringify({ item, list: { ...list, item_count: list.items.length } }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              if (method === 'DELETE') {
+                list.items = list.items.filter((i) => i.id !== itemId);
+                list.items.forEach((item, i) => (item.position = i + 1));
+                return new Response(
+                  JSON.stringify({
+                    deleted: true,
+                    id: itemId,
+                    list_id: list.id,
+                    positions: list.items.map((i) => ({ id: i.id, position: i.position })),
+                  }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+            }
+
+            return new Response(JSON.stringify({ message: 'Unhandled' }), { status: 404 });
+          };
+
+          mount(Host, { target: document.getElementById('app')! });
+        `,
+      },
+    });
+
+    session = await CdpBrowserSession.launch();
+    await session.loadBundle(bundle);
+  }, 60_000);
+
+  afterAll(async () => {
+    await session?.close();
+  });
+
+  async function waitForExpr(expr: string) {
+    const ok = await session.evaluate<boolean>(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        if (${expr}) return true;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return Boolean(${expr});
+    })()`);
+    expect(ok).toBe(true);
+  }
+
+  it("supports keyboard-accessible reordering, Add to list on Shortlist and Reading History cards, and error handling", async () => {
+    // Wait for initial list detail to render
+    await waitForExpr(
+      `document.querySelectorAll('[data-custom-list-item]').length === 2`,
+    );
+
+    // 1. Verify initial order: Read book (#1) then Shortlist book (#2)
+    const initialTitles = await session.evaluate<string[]>(`
+      Array.from(document.querySelectorAll('[data-custom-list-item] p.font-semibold'))
+        .map((el) => el.textContent?.trim() ?? '')
+    `);
+    expect(initialTitles).toEqual([
+      "The Left Hand of Darkness",
+      "The Dispossessed",
+    ]);
+
+    // 2. Reorder via move-to-top button on item 11 ("The Dispossessed")
+    await session.evaluate(`
+      document.querySelector('[data-list-move-top="11"]').click()
+    `);
+    await waitForExpr(
+      `document.querySelector('[data-custom-list-item] p.font-semibold')?.textContent?.trim() === 'The Dispossessed' && Boolean(document.querySelector('[data-list-position-input="11"]:not([readonly])'))`,
+    );
+
+    // 3. Reorder via keyboard position input ("#2" + Enter) on item 11
+    await session.evaluate(`
+      (() => {
+        const input = document.querySelector('[data-list-position-input="11"]');
+        input.focus();
+        input.value = '2';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      })()
+    `);
+    await waitForExpr(
+      `document.querySelector('[data-custom-list-item] p.font-semibold')?.textContent?.trim() === 'The Left Hand of Darkness'`,
+    );
+
+    // 4. Open "Add to list" picker on Shortlist card, trigger error handling on duplicate list name
+    await session.evaluate(`
+      document.querySelector('[data-add-to-list-trigger="candidate-101"]').click()
+    `);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-list-picker-panel="candidate-101"]'))`,
+    );
+    await session.evaluate(`
+      (() => {
+        window.__setFailNextCreate(true);
+        document.querySelector('[data-custom-list-picker-panel="candidate-101"] [data-picker-new-list-toggle]').click();
+      })()
+    `);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-picker-create-list-form]'))`,
+    );
+    await session.evaluate(`
+      (() => {
+        const nameInput = document.querySelector('[data-picker-new-list-name]');
+        nameInput.value = '2026 Sci-Fi';
+        nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+        document.querySelector('[data-picker-create-list-submit]').click();
+      })()
+    `);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-list-picker-error]')?.textContent?.includes('already exists'))`,
+    );
+
+    // 5. Create a brand new list inline from the Reading History card picker with a personal note
+    await session.evaluate(`
+      document.querySelector('[data-add-to-list-trigger="read-202"]').click()
+    `);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-list-picker-panel="read-202"]'))`,
+    );
+    await session.evaluate(`
+      document.querySelector('[data-custom-list-picker-panel="read-202"] [data-picker-new-list-toggle]').click()
+    `);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-list-picker-panel="read-202"] [data-picker-new-list-name]'))`,
+    );
+    await session.evaluate(`
+      (() => {
+        const panel = document.querySelector('[data-custom-list-picker-panel="read-202"]');
+        const nameInput = panel.querySelector('[data-picker-new-list-name]');
+        const noteInput = panel.querySelector('[data-picker-new-list-note]');
+        nameInput.value = 'Winter Favorites';
+        nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+        noteInput.value = 'Best winter reread';
+        noteInput.dispatchEvent(new Event('input', { bubbles: true }));
+        panel.querySelector('[data-picker-create-list-submit]').click();
+      })()
+    `);
+    await waitForExpr(
+      `document.querySelectorAll('[data-custom-list-tab]').length === 2`,
+    );
+
+    const tabNames = await session.evaluate<string[]>(`
+      Array.from(document.querySelectorAll('[data-custom-list-tab]'))
+        .map((el) => el.textContent?.trim() ?? '')
+    `);
+    expect(tabNames.some((t) => t.includes("Winter Favorites"))).toBe(true);
+  });
+});

@@ -26,6 +26,7 @@
     KeyRound,
     Library,
     Link2,
+    ListOrdered,
     NotebookPen,
     Plus,
     RefreshCw,
@@ -36,6 +37,7 @@
     Sparkles,
     Tag,
     ThumbsDown,
+    TriangleAlert,
     Upload,
     UserCheck,
     UserMinus,
@@ -52,7 +54,13 @@
   import LogoutMenuForm from "#lib/components/LogoutMenuForm.svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import ExternalLookupControl from "#lib/components/reader/ExternalLookupControl.svelte";
+  import CustomListPicker from "#lib/components/reader/CustomListPicker.svelte";
+  import CustomListsPanel from "#lib/components/reader/CustomListsPanel.svelte";
   import SavedViewsBar from "#lib/components/reader/SavedViewsBar.svelte";
+  import {
+    normalizeCustomLists,
+    type CustomListSummary,
+  } from "#lib/custom-lists.js";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import ThemePicker from "#lib/components/ThemePicker.svelte";
@@ -65,6 +73,12 @@
     type BookFormat,
     type BookFormatFilter,
   } from "#lib/book-format.js";
+  import {
+    normalizeBookLoan,
+    type BookLoan,
+    type BookLoanInput,
+  } from "#lib/book-loans.js";
+  import BookLoanControls from "#lib/components/reader/BookLoanControls.svelte";
   import {
     buildFollowedAuthorKeySet,
     buildMutedAuthorKeySet,
@@ -127,6 +141,15 @@
     isBookGenreMuted,
     isGenreMuted,
   } from "#lib/muted-genres.js";
+  import {
+    CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
+    MAX_CONTENT_WARNINGS_NOTE_LENGTH,
+    extractContentWarningEntry,
+    matchedContentWarnings,
+    normalizeContentWarningMode,
+    normalizeContentWarningsNote,
+    type ContentWarningMode,
+  } from "#lib/content-warnings.js";
   import {
     buildMutedSeriesMap,
     extractMutedSeriesEntry,
@@ -201,6 +224,15 @@
     formatUndoBannerStatus,
     type EmptyDiscoverState,
   } from "#lib/live-status.js";
+  import {
+    DNF_REASON_OPTIONS,
+    defaultDnfAffectsTaste,
+    formatDnfReasonLabel,
+    isRevisitLaterDnfBook,
+    normalizeDnfAffectsTaste,
+    normalizeDnfReason,
+    type DnfReason,
+  } from "#lib/dnf-reasons.js";
   import {
     motionDelay,
     motionDuration,
@@ -299,6 +331,11 @@
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
+  import AssignToPromptControl from "#lib/components/reader/AssignToPromptControl.svelte";
+  import type {
+    ChallengeShortlistOption,
+    ReadingChallenge,
+  } from "#lib/reading-challenges.js";
   import type RemoveReadModalType from "#lib/components/reader/RemoveReadModal.svelte";
   import type SettingsViewType from "#lib/components/reader/SettingsView.svelte";
   import type SourcesViewType from "#lib/components/reader/SourcesView.svelte";
@@ -386,6 +423,68 @@
   let workspaceReadCount = $state<number>(untrack(() => data.readCount));
   let workspaceSources = $state<PageSource[]>(untrack(() => data.sources));
   let workspaceProfile = $state<PageProfile>(untrack(() => data.profile));
+  let workspaceReadingChallenges = $state<ReadingChallenge[]>(
+    untrack(() => data.readingChallenges ?? []),
+  );
+  let workspaceChallengeShortlistBooks = $state<ChallengeShortlistOption[]>(
+    untrack(() => data.challengeShortlistBooks ?? []),
+  );
+  let readingChallengesHydrated = $state<boolean>(
+    untrack(() => Boolean(data.readingChallengesLoaded)),
+  );
+  let readingChallengesLoading = false;
+  let readingChallengesGeneration = 0;
+  let readingChallengesAbortController: AbortController | null = null;
+  let previousDataReadingChallenges = untrack(() => data.readingChallenges);
+  let previousDataChallengeShortlistBooks = untrack(
+    () => data.challengeShortlistBooks,
+  );
+
+  function handleReadingChallengesUpdated(payload: {
+    challenges: ReadingChallenge[];
+    shortlistBooks?: ChallengeShortlistOption[];
+  }) {
+    workspaceReadingChallenges = payload.challenges;
+    readingChallengesHydrated = true;
+    if (Array.isArray(payload.shortlistBooks)) {
+      workspaceChallengeShortlistBooks = payload.shortlistBooks;
+    }
+  }
+
+  async function hydrateReadingChallengesIfNeeded() {
+    if (readingChallengesHydrated || readingChallengesLoading) return;
+    readingChallengesLoading = true;
+    const generation = readingChallengesGeneration;
+    const controller = new AbortController();
+    readingChallengesAbortController = controller;
+    try {
+      const response = await fetch("/api/challenges", {
+        headers: profileHeaders,
+        signal: controller.signal,
+      });
+      if (generation !== readingChallengesGeneration) return;
+      if (!response.ok) return;
+      const payload = (await response.json().catch(() => null)) as {
+        challenges?: ReadingChallenge[];
+        shortlist_books?: ChallengeShortlistOption[];
+      } | null;
+      if (generation !== readingChallengesGeneration) return;
+      if (payload && Array.isArray(payload.challenges)) {
+        workspaceReadingChallenges = payload.challenges;
+        if (Array.isArray(payload.shortlist_books)) {
+          workspaceChallengeShortlistBooks = payload.shortlist_books;
+        }
+        readingChallengesHydrated = true;
+      }
+    } catch {
+      // Non-fatal: challenges will retry on next view switch or action.
+    } finally {
+      if (readingChallengesAbortController === controller) {
+        readingChallengesAbortController = null;
+        readingChallengesLoading = false;
+      }
+    }
+  }
   let committedMutedAuthorKeys = new Set<string>(
     (untrack(() => data.profile.muted_authors) ?? []).map((entry) => entry.key),
   );
@@ -729,6 +828,13 @@
             initialUrlState.bookFormat ?? initialUrlState.savedBookFormat,
           )
         : "",
+    ),
+  );
+  let savedOnLoanOnly = $state(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? Boolean(initialUrlState.onLoanOnly ?? initialUrlState.savedOnLoanOnly)
+        : false,
     ),
   );
   let savedLength = $state<BookLengthBucket>(
@@ -1414,6 +1520,11 @@
   let bookNoteErrors = $state<Record<number, string>>({});
   let pendingBookNoteIds = $state<Set<number>>(new Set());
   let bookNoteEpoch = 0;
+  let bookContentWarningsOverrides = $state<Record<number, string | null>>({});
+  let openBookContentWarningsIds = $state<Set<number>>(new Set());
+  let bookContentWarningsDrafts = $state<Record<number, string>>({});
+  let bookContentWarningsErrors = $state<Record<number, string>>({});
+  let pendingBookContentWarningsIds = $state<Set<number>>(new Set());
   let bookTagsOverrides = $state<Record<number, string[]>>({});
   let openBookTagsIds = $state<Set<number>>(new Set());
   let bookTagInputs = $state<Record<number, string>>({});
@@ -1424,8 +1535,18 @@
   let bookShortlistPositionOverrides = $state<Record<number, number | null>>({});
   let bookOwnedOverrides = $state<Record<number, boolean>>({});
   let bookFormatOverrides = $state<Record<number, BookFormat | null>>({});
+  let bookDnfOverrides = $state<
+    Record<number, { dnf_reason: DnfReason | null; affects_taste: boolean | null }>
+  >({});
+  let openDnfSelectorBookId = $state<number | null>(null);
+  let dnfDraftReason = $state<DnfReason | null>(null);
+  let dnfDraftAffectsTaste = $state<boolean>(true);
+  let dnfRevisitLaterOnly = $state(false);
+  let bookLoanOverrides = $state<Record<number, BookLoan | null>>({});
   let pendingBookMetadataIds = $state<Set<number>>(new Set());
   let bookMetadataErrors = $state<Record<number, string>>({});
+  let pendingBookLoanIds = $state<Set<number>>(new Set());
+  let bookLoanErrors = $state<Record<number, string>>({});
   let bookMetadataEpoch = 0;
   let shortlistPositionDrafts = $state<Record<number, string>>({});
   let shortlistPositionErrors = $state<Record<number, string>>({});
@@ -1433,6 +1554,61 @@
   let shortlistPositionEpoch = 0;
   let shortlistPositionAnnouncement = $state("");
   let shortlistPositionAnnouncementSeq = $state(0);
+  let customLists = $state<CustomListSummary[]>([]);
+  let customListsLoaded = $state(false);
+  let customListsPanelOpen = $state(false);
+  let selectedCustomListId = $state<number | null>(null);
+  let customListsPanelRef = $state<{
+    reloadDetail: (id?: number | null) => Promise<void>;
+  } | null>(null);
+  let customListsFetchSeq = 0;
+
+  async function loadCustomLists(force = false) {
+    if (!force && customListsLoaded) return;
+    const seq = ++customListsFetchSeq;
+    try {
+      const response = await fetch("/api/lists", {
+        headers: { ...profileHeaders },
+      });
+      if (!response.ok) return;
+      const payload = (await response.json().catch(() => ({}))) as {
+        lists?: unknown;
+      };
+      if (seq !== customListsFetchSeq) return;
+      customLists = normalizeCustomLists(payload.lists);
+      customListsLoaded = true;
+      if (customListsPanelOpen && customListsPanelRef) {
+        await customListsPanelRef.reloadDetail(selectedCustomListId);
+      }
+    } catch {
+      // Non-fatal: custom list actions surface their own inline errors.
+    }
+  }
+
+  function openCustomListDetail(listId: number) {
+    selectedCustomListId = listId;
+    customListsPanelOpen = true;
+    void loadCustomLists(true);
+  }
+
+  $effect(() => {
+    const profileKey = data.user?.profile_id ?? "";
+    void profileKey;
+    customLists = [];
+    customListsLoaded = false;
+    customListsPanelOpen = false;
+    selectedCustomListId = null;
+  });
+
+  $effect(() => {
+    if (
+      activeView === "saved" ||
+      (activeView === "decisions" && decisionFilter === "read") ||
+      customListsPanelOpen
+    ) {
+      void loadCustomLists(false);
+    }
+  });
   const hasUncommittedBookStatusOverrides = $derived(
     Object.keys(bookStatusOverrides).length > 0,
   );
@@ -1666,6 +1842,7 @@
       tag?: string;
       ownedOnly?: boolean;
       bookFormat?: BookFormatFilter;
+      onLoanOnly?: boolean;
     },
   ) {
     if (typeof window === "undefined") return;
@@ -1764,6 +1941,12 @@
         : targetView === "saved"
           ? savedBookFormat
           : "";
+    const nextOnLoanOnly =
+      overrides && "onLoanOnly" in overrides && overrides.onLoanOnly !== undefined
+        ? Boolean(overrides.onLoanOnly)
+        : targetView === "saved"
+          ? savedOnLoanOnly
+          : false;
     const currentLocation = new URL(window.location.href);
     const nextUrl = buildViewUrl(currentLocation, {
       view: targetView,
@@ -1787,6 +1970,7 @@
       tag: targetView === "saved" ? nextTag : "",
       ownedOnly: targetView === "saved" ? nextOwnedOnly : false,
       bookFormat: targetView === "saved" ? nextBookFormat : "",
+      onLoanOnly: targetView === "saved" ? nextOnLoanOnly : false,
       clearDigestPeriod: !digestMode,
     });
     if (nextUrl.href !== currentLocation.href) {
@@ -1903,6 +2087,10 @@
     const normalized = normalizeBookFormatFilter(value);
     savedBookFormat = normalized;
     syncViewFilterUrl("saved", { bookFormat: normalized });
+  }
+  function setSavedOnLoanOnly(value: boolean) {
+    savedOnLoanOnly = value;
+    syncViewFilterUrl("saved", { onLoanOnly: value });
   }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
@@ -2030,6 +2218,7 @@
     selectedTag = "",
     ownedOnly = false,
     selectedBookFormat: BookFormatFilter = "",
+    onLoanOnly = false,
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
@@ -2096,6 +2285,7 @@
       (!ownedOnly || book.owned === true) &&
       (!selectedBookFormat ||
         normalizeBookFormat(book.book_format) === selectedBookFormat) &&
+      (!onLoanOnly || Boolean(book.active_loan)) &&
       (!excluded ||
         excluded.size === 0 ||
         !book.genres.some((item) => excluded.has(item.trim().toLowerCase()))) &&
@@ -2117,6 +2307,14 @@
     const ownedOverride = bookOwnedOverrides[book.id];
     const formatOverride =
       book.id in bookFormatOverrides ? bookFormatOverrides[book.id] : undefined;
+    const dnfOverride =
+      book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
+    const loanOverride =
+      book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
+    const contentWarningsOverride =
+      book.id in bookContentWarningsOverrides
+        ? bookContentWarningsOverrides[book.id]
+        : undefined;
     const patched =
       status === undefined &&
       note === undefined &&
@@ -2124,7 +2322,10 @@
       savedAtOverride === undefined &&
       shortlistPosOverride === undefined &&
       ownedOverride === undefined &&
-      formatOverride === undefined
+      formatOverride === undefined &&
+      dnfOverride === undefined &&
+      loanOverride === undefined &&
+      contentWarningsOverride === undefined
         ? book
         : {
             ...book,
@@ -2138,6 +2339,16 @@
             ...(ownedOverride !== undefined ? { owned: ownedOverride } : {}),
             ...(formatOverride !== undefined
               ? { book_format: formatOverride }
+              : {}),
+            ...(dnfOverride !== undefined
+              ? {
+                  dnf_reason: dnfOverride.dnf_reason,
+                  affects_taste: dnfOverride.affects_taste,
+                }
+              : {}),
+            ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
+            ...(contentWarningsOverride !== undefined
+              ? { content_warnings: contentWarningsOverride }
               : {}),
           };
     return normalizeBookProvenance(patched);
@@ -2156,6 +2367,14 @@
     const ownedOverride = bookOwnedOverrides[book.id];
     const formatOverride =
       book.id in bookFormatOverrides ? bookFormatOverrides[book.id] : undefined;
+    const dnfOverride =
+      book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
+    const loanOverride =
+      book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
+    const contentWarningsOverride =
+      book.id in bookContentWarningsOverrides
+        ? bookContentWarningsOverrides[book.id]
+        : undefined;
     const nextBook =
       status === undefined &&
       note === undefined &&
@@ -2163,7 +2382,10 @@
       savedAtOverride === undefined &&
       shortlistPosOverride === undefined &&
       ownedOverride === undefined &&
-      formatOverride === undefined
+      formatOverride === undefined &&
+      dnfOverride === undefined &&
+      loanOverride === undefined &&
+      contentWarningsOverride === undefined
         ? book
         : {
             ...book,
@@ -2177,6 +2399,16 @@
             ...(ownedOverride !== undefined ? { owned: ownedOverride } : {}),
             ...(formatOverride !== undefined
               ? { book_format: formatOverride }
+              : {}),
+            ...(dnfOverride !== undefined
+              ? {
+                  dnf_reason: dnfOverride.dnf_reason,
+                  affects_taste: dnfOverride.affects_taste,
+                }
+              : {}),
+            ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
+            ...(contentWarningsOverride !== undefined
+              ? { content_warnings: contentWarningsOverride }
               : {}),
           };
     if (nextBook.status !== "recommended") {
@@ -2211,6 +2443,12 @@
     delete next[bookId];
     bookNoteErrors = next;
   }
+  function clearBookContentWarningsError(bookId: number) {
+    if (!Object.prototype.hasOwnProperty.call(bookContentWarningsErrors, bookId)) return;
+    const next = { ...bookContentWarningsErrors };
+    delete next[bookId];
+    bookContentWarningsErrors = next;
+  }
   function resetBookNoteState() {
     bookNoteEpoch += 1;
     bookNoteOverrides = {};
@@ -2218,6 +2456,11 @@
     bookNoteDrafts = {};
     bookNoteErrors = {};
     pendingBookNoteIds = new Set();
+    bookContentWarningsOverrides = {};
+    openBookContentWarningsIds = new Set();
+    bookContentWarningsDrafts = {};
+    bookContentWarningsErrors = {};
+    pendingBookContentWarningsIds = new Set();
     bookTagsEpoch += 1;
     bookTagsOverrides = {};
     openBookTagsIds = new Set();
@@ -2232,8 +2475,16 @@
     bookMetadataEpoch += 1;
     bookOwnedOverrides = {};
     bookFormatOverrides = {};
+    bookDnfOverrides = {};
+    openDnfSelectorBookId = null;
+    dnfDraftReason = null;
+    dnfDraftAffectsTaste = true;
+    dnfRevisitLaterOnly = false;
+    bookLoanOverrides = {};
     pendingBookMetadataIds = new Set();
     bookMetadataErrors = {};
+    pendingBookLoanIds = new Set();
+    bookLoanErrors = {};
     shortlistSelectMode = false;
     selectedShortlistIds = new Set();
     shortlistBulkTagInput = "";
@@ -2761,6 +3012,124 @@
       }
     }
   }
+  async function openBookContentWarningsEditor(book: PageBook) {
+    const nextOpen = new Set(openBookContentWarningsIds);
+    nextOpen.add(book.id);
+    openBookContentWarningsIds = nextOpen;
+    bookContentWarningsDrafts = {
+      ...bookContentWarningsDrafts,
+      [book.id]: book.content_warnings ?? "",
+    };
+    clearBookContentWarningsError(book.id);
+    await tick();
+    if (typeof document !== "undefined") {
+      document.getElementById(`book-content-warnings-${book.id}`)?.focus();
+    }
+  }
+  function closeBookContentWarningsEditor(bookId: number) {
+    if (openBookContentWarningsIds.has(bookId)) {
+      const nextOpen = new Set(openBookContentWarningsIds);
+      nextOpen.delete(bookId);
+      openBookContentWarningsIds = nextOpen;
+    }
+    if (Object.prototype.hasOwnProperty.call(bookContentWarningsDrafts, bookId)) {
+      const nextDrafts = { ...bookContentWarningsDrafts };
+      delete nextDrafts[bookId];
+      bookContentWarningsDrafts = nextDrafts;
+    }
+    clearBookContentWarningsError(bookId);
+  }
+  async function saveBookContentWarnings(book: PageBook, explicitValue?: string) {
+    if (pendingBookContentWarningsIds.has(book.id)) return;
+    const savedValue = normalizeContentWarningsNote(book.content_warnings);
+    const rawValue =
+      explicitValue !== undefined
+        ? explicitValue
+        : Object.prototype.hasOwnProperty.call(bookContentWarningsDrafts, book.id)
+          ? bookContentWarningsDrafts[book.id]
+          : (savedValue ?? "");
+    const trimmed = rawValue.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+    if (trimmed.length > MAX_CONTENT_WARNINGS_NOTE_LENGTH) {
+      bookContentWarningsErrors = {
+        ...bookContentWarningsErrors,
+        [book.id]: CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
+      };
+      return;
+    }
+    const normalized = trimmed || null;
+    if (normalized === savedValue) {
+      closeBookContentWarningsEditor(book.id);
+      return;
+    }
+    const capturedEpoch = bookNoteEpoch;
+    const capturedProfileId = data.user?.profile_id ?? "";
+    const isStale = () =>
+      bookNoteEpoch !== capturedEpoch ||
+      (data.user?.profile_id ?? "") !== capturedProfileId;
+    const nextPending = new Set(pendingBookContentWarningsIds);
+    nextPending.add(book.id);
+    pendingBookContentWarningsIds = nextPending;
+    clearBookContentWarningsError(book.id);
+    try {
+      const response = await fetch(
+        `/api/recommendations/${book.id}/content-warnings`,
+        {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify({ content_warnings: normalized }),
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        content_warnings?: string | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Content warning note could not be saved.",
+          ),
+        );
+      }
+      const persisted = normalizeContentWarningsNote(
+        payload.content_warnings !== undefined
+          ? payload.content_warnings
+          : normalized,
+      );
+      bookContentWarningsOverrides = {
+        ...bookContentWarningsOverrides,
+        [book.id]: persisted,
+      };
+      announceActionSuccess(
+        persisted
+          ? `Saved content warning note for ${book.title}.`
+          : `Cleared content warning note for ${book.title}.`,
+      );
+      closeBookContentWarningsEditor(book.id);
+    } catch (error) {
+      if (isStale()) return;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Content warning note could not be saved.",
+      );
+      bookContentWarningsErrors = {
+        ...bookContentWarningsErrors,
+        [book.id]: errorMessage,
+      };
+      announceActionError(errorMessage);
+    } finally {
+      if (!isStale()) {
+        const finished = new Set(pendingBookContentWarningsIds);
+        finished.delete(book.id);
+        pendingBookContentWarningsIds = finished;
+      }
+    }
+  }
   function sourceEnabled(source: { id: number; enabled: number }) {
     return sourceEnabledOverrides[source.id] ?? Boolean(source.enabled);
   }
@@ -2934,6 +3303,24 @@
   const mutedGenreKeys = $derived(
     buildMutedGenreKeySet(workspaceProfile.muted_genres),
   );
+  const contentWarningTerms = $derived(
+    workspaceProfile.content_warning_terms ?? [],
+  );
+  const contentWarningMode = $derived<ContentWarningMode>(
+    normalizeContentWarningMode(workspaceProfile.content_warning_mode),
+  );
+  function getBookMatchedContentWarnings(book: PageBook): string[] {
+    if (contentWarningTerms.length > 0) {
+      return matchedContentWarnings(book, contentWarningTerms);
+    }
+    return book.matched_content_warnings ?? [];
+  }
+  function isBookHiddenByContentWarnings(book: PageBook): boolean {
+    if (contentWarningMode !== "hide" || contentWarningTerms.length === 0) {
+      return false;
+    }
+    return getBookMatchedContentWarnings(book).length > 0;
+  }
   const activeDigestReviewBooks = $derived.by(() => {
     if (Array.isArray(workspaceDigestBooks)) {
       return overlayDigestRunIds(workspaceDigestBooks, [
@@ -2946,7 +3333,8 @@
             book.status === "recommended" &&
             !isAuthorMuted(book.author, mutedAuthorKeys) &&
             !isBookSeriesMuted(book, mutedSeriesMap) &&
-            !isBookGenreMuted(book, mutedGenreKeys),
+            !isBookGenreMuted(book, mutedGenreKeys) &&
+            !isBookHiddenByContentWarnings(book),
         );
     }
     const fallbackIds = data.digestReview.requested
@@ -2958,7 +3346,8 @@
         fallbackIds.includes(book.id) &&
         !isAuthorMuted(book.author, mutedAuthorKeys) &&
         !isBookSeriesMuted(book, mutedSeriesMap) &&
-        !isBookGenreMuted(book, mutedGenreKeys),
+        !isBookGenreMuted(book, mutedGenreKeys) &&
+        !isBookHiddenByContentWarnings(book),
     );
   });
   const unfilteredDiscoverBooks = $derived.by(() => {
@@ -2972,7 +3361,8 @@
         book.status === "recommended" &&
         !isAuthorMuted(book.author, mutedAuthorKeys) &&
         !isBookSeriesMuted(book, mutedSeriesMap) &&
-        !isBookGenreMuted(book, mutedGenreKeys)
+        !isBookGenreMuted(book, mutedGenreKeys) &&
+        !isBookHiddenByContentWarnings(book)
       ) {
         items.push(book);
       }
@@ -2985,7 +3375,8 @@
           book.status === "recommended" &&
           !isAuthorMuted(book.author, mutedAuthorKeys) &&
           !isBookSeriesMuted(book, mutedSeriesMap) &&
-          !isBookGenreMuted(book, mutedGenreKeys),
+          !isBookGenreMuted(book, mutedGenreKeys) &&
+          !isBookHiddenByContentWarnings(book),
       )
       .sort(
         (left, right) =>
@@ -3368,6 +3759,7 @@
           savedTag,
           savedOwnedOnly,
           savedBookFormat,
+          savedOnLoanOnly,
         ),
       ),
       shortlistSort,
@@ -3470,6 +3862,120 @@
         const remaining = new Set(pendingBookMetadataIds);
         remaining.delete(book.id);
         pendingBookMetadataIds = remaining;
+      }
+    }
+  }
+
+  async function saveBookLoan(book: PageBook, input: BookLoanInput): Promise<boolean> {
+    if (pendingBookLoanIds.has(book.id)) return false;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookLoanIds);
+    nextPending.add(book.id);
+    pendingBookLoanIds = nextPending;
+    if (book.id in bookLoanErrors) {
+      const nextErrors = { ...bookLoanErrors };
+      delete nextErrors[book.id];
+      bookLoanErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(`/api/recommendations/${book.id}/loan`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify(input),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        active_loan?: BookLoan | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Book loan could not be saved."),
+        );
+      }
+      bookLoanOverrides = {
+        ...bookLoanOverrides,
+        [book.id]: normalizeBookLoan(payload.active_loan),
+      };
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const message = clientFetchErrorMessage(
+        error,
+        "Book loan could not be saved.",
+      );
+      bookLoanErrors = { ...bookLoanErrors, [book.id]: message };
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookLoanIds);
+        remaining.delete(book.id);
+        pendingBookLoanIds = remaining;
+      }
+    }
+  }
+
+  async function returnBookLoan(book: PageBook): Promise<boolean> {
+    if (pendingBookLoanIds.has(book.id)) return false;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookLoanIds);
+    nextPending.add(book.id);
+    pendingBookLoanIds = nextPending;
+    if (book.id in bookLoanErrors) {
+      const nextErrors = { ...bookLoanErrors };
+      delete nextErrors[book.id];
+      bookLoanErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(`/api/recommendations/${book.id}/loan/return`, {
+        method: "POST",
+        headers: {
+          ...profileHeaders,
+        },
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Book loan could not be marked returned.",
+          ),
+        );
+      }
+      bookLoanOverrides = {
+        ...bookLoanOverrides,
+        [book.id]: null,
+      };
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const message = clientFetchErrorMessage(
+        error,
+        "Book loan could not be marked returned.",
+      );
+      bookLoanErrors = { ...bookLoanErrors, [book.id]: message };
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookLoanIds);
+        remaining.delete(book.id);
+        pendingBookLoanIds = remaining;
       }
     }
   }
@@ -3798,10 +4304,15 @@
     return () => window.clearInterval(timer);
   });
   const decisionBooks = $derived.by(() => {
-    if (!isQueriedDecisionMode) return unfilteredDecisionBooks;
+    const matchesRevisitFilter = (book: PageBook) =>
+      decisionFilter !== "dnf" || !dnfRevisitLaterOnly || isRevisitLaterDnfBook(book);
+    if (!isQueriedDecisionMode) {
+      return unfilteredDecisionBooks.filter(matchesRevisitFilter);
+    }
     const matchesDecisionStatus = (book: PageBook) =>
       ["rejected", "maybe_later", "dnf"].includes(book.status) &&
-      (decisionFilter === "all" || book.status === decisionFilter);
+      (decisionFilter === "all" || book.status === decisionFilter) &&
+      matchesRevisitFilter(book);
     const matchesDecisionTab = (book: PageBook) =>
       matchesDecisionStatus(book) &&
       matchesBookFilter(book, decisionsSearch, decisionsGenre);
@@ -3961,6 +4472,9 @@
         source_id: null,
         sort: shortlistSort,
         tag: savedTag.trim(),
+        owned_only: savedOwnedOnly,
+        book_format: savedBookFormat,
+        search_mode: savedSearchMode,
       };
     }
     return {
@@ -3976,13 +4490,22 @@
       source_id: effectiveDiscoverSourceId,
       sort: discoverSort !== "score" ? discoverSort : null,
       tag: "",
+      owned_only: false,
+      book_format: "",
+      search_mode: discoverSearchMode,
     };
   }
   function applySavedFilterPreset(preset: SavedFilterPreset) {
     recommendationsImmediate = false;
     const f = preset.filters;
+    const nextSearchMode = readSearchMode(f.search_mode);
     if (preset.view === "saved") {
       savedSearch = f.q;
+      savedSearchMode = nextSearchMode;
+      if (nextSearchMode === "literal") {
+        savedSemanticMeta = null;
+        savedSemanticError = "";
+      }
       savedGenre = f.genre;
       savedExcludedGenres = [...f.exclude_genres];
       savedPublishedAfterInput =
@@ -3994,9 +4517,12 @@
       savedAuthorFamiliarity = readAuthorFamiliarity(f.author_familiarity);
       savedReleaseStatus = readReleaseStatus(f.release_status);
       savedTag = f.tag ?? "";
+      savedOwnedOnly = Boolean(f.owned_only);
+      savedBookFormat = normalizeBookFormatFilter(f.book_format);
       shortlistSort = normalizeShortlistSort(f.sort);
       syncViewFilterUrl("saved", {
         searchQuery: f.q,
+        searchMode: nextSearchMode,
         genre: f.genre,
         excludeGenres: f.exclude_genres,
         publishedAfter: f.published_after,
@@ -4006,6 +4532,8 @@
         authorFamiliarity: savedAuthorFamiliarity,
         releaseStatus: savedReleaseStatus,
         tag: savedTag,
+        ownedOnly: savedOwnedOnly,
+        bookFormat: savedBookFormat,
         shortlistSort: normalizeShortlistSort(f.sort),
       });
       notifications.announceSuccess(`Applied "${preset.name}" view.`);
@@ -4019,6 +4547,10 @@
     similarToCandidate = null;
     discoverSimilarAnchor = null;
     discoverSearch = f.q;
+    discoverSearchMode = nextSearchMode;
+    if (nextSearchMode === "literal") {
+      discoverSemanticSearch = null;
+    }
     discoverGenre = f.genre;
     discoverExcludedGenres = [...f.exclude_genres];
     discoverPublishedAfterInput =
@@ -4046,6 +4578,7 @@
     }
     syncViewFilterUrl("discover", {
       searchQuery: f.q,
+      searchMode: nextSearchMode,
       genre: f.genre,
       excludeGenres: f.exclude_genres,
       publishedAfter: f.published_after,
@@ -4137,6 +4670,7 @@
         Boolean(savedTag.trim()) ||
         savedOwnedOnly ||
         savedBookFormat !== "" ||
+        savedOnLoanOnly ||
         savedLength !== "";
       savedSearch = "";
       savedGenre = "";
@@ -4150,6 +4684,7 @@
       savedTag = "";
       savedOwnedOnly = false;
       savedBookFormat = "";
+      savedOnLoanOnly = false;
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -4164,6 +4699,7 @@
           tag: "",
           ownedOnly: false,
           bookFormat: "",
+          onLoanOnly: false,
         });
       }
       return;
@@ -4575,6 +5111,7 @@
       tag: activeView === "saved" ? savedTag : "",
       ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
       bookFormat: activeView === "saved" ? savedBookFormat : "",
+      onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
       preserveDigestPeriod,
     });
     if (
@@ -4983,6 +5520,8 @@
         ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
         savedBookFormat,
         bookFormat: activeView === "saved" ? savedBookFormat : "",
+        savedOnLoanOnly,
+        onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -5031,6 +5570,11 @@
         savedBookFormat = normalizeBookFormatFilter(patch.savedBookFormat);
       } else if (patch.bookFormat !== undefined) {
         savedBookFormat = normalizeBookFormatFilter(patch.bookFormat);
+      }
+      if (patch.savedOnLoanOnly !== undefined) {
+        savedOnLoanOnly = Boolean(patch.savedOnLoanOnly);
+      } else if (patch.onLoanOnly !== undefined) {
+        savedOnLoanOnly = Boolean(patch.onLoanOnly);
       }
       if (patch.discoverSort !== undefined) {
         discoverSort = normalizeDiscoverSort(patch.discoverSort);
@@ -6312,6 +6856,12 @@
     }
     if (delta.shortlistPositions?.length) {
       applyShortlistPositions(delta.shortlistPositions);
+    }
+    if (Array.isArray(delta.readingChallenges)) {
+      workspaceReadingChallenges = delta.readingChallenges;
+    }
+    if (Array.isArray(delta.challengeShortlistBooks)) {
+      workspaceChallengeShortlistBooks = delta.challengeShortlistBooks;
     }
     if (delta.sourceUpsert && !delta.sourceUpsert.is_default) {
       const upserted = delta.sourceUpsert;
@@ -7774,11 +8324,35 @@
     };
   }
 
+  function toggleDnfSelector(bookId: number) {
+    if (openDnfSelectorBookId === bookId) {
+      openDnfSelectorBookId = null;
+      return;
+    }
+    openDnfSelectorBookId = bookId;
+    dnfDraftReason = null;
+    dnfDraftAffectsTaste = true;
+  }
+
+  function selectDnfDraftReason(reason: DnfReason) {
+    if (dnfDraftReason === reason) {
+      dnfDraftReason = null;
+      dnfDraftAffectsTaste = true;
+      return;
+    }
+    dnfDraftReason = reason;
+    dnfDraftAffectsTaste = defaultDnfAffectsTaste(reason);
+  }
+
   function optimisticBookStatus(
     id: number,
     status: string,
     recordUndo = false,
     optimisticSavedAt?: string | null,
+    optimisticDnfMeta?: {
+      dnf_reason: DnfReason | null;
+      affects_taste: boolean | null;
+    },
   ): OptimisticChange | void {
     const discoverIndex = additionalDiscoverBooks.findIndex((item) => item.id === id);
     const discoverViewIndex = unfilteredDiscoverBooks.findIndex((item) => item.id === id);
@@ -7825,10 +8399,14 @@
     const previous = bookStatusOverrides[id];
     const previousSavedAt = bookSavedAtOverrides[id];
     const previousShortlistPos = bookShortlistPositionOverrides[id];
+    const previousDnfOverride = bookDnfOverrides[id];
     const leavingShortlist = status !== "saved" && status !== "imported";
     bookStatusOverrides = { ...bookStatusOverrides, [id]: status };
     if (optimisticSavedAt !== undefined) {
       bookSavedAtOverrides = { ...bookSavedAtOverrides, [id]: optimisticSavedAt };
+    }
+    if (optimisticDnfMeta !== undefined) {
+      bookDnfOverrides = { ...bookDnfOverrides, [id]: optimisticDnfMeta };
     }
     if (leavingShortlist) {
       bookShortlistPositionOverrides = {
@@ -7853,6 +8431,12 @@
             else nextSavedAt[id] = previousSavedAt;
             bookSavedAtOverrides = nextSavedAt;
           }
+          if (optimisticDnfMeta !== undefined) {
+            const nextDnf = { ...bookDnfOverrides };
+            if (previousDnfOverride === undefined) delete nextDnf[id];
+            else nextDnf[id] = previousDnfOverride;
+            bookDnfOverrides = nextDnf;
+          }
           pruneShortlistPositionOverrides([id]);
           return;
         }
@@ -7863,6 +8447,12 @@
               status,
               ...(optimisticSavedAt !== undefined ? { saved_at: optimisticSavedAt } : {}),
               ...(leavingShortlist ? { shortlist_position: null } : {}),
+              ...(optimisticDnfMeta !== undefined
+                ? {
+                    dnf_reason: optimisticDnfMeta.dnf_reason,
+                    affects_taste: optimisticDnfMeta.affects_taste,
+                  }
+                : {}),
             },
           ],
           new Map([[id, snapshot]]),
@@ -7872,6 +8462,12 @@
           if (previousSavedAt === undefined) delete nextSavedAt[id];
           else nextSavedAt[id] = previousSavedAt;
           bookSavedAtOverrides = nextSavedAt;
+        }
+        if (optimisticDnfMeta !== undefined) {
+          const nextDnf = { ...bookDnfOverrides };
+          if (previousDnfOverride === undefined) delete nextDnf[id];
+          else nextDnf[id] = previousDnfOverride;
+          bookDnfOverrides = nextDnf;
         }
       },
       rollback: () => {
@@ -7893,6 +8489,12 @@
           if (previousSavedAt === undefined) delete nextSavedAt[id];
           else nextSavedAt[id] = previousSavedAt;
           bookSavedAtOverrides = nextSavedAt;
+        }
+        if (optimisticDnfMeta !== undefined) {
+          const nextDnf = { ...bookDnfOverrides };
+          if (previousDnfOverride === undefined) delete nextDnf[id];
+          else nextDnf[id] = previousDnfOverride;
+          bookDnfOverrides = nextDnf;
         }
         if (leavingShortlist && bookShortlistPositionOverrides[id] === null) {
           const nextShortlistPos = { ...bookShortlistPositionOverrides };
@@ -8164,6 +8766,70 @@
     };
   }
 
+  function optimisticAddContentWarning(termName: string, onApplied?: () => void) {
+    return () => {
+      onApplied?.();
+      const entry = extractContentWarningEntry(termName);
+      if (!entry) return undefined;
+      const previous = [...(workspaceProfile.content_warning_terms ?? [])];
+      if (!previous.some((item) => item.key === entry.key)) {
+        workspaceProfile = {
+          ...workspaceProfile,
+          content_warning_terms: [...previous, entry],
+        };
+      }
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            content_warning_terms: previous,
+          };
+        },
+      };
+    };
+  }
+
+  function optimisticRemoveContentWarning(key: string) {
+    return () => {
+      const previous = [...(workspaceProfile.content_warning_terms ?? [])];
+      const next = previous.filter((entry) => entry.key !== key);
+      if (next.length !== previous.length) {
+        workspaceProfile = {
+          ...workspaceProfile,
+          content_warning_terms: next,
+        };
+      }
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            content_warning_terms: previous,
+          };
+        },
+      };
+    };
+  }
+
+  function optimisticSetContentWarningMode(mode: ContentWarningMode) {
+    return () => {
+      const previous = normalizeContentWarningMode(
+        workspaceProfile.content_warning_mode,
+      );
+      workspaceProfile = {
+        ...workspaceProfile,
+        content_warning_mode: mode,
+      };
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            content_warning_mode: previous,
+          };
+        },
+      };
+    };
+  }
+
   function optimisticDecision(formData: FormData) {
     const id = Number(formData.get("id"));
     const status = String(formData.get("status") ?? "");
@@ -8188,7 +8854,34 @@
           ? existing.saved_at
           : new Date().toISOString()
         : undefined;
-    return optimisticBookStatus(id, targetStatus, true, optimisticSavedAt);
+    if (openDnfSelectorBookId === id) {
+      openDnfSelectorBookId = null;
+    }
+    let optimisticDnfMeta:
+      | { dnf_reason: DnfReason | null; affects_taste: boolean | null }
+      | undefined;
+    if (targetStatus === "dnf") {
+      const parsedReason = normalizeDnfReason(formData.get("dnf_reason"));
+      const parsedAffects = normalizeDnfAffectsTaste(
+        formData.get("affects_taste"),
+      );
+      optimisticDnfMeta = {
+        dnf_reason: parsedReason,
+        affects_taste:
+          parsedAffects !== null
+            ? parsedAffects
+            : defaultDnfAffectsTaste(parsedReason),
+      };
+    } else if (existing?.status === "dnf") {
+      optimisticDnfMeta = { dnf_reason: null, affects_taste: null };
+    }
+    return optimisticBookStatus(
+      id,
+      targetStatus,
+      true,
+      optimisticSavedAt,
+      optimisticDnfMeta,
+    );
   }
 
   function optimisticUndoDecision(formData: FormData): OptimisticChange | void {
@@ -10273,6 +10966,15 @@
     sliceHydrationGeneration += 1;
     sliceHydrationAbortController?.abort();
     sliceHydrationAbortController = null;
+    readingChallengesGeneration += 1;
+    readingChallengesAbortController?.abort();
+    readingChallengesAbortController = null;
+    readingChallengesLoading = false;
+    previousDataReadingChallenges = data.readingChallenges;
+    previousDataChallengeShortlistBooks = data.challengeShortlistBooks;
+    workspaceReadingChallenges = data.readingChallenges ?? [];
+    workspaceChallengeShortlistBooks = data.challengeShortlistBooks ?? [];
+    readingChallengesHydrated = Boolean(data.readingChallengesLoaded);
     sliceHydrationErrors = {
       discover: "",
       saved: "",
@@ -10818,6 +11520,36 @@
     if (previousDataSources === nextSources) return;
     previousDataSources = nextSources;
     workspaceSources = nextSources;
+  });
+
+  $effect(() => {
+    const nextChallenges = data.readingChallenges;
+    if (previousDataReadingChallenges !== nextChallenges && Array.isArray(nextChallenges)) {
+      previousDataReadingChallenges = nextChallenges;
+      workspaceReadingChallenges = nextChallenges;
+    }
+    const nextShortlist = data.challengeShortlistBooks;
+    if (
+      previousDataChallengeShortlistBooks !== nextShortlist &&
+      Array.isArray(nextShortlist)
+    ) {
+      previousDataChallengeShortlistBooks = nextShortlist;
+      workspaceChallengeShortlistBooks = nextShortlist;
+    }
+    if (data.readingChallengesLoaded) {
+      readingChallengesHydrated = true;
+    }
+  });
+
+  $effect(() => {
+    const viewSliceHydrated =
+      (activeView === "saved" && hydratedSlices.saved) ||
+      (activeView === "decisions" && hydratedSlices.decisions);
+    if (viewSliceHydrated && !readingChallengesHydrated) {
+      untrack(() => {
+        void hydrateReadingChallengesIfNeeded();
+      });
+    }
   });
 
   $effect(() => {
@@ -11559,7 +12291,10 @@
       viewSearch.trim() ||
         viewGenre.trim() ||
         (view === "saved" &&
-          (savedTag.trim() || savedOwnedOnly || savedBookFormat !== "")) ||
+          (savedTag.trim() ||
+            savedOwnedOnly ||
+            savedBookFormat !== "" ||
+            savedOnLoanOnly)) ||
         viewLength !== "" ||
         excludedGenresForView(view).length > 0 ||
         (view === "discover" && !digestVisible
@@ -12537,6 +13272,38 @@
                 >
                   Owned only
                 </button>
+                <button
+                  type="button"
+                  data-shortlist-lists-toggle
+                  aria-pressed={customListsPanelOpen}
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 gap-1.5 border ${
+                    customListsPanelOpen
+                      ? "border-primary-500/60 preset-tonal-primary"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => {
+                    customListsPanelOpen = !customListsPanelOpen;
+                    if (customListsPanelOpen) {
+                      void loadCustomLists(true);
+                    }
+                  }}
+                >
+                  <ListOrdered size={15} aria-hidden="true" />
+                  <span>{customLists.length > 0 ? `Lists (${customLists.length})` : "Lists"}</span>
+                </button>
+                <button
+                  type="button"
+                  data-shortlist-on-loan-only
+                  aria-pressed={savedOnLoanOnly}
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                    savedOnLoanOnly
+                      ? "border-warning-500/60 preset-tonal-warning"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => setSavedOnLoanOnly(!savedOnLoanOnly)}
+                >
+                  On loan / Due soon
+                </button>
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
                   selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
@@ -12618,6 +13385,17 @@
               <option value={suggestion}></option>
             {/each}
           </datalist>
+          {#if customListsPanelOpen}
+            <CustomListsPanel
+              bind:this={customListsPanelRef}
+              lists={customLists}
+              selectedListId={selectedCustomListId}
+              {profileHeaders}
+              onSelectList={(id) => (selectedCustomListId = id)}
+              onListsChanged={() => loadCustomLists(true)}
+              onClose={() => (customListsPanelOpen = false)}
+            />
+          {/if}
         {/if}
         {#if viewSupportsGenreExclusion && viewExcludedGenres.length > 0}
           <section
@@ -12876,9 +13654,24 @@
                 <strong>Maybe later</strong> never expires — books set aside are permanently hidden from Discover and weekly digests until you shortlist, mark read, pass, or return them to Discover.
               </p>
             {:else if decisionFilter === "dnf"}
-              <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
-                Did not finish books stay hidden from Discover and weekly digests without counting as Read.
-              </p>
+              <div class="mt-3 flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  data-dnf-revisit-filter
+                  aria-pressed={dnfRevisitLaterOnly}
+                  class={`btn btn-sm min-h-9 ${dnfRevisitLaterOnly ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                  onclick={() => (dnfRevisitLaterOnly = !dnfRevisitLaterOnly)}
+                >
+                  Revisit later
+                </button>
+                <p class="text-xs leading-5 text-surface-700-300">
+                  {#if dnfRevisitLaterOnly}
+                    Showing paused or neutral Did not finish books saved without affecting your taste profile.
+                  {:else}
+                    Did not finish books stay hidden from Discover and weekly digests without counting as Read.
+                  {/if}
+                </p>
+              </div>
             {/if}
           </section>
         {/if}
@@ -13409,6 +14202,22 @@
                   {/if}
                   <span class="badge badge-sm preset-filled-primary-500 sm:hidden" title="Relative ranking score, not a probability or star rating">Rank {formattedRank}</span>
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
+                  {#if view === "decisions" && book.status === "dnf"}
+                    {@const dnfReasonLabel = formatDnfReasonLabel(book.dnf_reason)}
+                    {#if dnfReasonLabel}
+                      <span
+                        data-dnf-reason-pill={book.dnf_reason}
+                        class={`badge badge-sm ${book.affects_taste === false ? "preset-tonal-secondary" : "preset-tonal-surface"}`}
+                      >{dnfReasonLabel}</span>
+                    {/if}
+                    {#if book.affects_taste === false}
+                      <span
+                        data-dnf-neutral-pill
+                        class="badge badge-sm preset-tonal-secondary"
+                        title="Does not count as a negative recommendation signal"
+                      >Revisit later</span>
+                    {/if}
+                  {/if}
                   {#if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
                   {#if isUpcomingRelease}<span class="badge badge-sm preset-tonal-primary" data-upcoming-badge>Upcoming</span>{/if}
                   {#if releaseLabel || pageCountLabel}<span class="inline-flex items-center gap-1.5">{#if releaseLabel}<span>{releaseLabel}</span>{/if}{#if releaseLabel && pageCountLabel}<span aria-hidden="true">•</span>{/if}{#if pageCountLabel}<span data-page-count>{pageCountLabel}</span>{/if}</span>{/if}
@@ -13474,6 +14283,54 @@
                     </div>
                   {/if}
                 </div>
+                {#if (view === "discover" || view === "saved")}
+                  {@const matchedWarnings = getBookMatchedContentWarnings(book)}
+                  {@const savedContentWarnings = normalizeContentWarningsNote(book.content_warnings)}
+                  {#if matchedWarnings.length > 0 || savedContentWarnings}
+                    <details
+                      data-content-warning-badge={book.id}
+                      class="group/cw rounded-lg border border-warning-500/40 bg-warning-500/10 px-3 py-1.5 text-xs text-surface-900-100"
+                    >
+                      <summary
+                        data-content-warning-toggle={book.id}
+                        class="focus-ring flex min-h-8 cursor-pointer list-none items-center gap-2 font-medium text-warning-800-200"
+                      >
+                        <TriangleAlert size={14} class="shrink-0" aria-hidden="true" />
+                        <span>Content note</span>
+                        <ChevronDown
+                          size={14}
+                          class="ml-auto shrink-0 transition group-open/cw:rotate-180"
+                          aria-hidden="true"
+                        />
+                      </summary>
+                      <div
+                        data-content-warning-details={book.id}
+                        class="mt-2 space-y-2 border-t border-warning-500/25 pt-2 text-xs leading-5"
+                      >
+                        {#if matchedWarnings.length > 0}
+                          <div>
+                            <p class="font-medium text-surface-700-300">Matched personal terms:</p>
+                            <ul class="mt-1 flex flex-wrap gap-1.5" data-content-warning-matches={book.id}>
+                              {#each matchedWarnings as term (term)}
+                                <li class="rounded-full border border-warning-500/40 bg-surface-50-950/70 px-2.5 py-0.5 text-xs font-medium text-surface-950-50">
+                                  {term}
+                                </li>
+                              {/each}
+                            </ul>
+                          </div>
+                        {/if}
+                        {#if savedContentWarnings}
+                          <div data-content-warning-note-preview={book.id}>
+                            <p class="font-medium text-surface-700-300">Your content note:</p>
+                            <p class="mt-0.5 whitespace-pre-wrap text-reflow text-surface-900-100">
+                              {savedContentWarnings}
+                            </p>
+                          </div>
+                        {/if}
+                      </div>
+                    </details>
+                  {/if}
+                {/if}
                 {#if synopsisText}
                   <div class="space-y-1">
                     <p
@@ -13634,6 +14491,13 @@
                   </div>
                 {/if}
                 {#if view === "saved"}
+                  <CustomListPicker
+                    target={{ kind: "candidate", id: book.id, title: book.title }}
+                    lists={customLists}
+                    {profileHeaders}
+                    onListsChanged={() => loadCustomLists(true)}
+                    onOpenList={openCustomListDetail}
+                  />
                   {@const bookOwned = Boolean(book.owned)}
                   {@const bookFormat = normalizeBookFormat(book.book_format) ?? ""}
                   {@const bookMetaPending = pendingBookMetadataIds.has(book.id)}
@@ -13675,6 +14539,17 @@
                         <option value={opt.value}>{opt.label}</option>
                       {/each}
                     </select>
+                    <BookLoanControls
+                      itemId={book.id}
+                      scope="shortlist"
+                      bookTitle={book.title}
+                      owned={bookOwned}
+                      activeLoan={book.active_loan}
+                      pending={pendingBookLoanIds.has(book.id)}
+                      error={bookLoanErrors[book.id] ?? ""}
+                      onSave={(input) => saveBookLoan(book, input)}
+                      onReturn={() => returnBookLoan(book)}
+                    />
                   </div>
                   {#if bookMetaError}
                     <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{bookMetaError}</p>
@@ -13798,6 +14673,112 @@
                     </div>
                   {/if}
                 {/if}
+                {#if book.status === "saved" || book.status === "imported"}
+                  {@const savedCwNote = normalizeContentWarningsNote(book.content_warnings) ?? ""}
+                  {@const cwEditorOpen = openBookContentWarningsIds.has(book.id)}
+                  {@const cwDraft = Object.prototype.hasOwnProperty.call(bookContentWarningsDrafts, book.id) ? bookContentWarningsDrafts[book.id] : savedCwNote}
+                  {@const cwPending = pendingBookContentWarningsIds.has(book.id)}
+                  {@const cwError = bookContentWarningsErrors[book.id]}
+                  {@const cwUnchanged = (normalizeContentWarningsNote(cwDraft) ?? "") === savedCwNote}
+                  {#if cwEditorOpen}
+                    <form
+                      novalidate
+                      data-book-content-warnings-form={book.id}
+                      class="border-t border-surface-300-700/40 pt-3"
+                      onsubmit={(event) => {
+                        event.preventDefault();
+                        void saveBookContentWarnings(book);
+                      }}
+                    >
+                      <FormField
+                        id={`book-content-warnings-${book.id}`}
+                        label="Content warning note"
+                        class="grid gap-1.5"
+                        labelClass="text-xs font-semibold text-surface-950-50"
+                        error={cwError}
+                        errorRole="alert"
+                        errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                      >
+                        {#snippet children(field)}
+                          <textarea
+                            {...field}
+                            rows="2"
+                            maxlength={MAX_CONTENT_WARNINGS_NOTE_LENGTH}
+                            placeholder="Record sensitive themes to remember (kept inside collapsed badge)…"
+                            value={cwDraft}
+                            readonly={cwPending}
+                            aria-busy={cwPending}
+                            onkeydown={(event) => {
+                              if (event.key === "Escape" && !cwPending) {
+                                event.preventDefault();
+                                closeBookContentWarningsEditor(book.id);
+                              }
+                            }}
+                            oninput={(event) => {
+                              if (cwPending) return;
+                              bookContentWarningsDrafts = {
+                                ...bookContentWarningsDrafts,
+                                [book.id]: (event.currentTarget as HTMLTextAreaElement).value,
+                              };
+                              clearBookContentWarningsError(book.id);
+                            }}
+                            class="textarea w-full resize-y rounded-lg px-2.5 py-2 text-xs leading-5 preset-tonal-surface"
+                          ></textarea>
+                        {/snippet}
+                      </FormField>
+                      <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="submit"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-warning"
+                          aria-label={`Save content warning note for ${book.title}`}
+                          data-save-book-content-warnings={book.id}
+                          disabled={cwUnchanged && !cwPending}
+                          aria-disabled={cwPending}
+                          aria-busy={cwPending}
+                        >Save content note</button>
+                        <button
+                          type="button"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                          aria-label={`Clear content warning note for ${book.title}`}
+                          data-clear-book-content-warnings={book.id}
+                          disabled={!savedCwNote && !cwDraft && !cwPending}
+                          aria-disabled={cwPending}
+                          aria-busy={cwPending}
+                          onclick={(event) => {
+                            if (cwPending) {
+                              event.preventDefault();
+                              return;
+                            }
+                            void saveBookContentWarnings(book, "");
+                          }}
+                        >Clear</button>
+                        <button
+                          type="button"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                          aria-label={`Cancel editing content warning note for ${book.title}`}
+                          data-cancel-book-content-warnings={book.id}
+                          disabled={cwPending}
+                          onclick={() => closeBookContentWarningsEditor(book.id)}
+                        >Cancel</button>
+                      </div>
+                    </form>
+                  {:else}
+                    <div>
+                      <button
+                        type="button"
+                        data-edit-book-content-warnings={book.id}
+                        class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                        aria-label={savedCwNote
+                          ? `Edit content warning note for ${book.title}`
+                          : `Add content warning note for ${book.title}`}
+                        onclick={() => void openBookContentWarningsEditor(book)}
+                      >
+                        <TriangleAlert size={13} aria-hidden="true" />
+                        {savedCwNote ? "Edit content note" : "Add content note"}
+                      </button>
+                    </div>
+                  {/if}
+                {/if}
                 <div class="mt-auto flex flex-wrap items-center gap-2 pt-0.5">
                   {#if book.status === "recommended"}
                     {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr</button>{/if}
@@ -13868,27 +14849,73 @@
                               openMarkRead(book, { historical: true });
                             }}
                           ><BookOpen size={14} aria-hidden="true" /> Mark Read</button>
-                          <form
-                            method="POST"
-                            action="?/decide"
-                            class="mt-2"
-                            use:enhance={setPending(`dnf-${book.id}`, (formData) => {
-                              close(true);
-                              return optimisticDecision(formData);
-                            })}
-                          >
-                            <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                            <input type="hidden" name="id" value={book.id} />
-                            <input type="hidden" name="status" value="dnf" />
-                            {#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}
-                            <button
-                              type="submit"
-                              data-card-action="dnf"
-                              class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-warning"
-                              aria-label={`Did not finish: ${book.title} by ${book.author}`}
-                              aria-busy={isPending(`dnf-${book.id}`)}
-                            >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<BookX size={14} aria-hidden="true" />{/if} Did not finish</button>
-                          </form>
+                          <button
+                            type="button"
+                            data-card-action="dnf"
+                            class="btn btn-sm btn-reflow mt-2 min-h-10 w-full preset-tonal-warning"
+                            aria-label={`Did not finish: ${book.title} by ${book.author}`}
+                            aria-expanded={openDnfSelectorBookId === book.id}
+                            aria-busy={isPending(`dnf-${book.id}`)}
+                            onclick={() => toggleDnfSelector(book.id)}
+                          >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<BookX size={14} aria-hidden="true" />{/if} Did not finish</button>
+                          {#if openDnfSelectorBookId === book.id}
+                            <form
+                              method="POST"
+                              action="?/decide"
+                              data-dnf-reason-form={book.id}
+                              class="mt-2 space-y-2.5 rounded-lg border border-surface-300-700/70 bg-surface-100-900/70 p-2.5"
+                              use:enhance={setPending(`dnf-${book.id}`, (formData) => {
+                                close(true);
+                                return optimisticDecision(formData);
+                              })}
+                            >
+                              <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                              <input type="hidden" name="id" value={book.id} />
+                              <input type="hidden" name="status" value="dnf" />
+                              {#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}
+                              {#if dnfDraftReason}<input type="hidden" name="dnf_reason" value={dnfDraftReason} />{/if}
+                              <input type="hidden" name="affects_taste" value={String(dnfDraftAffectsTaste)} />
+                              <p class="text-xs font-medium text-surface-700-300">Why did you stop? (optional)</p>
+                              <div class="flex flex-wrap gap-1.5" role="group" aria-label="Did not finish reason">
+                                {#each DNF_REASON_OPTIONS as option (option.value)}
+                                  <button
+                                    type="button"
+                                    data-dnf-reason-option={option.value}
+                                    aria-pressed={dnfDraftReason === option.value}
+                                    class={`btn btn-sm min-h-8 px-2.5 text-xs ${dnfDraftReason === option.value ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                                    onclick={() => selectDnfDraftReason(option.value)}
+                                  >{option.label}</button>
+                                {/each}
+                              </div>
+                              <div class="flex items-center justify-between gap-2 pt-0.5">
+                                <span class="text-xs text-surface-700-300">
+                                  {dnfDraftAffectsTaste ? "Counts against taste profile" : "Neutral pause (revisit later)"}
+                                </span>
+                                <button
+                                  type="button"
+                                  data-dnf-affects-taste-toggle
+                                  aria-pressed={dnfDraftAffectsTaste}
+                                  aria-label="Affects taste recommendations"
+                                  class={`btn btn-sm min-h-8 px-2.5 text-xs ${dnfDraftAffectsTaste ? "preset-filled-warning-500" : "preset-tonal-secondary"}`}
+                                  onclick={() => (dnfDraftAffectsTaste = !dnfDraftAffectsTaste)}
+                                >{dnfDraftAffectsTaste ? "Taste: On" : "Taste: Off"}</button>
+                              </div>
+                              <div class="flex flex-wrap items-center gap-2 pt-0.5">
+                                <button
+                                  type="submit"
+                                  data-dnf-submit={book.id}
+                                  class="btn btn-sm btn-reflow min-h-9 flex-1 preset-filled-warning-500"
+                                  aria-disabled={isPending(`dnf-${book.id}`)}
+                                  aria-busy={isPending(`dnf-${book.id}`)}
+                                >Save Did not finish</button>
+                                <button
+                                  type="button"
+                                  class="btn btn-sm min-h-9 preset-tonal-surface"
+                                  onclick={() => (openDnfSelectorBookId = null)}
+                                >Cancel</button>
+                              </div>
+                            </form>
+                          {/if}
                               {#if book.series_name?.trim()}
                                 <form
                                   method="POST"
@@ -14040,14 +15067,32 @@
                           author: book.author,
                         })}
                     ><Sparkles size={15} aria-hidden="true" /> Find similar</button>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`dnf-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="dnf" /><button type="submit" data-card-action="dnf" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Did not finish: ${book.title} by ${book.author}`} aria-disabled={isPending(`dnf-${book.id}`)} aria-busy={isPending(`dnf-${book.id}`)}>{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
-                    </form>
+                    <button
+                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }}
+                      type="button"
+                      data-card-action="dnf"
+                      class={`btn btn-sm btn-reflow min-h-10 ${openDnfSelectorBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                      aria-label={`Did not finish: ${book.title} by ${book.author}`}
+                      aria-expanded={openDnfSelectorBookId === book.id}
+                      aria-disabled={isPending(`dnf-${book.id}`)}
+                      aria-busy={isPending(`dnf-${book.id}`)}
+                      onclick={() => toggleDnfSelector(book.id)}
+                    >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
                     </form>
+                    <AssignToPromptControl
+                      mode="shortlist"
+                      bookId={book.id}
+                      bookTitle={book.title}
+                      challenges={workspaceReadingChallenges}
+                      profileId={data.user?.profile_id}
+                      {activeView}
+                      onChallengesUpdated={handleReadingChallengesUpdated}
+                      onSuccess={announceActionSuccess}
+                      onError={announceActionError}
+                    />
                     <ExternalLookupControl
                       book={book}
                       templates={externalLinkTemplates}
@@ -14073,10 +15118,17 @@
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" /><button type="submit" data-card-action="pass" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} aria-disabled={isPending(`pass-${book.id}`)} aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={15} />{/if} Pass</button>
                     </form>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`dnf-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="dnf" /><button type="submit" data-card-action="dnf" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Did not finish: ${book.title} by ${book.author}`} aria-disabled={isPending(`dnf-${book.id}`)} aria-busy={isPending(`dnf-${book.id}`)}>{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
-                    </form>
+                    <button
+                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }}
+                      type="button"
+                      data-card-action="dnf"
+                      class={`btn btn-sm btn-reflow min-h-10 ${openDnfSelectorBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                      aria-label={`Did not finish: ${book.title} by ${book.author}`}
+                      aria-expanded={openDnfSelectorBookId === book.id}
+                      aria-disabled={isPending(`dnf-${book.id}`)}
+                      aria-busy={isPending(`dnf-${book.id}`)}
+                      onclick={() => toggleDnfSelector(book.id)}
+                    >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(4, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
@@ -14106,10 +15158,17 @@
                       aria-busy={markReadChunkLoadingBookId === book.id || undefined}
                       onclick={() => openMarkRead(book)}
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`dnf-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="dnf" /><button type="submit" data-card-action="dnf" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Did not finish: ${book.title} by ${book.author}`} aria-disabled={isPending(`dnf-${book.id}`)} aria-busy={isPending(`dnf-${book.id}`)}>{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
-                    </form>
+                    <button
+                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }}
+                      type="button"
+                      data-card-action="dnf"
+                      class={`btn btn-sm btn-reflow min-h-10 ${openDnfSelectorBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                      aria-label={`Did not finish: ${book.title} by ${book.author}`}
+                      aria-expanded={openDnfSelectorBookId === book.id}
+                      aria-disabled={isPending(`dnf-${book.id}`)}
+                      aria-busy={isPending(`dnf-${book.id}`)}
+                      onclick={() => toggleDnfSelector(book.id)}
+                    >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
@@ -14156,6 +15215,60 @@
                     {/if}
                   {/if}
                 </div>
+                {#if openDnfSelectorBookId === book.id && (book.status === "saved" || book.status === "imported" || book.status === "maybe_later" || book.status === "rejected")}
+                  <form
+                    method="POST"
+                    action="?/decide"
+                    data-dnf-reason-form={book.id}
+                    class="mt-2 space-y-2.5 rounded-lg border border-surface-300-700/70 bg-surface-100-900/70 p-3"
+                    use:enhance={setPending(`dnf-${book.id}`, optimisticDecision)}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                    <input type="hidden" name="id" value={book.id} />
+                    <input type="hidden" name="status" value="dnf" />
+                    {#if dnfDraftReason}<input type="hidden" name="dnf_reason" value={dnfDraftReason} />{/if}
+                    <input type="hidden" name="affects_taste" value={String(dnfDraftAffectsTaste)} />
+                    <p class="text-xs font-medium text-surface-700-300">Why did you stop? (optional)</p>
+                    <div class="flex flex-wrap gap-1.5" role="group" aria-label="Did not finish reason">
+                      {#each DNF_REASON_OPTIONS as option (option.value)}
+                        <button
+                          type="button"
+                          data-dnf-reason-option={option.value}
+                          aria-pressed={dnfDraftReason === option.value}
+                          class={`btn btn-sm min-h-9 px-2.5 text-xs ${dnfDraftReason === option.value ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                          onclick={() => selectDnfDraftReason(option.value)}
+                        >{option.label}</button>
+                      {/each}
+                    </div>
+                    <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <span class="text-xs text-surface-700-300">
+                        {dnfDraftAffectsTaste ? "Counts against taste profile" : "Neutral pause — won't penalize recommendations"}
+                      </span>
+                      <button
+                        type="button"
+                        data-dnf-affects-taste-toggle
+                        aria-pressed={dnfDraftAffectsTaste}
+                        aria-label="Affects taste recommendations"
+                        class={`btn btn-sm min-h-9 px-2.5 text-xs ${dnfDraftAffectsTaste ? "preset-filled-warning-500" : "preset-tonal-secondary"}`}
+                        onclick={() => (dnfDraftAffectsTaste = !dnfDraftAffectsTaste)}
+                      >{dnfDraftAffectsTaste ? "Taste: On" : "Taste: Off"}</button>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="submit"
+                        data-dnf-submit={book.id}
+                        class="btn btn-sm btn-reflow min-h-10 preset-filled-warning-500"
+                        aria-disabled={isPending(`dnf-${book.id}`)}
+                        aria-busy={isPending(`dnf-${book.id}`)}
+                      >Save Did not finish</button>
+                      <button
+                        type="button"
+                        class="btn btn-sm min-h-10 preset-tonal-surface"
+                        onclick={() => (openDnfSelectorBookId = null)}
+                      >Cancel</button>
+                    </div>
+                  </form>
+                {/if}
                 {#if librarrChunkError && librarrChunkErrorBook?.id === book.id && librarrConnected}
                   <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <InlineAlert size="sm" message={librarrChunkError} />
@@ -14463,6 +15576,9 @@
             onOpenSeriesInView={openStartedSeriesInView}
             mutedSeries={workspaceProfile.muted_series ?? []}
             readingGoals={workspaceProfile.reading_goals ?? {}}
+            readingChallenges={workspaceReadingChallenges}
+            challengeShortlistBooks={workspaceChallengeShortlistBooks}
+            onReadingChallengesUpdated={handleReadingChallengesUpdated}
             onOptimisticMuteSeries={optimisticMuteSeries}
             {externalLinkTemplates}
             onManageExternalLinks={goToExternalLinksSettings}
@@ -14476,6 +15592,8 @@
             optimisticUnfollowAuthor={(key) => optimisticUnfollowAuthor(key)}
             beginScoreMutation={beginReaderScoreMutation}
             onScoreJobQueued={handleReaderScoreJobQueued}
+            {customLists}
+            onRefreshCustomLists={() => loadCustomLists(true)}
           />
         {:else}
           <section
@@ -14672,6 +15790,9 @@
                 onOptimisticUnmuteSeries={optimisticUnmuteSeries}
                 onOptimisticMuteGenre={optimisticMuteGenre}
                 onOptimisticUnmuteGenre={optimisticUnmuteGenre}
+                onOptimisticAddContentWarning={optimisticAddContentWarning}
+                onOptimisticRemoveContentWarning={optimisticRemoveContentWarning}
+                onOptimisticSetContentWarningMode={optimisticSetContentWarningMode}
                 {go}
                 {announceActionSuccess}
                 {announceActionError}

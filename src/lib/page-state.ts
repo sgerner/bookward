@@ -18,6 +18,8 @@ import {
   parseOwnedFlagQuery,
   type BookFormatFilter,
 } from "./book-format.js";
+import { type DnfReason } from "./dnf-reasons.js";
+import { parseOnLoanFlagQuery } from "./book-loans.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "dnf" | "read";
@@ -162,6 +164,8 @@ export type UrlViewState = {
   savedTag?: string;
   ownedOnly?: boolean;
   savedOwnedOnly?: boolean;
+  onLoanOnly?: boolean;
+  savedOnLoanOnly?: boolean;
   bookFormat?: BookFormatFilter;
   savedBookFormat?: BookFormatFilter;
 };
@@ -881,6 +885,10 @@ export function readUrlViewState(
     view === "saved"
       ? normalizeBookFormatFilter(url.searchParams.get("book_format"))
       : "";
+  const onLoanOnly =
+    view === "saved"
+      ? parseOnLoanFlagQuery(url.searchParams.get("on_loan_only"))
+      : false;
   return {
     view,
     decisionFilter,
@@ -903,6 +911,7 @@ export function readUrlViewState(
     ...(tag ? { tag } : {}),
     ...(ownedOnly ? { ownedOnly } : {}),
     ...(bookFormat ? { bookFormat } : {}),
+    ...(onLoanOnly ? { onLoanOnly } : {}),
   };
 }
 
@@ -930,6 +939,7 @@ export function buildViewUrl(
     tag?: string;
     ownedOnly?: boolean;
     bookFormat?: BookFormatFilter;
+    onLoanOnly?: boolean;
     clearDigestPeriod?: boolean;
   },
 ): URL {
@@ -1019,6 +1029,7 @@ export function buildViewUrl(
   url.searchParams.delete("tag");
   url.searchParams.delete("owned_only");
   url.searchParams.delete("book_format");
+  url.searchParams.delete("on_loan_only");
   if ((next.view === "discover" && !digestMode) || next.view === "saved") {
     const normalizedSearch = (next.searchQuery ?? "")
       .trim()
@@ -1094,6 +1105,9 @@ export function buildViewUrl(
       const normalizedBookFormat = normalizeBookFormatFilter(next.bookFormat);
       if (normalizedBookFormat) {
         url.searchParams.set("book_format", normalizedBookFormat);
+      }
+      if (next.onLoanOnly) {
+        url.searchParams.set("on_loan_only", "1");
       }
     }
   }
@@ -1180,6 +1194,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
   tag?: string;
   ownedOnly?: boolean;
   bookFormat?: BookFormatFilter;
+  onLoanOnly?: boolean;
   preserveDigestPeriod?: boolean;
 }): URL {
   return buildViewUrl(params.baseUrl, {
@@ -1203,6 +1218,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
     tag: params.tag,
     ownedOnly: params.ownedOnly,
     bookFormat: params.bookFormat,
+    onLoanOnly: params.onLoanOnly,
     clearDigestPeriod: !params.preserveDigestPeriod,
   });
 }
@@ -1501,6 +1517,16 @@ export function createUrlNavigationController(
           options.setState({
             savedBookFormat: nextBookFormat,
             bookFormat: nextBookFormat,
+          });
+        }
+        const nextOnLoanOnly = Boolean(nextUrlState.onLoanOnly);
+        const previousOnLoanOnly = Boolean(
+          previous.savedOnLoanOnly ?? previous.onLoanOnly,
+        );
+        if (previousOnLoanOnly !== nextOnLoanOnly) {
+          options.setState({
+            savedOnLoanOnly: nextOnLoanOnly,
+            onLoanOnly: nextOnLoanOnly,
           });
         }
       }
@@ -1881,6 +1907,8 @@ export function createUrlNavigationController(
             view === "saved"
               ? normalizeBookFormatFilter(current.savedBookFormat)
               : "",
+          onLoanOnly:
+            view === "saved" ? Boolean(current.savedOnLoanOnly) : false,
           clearDigestPeriod: !keepDigestMode,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -3006,6 +3034,8 @@ export type BookStatusDelta = {
   status: string;
   saved_at?: string | null;
   shortlist_position?: number | null;
+  dnf_reason?: DnfReason | null;
+  affects_taste?: boolean | null;
 };
 
 export type ReadHistoryDelta = {
@@ -3021,6 +3051,7 @@ export type ReadHistoryDelta = {
   created_at?: string;
   review?: string;
   tags?: string[];
+  content_warnings?: string | null;
   already_present?: boolean;
 };
 
@@ -3244,6 +3275,8 @@ export function applyBookStatusDeltas<
   const statusById = new Map<number, string>();
   const savedAtById = new Map<number, string | null>();
   const shortlistPosById = new Map<number, number | null>();
+  const dnfReasonById = new Map<number, DnfReason | null>();
+  const affectsTasteById = new Map<number, boolean | null>();
   for (const item of updates) {
     if (Number.isInteger(item.id) && item.id > 0 && item.status) {
       statusById.set(item.id, item.status);
@@ -3252,6 +3285,12 @@ export function applyBookStatusDeltas<
       }
       if (item.shortlist_position !== undefined) {
         shortlistPosById.set(item.id, item.shortlist_position);
+      }
+      if (item.dnf_reason !== undefined) {
+        dnfReasonById.set(item.id, item.dnf_reason);
+      }
+      if (item.affects_taste !== undefined) {
+        affectsTasteById.set(item.id, item.affects_taste);
       }
     }
   }
@@ -3317,6 +3356,41 @@ export function applyBookStatusDeltas<
       nextShortlistPos !== undefined
         ? { shortlist_position: nextShortlistPos }
         : {};
+    const hasDnfReasonField = "dnf_reason" in book;
+    const currentDnfReason = hasDnfReasonField
+      ? ((book as { dnf_reason?: DnfReason | null }).dnf_reason ?? null)
+      : undefined;
+    const hasExplicitDnfReason = dnfReasonById.has(book.id);
+    const nextDnfReason = hasExplicitDnfReason
+      ? dnfReasonById.get(book.id)
+      : nextStatus !== "dnf" && hasDnfReasonField && currentDnfReason !== null
+        ? null
+        : undefined;
+    const hasDnfReasonUpdate =
+      nextDnfReason !== undefined &&
+      (!hasDnfReasonField || currentDnfReason !== nextDnfReason);
+    const dnfReasonPatch =
+      nextDnfReason !== undefined ? { dnf_reason: nextDnfReason } : {};
+    const hasAffectsTasteField = "affects_taste" in book;
+    const currentAffectsTaste = hasAffectsTasteField
+      ? ((book as { affects_taste?: boolean | null }).affects_taste ?? null)
+      : undefined;
+    const hasExplicitAffectsTaste = affectsTasteById.has(book.id);
+    const nextAffectsTaste = hasExplicitAffectsTaste
+      ? affectsTasteById.get(book.id)
+      : nextStatus !== "dnf" &&
+          hasAffectsTasteField &&
+          currentAffectsTaste !== null
+        ? null
+        : undefined;
+    const hasAffectsTasteUpdate =
+      nextAffectsTaste !== undefined &&
+      (!hasAffectsTasteField || currentAffectsTaste !== nextAffectsTaste);
+    const affectsTastePatch =
+      nextAffectsTaste !== undefined
+        ? { affects_taste: nextAffectsTaste }
+        : {};
+    const hasDnfMetaUpdate = hasDnfReasonUpdate || hasAffectsTasteUpdate;
     if (nextStatus !== "recommended") {
       const preserveShortlistRun =
         (nextStatus === "saved" || nextStatus === "imported") &&
@@ -3329,7 +3403,8 @@ export function applyBookStatusDeltas<
         nextStatus === book.status &&
         !needsRunClear &&
         !hasSavedAtUpdate &&
-        !hasShortlistPosUpdate
+        !hasShortlistPosUpdate &&
+        !hasDnfMetaUpdate
       ) {
         return book;
       }
@@ -3339,6 +3414,8 @@ export function applyBookStatusDeltas<
         ...(needsRunClear ? { recommendation_run_id: "" } : {}),
         ...savedAtPatch,
         ...shortlistPosPatch,
+        ...dnfReasonPatch,
+        ...affectsTastePatch,
       } as T;
     }
 
@@ -3348,7 +3425,8 @@ export function applyBookStatusDeltas<
         nextStatus === book.status &&
         !needsRunClear &&
         !hasSavedAtUpdate &&
-        !hasShortlistPosUpdate
+        !hasShortlistPosUpdate &&
+        !hasDnfMetaUpdate
       ) {
         return book;
       }
@@ -3358,6 +3436,8 @@ export function applyBookStatusDeltas<
         ...(hasRunField ? { recommendation_run_id: "" } : {}),
         ...savedAtPatch,
         ...shortlistPosPatch,
+        ...dnfReasonPatch,
+        ...affectsTastePatch,
       } as T;
     }
 
@@ -3365,13 +3445,16 @@ export function applyBookStatusDeltas<
     if (!hasRunField && !sliceEntry) {
       return nextStatus === book.status &&
         !hasSavedAtUpdate &&
-        !hasShortlistPosUpdate
+        !hasShortlistPosUpdate &&
+        !hasDnfMetaUpdate
         ? book
         : ({
             ...book,
             status: nextStatus,
             ...savedAtPatch,
             ...shortlistPosPatch,
+            ...dnfReasonPatch,
+            ...affectsTastePatch,
           } as T);
     }
 
@@ -3832,6 +3915,7 @@ export function applyReadHistoryDelta<
           created_at?: string;
           review?: string;
           tags?: string[];
+          content_warnings?: string | null;
         })
       : undefined;
   const entry = {
@@ -3863,6 +3947,9 @@ export function applyReadHistoryDelta<
       : {}),
     ...(params.delta.tags !== undefined
       ? { tags: [...params.delta.tags] }
+      : {}),
+    ...(params.delta.content_warnings !== undefined
+      ? { content_warnings: params.delta.content_warnings }
       : {}),
   } as THistory;
 

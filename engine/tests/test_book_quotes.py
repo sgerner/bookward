@@ -57,7 +57,7 @@ def test_migration_58_upgrades_v57_database_and_cascades_on_read_delete(
 ) -> None:
     assert OWNED_FORMAT_MIGRATION_VERSION == 57
     assert BOOK_QUOTES_MIGRATION_VERSION == 58
-    assert BOOK_QUOTES_MIGRATION_VERSION == MIGRATIONS[-1][0]
+    assert BOOK_QUOTES_MIGRATION_VERSION <= MIGRATIONS[-1][0]
 
     monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade57_to_58.db"))
     monkeypatch.setattr(settings, "backup_dir", "")

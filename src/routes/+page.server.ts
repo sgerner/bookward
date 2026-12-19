@@ -21,11 +21,25 @@ import {
   type ReadingGoal,
   type ReadingGoalsMap,
 } from "#lib/reading-goals.js";
+import {
+  normalizeChallengeShortlistOptions,
+  normalizeReadingChallenges,
+  validateChallengeInput,
+  validatePromptTitleInput,
+  type ChallengeShortlistOption,
+  type ReadingChallenge,
+} from "#lib/reading-challenges.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
 import {
   canonicalGenreKey,
   type MutedGenre,
 } from "#lib/muted-genres.js";
+import {
+  canonicalContentWarningKey,
+  normalizeContentWarningMode,
+  type ContentWarningMode,
+  type ContentWarningTerm,
+} from "#lib/content-warnings.js";
 import {
   canonicalSeriesKey,
   type MutedSeries,
@@ -92,6 +106,11 @@ import {
   buildEngineOverviewPath,
   mapOverviewSlicePayload,
 } from "#lib/server/overview.js";
+import {
+  DNF_REASON_PRESETS,
+  normalizeDnfAffectsTaste,
+  normalizeDnfReason,
+} from "#lib/dnf-reasons.js";
 import {
   toPageBook,
   toRecommendationsPage,
@@ -243,6 +262,8 @@ type Overview = {
     followed_authors?: FollowedAuthor[];
     muted_series?: MutedSeries[];
     muted_genres?: MutedGenre[];
+    content_warning_terms?: ContentWarningTerm[];
+    content_warning_mode?: ContentWarningMode;
     external_link_templates?: ExternalLinkTemplate[];
     saved_filter_presets?: SavedFilterPreset[];
     reading_goals?: ReadingGoalsMap;
@@ -728,6 +749,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           books: [],
         },
         sources: [],
+        readingChallenges: [] as ReadingChallenge[],
+        challengeShortlistBooks: [] as ChallengeShortlistOption[],
+        readingChallengesLoaded: false,
         profile: {
           goodreads_url: "",
           goodreads_rss_last_sync_at: "",
@@ -755,6 +779,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           followed_authors: [] as FollowedAuthor[],
           muted_series: [] as MutedSeries[],
           muted_genres: [] as MutedGenre[],
+          content_warning_terms: [] as ContentWarningTerm[],
+          content_warning_mode: "flag" as ContentWarningMode,
           external_link_templates: [] as ExternalLinkTemplate[],
           saved_filter_presets: [] as SavedFilterPreset[],
           reading_goals: {} as ReadingGoalsMap,
@@ -779,6 +805,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     decisionSliceRequest,
     discoverFilteredSliceRequest,
   ]);
+  const readingChallenges: ReadingChallenge[] = [];
+  const challengeShortlistBooks: ChallengeShortlistOption[] = [];
   const backupStatus: BackupStatus | null = rawBackupStatus
     ? {
         ...rawBackupStatus,
@@ -1126,6 +1154,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         label: source.name,
         is_custom: source.is_custom ?? source.kind === "web",
       })),
+    readingChallenges,
+    challengeShortlistBooks,
+    readingChallengesLoaded: false,
     profile: {
       goodreads_url: overview.settings.goodreads_rss_url ?? "",
       goodreads_rss_last_sync_at: overview.settings.goodreads_rss_last_sync_at ?? "",
@@ -1169,6 +1200,15 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
               Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
           )
         : [],
+      content_warning_terms: Array.isArray(overview.settings.content_warning_terms)
+        ? overview.settings.content_warning_terms.filter(
+            (entry): entry is ContentWarningTerm =>
+              Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
+          )
+        : [],
+      content_warning_mode: normalizeContentWarningMode(
+        overview.settings.content_warning_mode,
+      ),
       external_link_templates: normalizeExternalLinkTemplates(
         overview.settings.external_link_templates,
       ),
@@ -2214,6 +2254,30 @@ export const actions: Actions = {
       .safeParse(data.get("status"));
     if (!id.success || !status.success)
       return fail(400, { message: "Invalid recommendation." });
+    const rawDnfReason = data.get("dnf_reason");
+    const trimmedDnfReason =
+      typeof rawDnfReason === "string" ? rawDnfReason.trim().toLowerCase() : "";
+    let dnfReason: (typeof DNF_REASON_PRESETS)[number] | undefined;
+    if (status.data === "dnf" && trimmedDnfReason) {
+      const parsedReason = normalizeDnfReason(trimmedDnfReason);
+      if (!parsedReason) {
+        return fail(400, { message: "Invalid Did not finish reason." });
+      }
+      dnfReason = parsedReason;
+    }
+    const rawAffectsTaste = data.get("affects_taste");
+    let affectsTaste: boolean | undefined;
+    if (
+      status.data === "dnf" &&
+      typeof rawAffectsTaste === "string" &&
+      rawAffectsTaste.trim() !== ""
+    ) {
+      const parsedAffects = normalizeDnfAffectsTaste(rawAffectsTaste.trim().toLowerCase());
+      if (parsedAffects === null) {
+        return fail(400, { message: "Invalid taste signal preference." });
+      }
+      affectsTaste = parsedAffects;
+    }
     const action = {
       saved: "save",
       rejected: "reject",
@@ -2227,10 +2291,17 @@ export const actions: Actions = {
         status?: string;
         shortlist_position?: unknown;
         positions?: unknown;
+        dnf_reason?: unknown;
+        affects_taste?: unknown;
       }>(
         `/api/recommendations/${id.data}/feedback`, {
         method: "POST",
-        body: JSON.stringify({ action, ...(runId ? { run_id: runId } : {}) }),
+        body: JSON.stringify({
+          action,
+          ...(runId ? { run_id: runId } : {}),
+          ...(dnfReason !== undefined ? { dnf_reason: dnfReason } : {}),
+          ...(affectsTaste !== undefined ? { affects_taste: affectsTaste } : {}),
+        }),
       });
       const effectiveStatus =
         typeof result?.status === "string" && result.status
@@ -2240,6 +2311,20 @@ export const actions: Actions = {
         result?.shortlist_position,
       );
       const shortlistPositions = parseShortlistPositions(result?.positions);
+      const hasDnfReasonResult =
+        result !== null &&
+        typeof result === "object" &&
+        "dnf_reason" in result;
+      const hasAffectsTasteResult =
+        result !== null &&
+        typeof result === "object" &&
+        "affects_taste" in result;
+      const effectiveDnfReason = hasDnfReasonResult
+        ? normalizeDnfReason(result.dnf_reason)
+        : undefined;
+      const effectiveAffectsTaste = hasAffectsTasteResult
+        ? normalizeDnfAffectsTaste(result.affects_taste)
+        : undefined;
       const movedToDormantNew =
         status.data === "recommended" && effectiveStatus === "new";
       const messages = {
@@ -2277,6 +2362,10 @@ export const actions: Actions = {
               ...(shortlistPosition !== undefined
                 ? { shortlist_position: shortlistPosition }
                 : {}),
+              ...(hasDnfReasonResult ? { dnf_reason: effectiveDnfReason ?? null } : {}),
+              ...(hasAffectsTasteResult
+                ? { affects_taste: effectiveAffectsTaste ?? null }
+                : {}),
             },
           ],
           ...(shortlistPositions !== undefined ? { shortlistPositions } : {}),
@@ -2311,6 +2400,8 @@ export const actions: Actions = {
           status?: unknown;
           shortlist_position?: unknown;
           positions?: unknown;
+          dnf_reason?: unknown;
+          affects_taste?: unknown;
         }>(
           `/api/recommendations/${decisions[0].id}/undo`,
           {
@@ -2331,6 +2422,10 @@ export const actions: Actions = {
           result?.shortlist_position,
         );
         const shortlistPositions = parseShortlistPositions(result?.positions);
+        const hasUndoDnfReason =
+          result !== null && typeof result === "object" && "dnf_reason" in result;
+        const hasUndoAffectsTaste =
+          result !== null && typeof result === "object" && "affects_taste" in result;
         return {
           message: "Decision undone.",
           delta: {
@@ -2340,6 +2435,12 @@ export const actions: Actions = {
                 status: effectiveStatus,
                 ...(shortlistPosition !== undefined
                   ? { shortlist_position: shortlistPosition }
+                  : {}),
+                ...(hasUndoDnfReason
+                  ? { dnf_reason: normalizeDnfReason(result.dnf_reason) }
+                  : {}),
+                ...(hasUndoAffectsTaste
+                  ? { affects_taste: normalizeDnfAffectsTaste(result.affects_taste) }
                   : {}),
               },
             ],
@@ -2794,6 +2895,135 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  addContentWarning: async ({ request }) => {
+    const data = await request.formData();
+    const term = z
+      .string()
+      .trim()
+      .min(1, "Content warning term is required.")
+      .max(256, "Content warning term is too long.")
+      .safeParse(data.get("term"));
+    if (!term.success) {
+      return fail(400, { message: "Content warning term is required." });
+    }
+    try {
+      const result = await engine<{
+        term?: ContentWarningTerm;
+        added?: boolean;
+        content_warning_terms?: ContentWarningTerm[];
+        content_warning_mode?: ContentWarningMode;
+      }>("/api/settings/content-warnings", {
+        method: "POST",
+        body: JSON.stringify({ term: term.data }),
+      });
+      const terms = Array.isArray(result?.content_warning_terms)
+        ? result.content_warning_terms
+        : [];
+      const mode = normalizeContentWarningMode(result?.content_warning_mode);
+      const entry = result?.term ?? {
+        key: canonicalContentWarningKey(term.data) || term.data.toLowerCase(),
+        name: term.data,
+      };
+      return {
+        message:
+          mode === "hide"
+            ? `Added "${entry.name}". Matching Discover books and digests will be hidden.`
+            : `Added "${entry.name}". Matching books will show a collapsed content note.`,
+        reloadWorkspace: true,
+        delta: {
+          profile: {
+            content_warning_terms: terms,
+            content_warning_mode: mode,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  removeContentWarning: async ({ request }) => {
+    const data = await request.formData();
+    const key = z
+      .string()
+      .trim()
+      .min(1, "Content warning key is required.")
+      .max(256, "Content warning key is too long.")
+      .safeParse(data.get("key"));
+    const fallbackName = z
+      .string()
+      .trim()
+      .max(256)
+      .catch("")
+      .parse(data.get("name"));
+    if (!key.success) {
+      return fail(400, { message: "Content warning key is required." });
+    }
+    try {
+      const result = await engine<{
+        removed?: boolean;
+        removed_term?: ContentWarningTerm | null;
+        content_warning_terms?: ContentWarningTerm[];
+        content_warning_mode?: ContentWarningMode;
+      }>("/api/settings/content-warnings/remove", {
+        method: "POST",
+        body: JSON.stringify({ key: key.data }),
+      });
+      const terms = Array.isArray(result?.content_warning_terms)
+        ? result.content_warning_terms
+        : [];
+      const mode = normalizeContentWarningMode(result?.content_warning_mode);
+      const removedName = result?.removed_term?.name?.trim() || fallbackName;
+      return {
+        message: removedName
+          ? `Removed "${removedName}" from content warnings.`
+          : "Content warning removed.",
+        reloadWorkspace: true,
+        delta: {
+          profile: {
+            content_warning_terms: terms,
+            content_warning_mode: mode,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  setContentWarningMode: async ({ request }) => {
+    const data = await request.formData();
+    const modeParsed = z
+      .enum(["flag", "hide"])
+      .safeParse(String(data.get("mode") ?? "").trim().toLowerCase());
+    if (!modeParsed.success) {
+      return fail(400, { message: "Choose flag or hide mode." });
+    }
+    try {
+      const result = await engine<{
+        mode?: ContentWarningMode;
+        content_warning_mode?: ContentWarningMode;
+      }>("/api/settings/content-warnings/mode", {
+        method: "PUT",
+        body: JSON.stringify({ mode: modeParsed.data }),
+      });
+      const mode = normalizeContentWarningMode(
+        result?.content_warning_mode ?? result?.mode ?? modeParsed.data,
+      );
+      return {
+        message:
+          mode === "hide"
+            ? "Content warnings set to hide matching Discover books and digests."
+            : "Content warnings set to flag matching books with a collapsed badge.",
+        reloadWorkspace: true,
+        delta: {
+          profile: {
+            content_warning_mode: mode,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
   markRead: async ({ request }) => {
     const data = await request.formData();
     const id = idSchema.safeParse(data.get("id"));
@@ -2862,8 +3092,10 @@ export const actions: Actions = {
         created_at?: string;
         review?: string;
         tags?: string[];
+        content_warnings?: string | null;
         already_present?: boolean;
         transitioned_shortlist_ids?: number[];
+        promoted_prompt_count?: number;
         job_id?: string | number | null;
         read_work_identities_job_id?: string | number | null;
         read_metadata_job_id?: string | number | null;
@@ -2897,11 +3129,32 @@ export const actions: Actions = {
         result?.read_work_identities_job_id,
         result?.read_metadata_job_id,
       );
+      const promotedPromptCount =
+        typeof result?.promoted_prompt_count === "number" &&
+        result.promoted_prompt_count > 0
+          ? result.promoted_prompt_count
+          : 0;
+      const refreshedChallenges =
+        promotedPromptCount > 0
+          ? await engine<{ challenges?: unknown; shortlist_books?: unknown }>(
+              "/api/challenges",
+            ).catch(() => null)
+          : null;
       const delta = {
         books: [
           { id: id.data, status: "read" },
           ...siblingIds.map((cid) => ({ id: cid, status: "read" })),
         ],
+        ...(refreshedChallenges
+          ? {
+              readingChallenges: normalizeReadingChallenges(
+                refreshedChallenges.challenges ?? [],
+              ),
+              challengeShortlistBooks: normalizeChallengeShortlistOptions(
+                refreshedChallenges.shortlist_books ?? [],
+              ),
+            }
+          : {}),
         ...(typeof result?.read_id === "number"
           ? {
               read: {
@@ -2932,18 +3185,25 @@ export const actions: Actions = {
                 ...(Array.isArray(result.tags)
                   ? { tags: normalizePersonalTags(result.tags) }
                   : {}),
+                ...(result.content_warnings !== undefined
+                  ? { content_warnings: result.content_warnings }
+                  : {}),
                 already_present: Boolean(result.already_present),
               },
             }
           : {}),
       };
-      const messageText = historical
+      const baseMessageText = historical
         ? rating === undefined
           ? "Added past read to your reading history."
           : `Added past read to your reading history with a ${rating}-star rating.`
         : rating === undefined
           ? "Marked Read and added to your history."
           : `Marked Read and added to your history with a ${rating}-star rating.`;
+      const messageText =
+        promotedPromptCount > 0
+          ? `${baseMessageText} Completed ${promotedPromptCount} linked challenge ${promotedPromptCount === 1 ? "prompt" : "prompts"}.`
+          : baseMessageText;
       return {
         message: messageText,
         delta,
@@ -4804,6 +5064,296 @@ export const actions: Actions = {
         message: errMessage,
         readingGoalFormError: errMessage,
       });
+    }
+  },
+  createReadingChallenge: async ({ request }) => {
+    const data = await request.formData();
+    const check = validateChallengeInput({
+      title: String(data.get("title") ?? ""),
+      year: String(data.get("year") ?? ""),
+      description: String(data.get("description") ?? ""),
+    });
+    if (!check.ok) {
+      return fail(400, { message: check.error, challengeFormError: check.error });
+    }
+    const rawInitialPrompts = String(data.get("prompts") ?? "");
+    const initialPrompts = rawInitialPrompts
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    try {
+      const saved = await engine<{
+        challenge?: { title?: string };
+        challenges?: unknown;
+        shortlist_books?: unknown;
+      }>("/api/challenges", {
+        method: "POST",
+        body: JSON.stringify({
+          title: check.title,
+          year: check.year,
+          description: check.description,
+          ...(initialPrompts.length > 0 ? { prompts: initialPrompts } : {}),
+        }),
+      });
+      return {
+        message: `Created reading challenge "${saved?.challenge?.title ?? check.title}".`,
+        delta: {
+          readingChallenges: normalizeReadingChallenges(saved?.challenges ?? []),
+          challengeShortlistBooks: normalizeChallengeShortlistOptions(
+            saved?.shortlist_books ?? [],
+          ),
+        },
+      };
+    } catch (error) {
+      const errMessage = message(error);
+      return fail(engineStatus(error), {
+        message: errMessage,
+        challengeFormError: errMessage,
+      });
+    }
+  },
+  updateReadingChallenge: async ({ request }) => {
+    const data = await request.formData();
+    const challengeId = idSchema.safeParse(data.get("challenge_id"));
+    if (!challengeId.success) {
+      return fail(400, { message: "Choose a valid reading challenge." });
+    }
+    const payload: Record<string, unknown> = {};
+    if (data.has("title") || data.has("year") || data.has("description")) {
+      const check = validateChallengeInput({
+        title: String(data.get("title") ?? ""),
+        year: data.has("year") ? String(data.get("year") ?? "") : undefined,
+        description: data.has("description")
+          ? String(data.get("description") ?? "")
+          : undefined,
+      });
+      if (!check.ok) {
+        return fail(400, { message: check.error });
+      }
+      payload.title = check.title;
+      if (data.has("year")) payload.year = check.year;
+      if (data.has("description")) payload.description = check.description;
+    }
+    if (data.has("archived")) {
+      const rawArchived = String(data.get("archived") ?? "").trim().toLowerCase();
+      payload.archived = rawArchived === "1" || rawArchived === "true";
+    }
+    try {
+      const saved = await engine<{
+        challenge?: { title?: string; archived?: boolean };
+        challenges?: unknown;
+        shortlist_books?: unknown;
+      }>(`/api/challenges/${challengeId.data}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      const label = saved?.challenge?.title ?? "Reading challenge";
+      const msg =
+        "archived" in payload
+          ? payload.archived
+            ? `Archived "${label}".`
+            : `Restored "${label}".`
+          : `Updated "${label}".`;
+      return {
+        message: msg,
+        delta: {
+          readingChallenges: normalizeReadingChallenges(saved?.challenges ?? []),
+          challengeShortlistBooks: normalizeChallengeShortlistOptions(
+            saved?.shortlist_books ?? [],
+          ),
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  deleteReadingChallenge: async ({ request }) => {
+    const data = await request.formData();
+    const challengeId = idSchema.safeParse(data.get("challenge_id"));
+    if (!challengeId.success) {
+      return fail(400, { message: "Choose a valid reading challenge." });
+    }
+    try {
+      const saved = await engine<{
+        challenges?: unknown;
+        shortlist_books?: unknown;
+      }>(`/api/challenges/${challengeId.data}`, {
+        method: "DELETE",
+      });
+      return {
+        message: "Deleted reading challenge.",
+        delta: {
+          readingChallenges: normalizeReadingChallenges(saved?.challenges ?? []),
+          challengeShortlistBooks: normalizeChallengeShortlistOptions(
+            saved?.shortlist_books ?? [],
+          ),
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  addChallengePrompt: async ({ request }) => {
+    const data = await request.formData();
+    const challengeId = idSchema.safeParse(data.get("challenge_id"));
+    const titleCheck = validatePromptTitleInput(String(data.get("title") ?? ""));
+    if (!challengeId.success) {
+      return fail(400, { message: "Choose a valid reading challenge." });
+    }
+    if (!titleCheck.ok) {
+      return fail(400, { message: titleCheck.error });
+    }
+    try {
+      const saved = await engine<{
+        challenges?: unknown;
+        shortlist_books?: unknown;
+      }>(`/api/challenges/${challengeId.data}/prompts`, {
+        method: "POST",
+        body: JSON.stringify({ title: titleCheck.title }),
+      });
+      return {
+        message: `Added prompt "${titleCheck.title}".`,
+        delta: {
+          readingChallenges: normalizeReadingChallenges(saved?.challenges ?? []),
+          challengeShortlistBooks: normalizeChallengeShortlistOptions(
+            saved?.shortlist_books ?? [],
+          ),
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  updateChallengePrompt: async ({ request }) => {
+    const data = await request.formData();
+    const challengeId = idSchema.safeParse(data.get("challenge_id"));
+    const promptId = idSchema.safeParse(data.get("prompt_id"));
+    if (!challengeId.success || !promptId.success) {
+      return fail(400, { message: "Choose a valid challenge prompt." });
+    }
+    const payload: Record<string, unknown> = {};
+    if (data.has("title")) {
+      const titleCheck = validatePromptTitleInput(String(data.get("title") ?? ""));
+      if (!titleCheck.ok) {
+        return fail(400, { message: titleCheck.error });
+      }
+      payload.title = titleCheck.title;
+    }
+    if (data.has("candidate_id")) {
+      const rawCandidateId = String(data.get("candidate_id") ?? "").trim();
+      if (!rawCandidateId) {
+        payload.candidate_id = null;
+      } else {
+        const parsed = idSchema.safeParse(rawCandidateId);
+        if (!parsed.success) {
+          return fail(400, { message: "Choose a valid shortlisted book." });
+        }
+        payload.candidate_id = parsed.data;
+      }
+    }
+    if (data.has("read_id")) {
+      const rawReadId = String(data.get("read_id") ?? "").trim();
+      if (!rawReadId) {
+        payload.read_id = null;
+      } else {
+        const parsed = idSchema.safeParse(rawReadId);
+        if (!parsed.success) {
+          return fail(400, { message: "Choose a valid read book." });
+        }
+        payload.read_id = parsed.data;
+      }
+    }
+    try {
+      const saved = await engine<{
+        challenges?: unknown;
+        shortlist_books?: unknown;
+      }>(`/api/challenges/${challengeId.data}/prompts/${promptId.data}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      const msg =
+        payload.read_id != null
+          ? "Assigned read book to challenge prompt."
+          : payload.candidate_id != null
+            ? "Planned shortlisted book for challenge prompt."
+            : "read_id" in payload && payload.read_id === null
+              ? "Cleared completed book from prompt."
+              : "candidate_id" in payload && payload.candidate_id === null
+                ? "Cleared planned book from prompt."
+                : "Updated challenge prompt.";
+      return {
+        message: msg,
+        delta: {
+          readingChallenges: normalizeReadingChallenges(saved?.challenges ?? []),
+          challengeShortlistBooks: normalizeChallengeShortlistOptions(
+            saved?.shortlist_books ?? [],
+          ),
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  reorderChallengePrompts: async ({ request }) => {
+    const data = await request.formData();
+    const challengeId = idSchema.safeParse(data.get("challenge_id"));
+    const rawPromptIds = String(data.get("prompt_ids") ?? "").trim();
+    if (!challengeId.success || !rawPromptIds) {
+      return fail(400, { message: "Invalid prompt order." });
+    }
+    const promptIds = rawPromptIds
+      .split(",")
+      .map((part) => Number(part.trim()))
+      .filter((num) => Number.isSafeInteger(num) && num > 0);
+    if (promptIds.length === 0) {
+      return fail(400, { message: "Invalid prompt order." });
+    }
+    try {
+      const saved = await engine<{
+        challenges?: unknown;
+        shortlist_books?: unknown;
+      }>(`/api/challenges/${challengeId.data}/prompts/reorder`, {
+        method: "PUT",
+        body: JSON.stringify({ prompt_ids: promptIds }),
+      });
+      return {
+        message: "Updated prompt order.",
+        delta: {
+          readingChallenges: normalizeReadingChallenges(saved?.challenges ?? []),
+          challengeShortlistBooks: normalizeChallengeShortlistOptions(
+            saved?.shortlist_books ?? [],
+          ),
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  deleteChallengePrompt: async ({ request }) => {
+    const data = await request.formData();
+    const challengeId = idSchema.safeParse(data.get("challenge_id"));
+    const promptId = idSchema.safeParse(data.get("prompt_id"));
+    if (!challengeId.success || !promptId.success) {
+      return fail(400, { message: "Choose a valid challenge prompt." });
+    }
+    try {
+      const saved = await engine<{
+        challenges?: unknown;
+        shortlist_books?: unknown;
+      }>(`/api/challenges/${challengeId.data}/prompts/${promptId.data}`, {
+        method: "DELETE",
+      });
+      return {
+        message: "Removed challenge prompt.",
+        delta: {
+          readingChallenges: normalizeReadingChallenges(saved?.challenges ?? []),
+          challengeShortlistBooks: normalizeChallengeShortlistOptions(
+            saved?.shortlist_books ?? [],
+          ),
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
     }
   },
   testLibrar: async ({ request }) => {

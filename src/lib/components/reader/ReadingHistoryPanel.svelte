@@ -122,7 +122,12 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import { onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, BookOpen, Check, ChevronDown, ChevronUp, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, Sparkles, Star, Tag, Trash, UserCheck, UserPlus, VolumeX, X } from "@lucide/svelte";
+  import { ArrowRight, BookOpen, Check, ChevronDown, ChevronUp, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, Sparkles, Star, Tag, Trash, TriangleAlert, UserCheck, UserPlus, VolumeX, X } from "@lucide/svelte";
+  import {
+    CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
+    MAX_CONTENT_WARNINGS_NOTE_LENGTH,
+    normalizeContentWarningsNote,
+  } from "#lib/content-warnings.js";
   import FormField from "#lib/components/FormField.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import { focusFirstInvalidControl } from "#lib/form-errors.js";
@@ -209,6 +214,12 @@
     formatReadContributors,
     matchesReadingHistorySearch,
   } from "#lib/reading-history-metadata.js";
+  import type {
+    ChallengeShortlistOption,
+    ReadingChallenge,
+  } from "#lib/reading-challenges.js";
+  import AssignToPromptControl from "./AssignToPromptControl.svelte";
+  import ReadingChallengesSection from "./ReadingChallengesSection.svelte";
   import {
     computeReadingHistoryTasteSummary,
     computeYearlyReadingGoalProgress,
@@ -242,7 +253,13 @@
     type FollowedAuthor,
   } from "#lib/muted-authors.js";
   import ExternalLookupControl from "./ExternalLookupControl.svelte";
+  import BookLoanControls from "./BookLoanControls.svelte";
   import RemoveReadModal from "./RemoveReadModal.svelte";
+  import {
+    normalizeBookLoan,
+    type BookLoan,
+    type BookLoanInput,
+  } from "#lib/book-loans.js";
   import {
     getOrCreateReadingHistoryCacheEntry,
     getSharedDateSession,
@@ -265,6 +282,12 @@
     isStartedSeriesItemMuted,
     type MutedSeries,
   } from "#lib/muted-series.js";
+  import CustomListPicker from "./CustomListPicker.svelte";
+  import CustomListsPanel from "./CustomListsPanel.svelte";
+  import {
+    normalizeCustomLists,
+    type CustomListSummary,
+  } from "#lib/custom-lists.js";
   import type {
     BookQuote,
     BookQuoteLocationType,
@@ -299,6 +322,9 @@
     onOpenSeriesInView,
     mutedSeries = [],
     readingGoals = {},
+    readingChallenges = [],
+    challengeShortlistBooks = [],
+    onReadingChallengesUpdated = undefined,
     onOptimisticMuteSeries,
     externalLinkTemplates = [],
     onManageExternalLinks,
@@ -312,6 +338,8 @@
     optimisticUnfollowAuthor = undefined,
     beginScoreMutation,
     onScoreJobQueued,
+    customLists = undefined,
+    onRefreshCustomLists = undefined,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -341,6 +369,12 @@
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
     mutedSeries?: readonly MutedSeries[];
     readingGoals?: ReadingGoalsMap;
+    readingChallenges?: ReadingChallenge[];
+    challengeShortlistBooks?: ChallengeShortlistOption[];
+    onReadingChallengesUpdated?: (payload: {
+      challenges: ReadingChallenge[];
+      shortlistBooks?: ChallengeShortlistOption[];
+    }) => void;
     profileId?: string | null;
     activeView?: string;
     setPending?: SetPendingFn;
@@ -365,7 +399,55 @@
       payload: unknown,
       trackedSeq?: number,
     ) => void;
+    customLists?: readonly CustomListSummary[];
+    onRefreshCustomLists?: () => Promise<void> | void;
   } = $props();
+
+  let localCustomLists = $state<CustomListSummary[]>([]);
+  let localCustomListsLoaded = $state(false);
+  let historyListsPanelOpen = $state(false);
+  let selectedHistoryListId = $state<number | null>(null);
+  let historyListsPanelRef = $state<{
+    reloadDetail: (id?: number | null) => Promise<void>;
+  } | null>(null);
+
+  let effectiveCustomLists = $derived<readonly CustomListSummary[]>(
+    customLists !== undefined ? customLists : localCustomLists,
+  );
+
+  async function refreshHistoryCustomLists() {
+    if (onRefreshCustomLists) {
+      await onRefreshCustomLists();
+    } else {
+      try {
+        const response = await fetch("/api/lists", {
+          headers: { ...profileHeaders },
+        });
+        if (response.ok) {
+          const payload = (await response.json().catch(() => ({}))) as {
+            lists?: unknown;
+          };
+          localCustomLists = normalizeCustomLists(payload.lists);
+          localCustomListsLoaded = true;
+        }
+      } catch {
+        // Non-fatal: inline errors are shown on list actions.
+      }
+    }
+    if (historyListsPanelOpen && historyListsPanelRef) {
+      await historyListsPanelRef.reloadDetail(selectedHistoryListId);
+    }
+  }
+
+  $effect(() => {
+    if (
+      customLists === undefined &&
+      isOpen &&
+      !localCustomListsLoaded
+    ) {
+      void refreshHistoryCustomLists();
+    }
+  });
 
   const initialCache = untrack(() =>
     getOrCreateReadingHistoryCacheEntry(cacheKey),
@@ -437,8 +519,11 @@
   let readingHistoryTagFilter = $state("all");
   let readingHistoryOwnedOnly = $state(false);
   let readingHistoryFormatFilter = $state<BookFormatFilter>("");
+  let readingHistoryOnLoanOnly = $state(false);
   let pendingReadMetadataIds = $state<Set<number>>(new Set());
   let readMetadataErrors = $state<Record<number, string>>({});
+  let pendingReadLoanIds = $state<Set<number>>(new Set());
+  let readLoanErrors = $state<Record<number, string>>({});
   let readingHistorySort = $state<ReadingHistorySort>("recent");
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
@@ -2031,6 +2116,133 @@
     }
   }
 
+  async function persistReadLoan(
+    item: ReadingHistoryItem,
+    input: BookLoanInput,
+  ): Promise<boolean> {
+    if (pendingReadLoanIds.has(item.id)) return false;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const nextPending = new Set(pendingReadLoanIds);
+    nextPending.add(item.id);
+    pendingReadLoanIds = nextPending;
+    if (item.id in readLoanErrors) {
+      const nextErrors = { ...readLoanErrors };
+      delete nextErrors[item.id];
+      readLoanErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}/loan`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify(input),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        active_loan?: BookLoan | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Book loan could not be saved."),
+        );
+      }
+      const persistedLoan = normalizeBookLoan(payload.active_loan);
+      markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
+        active_loan: persistedLoan,
+      });
+      announceActionSuccess(
+        input.direction === "borrowed"
+          ? `Recorded borrowed copy of ${item.title} from ${input.counterparty}.`
+          : `Recorded ${item.title} as lent to ${input.counterparty}.`,
+      );
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Book loan could not be saved.",
+      );
+      readLoanErrors = { ...readLoanErrors, [item.id]: errorMessage };
+      announceActionError(errorMessage);
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingReadLoanIds);
+        remaining.delete(item.id);
+        pendingReadLoanIds = remaining;
+      }
+    }
+  }
+
+  async function returnReadLoan(item: ReadingHistoryItem): Promise<boolean> {
+    if (pendingReadLoanIds.has(item.id)) return false;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const nextPending = new Set(pendingReadLoanIds);
+    nextPending.add(item.id);
+    pendingReadLoanIds = nextPending;
+    if (item.id in readLoanErrors) {
+      const nextErrors = { ...readLoanErrors };
+      delete nextErrors[item.id];
+      readLoanErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(
+        `/api/reading-history/${item.id}/loan/return`,
+        {
+          method: "POST",
+          headers: {
+            ...profileHeaders,
+          },
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Book loan could not be marked returned.",
+          ),
+        );
+      }
+      markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
+        active_loan: null,
+      });
+      announceActionSuccess(`Marked ${item.title} as returned.`);
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Book loan could not be marked returned.",
+      );
+      readLoanErrors = { ...readLoanErrors, [item.id]: errorMessage };
+      announceActionError(errorMessage);
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingReadLoanIds);
+        remaining.delete(item.id);
+        pendingReadLoanIds = remaining;
+      }
+    }
+  }
+
   async function submitReadTagAdd(item: ReadingHistoryItem) {
     const generation = readingHistoryGeneration;
     const requestCacheKey = activeCacheKey;
@@ -2734,6 +2946,7 @@
         (!readingHistoryOwnedOnly || Boolean(item.owned)) &&
         (!readingHistoryFormatFilter ||
           normalizeBookFormat(item.book_format) === readingHistoryFormatFilter) &&
+        (!readingHistoryOnLoanOnly || Boolean(item.active_loan)) &&
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter) &&
         (activeReadingHistoryTagFilter === "all" ||
@@ -3221,6 +3434,7 @@
           readingHistoryExclusionFilter !== "all" ||
           readingHistoryOwnedOnly ||
           Boolean(readingHistoryFormatFilter) ||
+          readingHistoryOnLoanOnly ||
           activeReadingHistorySourceFilter !== "all" ||
           activeReadingHistoryTagFilter !== "all",
       ),
@@ -3494,6 +3708,109 @@
     }
   }
 
+  let readContentWarningsDrafts = $state<Record<number, string>>({});
+  let readContentWarningsErrors = $state<Record<number, string>>({});
+  let pendingReadContentWarningsIds = $state<Set<number>>(new Set());
+
+  async function saveReadHistoryContentWarnings(
+    item: ReadingHistoryItem,
+    explicitValue?: string,
+  ) {
+    if (pendingReadContentWarningsIds.has(item.id)) return;
+    const savedValue = normalizeContentWarningsNote(item.content_warnings);
+    const rawValue =
+      explicitValue !== undefined
+        ? explicitValue
+        : Object.prototype.hasOwnProperty.call(readContentWarningsDrafts, item.id)
+          ? readContentWarningsDrafts[item.id]
+          : (savedValue ?? "");
+    const trimmed = rawValue.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+    if (trimmed.length > MAX_CONTENT_WARNINGS_NOTE_LENGTH) {
+      readContentWarningsErrors = {
+        ...readContentWarningsErrors,
+        [item.id]: CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
+      };
+      return;
+    }
+    const normalized = trimmed || null;
+    if (normalized === savedValue) {
+      const nextDrafts = { ...readContentWarningsDrafts };
+      delete nextDrafts[item.id];
+      readContentWarningsDrafts = nextDrafts;
+      return;
+    }
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const nextPending = new Set(pendingReadContentWarningsIds);
+    nextPending.add(item.id);
+    pendingReadContentWarningsIds = nextPending;
+    if (Object.prototype.hasOwnProperty.call(readContentWarningsErrors, item.id)) {
+      const nextErrors = { ...readContentWarningsErrors };
+      delete nextErrors[item.id];
+      readContentWarningsErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({ content_warnings: normalized }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        item?: { content_warnings?: string | null };
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Content warning note could not be saved.",
+          ),
+        );
+      }
+      const persisted = normalizeContentWarningsNote(
+        payload.item && payload.item.content_warnings !== undefined
+          ? payload.item.content_warnings
+          : normalized,
+      );
+      markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
+        content_warnings: persisted,
+      });
+      const nextDrafts = { ...readContentWarningsDrafts };
+      delete nextDrafts[item.id];
+      readContentWarningsDrafts = nextDrafts;
+      announceActionSuccess(
+        persisted
+          ? `Saved content warning note for ${item.title}.`
+          : `Cleared content warning note for ${item.title}.`,
+      );
+    } catch (error) {
+      if (isStale()) return;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Content warning note could not be saved.",
+      );
+      readContentWarningsErrors = {
+        ...readContentWarningsErrors,
+        [item.id]: errorMessage,
+      };
+      announceActionError(errorMessage);
+    } finally {
+      if (!isStale()) {
+        const finished = new Set(pendingReadContentWarningsIds);
+        finished.delete(item.id);
+        pendingReadContentWarningsIds = finished;
+      }
+    }
+  }
+
   async function saveReadHistoryReview(
     item: ReadingHistoryItem,
     explicitReview?: string,
@@ -3709,6 +4026,7 @@
       readingHistoryTagFilter = "all";
       readingHistoryOwnedOnly = false;
       readingHistoryFormatFilter = "";
+      readingHistoryOnLoanOnly = false;
       pendingReadMetadataIds = new Set();
       readMetadataErrors = {};
       openBookQuotesIds = new Set();
@@ -3727,6 +4045,8 @@
       quotesSearchResults = [];
       quotesSearchTotal = 0;
       quotesSearchError = "";
+      pendingReadLoanIds = new Set();
+      readLoanErrors = {};
       expandedReadingDetails = [];
       unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
         nextCacheKey,
@@ -4042,6 +4362,17 @@
             </div>
           </div>
         {/if}
+        <ReadingChallengesSection
+          challenges={readingChallenges}
+          shortlistBooks={challengeShortlistBooks}
+          readBooks={readingHistory}
+          defaultYear={activeGoalYear}
+          {profileId}
+          {activeView}
+          onChallengesUpdated={onReadingChallengesUpdated}
+          onSuccess={announceActionSuccess}
+          onError={announceActionError}
+        />
         {#if tasteSummaryOpen}
           <div
             id="reading-history-taste-summary-body"
@@ -4609,7 +4940,43 @@
         <Quote size={14} aria-hidden="true" />
         <span>Search quotes</span>
       </button>
-      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter}
+      <button
+        type="button"
+        data-reading-history-lists-toggle
+        aria-pressed={historyListsPanelOpen}
+        class={`btn btn-sm btn-reflow min-h-10 border ${
+          historyListsPanelOpen
+            ? "border-primary-500/60 preset-tonal-primary"
+            : "border-surface-400-600/40 preset-tonal-surface"
+        }`}
+        onclick={() => {
+          historyListsPanelOpen = !historyListsPanelOpen;
+          if (historyListsPanelOpen) {
+            void refreshHistoryCustomLists();
+          }
+        }}
+      >
+        {effectiveCustomLists.length > 0
+          ? `Lists (${effectiveCustomLists.length})`
+          : "Lists"}
+      </button>
+      <button
+        type="button"
+        data-reading-history-on-loan-only
+        aria-pressed={readingHistoryOnLoanOnly}
+        class={`btn btn-sm btn-reflow min-h-10 border ${
+          readingHistoryOnLoanOnly
+            ? "border-warning-500/60 preset-tonal-warning"
+            : "border-surface-400-600/40 preset-tonal-surface"
+        }`}
+        onclick={() => {
+          readingHistoryOnLoanOnly = !readingHistoryOnLoanOnly;
+          immediate = false;
+        }}
+      >
+        On loan / Due soon
+      </button>
+      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly}
         <button
           type="button"
           data-clear-reading-history-owned-format
@@ -4617,10 +4984,11 @@
           onclick={() => {
             readingHistoryOwnedOnly = false;
             readingHistoryFormatFilter = "";
+            readingHistoryOnLoanOnly = false;
             immediate = false;
           }}
         >
-          Clear owned/format filter
+          Clear library filters
         </button>
       {/if}
     </div>
@@ -4743,6 +5111,17 @@
           {/if}
         </div>
       </section>
+    {/if}
+    {#if historyListsPanelOpen}
+      <CustomListsPanel
+        bind:this={historyListsPanelRef}
+        lists={effectiveCustomLists}
+        selectedListId={selectedHistoryListId}
+        {profileHeaders}
+        onSelectList={(id) => (selectedHistoryListId = id)}
+        onListsChanged={refreshHistoryCustomLists}
+        onClose={() => (historyListsPanelOpen = false)}
+      />
     {/if}
   {/if}
   {#if readingHistoryScoreState === "loading"}
@@ -4993,6 +5372,10 @@
         {@const reviewDraft = readReviewDrafts[item.id] ?? savedReview}
         {@const reviewPending = pendingReadReviewIds.has(item.id)}
         {@const reviewUnchanged = normalizeReadReview(reviewDraft) === savedReview}
+        {@const savedReadCwNote = normalizeContentWarningsNote(item.content_warnings) ?? ""}
+        {@const readCwDraft = Object.prototype.hasOwnProperty.call(readContentWarningsDrafts, item.id) ? readContentWarningsDrafts[item.id] : savedReadCwNote}
+        {@const readCwPending = pendingReadContentWarningsIds.has(item.id)}
+        {@const readCwUnchanged = (normalizeContentWarningsNote(readCwDraft) ?? "") === savedReadCwNote}
         {@const excluded = Boolean(item.exclude_from_recommendations)}
         {@const excludePending = pendingExclusionIds.has(item.id)}
         {@const readTags = item.tags ?? []}
@@ -5170,6 +5553,17 @@
               onchange={(nextRating, trigger, clearedViaButton) =>
                 void ratingSession.controller.update(item, nextRating, "history", trigger, clearedViaButton)}
             />
+            <CustomListPicker
+              target={{ kind: "read", id: item.id, title: item.title }}
+              lists={effectiveCustomLists}
+              {profileHeaders}
+              onListsChanged={refreshHistoryCustomLists}
+              onOpenList={(id) => {
+                selectedHistoryListId = id;
+                historyListsPanelOpen = true;
+                void refreshHistoryCustomLists();
+              }}
+            />
             <div class="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -5207,6 +5601,17 @@
                   <option value={opt.value}>{opt.label}</option>
                 {/each}
               </select>
+              <BookLoanControls
+                itemId={item.id}
+                scope="history"
+                bookTitle={item.title}
+                owned={readOwned}
+                activeLoan={item.active_loan ?? null}
+                pending={pendingReadLoanIds.has(item.id)}
+                error={readLoanErrors[item.id] ?? ""}
+                onSave={(input) => persistReadLoan(item, input)}
+                onReturn={() => returnReadLoan(item)}
+              />
             </div>
             {#if readMetaError}
               <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{readMetaError}</p>
@@ -6076,25 +6481,39 @@
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
               </p>
             {/if}
-            {#if onFindSimilar || onRequestRemoveRead}
+            {#if onFindSimilar || onRequestRemoveRead || readingChallenges.length > 0}
               <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                {#if onFindSimilar}
-                  <button
-                    type="button"
-                    data-find-similar-read={item.id}
-                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
-                    aria-label={`Find similar books to ${item.title} by ${contributors}`}
-                    onclick={() =>
-                      onFindSimilar({
-                        id: item.id,
-                        title: item.title,
-                        author: item.author,
-                      })}
-                  >
-                    <Sparkles size={14} aria-hidden="true" />
-                    <span>Find similar</span>
-                  </button>
-                {/if}
+                <div class="flex flex-wrap items-center gap-2">
+                  {#if onFindSimilar}
+                    <button
+                      type="button"
+                      data-find-similar-read={item.id}
+                      class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
+                      aria-label={`Find similar books to ${item.title} by ${contributors}`}
+                      onclick={() =>
+                        onFindSimilar({
+                          id: item.id,
+                          title: item.title,
+                          author: item.author,
+                        })}
+                    >
+                      <Sparkles size={14} aria-hidden="true" />
+                      <span>Find similar</span>
+                    </button>
+                  {/if}
+                  <AssignToPromptControl
+                    mode="read"
+                    bookId={item.id}
+                    bookTitle={item.title}
+                    challenges={readingChallenges}
+                    {profileId}
+                    {activeView}
+                    compact
+                    onChallengesUpdated={onReadingChallengesUpdated}
+                    onSuccess={announceActionSuccess}
+                    onError={announceActionError}
+                  />
+                </div>
                 {#if onRequestRemoveRead}
                   <button
                     type="button"
@@ -6121,6 +6540,28 @@
               </div>
             {/if}
           </div>
+          {#if normalizeContentWarningsNote(item.content_warnings)}
+            {@const savedReadCw = normalizeContentWarningsNote(item.content_warnings)}
+            <details
+              data-read-content-warning-badge={item.id}
+              class="group/rcw mt-2 rounded-lg border border-warning-500/40 bg-warning-500/10 px-3 py-1.5 text-xs text-surface-900-100"
+            >
+              <summary
+                class="focus-ring flex min-h-8 cursor-pointer list-none items-center gap-2 font-medium text-warning-800-200 [&::-webkit-details-marker]:hidden"
+              >
+                <TriangleAlert size={14} class="shrink-0" aria-hidden="true" />
+                <span>Content note</span>
+                <ChevronDown
+                  size={14}
+                  class="ml-auto shrink-0 transition group-open/rcw:rotate-180"
+                  aria-hidden="true"
+                />
+              </summary>
+              <p class="mt-2 whitespace-pre-wrap border-t border-warning-500/25 pt-2 text-reflow text-xs leading-5 text-surface-900-100">
+                {savedReadCw}
+              </p>
+            </details>
+          {/if}
           <details
             class="group/details mt-3 border-t border-surface-300-700/40 pt-2"
             open={expandedReadingDetails.includes(item.id)}
@@ -6229,6 +6670,77 @@
                   >Clear</button>
                 </div>
               </form>
+              <form
+                novalidate
+                data-read-content-warnings-field={item.id}
+                class="mt-3 border-t border-surface-300-700/40 pt-3"
+                onsubmit={(event) => {
+                  event.preventDefault();
+                  void saveReadHistoryContentWarnings(item);
+                }}
+              >
+                <FormField
+                  id={`read-content-warnings-${item.id}`}
+                  label="Content warning note"
+                  class="grid gap-2"
+                  labelClass="text-xs font-semibold text-surface-950-50"
+                  error={readContentWarningsErrors[item.id]}
+                  errorRole="alert"
+                  errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                >
+                  {#snippet children(field)}
+                    <textarea
+                      {...field}
+                      rows="2"
+                      maxlength={MAX_CONTENT_WARNINGS_NOTE_LENGTH}
+                      placeholder="Add sensitive themes to remember for rereads or backups…"
+                      value={readCwDraft}
+                      readonly={readCwPending}
+                      aria-busy={readCwPending}
+                      oninput={(event) => {
+                        if (readCwPending) return;
+                        readContentWarningsDrafts = {
+                          ...readContentWarningsDrafts,
+                          [item.id]: (event.currentTarget as HTMLTextAreaElement).value,
+                        };
+                        if (Object.prototype.hasOwnProperty.call(readContentWarningsErrors, item.id)) {
+                          const nextErrors = { ...readContentWarningsErrors };
+                          delete nextErrors[item.id];
+                          readContentWarningsErrors = nextErrors;
+                        }
+                      }}
+                      class="textarea w-full resize-y rounded-lg px-2.5 py-2 text-xs leading-5 preset-tonal-surface"
+                    ></textarea>
+                  {/snippet}
+                </FormField>
+                <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="submit"
+                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-warning"
+                    aria-label={`Save content warning note for ${item.title}`}
+                    data-save-read-content-warnings={item.id}
+                    disabled={readCwUnchanged && !readCwPending}
+                    aria-disabled={readCwPending}
+                    aria-busy={readCwPending}
+                  >Save content note</button>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                    aria-label={`Clear content warning note for ${item.title}`}
+                    data-clear-read-content-warnings={item.id}
+                    disabled={!savedReadCwNote && !readCwDraft && !readCwPending}
+                    aria-disabled={readCwPending}
+                    aria-busy={readCwPending}
+                    onclick={(event) => {
+                      if (readCwPending) {
+                        event.preventDefault();
+                        return;
+                      }
+                      void saveReadHistoryContentWarnings(item, "");
+                    }}
+                  >Clear</button>
+                </div>
+              </form>
               <div class="mt-3 border-t border-surface-300-700/40 pt-3 text-xs leading-5">
                 {#if item.algorithm_score !== null}
                   <p class="font-semibold text-surface-950-50">Current profile score: {item.algorithm_score.toFixed(1)} / 100</p>
@@ -6258,11 +6770,24 @@
       <div class="mt-5 flex justify-center"><button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => { immediate = true; visibleCount += 30; }}><ArrowRight size={14} /> Load more books</button></div>
     {/if}
   {:else}
+    <div class="card mb-5 min-w-0 preset-tonal-surface p-4 sm:p-5">
+      <ReadingChallengesSection
+        challenges={readingChallenges}
+        shortlistBooks={challengeShortlistBooks}
+        readBooks={readingHistory}
+        defaultYear={activeGoalYear}
+        {profileId}
+        {activeView}
+        onChallengesUpdated={onReadingChallengesUpdated}
+        onSuccess={announceActionSuccess}
+        onError={announceActionError}
+      />
+    </div>
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || Boolean(readingHistoryFormatFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || Boolean(readingHistoryFormatFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, format, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, format, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
         {#if hasActiveTasteFilters}
           <button
             type="button"

@@ -167,6 +167,11 @@ SHORTLIST_POSITION_MIGRATION_VERSION = 55
 FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION = 56
 OWNED_FORMAT_MIGRATION_VERSION = 57
 BOOK_QUOTES_MIGRATION_VERSION = 58
+DNF_REASON_MIGRATION_VERSION = 59
+READING_CHALLENGES_MIGRATION_VERSION = 60
+CUSTOM_LISTS_MIGRATION_VERSION = 61
+BOOK_LOANS_MIGRATION_VERSION = 62
+CONTENT_WARNINGS_MIGRATION_VERSION = 63
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2526,6 +2531,122 @@ MIGRATIONS = [
         );
         CREATE INDEX IF NOT EXISTS idx_book_quotes_read_id_created_at
             ON book_quotes(read_id, created_at DESC);
+        """,
+    ),
+    (
+        DNF_REASON_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidates ADD COLUMN dnf_reason TEXT;
+        ALTER TABLE candidates ADD COLUMN affects_taste INTEGER;
+        ALTER TABLE feedback ADD COLUMN dnf_reason TEXT;
+        ALTER TABLE feedback ADD COLUMN affects_taste INTEGER;
+        """,
+    ),
+    (
+        READING_CHALLENGES_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS reading_challenges (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            year TEXT,
+            description TEXT NOT NULL DEFAULT '',
+            archived INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS reading_challenge_prompts (
+            id INTEGER PRIMARY KEY,
+            challenge_id INTEGER NOT NULL REFERENCES reading_challenges(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_reading_challenge_prompts_challenge_pos
+            ON reading_challenge_prompts(challenge_id, position, id);
+        CREATE INDEX IF NOT EXISTS idx_reading_challenge_prompts_candidate
+            ON reading_challenge_prompts(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_reading_challenge_prompts_read
+            ON reading_challenge_prompts(read_id);
+        """,
+    ),
+    (
+        CUSTOM_LISTS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS custom_lists (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+            description TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS custom_list_items (
+            id INTEGER PRIMARY KEY,
+            list_id INTEGER NOT NULL REFERENCES custom_lists(id) ON DELETE CASCADE,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE CASCADE,
+            read_id INTEGER REFERENCES reads(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK(position >= 1),
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CHECK(
+                (candidate_id IS NOT NULL AND read_id IS NULL)
+                OR (candidate_id IS NULL AND read_id IS NOT NULL)
+            )
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_list_items_list_candidate
+            ON custom_list_items(list_id, candidate_id)
+            WHERE candidate_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_list_items_list_read
+            ON custom_list_items(list_id, read_id)
+            WHERE read_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_custom_list_items_list_position
+            ON custom_list_items(list_id, position ASC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_custom_list_items_candidate_id
+            ON custom_list_items(candidate_id)
+            WHERE candidate_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_custom_list_items_read_id
+            ON custom_list_items(read_id)
+            WHERE read_id IS NOT NULL;
+        """,
+    ),
+    (
+        BOOK_LOANS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS book_loans (
+            id INTEGER PRIMARY KEY,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            direction TEXT NOT NULL CHECK(direction IN ('lent', 'borrowed')),
+            counterparty TEXT NOT NULL,
+            loaned_at TEXT NOT NULL,
+            due_at TEXT,
+            returned_at TEXT,
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_book_loans_candidate_id
+            ON book_loans(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_book_loans_read_id
+            ON book_loans(read_id);
+        CREATE INDEX IF NOT EXISTS idx_book_loans_returned_at
+            ON book_loans(returned_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_loans_active_candidate
+            ON book_loans(candidate_id)
+            WHERE returned_at IS NULL AND candidate_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_loans_active_read
+            ON book_loans(read_id)
+            WHERE returned_at IS NULL AND read_id IS NOT NULL;
+        """,
+    ),
+    (
+        CONTENT_WARNINGS_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidates ADD COLUMN content_warnings TEXT;
+        ALTER TABLE reads ADD COLUMN content_warnings TEXT;
         """,
     ),
 ]
@@ -6688,6 +6809,344 @@ def unmute_genre(
         return _apply(con)
 
 
+CONTENT_WARNING_TERMS_SETTING_KEY = "content_warning_terms"
+CONTENT_WARNING_MODE_SETTING_KEY = "content_warning_mode"
+CONTENT_WARNING_MODES = frozenset({"flag", "hide"})
+DEFAULT_CONTENT_WARNING_MODE = "flag"
+_CONTENT_WARNING_WORD_CHAR_RE = re.compile(r"\w", re.UNICODE)
+
+
+def canonical_content_warning_key(value: object) -> str:
+    """Return an NFKC-normalized, whitespace-collapsed, casefolded content warning key."""
+
+    raw = unicodedata.normalize("NFKC", str(value or ""))
+    cleaned = " ".join(raw.split()).strip(" \t\r\n,;|\u200b")
+    return cleaned.casefold()
+
+
+def normalize_content_warning_entry(
+    name: object,
+    key: object = None,
+) -> dict[str, str] | None:
+    """Normalize a personal content warning term into a canonical {key, name} entry."""
+
+    raw_name = " ".join(unicodedata.normalize("NFKC", str(name or "")).split()).strip(
+        " \t\r\n,;|\u200b"
+    )
+    raw_key = " ".join(unicodedata.normalize("NFKC", str(key or "")).split()).strip(
+        " \t\r\n,;|\u200b"
+    )
+    term_key = canonical_content_warning_key(raw_key or raw_name)
+    if not term_key:
+        term_key = canonical_content_warning_key(raw_name)
+    if not term_key:
+        return None
+    display_name = raw_name or raw_key or term_key
+    return {"key": term_key, "name": display_name}
+
+
+def parse_content_warning_terms(raw: object) -> list[dict[str, str]]:
+    """Parse stored content_warning_terms JSON into a deduplicated list of {key, name} dicts."""
+
+    if raw is None or raw == "":
+        return []
+    parsed: object = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return []
+    if not isinstance(parsed, list):
+        return []
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in parsed:
+        if isinstance(item, Mapping):
+            entry = normalize_content_warning_entry(item.get("name"), item.get("key"))
+        elif isinstance(item, str):
+            entry = normalize_content_warning_entry(item)
+        else:
+            entry = None
+        if not entry or entry["key"] in seen:
+            continue
+        seen.add(entry["key"])
+        result.append(entry)
+    return result
+
+
+def content_warning_terms_list(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> list[dict[str, str]]:
+    """Return the profile's personal content warning terms from the settings table."""
+
+    if private is not None:
+        raw = private.get(CONTENT_WARNING_TERMS_SETTING_KEY, "")
+    else:
+        try:
+            if connection is not None:
+                found = connection.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (CONTENT_WARNING_TERMS_SETTING_KEY,),
+                ).fetchone()
+                raw = (
+                    found["value"]
+                    if isinstance(found, Mapping)
+                    else (found[0] if found else "")
+                )
+            else:
+                found = row(
+                    "SELECT value FROM settings WHERE key=?",
+                    (CONTENT_WARNING_TERMS_SETTING_KEY,),
+                )
+                raw = found["value"] if found else ""
+        except sqlite3.OperationalError:
+            return []
+    return parse_content_warning_terms(raw)
+
+
+def normalize_content_warning_mode(raw: object) -> str:
+    """Return a valid content warning mode ('flag' or 'hide'), defaulting to 'flag'."""
+
+    cleaned = str(raw or "").strip().casefold()
+    if cleaned in CONTENT_WARNING_MODES:
+        return cleaned
+    return DEFAULT_CONTENT_WARNING_MODE
+
+
+def content_warning_mode(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> str:
+    """Return the profile's content warning mode ('flag' or 'hide')."""
+
+    if private is not None:
+        raw = private.get(CONTENT_WARNING_MODE_SETTING_KEY, "")
+    else:
+        try:
+            if connection is not None:
+                found = connection.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (CONTENT_WARNING_MODE_SETTING_KEY,),
+                ).fetchone()
+                raw = (
+                    found["value"]
+                    if isinstance(found, Mapping)
+                    else (found[0] if found else "")
+                )
+            else:
+                found = row(
+                    "SELECT value FROM settings WHERE key=?",
+                    (CONTENT_WARNING_MODE_SETTING_KEY,),
+                )
+                raw = found["value"] if found else ""
+        except sqlite3.OperationalError:
+            return DEFAULT_CONTENT_WARNING_MODE
+    return normalize_content_warning_mode(raw)
+
+
+def add_content_warning_term(
+    term: str,
+    *,
+    key: str | None = None,
+    connection=None,
+) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+    """Append a normalized {key, name} entry to settings.content_warning_terms atomically."""
+
+    entry = normalize_content_warning_entry(term, key=key)
+    if entry is None:
+        raise ValueError("Content warning term is required.")
+
+    def _apply(con) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+        current = content_warning_terms_list(connection=con)
+        for existing in current:
+            if existing["key"] == entry["key"]:
+                return existing, current, False
+        updated = [*current, entry]
+        upsert_setting(
+            CONTENT_WARNING_TERMS_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def remove_content_warning_term(
+    key: str,
+    *,
+    connection=None,
+) -> tuple[dict[str, str] | None, list[dict[str, str]], bool]:
+    """Remove a content warning term by key (or term text) from settings.content_warning_terms."""
+
+    raw_key = str(key or "").strip()
+    if not raw_key:
+        raise ValueError("Content warning key is required.")
+    target_keys = {raw_key.casefold()}
+    canonical = canonical_content_warning_key(raw_key)
+    if canonical:
+        target_keys.add(canonical)
+
+    def _apply(con) -> tuple[dict[str, str] | None, list[dict[str, str]], bool]:
+        current = content_warning_terms_list(connection=con)
+        removed_entry: dict[str, str] | None = None
+        updated: list[dict[str, str]] = []
+        for item in current:
+            if removed_entry is None and item["key"] in target_keys:
+                removed_entry = item
+                continue
+            updated.append(item)
+        if removed_entry is None:
+            return None, current, False
+        upsert_setting(
+            CONTENT_WARNING_TERMS_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return removed_entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def set_content_warning_mode(
+    mode: str,
+    *,
+    connection=None,
+) -> str:
+    """Persist the profile's content warning mode ('flag' or 'hide')."""
+
+    cleaned = str(mode or "").strip().casefold()
+    if cleaned not in CONTENT_WARNING_MODES:
+        raise ValueError("Content warning mode must be 'flag' or 'hide'.")
+
+    def _apply(con) -> str:
+        upsert_setting(
+            CONTENT_WARNING_MODE_SETTING_KEY,
+            cleaned,
+            connection=con,
+        )
+        return cleaned
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_content_warning_pattern(canonical_term: str) -> re.Pattern[str] | None:
+    """Compile a case-insensitive word-boundary regex for a canonical warning term."""
+
+    tokens = [part for part in canonical_term.split() if part]
+    if not tokens:
+        return None
+    body = r"\s+".join(re.escape(part) for part in tokens)
+    prefix = r"(?<!\w)" if _CONTENT_WARNING_WORD_CHAR_RE.match(tokens[0][0]) else ""
+    suffix = r"(?!\w)" if _CONTENT_WARNING_WORD_CHAR_RE.match(tokens[-1][-1]) else ""
+    return re.compile(f"{prefix}{body}{suffix}", re.IGNORECASE | re.UNICODE)
+
+
+def _normalize_content_warning_haystack(text: object) -> str:
+    raw = unicodedata.normalize("NFKC", str(text or ""))
+    return " ".join(raw.split()).casefold()
+
+
+def matched_content_warnings(
+    item: Mapping[str, object],
+    terms: Collection[Mapping[str, str] | str],
+) -> list[str]:
+    """Return display names of personal content warning terms matching the book."""
+
+    if not terms:
+        return []
+    normalized_terms: list[tuple[str, str]] = []
+    seen_keys: set[str] = set()
+    for term in terms:
+        if isinstance(term, Mapping):
+            entry = normalize_content_warning_entry(term.get("name"), term.get("key"))
+        else:
+            entry = normalize_content_warning_entry(term)
+        if not entry or entry["key"] in seen_keys:
+            continue
+        seen_keys.add(entry["key"])
+        normalized_terms.append((entry["key"], entry["name"]))
+    if not normalized_terms:
+        return []
+
+    haystack_parts: list[str] = []
+    description = item.get("description")
+    if description:
+        normalized_desc = _normalize_content_warning_haystack(description)
+        if normalized_desc:
+            haystack_parts.append(normalized_desc)
+
+    raw_subjects: object = item.get("_raw_genres")
+    if raw_subjects is None:
+        raw_subjects = item.get("genres")
+    if raw_subjects is None:
+        raw_subjects = item.get("subjects")
+    if raw_subjects is not None and raw_subjects != "":
+        for subject in normalize_subjects(raw_subjects, limit=None):
+            normalized_subject = _normalize_content_warning_haystack(subject)
+            if normalized_subject:
+                haystack_parts.append(normalized_subject)
+
+    note = item.get("content_warnings")
+    if note:
+        normalized_note = _normalize_content_warning_haystack(note)
+        if normalized_note:
+            haystack_parts.append(normalized_note)
+
+    if not haystack_parts:
+        return []
+
+    matches: list[str] = []
+    for term_key, display_name in normalized_terms:
+        pattern = _compile_content_warning_pattern(term_key)
+        if pattern is None:
+            continue
+        if any(pattern.search(part) for part in haystack_parts):
+            matches.append(display_name)
+    return matches
+
+
+def normalize_content_warnings_note(value: object) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).replace("\r\n", "\n").replace("\r", "\n").strip()
+    return cleaned or None
+
+
+def merge_content_warnings_notes(*notes: object) -> str | None:
+    """Combine distinct content warning notes in order, deduplicating identical entries."""
+
+    merged_lines: list[str] = []
+    seen_keys: set[str] = set()
+    for note in notes:
+        normalized = normalize_content_warnings_note(note)
+        if not normalized:
+            continue
+        for raw_line in normalized.split("\n"):
+            line = raw_line.strip()
+            if not line:
+                continue
+            dedupe_key = " ".join(unicodedata.normalize("NFKC", line).split()).casefold()
+            if dedupe_key in seen_keys:
+                continue
+            seen_keys.add(dedupe_key)
+            merged_lines.append(line)
+    if not merged_lines:
+        return None
+    return "\n".join(merged_lines)
+
+
 EXTERNAL_LINK_TEMPLATES_SETTING_KEY = "external_link_templates"
 MAX_EXTERNAL_LINK_TEMPLATES = 8
 MAX_EXTERNAL_LINK_LABEL_LENGTH = 60
@@ -7041,6 +7500,8 @@ VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = (
     "followed_authors",
 )
 VALID_FILTER_PRESET_RELEASE_STATUSES = ("all", "published", "upcoming")
+VALID_FILTER_PRESET_BOOK_FORMATS = ("", "print", "ebook", "audiobook")
+VALID_FILTER_PRESET_SEARCH_MODES = ("literal", "semantic")
 VALID_FILTER_PRESET_DISCOVER_SORTS = ("score", "release_asc")
 VALID_FILTER_PRESET_SHORTLIST_SORTS = (
     "score",
@@ -7232,6 +7693,46 @@ def validate_saved_filter_preset(
         else ""
     )
 
+    owned_only_raw = filters_map.get("owned_only")
+    if view == "saved":
+        if owned_only_raw is None:
+            owned_only = False
+        elif isinstance(owned_only_raw, bool):
+            owned_only = owned_only_raw
+        else:
+            raise ValueError("Owned filter must be a boolean.")
+    else:
+        owned_only = False
+
+    book_format_raw = filters_map.get("book_format")
+    if view == "saved":
+        if book_format_raw is None:
+            book_format = ""
+        elif isinstance(book_format_raw, str):
+            book_format = book_format_raw.strip().lower()
+            if book_format not in VALID_FILTER_PRESET_BOOK_FORMATS:
+                raise ValueError(
+                    "Format filter must be empty, print, ebook, or audiobook."
+                )
+        else:
+            raise ValueError(
+                "Format filter must be empty, print, ebook, or audiobook."
+            )
+    else:
+        book_format = ""
+
+    search_mode_raw = filters_map.get("search_mode")
+    if search_mode_raw is None or (
+        isinstance(search_mode_raw, str) and not search_mode_raw.strip()
+    ):
+        search_mode = "literal"
+    elif isinstance(search_mode_raw, str):
+        search_mode = search_mode_raw.strip().lower()
+        if search_mode not in VALID_FILTER_PRESET_SEARCH_MODES:
+            raise ValueError("Search mode must be literal or semantic.")
+    else:
+        raise ValueError("Search mode must be literal or semantic.")
+
     source_id: int | None = None
     sort: str | None = None
     if view == "discover":
@@ -7270,6 +7771,9 @@ def validate_saved_filter_preset(
             "source_id": source_id,
             "sort": sort,
             "tag": tag,
+            "owned_only": owned_only,
+            "book_format": book_format,
+            "search_mode": search_mode,
         },
     }
 

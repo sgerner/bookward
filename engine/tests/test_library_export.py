@@ -568,4 +568,474 @@ def test_export_library_csv_caller_payload_defaults_and_format_neutralization() 
 
     assert parsed[2]["Owned"] == "false"
     assert parsed[2]["Format"] == ""
+    assert parsed[2]["DNF Reason"] == ""
+    assert parsed[2]["DNF Affects Taste"] == ""
 
+
+def test_export_library_combined_owned_format_and_dnf_alignment_csv_and_json(database) -> None:
+    headers = authenticated_headers()
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads "
+            "(title, author, rating, read_at, source, owned, book_format, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Owned Print Read",
+                "Read Author",
+                5.0,
+                "2025-04-01",
+                "manual",
+                1,
+                "print",
+                "2025-04-01 10:00:00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Owned Audio Shortlist",
+                "Shortlist Author",
+                "saved",
+                1,
+                "audiobook",
+                "owned audio shortlist::shortlist author",
+                "2025-04-02 10:00:00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, owned, book_format, dnf_reason, affects_taste, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Situational DNF Owned Audio",
+                "DNF Author One",
+                "dnf",
+                1,
+                "audiobook",
+                "loan_expired",
+                0,
+                "situational dnf owned audio::dnf author one",
+                "2025-04-03 10:00:00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, owned, book_format, dnf_reason, affects_taste, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Taste DNF Owned Print",
+                "DNF Author Two",
+                "dnf",
+                1,
+                "print",
+                "pacing",
+                1,
+                "taste dnf owned print::dnf author two",
+                "2025-04-03 09:00:00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, owned, book_format, dnf_reason, affects_taste, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Legacy DNF Ebook",
+                "DNF Author Three",
+                "dnf",
+                0,
+                "ebook",
+                None,
+                None,
+                "legacy dnf ebook::dnf author three",
+                "2025-04-03 08:00:00",
+            ),
+        )
+        rej_id = int(
+            con.execute(
+                "INSERT INTO candidates "
+                "(title, author, status, owned, book_format, normalized_key, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "Rejected Owned Print",
+                    "Reject Author",
+                    "rejected",
+                    1,
+                    "print",
+                    "rejected owned print::reject author",
+                    "2025-04-03 07:00:00",
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO feedback (candidate_id, action, created_at) VALUES (?, 'reject', ?)",
+            (rej_id, "2025-04-03 07:05:00"),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Maybe Later Unowned",
+                "Later Author",
+                "maybe_later",
+                0,
+                None,
+                "maybe later unowned::later author",
+                "2025-04-03 06:00:00",
+            ),
+        )
+
+    with TestClient(app) as client:
+        json_res = client.get("/api/export/library?format=json", headers=headers)
+        assert json_res.status_code == 200
+        body = json.loads(json_res.text)
+
+        assert body["reads"][0]["owned"] is True
+        assert body["reads"][0]["book_format"] == "print"
+        assert body["shortlist"][0]["owned"] is True
+        assert body["shortlist"][0]["book_format"] == "audiobook"
+
+        decisions_by_title = {item["title"]: item for item in body["decisions"]}
+        assert decisions_by_title["Situational DNF Owned Audio"]["owned"] is True
+        assert decisions_by_title["Situational DNF Owned Audio"]["book_format"] == "audiobook"
+        assert decisions_by_title["Situational DNF Owned Audio"]["dnf_reason"] == "loan_expired"
+        assert decisions_by_title["Situational DNF Owned Audio"]["affects_taste"] is False
+
+        assert decisions_by_title["Taste DNF Owned Print"]["owned"] is True
+        assert decisions_by_title["Taste DNF Owned Print"]["book_format"] == "print"
+        assert decisions_by_title["Taste DNF Owned Print"]["dnf_reason"] == "pacing"
+        assert decisions_by_title["Taste DNF Owned Print"]["affects_taste"] is True
+
+        assert decisions_by_title["Legacy DNF Ebook"]["owned"] is False
+        assert decisions_by_title["Legacy DNF Ebook"]["book_format"] == "ebook"
+        assert decisions_by_title["Legacy DNF Ebook"]["dnf_reason"] is None
+        assert decisions_by_title["Legacy DNF Ebook"]["affects_taste"] is None
+
+        assert decisions_by_title["Rejected Owned Print"]["owned"] is True
+        assert decisions_by_title["Rejected Owned Print"]["book_format"] == "print"
+        assert decisions_by_title["Rejected Owned Print"]["dnf_reason"] is None
+        assert decisions_by_title["Rejected Owned Print"]["affects_taste"] is None
+
+        assert decisions_by_title["Maybe Later Unowned"]["owned"] is False
+        assert decisions_by_title["Maybe Later Unowned"]["book_format"] is None
+        assert decisions_by_title["Maybe Later Unowned"]["dnf_reason"] is None
+        assert decisions_by_title["Maybe Later Unowned"]["affects_taste"] is None
+
+        csv_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert csv_res.status_code == 200
+
+        raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
+        assert tuple(raw_rows[0]) == LIBRARY_CSV_HEADERS
+        assert LIBRARY_CSV_HEADERS[-13:-7] == (
+            "Owned",
+            "Format",
+            "Quote Count",
+            "Quotes",
+            "DNF Reason",
+            "DNF Affects Taste",
+        )
+        assert len(raw_rows) == 8  # header + 1 read + 1 shortlist + 5 decisions
+        for raw_row in raw_rows[1:]:
+            assert len(raw_row) == len(LIBRARY_CSV_HEADERS)
+
+        dict_rows = list(csv.DictReader(io.StringIO(csv_res.text)))
+        assert len(dict_rows) == 7
+        for row in dict_rows:
+            assert None not in row
+        by_title = {row["Title"]: row for row in dict_rows}
+
+        assert (
+            by_title["Owned Print Read"]["Owned"],
+            by_title["Owned Print Read"]["Format"],
+            by_title["Owned Print Read"]["DNF Reason"],
+            by_title["Owned Print Read"]["DNF Affects Taste"],
+        ) == ("true", "print", "", "")
+        assert (
+            by_title["Owned Audio Shortlist"]["Owned"],
+            by_title["Owned Audio Shortlist"]["Format"],
+            by_title["Owned Audio Shortlist"]["DNF Reason"],
+            by_title["Owned Audio Shortlist"]["DNF Affects Taste"],
+        ) == ("true", "audiobook", "", "")
+        assert (
+            by_title["Situational DNF Owned Audio"]["Owned"],
+            by_title["Situational DNF Owned Audio"]["Format"],
+            by_title["Situational DNF Owned Audio"]["DNF Reason"],
+            by_title["Situational DNF Owned Audio"]["DNF Affects Taste"],
+        ) == ("true", "audiobook", "loan_expired", "false")
+        assert (
+            by_title["Taste DNF Owned Print"]["Owned"],
+            by_title["Taste DNF Owned Print"]["Format"],
+            by_title["Taste DNF Owned Print"]["DNF Reason"],
+            by_title["Taste DNF Owned Print"]["DNF Affects Taste"],
+        ) == ("true", "print", "pacing", "true")
+        assert (
+            by_title["Legacy DNF Ebook"]["Owned"],
+            by_title["Legacy DNF Ebook"]["Format"],
+            by_title["Legacy DNF Ebook"]["DNF Reason"],
+            by_title["Legacy DNF Ebook"]["DNF Affects Taste"],
+        ) == ("false", "ebook", "", "")
+        assert (
+            by_title["Rejected Owned Print"]["Owned"],
+            by_title["Rejected Owned Print"]["Format"],
+            by_title["Rejected Owned Print"]["DNF Reason"],
+            by_title["Rejected Owned Print"]["DNF Affects Taste"],
+        ) == ("true", "print", "", "")
+        assert (
+            by_title["Maybe Later Unowned"]["Owned"],
+            by_title["Maybe Later Unowned"]["Format"],
+            by_title["Maybe Later Unowned"]["DNF Reason"],
+            by_title["Maybe Later Unowned"]["DNF Affects Taste"],
+        ) == ("false", "", "", "")
+
+
+def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignment(
+    database,
+) -> None:
+    headers = authenticated_headers()
+    with transaction() as con:
+        read_with_loan_cur = con.execute(
+            "INSERT INTO reads "
+            "(title, author, rating, read_at, isbn, review, tags, page_count, "
+            "source, exclude_from_recommendations, owned, book_format, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Hyperion",
+                "Dan Simmons",
+                5.0,
+                "2026-01-12",
+                "9780553283686",
+                "Essential.",
+                json.dumps(["sci-fi"]),
+                482,
+                "manual",
+                0,
+                1,
+                "print",
+                "2026-01-12 09:00:00",
+            ),
+        )
+        read_with_loan_id = int(read_with_loan_cur.lastrowid)
+
+        con.execute(
+            "INSERT INTO reads "
+            "(title, author, rating, read_at, source, owned, book_format, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Piranesi",
+                "Susanna Clarke",
+                4.5,
+                "2025-11-01",
+                "manual",
+                0,
+                "ebook",
+                "2025-11-01 08:00:00",
+            ),
+        )
+
+        shortlist_with_loan_cur = con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, note, tags, page_count, shortlist_position, "
+            "isbn13, owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Babel",
+                "R. F. Kuang",
+                "saved",
+                "Borrow from library",
+                json.dumps(["fantasy"]),
+                560,
+                1,
+                "9780063021426",
+                0,
+                "audiobook",
+                "babel::r f kuang",
+                "2026-02-01 12:00:00",
+            ),
+        )
+        shortlist_with_loan_id = int(shortlist_with_loan_cur.lastrowid)
+
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, note, tags, page_count, shortlist_position, "
+            "owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "The Dispossessed",
+                "Ursula K. Le Guin",
+                "imported",
+                "On shelf",
+                json.dumps(["classic"]),
+                387,
+                2,
+                1,
+                "print",
+                "the dispossessed::ursula k le guin",
+                "2026-02-02 12:00:00",
+            ),
+        )
+
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, note, owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Endless Tome",
+                "A. Writer",
+                "dnf",
+                "Paused",
+                1,
+                "print",
+                "endless tome::a writer",
+                "2026-02-03 12:00:00",
+            ),
+        )
+
+        con.execute(
+            "INSERT INTO book_quotes "
+            "(read_id, quote_text, location_type, location_value, note) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                read_with_loan_id,
+                "In the beginning was the Word.",
+                "page",
+                "12",
+                "Opening epigraph",
+            ),
+        )
+        con.execute(
+            "INSERT INTO book_loans "
+            "(read_id, direction, counterparty, loaned_at, due_at, note) "
+            "VALUES (?, 'lent', '=Friend', '2026-12-01', '2026-12-20', '+return soon')",
+            (read_with_loan_id,),
+        )
+        con.execute(
+            "INSERT INTO book_loans "
+            "(candidate_id, direction, counterparty, loaned_at, due_at, note) "
+            "VALUES (?, 'borrowed', '@Public Library', '2026-12-10', '2026-12-24', '-due next week')",
+            (shortlist_with_loan_id,),
+        )
+
+    with TestClient(app) as client:
+        csv_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert csv_res.status_code == 200
+
+        raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
+        assert tuple(raw_rows[0]) == LIBRARY_CSV_HEADERS
+        assert LIBRARY_CSV_HEADERS[-13:-9] + LIBRARY_CSV_HEADERS[-5:] == (
+            "Owned",
+            "Format",
+            "Quote Count",
+            "Quotes",
+            "Loan Direction",
+            "Loan Counterparty",
+            "Loaned At",
+            "Loan Due At",
+            "Loan Note",
+        )
+        assert len(raw_rows) == 6
+        for row in raw_rows[1:]:
+            assert len(row) == len(LIBRARY_CSV_HEADERS)
+
+        by_title = {
+            row["Title"]: row for row in csv.DictReader(io.StringIO(csv_res.text))
+        }
+        assert by_title["Hyperion"]["Status"] == "read"
+        assert by_title["Hyperion"]["Owned"] == "true"
+        assert by_title["Hyperion"]["Format"] == "print"
+        assert by_title["Hyperion"]["Quote Count"] == "1"
+        assert (
+            by_title["Hyperion"]["Quotes"]
+            == "[p. 12] In the beginning was the Word. — Opening epigraph"
+        )
+        assert by_title["Hyperion"]["Loan Direction"] == "lent"
+        assert by_title["Hyperion"]["Loan Counterparty"] == "'=Friend"
+        assert by_title["Hyperion"]["Loaned At"] == "2026-12-01"
+        assert by_title["Hyperion"]["Loan Due At"] == "2026-12-20"
+        assert by_title["Hyperion"]["Loan Note"] == "'+return soon"
+
+        assert by_title["Piranesi"]["Status"] == "read"
+        assert by_title["Piranesi"]["Owned"] == "false"
+        assert by_title["Piranesi"]["Format"] == "ebook"
+        assert by_title["Piranesi"]["Quote Count"] == "0"
+        assert by_title["Piranesi"]["Quotes"] == ""
+        assert by_title["Piranesi"]["Loan Direction"] == ""
+        assert by_title["Piranesi"]["Loan Counterparty"] == ""
+        assert by_title["Piranesi"]["Loaned At"] == ""
+        assert by_title["Piranesi"]["Loan Due At"] == ""
+        assert by_title["Piranesi"]["Loan Note"] == ""
+
+        assert by_title["Babel"]["Status"] == "saved"
+        assert by_title["Babel"]["Owned"] == "false"
+        assert by_title["Babel"]["Format"] == "audiobook"
+        assert by_title["Babel"]["Quote Count"] == ""
+        assert by_title["Babel"]["Quotes"] == ""
+        assert by_title["Babel"]["Loan Direction"] == "borrowed"
+        assert by_title["Babel"]["Loan Counterparty"] == "'@Public Library"
+        assert by_title["Babel"]["Loaned At"] == "2026-12-10"
+        assert by_title["Babel"]["Loan Due At"] == "2026-12-24"
+        assert by_title["Babel"]["Loan Note"] == "'-due next week"
+
+        assert by_title["The Dispossessed"]["Status"] == "imported"
+        assert by_title["The Dispossessed"]["Owned"] == "true"
+        assert by_title["The Dispossessed"]["Format"] == "print"
+        assert by_title["The Dispossessed"]["Quote Count"] == ""
+        assert by_title["The Dispossessed"]["Quotes"] == ""
+        assert by_title["The Dispossessed"]["Loan Direction"] == ""
+        assert by_title["The Dispossessed"]["Loan Counterparty"] == ""
+        assert by_title["The Dispossessed"]["Loaned At"] == ""
+        assert by_title["The Dispossessed"]["Loan Due At"] == ""
+        assert by_title["The Dispossessed"]["Loan Note"] == ""
+
+        assert by_title["Endless Tome"]["Status"] == "dnf"
+        assert by_title["Endless Tome"]["Owned"] == "true"
+        assert by_title["Endless Tome"]["Format"] == "print"
+        assert by_title["Endless Tome"]["Quote Count"] == ""
+        assert by_title["Endless Tome"]["Quotes"] == ""
+        assert by_title["Endless Tome"]["Loan Direction"] == ""
+        assert by_title["Endless Tome"]["Loan Counterparty"] == ""
+        assert by_title["Endless Tome"]["Loaned At"] == ""
+        assert by_title["Endless Tome"]["Loan Due At"] == ""
+        assert by_title["Endless Tome"]["Loan Note"] == ""
+
+        json_res = client.get("/api/export/library?format=json", headers=headers)
+        assert json_res.status_code == 200
+        body = json.loads(json_res.text)
+
+        reads_by_title = {item["title"]: item for item in body["reads"]}
+        assert reads_by_title["Hyperion"]["owned"] is True
+        assert reads_by_title["Hyperion"]["book_format"] == "print"
+        assert len(reads_by_title["Hyperion"]["quotes"]) == 1
+        assert reads_by_title["Hyperion"]["quotes"][0]["quote_text"] == (
+            "In the beginning was the Word."
+        )
+        assert reads_by_title["Hyperion"]["quotes"][0]["note"] == "Opening epigraph"
+        assert reads_by_title["Hyperion"]["active_loan"] == {
+            "direction": "lent",
+            "counterparty": "=Friend",
+            "loaned_at": "2026-12-01",
+            "due_at": "2026-12-20",
+            "note": "+return soon",
+        }
+        assert reads_by_title["Piranesi"]["owned"] is False
+        assert reads_by_title["Piranesi"]["book_format"] == "ebook"
+        assert reads_by_title["Piranesi"]["active_loan"] is None
+
+        shortlist_by_title = {item["title"]: item for item in body["shortlist"]}
+        assert shortlist_by_title["Babel"]["owned"] is False
+        assert shortlist_by_title["Babel"]["book_format"] == "audiobook"
+        assert shortlist_by_title["Babel"]["active_loan"] == {
+            "direction": "borrowed",
+            "counterparty": "@Public Library",
+            "loaned_at": "2026-12-10",
+            "due_at": "2026-12-24",
+            "note": "-due next week",
+        }
+        assert shortlist_by_title["The Dispossessed"]["owned"] is True
+        assert shortlist_by_title["The Dispossessed"]["book_format"] == "print"
+        assert shortlist_by_title["The Dispossessed"]["active_loan"] is None
+
+        decisions_by_title = {item["title"]: item for item in body["decisions"]}
+        assert decisions_by_title["Endless Tome"]["owned"] is True
+        assert decisions_by_title["Endless Tome"]["book_format"] == "print"

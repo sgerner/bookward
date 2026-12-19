@@ -18,6 +18,7 @@ import sqlite3
 import ssl
 import time
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from email.utils import formatdate, parseaddr
@@ -31,11 +32,14 @@ from .database import (
     SAVED_FILTER_PRESETS_SETTING_KEY,
     RestoreEpochError,
     connect,
+    content_warning_mode,
+    content_warning_terms_list,
     fenced_async,
     followed_author_keys,
     is_book_author_muted,
     is_book_genre_muted,
     is_book_series_muted,
+    matched_content_warnings,
     muted_author_keys,
     muted_genre_keys,
     muted_series_list,
@@ -187,6 +191,21 @@ def digest_config(values: dict | None = None) -> dict:
     }
 
 
+def is_digest_unsupported_semantic_preset(
+    preset: Mapping[str, object] | None,
+) -> bool:
+    """Return True when a preset uses semantic search with a non-empty query."""
+
+    if not isinstance(preset, Mapping):
+        return False
+    raw_filters = preset.get("filters")
+    if not isinstance(raw_filters, Mapping):
+        return False
+    search_mode = str(raw_filters.get("search_mode") or "literal").strip().lower()
+    query = str(raw_filters.get("q") or "").strip()
+    return search_mode == "semantic" and bool(query)
+
+
 def resolve_digest_filter_preset(
     config: dict,
     *,
@@ -197,9 +216,10 @@ def resolve_digest_filter_preset(
     """Resolve the configured Discover saved view for a digest.
 
     Returns ``(preset, missing)``. When no ``filter_preset_id`` is configured,
-    returns ``(None, False)``. When a configured ID no longer exists (or does
-    not target ``discover``), returns ``(None, True)`` so callers can fall back
-    safely without crashing scheduled runs.
+    returns ``(None, False)``. When a configured ID no longer exists, does not
+    target ``discover``, or uses an unsupported semantic search query, returns
+    ``(None, True)`` so callers can fall back safely without crashing scheduled
+    runs.
     """
 
     preset_id = str(config.get("filter_preset_id") or "").strip()
@@ -214,6 +234,7 @@ def resolve_digest_filter_preset(
         if (
             str(item.get("id") or "") == preset_id
             and str(item.get("view") or "") == "discover"
+            and not is_digest_unsupported_semantic_preset(item)
         ):
             return dict(item), False
     return None, True
@@ -323,14 +344,22 @@ def validate_digest_config(
             available_presets = (
                 presets if presets is not None else saved_filter_presets_list()
             )
-            matched = any(
-                str(item.get("id") or "") == filter_preset_id
-                and str(item.get("view") or "") == "discover"
-                for item in available_presets
+            matched = next(
+                (
+                    item
+                    for item in available_presets
+                    if str(item.get("id") or "") == filter_preset_id
+                    and str(item.get("view") or "") == "discover"
+                ),
+                None,
             )
-            if not matched:
+            if matched is None:
                 raise ValueError(
                     "Digest saved view must match an existing Discover saved view"
+                )
+            if is_digest_unsupported_semantic_preset(matched):
+                raise ValueError(
+                    "Weekly digests do not support Discover saved views with semantic search queries"
                 )
 
 
@@ -755,6 +784,10 @@ def _candidate_rows(
         "COALESCE((SELECT f.id FROM feedback f WHERE f.candidate_id=c.id ORDER BY f.id DESC LIMIT 1), 0) DESC, "
         "c.updated_at DESC, c.id DESC"
     )
+    if is_digest_unsupported_semantic_preset(preset):
+        raise ValueError(
+            "Weekly digests do not support Discover saved views with semantic search queries"
+        )
     preset_filters = _preset_filters(preset)
     preset_source_id = _preset_source_id(preset_filters)
     raw_result = rows(query, params)
@@ -843,16 +876,21 @@ def _candidate_rows(
     suppressed_shelf_index = suppressed_shelf_identity_index()
     muted_keys = muted_author_keys()
     muted_genres = muted_genre_keys()
+    cw_terms = content_warning_terms_list()
+    cw_mode = content_warning_mode()
     followed_keys = followed_author_keys()
     selected = []
     seen_candidates = WorkIdentityIndex()
     for item in result:
+        cw_matches = matched_content_warnings(item, cw_terms) if cw_terms else []
         if (
             (muted_keys and is_book_author_muted(item, muted_keys))
             or (muted_series and is_book_series_muted(item, muted_series))
             or (muted_genres and is_book_genre_muted(item, muted_genres))
+            or (cw_mode == "hide" and cw_matches)
         ):
             continue
+        item["matched_content_warnings"] = cw_matches
         projected_item = _projected_verified_identity_row(item)
         exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
         if (

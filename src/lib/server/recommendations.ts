@@ -1,4 +1,10 @@
 import { normalizeBookFormat, type BookFormat } from "#lib/book-format.js";
+import {
+  normalizeDnfAffectsTaste,
+  normalizeDnfReason,
+  type DnfReason,
+} from "#lib/dnf-reasons.js";
+import { normalizeBookLoan, type BookLoan } from "#lib/book-loans.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
 import { normalizeShortlistPosition } from "#lib/shortlist-picker.js";
 
@@ -35,10 +41,15 @@ export type Recommendation = {
   isbn13?: string | null;
   isbn10?: string | null;
   note?: string;
+  content_warnings?: string | null;
+  matched_content_warnings?: string[];
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;
+  active_loan?: BookLoan | null;
   shortlist_position?: number | null;
+  dnf_reason?: DnfReason | null;
+  affects_taste?: boolean | null;
 };
 
 export type PageBook = {
@@ -74,11 +85,16 @@ export type PageBook = {
   isbn13?: string | null;
   isbn10?: string | null;
   note: string;
+  content_warnings: string | null;
+  matched_content_warnings: string[];
   tags: string[];
   owned: boolean;
   book_format: BookFormat | null;
+  active_loan: BookLoan | null;
   saved_at?: string | null;
   shortlist_position?: number | null;
+  dnf_reason?: DnfReason | null;
+  affects_taste?: boolean | null;
 };
 
 const SERIES_TAG_PREFIX = /^series\s*:\s*/i;
@@ -509,9 +525,19 @@ export function toPageBook(book: Recommendation): PageBook {
         ? { isbn10: null }
         : {}),
     note: typeof book.note === "string" ? book.note : "",
+    content_warnings:
+      typeof book.content_warnings === "string" && book.content_warnings.trim()
+        ? book.content_warnings.trim()
+        : null,
+    matched_content_warnings: Array.isArray(book.matched_content_warnings)
+      ? book.matched_content_warnings.filter(
+          (entry): entry is string => typeof entry === "string" && entry.trim().length > 0,
+        )
+      : [],
     tags: normalizePersonalTags(book.tags),
     owned: book.owned === true,
     book_format: normalizeBookFormat(book.book_format),
+    active_loan: normalizeBookLoan(book.active_loan),
     ...(book.shortlist_position !== undefined
       ? { shortlist_position: normalizeShortlistPosition(book.shortlist_position) }
       : {}),
@@ -520,6 +546,12 @@ export function toPageBook(book: Recommendation): PageBook {
       : book.saved_at === null
         ? { saved_at: null }
         : {}),
+    ...(book.dnf_reason !== undefined
+      ? { dnf_reason: normalizeDnfReason(book.dnf_reason) }
+      : {}),
+    ...(book.affects_taste !== undefined
+      ? { affects_taste: normalizeDnfAffectsTaste(book.affects_taste) }
+      : {}),
   };
 }
 

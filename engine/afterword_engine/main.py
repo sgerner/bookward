@@ -36,6 +36,34 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from .config import settings
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
+from .dnf_reasons import (
+    default_dnf_affects_taste,
+    normalize_dnf_reason,
+    normalize_stored_affects_taste,
+    resolve_dnf_affects_taste,
+    validate_affects_taste,
+    validate_dnf_reason,
+)
+from .custom_lists import (
+    CustomListNotFoundError,
+    CustomListNoteMergeConflictError,
+    LIST_ITEM_BOOK_TARGET_ERROR,
+    LIST_ITEM_POSITION_ERROR,
+    add_custom_list_item_in_connection,
+    create_custom_list_in_connection,
+    delete_custom_list_in_connection,
+    get_custom_list_detail_in_connection,
+    list_custom_lists_in_connection,
+    migrate_candidate_custom_lists_to_read_in_connection,
+    remove_custom_list_item_in_connection,
+    reorder_custom_list_item_in_connection,
+    update_custom_list_in_connection,
+    update_custom_list_item_in_connection,
+    validate_item_note,
+    validate_list_description,
+    validate_list_name,
+    validate_positive_int,
+)
 from .library_export import (
     export_library_csv,
     export_library_json,
@@ -51,6 +79,18 @@ from .personal_tags import (
     normalize_single_personal_tag,
     parse_stored_personal_tags,
     remove_personal_tag,
+)
+from .book_loans import (
+    fetch_active_loans_by_candidate_ids,
+    fetch_active_loans_by_read_ids,
+    mark_active_loan_returned,
+    normalize_loan_counterparty,
+    normalize_loan_date,
+    normalize_loan_direction,
+    normalize_loan_note,
+    promote_candidate_active_loan_to_read,
+    today_utc_iso_date,
+    upsert_active_loan,
 )
 from .database import (
     DEFAULT_DIGEST_APP_URLS,
@@ -82,6 +122,10 @@ from .database import (
     followed_author_keys,
     followed_authors_list,
     is_book_series_muted,
+    add_content_warning_term,
+    content_warning_mode,
+    content_warning_terms_list,
+    matched_content_warnings,
     mute_author,
     mute_genre,
     mute_series,
@@ -89,6 +133,9 @@ from .database import (
     muted_authors_list,
     muted_genre_keys,
     muted_genres_list,
+    merge_content_warnings_notes,
+    remove_content_warning_term,
+    set_content_warning_mode,
     earliest_completion_read_at_map,
     unfollow_author,
     muted_series_list,
@@ -146,6 +193,21 @@ from .backups import (
 from .decision_evidence import (
     EVIDENCE_SCHEMA_VERSION,
     set_evidence_rotation_enabled,
+)
+from .reading_challenges import (
+    ChallengeNotFoundError,
+    ChallengePromptNotFoundError,
+    clear_unshortlisted_candidate_prompts,
+    create_challenge_prompt,
+    create_reading_challenge,
+    delete_challenge_prompt,
+    delete_reading_challenge,
+    list_reading_challenges,
+    list_shortlist_book_options,
+    promote_shortlist_prompts_to_read,
+    reorder_challenge_prompts,
+    update_challenge_prompt,
+    update_reading_challenge,
 )
 from .scoring_batch_lineage import candidates_need_scoring_lineage_refresh
 from .rebuild_scheduling import (
@@ -4171,11 +4233,23 @@ def _normalize_optional_run_id(value: Any) -> Any:
 class FeedbackIn(BaseModel):
     action: Literal["save", "reject", "maybe_later", "dnf", "restore"]
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
+    dnf_reason: str | None = None
+    affects_taste: bool | None = None
 
     @field_validator("run_id", mode="before")
     @classmethod
     def normalize_run_id(cls, value: Any) -> Any:
         return _normalize_optional_run_id(value)
+
+    @field_validator("dnf_reason", mode="before")
+    @classmethod
+    def validate_dnf_reason_field(cls, value: Any) -> str | None:
+        return validate_dnf_reason(value)
+
+    @field_validator("affects_taste", mode="before")
+    @classmethod
+    def validate_affects_taste_field(cls, value: Any) -> bool | None:
+        return validate_affects_taste(value)
 
 
 class UndoFeedbackIn(BaseModel):
@@ -4221,6 +4295,29 @@ READ_REVIEW_MAX_LENGTH_ERROR = "Personal review must be 10,000 characters or few
 MAX_CANDIDATE_NOTE_LENGTH = MAX_READ_REVIEW_LENGTH
 CANDIDATE_NOTE_TYPE_ERROR = "Personal note must be a string or null"
 CANDIDATE_NOTE_MAX_LENGTH_ERROR = "Personal note must be 10,000 characters or fewer"
+MAX_CONTENT_WARNINGS_NOTE_LENGTH = 1000
+CONTENT_WARNINGS_NOTE_TYPE_ERROR = "Content warnings note must be a string or null"
+CONTENT_WARNINGS_NOTE_MAX_LENGTH_ERROR = (
+    "Content warnings note must be 1,000 characters or fewer"
+)
+
+
+def _normalize_content_warnings_note(value: Any) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).replace("\r\n", "\n").replace("\r", "\n").strip()
+    return cleaned or None
+
+
+def _validate_content_warnings_note(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(400, CONTENT_WARNINGS_NOTE_TYPE_ERROR)
+    cleaned = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(cleaned) > MAX_CONTENT_WARNINGS_NOTE_LENGTH:
+        raise HTTPException(400, CONTENT_WARNINGS_NOTE_MAX_LENGTH_ERROR)
+    return cleaned or None
 
 
 def _validate_read_review(value: Any) -> str | None:
@@ -4280,6 +4377,21 @@ class CandidateNoteIn(BaseModel):
     def require_note_field(self) -> "CandidateNoteIn":
         if "note" not in self.model_fields_set:
             raise HTTPException(400, "Provide note to update")
+        return self
+
+
+class ContentWarningsNoteIn(BaseModel):
+    content_warnings: str | None = None
+
+    @field_validator("content_warnings", mode="before")
+    @classmethod
+    def validate_content_warnings(cls, value: Any) -> str | None:
+        return _validate_content_warnings_note(value)
+
+    @model_validator(mode="after")
+    def require_content_warnings_field(self) -> "ContentWarningsNoteIn":
+        if "content_warnings" not in self.model_fields_set:
+            raise HTTPException(400, "Provide content_warnings to update")
         return self
 
 
@@ -4380,6 +4492,60 @@ class CandidateMetadataIn(BaseModel):
         return self
 
 
+class BookLoanIn(BaseModel):
+    direction: str
+    counterparty: str
+    loaned_at: str | None = None
+    due_at: str | None = None
+    note: str | None = ""
+
+    @field_validator("direction", mode="before")
+    @classmethod
+    def validate_direction(cls, value: Any) -> str:
+        try:
+            return normalize_loan_direction(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("counterparty", mode="before")
+    @classmethod
+    def validate_counterparty(cls, value: Any) -> str:
+        try:
+            return normalize_loan_counterparty(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("loaned_at", mode="before")
+    @classmethod
+    def validate_loaned_at(cls, value: Any) -> str:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return today_utc_iso_date()
+        try:
+            normalized = normalize_loan_date(
+                value, field_name="loaned_at", required=True
+            )
+            assert normalized is not None
+            return normalized
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("due_at", mode="before")
+    @classmethod
+    def validate_due_at(cls, value: Any) -> str | None:
+        try:
+            return normalize_loan_date(value, field_name="due_at", required=False)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def validate_note(cls, value: Any) -> str:
+        try:
+            return normalize_loan_note(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
 class CandidateShortlistPositionIn(BaseModel):
     shortlist_position: int | None = None
 
@@ -4423,6 +4589,144 @@ class TagRenameIn(BaseModel):
         return _validate_single_personal_tag(
             value, empty_message="New tag name is required."
         )
+
+
+class CustomListCreateIn(BaseModel):
+    name: str
+    description: str = ""
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def check_name(cls, value: Any) -> str:
+        try:
+            return validate_list_name(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def check_description(cls, value: Any) -> str:
+        try:
+            return validate_list_description(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+class CustomListUpdateIn(BaseModel):
+    name: str | None = None
+    description: str | None = None
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def check_name(cls, value: Any) -> str:
+        try:
+            return validate_list_name(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def check_description(cls, value: Any) -> str:
+        try:
+            return validate_list_description(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @model_validator(mode="after")
+    def require_update_field(self) -> "CustomListUpdateIn":
+        if not ({"name", "description"} & self.model_fields_set):
+            raise HTTPException(400, "Provide name or description to update.")
+        return self
+
+
+class CustomListItemCreateIn(BaseModel):
+    candidate_id: int | None = None
+    read_id: int | None = None
+    note: str = ""
+    position: int | None = None
+
+    @field_validator("candidate_id", mode="before")
+    @classmethod
+    def check_candidate_id(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        try:
+            return validate_positive_int(value, LIST_ITEM_BOOK_TARGET_ERROR)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("read_id", mode="before")
+    @classmethod
+    def check_read_id(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        try:
+            return validate_positive_int(value, LIST_ITEM_BOOK_TARGET_ERROR)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def check_note(cls, value: Any) -> str:
+        try:
+            return validate_item_note(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("position", mode="before")
+    @classmethod
+    def check_position(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        try:
+            return validate_positive_int(value, LIST_ITEM_POSITION_ERROR)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @model_validator(mode="after")
+    def require_single_book_target(self) -> "CustomListItemCreateIn":
+        if (self.candidate_id is None) == (self.read_id is None):
+            raise HTTPException(400, LIST_ITEM_BOOK_TARGET_ERROR)
+        return self
+
+
+class CustomListItemUpdateIn(BaseModel):
+    note: str | None = None
+    position: int | None = None
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def check_note(cls, value: Any) -> str:
+        try:
+            return validate_item_note(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("position", mode="before")
+    @classmethod
+    def check_position(cls, value: Any) -> int:
+        try:
+            return validate_positive_int(value, LIST_ITEM_POSITION_ERROR)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @model_validator(mode="after")
+    def require_update_field(self) -> "CustomListItemUpdateIn":
+        if not ({"note", "position"} & self.model_fields_set):
+            raise HTTPException(400, "Provide note or position to update.")
+        return self
+
+
+class CustomListItemPositionIn(BaseModel):
+    position: int
+
+    @field_validator("position", mode="before")
+    @classmethod
+    def check_position(cls, value: Any) -> int:
+        try:
+            return validate_positive_int(value, LIST_ITEM_POSITION_ERROR)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 class TagDeleteIn(BaseModel):
@@ -4489,6 +4793,7 @@ class ReadingHistoryRatingIn(BaseModel):
     tags: list[str] | None = None
     owned: bool | None = None
     book_format: str | None = None
+    content_warnings: str | None = None
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -4538,6 +4843,11 @@ class ReadingHistoryRatingIn(BaseModel):
     def validate_book_format(cls, value: Any) -> str | None:
         return _validate_book_format_input(value)
 
+    @field_validator("content_warnings", mode="before")
+    @classmethod
+    def validate_content_warnings(cls, value: Any) -> str | None:
+        return _validate_content_warnings_note(value)
+
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadingHistoryRatingIn":
         if not (
@@ -4549,11 +4859,12 @@ class ReadingHistoryRatingIn(BaseModel):
                 "tags",
                 "owned",
                 "book_format",
+                "content_warnings",
             }
             & self.model_fields_set
         ):
             raise ValueError(
-                "Provide rating, read_at, review, exclude_from_recommendations, tags, owned, or book_format to update"
+                "Provide rating, read_at, review, exclude_from_recommendations, tags, owned, book_format, or content_warnings to update"
             )
         return self
 
@@ -5483,9 +5794,26 @@ def _format_recommendation_item(
     formatted["isbn13"] = str(formatted.get("isbn13") or "").strip() or None
     formatted["isbn10"] = str(formatted.get("isbn10") or "").strip() or None
     formatted["note"] = str(formatted.get("note") or "")
+    formatted["content_warnings"] = _normalize_content_warnings_note(
+        formatted.get("content_warnings")
+    )
+    formatted["matched_content_warnings"] = list(
+        formatted.get("matched_content_warnings") or []
+    )
     formatted["tags"] = normalize_personal_tags(_parse_json_list(formatted.get("tags")))
     formatted["owned"] = bool(formatted.get("owned"))
     formatted["book_format"] = normalize_book_format(formatted.get("book_format"))
+    formatted["dnf_reason"] = (
+        normalize_dnf_reason(formatted.get("dnf_reason"))
+        if formatted.get("status") == "dnf"
+        else None
+    )
+    formatted["affects_taste"] = (
+        normalize_stored_affects_taste(formatted.get("affects_taste"))
+        if formatted.get("status") == "dnf"
+        else None
+    )
+    formatted.setdefault("active_loan", None)
     formatted["first_publication_year"] = _normalize_first_publication_year(
         formatted.get("first_publication_year")
     )
@@ -6252,6 +6580,7 @@ def _prepare_tracked_recommendations(
     release_status: str | None = None,
     owned_only: bool = False,
     book_format: str | None = None,
+    on_loan_only: bool = False,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -6320,6 +6649,7 @@ def _prepare_tracked_recommendations(
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
     clean_owned_only = bool(owned_only)
     clean_book_format = _validate_book_format_query(book_format)
+    clean_on_loan_only = bool(on_loan_only)
     is_filtered = bool(
         (search and search.strip())
         or (genre and genre.strip())
@@ -6334,6 +6664,7 @@ def _prepare_tracked_recommendations(
         or clean_release_status is not None
         or clean_owned_only
         or clean_book_format is not None
+        or clean_on_loan_only
         or clean_sort != "score"
     )
     base_pool = personalized_pool = None
@@ -6740,6 +7071,7 @@ def _prepare_tracked_recommendations(
             release_status=clean_release_status,
             owned_only=clean_owned_only,
             book_format=clean_book_format,
+            on_loan_only=clean_on_loan_only,
             sort=clean_sort,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -6794,6 +7126,7 @@ def _prepare_tracked_recommendations(
         "author_familiarity": clean_author_familiarity,
         "owned_only": clean_owned_only,
         "book_format": clean_book_format,
+        "on_loan_only": clean_on_loan_only,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
         "page_summary": page_summary,
@@ -6879,6 +7212,7 @@ def _complete_tracked_recommendations(
     author_familiarity = prepared.get("author_familiarity")
     owned_only = bool(prepared.get("owned_only"))
     book_format = prepared.get("book_format")
+    on_loan_only = bool(prepared.get("on_loan_only"))
     is_filtered = prepared["is_filtered"]
     identity_context = prepared.get("identity_context")
     pool_summary = prepared["pool_summary"]
@@ -6983,6 +7317,7 @@ def _complete_tracked_recommendations(
                 or length
                 or owned_only
                 or book_format is not None
+                or on_loan_only
             ):
                 fallback_recommended = [
                     item
@@ -6995,6 +7330,7 @@ def _complete_tracked_recommendations(
                         length=length,
                         owned_only=owned_only,
                         book_format=book_format,
+                        on_loan_only=on_loan_only,
                     )
                 ]
                 fallback_other = [
@@ -7008,6 +7344,7 @@ def _complete_tracked_recommendations(
                         length=length,
                         owned_only=owned_only,
                         book_format=book_format,
+                        on_loan_only=on_loan_only,
                     )
                 ]
             if series_mode or (search and search.strip()):
@@ -7280,6 +7617,7 @@ def _complete_tracked_recommendations(
                     or length
                     or owned_only
                     or book_format is not None
+                    or on_loan_only
                 ):
                     recommended = [
                         item
@@ -7292,6 +7630,7 @@ def _complete_tracked_recommendations(
                             length=length,
                             owned_only=owned_only,
                             book_format=book_format,
+                            on_loan_only=on_loan_only,
                         )
                     ]
                     non_recommended = [
@@ -7305,6 +7644,7 @@ def _complete_tracked_recommendations(
                             length=length,
                             owned_only=owned_only,
                             book_format=book_format,
+                            on_loan_only=on_loan_only,
                         )
                     ]
                 if series_mode or (search and search.strip()):
@@ -7799,6 +8139,7 @@ def tracked_recommendations_page(
     release_status: str | None = None,
     owned_only: bool = False,
     book_format: str | None = None,
+    on_loan_only: bool = False,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -7836,6 +8177,7 @@ def tracked_recommendations_page(
         release_status=release_status,
         owned_only=owned_only,
         book_format=book_format,
+        on_loan_only=on_loan_only,
         sort=sort,
         connection=connection,
         recommended_limit=recommended_limit,
@@ -7878,6 +8220,7 @@ def tracked_recommendations(
     release_status: str | None = None,
     owned_only: bool = False,
     book_format: str | None = None,
+    on_loan_only: bool = False,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -7918,6 +8261,7 @@ def tracked_recommendations(
             release_status=release_status,
             owned_only=owned_only,
             book_format=book_format,
+            on_loan_only=on_loan_only,
             sort=sort,
             connection=connection,
             recommended_limit=recommended_limit,
@@ -7964,6 +8308,7 @@ def tracked_recommendations(
             release_status=release_status,
             owned_only=owned_only,
             book_format=book_format,
+            on_loan_only=on_loan_only,
             sort=sort,
             connection=read_con,
             recommended_limit=recommended_limit,
@@ -8757,7 +9102,7 @@ def reading_history():
                     "r.source,r.created_at,r.openlibrary_work_id,"
                     "r.additional_authors,r.review,"
                     "r.exclude_from_recommendations,r.tags,r.page_count,"
-                    "r.owned,r.book_format,"
+                    "r.owned,r.book_format,r.content_warnings,"
                     "m.read_id AS rm_read_id,"
                     "m.verified_work_id AS rm_verified_work_id,"
                     "m.identity_provider AS rm_identity_provider,"
@@ -8777,7 +9122,7 @@ def reading_history():
                 for item in connection.execute(
                     "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
                     "openlibrary_work_id,additional_authors,review,"
-                    "exclude_from_recommendations,tags,page_count,owned,book_format FROM reads "
+                    "exclude_from_recommendations,tags,page_count,owned,book_format,content_warnings FROM reads "
                     f"ORDER BY {READS_RECENT_ORDER_SQL}"
                 ).fetchall()
             ]
@@ -8847,6 +9192,10 @@ def reading_history():
             [int(raw["id"]) for raw in raw_reads],
         )
         quotes_by_read_id = fetch_book_quotes_map(
+            connection,
+            [int(raw["id"]) for raw in raw_reads],
+        )
+        active_loans_by_read_id = fetch_active_loans_by_read_ids(
             connection,
             [int(raw["id"]) for raw in raw_reads],
         )
@@ -8921,6 +9270,10 @@ def reading_history():
                     "tags": normalize_personal_tags(_parse_json_list(raw.get("tags"))),
                     "owned": bool(raw.get("owned")),
                     "book_format": normalize_book_format(raw.get("book_format")),
+                    "active_loan": active_loans_by_read_id.get(read_id),
+                    "content_warnings": _normalize_content_warnings_note(
+                        raw.get("content_warnings")
+                    ),
                     "page_count": parse_page_count(raw.get("page_count")),
                     "genres": verified_genres,
                     "series_label": series_meta.series_label,
@@ -9108,6 +9461,57 @@ def reading_history_started_series():
     return results
 
 
+@app.put("/api/reading-history/{read_id}/loan")
+def upsert_reading_history_loan(read_id: int, payload: BookLoanIn):
+    """Create or update the active loan on a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        loan = upsert_active_loan(
+            con,
+            read_id=read_id,
+            direction=payload.direction,
+            counterparty=payload.counterparty,
+            loaned_at=payload.loaned_at,
+            due_at=payload.due_at,
+            note=payload.note or "",
+        )
+    return {
+        "id": read_id,
+        "active_loan": loan,
+        "job_id": None,
+    }
+
+
+@app.post("/api/reading-history/{read_id}/loan/return")
+def return_reading_history_loan(read_id: int):
+    """Mark the active loan on a read entry as returned without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        returned_loan = mark_active_loan_returned(con, read_id=read_id)
+        if returned_loan is None:
+            raise HTTPException(404, "No active loan found for this read entry")
+    return {
+        "id": read_id,
+        "active_loan": None,
+        "returned_loan": returned_loan,
+        "job_id": None,
+    }
+
+
 @app.put("/api/reading-history/{read_id}")
 def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn):
     """Set, change, or clear rating, completion date, personal review, and/or personal tags on an existing read entry."""
@@ -9120,6 +9524,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     tags_updated = "tags" in payload.model_fields_set
     owned_updated = "owned" in payload.model_fields_set
     book_format_updated = "book_format" in payload.model_fields_set
+    content_warnings_updated = "content_warnings" in payload.model_fields_set
     affects_scoring = rating_updated or read_at_updated or exclude_updated
     normalized_read_at = (
         _normalize_read_at_input(payload.read_at, payload.timezone)
@@ -9160,6 +9565,11 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             if book_format_updated
             else normalize_book_format(existing["book_format"])
         )
+        new_content_warnings = (
+            payload.content_warnings
+            if content_warnings_updated
+            else _normalize_content_warnings_note(existing["content_warnings"])
+        )
         new_source = str(existing["source"] or "manual")
         if new_source == "demo":
             new_source = "manual_history"
@@ -9167,7 +9577,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             new_source = "manual_history"
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, source=?, review=?, "
-            "exclude_from_recommendations=?, tags=?, owned=?, book_format=? WHERE id=?",
+            "exclude_from_recommendations=?, tags=?, owned=?, book_format=?, "
+            "content_warnings=? WHERE id=?",
             (
                 new_rating,
                 new_read_at,
@@ -9177,6 +9588,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 new_tags_json,
                 new_owned,
                 new_book_format,
+                new_content_warnings,
                 read_id,
             ),
         )
@@ -9396,7 +9808,36 @@ def _serialize_reading_history_read_row(
         "tags": normalize_personal_tags(_parse_json_list(updated.get("tags"))),
         "owned": bool(updated.get("owned")),
         "book_format": normalize_book_format(updated.get("book_format")),
+        "content_warnings": _normalize_content_warnings_note(
+            updated.get("content_warnings")
+        ),
         "completions": completions,
+    }
+
+
+@app.put("/api/reading-history/{read_id}/content-warnings")
+def update_reading_history_content_warnings(
+    read_id: int, payload: ContentWarningsNoteIn
+):
+    """Save or clear a private personal content warning note on an existing read entry."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    normalized_note = payload.content_warnings
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        con.execute(
+            "UPDATE reads SET content_warnings=? WHERE id=?",
+            (normalized_note, read_id),
+        )
+    return {
+        "id": read_id,
+        "content_warnings": normalized_note,
+        "job_id": None,
     }
 
 
@@ -12846,6 +13287,7 @@ def _recommendation_rows(
     release_status: str | None = None,
     owned_only: bool = False,
     book_format: str | None = None,
+    on_loan_only: bool = False,
     sort: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
@@ -13016,6 +13458,16 @@ def _recommendation_rows(
         if is_decision_archive or is_shortlist_only
         else muted_genre_keys(connection=connection)
     )
+    cw_terms = (
+        ()
+        if is_decision_archive or is_shortlist_only
+        else content_warning_terms_list(connection=connection)
+    )
+    cw_mode = (
+        "flag"
+        if is_decision_archive or is_shortlist_only
+        else content_warning_mode(connection=connection)
+    )
     clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
@@ -13027,6 +13479,7 @@ def _recommendation_rows(
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
     clean_owned_only = bool(owned_only)
     clean_book_format = _validate_book_format_query(book_format)
+    clean_on_loan_only = bool(on_loan_only)
     raw_started_series = (
         getattr(read_identity_index, "started_series", None)
         or StartedSeriesIndex.empty()
@@ -13057,6 +13510,7 @@ def _recommendation_rows(
         or clean_author_familiarity is not None
         or clean_owned_only
         or clean_book_format is not None
+        or clean_on_loan_only
     )
     if muted_series and not is_decision_archive and not is_shortlist_only:
         mute_candidates = [
@@ -13088,6 +13542,9 @@ def _recommendation_rows(
                 else not read_identity_index.matches(item)
             )
             if is_visible_shortlist:
+                item["matched_content_warnings"] = (
+                    matched_content_warnings(item, cw_terms) if cw_terms else []
+                )
                 visible.append(item)
             continue
         if item["status"] == "imported":
@@ -13098,15 +13555,23 @@ def _recommendation_rows(
                     else not read_identity_index.matches(item)
                 )
                 if is_visible_shortlist:
+                    item["matched_content_warnings"] = (
+                        matched_content_warnings(item, cw_terms) if cw_terms else []
+                    )
                     visible.append(item)
             continue
         if not is_decision_archive:
+            cw_matches = (
+                matched_content_warnings(item, cw_terms) if cw_terms else []
+            )
             if item.get("status") in {"recommended", "new"} and (
                 (muted_keys and is_book_author_muted(item, muted_keys))
                 or (muted_series and is_book_series_muted(item, muted_series))
                 or (muted_genres and is_book_genre_muted(item, muted_genres))
+                or (cw_mode == "hide" and cw_matches)
             ):
                 continue
+            item["matched_content_warnings"] = cw_matches
             eligible_source = eligible_sources.get(int(item["id"]))
             if eligible_source is None:
                 continue
@@ -13152,11 +13617,25 @@ def _recommendation_rows(
             else False
         )
     if visible:
+        visible_ids = [
+            int(item["id"]) for item in visible if item.get("id") is not None
+        ]
         if connection is not None:
             attach_publication_years(connection, [], visible)
+            active_loans_by_cid = fetch_active_loans_by_candidate_ids(
+                connection, visible_ids
+            )
         else:
             with connect() as pub_con:
                 attach_publication_years(pub_con, [], visible)
+                active_loans_by_cid = fetch_active_loans_by_candidate_ids(
+                    pub_con, visible_ids
+                )
+        for item in visible:
+            cid = int(item["id"]) if item.get("id") is not None else None
+            item["active_loan"] = (
+                active_loans_by_cid.get(cid) if cid is not None else None
+            )
     if has_filters:
         if clean_series_mode is not None or (search and search.strip()):
             unhydrated_visible = [
@@ -13202,6 +13681,7 @@ def _recommendation_rows(
                 followed_author_keys=followed_keys,
                 owned_only=clean_owned_only,
                 book_format=clean_book_format,
+                on_loan_only=clean_on_loan_only,
             )
         ]
     if similar_to_read is not None or similar_to_candidate is not None:
@@ -13416,6 +13896,7 @@ def recommendation_list(
     release_status: str | None = None,
     owned_only: bool = False,
     book_format: str | None = None,
+    on_loan_only: bool = False,
     sort: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -13461,6 +13942,7 @@ def recommendation_list(
             release_status=release_status,
             owned_only=owned_only,
             book_format=book_format,
+            on_loan_only=on_loan_only,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -13487,6 +13969,7 @@ def recommendation_list(
                 author_familiarity=author_familiarity,
                 owned_only=owned_only,
                 book_format=book_format,
+                on_loan_only=on_loan_only,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 suppressed_shelf_index=suppressed_shelf_index,
@@ -13525,6 +14008,7 @@ def recommendation_list(
             release_status=release_status,
             owned_only=owned_only,
             book_format=book_format,
+            on_loan_only=on_loan_only,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -13545,6 +14029,7 @@ def recommendation_list(
         item["tags"] = normalize_personal_tags(_parse_json_list(item.get("tags")))
         item["owned"] = bool(item.get("owned"))
         item["book_format"] = normalize_book_format(item.get("book_format"))
+        item.setdefault("active_loan", None)
         item["explanation"] = normalize_explanation_items(
             _parse_json_list(item.get("explanation")),
             genres=item["genres"],
@@ -13587,6 +14072,7 @@ def recommendations(
     release_status: Annotated[str | None, Query()] = None,
     owned_only: Annotated[bool, Query()] = False,
     book_format: Annotated[str | None, Query()] = None,
+    on_loan_only: Annotated[bool, Query()] = False,
     sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
@@ -13649,6 +14135,7 @@ def recommendations(
         release_status=clean_release_status,
         owned_only=owned_only,
         book_format=clean_book_format,
+        on_loan_only=on_loan_only,
         sort=clean_sort,
         include_imported=status in {"saved", "imported", "all"},
         page_summary=page_summary,
@@ -13747,6 +14234,9 @@ def _mark_candidate_read_in_connection(
     candidate_tags = normalize_personal_tags(_parse_json_list(candidate_dict.get("tags")))
     candidate_owned = int(bool(candidate_dict.get("owned")))
     candidate_format = normalize_book_format(candidate_dict.get("book_format"))
+    candidate_content_warnings = _normalize_content_warnings_note(
+        candidate_dict.get("content_warnings")
+    )
     if not existing_is_real:
         target_source = "manual_history" if historical else "manual"
         target_rating = rating
@@ -13767,9 +14257,9 @@ def _mark_candidate_read_in_connection(
         )
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
-            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,tags,owned,book_format) "
+            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,tags,owned,book_format,content_warnings) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -13783,6 +14273,7 @@ def _mark_candidate_read_in_connection(
                 json.dumps(candidate_tags, ensure_ascii=False),
                 target_owned,
                 target_book_format,
+                candidate_content_warnings,
             ),
         )
         read_row_id = int(cursor.lastrowid)
@@ -13839,8 +14330,15 @@ def _mark_candidate_read_in_connection(
             if book_format_provided
             else (existing_book_format or candidate_format)
         )
+        existing_content_warnings = _normalize_content_warnings_note(
+            existing.get("content_warnings")
+        )
+        target_content_warnings = merge_content_warnings_notes(
+            existing_content_warnings,
+            candidate_content_warnings,
+        )
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, tags=?, owned=?, book_format=? WHERE id=?",
+            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, tags=?, owned=?, book_format=?, content_warnings=? WHERE id=?",
             (
                 target_rating,
                 target_read_at,
@@ -13850,6 +14348,7 @@ def _mark_candidate_read_in_connection(
                 json.dumps(target_tags, ensure_ascii=False),
                 target_owned,
                 target_book_format,
+                target_content_warnings,
                 read_row_id,
             ),
         )
@@ -13861,11 +14360,19 @@ def _mark_candidate_read_in_connection(
             review=target_review,
             source=target_source,
         )
+    promote_candidate_active_loan_to_read(
+        con,
+        candidate_id=int(candidate["id"]),
+        read_id=read_row_id,
+    )
     read = con.execute(
-        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format "
+        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,content_warnings "
         "FROM reads WHERE id=?",
         (read_row_id,),
     ).fetchone()
+    migrate_candidate_custom_lists_to_read_in_connection(
+        con, int(candidate["id"]), read_row_id
+    )
     if openlibrary_work_id:
         con.execute(
             "UPDATE reads SET openlibrary_work_id=?,"
@@ -13874,7 +14381,7 @@ def _mark_candidate_read_in_connection(
             (openlibrary_work_id, read["id"]),
         )
         read = con.execute(
-            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format "
+            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,content_warnings "
             "FROM reads WHERE id=?",
             (read["id"],),
         ).fetchone()
@@ -14288,7 +14795,7 @@ def _apply_feedback(
     with transaction() as con:
         candidate = con.execute(
             "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, "
-            "c.shortlist_position, "
+            "c.shortlist_position, c.dnf_reason, c.affects_taste, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(q.flags_json, '[]') AS flags_json "
@@ -14315,6 +14822,17 @@ def _apply_feedback(
                 "id": candidate_id,
                 "status": status,
             }
+        resolved_dnf_reason = (
+            payload.dnf_reason if payload.action == "dnf" else None
+        )
+        resolved_affects_taste: bool | None = (
+            resolve_dnf_affects_taste(resolved_dnf_reason, payload.affects_taste)
+            if payload.action == "dnf"
+            else None
+        )
+        stored_affects_taste = (
+            int(resolved_affects_taste) if resolved_affects_taste is not None else None
+        )
         leaving_shortlist = previous_status in {"saved", "imported"} and status not in {
             "saved",
             "imported",
@@ -14322,24 +14840,27 @@ def _apply_feedback(
         compacted_positions: list[dict[str, int]] | None = None
         if leaving_shortlist:
             con.execute(
-                "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (status, candidate_id),
+                "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (status, resolved_dnf_reason, stored_affects_taste, candidate_id),
             )
+            clear_unshortlisted_candidate_prompts(con, candidate_id)
             compacted_positions = _compact_shortlist_positions_in_connection(con)
             recorded_previous_shortlist_position = previous_shortlist_position
         else:
             con.execute(
-                "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (status, candidate_id),
+                "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (status, resolved_dnf_reason, stored_affects_taste, candidate_id),
             )
             recorded_previous_shortlist_position = None
         feedback_id = con.execute(
-            "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) VALUES(?,?,?,?)",
+            "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,dnf_reason,affects_taste) VALUES(?,?,?,?,?,?)",
             (
                 candidate_id,
                 payload.action,
                 previous_status,
                 recorded_previous_shortlist_position,
+                resolved_dnf_reason,
+                stored_affects_taste,
             ),
         ).lastrowid
         if payload.action in {"maybe_later", "restore"}:
@@ -14384,18 +14905,35 @@ def _apply_feedback(
                 label_kinds=("dnf",),
                 delete_live=True,
             )
+        elif payload.action == "dnf" and not resolved_affects_taste:
+            _clear_explicit_feedback_outcomes(
+                con,
+                candidate_id,
+                event_type="dnf",
+                source=source,
+                label_kinds=("dnf",),
+                delete_live=True,
+            )
         if payload.action == "save":
             label: float | None = 1.0
             label_kind: str | None = "explicit_feedback"
         elif payload.action == "reject":
             label = 0.0
             label_kind = "explicit_feedback"
-        elif payload.action == "dnf":
+        elif payload.action == "dnf" and resolved_affects_taste:
             label = 0.0
             label_kind = "dnf"
         else:
             label = None
             label_kind = None
+        event_metadata: dict[str, Any] | None = (
+            {
+                "dnf_reason": resolved_dnf_reason,
+                "affects_taste": bool(resolved_affects_taste),
+            }
+            if payload.action == "dnf"
+            else None
+        )
         try:
             record_event_in_connection(
                 con,
@@ -14404,6 +14942,7 @@ def _apply_feedback(
                 event_type=payload.action,
                 run_id=payload.run_id,
                 source=source,
+                metadata=event_metadata,
                 label=label,
                 label_kind=label_kind,
                 confidence=0.8 if payload.run_id and label is not None else 0.5,
@@ -14431,6 +14970,12 @@ def _apply_feedback(
         "id": candidate_id,
         "status": status,
     }
+    if payload.action == "dnf":
+        result["dnf_reason"] = resolved_dnf_reason
+        result["affects_taste"] = resolved_affects_taste
+    elif previous_status == "dnf":
+        result["dnf_reason"] = None
+        result["affects_taste"] = None
     if leaving_shortlist and previous_shortlist_position is not None:
         result["shortlist_position"] = None
         result["positions"] = compacted_positions or []
@@ -14469,6 +15014,34 @@ def update_candidate_note(candidate_id: int, payload: CandidateNoteIn):
     return {
         "id": candidate_id,
         "note": normalized_note,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.put("/api/recommendations/{candidate_id}/content-warnings")
+def update_candidate_content_warnings(
+    candidate_id: int, payload: ContentWarningsNoteIn
+):
+    """Save or clear a private personal content warning note on an existing candidate."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    normalized_note = payload.content_warnings
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        con.execute(
+            "UPDATE candidates SET content_warnings=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (normalized_note, candidate_id),
+        )
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "content_warnings": normalized_note,
         "status": status,
         "job_id": None,
     }
@@ -14534,6 +15107,61 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         "id": candidate_id,
         "owned": bool(next_owned),
         "book_format": next_book_format,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.put("/api/recommendations/{candidate_id}/loan")
+def upsert_candidate_loan(candidate_id: int, payload: BookLoanIn):
+    """Create or update the active loan on a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        loan = upsert_active_loan(
+            con,
+            candidate_id=candidate_id,
+            direction=payload.direction,
+            counterparty=payload.counterparty,
+            loaned_at=payload.loaned_at,
+            due_at=payload.due_at,
+            note=payload.note or "",
+        )
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "active_loan": loan,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.post("/api/recommendations/{candidate_id}/loan/return")
+def return_candidate_loan(candidate_id: int):
+    """Mark the active loan on a candidate as returned without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        returned_loan = mark_active_loan_returned(con, candidate_id=candidate_id)
+        if returned_loan is None:
+            raise HTTPException(404, "No active loan found for this book")
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "active_loan": None,
+        "returned_loan": returned_loan,
         "status": status,
         "job_id": None,
     }
@@ -14670,6 +15298,151 @@ def delete_personal_tag_endpoint(payload: TagDeleteIn):
         raise HTTPException(400, str(exc)) from exc
 
 
+@app.get("/api/lists")
+def list_custom_lists_endpoint():
+    """Return all curated personal lists for the active profile."""
+    with connect() as con:
+        return {"lists": list_custom_lists_in_connection(con)}
+
+
+@app.post("/api/lists", status_code=201)
+def create_custom_list_endpoint(payload: CustomListCreateIn):
+    """Create a new curated personal list for the active profile."""
+    try:
+        with transaction() as con:
+            return create_custom_list_in_connection(
+                con, payload.name, payload.description
+            )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/lists/{list_id}")
+def get_custom_list_endpoint(list_id: int):
+    """Return a single curated personal list with its ordered items."""
+    if list_id <= 0:
+        raise HTTPException(404, "Custom list not found.")
+    try:
+        with connect() as con:
+            return get_custom_list_detail_in_connection(con, list_id)
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.put("/api/lists/{list_id}")
+def update_custom_list_endpoint(list_id: int, payload: CustomListUpdateIn):
+    """Rename or update the description of a curated personal list."""
+    if list_id <= 0:
+        raise HTTPException(404, "Custom list not found.")
+    try:
+        with transaction() as con:
+            return update_custom_list_in_connection(
+                con,
+                list_id,
+                name=payload.name,
+                name_provided="name" in payload.model_fields_set,
+                description=payload.description,
+                description_provided="description" in payload.model_fields_set,
+            )
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.delete("/api/lists/{list_id}")
+def delete_custom_list_endpoint(list_id: int):
+    """Delete a curated personal list without affecting any books."""
+    if list_id <= 0:
+        raise HTTPException(404, "Custom list not found.")
+    try:
+        with transaction() as con:
+            return delete_custom_list_in_connection(con, list_id)
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/api/lists/{list_id}/items", status_code=201)
+def add_custom_list_item_endpoint(list_id: int, payload: CustomListItemCreateIn):
+    """Add a shortlisted candidate or finished read to a curated personal list."""
+    if list_id <= 0:
+        raise HTTPException(404, "Custom list not found.")
+    try:
+        with transaction() as con:
+            return add_custom_list_item_in_connection(
+                con,
+                list_id,
+                candidate_id=payload.candidate_id,
+                read_id=payload.read_id,
+                note=payload.note,
+                position=payload.position,
+            )
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.put("/api/lists/{list_id}/items/{item_id}")
+def update_custom_list_item_endpoint(
+    list_id: int, item_id: int, payload: CustomListItemUpdateIn
+):
+    """Update a curated list item's personal note and/or position atomically."""
+    if list_id <= 0 or item_id <= 0:
+        raise HTTPException(404, "Custom list item not found.")
+    try:
+        with transaction() as con:
+            return update_custom_list_item_in_connection(
+                con,
+                list_id,
+                item_id,
+                note=payload.note,
+                note_provided="note" in payload.model_fields_set,
+                position=payload.position,
+                position_provided="position" in payload.model_fields_set,
+            )
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.put("/api/lists/{list_id}/items/{item_id}/position")
+def reorder_custom_list_item_endpoint(
+    list_id: int, item_id: int, payload: CustomListItemPositionIn
+):
+    """Atomically move a curated list item to a 1-based position and compact positions."""
+    if list_id <= 0 or item_id <= 0:
+        raise HTTPException(404, "Custom list item not found.")
+    try:
+        with transaction() as con:
+            final_position, positions = reorder_custom_list_item_in_connection(
+                con, list_id, item_id, payload.position
+            )
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "id": item_id,
+        "list_id": list_id,
+        "position": final_position,
+        "positions": positions,
+    }
+
+
+@app.delete("/api/lists/{list_id}/items/{item_id}")
+def remove_custom_list_item_endpoint(list_id: int, item_id: int):
+    """Remove a book from a curated personal list and compact remaining positions."""
+    if list_id <= 0 or item_id <= 0:
+        raise HTTPException(404, "Custom list item not found.")
+    try:
+        with transaction() as con:
+            return remove_custom_list_item_in_connection(con, list_id, item_id)
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 def _undo_feedback_in_connection(
     con,
     candidate_id: int,
@@ -14765,6 +15538,23 @@ def _undo_feedback_in_connection(
                 "WHERE candidate_id=?",
                 (stripped_undo_flags, candidate_id),
             )
+    restored_dnf_reason: str | None = None
+    restored_affects_taste: bool | None = None
+    if previous_status == "dnf":
+        prior_dnf_row = con.execute(
+            f"SELECT dnf_reason, affects_taste FROM feedback f "
+            f"WHERE f.candidate_id=? AND f.action='dnf' AND f.id != ? AND {feedback_active_sql('f')} "
+            "ORDER BY f.id DESC LIMIT 1",
+            (candidate_id, decision_id),
+        ).fetchone()
+        if prior_dnf_row is not None:
+            restored_dnf_reason = normalize_dnf_reason(prior_dnf_row["dnf_reason"])
+            restored_affects_taste = normalize_stored_affects_taste(
+                prior_dnf_row["affects_taste"]
+            )
+    stored_restored_affects_taste = (
+        int(restored_affects_taste) if restored_affects_taste is not None else None
+    )
     leaving_shortlist = current_status in {"saved", "imported"} and previous_status not in {
         "saved",
         "imported",
@@ -14778,15 +15568,21 @@ def _undo_feedback_in_connection(
     shortlist_position_changed = False
     if leaving_shortlist:
         con.execute(
-            "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            (previous_status, candidate_id),
+            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (
+                previous_status,
+                restored_dnf_reason,
+                stored_restored_affects_taste,
+                candidate_id,
+            ),
         )
+        clear_unshortlisted_candidate_prompts(con, candidate_id)
         compacted_positions = _compact_shortlist_positions_in_connection(con)
         restored_shortlist_position = None
         shortlist_position_changed = current_shortlist_position is not None
     elif returning_to_shortlist:
         con.execute(
-            "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (previous_status, candidate_id),
         )
         if previous_shortlist_position is not None:
@@ -14801,8 +15597,13 @@ def _undo_feedback_in_connection(
             restored_shortlist_position = None
     else:
         con.execute(
-            "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            (previous_status, candidate_id),
+            "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (
+                previous_status,
+                restored_dnf_reason,
+                stored_restored_affects_taste,
+                candidate_id,
+            ),
         )
     con.execute(
         "UPDATE feedback SET undone_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -14846,6 +15647,17 @@ def _undo_feedback_in_connection(
     undo_label: float | None = None
     undo_label_kind: str | None = None
     undo_confidence: float | None = None
+    undo_metadata: dict[str, Any] | None = None
+    prior_dnf_affects_taste = (
+        restored_affects_taste
+        if restored_affects_taste is not None
+        else default_dnf_affects_taste(restored_dnf_reason)
+    )
+    if compensation == "dnf":
+        undo_metadata = {
+            "dnf_reason": restored_dnf_reason,
+            "affects_taste": bool(prior_dnf_affects_taste),
+        }
 
     if decision["action"] != "dnf" and compensation in {"save", "reject", "maybe_later", "dnf"}:
         prior_event = con.execute(
@@ -14864,7 +15676,9 @@ def _undo_feedback_in_connection(
             )
             if prior_run_id and _run_impression(con, prior_run_id, candidate_id) is None:
                 prior_run_id = None
-            if compensation in {"save", "reject", "dnf"}:
+            if compensation in {"save", "reject"} or (
+                compensation == "dnf" and prior_dnf_affects_taste
+            ):
                 expected_label_kind = "dnf" if compensation == "dnf" else "explicit_feedback"
                 archived_prior = con.execute(
                     "SELECT run_id,confidence "
@@ -14893,7 +15707,10 @@ def _undo_feedback_in_connection(
                     undo_confidence = 0.8 if prior_run_id else 0.5
             else:
                 undo_run_id = undone_run_id or prior_run_id
-        elif prior_event is None and compensation in {"save", "reject", "dnf"}:
+        elif prior_event is None and (
+            compensation in {"save", "reject"}
+            or (compensation == "dnf" and prior_dnf_affects_taste)
+        ):
             legacy_prior = con.execute(
                 f"SELECT id,action FROM feedback f "
                 f"WHERE f.candidate_id=? AND {feedback_active_sql('f')} "
@@ -14957,6 +15774,7 @@ def _undo_feedback_in_connection(
             event_type=compensation,
             run_id=undo_run_id,
             source=source,
+            metadata=undo_metadata,
             label=undo_label,
             label_kind=undo_label_kind,
             confidence=undo_confidence,
@@ -14971,17 +15789,31 @@ def _undo_feedback_in_connection(
             unhidden_ids_out=_unhidden_ids_out,
         )
         refreshed = con.execute(
-            "SELECT status, shortlist_position FROM candidates WHERE id=?", (candidate_id,)
+            "SELECT status, shortlist_position, dnf_reason, affects_taste FROM candidates WHERE id=?",
+            (candidate_id,),
         ).fetchone()
         if refreshed is not None:
             final_status = str(refreshed["status"])
             restored_shortlist_position = _normalize_shortlist_position(
                 refreshed["shortlist_position"]
             )
+            if final_status == "dnf":
+                restored_dnf_reason = normalize_dnf_reason(refreshed["dnf_reason"])
+                restored_affects_taste = normalize_stored_affects_taste(
+                    refreshed["affects_taste"]
+                )
+            else:
+                restored_dnf_reason = None
+                restored_affects_taste = None
     undo_result: dict[str, Any] = {"id": candidate_id, "status": final_status}
     if shortlist_position_changed:
         undo_result["shortlist_position"] = restored_shortlist_position
         undo_result["positions"] = compacted_positions or []
+    if final_status == "dnf" or current_status == "dnf":
+        undo_result["dnf_reason"] = restored_dnf_reason if final_status == "dnf" else None
+        undo_result["affects_taste"] = (
+            restored_affects_taste if final_status == "dnf" else None
+        )
     return undo_result
 
 
@@ -15032,7 +15864,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             con, exclude_quarantined=True
         )
         candidate = con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,{quality_projection} "
+            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
             (candidate_id,),
@@ -15058,31 +15890,34 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                 ).fetchall()
             )
         )
-        read, already_present = _mark_candidate_read_in_connection(
-            con,
-            candidate,
-            rating=payload.rating,
-            session_id=payload.session_id,
-            run_id=payload.run_id,
-            read_timezone=validated_iana_timezone(payload.timezone),
-            historical=bool(payload.historical),
-            read_at=normalized_read_at,
-            rating_provided="rating" in payload.model_fields_set,
-            read_at_provided="read_at" in payload.model_fields_set,
-            review=payload.review,
-            review_provided="review" in payload.model_fields_set,
-            owned=payload.owned,
-            owned_provided="owned" in payload.model_fields_set,
-            book_format=normalized_book_format,
-            book_format_provided="book_format" in payload.model_fields_set,
-            strip_unverified_read_isbn=(
-                unverified_quality_isbn13
-                if unverified_quality_isbn13 and not prior_read_had_quality_isbn
-                else ""
-            ),
-        )
+        try:
+            read, already_present = _mark_candidate_read_in_connection(
+                con,
+                candidate,
+                rating=payload.rating,
+                session_id=payload.session_id,
+                run_id=payload.run_id,
+                read_timezone=validated_iana_timezone(payload.timezone),
+                historical=bool(payload.historical),
+                read_at=normalized_read_at,
+                rating_provided="rating" in payload.model_fields_set,
+                read_at_provided="read_at" in payload.model_fields_set,
+                review=payload.review,
+                review_provided="review" in payload.model_fields_set,
+                owned=payload.owned,
+                owned_provided="owned" in payload.model_fields_set,
+                book_format=normalized_book_format,
+                book_format_provided="book_format" in payload.model_fields_set,
+                strip_unverified_read_isbn=(
+                    unverified_quality_isbn13
+                    if unverified_quality_isbn13 and not prior_read_had_quality_isbn
+                    else ""
+                ),
+            )
+        except CustomListNoteMergeConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
         con.execute(
-            "UPDATE candidates SET status='read',shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE candidates SET status='read',shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (candidate_id,),
         )
         projected_read = read_identity_rows_with_current_verified_work_ids(
@@ -15111,8 +15946,18 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             if cid != candidate_id
         ]
         if transitioned_shortlist_ids:
+            for sibling_id in transitioned_shortlist_ids:
+                promote_candidate_active_loan_to_read(
+                    con, candidate_id=sibling_id, read_id=read_id
+                )
+                try:
+                    migrate_candidate_custom_lists_to_read_in_connection(
+                        con, sibling_id, read_id
+                    )
+                except CustomListNoteMergeConflictError as exc:
+                    raise HTTPException(409, str(exc)) from exc
             refreshed_meta_row = con.execute(
-                "SELECT tags, owned, book_format FROM reads WHERE id=?",
+                "SELECT tags, owned, book_format, content_warnings FROM reads WHERE id=?",
                 (read_id,),
             ).fetchone()
             if refreshed_meta_row is not None:
@@ -15121,8 +15966,14 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     "tags": refreshed_meta_row["tags"],
                     "owned": refreshed_meta_row["owned"],
                     "book_format": refreshed_meta_row["book_format"],
+                    "content_warnings": refreshed_meta_row["content_warnings"],
                 }
         _compact_shortlist_positions_in_connection(con)
+        promoted_prompt_count = promote_shortlist_prompts_to_read(
+            con,
+            [candidate_id, *transitioned_shortlist_ids],
+            read_id,
+        )
         reconcile_hidden_candidates(
             con,
             candidate_ids=[candidate_id, *transitioned_shortlist_ids],
@@ -15159,11 +16010,13 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "tags": normalize_personal_tags(_parse_json_list(read["tags"])),
         "owned": bool(read["owned"]),
         "book_format": normalize_book_format(read["book_format"]),
+        "content_warnings": _normalize_content_warnings_note(read["content_warnings"]),
         "job_id": job_id,
         "read_work_identities_job_id": read_work_identities_job_id,
         "read_metadata_job_id": read_metadata_job_id,
         "already_present": already_present,
         "transitioned_shortlist_ids": transitioned_shortlist_ids,
+        "promoted_prompt_count": promoted_prompt_count,
     }
 
 
@@ -15261,13 +16114,14 @@ def _apply_bulk_feedback(
                 if previous_shortlist_position is not None:
                     any_ranked_left_shortlist = True
                 con.execute(
-                    "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (target_status, candidate_id),
                 )
+                clear_unshortlisted_candidate_prompts(con, candidate_id)
                 recorded_previous_shortlist_position = previous_shortlist_position
             else:
                 con.execute(
-                    "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    "UPDATE candidates SET status=?,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (target_status, candidate_id),
                 )
                 recorded_previous_shortlist_position = None
@@ -19664,6 +20518,12 @@ def safe_settings(
         "followed_authors": followed_authors_list(connection=connection, private=private),
         "muted_series": muted_series_list(connection=connection, private=private),
         "muted_genres": muted_genres_list(connection=connection, private=private),
+        "content_warning_terms": content_warning_terms_list(
+            connection=connection, private=private
+        ),
+        "content_warning_mode": content_warning_mode(
+            connection=connection, private=private
+        ),
         "external_link_templates": external_link_templates_list(
             connection=connection, private=private
         ),
@@ -19853,6 +20713,58 @@ def remove_muted_genre(payload: MutedGenreUnmuteIn):
     return {"removed": removed, "unmuted": removed_entry, "muted_genres": updated}
 
 
+class ContentWarningTermIn(BaseModel):
+    term: str = Field(min_length=1, max_length=256)
+
+
+class ContentWarningRemoveIn(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+
+
+class ContentWarningModeIn(BaseModel):
+    mode: Literal["flag", "hide"]
+
+
+@app.post("/api/settings/content-warnings")
+def add_content_warning(payload: ContentWarningTermIn):
+    try:
+        entry, updated, added = add_content_warning_term(payload.term)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "term": entry,
+        "added": added,
+        "content_warning_terms": updated,
+        "content_warning_mode": content_warning_mode(),
+    }
+
+
+@app.post("/api/settings/content-warnings/remove")
+def delete_content_warning(payload: ContentWarningRemoveIn):
+    try:
+        removed_entry, updated, removed = remove_content_warning_term(payload.key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "removed": removed,
+        "removed_term": removed_entry,
+        "content_warning_terms": updated,
+        "content_warning_mode": content_warning_mode(),
+    }
+
+
+@app.put("/api/settings/content-warnings/mode")
+def update_content_warning_mode(payload: ContentWarningModeIn):
+    try:
+        updated_mode = set_content_warning_mode(payload.mode)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "mode": updated_mode,
+        "content_warning_mode": updated_mode,
+    }
+
+
 class ExternalLinkTemplateIn(BaseModel):
     id: str = Field(default="", max_length=64)
     label: str = Field(min_length=1, max_length=60)
@@ -19915,6 +20827,9 @@ class SavedFilterPresetFiltersIn(BaseModel):
     source_id: int | None = None
     sort: str | None = None
     tag: str = Field(default="", max_length=40)
+    owned_only: bool = False
+    book_format: str = Field(default="", max_length=32)
+    search_mode: str = Field(default="literal", max_length=32)
 
 
 class SavedFilterPresetMutationIn(BaseModel):
@@ -19968,6 +20883,187 @@ def update_reading_goals(payload: ReadingGoalMutationIn):
         "year": normalized_year,
         "goal": goal,
         "reading_goals": updated,
+    }
+
+
+class ReadingChallengeCreateIn(BaseModel):
+    title: Any = None
+    year: Any = None
+    description: Any = ""
+    prompts: list[Any] | None = None
+
+
+class ReadingChallengeUpdateIn(BaseModel):
+    title: Any = None
+    year: Any = None
+    description: Any = None
+    archived: Any = None
+
+
+class ChallengePromptCreateIn(BaseModel):
+    title: Any = None
+    candidate_id: Any = None
+    read_id: Any = None
+
+
+class ChallengePromptUpdateIn(BaseModel):
+    title: Any = None
+    candidate_id: Any = None
+    read_id: Any = None
+
+
+class ChallengePromptReorderIn(BaseModel):
+    prompt_ids: list[Any]
+
+
+@app.get("/api/challenges")
+def get_reading_challenges(include_archived: bool = True):
+    return {
+        "challenges": list_reading_challenges(include_archived=include_archived),
+        "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.post("/api/challenges", status_code=201)
+def create_challenge_endpoint(payload: ReadingChallengeCreateIn):
+    try:
+        challenge, challenges = create_reading_challenge(
+            title=payload.title,
+            year=payload.year,
+            description=payload.description,
+            prompts=payload.prompts,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "challenge": challenge,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.patch("/api/challenges/{challenge_id}")
+def update_challenge_endpoint(challenge_id: int, payload: ReadingChallengeUpdateIn):
+    try:
+        challenge, challenges = update_reading_challenge(
+            challenge_id,
+            title=payload.title,
+            title_provided="title" in payload.model_fields_set,
+            year=payload.year,
+            year_provided="year" in payload.model_fields_set,
+            description=payload.description,
+            description_provided="description" in payload.model_fields_set,
+            archived=payload.archived,
+            archived_provided="archived" in payload.model_fields_set,
+        )
+    except ChallengeNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "challenge": challenge,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.delete("/api/challenges/{challenge_id}")
+def delete_challenge_endpoint(challenge_id: int):
+    try:
+        challenges = delete_reading_challenge(challenge_id)
+    except ChallengeNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {
+        "deleted": True,
+        "challenge_id": challenge_id,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.post("/api/challenges/{challenge_id}/prompts", status_code=201)
+def create_challenge_prompt_endpoint(
+    challenge_id: int,
+    payload: ChallengePromptCreateIn,
+):
+    try:
+        prompt, challenges = create_challenge_prompt(
+            challenge_id,
+            title=payload.title,
+            candidate_id=payload.candidate_id,
+            read_id=payload.read_id,
+        )
+    except ChallengeNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "prompt": prompt,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.put("/api/challenges/{challenge_id}/prompts/reorder")
+def reorder_challenge_prompts_endpoint(
+    challenge_id: int,
+    payload: ChallengePromptReorderIn,
+):
+    try:
+        challenge, challenges = reorder_challenge_prompts(
+            challenge_id,
+            payload.prompt_ids,
+        )
+    except ChallengeNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "challenge": challenge,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.patch("/api/challenges/{challenge_id}/prompts/{prompt_id}")
+def update_challenge_prompt_endpoint(
+    challenge_id: int,
+    prompt_id: int,
+    payload: ChallengePromptUpdateIn,
+):
+    try:
+        prompt, challenges = update_challenge_prompt(
+            challenge_id,
+            prompt_id,
+            title=payload.title,
+            title_provided="title" in payload.model_fields_set,
+            candidate_id=payload.candidate_id,
+            candidate_id_provided="candidate_id" in payload.model_fields_set,
+            read_id=payload.read_id,
+            read_id_provided="read_id" in payload.model_fields_set,
+        )
+    except ChallengePromptNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "prompt": prompt,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.delete("/api/challenges/{challenge_id}/prompts/{prompt_id}")
+def delete_challenge_prompt_endpoint(challenge_id: int, prompt_id: int):
+    try:
+        challenges = delete_challenge_prompt(challenge_id, prompt_id)
+    except ChallengePromptNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {
+        "deleted": True,
+        "prompt_id": prompt_id,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
     }
 
 
@@ -20416,6 +21512,7 @@ def api_recommendations(
     release_status: Annotated[str | None, Query()] = None,
     owned_only: Annotated[bool, Query()] = False,
     book_format: Annotated[str | None, Query()] = None,
+    on_loan_only: Annotated[bool, Query()] = False,
     sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
@@ -20446,6 +21543,7 @@ def api_recommendations(
         release_status=release_status,
         owned_only=owned_only,
         book_format=book_format,
+        on_loan_only=on_loan_only,
         sort=sort,
         seed_run_id=seed_run_id,
     )
@@ -20454,6 +21552,26 @@ def api_recommendations(
 @api_v1.put("/recommendations/{candidate_id}/metadata")
 def api_update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     return update_candidate_metadata(candidate_id, payload)
+
+
+@api_v1.put("/recommendations/{candidate_id}/loan")
+def api_upsert_candidate_loan(candidate_id: int, payload: BookLoanIn):
+    return upsert_candidate_loan(candidate_id, payload)
+
+
+@api_v1.post("/recommendations/{candidate_id}/loan/return")
+def api_return_candidate_loan(candidate_id: int):
+    return return_candidate_loan(candidate_id)
+
+
+@api_v1.put("/reading-history/{read_id}/loan")
+def api_upsert_reading_history_loan(read_id: int, payload: BookLoanIn):
+    return upsert_reading_history_loan(read_id, payload)
+
+
+@api_v1.post("/reading-history/{read_id}/loan/return")
+def api_return_reading_history_loan(read_id: int):
+    return return_reading_history_loan(read_id)
 
 
 @api_v1.post("/recommendations/bulk-feedback")

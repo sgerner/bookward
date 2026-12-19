@@ -1,0 +1,102 @@
+"""Canonical DNF reason presets and taste-signal defaults."""
+
+from __future__ import annotations
+
+from typing import Any
+
+DNF_REASON_PRESETS: tuple[str, ...] = (
+    "wrong_mood",
+    "loan_expired",
+    "pacing",
+    "writing_style",
+    "content",
+    "lost_interest",
+    "other",
+)
+VALID_DNF_REASONS: frozenset[str] = frozenset(DNF_REASON_PRESETS)
+
+SITUATIONAL_DNF_REASONS: frozenset[str] = frozenset(
+    {
+        "wrong_mood",
+        "loan_expired",
+    }
+)
+TASTE_DNF_REASONS: frozenset[str] = frozenset(
+    {
+        "pacing",
+        "writing_style",
+        "content",
+        "lost_interest",
+        "other",
+    }
+)
+
+DNF_REASON_ERROR = (
+    "Invalid dnf_reason. Choose wrong_mood, loan_expired, pacing, "
+    "writing_style, content, lost_interest, or other."
+)
+DNF_AFFECTS_TASTE_ERROR = "affects_taste must be a boolean or null"
+
+
+def normalize_dnf_reason(value: Any) -> str | None:
+    """Normalize a stored or incoming DNF reason preset; returns None if unrecognized."""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return None
+    return cleaned if cleaned in VALID_DNF_REASONS else None
+
+
+def validate_dnf_reason(value: Any) -> str | None:
+    """Validate an incoming DNF reason preset; raises ValueError on invalid input."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise ValueError(DNF_REASON_ERROR)
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in VALID_DNF_REASONS:
+        raise ValueError(DNF_REASON_ERROR)
+    return cleaned
+
+
+def validate_affects_taste(value: Any) -> bool | None:
+    """Validate an incoming optional affects_taste boolean."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    raise ValueError(DNF_AFFECTS_TASTE_ERROR)
+
+
+def normalize_stored_affects_taste(value: Any) -> bool | None:
+    """Normalize a stored SQLite INTEGER/bool affects_taste column value."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    return None
+
+
+def default_dnf_affects_taste(dnf_reason: str | None) -> bool:
+    """Return whether a DNF reason counts as a negative taste signal by default."""
+    normalized = normalize_dnf_reason(dnf_reason)
+    if normalized in SITUATIONAL_DNF_REASONS:
+        return False
+    return True
+
+
+def resolve_dnf_affects_taste(
+    dnf_reason: str | None,
+    affects_taste: bool | None,
+) -> bool:
+    """Resolve the effective affects_taste boolean, honoring explicit user overrides."""
+    if affects_taste is not None:
+        return bool(affects_taste)
+    return default_dnf_affects_taste(dnf_reason)

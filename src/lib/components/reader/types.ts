@@ -1,11 +1,20 @@
 import type { SubmitFunction } from "$app/forms";
 import type { BackupStatus } from "#lib/backup-status.js";
 import type { BookFormat } from "#lib/book-format.js";
+import type { BookLoan } from "#lib/book-loans.js";
 import type { ExternalLinkTemplate } from "#lib/external-links.js";
 import type { SavedFilterPreset } from "#lib/filter-presets.js";
 import type { ReadingGoalsMap } from "#lib/reading-goals.js";
+import type {
+  ChallengeShortlistOption,
+  ReadingChallenge,
+} from "#lib/reading-challenges.js";
 import type { FollowedAuthor, MutedAuthor } from "#lib/muted-authors.js";
 import type { MutedGenre } from "#lib/muted-genres.js";
+import type {
+  ContentWarningMode,
+  ContentWarningTerm,
+} from "#lib/content-warnings.js";
 import type { UndoFollowedAuthor } from "#lib/notification-channels.js";
 import type { MutedSeries } from "#lib/muted-series.js";
 import type {
@@ -37,6 +46,8 @@ export type PageProfile = Omit<
   | "followed_authors"
   | "muted_series"
   | "muted_genres"
+  | "content_warning_terms"
+  | "content_warning_mode"
   | "external_link_templates"
   | "saved_filter_presets"
   | "reading_goals"
@@ -46,6 +57,8 @@ export type PageProfile = Omit<
   followed_authors?: FollowedAuthor[];
   muted_series?: MutedSeries[];
   muted_genres?: MutedGenre[];
+  content_warning_terms?: ContentWarningTerm[];
+  content_warning_mode?: ContentWarningMode;
   external_link_templates?: ExternalLinkTemplate[];
   saved_filter_presets?: SavedFilterPreset[];
   reading_goals?: ReadingGoalsMap;
@@ -69,6 +82,8 @@ export type ActionDeltaPayload = {
   backupStatus?: Partial<PageBackupStatus>;
   catalogQuality?: CatalogQuality;
   catalogAuditPatch?: Partial<CatalogAuditStatus>;
+  readingChallenges?: ReadingChallenge[];
+  challengeShortlistBooks?: ChallengeShortlistOption[];
 };
 
 export type ActionResponseData = {
@@ -378,6 +393,8 @@ export type ReadingHistoryItem = {
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;
+  active_loan?: BookLoan | null;
+  content_warnings?: string | null;
   page_count: number | null;
   genres: string[];
   series_label?: string | null;

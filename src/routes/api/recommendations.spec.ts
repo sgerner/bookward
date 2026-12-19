@@ -30,8 +30,10 @@ import { GET } from "./recommendations/+server";
 afterEach(() => vi.clearAllMocks());
 
 const PAGE_BOOK_KEYS = [
+  "active_loan",
   "author",
   "book_format",
+  "content_warnings",
   "cover_url",
   "explanation",
   "first_publication_year",
@@ -39,6 +41,7 @@ const PAGE_BOOK_KEYS = [
   "id",
   "is_standalone",
   "known_author",
+  "matched_content_warnings",
   "metadata_confidence",
   "note",
   "owned",
@@ -152,9 +155,12 @@ describe("recommendations endpoint", () => {
           isbn13: "9780000000007",
           isbn10: "0000000007",
           note: "",
+          content_warnings: null,
+          matched_content_warnings: [],
           tags: [],
           owned: false,
           book_format: null,
+          active_loan: null,
         },
       ],
       has_more: false,
@@ -226,9 +232,12 @@ describe("recommendations endpoint", () => {
       reason: "Similar to a 5-star read · Trusted source",
       status: "recommended",
       note: "",
+      content_warnings: null,
+      matched_content_warnings: [],
       tags: [],
       owned: false,
       book_format: null,
+      active_loan: null,
     });
   });
 
