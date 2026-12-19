@@ -4440,6 +4440,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
         verify_decision_evidence_replay,
     )
     from afterword_engine.database import (
+        BOOK_QUOTES_MIGRATION_VERSION,
         CANDIDATES_NOTE_MIGRATION_VERSION,
         CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION,
         FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION,
@@ -4472,7 +4473,8 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     assert READ_COMPLETIONS_MIGRATION_VERSION <= MIGRATIONS[-1][0]
     assert SHORTLIST_POSITION_MIGRATION_VERSION <= MIGRATIONS[-1][0]
     assert FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION <= MIGRATIONS[-1][0]
-    assert OWNED_FORMAT_MIGRATION_VERSION == MIGRATIONS[-1][0]
+    assert OWNED_FORMAT_MIGRATION_VERSION <= MIGRATIONS[-1][0]
+    assert BOOK_QUOTES_MIGRATION_VERSION == MIGRATIONS[-1][0]
     db_module._validate_migrations()
 
     for invalid_migrations in (

@@ -166,6 +166,7 @@ READ_COMPLETIONS_MIGRATION_VERSION = 54
 SHORTLIST_POSITION_MIGRATION_VERSION = 55
 FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION = 56
 OWNED_FORMAT_MIGRATION_VERSION = 57
+BOOK_QUOTES_MIGRATION_VERSION = 58
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2508,6 +2509,23 @@ MIGRATIONS = [
         ALTER TABLE reads ADD COLUMN book_format TEXT;
         ALTER TABLE candidates ADD COLUMN owned INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE candidates ADD COLUMN book_format TEXT;
+        """,
+    ),
+    (
+        BOOK_QUOTES_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS book_quotes (
+            id INTEGER PRIMARY KEY,
+            read_id INTEGER NOT NULL REFERENCES reads(id) ON DELETE CASCADE,
+            quote_text TEXT NOT NULL,
+            location_type TEXT CHECK (location_type IS NULL OR location_type IN ('page', 'chapter', 'percent')),
+            location_value TEXT,
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_book_quotes_read_id_created_at
+            ON book_quotes(read_id, created_at DESC);
         """,
     ),
 ]
@@ -8379,6 +8397,74 @@ def fetch_read_completions_map(
         grouped.setdefault(serialized["read_id"], []).append(serialized)
     for completions in grouped.values():
         completions.sort(key=completion_recency_key, reverse=True)
+    return grouped
+
+
+def serialize_book_quote(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Serialize a book_quotes row into a consistent JSON-safe dictionary."""
+    raw_loc_type = row.get("location_type")
+    loc_type = str(raw_loc_type).strip() or None if raw_loc_type is not None else None
+    raw_loc_value = row.get("location_value")
+    loc_value = str(raw_loc_value).strip() or None if raw_loc_value is not None else None
+    serialized: dict[str, Any] = {
+        "id": int(row["id"]),
+        "read_id": int(row["read_id"]),
+        "quote_text": str(row.get("quote_text") or ""),
+        "location_type": loc_type,
+        "location_value": loc_value,
+        "note": str(row.get("note") or ""),
+        "created_at": str(row.get("created_at") or ""),
+        "updated_at": str(row.get("updated_at") or ""),
+    }
+    if "book_title" in row:
+        serialized["book_title"] = str(row.get("book_title") or "")
+    if "book_author" in row:
+        serialized["book_author"] = str(row.get("book_author") or "")
+    return serialized
+
+
+def book_quote_recency_key(row: Mapping[str, Any]) -> tuple[str, int]:
+    """Sort key where larger tuples represent newer quotes."""
+    return (str(row.get("created_at") or ""), int(row.get("id") or 0))
+
+
+def fetch_book_quotes_map(
+    con: sqlite3.Connection,
+    read_ids: Collection[int] | None = None,
+) -> dict[int, list[dict[str, Any]]]:
+    """Batch-load book_quotes grouped by read_id, ordered newest first."""
+    if not _table_exists(con, "book_quotes"):
+        return {}
+    if read_ids is not None:
+        unique_ids = sorted({int(rid) for rid in read_ids if int(rid) > 0})
+        if not unique_ids:
+            return {}
+        fetched: list[sqlite3.Row] = []
+        chunk_size = 500
+        for start in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            fetched.extend(
+                con.execute(
+                    "SELECT id, read_id, quote_text, location_type, location_value, "
+                    "note, created_at, updated_at "
+                    f"FROM book_quotes WHERE read_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+            )
+    else:
+        fetched = con.execute(
+            "SELECT id, read_id, quote_text, location_type, location_value, "
+            "note, created_at, updated_at "
+            "FROM book_quotes"
+        ).fetchall()
+
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for row in fetched:
+        serialized = serialize_book_quote(dict(row))
+        grouped.setdefault(serialized["read_id"], []).append(serialized)
+    for quotes in grouped.values():
+        quotes.sort(key=book_quote_recency_key, reverse=True)
     return grouped
 
 

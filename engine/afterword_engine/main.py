@@ -93,6 +93,7 @@ from .database import (
     unfollow_author,
     muted_series_list,
     external_link_templates_list,
+    fetch_book_quotes_map,
     fetch_earliest_read_at_map,
     fetch_read_completions_map,
     resolve_earliest_read_at,
@@ -107,6 +108,7 @@ from .database import (
     saved_filter_presets_list,
     validate_reading_goal_year,
     summarize_personal_tags,
+    serialize_book_quote,
     serialize_read_completion,
     sync_latest_completion_from_read,
     sync_read_from_completions,
@@ -117,6 +119,12 @@ from .database import (
     upsert_setting,
     upsert_settings,
     verify_restore_fence,
+)
+from .book_quotes import (
+    escape_like_pattern,
+    validate_quote_location,
+    validate_quote_note,
+    validate_quote_text,
 )
 from .backups import (
     BackupError,
@@ -4559,6 +4567,20 @@ class ReadingHistoryDeleteIn(BaseModel):
     target_status: ReadingHistoryDeleteTarget = "discover"
 
 
+class BookQuoteCreateIn(BaseModel):
+    quote_text: Any = None
+    location_type: Any = None
+    location_value: Any = None
+    note: Any = ""
+
+
+class BookQuoteUpdateIn(BaseModel):
+    quote_text: Any = None
+    location_type: Any = None
+    location_value: Any = None
+    note: Any = None
+
+
 class ReadCompletionCreateIn(BaseModel):
     read_at: str | None = Field(default=None, max_length=64)
     rating: int | float | None = None
@@ -8824,6 +8846,10 @@ def reading_history():
             connection,
             [int(raw["id"]) for raw in raw_reads],
         )
+        quotes_by_read_id = fetch_book_quotes_map(
+            connection,
+            [int(raw["id"]) for raw in raw_reads],
+        )
         preceding_impression_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
         items = []
         for raw in raw_reads:
@@ -8902,6 +8928,8 @@ def reading_history():
                     "series_volume": series_meta.series_volume,
                     "series_key": series_key,
                     "completions": completions_by_read_id.get(read_id, []),
+                    "quotes": quotes_by_read_id.get(read_id, []),
+                    "quote_count": len(quotes_by_read_id.get(read_id, [])),
                     "rank_score": best_score,
                     "algorithm_score": None,
                     "algorithm_explanation": [],
@@ -9606,6 +9634,268 @@ def delete_reading_history_completion(read_id: int, completion_id: int):
         "deleted_id": completion_id,
         "item": _serialize_reading_history_read_row(updated, completions),
         "job_id": job_id,
+    }
+
+
+@app.get("/api/reading-history/{read_id}/quotes")
+def list_reading_history_quotes(read_id: int):
+    """Return all saved quotes for a book in reading history, ordered newest first."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with connect() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        quotes = fetch_book_quotes_map(con, [read_id]).get(read_id, [])
+    return {
+        "quotes": quotes,
+        "quote_count": len(quotes),
+    }
+
+
+@app.post("/api/reading-history/{read_id}/quotes", status_code=201)
+def create_reading_history_quote(read_id: int, payload: BookQuoteCreateIn):
+    """Save a new quote with optional location and note for a book in reading history."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    try:
+        quote_text = validate_quote_text(payload.quote_text)
+        note = validate_quote_note(payload.note)
+        location_type, location_value = validate_quote_location(
+            payload.location_type,
+            payload.location_value,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        cursor = con.execute(
+            "INSERT INTO book_quotes (read_id, quote_text, location_type, location_value, note) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (read_id, quote_text, location_type, location_value, note),
+        )
+        quote_id = int(cursor.lastrowid or 0)
+        created_row = dict(
+            con.execute(
+                "SELECT id, read_id, quote_text, location_type, location_value, "
+                "note, created_at, updated_at "
+                "FROM book_quotes WHERE id=?",
+                (quote_id,),
+            ).fetchone()
+        )
+        quotes = fetch_book_quotes_map(con, [read_id]).get(read_id, [])
+    return {
+        "quote": serialize_book_quote(created_row),
+        "quotes": quotes,
+        "quote_count": len(quotes),
+    }
+
+
+@app.put("/api/reading-history/{read_id}/quotes/{quote_id}")
+def update_reading_history_quote(
+    read_id: int,
+    quote_id: int,
+    payload: BookQuoteUpdateIn,
+):
+    """Update an existing saved quote for a book in reading history."""
+    if read_id <= 0 or quote_id <= 0:
+        raise HTTPException(404, "Quote entry not found")
+
+    fields_set = payload.model_fields_set
+    quote_text_updated = "quote_text" in fields_set
+    location_type_updated = "location_type" in fields_set
+    location_value_updated = "location_value" in fields_set
+    note_updated = "note" in fields_set
+    if not (
+        quote_text_updated
+        or location_type_updated
+        or location_value_updated
+        or note_updated
+    ):
+        raise HTTPException(
+            400,
+            "Provide quote_text, location_type, location_value, or note to update.",
+        )
+
+    with transaction() as con:
+        existing_read = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing_read:
+            raise HTTPException(404, "Read entry not found")
+        existing_quote = con.execute(
+            "SELECT id, read_id, quote_text, location_type, location_value, "
+            "note, created_at, updated_at "
+            "FROM book_quotes WHERE id=? AND read_id=?",
+            (quote_id, read_id),
+        ).fetchone()
+        if not existing_quote:
+            raise HTTPException(404, "Quote entry not found")
+
+        try:
+            next_quote_text = (
+                validate_quote_text(payload.quote_text)
+                if quote_text_updated
+                else str(existing_quote["quote_text"])
+            )
+            next_note = (
+                validate_quote_note(payload.note)
+                if note_updated
+                else str(existing_quote["note"] or "")
+            )
+            if location_type_updated or location_value_updated:
+                raw_loc_type = (
+                    payload.location_type
+                    if location_type_updated
+                    else existing_quote["location_type"]
+                )
+                if location_type_updated and not location_value_updated and (
+                    raw_loc_type is None
+                    or (isinstance(raw_loc_type, str) and not raw_loc_type.strip())
+                ):
+                    raw_loc_value = None
+                else:
+                    raw_loc_value = (
+                        payload.location_value
+                        if location_value_updated
+                        else existing_quote["location_value"]
+                    )
+                next_loc_type, next_loc_value = validate_quote_location(
+                    raw_loc_type,
+                    raw_loc_value,
+                )
+            else:
+                next_loc_type = existing_quote["location_type"]
+                next_loc_value = existing_quote["location_value"]
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        con.execute(
+            "UPDATE book_quotes "
+            "SET quote_text=?, location_type=?, location_value=?, note=?, "
+            "updated_at=CURRENT_TIMESTAMP "
+            "WHERE id=? AND read_id=?",
+            (
+                next_quote_text,
+                next_loc_type,
+                next_loc_value,
+                next_note,
+                quote_id,
+                read_id,
+            ),
+        )
+        updated_row = dict(
+            con.execute(
+                "SELECT id, read_id, quote_text, location_type, location_value, "
+                "note, created_at, updated_at "
+                "FROM book_quotes WHERE id=?",
+                (quote_id,),
+            ).fetchone()
+        )
+        quotes = fetch_book_quotes_map(con, [read_id]).get(read_id, [])
+    return {
+        "quote": serialize_book_quote(updated_row),
+        "quotes": quotes,
+        "quote_count": len(quotes),
+    }
+
+
+@app.delete("/api/reading-history/{read_id}/quotes/{quote_id}")
+def delete_reading_history_quote(read_id: int, quote_id: int):
+    """Delete a saved quote from a book in reading history."""
+    if read_id <= 0 or quote_id <= 0:
+        raise HTTPException(404, "Quote entry not found")
+    with transaction() as con:
+        existing_read = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing_read:
+            raise HTTPException(404, "Read entry not found")
+        existing_quote = con.execute(
+            "SELECT id FROM book_quotes WHERE id=? AND read_id=?",
+            (quote_id, read_id),
+        ).fetchone()
+        if not existing_quote:
+            raise HTTPException(404, "Quote entry not found")
+        con.execute(
+            "DELETE FROM book_quotes WHERE id=? AND read_id=?",
+            (quote_id, read_id),
+        )
+        quotes = fetch_book_quotes_map(con, [read_id]).get(read_id, [])
+    return {
+        "deleted_id": quote_id,
+        "quotes": quotes,
+        "quote_count": len(quotes),
+    }
+
+
+@app.get("/api/quotes")
+def search_book_quotes(
+    q: str = "",
+    read_id: int | None = None,
+    limit: int = 50,
+):
+    """Search saved book quotes across the active profile's reading history."""
+    if read_id is not None and read_id <= 0:
+        raise HTTPException(400, "read_id must be a positive integer.")
+    if limit < 1 or limit > 200:
+        raise HTTPException(400, "limit must be between 1 and 200.")
+
+    term = q.strip()
+    where_clauses: list[str] = []
+    params: list[Any] = []
+
+    if read_id is not None:
+        where_clauses.append("q.read_id = ?")
+        params.append(read_id)
+
+    if term:
+        pattern = f"%{escape_like_pattern(term.casefold())}%"
+        where_clauses.append(
+            "(LOWER(q.quote_text) LIKE ? ESCAPE '\\' "
+            "OR LOWER(q.note) LIKE ? ESCAPE '\\' "
+            "OR LOWER(r.title) LIKE ? ESCAPE '\\' "
+            "OR LOWER(r.author) LIKE ? ESCAPE '\\')"
+        )
+        params.extend([pattern, pattern, pattern, pattern])
+
+    where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+    with connect() as con:
+        total_row = con.execute(
+            "SELECT COUNT(*) AS total "
+            "FROM book_quotes q "
+            "JOIN reads r ON r.id = q.read_id "
+            f"{where_sql}",
+            params,
+        ).fetchone()
+        total = int(total_row["total"]) if total_row else 0
+        matched_rows = con.execute(
+            "SELECT q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
+            "q.note, q.created_at, q.updated_at, "
+            "r.title AS book_title, r.author AS book_author "
+            "FROM book_quotes q "
+            "JOIN reads r ON r.id = q.read_id "
+            f"{where_sql} "
+            "ORDER BY q.created_at DESC, q.id DESC "
+            "LIMIT ?",
+            [*params, limit],
+        ).fetchall()
+
+    return {
+        "quotes": [serialize_book_quote(dict(row_item)) for row_item in matched_rows],
+        "total": total,
     }
 
 
