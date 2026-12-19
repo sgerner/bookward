@@ -986,4 +986,111 @@ describe("Saved Discover views reconcile load errors, source fallbacks, and simi
     );
     expect(discoverUrlSearch).not.toContain("search_mode");
   });
+
+  it("excludes nonempty semantic Discover presets from the Settings digest picker, warns when a previously selected preset becomes semantic, and keeps literal presets working", async () => {
+    await session.evaluate(`(() => {
+      window.__mountReader(
+        {
+          profile: {
+            digest: {
+              enabled: false,
+              channels: [],
+              day: 1,
+              time: "09:00",
+              timezone: "UTC",
+              minimum_score: 80,
+              maximum_books: 5,
+              only_new: true,
+              filter_preset_id: "semantic-space",
+              filter_preset_name: null,
+              filter_preset_missing: true,
+              app_url: "http://bookward.test",
+              discord_webhook_set: false,
+              email_to: "",
+              email_from: "",
+              smtp_host: "",
+              smtp_port: 587,
+              smtp_security: "starttls",
+              smtp_username_set: false,
+              smtp_password_set: false,
+              last_delivery: null,
+            },
+            saved_filter_presets: [
+              {
+                id: "literal-captivity",
+                name: "Literal captivity",
+                view: "discover",
+                filters: {
+                  q: "captivity",
+                  genre: "Science Fiction",
+                  search_mode: "literal",
+                },
+              },
+              {
+                id: "semantic-empty",
+                name: "Semantic empty",
+                view: "discover",
+                filters: {
+                  q: "",
+                  genre: "Mystery",
+                  search_mode: "semantic",
+                },
+              },
+              {
+                id: "semantic-space",
+                name: "Semantic space",
+                view: "discover",
+                filters: {
+                  q: "found family on a spaceship",
+                  genre: "Science Fiction",
+                  search_mode: "semantic",
+                },
+              },
+            ],
+          },
+        },
+        "http://bookward.test/?view=settings",
+      );
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('select[name="filterPresetId"]') !== null`,
+      "Settings digest saved view picker rendered",
+    );
+
+    const pickerState = await session.evaluate<{
+      optionValues: string[];
+      selectedValue: string;
+      sectionText: string;
+    }>(`(() => {
+      const select = document.querySelector('select[name="filterPresetId"]');
+      const section = select?.closest("div");
+      return {
+        optionValues: Array.from(select?.options ?? []).map((opt) => opt.value),
+        selectedValue: select?.value ?? "",
+        sectionText: section?.textContent?.replace(/\\s+/g, " ").trim() ?? "",
+      };
+    })()`);
+
+    expect(pickerState.optionValues).toEqual([
+      "",
+      "literal-captivity",
+      "semantic-empty",
+    ]);
+    expect(pickerState.selectedValue).toBe("");
+    expect(pickerState.sectionText).toContain("now uses semantic search");
+
+    // Selecting the literal preset still works and shows the Discover summary.
+    const literalSummary = await session.evaluate<string>(`(() => {
+      const select = document.querySelector('select[name="filterPresetId"]');
+      select.value = "literal-captivity";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      window.__flush();
+      return select.closest("div")?.textContent?.replace(/\\s+/g, " ").trim() ?? "";
+    })()`);
+
+    expect(literalSummary).toContain(
+      "Science Fiction · Search “captivity” · Matches your Discover saved view",
+    );
+  });
 });

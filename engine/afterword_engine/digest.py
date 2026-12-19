@@ -18,6 +18,7 @@ import sqlite3
 import ssl
 import time
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from email.utils import formatdate, parseaddr
@@ -186,6 +187,21 @@ def digest_config(values: dict | None = None) -> dict:
     }
 
 
+def is_digest_unsupported_semantic_preset(
+    preset: Mapping[str, object] | None,
+) -> bool:
+    """Return True when a preset uses semantic search with a non-empty query."""
+
+    if not isinstance(preset, Mapping):
+        return False
+    raw_filters = preset.get("filters")
+    if not isinstance(raw_filters, Mapping):
+        return False
+    search_mode = str(raw_filters.get("search_mode") or "literal").strip().lower()
+    query = str(raw_filters.get("q") or "").strip()
+    return search_mode == "semantic" and bool(query)
+
+
 def resolve_digest_filter_preset(
     config: dict,
     *,
@@ -196,9 +212,10 @@ def resolve_digest_filter_preset(
     """Resolve the configured Discover saved view for a digest.
 
     Returns ``(preset, missing)``. When no ``filter_preset_id`` is configured,
-    returns ``(None, False)``. When a configured ID no longer exists (or does
-    not target ``discover``), returns ``(None, True)`` so callers can fall back
-    safely without crashing scheduled runs.
+    returns ``(None, False)``. When a configured ID no longer exists, does not
+    target ``discover``, or uses an unsupported semantic search query, returns
+    ``(None, True)`` so callers can fall back safely without crashing scheduled
+    runs.
     """
 
     preset_id = str(config.get("filter_preset_id") or "").strip()
@@ -213,6 +230,7 @@ def resolve_digest_filter_preset(
         if (
             str(item.get("id") or "") == preset_id
             and str(item.get("view") or "") == "discover"
+            and not is_digest_unsupported_semantic_preset(item)
         ):
             return dict(item), False
     return None, True
@@ -322,14 +340,22 @@ def validate_digest_config(
             available_presets = (
                 presets if presets is not None else saved_filter_presets_list()
             )
-            matched = any(
-                str(item.get("id") or "") == filter_preset_id
-                and str(item.get("view") or "") == "discover"
-                for item in available_presets
+            matched = next(
+                (
+                    item
+                    for item in available_presets
+                    if str(item.get("id") or "") == filter_preset_id
+                    and str(item.get("view") or "") == "discover"
+                ),
+                None,
             )
-            if not matched:
+            if matched is None:
                 raise ValueError(
                     "Digest saved view must match an existing Discover saved view"
+                )
+            if is_digest_unsupported_semantic_preset(matched):
+                raise ValueError(
+                    "Weekly digests do not support Discover saved views with semantic search queries"
                 )
 
 
@@ -761,6 +787,10 @@ def _candidate_rows(
         read_rows, read_metadata
     )
     read_index = ReadIdentityIndex.from_reads(projected_reads)
+    if is_digest_unsupported_semantic_preset(preset):
+        raise ValueError(
+            "Weekly digests do not support Discover saved views with semantic search queries"
+        )
     raw_preset_filters = preset.get("filters") if isinstance(preset, dict) else None
     preset_filters = raw_preset_filters if isinstance(raw_preset_filters, dict) else None
     muted_series = muted_series_list()

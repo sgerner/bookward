@@ -72,9 +72,11 @@
   import {
     canRunDigestNow,
     canTestDigestChannel,
+    digestSupportedDiscoverPresets,
     formatDigestPresetSummary,
     hasSavedDigestChannelCredentials,
     hasUnsavedDigestChanges,
+    isDigestSupportedPreset,
     sentDigestEditions,
     shouldShowDigestTestButton,
     visibleDigestDeliveries,
@@ -1908,13 +1910,27 @@
       hasUnreadableDigestSmtp ||
       hasUnreadableDigestWebhook,
   );
-  const discoverFilterPresets = $derived(
+  const allDiscoverFilterPresets = $derived(
     normalizeSavedFilterPresets(profile.saved_filter_presets ?? []).filter(
       (preset) => preset.view === "discover",
     ),
   );
+  const discoverFilterPresets = $derived(
+    digestSupportedDiscoverPresets(allDiscoverFilterPresets),
+  );
+  const hasSemanticDiscoverPresets = $derived(
+    allDiscoverFilterPresets.length > discoverFilterPresets.length,
+  );
   const savedDigestFilterPresetId = $derived(
     String(profile.digest.filter_preset_id ?? "").trim(),
+  );
+  const savedDigestFilterPresetSemantic = $derived(
+    savedDigestFilterPresetId !== "" &&
+      allDiscoverFilterPresets.some(
+        (preset) =>
+          preset.id === savedDigestFilterPresetId &&
+          !isDigestSupportedPreset(preset),
+      ),
   );
   const savedDigestFilterPresetMissing = $derived(
     Boolean(profile.digest.filter_preset_missing) ||
@@ -4844,17 +4860,25 @@
                   <p class="mt-1.5 text-xs text-surface-700-300">
                     {formatDigestPresetSummary(selectedDigestFilterPreset)}
                   </p>
+                {:else if savedDigestFilterPresetSemantic && digestFilterPresetId === ""}
+                  <p class="mt-2 border-l-2 border-warning-500 preset-tonal-warning p-2.5 text-xs leading-5 text-surface-900-100">
+                    Your previously selected Discover saved view now uses semantic search, which weekly digests do not support. Weekly digests currently fall back to all recommendations. Save settings to clear this notice or pick another view.
+                  </p>
                 {:else if savedDigestFilterPresetMissing && digestFilterPresetId === ""}
                   <p class="mt-2 border-l-2 border-warning-500 preset-tonal-warning p-2.5 text-xs leading-5 text-surface-900-100">
                     Your previously selected Discover saved view was deleted. Weekly digests currently fall back to all recommendations. Save settings to clear this notice or pick another view.
                   </p>
                 {:else if discoverFilterPresets.length === 0}
                   <p class="mt-1.5 text-xs text-surface-700-300">
-                    Save a filtered view in Discover to scope your weekly digest.
+                    {hasSemanticDiscoverPresets
+                      ? "Weekly digests only support Discover saved views with literal search or no search query."
+                      : "Save a filtered view in Discover to scope your weekly digest."}
                   </p>
                 {:else}
                   <p class="mt-1.5 text-xs text-surface-700-300">
-                    Choose a saved Discover view to scope weekly picks, or include all recommendations.
+                    {hasSemanticDiscoverPresets
+                      ? "Choose a saved Discover view to scope weekly picks, or include all recommendations. Semantic search views aren’t shown because weekly digests use literal search."
+                      : "Choose a saved Discover view to scope weekly picks, or include all recommendations."}
                   </p>
                 {/if}
               </div>

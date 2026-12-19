@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 
 from afterword_engine import digest, main
@@ -14,6 +15,7 @@ from afterword_engine.database import (
     mutate_saved_filter_presets,
     private_settings,
     row,
+    save_saved_filter_presets,
     transaction,
 )
 from auth_helpers import authenticated_headers
@@ -539,3 +541,233 @@ def test_preset_scoped_digest_excludes_suppressed_shelf_items(tmp_path, monkeypa
     assert "The Mercy of Gods" in sent_discord[0]["content"]
     assert "Caliban's War" not in sent_discord[0]["content"]
     assert "Translation State" not in sent_discord[0]["content"]
+
+
+def test_digest_rejects_nonempty_semantic_preset_and_keeps_literal_presets_working(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "digest-semantic-presets.db"))
+    _seed_test_catalog()
+
+    semantic_preset, _, _ = mutate_saved_filter_presets(
+        "add",
+        name="Semantic space thriller",
+        view="discover",
+        filters={
+            "q": "captivity",
+            "search_mode": "semantic",
+            "genre": "Science Fiction",
+        },
+    )
+    semantic_empty_q_preset, _, _ = mutate_saved_filter_presets(
+        "add",
+        name="Semantic empty query",
+        view="discover",
+        filters={
+            "q": "",
+            "search_mode": "semantic",
+            "genre": "Mystery",
+        },
+    )
+    literal_preset, _, _ = mutate_saved_filter_presets(
+        "add",
+        name="Literal captivity",
+        view="discover",
+        filters={
+            "q": "captivity",
+            "search_mode": "literal",
+            "genre": "Science Fiction",
+        },
+    )
+    assert semantic_preset is not None
+    assert semantic_empty_q_preset is not None
+    assert literal_preset is not None
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+
+        # Nonempty semantic preset is rejected with HTTP 400.
+        res = client.put(
+            "/api/digest/settings",
+            headers=headers,
+            json={
+                "enabled": False,
+                "channels": [],
+                "day": 2,
+                "time": "09:00",
+                "timezone": "UTC",
+                "minimum_score": 80,
+                "maximum_books": 5,
+                "only_new": True,
+                "filter_preset_id": semantic_preset["id"],
+                "app_url": "https://books.example.com",
+            },
+        )
+        assert res.status_code == 400
+        assert "semantic search" in res.json()["detail"].lower()
+
+        # Semantic mode with empty q is allowed (no search query to diverge).
+        res = client.put(
+            "/api/digest/settings",
+            headers=headers,
+            json={
+                "enabled": False,
+                "channels": [],
+                "day": 2,
+                "time": "09:00",
+                "timezone": "UTC",
+                "minimum_score": 80,
+                "maximum_books": 5,
+                "only_new": True,
+                "filter_preset_id": semantic_empty_q_preset["id"],
+                "app_url": "https://books.example.com",
+            },
+        )
+        assert res.status_code == 200
+        assert res.json()["digest"]["filter_preset_id"] == semantic_empty_q_preset["id"]
+        assert [item["title"] for item in digest.digest_preview(private_settings())["items"]] == [
+            "Harbor of Glass"
+        ]
+
+        # Literal preset with nonempty q continues to work end-to-end.
+        res = client.put(
+            "/api/digest/settings",
+            headers=headers,
+            json={
+                "enabled": False,
+                "channels": [],
+                "day": 2,
+                "time": "09:00",
+                "timezone": "UTC",
+                "minimum_score": 80,
+                "maximum_books": 5,
+                "only_new": True,
+                "filter_preset_id": literal_preset["id"],
+                "app_url": "https://books.example.com",
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()["digest"]
+        assert body["filter_preset_id"] == literal_preset["id"]
+        assert body["filter_preset_name"] == "Literal captivity"
+        assert body["filter_preset_missing"] is False
+        preview = digest.digest_preview(private_settings())
+        assert [item["title"] for item in preview["items"]] == ["The Mercy of Gods"]
+
+
+def test_edited_selected_preset_becoming_semantic_is_rejected_and_falls_back_safely(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "digest-edited-semantic.db"))
+    _seed_test_catalog()
+
+    literal_preset, _, _ = mutate_saved_filter_presets(
+        "add",
+        name="Space picks",
+        view="discover",
+        filters={
+            "q": "captivity",
+            "search_mode": "literal",
+            "genre": "Science Fiction",
+        },
+    )
+    assert literal_preset is not None
+    preset_id = str(literal_preset["id"])
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        res = client.put(
+            "/api/digest/settings",
+            headers=headers,
+            json={
+                "enabled": False,
+                "channels": [],
+                "day": 2,
+                "time": "09:00",
+                "timezone": "UTC",
+                "minimum_score": 80,
+                "maximum_books": 2,
+                "only_new": True,
+                "filter_preset_id": preset_id,
+                "app_url": "https://books.example.com",
+            },
+        )
+        assert res.status_code == 200
+        assert [item["title"] for item in digest.digest_preview(private_settings())["items"]] == [
+            "The Mercy of Gods"
+        ]
+
+        # Edit the already-selected preset to use semantic search with a nonempty query.
+        edited = save_saved_filter_presets(
+            [
+                {
+                    "id": preset_id,
+                    "name": "Space picks",
+                    "view": "discover",
+                    "filters": {
+                        "q": "captivity",
+                        "search_mode": "semantic",
+                        "genre": "Science Fiction",
+                    },
+                }
+            ]
+        )
+        assert edited[0]["id"] == preset_id
+
+        # Re-saving digest settings with the now-semantic preset is rejected.
+        res = client.put(
+            "/api/digest/settings",
+            headers=headers,
+            json={
+                "enabled": False,
+                "channels": [],
+                "day": 3,
+                "time": "09:00",
+                "timezone": "UTC",
+                "minimum_score": 80,
+                "maximum_books": 2,
+                "only_new": True,
+                "filter_preset_id": preset_id,
+                "app_url": "https://books.example.com",
+            },
+        )
+        assert res.status_code == 400
+        assert "semantic search" in res.json()["detail"].lower()
+
+    # Settings, preview, and scheduled delivery never silently apply q literally.
+    with transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('digest_enabled', '1')"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('digest_channels', 'discord')"
+        )
+
+    current = private_settings()
+    safe = digest.safe_digest_settings(current)
+    assert safe["filter_preset_id"] == preset_id
+    assert safe["filter_preset_name"] is None
+    assert safe["filter_preset_missing"] is True
+
+    preview = digest.digest_preview(current)
+    assert preview["filter_preset_missing"] is True
+    assert preview["filter_preset_name"] is None
+    assert [item["title"] for item in preview["items"]] == [
+        "Lantern of Ash",
+        "Caliban's War (The Expanse, #2)",
+    ]
+
+    with pytest.raises(ValueError, match="semantic search"):
+        digest._candidate_rows(digest.digest_config(current), preset=edited[0])
+
+    sent_discord: list[dict] = []
+
+    async def fake_discord(_config, payload):
+        sent_discord.append(payload)
+
+    monkeypatch.setattr(digest, "_send_discord", fake_discord)
+    result = asyncio.run(digest.send_digest(current, automatic=True))
+    assert result["status"] == "sent"
+    assert result["items"] == 2
+    assert "Bookward · new recommendations" in sent_discord[0]["content"]
+    assert "Bookward · Space picks" not in sent_discord[0]["content"]

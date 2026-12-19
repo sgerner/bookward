@@ -325,8 +325,25 @@ export function sentDigestEditions(
   return [...byPeriod.values()];
 }
 
+export function isDigestSupportedPreset(preset: SavedFilterPreset): boolean {
+  if (preset.view !== "discover") return false;
+  return !(
+    preset.filters.search_mode === "semantic" &&
+    preset.filters.q.trim() !== ""
+  );
+}
+
+export function digestSupportedDiscoverPresets(
+  presets: readonly SavedFilterPreset[],
+): SavedFilterPreset[] {
+  return presets.filter(isDigestSupportedPreset);
+}
+
 export function formatDigestPresetSummary(preset: SavedFilterPreset): string {
   const f = preset.filters;
+  if (f.search_mode === "semantic" && f.q.trim() !== "") {
+    return "Semantic search isn’t supported in weekly digests";
+  }
   const parts: string[] = [];
   if (f.release_status === "upcoming") parts.push("Upcoming");
   else if (f.release_status === "published") parts.push("Published");
@@ -350,13 +367,7 @@ export function formatDigestPresetSummary(preset: SavedFilterPreset): string {
   } else if (f.published_before !== null) {
     parts.push(`Through ${f.published_before}`);
   }
-  if (f.q) {
-    parts.push(
-      f.search_mode === "semantic"
-        ? `Semantic search “${f.q}”`
-        : `Search “${f.q}”`,
-    );
-  }
+  if (f.q) parts.push(`Search “${f.q}”`);
   if (f.source_id !== null) parts.push("Specific source");
   parts.push("Matches your Discover saved view");
   return parts.join(" · ");
