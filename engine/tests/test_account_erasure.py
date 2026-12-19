@@ -141,6 +141,55 @@ def _populate_profile_activity(profile_id: str) -> dict:
                 "VALUES('openlibrary',?,?,'OL123W','assoc-run-1')",
                 (read_id, candidate_id),
             )
+            con.execute(
+                "INSERT INTO read_completions(read_id,read_at,rating,review,source) "
+                "VALUES(?,?,?,?,?)",
+                (read_id, "2026-01-15", 5.0, "Re-read favorite", "manual"),
+            )
+            con.execute(
+                "INSERT INTO book_quotes(read_id,quote_text,location_type,location_value,note) "
+                "VALUES(?,?,?,?,?)",
+                (read_id, "One flesh, one end.", "page", "42", "Personal highlight"),
+            )
+            con.execute(
+                "INSERT INTO reading_challenges(title,year,description) VALUES(?,?,?)",
+                ("2026 Bingo", "2026", "Personal reading challenge"),
+            )
+            challenge_id = con.execute(
+                "SELECT id FROM reading_challenges WHERE title='2026 Bingo' LIMIT 1"
+            ).fetchone()[0]
+            con.execute(
+                "INSERT INTO reading_challenge_prompts(challenge_id,title,position,candidate_id,read_id) "
+                "VALUES(?,?,?,?,?)",
+                (challenge_id, "Locked tomb prompt", 0, candidate_id, read_id),
+            )
+            con.execute(
+                "INSERT OR IGNORE INTO custom_lists(name,description) VALUES(?,?)",
+                ("Locked Tomb", "Personal shelf list"),
+            )
+            custom_list_id = con.execute(
+                "SELECT id FROM custom_lists WHERE name='Locked Tomb' LIMIT 1"
+            ).fetchone()[0]
+            con.execute(
+                "INSERT OR IGNORE INTO custom_list_items(list_id,read_id,position,note) "
+                "VALUES(?,?,?,?)",
+                (custom_list_id, read_id, 1, "Owned hardcover"),
+            )
+            con.execute(
+                "INSERT OR IGNORE INTO custom_list_items(list_id,candidate_id,position,note) "
+                "VALUES(?,?,?,?)",
+                (custom_list_id, candidate_id, 2, "Next up"),
+            )
+            con.execute(
+                "INSERT OR IGNORE INTO book_loans(read_id,direction,counterparty,loaned_at,note) "
+                "VALUES(?,?,?,?,?)",
+                (read_id, "lent", "Alex Rivera", "2026-02-01", "Signed copy"),
+            )
+            con.execute(
+                "INSERT OR IGNORE INTO book_loans(candidate_id,direction,counterparty,loaned_at,note) "
+                "VALUES(?,?,?,?,?)",
+                (candidate_id, "borrowed", "Samira Patel", "2026-02-05", "Return next month"),
+            )
         asyncio.run(score_all("local", "hashing-768", "", ""))
         candidates = rows("SELECT * FROM candidates")
         run_id = create_recommendation_run(candidates, status="recommended")
@@ -977,6 +1026,13 @@ def test_erasing_legacy_wipes_personal_rows_and_snapshots_while_preserving_share
             "recommendation_runs",
             "scoring_batches",
             "recommendation_evidence_vectors",
+            "custom_lists",
+            "custom_list_items",
+            "reading_challenges",
+            "reading_challenge_prompts",
+            "book_loans",
+            "book_quotes",
+            "read_completions",
         ):
             assert row(f"SELECT COUNT(*) AS count FROM {table}")["count"] == 0
 
@@ -987,10 +1043,68 @@ def test_erasing_legacy_wipes_personal_rows_and_snapshots_while_preserving_share
         )
         assert overview.status_code == 200
     with profile_scope("legacy"):
-        assert row("SELECT COUNT(*) AS count FROM reads")["count"] == 0
-        assert row("SELECT COUNT(*) AS count FROM candidates")["count"] == 0
-        assert row("SELECT COUNT(*) AS count FROM settings")["count"] == 0
-        assert row("SELECT COUNT(*) AS count FROM sources")["count"] == 0
+        for table in (
+            "reads",
+            "candidates",
+            "settings",
+            "sources",
+            "custom_lists",
+            "custom_list_items",
+            "reading_challenges",
+            "reading_challenge_prompts",
+            "book_loans",
+            "book_quotes",
+            "read_completions",
+        ):
+            assert row(f"SELECT COUNT(*) AS count FROM {table}")["count"] == 0
+
+
+def test_legacy_personal_tables_cover_latest_schema(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "schema-guard.db"))
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+    initialize(seed_demo=False)
+
+    non_personal_and_evidence_purged_tables = {
+        "schema_migrations",
+        "recommendation_evidence_budget",
+        # Cleared by purge_recommendation_evidence(..., clear_all_evidence=True)
+        # and/or cascading deletes from recommendation_runs / recommendation_run_evidence.
+        "recommendation_evidence_events",
+        "recommendation_evidence_exposures",
+        "recommendation_evidence_outcomes",
+        "recommendation_run_evidence",
+        "recommendation_run_evidence_candidates",
+        "recommendation_run_evidence_scoring_batches",
+        "recommendation_run_evidence_vectors",
+    }
+
+    legacy_tables = database._LEGACY_PERSONAL_TABLES
+    assert len(legacy_tables) == len(set(legacy_tables)), "Duplicate entries in _LEGACY_PERSONAL_TABLES"
+
+    with connect() as con:
+        schema_tables = {
+            str(item[0])
+            for item in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        }
+        assert set(legacy_tables) <= schema_tables
+        uncovered = schema_tables - set(legacy_tables) - non_personal_and_evidence_purged_tables
+        assert uncovered == set(), (
+            f"Tables missing from _LEGACY_PERSONAL_TABLES or explicit non-personal allowlist: {sorted(uncovered)}"
+        )
+
+        # Verify child-before-parent ordering for all foreign keys within _LEGACY_PERSONAL_TABLES.
+        positions = {table: idx for idx, table in enumerate(legacy_tables)}
+        for table in legacy_tables:
+            for fk in con.execute(f"PRAGMA foreign_key_list({table})").fetchall():
+                parent = str(fk[2])
+                if parent in positions and parent != table:
+                    assert positions[table] < positions[parent], (
+                        f"Child table {table!r} must appear before parent table {parent!r} "
+                        "in _LEGACY_PERSONAL_TABLES"
+                    )
 
 
 def test_deleting_profile_during_concurrent_scoring_and_heartbeat_leaves_zero_resurrected_files(
