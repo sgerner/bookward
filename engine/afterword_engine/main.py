@@ -4049,6 +4049,12 @@ def get_identity_backup_status(request: Request):
     return identity_backup_status()
 
 
+# Allowlisted verbatim in src/lib/server/engine.ts (SAFE_EXACT_5XX_MESSAGES).
+IDENTITY_BACKUP_FAILED_MESSAGE = (
+    "The identity-registry backup could not be completed."
+)
+
+
 @app.post("/admin/auth-backups/create")
 def make_identity_backup(request: Request):
     _require_admin(request)
@@ -4058,9 +4064,7 @@ def make_identity_backup(request: Request):
         raise HTTPException(400, safe_error_message(exc, limit=240)) from exc
     except (OSError, sqlite3.Error) as exc:
         LOGGER.exception("Manual identity-registry backup failed")
-        raise HTTPException(
-            500, "The identity-registry backup could not be completed."
-        ) from exc
+        raise HTTPException(500, IDENTITY_BACKUP_FAILED_MESSAGE) from exc
     return {"backup": created, "status": identity_backup_status()}
 
 
