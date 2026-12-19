@@ -12781,7 +12781,7 @@ def _recommendation_rows(
     )
     cw_terms = (
         ()
-        if is_decision_archive
+        if is_decision_archive or is_shortlist_only
         else content_warning_terms_list(connection=connection)
     )
     cw_mode = (

@@ -276,9 +276,9 @@ def test_discover_and_digest_flag_vs_hide_mode(isolated_db):
 
     by_id_shortlist = {row["id"]: row for row in shortlist_flag}
     assert shortlist_match_id in by_id_shortlist
-    assert by_id_shortlist[shortlist_match_id]["matched_content_warnings"] == [
-        "animal harm"
-    ]
+    assert matched_content_warnings(
+        by_id_shortlist[shortlist_match_id], content_warning_terms_list()
+    ) == ["animal harm"]
 
     # Flag mode in weekly digest: matching candidate is retained with metadata
     digest_flag = digest.digest_preview({"minimum_score": 80, "maximum_books": 10})["items"]
@@ -290,7 +290,7 @@ def test_discover_and_digest_flag_vs_hide_mode(isolated_db):
     assert rec_clean_id in digest_flag_ids
 
     # Hide mode: Discover and weekly digest exclude matching recommended book,
-    # while Shortlist book remains visible with matched_content_warnings!
+    # while Shortlist book remains visible and never hidden!
     set_content_warning_mode("hide")
     with connect() as con:
         discover_hide = _recommendation_rows(con, statuses=("recommended",), limit=None)
@@ -302,9 +302,9 @@ def test_discover_and_digest_flag_vs_hide_mode(isolated_db):
 
     shortlist_hide_by_id = {row["id"]: row for row in shortlist_hide}
     assert shortlist_match_id in shortlist_hide_by_id
-    assert shortlist_hide_by_id[shortlist_match_id]["matched_content_warnings"] == [
-        "animal harm"
-    ]
+    assert matched_content_warnings(
+        shortlist_hide_by_id[shortlist_match_id], content_warning_terms_list()
+    ) == ["animal harm"]
 
     digest_hide = digest.digest_preview({"minimum_score": 80, "maximum_books": 10})["items"]
     digest_hide_ids = {item["id"] for item in digest_hide}

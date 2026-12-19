@@ -562,7 +562,13 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 			.filter((l) => l.role === 'region')
 			.map((l) => l.name);
 
-		expect(cloudGroupNames).toEqual(['models.dev selector', 'Discord', 'Email', 'Webhook']);
+		expect(cloudGroupNames).toEqual([
+			'models.dev selector',
+			'Discord',
+			'Email',
+			'Webhook',
+			'Content warning display mode'
+		]);
 		expect(cloudRegionNames).toEqual(
 			expect.arrayContaining([
 				'Backup & recovery',
@@ -622,7 +628,13 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 			.map((l) => l.name);
 		const ollamaControlNames = ollamaAudit.controlSummaries.map((c) => c.name);
 
-		expect(ollamaGroupNames).toEqual(['Installed Ollama models', 'Discord', 'Email', 'Webhook']);
+		expect(ollamaGroupNames).toEqual([
+			'Installed Ollama models',
+			'Discord',
+			'Email',
+			'Webhook',
+			'Content warning display mode'
+		]);
 		expect(ollamaControlNames).toEqual(
 			expect.arrayContaining([
 				'Filter discovered models',

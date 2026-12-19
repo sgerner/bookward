@@ -5937,6 +5937,7 @@
       <form
         method="POST"
         action="?/setContentWarningMode"
+        aria-label="Set content warning mode to flag"
         class="inline-flex"
         use:enhance={setPending(
           "content-warning-mode-flag",
@@ -5966,6 +5967,7 @@
       <form
         method="POST"
         action="?/setContentWarningMode"
+        aria-label="Set content warning mode to hide"
         class="inline-flex"
         use:enhance={setPending(
           "content-warning-mode-hide",
