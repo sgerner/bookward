@@ -13,10 +13,11 @@ from auth_helpers import authenticated_headers
 
 from afterword_engine import profiles
 from afterword_engine.config import settings
-from afterword_engine.database import initialize, transaction
+from afterword_engine.database import connect, initialize, transaction
 from afterword_engine.library_export import (
     LIBRARY_CSV_HEADERS,
     LIBRARY_EXPORT_SCHEMA_VERSION,
+    export_library_csv,
     neutralize_csv_cell,
 )
 from afterword_engine.main import app
@@ -37,8 +38,8 @@ def _seed_sample_library() -> None:
         cur = con.execute(
             "INSERT INTO reads "
             "(title, author, rating, read_at, isbn, review, tags, page_count, "
-            "source, exclude_from_recommendations, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "source, exclude_from_recommendations, owned, book_format, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 "The Left Hand of Darkness",
                 "Ursula K. Le Guin",
@@ -50,6 +51,8 @@ def _seed_sample_library() -> None:
                 304,
                 "custom_csv",
                 0,
+                1,
+                "print",
                 "2025-01-15 10:00:00",
             ),
         )
@@ -84,8 +87,8 @@ def _seed_sample_library() -> None:
         con.execute(
             "INSERT INTO reads "
             "(title, author, rating, read_at, isbn, review, tags, page_count, "
-            "source, exclude_from_recommendations, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "source, exclude_from_recommendations, owned, book_format, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 "A Technical Manual",
                 "Jane Doe",
@@ -97,6 +100,8 @@ def _seed_sample_library() -> None:
                 420,
                 "manual",
                 1,
+                0,
+                "ebook",
                 "2024-06-10 08:00:00",
             ),
         )
@@ -105,8 +110,8 @@ def _seed_sample_library() -> None:
         con.execute(
             "INSERT INTO candidates "
             "(title, author, status, note, tags, page_count, release_date, "
-            "source_url, shortlist_position, isbn13, normalized_key, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "source_url, shortlist_position, isbn13, owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 "Piranesi",
                 "Susanna Clarke",
@@ -118,6 +123,8 @@ def _seed_sample_library() -> None:
                 "https://books.example/piranesi",
                 2,
                 "9781635575637",
+                1,
+                "audiobook",
                 "piranesi::susanna clarke",
                 "2025-02-01 12:00:00",
             ),
@@ -125,8 +132,8 @@ def _seed_sample_library() -> None:
         con.execute(
             "INSERT INTO candidates "
             "(title, author, status, note, tags, page_count, release_date, "
-            "source_url, shortlist_position, isbn13, normalized_key, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "source_url, shortlist_position, isbn13, owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 "The Dispossessed",
                 "Ursula K. Le Guin",
@@ -138,6 +145,8 @@ def _seed_sample_library() -> None:
                 "https://books.example/dispossessed",
                 1,
                 "9780061054884",
+                0,
+                None,
                 "the dispossessed::ursula k le guin",
                 "2025-02-02 12:00:00",
             ),
@@ -146,8 +155,8 @@ def _seed_sample_library() -> None:
         # Decisions (dnf, rejected with active feedback, maybe_later)
         con.execute(
             "INSERT INTO candidates "
-            "(title, author, status, note, tags, page_count, normalized_key, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "(title, author, status, note, tags, page_count, owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 "Endless Tome",
                 "A. Writer",
@@ -155,14 +164,16 @@ def _seed_sample_library() -> None:
                 "Lost steam halfway",
                 json.dumps(["dnf-2025"]),
                 900,
+                1,
+                "print",
                 "endless tome::a writer",
                 "2025-03-03 15:00:00",
             ),
         )
         cur_rej = con.execute(
             "INSERT INTO candidates "
-            "(title, author, status, note, tags, page_count, normalized_key, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "(title, author, status, note, tags, page_count, owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 "Not My Genre",
                 "B. Author",
@@ -170,6 +181,8 @@ def _seed_sample_library() -> None:
                 "Too bleak",
                 json.dumps([]),
                 310,
+                0,
+                "Clay Tablet",
                 "not my genre::b author",
                 "2025-03-01 10:00:00",
             ),
@@ -180,8 +193,8 @@ def _seed_sample_library() -> None:
         )
         con.execute(
             "INSERT INTO candidates "
-            "(title, author, status, note, tags, page_count, normalized_key, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "(title, author, status, note, tags, page_count, owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 "Someday Novel",
                 "C. Novelist",
@@ -189,6 +202,8 @@ def _seed_sample_library() -> None:
                 "Wait for paperback",
                 json.dumps(["waitlist"]),
                 350,
+                0,
+                "ebook",
                 "someday novel::c novelist",
                 "2025-03-01 09:00:00",
             ),
@@ -247,11 +262,15 @@ def test_export_library_csv_headers_rows_and_preview_roundtrip(database) -> None
         assert lh["Read Count"] == "2"
         assert lh["Exclude From Recommendations"] == "false"
         assert lh["Source"] == "custom_csv"
+        assert lh["Owned"] == "true"
+        assert lh["Format"] == "print"
 
         tech = parsed[1]
         assert tech["Title"] == "A Technical Manual"
         assert tech["Rating"] == "3.5"
         assert tech["Exclude From Recommendations"] == "true"
+        assert tech["Owned"] == "false"
+        assert tech["Format"] == "ebook"
 
         # Check shortlist ordering by shortlist_position ASC (1 before 2)
         shortlist_rows = [row for row in parsed if row["Status"] in {"saved", "imported"}]
@@ -261,8 +280,12 @@ def test_export_library_csv_headers_rows_and_preview_roundtrip(database) -> None
         ]
         assert shortlist_rows[0]["Shortlist Position"] == "1"
         assert shortlist_rows[0]["Note"] == "Top of stack"
+        assert shortlist_rows[0]["Owned"] == "false"
+        assert shortlist_rows[0]["Format"] == ""
         assert shortlist_rows[1]["Shortlist Position"] == "2"
         assert shortlist_rows[1]["Note"] == "Read in autumn"
+        assert shortlist_rows[1]["Owned"] == "true"
+        assert shortlist_rows[1]["Format"] == "audiobook"
 
         # Check decisions rows
         decision_rows = [
@@ -273,6 +296,13 @@ def test_export_library_csv_headers_rows_and_preview_roundtrip(database) -> None
             "rejected",
             "maybe_later",
         }
+        decision_csv_by_status = {row["Status"]: row for row in decision_rows}
+        assert decision_csv_by_status["dnf"]["Owned"] == "true"
+        assert decision_csv_by_status["dnf"]["Format"] == "print"
+        assert decision_csv_by_status["rejected"]["Owned"] == "false"
+        assert decision_csv_by_status["rejected"]["Format"] == ""
+        assert decision_csv_by_status["maybe_later"]["Owned"] == "false"
+        assert decision_csv_by_status["maybe_later"]["Format"] == "ebook"
 
         # Verify exported CSV passes Bookward's /api/import/csv/preview cleanly
         preview = client.post(
@@ -319,22 +349,38 @@ def test_export_library_json_preserves_completions_and_metadata(database) -> Non
         assert lh["tags"] == ["sci-fi-classics", "winter"]
         assert lh["review"] == "Still unmatched."
         assert lh["exclude_from_recommendations"] is False
+        assert lh["owned"] is True
+        assert lh["book_format"] == "print"
         assert len(lh["completions"]) == 2
         assert lh["completions"][0]["read_at"] == "2025-01-15"
         assert lh["completions"][0]["rating"] == 5
         assert lh["completions"][1]["read_at"] == "2020-02-01"
         assert lh["completions"][1]["rating"] == 4.5
 
+        tech = body["reads"][1]
+        assert tech["owned"] is False
+        assert tech["book_format"] == "ebook"
+
         assert body["shortlist"][0]["title"] == "The Dispossessed"
         assert body["shortlist"][0]["shortlist_position"] == 1
         assert body["shortlist"][0]["note"] == "Top of stack"
         assert body["shortlist"][0]["source_url"] == "https://books.example/dispossessed"
+        assert body["shortlist"][0]["owned"] is False
+        assert body["shortlist"][0]["book_format"] is None
         assert body["shortlist"][1]["shortlist_position"] == 2
+        assert body["shortlist"][1]["owned"] is True
+        assert body["shortlist"][1]["book_format"] == "audiobook"
 
         decision_by_status = {item["status"]: item for item in body["decisions"]}
         assert decision_by_status["dnf"]["note"] == "Lost steam halfway"
+        assert decision_by_status["dnf"]["owned"] is True
+        assert decision_by_status["dnf"]["book_format"] == "print"
         assert decision_by_status["rejected"]["decision_at"] == "2025-03-02 11:00:00"
+        assert decision_by_status["rejected"]["owned"] is False
+        assert decision_by_status["rejected"]["book_format"] is None
         assert decision_by_status["maybe_later"]["tags"] == ["waitlist"]
+        assert decision_by_status["maybe_later"]["owned"] is False
+        assert decision_by_status["maybe_later"]["book_format"] == "ebook"
 
 
 def test_export_library_empty_profile_and_invalid_format(database) -> None:
@@ -440,3 +486,86 @@ def test_export_library_scoped_to_authenticated_profile(database) -> None:
         assert [item["title"] for item in data_b["reads"]] == ["Secret Profile B Book"]
         assert data_b["shortlist"] == []
         assert data_b["decisions"] == []
+
+
+def test_export_library_csv_roundtrip_preserves_owned_and_book_format(database) -> None:
+    headers = authenticated_headers()
+    _seed_sample_library()
+
+    with TestClient(app) as client:
+        export_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert export_res.status_code == 200
+
+        with transaction() as con:
+            con.execute("DELETE FROM read_completions")
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM feedback")
+            con.execute("DELETE FROM candidates")
+
+        import_res = client.post(
+            "/api/import/csv",
+            headers=headers,
+            files={
+                "file": (
+                    "bookward-library-2025-03-04.csv",
+                    export_res.content,
+                    "text/csv",
+                )
+            },
+        )
+        assert import_res.status_code == 200, import_res.text
+
+        with connect() as con:
+            imported_reads = {
+                str(row["title"]): (int(row["owned"]), row["book_format"])
+                for row in con.execute(
+                    "SELECT title, owned, book_format FROM reads"
+                ).fetchall()
+            }
+
+        assert imported_reads["The Left Hand of Darkness"] == (1, "print")
+        assert imported_reads["A Technical Manual"] == (0, "ebook")
+
+
+def test_export_library_csv_caller_payload_defaults_and_format_neutralization() -> None:
+    csv_text = export_library_csv(
+        {
+            "reads": [
+                {
+                    "title": "Dune",
+                    "author": "Frank Herbert",
+                    "book_format": "=1+1",
+                }
+            ],
+            "shortlist": [
+                {
+                    "title": "Hyperion",
+                    "author": "Dan Simmons",
+                    "status": "saved",
+                    "owned": True,
+                    "book_format": "+SUM(A1:A2)",
+                }
+            ],
+            "decisions": [
+                {
+                    "title": "Skipped Book",
+                    "author": "Author Name",
+                    "status": "rejected",
+                    "owned": 0,
+                    "book_format": None,
+                }
+            ],
+        }
+    )
+    parsed = list(csv.DictReader(io.StringIO(csv_text)))
+    assert len(parsed) == 3
+
+    assert parsed[0]["Owned"] == "false"
+    assert parsed[0]["Format"] == "'=1+1"
+
+    assert parsed[1]["Owned"] == "true"
+    assert parsed[1]["Format"] == "'+SUM(A1:A2)"
+
+    assert parsed[2]["Owned"] == "false"
+    assert parsed[2]["Format"] == ""
+
