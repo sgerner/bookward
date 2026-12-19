@@ -14,6 +14,7 @@ from auth_helpers import authenticated_headers
 from afterword_engine import profiles
 from afterword_engine.config import settings
 from afterword_engine.custom_lists import (
+    CUSTOM_LIST_NOTE_MERGE_SEPARATOR,
     MAX_CUSTOM_LIST_DESCRIPTION_LENGTH,
     MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
     MAX_CUSTOM_LIST_NAME_LENGTH,
@@ -423,6 +424,242 @@ def test_mark_candidate_read_migrates_and_merges_custom_list_items(database) -> 
         assert detail2["items"][0]["note"] == "Candidate note"
         assert detail2["items"][1]["candidate_id"] == books["cand_2"]
         assert detail2["items"][1]["position"] == 2
+
+
+def test_mark_candidate_read_preserves_distinct_and_deduplicates_identical_notes(
+    database,
+) -> None:
+    headers = authenticated_headers()
+    books = _seed_books()
+    distinct_read_note = "Finished in winter; loved the architecture."
+    distinct_cand_note = "Recommended by Maya for the book club."
+    identical_long_note = "S" * 320  # > 250 chars so naive concatenation would exceed 500
+
+    with TestClient(app) as client:
+        distinct_list = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Distinct Notes List"},
+        ).json()
+        client.post(
+            f"/api/lists/{distinct_list['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_2"], "note": distinct_read_note},
+        )
+        client.post(
+            f"/api/lists/{distinct_list['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_dup_read"], "note": distinct_cand_note},
+        )
+        client.post(
+            f"/api/lists/{distinct_list['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_2"], "note": "Trailing item"},
+        )
+
+        identical_list = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Identical Notes List"},
+        ).json()
+        client.post(
+            f"/api/lists/{identical_list['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_2"], "note": identical_long_note},
+        )
+        client.post(
+            f"/api/lists/{identical_list['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_dup_read"], "note": identical_long_note},
+        )
+
+        merge_res = client.post(
+            f"/api/recommendations/{books['cand_dup_read']}/read",
+            headers=headers,
+            json={"rating": 5.0},
+        )
+        assert merge_res.status_code == 200, merge_res.text
+
+        distinct_detail = client.get(
+            f"/api/lists/{distinct_list['id']}", headers=headers
+        ).json()
+        assert len(distinct_detail["items"]) == 2
+        assert distinct_detail["items"][0]["read_id"] == books["read_2"]
+        assert distinct_detail["items"][0]["position"] == 1
+        assert (
+            distinct_detail["items"][0]["note"]
+            == f"{distinct_read_note}{CUSTOM_LIST_NOTE_MERGE_SEPARATOR}{distinct_cand_note}"
+        )
+        assert distinct_detail["items"][1]["candidate_id"] == books["cand_2"]
+        assert distinct_detail["items"][1]["position"] == 2
+
+        identical_detail = client.get(
+            f"/api/lists/{identical_list['id']}", headers=headers
+        ).json()
+        assert len(identical_detail["items"]) == 1
+        assert identical_detail["items"][0]["read_id"] == books["read_2"]
+        assert identical_detail["items"][0]["position"] == 1
+        assert identical_detail["items"][0]["note"] == identical_long_note
+
+
+def test_mark_candidate_read_over_limit_note_conflict_rolls_back_and_recovers(
+    database,
+) -> None:
+    headers = authenticated_headers()
+    books = _seed_books()
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET shortlist_position=1 WHERE id=?",
+            (books["cand_dup_read"],),
+        )
+        initial_completions_count = int(
+            con.execute(
+                "SELECT COUNT(*) FROM read_completions WHERE read_id=?",
+                (books["read_2"],),
+            ).fetchone()[0]
+        )
+
+    read_note = "R" * 300
+    candidate_note = "C" * 300
+    assert (
+        len(f"{read_note}{CUSTOM_LIST_NOTE_MERGE_SEPARATOR}{candidate_note}")
+        > MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH
+    )
+
+    with TestClient(app) as client:
+        # Non-conflicting list (candidate only) must also remain untouched on conflict
+        clean_list = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Clean List"},
+        ).json()
+        client.post(
+            f"/api/lists/{clean_list['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_dup_read"], "note": "Keep on rollback"},
+        )
+
+        # Conflicting list (both read and candidate have long distinct notes)
+        conflict_list = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Over-Limit Notes"},
+        ).json()
+        client.post(
+            f"/api/lists/{conflict_list['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_2"], "note": read_note},
+        )
+        cand_item = client.post(
+            f"/api/lists/{conflict_list['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_dup_read"], "note": candidate_note},
+        ).json()["item"]
+
+        conflict_res = client.post(
+            f"/api/recommendations/{books['cand_dup_read']}/read",
+            headers=headers,
+            json={"rating": 5.0, "review": "Should roll back"},
+        )
+        assert conflict_res.status_code == 409, conflict_res.text
+        detail_msg = conflict_res.json()["detail"]
+        assert "Over-Limit Notes" in detail_msg
+        assert str(MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH) in detail_msg
+
+        # Verify full transaction rollback: candidate, read, completions, and both lists unchanged
+        with connect() as con:
+            cand_row = con.execute(
+                "SELECT status, shortlist_position FROM candidates WHERE id=?",
+                (books["cand_dup_read"],),
+            ).fetchone()
+            assert cand_row["status"] == "saved"
+            assert cand_row["shortlist_position"] == 1
+
+            read_row = con.execute(
+                "SELECT rating, review FROM reads WHERE id=?",
+                (books["read_2"],),
+            ).fetchone()
+            assert read_row["rating"] == 4.5
+            assert (read_row["review"] or "") == ""
+
+            after_completions_count = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM read_completions WHERE read_id=?",
+                    (books["read_2"],),
+                ).fetchone()[0]
+            )
+            assert after_completions_count == initial_completions_count
+
+        clean_detail = client.get(
+            f"/api/lists/{clean_list['id']}", headers=headers
+        ).json()
+        assert len(clean_detail["items"]) == 1
+        assert clean_detail["items"][0]["candidate_id"] == books["cand_dup_read"]
+        assert clean_detail["items"][0]["read_id"] is None
+        assert clean_detail["items"][0]["note"] == "Keep on rollback"
+
+        conflict_detail = client.get(
+            f"/api/lists/{conflict_list['id']}", headers=headers
+        ).json()
+        assert len(conflict_detail["items"]) == 2
+        assert conflict_detail["items"][0]["read_id"] == books["read_2"]
+        assert conflict_detail["items"][0]["note"] == read_note
+        assert conflict_detail["items"][1]["candidate_id"] == books["cand_dup_read"]
+        assert conflict_detail["items"][1]["note"] == candidate_note
+
+        # Recover by shortening the candidate note so combined length fits within 500 chars
+        shortened_note = "C" * (
+            MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH
+            - len(read_note)
+            - len(CUSTOM_LIST_NOTE_MERGE_SEPARATOR)
+        )
+        patch_res = client.put(
+            f"/api/lists/{conflict_list['id']}/items/{cand_item['id']}",
+            headers=headers,
+            json={"note": shortened_note},
+        )
+        assert patch_res.status_code == 200, patch_res.text
+
+        retry_res = client.post(
+            f"/api/recommendations/{books['cand_dup_read']}/read",
+            headers=headers,
+            json={"rating": 5.0, "review": "Recovered after shortening note"},
+        )
+        assert retry_res.status_code == 200, retry_res.text
+
+        with connect() as con:
+            cand_row = con.execute(
+                "SELECT status, shortlist_position FROM candidates WHERE id=?",
+                (books["cand_dup_read"],),
+            ).fetchone()
+            assert cand_row["status"] == "read"
+            assert cand_row["shortlist_position"] is None
+
+            read_row = con.execute(
+                "SELECT rating, review FROM reads WHERE id=?",
+                (books["read_2"],),
+            ).fetchone()
+            assert read_row["rating"] == 5.0
+            assert read_row["review"] == "Recovered after shortening note"
+
+        clean_after = client.get(
+            f"/api/lists/{clean_list['id']}", headers=headers
+        ).json()
+        assert len(clean_after["items"]) == 1
+        assert clean_after["items"][0]["read_id"] == books["read_2"]
+        assert clean_after["items"][0]["candidate_id"] is None
+        assert clean_after["items"][0]["note"] == "Keep on rollback"
+
+        conflict_after = client.get(
+            f"/api/lists/{conflict_list['id']}", headers=headers
+        ).json()
+        assert len(conflict_after["items"]) == 1
+        assert conflict_after["items"][0]["read_id"] == books["read_2"]
+        assert (
+            conflict_after["items"][0]["note"]
+            == f"{read_note}{CUSTOM_LIST_NOTE_MERGE_SEPARATOR}{shortened_note}"
+        )
+        assert len(conflict_after["items"][0]["note"]) == MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH
 
 
 def test_library_export_includes_custom_lists_with_formula_safe_csv(database) -> None:

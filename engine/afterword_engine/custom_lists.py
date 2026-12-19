@@ -25,10 +25,24 @@ LIST_ITEM_BOOK_TARGET_ERROR = (
 )
 LIST_ITEM_POSITION_ERROR = "List item position must be a positive integer."
 LIST_ITEM_DUPLICATE_ERROR = "This book is already in that list."
+CUSTOM_LIST_NOTE_MERGE_SEPARATOR = "\n\n"
 
 
 class CustomListNotFoundError(LookupError):
     """Raised when a requested custom list, item, or referenced book does not exist."""
+
+
+class CustomListNoteMergeConflictError(ValueError):
+    """Raised when merging distinct candidate and read list notes exceeds the note limit."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        conflicts: list[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.conflicts = conflicts or []
 
 
 def validate_list_name(raw: Any) -> str:
@@ -506,30 +520,86 @@ def migrate_candidate_custom_lists_to_read_in_connection(
     candidate_id: int,
     read_id: int,
 ) -> int:
-    """Atomically transfer candidate list memberships to read_id, merging cleanly on conflict."""
+    """Atomically transfer candidate list memberships to read_id, preserving notes without truncation."""
     if candidate_id <= 0 or read_id <= 0:
         return 0
     if not _table_exists(con, "custom_list_items"):
         return 0
     rows = con.execute(
-        "SELECT id, list_id, position, note FROM custom_list_items "
-        "WHERE candidate_id=? ORDER BY list_id ASC, position ASC, id ASC",
+        "SELECT cli.id, cli.list_id, cli.position, cli.note, cl.name AS list_name "
+        "FROM custom_list_items cli "
+        "JOIN custom_lists cl ON cl.id = cli.list_id "
+        "WHERE cli.candidate_id=? "
+        "ORDER BY cli.list_id ASC, cli.position ASC, cli.id ASC",
         (candidate_id,),
     ).fetchall()
     if not rows:
         return 0
 
-    migrated_count = 0
-    lists_to_compact: set[int] = set()
+    planned_actions: list[tuple[str, int, int, int | None, str | None]] = []
+    conflicts: list[dict[str, Any]] = []
     for row in rows:
         item_id = int(row["id"])
         list_id = int(row["list_id"])
+        list_name = str(row["list_name"] or f"List #{list_id}")
         candidate_note = str(row["note"] or "").strip()
         existing_read_item = con.execute(
             "SELECT id, note FROM custom_list_items WHERE list_id=? AND read_id=?",
             (list_id, read_id),
         ).fetchone()
         if existing_read_item is None:
+            planned_actions.append(("move", item_id, list_id, None, None))
+            continue
+
+        existing_item_id = int(existing_read_item["id"])
+        raw_existing_note = str(existing_read_item["note"] or "")
+        existing_note = raw_existing_note.strip()
+        merged_note: str | None = None
+        if not candidate_note:
+            merged_note = None
+        elif not existing_note:
+            merged_note = candidate_note
+        elif existing_note == candidate_note:
+            merged_note = existing_note if raw_existing_note != existing_note else None
+        else:
+            combined = f"{existing_note}{CUSTOM_LIST_NOTE_MERGE_SEPARATOR}{candidate_note}"
+            if len(combined) > MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH:
+                conflicts.append(
+                    {
+                        "list_id": list_id,
+                        "list_name": list_name,
+                        "existing_item_id": existing_item_id,
+                        "candidate_item_id": item_id,
+                        "combined_length": len(combined),
+                        "max_length": MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
+                    }
+                )
+                continue
+            merged_note = combined
+        planned_actions.append(("merge", item_id, list_id, existing_item_id, merged_note))
+
+    if conflicts:
+        if len(conflicts) == 1:
+            conflict = conflicts[0]
+            message = (
+                f"Cannot mark as read: combining the shortlist and reading history notes in "
+                f"list '{conflict['list_name']}' would be {conflict['combined_length']} "
+                f"characters (limit is {MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH}). "
+                f"Shorten or combine one of the list notes and try again."
+            )
+        else:
+            list_names = ", ".join(f"'{c['list_name']}'" for c in conflicts)
+            message = (
+                f"Cannot mark as read: combining the shortlist and reading history notes in "
+                f"lists {list_names} would exceed the {MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH}-character "
+                f"note limit. Shorten or combine the conflicting list notes and try again."
+            )
+        raise CustomListNoteMergeConflictError(message, conflicts=conflicts)
+
+    migrated_count = 0
+    lists_to_compact: set[int] = set()
+    for action, item_id, list_id, target_existing_item_id, target_merged_note in planned_actions:
+        if action == "move":
             con.execute(
                 "UPDATE custom_list_items "
                 "SET candidate_id=NULL, read_id=?, updated_at=CURRENT_TIMESTAMP "
@@ -542,12 +612,11 @@ def migrate_candidate_custom_lists_to_read_in_connection(
             )
             migrated_count += 1
         else:
-            existing_note = str(existing_read_item["note"] or "").strip()
-            if not existing_note and candidate_note:
+            if target_merged_note is not None and target_existing_item_id is not None:
                 con.execute(
                     "UPDATE custom_list_items SET note=?, updated_at=CURRENT_TIMESTAMP "
                     "WHERE id=?",
-                    (candidate_note, int(existing_read_item["id"])),
+                    (target_merged_note, target_existing_item_id),
                 )
             con.execute(
                 "DELETE FROM custom_list_items WHERE id=?",

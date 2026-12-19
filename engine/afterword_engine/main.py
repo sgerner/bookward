@@ -37,6 +37,7 @@ from .config import settings
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
 from .custom_lists import (
     CustomListNotFoundError,
+    CustomListNoteMergeConflictError,
     LIST_ITEM_BOOK_TARGET_ERROR,
     LIST_ITEM_POSITION_ERROR,
     add_custom_list_item_in_connection,
@@ -14990,29 +14991,32 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                 ).fetchall()
             )
         )
-        read, already_present = _mark_candidate_read_in_connection(
-            con,
-            candidate,
-            rating=payload.rating,
-            session_id=payload.session_id,
-            run_id=payload.run_id,
-            read_timezone=validated_iana_timezone(payload.timezone),
-            historical=bool(payload.historical),
-            read_at=normalized_read_at,
-            rating_provided="rating" in payload.model_fields_set,
-            read_at_provided="read_at" in payload.model_fields_set,
-            review=payload.review,
-            review_provided="review" in payload.model_fields_set,
-            owned=payload.owned,
-            owned_provided="owned" in payload.model_fields_set,
-            book_format=normalized_book_format,
-            book_format_provided="book_format" in payload.model_fields_set,
-            strip_unverified_read_isbn=(
-                unverified_quality_isbn13
-                if unverified_quality_isbn13 and not prior_read_had_quality_isbn
-                else ""
-            ),
-        )
+        try:
+            read, already_present = _mark_candidate_read_in_connection(
+                con,
+                candidate,
+                rating=payload.rating,
+                session_id=payload.session_id,
+                run_id=payload.run_id,
+                read_timezone=validated_iana_timezone(payload.timezone),
+                historical=bool(payload.historical),
+                read_at=normalized_read_at,
+                rating_provided="rating" in payload.model_fields_set,
+                read_at_provided="read_at" in payload.model_fields_set,
+                review=payload.review,
+                review_provided="review" in payload.model_fields_set,
+                owned=payload.owned,
+                owned_provided="owned" in payload.model_fields_set,
+                book_format=normalized_book_format,
+                book_format_provided="book_format" in payload.model_fields_set,
+                strip_unverified_read_isbn=(
+                    unverified_quality_isbn13
+                    if unverified_quality_isbn13 and not prior_read_had_quality_isbn
+                    else ""
+                ),
+            )
+        except CustomListNoteMergeConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
         con.execute(
             "UPDATE candidates SET status='read',shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (candidate_id,),
