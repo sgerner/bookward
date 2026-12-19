@@ -66,20 +66,22 @@ def _insert_candidate_with_impression(
     return cid, run_id
 
 
-def test_migration_59_upgrades_v57_schema_preserving_legacy_dnf_rows(
+@pytest.mark.parametrize("start_version", [57, 58])
+def test_upgrade_preserves_legacy_dnf_rows_and_notes(
+    start_version: int,
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     assert OWNED_FORMAT_MIGRATION_VERSION == 57
     assert DNF_REASON_MIGRATION_VERSION == 59
     assert DNF_REASON_MIGRATION_VERSION <= MIGRATIONS[-1][0]
 
-    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade57_to_59.db"))
+    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade.db"))
     monkeypatch.setattr(settings, "backup_dir", "")
     full_migrations = list(MIGRATIONS)
     monkeypatch.setattr(
         db_module,
         "MIGRATIONS",
-        [entry for entry in full_migrations if entry[0] <= OWNED_FORMAT_MIGRATION_VERSION],
+        [entry for entry in full_migrations if entry[0] <= start_version],
     )
     initialize(seed_demo=False)
 
@@ -130,12 +132,26 @@ def test_migration_59_upgrades_v57_schema_preserving_legacy_dnf_rows(
                 (cid,),
             ).lastrowid
         )
+        con.execute("UPDATE candidates SET note='Keep' WHERE id=?", (cid,))
+        if start_version == 58:
+            con.execute(
+                "INSERT INTO book_quotes(read_id, quote_text, note) VALUES (?, 'Text', 'Remember')",
+                (read_print_id,),
+            )
         con.commit()
 
     monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
     initialize(seed_demo=False)
+    initialize(seed_demo=False)
 
     with connect() as con:
+        assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert not con.execute("PRAGMA foreign_key_check").fetchall()
+        assert con.execute("SELECT note FROM candidates WHERE id=?", (cid,)).fetchone()[0] == "Keep"
+        if start_version == 58:
+            assert con.execute(
+                "SELECT note FROM book_quotes WHERE read_id=?", (read_print_id,)
+            ).fetchone()[0] == "Remember"
         applied_versions = [
             int(row["version"])
             for row in con.execute(
