@@ -288,6 +288,34 @@ describe("GET /api/recommendations proxy", () => {
     const body = await response.json();
     expect(body.items).toHaveLength(1);
     expect(body.semantic_search).toEqual(semanticMeta);
+
+    const missingEmbeddingsMeta = {
+      requested_mode: "semantic",
+      effective_mode: "literal",
+      status: "fallback",
+      reason: "missing_embeddings",
+      backend: "ollama",
+      model: "nomic-embed-text",
+      cached: false,
+    };
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [],
+      headers: new Headers({
+        "X-Bookward-Has-More": "false",
+        "X-Bookward-Semantic-Search": JSON.stringify(missingEmbeddingsMeta),
+      }),
+    });
+    const fallbackResponse = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&search=cozy+space&search_mode=semantic",
+      ),
+    );
+    expect(fallbackResponse.status).toBe(200);
+    expect(fallbackResponse.headers.get("X-Bookward-Semantic-Search")).toBe(
+      JSON.stringify(missingEmbeddingsMeta),
+    );
+    const fallbackBody = await fallbackResponse.json();
+    expect(fallbackBody.semantic_search).toEqual(missingEmbeddingsMeta);
   });
 
   it("rejects search_mode=semantic combined with similar_to_read or invalid search_mode with HTTP 400", async () => {

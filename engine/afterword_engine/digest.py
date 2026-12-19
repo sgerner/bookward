@@ -67,6 +67,7 @@ from .recommendation_filters import (
     _matches_recommendation_filter,
     _normalize_series_mode,
     hydrate_recommendation_series_labels,
+    release_date_sort_key,
 )
 from .security import (
     BLOCKED_HOSTS,
@@ -719,6 +720,20 @@ def digest_is_due(values: dict | None = None, at: datetime | None = None) -> boo
     return True
 
 
+def _preset_filters(preset: dict[str, object] | None) -> dict[str, object] | None:
+    raw_filters = preset.get("filters") if isinstance(preset, dict) else None
+    return raw_filters if isinstance(raw_filters, dict) else None
+
+
+def _preset_source_id(preset_filters: dict[str, object] | None) -> int | None:
+    if preset_filters is None:
+        return None
+    raw_source_id = preset_filters.get("source_id")
+    if isinstance(raw_source_id, int) and not isinstance(raw_source_id, bool):
+        return int(raw_source_id)
+    return None
+
+
 def _candidate_rows(
     config: dict,
     include_seen: bool = False,
@@ -766,8 +781,17 @@ def _candidate_rows(
         "COALESCE((SELECT f.id FROM feedback f WHERE f.candidate_id=c.id ORDER BY f.id DESC LIMIT 1), 0) DESC, "
         "c.updated_at DESC, c.id DESC"
     )
+    if is_digest_unsupported_semantic_preset(preset):
+        raise ValueError(
+            "Weekly digests do not support Discover saved views with semantic search queries"
+        )
+    preset_filters = _preset_filters(preset)
+    preset_source_id = _preset_source_id(preset_filters)
     raw_result = rows(query, params)
-    eligible_sources = resolve_eligible_candidate_sources(raw_result)
+    eligible_sources = resolve_eligible_candidate_sources(
+        raw_result,
+        source_id=preset_source_id,
+    )
     result = [
         apply_eligible_source_attribution(dict(item), eligible_sources[int(item["id"])])
         for item in raw_result
@@ -787,12 +811,6 @@ def _candidate_rows(
         read_rows, read_metadata
     )
     read_index = ReadIdentityIndex.from_reads(projected_reads)
-    if is_digest_unsupported_semantic_preset(preset):
-        raise ValueError(
-            "Weekly digests do not support Discover saved views with semantic search queries"
-        )
-    raw_preset_filters = preset.get("filters") if isinstance(preset, dict) else None
-    preset_filters = raw_preset_filters if isinstance(raw_preset_filters, dict) else None
     muted_series = muted_series_list()
     preset_series_mode = (
         _normalize_series_mode(str(preset_filters.get("series_mode") or ""))
@@ -801,6 +819,11 @@ def _candidate_rows(
     )
     preset_search = (
         str(preset_filters.get("q") or "").strip()
+        if preset_filters is not None
+        else ""
+    )
+    preset_sort = (
+        str(preset_filters.get("sort") or "").strip().lower()
         if preset_filters is not None
         else ""
     )
@@ -871,12 +894,6 @@ def _candidate_rows(
         ):
             continue
         if preset_filters is not None:
-            raw_source_id = preset_filters.get("source_id")
-            preset_source_id = (
-                int(raw_source_id)
-                if isinstance(raw_source_id, int) and not isinstance(raw_source_id, bool)
-                else None
-            )
             raw_after = preset_filters.get("published_after")
             preset_after = (
                 int(raw_after)
@@ -914,8 +931,11 @@ def _candidate_rows(
                 continue
         selected.append(item)
         seen_candidates.add_keys(exact_keys, prefix_keys)
-        if len(selected) >= config["maximum_books"]:
+        if preset_sort != "release_asc" and len(selected) >= config["maximum_books"]:
             break
+    if preset_sort == "release_asc":
+        selected.sort(key=release_date_sort_key)
+        selected = selected[: config["maximum_books"]]
     result = selected
     for item in result:
         try:
@@ -1386,6 +1406,7 @@ async def send_digest(
     configured_channels = list(channels)
     preset, _ = resolve_digest_filter_preset(config, values=values)
     preset_name = str(preset["name"]) if preset else None
+    preset_source_id = _preset_source_id(_preset_filters(preset))
     items = _candidate_rows(config, preset=preset)
     existing_deliveries = {
         item["channel"]: item
@@ -1406,10 +1427,32 @@ async def send_digest(
                     existing_ids = []
                 if existing_ids:
                     placeholders = ",".join("?" for _ in existing_ids)
-                    items = rows(
-                        f"SELECT c.*, s.name AS source_name FROM candidates c LEFT JOIN sources s ON s.id=c.source_id JOIN candidate_quality q ON q.candidate_id=c.id WHERE c.id IN ({placeholders}) ORDER BY c.score DESC, c.id DESC",
+                    raw_items = rows(
+                        f"SELECT c.*, s.name AS source_name, COALESCE(s.enabled, 0) AS source_enabled "
+                        f"FROM candidates c LEFT JOIN sources s ON s.id=c.source_id "
+                        f"JOIN candidate_quality q ON q.candidate_id=c.id "
+                        f"WHERE c.id IN ({placeholders})",
                         existing_ids,
                     )
+                    eligible_sources = resolve_eligible_candidate_sources(
+                        raw_items,
+                        source_id=preset_source_id,
+                    )
+                    items = [
+                        apply_eligible_source_attribution(
+                            dict(item),
+                            eligible_sources[int(item["id"])],
+                        )
+                        if int(item["id"]) in eligible_sources
+                        else dict(item)
+                        for item in raw_items
+                    ]
+                    rows_by_id = {int(item["id"]): item for item in items}
+                    items = [
+                        rows_by_id[candidate_id]
+                        for candidate_id in dict.fromkeys(existing_ids)
+                        if candidate_id in rows_by_id
+                    ]
                     for item in items:
                         try:
                             item["genres"] = json.loads(item.get("genres") or "[]")

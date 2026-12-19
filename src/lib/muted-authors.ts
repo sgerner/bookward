@@ -340,3 +340,26 @@ export function isAuthorMuted(
 export const extractPrimaryFollowedAuthor = extractPrimaryMutedAuthor;
 export const buildFollowedAuthorKeySet = buildMutedAuthorKeySet;
 export const isAuthorFollowed = isAuthorMuted;
+
+export function findMatchedFollowedAuthor(
+	author: string | null | undefined,
+	followedAuthors: ReadonlyArray<FollowedAuthor> | null | undefined
+): FollowedAuthor | undefined {
+	if (!Array.isArray(followedAuthors) || followedAuthors.length === 0) return undefined;
+	const authorKeys = extractAuthorMatchKeys(author);
+	if (authorKeys.length === 0) return undefined;
+
+	const entryKeySets = followedAuthors.map((entry) => ({
+		entry,
+		exactKey: String(entry?.key ?? '').trim().toLowerCase(),
+		keys: buildFollowedAuthorKeySet([entry])
+	}));
+
+	for (const key of authorKeys) {
+		const exactMatch = entryKeySets.find((item) => item.exactKey === key);
+		if (exactMatch) return exactMatch.entry;
+		const keySetMatch = entryKeySets.find((item) => item.keys.has(key));
+		if (keySetMatch) return keySetMatch.entry;
+	}
+	return undefined;
+}
