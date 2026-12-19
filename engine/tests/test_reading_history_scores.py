@@ -685,6 +685,7 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
         "owned",
         "book_format",
         "active_loan",
+        "content_warnings",
         "page_count",
         "genres",
         "series_label",

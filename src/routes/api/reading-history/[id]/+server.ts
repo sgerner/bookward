@@ -18,6 +18,7 @@ import {
   parseBookFormatPayload,
   type BookFormat,
 } from "#lib/book-format.js";
+import { parseContentWarningsPayload } from "#lib/content-warnings.js";
 import { parsePersonalTagsPayload } from "#lib/personal-tags.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 import type { ReadCompletion } from "#lib/components/reader/types.js";
@@ -37,6 +38,7 @@ type ReadingHistoryRatingResponse = {
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;
+  content_warnings?: string | null;
   completions?: ReadCompletion[];
   job_id: string | null;
 };
@@ -88,6 +90,10 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "book_format",
   );
+  const hasContentWarnings = Object.prototype.hasOwnProperty.call(
+    record,
+    "content_warnings",
+  );
   if (
     !hasRating &&
     !hasReadAt &&
@@ -95,7 +101,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasExclude &&
     !hasTags &&
     !hasOwned &&
-    !hasBookFormat
+    !hasBookFormat &&
+    !hasContentWarnings
   ) {
     return Response.json({ message: RATING_VALIDATION_MESSAGE }, { status: 400 });
   }
@@ -108,6 +115,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     tags?: string[];
     owned?: boolean;
     book_format?: BookFormat | null;
+    content_warnings?: string | null;
     timezone?: string;
   } = {};
   if (hasRating) {
@@ -162,6 +170,13 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       return Response.json({ message: parsedFormat.message }, { status: 400 });
     }
     payload.book_format = parsedFormat.value;
+  }
+  if (hasContentWarnings) {
+    const parsedWarnings = parseContentWarningsPayload(record.content_warnings);
+    if (!parsedWarnings.ok) {
+      return Response.json({ message: parsedWarnings.message }, { status: 400 });
+    }
+    payload.content_warnings = parsedWarnings.value;
   }
   if (timezone) payload.timezone = timezone;
 

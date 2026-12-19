@@ -3051,6 +3051,7 @@ export type ReadHistoryDelta = {
   created_at?: string;
   review?: string;
   tags?: string[];
+  content_warnings?: string | null;
   already_present?: boolean;
 };
 
@@ -3914,6 +3915,7 @@ export function applyReadHistoryDelta<
           created_at?: string;
           review?: string;
           tags?: string[];
+          content_warnings?: string | null;
         })
       : undefined;
   const entry = {
@@ -3945,6 +3947,9 @@ export function applyReadHistoryDelta<
       : {}),
     ...(params.delta.tags !== undefined
       ? { tags: [...params.delta.tags] }
+      : {}),
+    ...(params.delta.content_warnings !== undefined
+      ? { content_warnings: params.delta.content_warnings }
       : {}),
   } as THistory;
 

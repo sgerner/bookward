@@ -355,6 +355,7 @@ export function markCachedReadingHistoryMetadata(
     owned?: boolean;
     book_format?: BookFormat | null;
     active_loan?: BookLoan | null;
+    content_warnings?: string | null;
   },
 ) {
   const entry = readingHistoryCache.get(cacheKey);
@@ -373,10 +374,15 @@ export function markCachedReadingHistoryMetadata(
       patch.active_loan !== undefined
         ? patch.active_loan
         : (item.active_loan ?? null);
+    const nextContentWarnings =
+      patch.content_warnings !== undefined
+        ? patch.content_warnings
+        : (item.content_warnings ?? null);
     if (
       Boolean(item.owned) === nextOwned &&
       (item.book_format ?? null) === nextFormat &&
-      (item.active_loan ?? null) === nextActiveLoan
+      (item.active_loan ?? null) === nextActiveLoan &&
+      (item.content_warnings ?? null) === nextContentWarnings
     ) {
       continue;
     }
@@ -388,6 +394,7 @@ export function markCachedReadingHistoryMetadata(
       owned: nextOwned,
       book_format: nextFormat,
       active_loan: nextActiveLoan,
+      content_warnings: nextContentWarnings,
     };
   }
   if (!nextItems) return;

@@ -893,6 +893,18 @@ def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignme
         )
 
         con.execute(
+            "INSERT INTO book_quotes "
+            "(read_id, quote_text, location_type, location_value, note) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                read_with_loan_id,
+                "In the beginning was the Word.",
+                "page",
+                "12",
+                "Opening epigraph",
+            ),
+        )
+        con.execute(
             "INSERT INTO book_loans "
             "(read_id, direction, counterparty, loaned_at, due_at, note) "
             "VALUES (?, 'lent', '=Friend', '2026-12-01', '2026-12-20', '+return soon')",
@@ -911,9 +923,11 @@ def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignme
 
         raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
         assert tuple(raw_rows[0]) == LIBRARY_CSV_HEADERS
-        assert LIBRARY_CSV_HEADERS[-13:-11] + LIBRARY_CSV_HEADERS[-5:] == (
+        assert LIBRARY_CSV_HEADERS[-13:-9] + LIBRARY_CSV_HEADERS[-5:] == (
             "Owned",
             "Format",
+            "Quote Count",
+            "Quotes",
             "Loan Direction",
             "Loan Counterparty",
             "Loaned At",
@@ -930,6 +944,11 @@ def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignme
         assert by_title["Hyperion"]["Status"] == "read"
         assert by_title["Hyperion"]["Owned"] == "true"
         assert by_title["Hyperion"]["Format"] == "print"
+        assert by_title["Hyperion"]["Quote Count"] == "1"
+        assert (
+            by_title["Hyperion"]["Quotes"]
+            == "[p. 12] In the beginning was the Word. — Opening epigraph"
+        )
         assert by_title["Hyperion"]["Loan Direction"] == "lent"
         assert by_title["Hyperion"]["Loan Counterparty"] == "'=Friend"
         assert by_title["Hyperion"]["Loaned At"] == "2026-12-01"
@@ -939,6 +958,8 @@ def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignme
         assert by_title["Piranesi"]["Status"] == "read"
         assert by_title["Piranesi"]["Owned"] == "false"
         assert by_title["Piranesi"]["Format"] == "ebook"
+        assert by_title["Piranesi"]["Quote Count"] == "0"
+        assert by_title["Piranesi"]["Quotes"] == ""
         assert by_title["Piranesi"]["Loan Direction"] == ""
         assert by_title["Piranesi"]["Loan Counterparty"] == ""
         assert by_title["Piranesi"]["Loaned At"] == ""
@@ -948,6 +969,8 @@ def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignme
         assert by_title["Babel"]["Status"] == "saved"
         assert by_title["Babel"]["Owned"] == "false"
         assert by_title["Babel"]["Format"] == "audiobook"
+        assert by_title["Babel"]["Quote Count"] == ""
+        assert by_title["Babel"]["Quotes"] == ""
         assert by_title["Babel"]["Loan Direction"] == "borrowed"
         assert by_title["Babel"]["Loan Counterparty"] == "'@Public Library"
         assert by_title["Babel"]["Loaned At"] == "2026-12-10"
@@ -957,6 +980,8 @@ def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignme
         assert by_title["The Dispossessed"]["Status"] == "imported"
         assert by_title["The Dispossessed"]["Owned"] == "true"
         assert by_title["The Dispossessed"]["Format"] == "print"
+        assert by_title["The Dispossessed"]["Quote Count"] == ""
+        assert by_title["The Dispossessed"]["Quotes"] == ""
         assert by_title["The Dispossessed"]["Loan Direction"] == ""
         assert by_title["The Dispossessed"]["Loan Counterparty"] == ""
         assert by_title["The Dispossessed"]["Loaned At"] == ""
@@ -966,6 +991,8 @@ def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignme
         assert by_title["Endless Tome"]["Status"] == "dnf"
         assert by_title["Endless Tome"]["Owned"] == "true"
         assert by_title["Endless Tome"]["Format"] == "print"
+        assert by_title["Endless Tome"]["Quote Count"] == ""
+        assert by_title["Endless Tome"]["Quotes"] == ""
         assert by_title["Endless Tome"]["Loan Direction"] == ""
         assert by_title["Endless Tome"]["Loan Counterparty"] == ""
         assert by_title["Endless Tome"]["Loaned At"] == ""
@@ -979,6 +1006,11 @@ def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignme
         reads_by_title = {item["title"]: item for item in body["reads"]}
         assert reads_by_title["Hyperion"]["owned"] is True
         assert reads_by_title["Hyperion"]["book_format"] == "print"
+        assert len(reads_by_title["Hyperion"]["quotes"]) == 1
+        assert reads_by_title["Hyperion"]["quotes"][0]["quote_text"] == (
+            "In the beginning was the Word."
+        )
+        assert reads_by_title["Hyperion"]["quotes"][0]["note"] == "Opening epigraph"
         assert reads_by_title["Hyperion"]["active_loan"] == {
             "direction": "lent",
             "counterparty": "=Friend",
@@ -1007,4 +1039,3 @@ def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignme
         decisions_by_title = {item["title"]: item for item in body["decisions"]}
         assert decisions_by_title["Endless Tome"]["owned"] is True
         assert decisions_by_title["Endless Tome"]["book_format"] == "print"
-

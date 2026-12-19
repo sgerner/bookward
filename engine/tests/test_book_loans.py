@@ -14,9 +14,11 @@ from afterword_engine import database as db_module, profiles
 from afterword_engine.config import settings
 from afterword_engine.database import (
     BOOK_LOANS_MIGRATION_VERSION,
+    BOOK_QUOTES_MIGRATION_VERSION,
     MIGRATIONS,
     OWNED_FORMAT_MIGRATION_VERSION,
     connect,
+    fetch_book_quotes_map,
     initialize,
     transaction,
 )
@@ -83,8 +85,9 @@ def _insert_read(
 def test_migration_from_preceding_schema_creates_book_loans_and_preserves_owned_and_format(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert BOOK_LOANS_MIGRATION_VERSION > OWNED_FORMAT_MIGRATION_VERSION
-    assert BOOK_LOANS_MIGRATION_VERSION == MIGRATIONS[-1][0]
+    assert BOOK_QUOTES_MIGRATION_VERSION > OWNED_FORMAT_MIGRATION_VERSION
+    assert BOOK_LOANS_MIGRATION_VERSION > BOOK_QUOTES_MIGRATION_VERSION
+    assert BOOK_LOANS_MIGRATION_VERSION < MIGRATIONS[-1][0]
 
     db_path = tmp_path / "upgrade-preceding.db"
     monkeypatch.setattr(settings, "db", str(db_path))
@@ -105,6 +108,7 @@ def test_migration_from_preceding_schema_creates_book_loans_and_preserves_owned_
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
+        assert "book_quotes" in tables_before
         assert "book_loans" not in tables_before
 
         read_cur_1 = before_con.execute(
@@ -114,6 +118,18 @@ def test_migration_from_preceding_schema_creates_book_loans_and_preserves_owned_
             ("Dune", "Frank Herbert", 5.0, "2025-01-10", "manual", 1, "print"),
         )
         existing_read_1 = int(read_cur_1.lastrowid)
+        before_con.execute(
+            "INSERT INTO book_quotes "
+            "(read_id, quote_text, location_type, location_value, note) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                existing_read_1,
+                "Fear is the mind-killer.",
+                "page",
+                "8",
+                "Litany against fear",
+            ),
+        )
         read_cur_2 = before_con.execute(
             "INSERT INTO reads "
             "(title, author, rating, read_at, source, owned, book_format) "
@@ -124,9 +140,17 @@ def test_migration_from_preceding_schema_creates_book_loans_and_preserves_owned_
 
         cand_cur_1 = before_con.execute(
             "INSERT INTO candidates "
-            "(title, author, status, normalized_key, owned, book_format) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            ("Babel", "R. F. Kuang", "saved", "babel::r f kuang", 1, "audiobook"),
+            "(title, author, status, note, normalized_key, owned, book_format) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Babel",
+                "R. F. Kuang",
+                "saved",
+                "Book club pick",
+                "babel::r f kuang",
+                1,
+                "audiobook",
+            ),
         )
         existing_cand_1 = int(cand_cur_1.lastrowid)
         cand_cur_2 = before_con.execute(
@@ -146,14 +170,20 @@ def test_migration_from_preceding_schema_creates_book_loans_and_preserves_owned_
 
     monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
     initialize(seed_demo=False)
+    # Replay initialization to verify upgrade idempotency on populated data.
+    initialize(seed_demo=False)
 
     with connect() as check_con:
+        assert check_con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert check_con.execute("PRAGMA foreign_key_check").fetchall() == []
+
         tables = {
             row["name"]
             for row in check_con.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
+        assert "book_quotes" in tables
         assert "book_loans" in tables
 
         columns = {
@@ -192,6 +222,7 @@ def test_migration_from_preceding_schema_creates_book_loans_and_preserves_owned_
             int(row["version"])
             for row in check_con.execute("SELECT version FROM schema_migrations").fetchall()
         }
+        assert BOOK_QUOTES_MIGRATION_VERSION in applied
         assert BOOK_LOANS_MIGRATION_VERSION in applied
 
         reads_after = {
@@ -204,13 +235,93 @@ def test_migration_from_preceding_schema_creates_book_loans_and_preserves_owned_
         assert reads_after[existing_read_2] == (0, "ebook")
 
         cands_after = {
-            int(row["id"]): (int(row["owned"]), row["book_format"])
+            int(row["id"]): (int(row["owned"]), row["book_format"], str(row["note"] or ""))
             for row in check_con.execute(
-                "SELECT id, owned, book_format FROM candidates"
+                "SELECT id, owned, book_format, note FROM candidates"
             ).fetchall()
         }
-        assert cands_after[existing_cand_1] == (1, "audiobook")
-        assert cands_after[existing_cand_2] == (0, None)
+        assert cands_after[existing_cand_1] == (1, "audiobook", "Book club pick")
+        assert cands_after[existing_cand_2] == (0, None, "")
+
+        quotes_after = fetch_book_quotes_map(check_con, [existing_read_1]).get(
+            existing_read_1, []
+        )
+        assert len(quotes_after) == 1
+        assert quotes_after[0]["quote_text"] == "Fear is the mind-killer."
+        assert quotes_after[0]["location_type"] == "page"
+        assert quotes_after[0]["location_value"] == "8"
+        assert quotes_after[0]["note"] == "Litany against fear"
+
+    # Attach an active loan on the same upgraded read that holds the pre-existing quote + note,
+    # then verify quote access, reading-history hydration, and CSV/JSON export columns together.
+    profiles.initialize_auth()
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        loan_res = client.put(
+            f"/api/reading-history/{existing_read_1}/loan",
+            json={
+                "direction": "lent",
+                "counterparty": "Paul",
+                "loaned_at": "2026-12-01",
+                "due_at": "2026-12-22",
+                "note": "Hardcover edition",
+            },
+            headers=headers,
+        )
+        assert loan_res.status_code == 200
+        assert loan_res.json()["job_id"] is None
+
+        quotes_search = client.get("/api/quotes?q=Litany", headers=headers)
+        assert quotes_search.status_code == 200
+        assert quotes_search.json()["total"] == 1
+        assert quotes_search.json()["quotes"][0]["note"] == "Litany against fear"
+
+        history_res = client.get("/api/reading-history", headers=headers)
+        assert history_res.status_code == 200
+        dune_item = next(
+            item for item in history_res.json() if item["id"] == existing_read_1
+        )
+        assert dune_item["quote_count"] == 1
+        assert dune_item["quotes"][0]["quote_text"] == "Fear is the mind-killer."
+        assert dune_item["quotes"][0]["note"] == "Litany against fear"
+        assert dune_item["active_loan"]["direction"] == "lent"
+        assert dune_item["active_loan"]["counterparty"] == "Paul"
+
+        csv_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert csv_res.status_code == 200
+        raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
+        assert tuple(raw_rows[0]) == LIBRARY_CSV_HEADERS
+        for row in raw_rows[1:]:
+            assert len(row) == len(LIBRARY_CSV_HEADERS)
+
+        csv_by_title = {
+            row["Title"]: row for row in csv.DictReader(io.StringIO(csv_res.text))
+        }
+        dune_csv = csv_by_title["Dune"]
+        assert dune_csv["Owned"] == "true"
+        assert dune_csv["Format"] == "print"
+        assert dune_csv["Quote Count"] == "1"
+        assert dune_csv["Quotes"] == "[p. 8] Fear is the mind-killer. — Litany against fear"
+        assert dune_csv["Loan Direction"] == "lent"
+        assert dune_csv["Loan Counterparty"] == "Paul"
+        assert dune_csv["Loaned At"] == "2026-12-01"
+        assert dune_csv["Loan Due At"] == "2026-12-22"
+        assert dune_csv["Loan Note"] == "Hardcover edition"
+
+        json_res = client.get("/api/export/library?format=json", headers=headers)
+        assert json_res.status_code == 200
+        dune_json = next(
+            item for item in json_res.json()["reads"] if item["title"] == "Dune"
+        )
+        assert len(dune_json["quotes"]) == 1
+        assert dune_json["quotes"][0]["note"] == "Litany against fear"
+        assert dune_json["active_loan"] == {
+            "direction": "lent",
+            "counterparty": "Paul",
+            "loaned_at": "2026-12-01",
+            "due_at": "2026-12-22",
+            "note": "Hardcover edition",
+        }
 
 
 def test_active_loan_uniqueness_and_historical_loans(database: str) -> None:
@@ -498,9 +609,11 @@ def test_library_exports_include_active_loans_and_neutralize_csv_formulas(
     csv_text = export_library_csv(payload)
     rows = list(csv.reader(io.StringIO(csv_text)))
     assert tuple(rows[0]) == LIBRARY_CSV_HEADERS
-    assert LIBRARY_CSV_HEADERS[-13:-11] + LIBRARY_CSV_HEADERS[-5:] == (
+    assert LIBRARY_CSV_HEADERS[-13:-9] + LIBRARY_CSV_HEADERS[-5:] == (
         "Owned",
         "Format",
+        "Quote Count",
+        "Quotes",
         "Loan Direction",
         "Loan Counterparty",
         "Loaned At",
@@ -512,9 +625,11 @@ def test_library_exports_include_active_loans_and_neutralize_csv_formulas(
 
     by_title = {row[0]: row for row in rows[1:]}
     hyperion_row = by_title["Hyperion"]
-    assert hyperion_row[-13:-11] + hyperion_row[-5:] == [
+    assert hyperion_row[-13:-9] + hyperion_row[-5:] == [
         "true",
         "print",
+        "0",
+        "",
         "lent",
         "'=CMD|\"/C calc\"!A0",
         "2026-12-01",
@@ -522,8 +637,10 @@ def test_library_exports_include_active_loans_and_neutralize_csv_formulas(
         "'+SUM(1,2) note",
     ]
     babel_row = by_title["Babel"]
-    assert babel_row[-13:-11] + babel_row[-5:] == [
+    assert babel_row[-13:-9] + babel_row[-5:] == [
         "false",
+        "",
+        "",
         "",
         "borrowed",
         "'@Libby",

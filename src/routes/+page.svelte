@@ -37,6 +37,7 @@
     Sparkles,
     Tag,
     ThumbsDown,
+    TriangleAlert,
     Upload,
     UserCheck,
     UserMinus,
@@ -140,6 +141,15 @@
     isBookGenreMuted,
     isGenreMuted,
   } from "#lib/muted-genres.js";
+  import {
+    CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
+    MAX_CONTENT_WARNINGS_NOTE_LENGTH,
+    extractContentWarningEntry,
+    matchedContentWarnings,
+    normalizeContentWarningMode,
+    normalizeContentWarningsNote,
+    type ContentWarningMode,
+  } from "#lib/content-warnings.js";
   import {
     buildMutedSeriesMap,
     extractMutedSeriesEntry,
@@ -1510,6 +1520,11 @@
   let bookNoteErrors = $state<Record<number, string>>({});
   let pendingBookNoteIds = $state<Set<number>>(new Set());
   let bookNoteEpoch = 0;
+  let bookContentWarningsOverrides = $state<Record<number, string | null>>({});
+  let openBookContentWarningsIds = $state<Set<number>>(new Set());
+  let bookContentWarningsDrafts = $state<Record<number, string>>({});
+  let bookContentWarningsErrors = $state<Record<number, string>>({});
+  let pendingBookContentWarningsIds = $state<Set<number>>(new Set());
   let bookTagsOverrides = $state<Record<number, string[]>>({});
   let openBookTagsIds = $state<Set<number>>(new Set());
   let bookTagInputs = $state<Record<number, string>>({});
@@ -2296,6 +2311,10 @@
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
     const loanOverride =
       book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
+    const contentWarningsOverride =
+      book.id in bookContentWarningsOverrides
+        ? bookContentWarningsOverrides[book.id]
+        : undefined;
     const patched =
       status === undefined &&
       note === undefined &&
@@ -2305,7 +2324,8 @@
       ownedOverride === undefined &&
       formatOverride === undefined &&
       dnfOverride === undefined &&
-      loanOverride === undefined
+      loanOverride === undefined &&
+      contentWarningsOverride === undefined
         ? book
         : {
             ...book,
@@ -2327,6 +2347,9 @@
                 }
               : {}),
             ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
+            ...(contentWarningsOverride !== undefined
+              ? { content_warnings: contentWarningsOverride }
+              : {}),
           };
     return normalizeBookProvenance(patched);
   }
@@ -2348,6 +2371,10 @@
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
     const loanOverride =
       book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
+    const contentWarningsOverride =
+      book.id in bookContentWarningsOverrides
+        ? bookContentWarningsOverrides[book.id]
+        : undefined;
     const nextBook =
       status === undefined &&
       note === undefined &&
@@ -2357,7 +2384,8 @@
       ownedOverride === undefined &&
       formatOverride === undefined &&
       dnfOverride === undefined &&
-      loanOverride === undefined
+      loanOverride === undefined &&
+      contentWarningsOverride === undefined
         ? book
         : {
             ...book,
@@ -2379,6 +2407,9 @@
                 }
               : {}),
             ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
+            ...(contentWarningsOverride !== undefined
+              ? { content_warnings: contentWarningsOverride }
+              : {}),
           };
     if (nextBook.status !== "recommended") {
       return nextBook.recommendation_run_id
@@ -2412,6 +2443,12 @@
     delete next[bookId];
     bookNoteErrors = next;
   }
+  function clearBookContentWarningsError(bookId: number) {
+    if (!Object.prototype.hasOwnProperty.call(bookContentWarningsErrors, bookId)) return;
+    const next = { ...bookContentWarningsErrors };
+    delete next[bookId];
+    bookContentWarningsErrors = next;
+  }
   function resetBookNoteState() {
     bookNoteEpoch += 1;
     bookNoteOverrides = {};
@@ -2419,6 +2456,11 @@
     bookNoteDrafts = {};
     bookNoteErrors = {};
     pendingBookNoteIds = new Set();
+    bookContentWarningsOverrides = {};
+    openBookContentWarningsIds = new Set();
+    bookContentWarningsDrafts = {};
+    bookContentWarningsErrors = {};
+    pendingBookContentWarningsIds = new Set();
     bookTagsEpoch += 1;
     bookTagsOverrides = {};
     openBookTagsIds = new Set();
@@ -2970,6 +3012,124 @@
       }
     }
   }
+  async function openBookContentWarningsEditor(book: PageBook) {
+    const nextOpen = new Set(openBookContentWarningsIds);
+    nextOpen.add(book.id);
+    openBookContentWarningsIds = nextOpen;
+    bookContentWarningsDrafts = {
+      ...bookContentWarningsDrafts,
+      [book.id]: book.content_warnings ?? "",
+    };
+    clearBookContentWarningsError(book.id);
+    await tick();
+    if (typeof document !== "undefined") {
+      document.getElementById(`book-content-warnings-${book.id}`)?.focus();
+    }
+  }
+  function closeBookContentWarningsEditor(bookId: number) {
+    if (openBookContentWarningsIds.has(bookId)) {
+      const nextOpen = new Set(openBookContentWarningsIds);
+      nextOpen.delete(bookId);
+      openBookContentWarningsIds = nextOpen;
+    }
+    if (Object.prototype.hasOwnProperty.call(bookContentWarningsDrafts, bookId)) {
+      const nextDrafts = { ...bookContentWarningsDrafts };
+      delete nextDrafts[bookId];
+      bookContentWarningsDrafts = nextDrafts;
+    }
+    clearBookContentWarningsError(bookId);
+  }
+  async function saveBookContentWarnings(book: PageBook, explicitValue?: string) {
+    if (pendingBookContentWarningsIds.has(book.id)) return;
+    const savedValue = normalizeContentWarningsNote(book.content_warnings);
+    const rawValue =
+      explicitValue !== undefined
+        ? explicitValue
+        : Object.prototype.hasOwnProperty.call(bookContentWarningsDrafts, book.id)
+          ? bookContentWarningsDrafts[book.id]
+          : (savedValue ?? "");
+    const trimmed = rawValue.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+    if (trimmed.length > MAX_CONTENT_WARNINGS_NOTE_LENGTH) {
+      bookContentWarningsErrors = {
+        ...bookContentWarningsErrors,
+        [book.id]: CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
+      };
+      return;
+    }
+    const normalized = trimmed || null;
+    if (normalized === savedValue) {
+      closeBookContentWarningsEditor(book.id);
+      return;
+    }
+    const capturedEpoch = bookNoteEpoch;
+    const capturedProfileId = data.user?.profile_id ?? "";
+    const isStale = () =>
+      bookNoteEpoch !== capturedEpoch ||
+      (data.user?.profile_id ?? "") !== capturedProfileId;
+    const nextPending = new Set(pendingBookContentWarningsIds);
+    nextPending.add(book.id);
+    pendingBookContentWarningsIds = nextPending;
+    clearBookContentWarningsError(book.id);
+    try {
+      const response = await fetch(
+        `/api/recommendations/${book.id}/content-warnings`,
+        {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify({ content_warnings: normalized }),
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        content_warnings?: string | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Content warning note could not be saved.",
+          ),
+        );
+      }
+      const persisted = normalizeContentWarningsNote(
+        payload.content_warnings !== undefined
+          ? payload.content_warnings
+          : normalized,
+      );
+      bookContentWarningsOverrides = {
+        ...bookContentWarningsOverrides,
+        [book.id]: persisted,
+      };
+      announceActionSuccess(
+        persisted
+          ? `Saved content warning note for ${book.title}.`
+          : `Cleared content warning note for ${book.title}.`,
+      );
+      closeBookContentWarningsEditor(book.id);
+    } catch (error) {
+      if (isStale()) return;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Content warning note could not be saved.",
+      );
+      bookContentWarningsErrors = {
+        ...bookContentWarningsErrors,
+        [book.id]: errorMessage,
+      };
+      announceActionError(errorMessage);
+    } finally {
+      if (!isStale()) {
+        const finished = new Set(pendingBookContentWarningsIds);
+        finished.delete(book.id);
+        pendingBookContentWarningsIds = finished;
+      }
+    }
+  }
   function sourceEnabled(source: { id: number; enabled: number }) {
     return sourceEnabledOverrides[source.id] ?? Boolean(source.enabled);
   }
@@ -3143,6 +3303,24 @@
   const mutedGenreKeys = $derived(
     buildMutedGenreKeySet(workspaceProfile.muted_genres),
   );
+  const contentWarningTerms = $derived(
+    workspaceProfile.content_warning_terms ?? [],
+  );
+  const contentWarningMode = $derived<ContentWarningMode>(
+    normalizeContentWarningMode(workspaceProfile.content_warning_mode),
+  );
+  function getBookMatchedContentWarnings(book: PageBook): string[] {
+    if (contentWarningTerms.length > 0) {
+      return matchedContentWarnings(book, contentWarningTerms);
+    }
+    return book.matched_content_warnings ?? [];
+  }
+  function isBookHiddenByContentWarnings(book: PageBook): boolean {
+    if (contentWarningMode !== "hide" || contentWarningTerms.length === 0) {
+      return false;
+    }
+    return getBookMatchedContentWarnings(book).length > 0;
+  }
   const activeDigestReviewBooks = $derived.by(() => {
     if (Array.isArray(workspaceDigestBooks)) {
       return overlayDigestRunIds(workspaceDigestBooks, [
@@ -3155,7 +3333,8 @@
             book.status === "recommended" &&
             !isAuthorMuted(book.author, mutedAuthorKeys) &&
             !isBookSeriesMuted(book, mutedSeriesMap) &&
-            !isBookGenreMuted(book, mutedGenreKeys),
+            !isBookGenreMuted(book, mutedGenreKeys) &&
+            !isBookHiddenByContentWarnings(book),
         );
     }
     const fallbackIds = data.digestReview.requested
@@ -3167,7 +3346,8 @@
         fallbackIds.includes(book.id) &&
         !isAuthorMuted(book.author, mutedAuthorKeys) &&
         !isBookSeriesMuted(book, mutedSeriesMap) &&
-        !isBookGenreMuted(book, mutedGenreKeys),
+        !isBookGenreMuted(book, mutedGenreKeys) &&
+        !isBookHiddenByContentWarnings(book),
     );
   });
   const unfilteredDiscoverBooks = $derived.by(() => {
@@ -3181,7 +3361,8 @@
         book.status === "recommended" &&
         !isAuthorMuted(book.author, mutedAuthorKeys) &&
         !isBookSeriesMuted(book, mutedSeriesMap) &&
-        !isBookGenreMuted(book, mutedGenreKeys)
+        !isBookGenreMuted(book, mutedGenreKeys) &&
+        !isBookHiddenByContentWarnings(book)
       ) {
         items.push(book);
       }
@@ -3194,7 +3375,8 @@
           book.status === "recommended" &&
           !isAuthorMuted(book.author, mutedAuthorKeys) &&
           !isBookSeriesMuted(book, mutedSeriesMap) &&
-          !isBookGenreMuted(book, mutedGenreKeys),
+          !isBookGenreMuted(book, mutedGenreKeys) &&
+          !isBookHiddenByContentWarnings(book),
       )
       .sort(
         (left, right) =>
@@ -8578,6 +8760,70 @@
           workspaceProfile = {
             ...workspaceProfile,
             muted_genres: previous,
+          };
+        },
+      };
+    };
+  }
+
+  function optimisticAddContentWarning(termName: string, onApplied?: () => void) {
+    return () => {
+      onApplied?.();
+      const entry = extractContentWarningEntry(termName);
+      if (!entry) return undefined;
+      const previous = [...(workspaceProfile.content_warning_terms ?? [])];
+      if (!previous.some((item) => item.key === entry.key)) {
+        workspaceProfile = {
+          ...workspaceProfile,
+          content_warning_terms: [...previous, entry],
+        };
+      }
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            content_warning_terms: previous,
+          };
+        },
+      };
+    };
+  }
+
+  function optimisticRemoveContentWarning(key: string) {
+    return () => {
+      const previous = [...(workspaceProfile.content_warning_terms ?? [])];
+      const next = previous.filter((entry) => entry.key !== key);
+      if (next.length !== previous.length) {
+        workspaceProfile = {
+          ...workspaceProfile,
+          content_warning_terms: next,
+        };
+      }
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            content_warning_terms: previous,
+          };
+        },
+      };
+    };
+  }
+
+  function optimisticSetContentWarningMode(mode: ContentWarningMode) {
+    return () => {
+      const previous = normalizeContentWarningMode(
+        workspaceProfile.content_warning_mode,
+      );
+      workspaceProfile = {
+        ...workspaceProfile,
+        content_warning_mode: mode,
+      };
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            content_warning_mode: previous,
           };
         },
       };
@@ -14037,6 +14283,54 @@
                     </div>
                   {/if}
                 </div>
+                {#if (view === "discover" || view === "saved")}
+                  {@const matchedWarnings = getBookMatchedContentWarnings(book)}
+                  {@const savedContentWarnings = normalizeContentWarningsNote(book.content_warnings)}
+                  {#if matchedWarnings.length > 0 || savedContentWarnings}
+                    <details
+                      data-content-warning-badge={book.id}
+                      class="group/cw rounded-lg border border-warning-500/40 bg-warning-500/10 px-3 py-1.5 text-xs text-surface-900-100"
+                    >
+                      <summary
+                        data-content-warning-toggle={book.id}
+                        class="focus-ring flex min-h-8 cursor-pointer list-none items-center gap-2 font-medium text-warning-800-200"
+                      >
+                        <TriangleAlert size={14} class="shrink-0" aria-hidden="true" />
+                        <span>Content note</span>
+                        <ChevronDown
+                          size={14}
+                          class="ml-auto shrink-0 transition group-open/cw:rotate-180"
+                          aria-hidden="true"
+                        />
+                      </summary>
+                      <div
+                        data-content-warning-details={book.id}
+                        class="mt-2 space-y-2 border-t border-warning-500/25 pt-2 text-xs leading-5"
+                      >
+                        {#if matchedWarnings.length > 0}
+                          <div>
+                            <p class="font-medium text-surface-700-300">Matched personal terms:</p>
+                            <ul class="mt-1 flex flex-wrap gap-1.5" data-content-warning-matches={book.id}>
+                              {#each matchedWarnings as term (term)}
+                                <li class="rounded-full border border-warning-500/40 bg-surface-50-950/70 px-2.5 py-0.5 text-xs font-medium text-surface-950-50">
+                                  {term}
+                                </li>
+                              {/each}
+                            </ul>
+                          </div>
+                        {/if}
+                        {#if savedContentWarnings}
+                          <div data-content-warning-note-preview={book.id}>
+                            <p class="font-medium text-surface-700-300">Your content note:</p>
+                            <p class="mt-0.5 whitespace-pre-wrap text-reflow text-surface-900-100">
+                              {savedContentWarnings}
+                            </p>
+                          </div>
+                        {/if}
+                      </div>
+                    </details>
+                  {/if}
+                {/if}
                 {#if synopsisText}
                   <div class="space-y-1">
                     <p
@@ -14376,6 +14670,112 @@
                         aria-label={`Add personal note for ${book.title}`}
                         onclick={() => void openBookNoteEditor(book)}
                       ><NotebookPen size={14} aria-hidden="true" /> Add note</button>
+                    </div>
+                  {/if}
+                {/if}
+                {#if book.status === "saved" || book.status === "imported"}
+                  {@const savedCwNote = normalizeContentWarningsNote(book.content_warnings) ?? ""}
+                  {@const cwEditorOpen = openBookContentWarningsIds.has(book.id)}
+                  {@const cwDraft = Object.prototype.hasOwnProperty.call(bookContentWarningsDrafts, book.id) ? bookContentWarningsDrafts[book.id] : savedCwNote}
+                  {@const cwPending = pendingBookContentWarningsIds.has(book.id)}
+                  {@const cwError = bookContentWarningsErrors[book.id]}
+                  {@const cwUnchanged = (normalizeContentWarningsNote(cwDraft) ?? "") === savedCwNote}
+                  {#if cwEditorOpen}
+                    <form
+                      novalidate
+                      data-book-content-warnings-form={book.id}
+                      class="border-t border-surface-300-700/40 pt-3"
+                      onsubmit={(event) => {
+                        event.preventDefault();
+                        void saveBookContentWarnings(book);
+                      }}
+                    >
+                      <FormField
+                        id={`book-content-warnings-${book.id}`}
+                        label="Content warning note"
+                        class="grid gap-1.5"
+                        labelClass="text-xs font-semibold text-surface-950-50"
+                        error={cwError}
+                        errorRole="alert"
+                        errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                      >
+                        {#snippet children(field)}
+                          <textarea
+                            {...field}
+                            rows="2"
+                            maxlength={MAX_CONTENT_WARNINGS_NOTE_LENGTH}
+                            placeholder="Record sensitive themes to remember (kept inside collapsed badge)…"
+                            value={cwDraft}
+                            readonly={cwPending}
+                            aria-busy={cwPending}
+                            onkeydown={(event) => {
+                              if (event.key === "Escape" && !cwPending) {
+                                event.preventDefault();
+                                closeBookContentWarningsEditor(book.id);
+                              }
+                            }}
+                            oninput={(event) => {
+                              if (cwPending) return;
+                              bookContentWarningsDrafts = {
+                                ...bookContentWarningsDrafts,
+                                [book.id]: (event.currentTarget as HTMLTextAreaElement).value,
+                              };
+                              clearBookContentWarningsError(book.id);
+                            }}
+                            class="textarea w-full resize-y rounded-lg px-2.5 py-2 text-xs leading-5 preset-tonal-surface"
+                          ></textarea>
+                        {/snippet}
+                      </FormField>
+                      <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="submit"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-warning"
+                          aria-label={`Save content warning note for ${book.title}`}
+                          data-save-book-content-warnings={book.id}
+                          disabled={cwUnchanged && !cwPending}
+                          aria-disabled={cwPending}
+                          aria-busy={cwPending}
+                        >Save content note</button>
+                        <button
+                          type="button"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                          aria-label={`Clear content warning note for ${book.title}`}
+                          data-clear-book-content-warnings={book.id}
+                          disabled={!savedCwNote && !cwDraft && !cwPending}
+                          aria-disabled={cwPending}
+                          aria-busy={cwPending}
+                          onclick={(event) => {
+                            if (cwPending) {
+                              event.preventDefault();
+                              return;
+                            }
+                            void saveBookContentWarnings(book, "");
+                          }}
+                        >Clear</button>
+                        <button
+                          type="button"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                          aria-label={`Cancel editing content warning note for ${book.title}`}
+                          data-cancel-book-content-warnings={book.id}
+                          disabled={cwPending}
+                          onclick={() => closeBookContentWarningsEditor(book.id)}
+                        >Cancel</button>
+                      </div>
+                    </form>
+                  {:else}
+                    <div>
+                      <button
+                        type="button"
+                        data-edit-book-content-warnings={book.id}
+                        class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                        aria-label={savedCwNote
+                          ? `Edit content warning note for ${book.title}`
+                          : `Add content warning note for ${book.title}`}
+                        onclick={() => void openBookContentWarningsEditor(book)}
+                      >
+                        <TriangleAlert size={13} aria-hidden="true" />
+                        {savedCwNote ? "Edit content note" : "Add content note"}
+                      </button>
                     </div>
                   {/if}
                 {/if}
@@ -15390,6 +15790,9 @@
                 onOptimisticUnmuteSeries={optimisticUnmuteSeries}
                 onOptimisticMuteGenre={optimisticMuteGenre}
                 onOptimisticUnmuteGenre={optimisticUnmuteGenre}
+                onOptimisticAddContentWarning={optimisticAddContentWarning}
+                onOptimisticRemoveContentWarning={optimisticRemoveContentWarning}
+                onOptimisticSetContentWarningMode={optimisticSetContentWarningMode}
                 {go}
                 {announceActionSuccess}
                 {announceActionError}

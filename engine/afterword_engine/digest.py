@@ -32,11 +32,14 @@ from .database import (
     SAVED_FILTER_PRESETS_SETTING_KEY,
     RestoreEpochError,
     connect,
+    content_warning_mode,
+    content_warning_terms_list,
     fenced_async,
     followed_author_keys,
     is_book_author_muted,
     is_book_genre_muted,
     is_book_series_muted,
+    matched_content_warnings,
     muted_author_keys,
     muted_genre_keys,
     muted_series_list,
@@ -873,16 +876,21 @@ def _candidate_rows(
     suppressed_shelf_index = suppressed_shelf_identity_index()
     muted_keys = muted_author_keys()
     muted_genres = muted_genre_keys()
+    cw_terms = content_warning_terms_list()
+    cw_mode = content_warning_mode()
     followed_keys = followed_author_keys()
     selected = []
     seen_candidates = WorkIdentityIndex()
     for item in result:
+        cw_matches = matched_content_warnings(item, cw_terms) if cw_terms else []
         if (
             (muted_keys and is_book_author_muted(item, muted_keys))
             or (muted_series and is_book_series_muted(item, muted_series))
             or (muted_genres and is_book_genre_muted(item, muted_genres))
+            or (cw_mode == "hide" and cw_matches)
         ):
             continue
+        item["matched_content_warnings"] = cw_matches
         projected_item = _projected_verified_identity_row(item)
         exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
         if (

@@ -1205,6 +1205,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         BOOK_QUOTES_MIGRATION_VERSION,
         BOOK_LOANS_MIGRATION_VERSION,
         CANDIDATES_NOTE_MIGRATION_VERSION,
+        CONTENT_WARNINGS_MIGRATION_VERSION,
         CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION,
         DNF_REASON_MIGRATION_VERSION,
         CUSTOM_LISTS_MIGRATION_VERSION,
@@ -1246,6 +1247,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         < READING_CHALLENGES_MIGRATION_VERSION
         < CUSTOM_LISTS_MIGRATION_VERSION
         < BOOK_LOANS_MIGRATION_VERSION
+        < CONTENT_WARNINGS_MIGRATION_VERSION
         == MIGRATIONS[-1][0]
         == len(MIGRATIONS)
     )
