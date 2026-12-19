@@ -1018,6 +1018,13 @@ def _select_digest_reason(item: dict) -> str:
     return ""
 
 
+def _normalized_matched_warnings(item: dict) -> list[str]:
+    raw_warnings = item.get("matched_content_warnings")
+    if not isinstance(raw_warnings, (list, tuple)):
+        return []
+    return [text for value in raw_warnings if (text := str(value).strip())]
+
+
 def _lines(
     items: list[dict],
     config: dict,
@@ -1041,7 +1048,13 @@ def _lines(
     for item in items:
         selected_reason = _select_digest_reason(item)
         reason = f" — {selected_reason}" if selected_reason else ""
-        lines.append(f"• {item['title']} — {item['author']} (ranking score {float(item['score']):.0f}){reason}")
+        warnings = _normalized_matched_warnings(item)
+        warning_label = (
+            f" [Content warnings: {', '.join(warnings)}]" if warnings else ""
+        )
+        lines.append(
+            f"• {item['title']} — {item['author']} (ranking score {float(item['score']):.0f}){reason}{warning_label}"
+        )
     lines += ["", f"Review and shortlist these books in Bookward: {_link(config, key)}"]
     return "\n".join(lines)
 
@@ -1209,6 +1222,7 @@ def _webhook_payload(
                 "source_name": str(item.get("source_name") or ""),
                 "release_date": item.get("release_date") or "",
                 "genres": item.get("genres") or [],
+                "matched_content_warnings": _normalized_matched_warnings(item),
             }
             for item in items
         ],
@@ -1535,6 +1549,7 @@ async def send_digest(
                         for candidate_id in dict.fromkeys(existing_ids)
                         if candidate_id in rows_by_id
                     ]
+                    cw_terms = content_warning_terms_list()
                     for item in items:
                         try:
                             item["genres"] = json.loads(item.get("genres") or "[]")
@@ -1544,6 +1559,9 @@ async def send_digest(
                             item["explanation"] = json.loads(item.get("explanation") or "[]")
                         except (TypeError, json.JSONDecodeError):
                             item["explanation"] = []
+                        item["matched_content_warnings"] = (
+                            matched_content_warnings(item, cw_terms) if cw_terms else []
+                        )
                     break
     channels = [
         channel
