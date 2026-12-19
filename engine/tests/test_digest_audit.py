@@ -2043,7 +2043,10 @@ def test_discord_and_webhook_preserve_sanitized_failure_causes(monkeypatch):
     msg = str(exc_info.value)
     assert "CERTIFICATE_VERIFY_FAILED" in msg
     assert public_ip not in msg
-    assert "discord.com" in msg
+    assert msg == (
+        "Discord webhook request failed: "
+        "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed for discord.com"
+    )
 
     respx.routes.clear()
     respx.post(discord_pinned).mock(
@@ -2142,4 +2145,6 @@ def test_discord_and_webhook_preserve_sanitized_failure_causes(monkeypatch):
     assert "query-secret" not in formatted
     assert bearer_token not in formatted
     assert signing_secret not in formatted
-    assert "hooks.example.com" in formatted
+    assert formatted.split(" on ", 1)[0] == (
+        "Webhook request failed: failed hooks.example.com and hooks.example.com"
+    )
