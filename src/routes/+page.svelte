@@ -127,6 +127,7 @@
   import {
     createDiscoverSessionController,
     overlayDigestRunIds,
+    reconcileDiscoverContentWarnings,
     reconcileDiscoverMutedAuthors,
     reconcileDiscoverMutedGenres,
     reconcileDiscoverMutedSeries,
@@ -494,6 +495,15 @@
   let committedMutedGenreKeys = new Set<string>(
     (untrack(() => data.profile.muted_genres) ?? []).map((entry) => entry.key),
   );
+  let committedContentWarningTermKeys = new Set<string>(
+    (untrack(() => data.profile.content_warning_terms) ?? []).map(
+      (entry) => entry.key,
+    ),
+  );
+  let committedContentWarningMode: ContentWarningMode =
+    normalizeContentWarningMode(
+      untrack(() => data.profile.content_warning_mode),
+    );
   let workspaceBackupStatus = $state<PageBackupStatus | null>(
     untrack(() => data.backupStatus),
   );
@@ -3108,16 +3118,63 @@
           ? payload.content_warnings
           : normalized,
       );
-      bookContentWarningsOverrides = {
+      const wasHidden = isBookHiddenByContentWarnings(book);
+      const nextOverrides = {
         ...bookContentWarningsOverrides,
         [book.id]: persisted,
       };
+      bookContentWarningsOverrides = nextOverrides;
+      const isNowHidden = isBookHiddenByContentWarnings({
+        ...book,
+        content_warnings: persisted,
+      });
       announceActionSuccess(
         persisted
           ? `Saved content warning note for ${book.title}.`
           : `Cleared content warning note for ${book.title}.`,
       );
       closeBookContentWarningsEditor(book.id);
+      const reconciledContentWarnings = reconcileDiscoverContentWarnings({
+        workspaceDiscoverBooks,
+        additionalDiscoverBooks,
+        filteredDiscoverBooks,
+        ...(Array.isArray(workspaceDigestBooks) ? { workspaceDigestBooks } : {}),
+        unfilteredDiscoverOffset,
+        filteredDiscoverOffset,
+        filteredDiscoverLoadedKey,
+        contentWarningTerms,
+        contentWarningMode,
+        bookContentWarningsOverrides: nextOverrides,
+      });
+      if (reconciledContentWarnings.didPrune) {
+        workspaceDiscoverBooks =
+          reconciledContentWarnings.workspaceDiscoverBooks;
+        additionalDiscoverBooks =
+          reconciledContentWarnings.additionalDiscoverBooks;
+        filteredDiscoverBooks = reconciledContentWarnings.filteredDiscoverBooks;
+        if (
+          Array.isArray(workspaceDigestBooks) &&
+          reconciledContentWarnings.workspaceDigestBooks
+        ) {
+          workspaceDigestBooks = reconciledContentWarnings.workspaceDigestBooks;
+        }
+        unfilteredDiscoverOffset =
+          reconciledContentWarnings.unfilteredDiscoverOffset;
+        filteredDiscoverOffset =
+          reconciledContentWarnings.filteredDiscoverOffset;
+        refillDrainedActiveSlice(lastCardActionFocusSnapshot);
+      } else if (wasHidden && !isNowHidden) {
+        filteredDiscoverLoadedKey = "";
+        if (sliceHydrationErrors.discover) {
+          sliceHydrationErrors = {
+            ...sliceHydrationErrors,
+            discover: "",
+          };
+        }
+        if (hydratedSlices.discover) {
+          hydratedSlices = { ...hydratedSlices, discover: false };
+        }
+      }
     } catch (error) {
       if (isStale()) return;
       const errorMessage = clientFetchErrorMessage(
@@ -3317,8 +3374,14 @@
     normalizeContentWarningMode(workspaceProfile.content_warning_mode),
   );
   function getBookMatchedContentWarnings(book: PageBook): string[] {
-    if (contentWarningTerms.length > 0) {
-      return matchedContentWarnings(book, contentWarningTerms);
+    const effectiveBook = Object.prototype.hasOwnProperty.call(
+      bookContentWarningsOverrides,
+      book.id,
+    )
+      ? { ...book, content_warnings: bookContentWarningsOverrides[book.id] }
+      : book;
+    if (Array.isArray(workspaceProfile.content_warning_terms)) {
+      return matchedContentWarnings(effectiveBook, contentWarningTerms);
     }
     return book.matched_content_warnings ?? [];
   }
@@ -3526,7 +3589,8 @@
           book.status === "recommended" &&
           !isAuthorMuted(book.author, mutedAuthorKeys) &&
           !isBookSeriesMuted(book, mutedSeriesMap) &&
-          !isBookGenreMuted(book, mutedGenreKeys)
+          !isBookGenreMuted(book, mutedGenreKeys) &&
+          !isBookHiddenByContentWarnings(book)
         ) {
           items.push(book);
         }
@@ -3540,6 +3604,7 @@
             !isAuthorMuted(book.author, mutedAuthorKeys) &&
             !isBookSeriesMuted(book, mutedSeriesMap) &&
             !isBookGenreMuted(book, mutedGenreKeys) &&
+            !isBookHiddenByContentWarnings(book) &&
             matchesBookFilter(
               book,
               discoverSearch,
@@ -3618,6 +3683,7 @@
             !isAuthorMuted(book.author, mutedAuthorKeys) &&
             !isBookSeriesMuted(book, mutedSeriesMap) &&
             !isBookGenreMuted(book, mutedGenreKeys) &&
+            !isBookHiddenByContentWarnings(book) &&
             ((discoverExcludedGenres.length === 0 &&
               discoverPublishedAfter === null &&
               discoverPublishedBefore === null &&
@@ -5179,7 +5245,11 @@
     filteredDiscoverBooks = retainFiltered
       ? filteredDiscoverBooks
           .map(withStatusOverride)
-          .filter((book) => book.status === "recommended")
+          .filter(
+            (book) =>
+              book.status === "recommended" &&
+              !isBookHiddenByContentWarnings(book),
+          )
       : [];
     if (!retainFiltered) {
       filteredDiscoverCommitted = false;
@@ -6454,6 +6524,7 @@
           !isAuthorMuted(book.author, mutedAuthorKeys) &&
           !isBookSeriesMuted(book, mutedSeriesMap) &&
           !isBookGenreMuted(book, mutedGenreKeys) &&
+          !isBookHiddenByContentWarnings(book) &&
           matchesBookFilter(
             book,
             discoverSearch,
@@ -6478,7 +6549,8 @@
           book.status === "recommended" &&
           !isAuthorMuted(book.author, mutedAuthorKeys) &&
           !isBookSeriesMuted(book, mutedSeriesMap) &&
-          !isBookGenreMuted(book, mutedGenreKeys)
+          !isBookGenreMuted(book, mutedGenreKeys) &&
+          !isBookHiddenByContentWarnings(book)
         ) {
           items.push(book);
         }
@@ -6994,6 +7066,7 @@
     let addedMutedAuthor = false;
     let addedMutedSeries = false;
     let addedMutedGenre = false;
+    let addedContentWarningHide = false;
     if (delta.profile) {
       const previousMutedKeys = new Set<string>([
         ...committedMutedAuthorKeys,
@@ -7010,6 +7083,16 @@
         ...(workspaceProfile.muted_genres ?? []).map((entry) => entry.key),
       ]);
       const previousCommittedMutedGenreKeys = new Set(committedMutedGenreKeys);
+      const previousContentWarningTermKeys = new Set<string>([
+        ...committedContentWarningTermKeys,
+        ...(workspaceProfile.content_warning_terms ?? []).map(
+          (entry) => entry.key,
+        ),
+      ]);
+      const previousCommittedContentWarningTermKeys = new Set(
+        committedContentWarningTermKeys,
+      );
+      const previousCommittedContentWarningMode = committedContentWarningMode;
       workspaceProfile = {
         ...workspaceProfile,
         ...delta.profile,
@@ -7203,6 +7286,111 @@
           prunedMutedDiscover = true;
         }
       }
+      const hasContentWarningTermsDelta = Array.isArray(
+        delta.profile.content_warning_terms,
+      );
+      const hasContentWarningModeDelta =
+        delta.profile.content_warning_mode !== undefined;
+      if (hasContentWarningTermsDelta || hasContentWarningModeDelta) {
+        const nextTerms = hasContentWarningTermsDelta
+          ? (delta.profile.content_warning_terms ?? [])
+          : (workspaceProfile.content_warning_terms ?? []);
+        const nextMode = normalizeContentWarningMode(
+          hasContentWarningModeDelta
+            ? delta.profile.content_warning_mode
+            : workspaceProfile.content_warning_mode,
+        );
+        const nextTermKeys = new Set(nextTerms.map((entry) => entry.key));
+        let removedContentWarningTerm = false;
+        for (const prevKey of previousContentWarningTermKeys) {
+          if (!nextTermKeys.has(prevKey)) {
+            removedContentWarningTerm = true;
+            break;
+          }
+        }
+        let addedContentWarningTerm = false;
+        for (const nextKey of nextTermKeys) {
+          if (!previousCommittedContentWarningTermKeys.has(nextKey)) {
+            addedContentWarningTerm = true;
+            break;
+          }
+        }
+        const switchedToHide =
+          previousCommittedContentWarningMode !== "hide" && nextMode === "hide";
+        const relaxedContentWarningHiding =
+          previousCommittedContentWarningMode === "hide" &&
+          (nextMode !== "hide" || removedContentWarningTerm);
+
+        committedContentWarningTermKeys = nextTermKeys;
+        committedContentWarningMode = nextMode;
+
+        const reconciledContentWarnings = reconcileDiscoverContentWarnings({
+          workspaceDiscoverBooks,
+          additionalDiscoverBooks,
+          filteredDiscoverBooks,
+          ...(Array.isArray(workspaceDigestBooks)
+            ? { workspaceDigestBooks }
+            : {}),
+          unfilteredDiscoverOffset,
+          filteredDiscoverOffset,
+          filteredDiscoverLoadedKey,
+          contentWarningTerms: nextTerms,
+          contentWarningMode: nextMode,
+          bookContentWarningsOverrides,
+        });
+        if (reconciledContentWarnings.didPrune) {
+          workspaceDiscoverBooks =
+            reconciledContentWarnings.workspaceDiscoverBooks;
+          additionalDiscoverBooks =
+            reconciledContentWarnings.additionalDiscoverBooks;
+          filteredDiscoverBooks =
+            reconciledContentWarnings.filteredDiscoverBooks;
+          if (
+            Array.isArray(workspaceDigestBooks) &&
+            reconciledContentWarnings.workspaceDigestBooks
+          ) {
+            workspaceDigestBooks =
+              reconciledContentWarnings.workspaceDigestBooks;
+          }
+          unfilteredDiscoverOffset =
+            reconciledContentWarnings.unfilteredDiscoverOffset;
+          filteredDiscoverOffset =
+            reconciledContentWarnings.filteredDiscoverOffset;
+          prunedMutedDiscover = true;
+          if (activeView !== "discover") {
+            if (
+              filteredDiscoverLoadedKey !== "" &&
+              filteredDiscoverHasMore &&
+              !filteredDiscoverBooks.some((b) => b.status === "recommended")
+            ) {
+              filteredDiscoverLoadedKey = "";
+            }
+            if (
+              hydratedSlices.discover &&
+              unfilteredDiscoverHasMore &&
+              !workspaceDiscoverBooks.some((b) => b.status === "recommended") &&
+              !additionalDiscoverBooks.some((b) => b.status === "recommended")
+            ) {
+              hydratedSlices = { ...hydratedSlices, discover: false };
+            }
+          }
+        }
+        if (nextMode === "hide" && (addedContentWarningTerm || switchedToHide)) {
+          addedContentWarningHide = true;
+        }
+        if (relaxedContentWarningHiding) {
+          filteredDiscoverLoadedKey = "";
+          if (sliceHydrationErrors.discover) {
+            sliceHydrationErrors = {
+              ...sliceHydrationErrors,
+              discover: "",
+            };
+          }
+          if (hydratedSlices.discover) {
+            hydratedSlices = { ...hydratedSlices, discover: false };
+          }
+        }
+      }
     }
     if (delta.apiTokenAdded) {
       const added = delta.apiTokenAdded;
@@ -7252,7 +7440,8 @@
         prunedMutedDiscover ||
         addedMutedAuthor ||
         addedMutedSeries ||
-        addedMutedGenre)
+        addedMutedGenre ||
+        addedContentWarningHide)
     ) {
       refillDrainedActiveSlice(
         commitOptions?.focusSnapshot ?? lastCardActionFocusSnapshot,
@@ -11578,6 +11767,12 @@
     );
     committedMutedGenreKeys = new Set(
       (nextProfile.muted_genres ?? []).map((entry) => entry.key),
+    );
+    committedContentWarningTermKeys = new Set(
+      (nextProfile.content_warning_terms ?? []).map((entry) => entry.key),
+    );
+    committedContentWarningMode = normalizeContentWarningMode(
+      nextProfile.content_warning_mode,
     );
   });
 
