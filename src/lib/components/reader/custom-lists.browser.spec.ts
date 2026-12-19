@@ -371,7 +371,7 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
       document.querySelector('[data-list-move-top="11"]').click()
     `);
     await waitForExpr(
-      `document.querySelector('[data-custom-list-item] p.font-semibold')?.textContent?.trim() === 'The Dispossessed'`,
+      `document.querySelector('[data-custom-list-item] p.font-semibold')?.textContent?.trim() === 'The Dispossessed' && Boolean(document.querySelector('[data-list-position-input="11"]:not([readonly])'))`,
     );
 
     // 3. Reorder via keyboard position input ("#2" + Enter) on item 11
