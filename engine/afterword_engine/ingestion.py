@@ -4902,6 +4902,13 @@ def load_verified_read_metadata_rows_in_connection(con) -> list[dict]:
         return []
 
 
+def _normalize_content_warnings_note(value: object) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).replace("\r\n", "\n").replace("\r", "\n").strip()
+    return cleaned or None
+
+
 def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     """Transition all shortlisted (`saved` / `imported`) candidates matching ``items`` to `read`."""
 
@@ -4914,7 +4921,7 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     shortlisted = [
         dict(row)
         for row in con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,{quality_projection} "
+            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,{quality_projection} "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.status IN ('saved','imported') "
@@ -4928,6 +4935,7 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     tags_by_read_id: dict[int, list[str]] = {}
     owned_by_read_id: dict[int, int] = {}
     format_by_read_id: dict[int, str] = {}
+    content_warnings_by_read_id: dict[int, str] = {}
     for candidate in shortlisted:
         matched_rows = read_index.matching_rows(candidate)
         if not matched_rows:
@@ -4936,7 +4944,15 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
         candidate_tags = parse_stored_personal_tags(candidate.get("tags"))
         candidate_owned = int(bool(candidate.get("owned")))
         candidate_format = normalize_book_format(candidate.get("book_format"))
-        if not candidate_tags and not candidate_owned and candidate_format is None:
+        candidate_content_warnings = _normalize_content_warnings_note(
+            candidate.get("content_warnings")
+        )
+        if (
+            not candidate_tags
+            and not candidate_owned
+            and candidate_format is None
+            and candidate_content_warnings is None
+        ):
             continue
         target_read_ids: list[int] = []
         for matched_row in matched_rows:
@@ -4958,6 +4974,11 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                 owned_by_read_id[read_id] = 1
             if candidate_format is not None and read_id not in format_by_read_id:
                 format_by_read_id[read_id] = candidate_format
+            if (
+                candidate_content_warnings is not None
+                and read_id not in content_warnings_by_read_id
+            ):
+                content_warnings_by_read_id[read_id] = candidate_content_warnings
     for start in range(0, len(matched_ids), 400):
         chunk = matched_ids[start : start + 400]
         placeholders = ",".join("?" for _ in chunk)
@@ -4966,41 +4987,61 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
             chunk,
         )
     metadata_read_ids = list(
-        dict.fromkeys((*tags_by_read_id.keys(), *owned_by_read_id.keys(), *format_by_read_id.keys()))
+        dict.fromkeys(
+            (
+                *tags_by_read_id.keys(),
+                *owned_by_read_id.keys(),
+                *format_by_read_id.keys(),
+                *content_warnings_by_read_id.keys(),
+            )
+        )
     )
     if metadata_read_ids:
-        existing_meta_by_read_id: dict[int, tuple[list[str], int, str | None]] = {}
+        existing_meta_by_read_id: dict[
+            int, tuple[list[str], int, str | None, str | None]
+        ] = {}
         for start in range(0, len(metadata_read_ids), 400):
             chunk = metadata_read_ids[start : start + 400]
             placeholders = ",".join("?" for _ in chunk)
             for read_row in con.execute(
-                f"SELECT id,tags,owned,book_format FROM reads WHERE id IN ({placeholders})",
+                f"SELECT id,tags,owned,book_format,content_warnings FROM reads WHERE id IN ({placeholders})",
                 chunk,
             ).fetchall():
                 existing_meta_by_read_id[int(read_row["id"])] = (
                     parse_stored_personal_tags(read_row["tags"]),
                     int(bool(read_row["owned"])),
                     normalize_book_format(read_row["book_format"]),
+                    _normalize_content_warnings_note(read_row["content_warnings"]),
                 )
         for read_id in metadata_read_ids:
             if read_id not in existing_meta_by_read_id:
                 continue
-            existing_tags, existing_owned, existing_format = existing_meta_by_read_id[read_id]
+            (
+                existing_tags,
+                existing_owned,
+                existing_format,
+                existing_content_warnings,
+            ) = existing_meta_by_read_id[read_id]
             incoming_tags = tags_by_read_id.get(read_id, [])
             merged_tags = normalize_personal_tags([*existing_tags, *incoming_tags])
             merged_owned = 1 if (existing_owned or owned_by_read_id.get(read_id, 0)) else 0
             merged_format = existing_format or format_by_read_id.get(read_id)
+            merged_content_warnings = (
+                existing_content_warnings or content_warnings_by_read_id.get(read_id)
+            )
             if (
                 merged_tags != existing_tags
                 or merged_owned != existing_owned
                 or merged_format != existing_format
+                or merged_content_warnings != existing_content_warnings
             ):
                 con.execute(
-                    "UPDATE reads SET tags=?, owned=?, book_format=? WHERE id=?",
+                    "UPDATE reads SET tags=?, owned=?, book_format=?, content_warnings=? WHERE id=?",
                     (
                         json.dumps(merged_tags, ensure_ascii=False),
                         merged_owned,
                         merged_format,
+                        merged_content_warnings,
                         read_id,
                     ),
                 )

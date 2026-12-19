@@ -13492,6 +13492,9 @@ def _mark_candidate_read_in_connection(
     candidate_tags = normalize_personal_tags(_parse_json_list(candidate_dict.get("tags")))
     candidate_owned = int(bool(candidate_dict.get("owned")))
     candidate_format = normalize_book_format(candidate_dict.get("book_format"))
+    candidate_content_warnings = _normalize_content_warnings_note(
+        candidate_dict.get("content_warnings")
+    )
     if not existing_is_real:
         target_source = "manual_history" if historical else "manual"
         target_rating = rating
@@ -13512,9 +13515,9 @@ def _mark_candidate_read_in_connection(
         )
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
-            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,tags,owned,book_format) "
+            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,tags,owned,book_format,content_warnings) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -13528,6 +13531,7 @@ def _mark_candidate_read_in_connection(
                 json.dumps(candidate_tags, ensure_ascii=False),
                 target_owned,
                 target_book_format,
+                candidate_content_warnings,
             ),
         )
         read_row_id = int(cursor.lastrowid)
@@ -13584,8 +13588,14 @@ def _mark_candidate_read_in_connection(
             if book_format_provided
             else (existing_book_format or candidate_format)
         )
+        existing_content_warnings = _normalize_content_warnings_note(
+            existing.get("content_warnings")
+        )
+        target_content_warnings = (
+            existing_content_warnings or candidate_content_warnings
+        )
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, tags=?, owned=?, book_format=? WHERE id=?",
+            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, tags=?, owned=?, book_format=?, content_warnings=? WHERE id=?",
             (
                 target_rating,
                 target_read_at,
@@ -13595,6 +13605,7 @@ def _mark_candidate_read_in_connection(
                 json.dumps(target_tags, ensure_ascii=False),
                 target_owned,
                 target_book_format,
+                target_content_warnings,
                 read_row_id,
             ),
         )
@@ -13607,7 +13618,7 @@ def _mark_candidate_read_in_connection(
             source=target_source,
         )
     read = con.execute(
-        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format "
+        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,content_warnings "
         "FROM reads WHERE id=?",
         (read_row_id,),
     ).fetchone()
@@ -13619,7 +13630,7 @@ def _mark_candidate_read_in_connection(
             (openlibrary_work_id, read["id"]),
         )
         read = con.execute(
-            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format "
+            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,content_warnings "
             "FROM reads WHERE id=?",
             (read["id"],),
         ).fetchone()
@@ -14805,7 +14816,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             con, exclude_quarantined=True
         )
         candidate = con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,{quality_projection} "
+            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
             (candidate_id,),
@@ -14885,7 +14896,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         ]
         if transitioned_shortlist_ids:
             refreshed_meta_row = con.execute(
-                "SELECT tags, owned, book_format FROM reads WHERE id=?",
+                "SELECT tags, owned, book_format, content_warnings FROM reads WHERE id=?",
                 (read_id,),
             ).fetchone()
             if refreshed_meta_row is not None:
@@ -14894,6 +14905,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     "tags": refreshed_meta_row["tags"],
                     "owned": refreshed_meta_row["owned"],
                     "book_format": refreshed_meta_row["book_format"],
+                    "content_warnings": refreshed_meta_row["content_warnings"],
                 }
         _compact_shortlist_positions_in_connection(con)
         reconcile_hidden_candidates(
@@ -14932,6 +14944,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "tags": normalize_personal_tags(_parse_json_list(read["tags"])),
         "owned": bool(read["owned"]),
         "book_format": normalize_book_format(read["book_format"]),
+        "content_warnings": _normalize_content_warnings_note(read["content_warnings"]),
         "job_id": job_id,
         "read_work_identities_job_id": read_work_identities_job_id,
         "read_metadata_job_id": read_metadata_job_id,

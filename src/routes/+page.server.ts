@@ -3003,6 +3003,7 @@ export const actions: Actions = {
         created_at?: string;
         review?: string;
         tags?: string[];
+        content_warnings?: string | null;
         already_present?: boolean;
         transitioned_shortlist_ids?: number[];
         job_id?: string | number | null;
@@ -3072,6 +3073,9 @@ export const actions: Actions = {
                     : {}),
                 ...(Array.isArray(result.tags)
                   ? { tags: normalizePersonalTags(result.tags) }
+                  : {}),
+                ...(result.content_warnings !== undefined
+                  ? { content_warnings: result.content_warnings }
                   : {}),
                 already_present: Boolean(result.already_present),
               },

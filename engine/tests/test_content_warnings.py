@@ -381,3 +381,192 @@ def test_per_book_content_warnings_endpoints_and_library_export(isolated_db):
         )
         assert clear_read.status_code == 200
         assert clear_read.json()["content_warnings"] is None
+
+
+def test_mark_saved_candidate_read_transfers_content_warnings_on_create(isolated_db):
+    with database.transaction() as con:
+        cand_id = _insert_candidate(
+            con,
+            title="The Quiet Ward",
+            author="M. Ellis",
+            status="saved",
+            content_warnings="  =medical trauma; grief  ",
+        )
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        mark_resp = client.post(
+            f"/api/recommendations/{cand_id}/read",
+            json={"rating": 4.5},
+            headers=headers,
+        )
+        assert mark_resp.status_code == 200
+        body = mark_resp.json()
+        assert body["already_present"] is False
+        assert body["content_warnings"] == "=medical trauma; grief"
+        read_id = body["read_id"]
+
+        history_resp = client.get("/api/reading-history", headers=headers)
+        assert history_resp.status_code == 200
+        history_items = {item["id"]: item for item in history_resp.json()}
+        assert read_id in history_items
+        assert history_items[read_id]["content_warnings"] == "=medical trauma; grief"
+
+        payload = build_library_export_payload()
+        reads_by_title = {row["title"]: row for row in payload["reads"]}
+        assert (
+            reads_by_title["The Quiet Ward"]["content_warnings"]
+            == "=medical trauma; grief"
+        )
+
+        csv_text = export_library_csv(payload)
+        rows = list(csv.DictReader(io.StringIO(csv_text)))
+        read_csv_rows = [
+            row
+            for row in rows
+            if row["Status"] == "read" and row["Title"] == "The Quiet Ward"
+        ]
+        assert len(read_csv_rows) == 1
+        assert read_csv_rows[0]["Content Warnings"] == "'=medical trauma; grief"
+
+
+def test_mark_saved_candidate_read_merges_content_warnings_without_overwriting_existing_read(
+    isolated_db,
+):
+    with database.transaction() as con:
+        # Case 1: Existing read has no content_warnings; candidate note should merge in
+        cur_empty = con.execute(
+            "INSERT INTO reads (title, author, rating, read_at, source, content_warnings) "
+            "VALUES ('Winter Crossing', 'A. Novak', 4.0, '2025-02-01', 'manual', NULL)"
+        )
+        read_empty_id = int(cur_empty.lastrowid)
+        cand_fill_id = _insert_candidate(
+            con,
+            title="Winter Crossing",
+            author="A. Novak",
+            status="saved",
+            content_warnings="Animal harm in chapter 2",
+        )
+
+        # Case 2: Existing read already has content_warnings; candidate note must NOT overwrite it
+        cur_existing = con.execute(
+            "INSERT INTO reads (title, author, rating, read_at, source, content_warnings) "
+            "VALUES ('Salt and Glass', 'R. Cho', 5.0, '2025-03-10', 'manual', 'Existing read warning')"
+        )
+        read_existing_id = int(cur_existing.lastrowid)
+        cand_preserve_id = _insert_candidate(
+            con,
+            title="Salt and Glass",
+            author="R. Cho",
+            status="saved",
+            content_warnings="Candidate warning that should not overwrite",
+        )
+
+        # Case 3: Sibling shortlisted candidate carries a note when primary candidate has none
+        cand_primary_id = _insert_candidate(
+            con,
+            title="Glass Harbor",
+            author="E. Vance",
+            status="recommended",
+            content_warnings=None,
+            normalized_key="glass harbor::e. vance::recommended",
+        )
+        _insert_candidate(
+            con,
+            title="Glass Harbor",
+            author="E. Vance",
+            status="saved",
+            content_warnings="Sibling shortlist warning",
+            normalized_key="glass harbor::e. vance::saved",
+        )
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        # Case 1: merge into empty existing read
+        resp_fill = client.post(
+            f"/api/recommendations/{cand_fill_id}/read",
+            json={},
+            headers=headers,
+        )
+        assert resp_fill.status_code == 200
+        body_fill = resp_fill.json()
+        assert body_fill["already_present"] is True
+        assert body_fill["read_id"] == read_empty_id
+        assert body_fill["content_warnings"] == "Animal harm in chapter 2"
+
+        # Case 2: preserve existing read note without overwriting
+        resp_preserve = client.post(
+            f"/api/recommendations/{cand_preserve_id}/read",
+            json={},
+            headers=headers,
+        )
+        assert resp_preserve.status_code == 200
+        body_preserve = resp_preserve.json()
+        assert body_preserve["already_present"] is True
+        assert body_preserve["read_id"] == read_existing_id
+        assert body_preserve["content_warnings"] == "Existing read warning"
+
+        # Case 3: sibling shortlist candidate note transfers on transition
+        resp_sibling = client.post(
+            f"/api/recommendations/{cand_primary_id}/read",
+            json={"rating": 4.0},
+            headers=headers,
+        )
+        assert resp_sibling.status_code == 200
+        body_sibling = resp_sibling.json()
+        assert body_sibling["content_warnings"] == "Sibling shortlist warning"
+        read_sibling_id = body_sibling["read_id"]
+
+        # Verify all three are visible in Reading History
+        history_resp = client.get("/api/reading-history", headers=headers)
+        assert history_resp.status_code == 200
+        history_by_id = {item["id"]: item for item in history_resp.json()}
+        assert (
+            history_by_id[read_empty_id]["content_warnings"]
+            == "Animal harm in chapter 2"
+        )
+        assert (
+            history_by_id[read_existing_id]["content_warnings"]
+            == "Existing read warning"
+        )
+        assert (
+            history_by_id[read_sibling_id]["content_warnings"]
+            == "Sibling shortlist warning"
+        )
+
+        # Verify JSON and CSV exports include all three preserved read notes
+        payload = build_library_export_payload()
+        reads_by_title = {row["title"]: row for row in payload["reads"]}
+        assert (
+            reads_by_title["Winter Crossing"]["content_warnings"]
+            == "Animal harm in chapter 2"
+        )
+        assert (
+            reads_by_title["Salt and Glass"]["content_warnings"]
+            == "Existing read warning"
+        )
+        assert (
+            reads_by_title["Glass Harbor"]["content_warnings"]
+            == "Sibling shortlist warning"
+        )
+
+        csv_text = export_library_csv(payload)
+        read_csv_by_title = {
+            row["Title"]: row
+            for row in csv.DictReader(io.StringIO(csv_text))
+            if row["Status"] == "read"
+        }
+        assert (
+            read_csv_by_title["Winter Crossing"]["Content Warnings"]
+            == "Animal harm in chapter 2"
+        )
+        assert (
+            read_csv_by_title["Salt and Glass"]["Content Warnings"]
+            == "Existing read warning"
+        )
+        assert (
+            read_csv_by_title["Glass Harbor"]["Content Warnings"]
+            == "Sibling shortlist warning"
+        )
+
