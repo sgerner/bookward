@@ -1575,10 +1575,17 @@
         lists?: unknown;
       };
       if (seq !== customListsFetchSeq) return;
-      customLists = normalizeCustomLists(payload.lists);
+      const nextLists = normalizeCustomLists(payload.lists);
+      customLists = nextLists;
       customListsLoaded = true;
+      if (
+        selectedCustomListId !== null &&
+        !nextLists.some((entry) => entry.id === selectedCustomListId)
+      ) {
+        selectedCustomListId = nextLists[0]?.id ?? null;
+      }
       if (customListsPanelOpen && customListsPanelRef) {
-        await customListsPanelRef.reloadDetail(selectedCustomListId);
+        await customListsPanelRef.reloadDetail();
       }
     } catch {
       // Non-fatal: custom list actions surface their own inline errors.
@@ -6847,6 +6854,9 @@
         workspaceHistory = appliedRead.history;
         workspaceReadCount = appliedRead.readCount;
       }
+      if (customListsLoaded || customListsPanelOpen) {
+        void loadCustomLists(true);
+      }
     }
     if (delta.books?.length) {
       unknownBookIds = commitBookStatusDeltas(delta.books, fallbackSnapshots, {
@@ -10763,6 +10773,9 @@
 
   async function refreshAfterRemoveRead() {
     await runCoordinatedWorkspaceRefresh({ preserveReadingHistory: true });
+    if (customListsLoaded || customListsPanelOpen) {
+      await loadCustomLists(true);
+    }
     if (activeView === "discover" && hasActiveDiscoverFilter) {
       reloadFilteredDiscover();
     }

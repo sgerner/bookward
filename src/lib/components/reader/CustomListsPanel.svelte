@@ -90,7 +90,9 @@
   });
 
   export async function reloadDetail(targetId: number | null = effectiveListId) {
-    if (targetId === null) {
+    const resolvedId = targetId ?? effectiveListId;
+    if (resolvedId === null) {
+      detailFetchSeq += 1;
       detail = null;
       detailError = "";
       detailLoading = false;
@@ -100,7 +102,7 @@
     detailLoading = true;
     detailError = "";
     try {
-      const response = await fetch(`/api/lists/${targetId}`, {
+      const response = await fetch(`/api/lists/${resolvedId}`, {
         headers: { ...profileHeaders },
       });
       const payload = (await response.json().catch(() => ({}))) as Record<
