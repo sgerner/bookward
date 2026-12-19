@@ -1,6 +1,6 @@
 import asyncio
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -567,6 +567,23 @@ def _configured_local_embedder_cache_size() -> int:
     return max(1, int(settings.local_embedder_cache_size))
 
 
+@contextmanager
+def _acquire_local_embedder_lock(
+    lock: threading.Lock,
+    deadline: float | None,
+) -> Iterator[None]:
+    if deadline is None:
+        lock.acquire()
+    else:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0 or not lock.acquire(timeout=remaining):
+            raise TimeoutError("Local embedding timed out waiting for embedder lock")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 class FastEmbedder(Embedder):
     name = "fastembed"
 
@@ -594,11 +611,22 @@ class FastEmbedder(Embedder):
             )
         return self._client
 
-    def _embed_sync(self, texts: list[str]) -> list[list[float]]:
+    def _embed_sync(
+        self,
+        texts: list[str],
+        timeout: float | None = None,
+    ) -> list[list[float]]:
         if not texts:
             return []
-        with self._lock:
+        deadline = (
+            None
+            if timeout is None
+            else time.monotonic() + max(0.0, float(timeout))
+        )
+        with _acquire_local_embedder_lock(self._lock, deadline):
             client = self._ensure_client()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Local embedding timed out before inference")
             return [
                 np.asarray(vector, dtype=np.float32).tolist()
                 for vector in client.embed(texts)
@@ -623,11 +651,22 @@ class SentenceTransformerEmbedder(Embedder):
             self._client = SentenceTransformer(self.model)
         return self._client
 
-    def _embed_sync(self, texts: list[str]) -> list[list[float]]:
+    def _embed_sync(
+        self,
+        texts: list[str],
+        timeout: float | None = None,
+    ) -> list[list[float]]:
         if not texts:
             return []
-        with self._lock:
+        deadline = (
+            None
+            if timeout is None
+            else time.monotonic() + max(0.0, float(timeout))
+        )
+        with _acquire_local_embedder_lock(self._lock, deadline):
             client = self._ensure_client()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Local embedding timed out before inference")
             return (
                 client.encode(texts, normalize_embeddings=True)
                 .astype("float32")

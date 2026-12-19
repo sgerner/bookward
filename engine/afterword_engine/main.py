@@ -2,6 +2,7 @@ import hashlib
 import inspect
 import json
 import asyncio
+import contextvars
 import logging
 import math
 import base64
@@ -159,9 +160,11 @@ from .embeddings import (
     EmbeddingTargetFence,
     EmbeddingTargetSupersededError,
     FASTEMBED_MODEL_PRESETS,
+    FastEmbedder,
     IN_PROCESS_EMBEDDING_BACKENDS,
     SEMANTIC_QUERY_TIMEOUT_SECONDS,
     SEMANTIC_SEARCH_MIN_SIMILARITY,
+    SentenceTransformerEmbedder,
     canonical_embedding_endpoint_key,
     discover_embedding_models,
     embedding_allowed_hosts,
@@ -4012,7 +4015,7 @@ def make_backup(payload: Annotated[BackupCreateIn | None, Body()] = None):
     except RecoveryHoldError as exc:
         raise HTTPException(409, str(exc)) from exc
     except BackupError as exc:
-        raise HTTPException(500, str(exc)) from exc
+        raise HTTPException(400, safe_error_message(exc, limit=240)) from exc
     return {"backup": created, "status": backup_status()}
 
 
@@ -12408,25 +12411,66 @@ def _apply_similarity_filter(
         )
 
 
+_SEMANTIC_QUERY_EXECUTOR_MAX_WORKERS = 4
+_SEMANTIC_QUERY_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_SEMANTIC_QUERY_EXECUTOR_MAX_WORKERS,
+    thread_name_prefix="bookward-semantic-query",
+)
+_DEFAULT_FASTEMBED_EMBED = FastEmbedder.embed
+_DEFAULT_FASTEMBED_EMBED_SYNC = FastEmbedder._embed_sync
+_DEFAULT_SENTENCE_TRANSFORMER_EMBED = SentenceTransformerEmbedder.embed
+_DEFAULT_SENTENCE_TRANSFORMER_EMBED_SYNC = SentenceTransformerEmbedder._embed_sync
+
+
+def _uses_unpatched_local_embed_sync(embedder: Any) -> bool:
+    if isinstance(embedder, FastEmbedder):
+        return (
+            "embed" not in embedder.__dict__
+            and "_embed_sync" not in embedder.__dict__
+            and type(embedder).embed is _DEFAULT_FASTEMBED_EMBED
+            and type(embedder)._embed_sync is _DEFAULT_FASTEMBED_EMBED_SYNC
+        )
+    if isinstance(embedder, SentenceTransformerEmbedder):
+        return (
+            "embed" not in embedder.__dict__
+            and "_embed_sync" not in embedder.__dict__
+            and type(embedder).embed is _DEFAULT_SENTENCE_TRANSFORMER_EMBED
+            and type(embedder)._embed_sync is _DEFAULT_SENTENCE_TRANSFORMER_EMBED_SYNC
+        )
+    return False
+
+
 def _run_semantic_embed_sync(
-    embedder,
+    embedder: Any,
     normalized_query: str,
     *,
     timeout: float = SEMANTIC_QUERY_TIMEOUT_SECONDS,
 ) -> list[list[float]]:
-    async def _run() -> list[list[float]]:
-        return await asyncio.wait_for(
-            embedder.embed([normalized_query]),
-            timeout=timeout,
-        )
+    bounded_timeout = max(0.0, float(timeout))
+    deadline = time.monotonic() + bounded_timeout
 
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
+    def _run_on_worker() -> list[list[float]]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError("Semantic query embedding timed out before starting")
+        if _uses_unpatched_local_embed_sync(embedder):
+            return embedder._embed_sync([normalized_query], timeout=remaining)
+
+        async def _run() -> list[list[float]]:
+            return await asyncio.wait_for(
+                embedder.embed([normalized_query]),
+                timeout=remaining,
+            )
+
         return asyncio.run(_run())
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(asyncio.run, _run())
-        return future.result(timeout=timeout + 1.0)
+
+    ctx = contextvars.copy_context()
+    future = _SEMANTIC_QUERY_EXECUTOR.submit(ctx.run, _run_on_worker)
+    try:
+        return future.result(timeout=bounded_timeout)
+    except TimeoutError:
+        future.cancel()
+        raise
 
 
 def _semantic_search_meta(
@@ -12625,19 +12669,19 @@ def _apply_semantic_search_in_connection(
     query_unit: np.ndarray,
     target_fence: EmbeddingTargetFence | None = None,
     min_similarity: float = SEMANTIC_SEARCH_MIN_SIMILARITY,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
     if not items:
-        return []
+        return [], False
     fence = (
         target_fence if target_fence is not None else read_embedding_target_fence(con)
     )
     query_dims = int(query_unit.shape[0])
     if query_dims <= 0:
-        return []
+        return [], False
 
     eligible_items = [item for item in items if item.get("id") is not None]
     if not eligible_items:
-        return []
+        return [], False
 
     eligible_ids = [int(item["id"]) for item in eligible_items]
     candidate_vectors_by_id: dict[int, Any] = {}
@@ -12663,7 +12707,7 @@ def _apply_semantic_search_in_connection(
             scored_vectors.append(vec)
 
     if not scored_items:
-        return []
+        return [], True
 
     candidate_matrix = normalized_vector_matrix(scored_vectors, dimensions=query_dims)
     similarities = candidate_matrix @ query_unit
@@ -12673,7 +12717,7 @@ def _apply_semantic_search_in_connection(
         if float(similarities[idx]) >= float(min_similarity)
     ]
     if not qualifying:
-        return []
+        return [], False
     order = sorted(
         qualifying,
         key=lambda idx: (
@@ -12683,7 +12727,7 @@ def _apply_semantic_search_in_connection(
         ),
         reverse=True,
     )
-    return [scored_items[idx] for idx in order]
+    return [scored_items[idx] for idx in order], False
 
 
 def _apply_semantic_search(
@@ -12693,7 +12737,7 @@ def _apply_semantic_search(
     query_unit: np.ndarray,
     target_fence: EmbeddingTargetFence | None = None,
     min_similarity: float = SEMANTIC_SEARCH_MIN_SIMILARITY,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
     if connection is not None:
         return _apply_semantic_search_in_connection(
             connection,
@@ -13174,12 +13218,51 @@ def _recommendation_rows(
         semantic_query_vector is not None
         and str(search_mode or "literal").strip().casefold() == "semantic"
     ):
-        visible = _apply_semantic_search(
+        semantic_visible, missing_embeddings = _apply_semantic_search(
             connection,
             visible,
             query_unit=semantic_query_vector,
             target_fence=semantic_target_fence,
         )
+        if missing_embeddings:
+            visible = [
+                item
+                for item in visible
+                if _matches_recommendation_filter(
+                    item,
+                    search=search,
+                    search_mode="literal",
+                )
+            ]
+            if page_summary is not None:
+                prior_meta = page_summary.get("semantic_search")
+                fallback_backend = (
+                    semantic_target_fence.backend
+                    if semantic_target_fence is not None
+                    else (
+                        str(prior_meta.get("backend") or "")
+                        if isinstance(prior_meta, dict)
+                        else ""
+                    )
+                )
+                fallback_model = (
+                    semantic_target_fence.model
+                    if semantic_target_fence is not None
+                    else (
+                        str(prior_meta.get("model") or "")
+                        if isinstance(prior_meta, dict)
+                        else ""
+                    )
+                )
+                page_summary["semantic_search"] = _semantic_search_meta(
+                    effective_mode="literal",
+                    status="fallback",
+                    reason="missing_embeddings",
+                    backend=fallback_backend,
+                    model=fallback_model,
+                )
+        else:
+            visible = semantic_visible
     if clean_sort == "release_asc":
         visible.sort(key=release_date_sort_key)
     end = None if limit is None else offset + limit
@@ -19995,6 +20078,14 @@ async def update_settings(payload: EngineSettings, request: Request):
 
     current, _ = await asyncio.to_thread(_load_private_settings)
     current_values, values, _same_initial_target = _merge_settings(current)
+    clearing_embedding_key_only = (
+        payload.clear_embedding_api_key
+        and _same_initial_target
+        and all(
+            values[key] == current_values[key]
+            for key in ("embedding_backend", "embedding_model", "embedding_url")
+        )
+    )
     try:
         await asyncio.to_thread(
             lambda: EngineSettings(**values).validate_values(
@@ -20002,6 +20093,7 @@ async def update_settings(payload: EngineSettings, request: Request):
                 validate_librarr=has_librarr_fields or not effective_fields_set,
                 check_embedding_host=(
                     values["embedding_backend"] in {"ollama", "openai-compatible"}
+                    and not clearing_embedding_key_only
                 ),
                 check_librarr_host="librarr_url" in effective_fields_set,
             )
@@ -20028,11 +20120,15 @@ async def update_settings(payload: EngineSettings, request: Request):
         has_embedding_fields
         and should_schedule_embedding_rebuild(current_values, values)
     )
-    embedding_changed = has_embedding_fields and (
-        target_changed_initial
-        or any(
-            key in effective_fields_set and values[key] != current_values[key]
-            for key in embedding_fields
+    embedding_changed = (
+        has_embedding_fields
+        and not clearing_embedding_key_only
+        and (
+            target_changed_initial
+            or any(
+                key in effective_fields_set and values[key] != current_values[key]
+                for key in embedding_fields
+            )
         )
     )
     if embedding_changed:

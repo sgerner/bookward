@@ -316,6 +316,9 @@ describe("Discover Followed authors reloads cleanly on followed_authors workspac
             const name = nameMatch?.[1]?.trim() ?? key;
             unfollowRequests.push({ key, name });
 
+            const removedEntry = followedAuthorsState.find(
+              (entry) => entry.key === key,
+            );
             followedAuthorsState = followedAuthorsState.filter(
               (entry) => entry.key !== key,
             );
@@ -325,20 +328,29 @@ describe("Discover Followed authors reloads cleanly on followed_authors workspac
               body: JSON.stringify({
                 type: "success",
                 status: 200,
-                data: {
-                  message: `Unfollowed ${name}.`,
-                  undo_followed_author: {
-                    key,
-                    name,
-                    action: "unfollow",
-                  },
-                  undo_label: `unfollowing ${name}`,
-                  delta: {
-                    profile: {
-                      followed_authors: followedAuthorsState,
+                data: removedEntry
+                  ? {
+                      message: `Unfollowed ${removedEntry.name}.`,
+                      undo_followed_author: {
+                        key: removedEntry.key,
+                        name: removedEntry.name,
+                        action: "unfollow",
+                      },
+                      undo_label: `unfollowing ${removedEntry.name}`,
+                      delta: {
+                        profile: {
+                          followed_authors: followedAuthorsState,
+                        },
+                      },
+                    }
+                  : {
+                      message: `${name} was not followed.`,
+                      delta: {
+                        profile: {
+                          followed_authors: followedAuthorsState,
+                        },
+                      },
                     },
-                  },
-                },
               }),
             };
           }
@@ -707,5 +719,82 @@ describe("Discover Followed authors reloads cleanly on followed_authors workspac
       "followed_authors",
     );
     expect(muteReloadUrl.searchParams.get("offset")).toBe("0");
+  });
+
+  it("unfollows the matched secondary co-author from a co-authored book card and re-follows that same co-author on Undo", async () => {
+    recommendationsRequests.length = 0;
+    unfollowRequests.length = 0;
+    followRequests.length = 0;
+    muteRequests.length = 0;
+    mutedAuthorsState = [];
+    followedAuthorsState = [{ key: "bob jones", name: "Bob Jones" }];
+    pageSize = 2;
+    catalogPool = [
+      makeBook(501, "Dual Starlight", "Alice Smith & Bob Jones"),
+    ];
+
+    await session.evaluate(`window.__mountReader(${JSON.stringify({
+      books: [makeBook(501, "Dual Starlight", "Alice Smith & Bob Jones")],
+      recommendations_has_more: false,
+      profile: {
+        followed_authors: followedAuthorsState,
+      },
+    })})`);
+
+    await waitForCondition(
+      `document.body.innerText.includes("Dual Starlight") && Boolean(document.querySelector('[data-following-author-badge]'))`,
+      "Co-authored book card rendered with Following badge for secondary co-author",
+    );
+
+    const opened = await session.evaluate<boolean>(`(() => {
+      const cards = Array.from(document.querySelectorAll('[data-book-card]'));
+      const card = cards.find((el) => el.textContent?.includes("Dual Starlight"));
+      if (!card) return false;
+      const trigger = card.querySelector('button[aria-haspopup="dialog"]');
+      if (!(trigger instanceof HTMLElement)) return false;
+      trigger.click();
+      return true;
+    })()`);
+    expect(opened, "Expected card menu trigger for Dual Starlight").toBe(true);
+
+    await waitForCondition(
+      `Boolean(document.querySelector('button[data-card-action="unfollow-author"]'))`,
+      "Unfollow author button visible in card menu",
+    );
+
+    const unfollowAriaLabel = await session.evaluate<string | null>(
+      `document.querySelector('button[data-card-action="unfollow-author"]')?.getAttribute('aria-label') ?? null`,
+    );
+    expect(unfollowAriaLabel).toBe("Unfollow author Bob Jones");
+
+    const clickedUnfollow = await session.evaluate<boolean>(`(() => {
+      const btn = document.querySelector('button[data-card-action="unfollow-author"]');
+      if (!(btn instanceof HTMLElement)) return false;
+      btn.click();
+      return true;
+    })()`);
+    expect(clickedUnfollow, "Expected to click unfollow-author button").toBe(true);
+
+    await waitForCondition(
+      `!document.querySelector('[data-following-author-badge]') && Boolean(document.querySelector('button[data-undo-button]'))`,
+      "Following badge cleared and Undo banner rendered after unfollowing secondary co-author",
+    );
+
+    expect(unfollowRequests).toEqual([{ key: "bob jones", name: "Bob Jones" }]);
+
+    const undoAriaLabel = await session.evaluate<string | null>(
+      `document.querySelector('button[data-undo-button]')?.getAttribute('aria-label') ?? null`,
+    );
+    expect(undoAriaLabel).toBe("Undo unfollowing Bob Jones");
+
+    await clickUndoButton();
+
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-following-author-badge]'))`,
+      "Following badge restored after clicking Undo",
+    );
+
+    expect(followRequests).toEqual([{ author: "Bob Jones" }]);
+    expect(followedAuthorsState).toEqual([{ key: "bob jones", name: "Bob Jones" }]);
   });
 });

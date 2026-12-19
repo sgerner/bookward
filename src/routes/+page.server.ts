@@ -2578,24 +2578,31 @@ export const actions: Actions = {
       const followedAuthors = Array.isArray(result?.followed_authors)
         ? result.followed_authors
         : [];
-      const unfollowed = result?.unfollowed ?? (fallbackName
-        ? { key: key.data, name: fallbackName }
-        : null);
-      const unfollowedName = unfollowed?.name?.trim() || fallbackName;
+      if (result?.removed === false || !result?.unfollowed) {
+        const targetName = fallbackName || key.data;
+        return {
+          message: targetName
+            ? `${targetName} was not followed.`
+            : "Author was not followed.",
+          delta: {
+            profile: {
+              followed_authors: followedAuthors,
+            },
+          },
+        };
+      }
+      const unfollowed = result.unfollowed;
+      const unfollowedName = unfollowed.name?.trim() || fallbackName;
       return {
         message: unfollowedName
           ? `Unfollowed ${unfollowedName}.`
           : "Author unfollowed.",
-        ...(unfollowed
-          ? {
-              undo_followed_author: {
-                key: unfollowed.key,
-                name: unfollowed.name,
-                action: "unfollow" as const,
-              },
-              undo_label: `unfollowing ${unfollowed.name}`,
-            }
-          : {}),
+        undo_followed_author: {
+          key: unfollowed.key,
+          name: unfollowed.name,
+          action: "unfollow" as const,
+        },
+        undo_label: `unfollowing ${unfollowed.name}`,
         delta: {
           profile: {
             followed_authors: followedAuthors,
