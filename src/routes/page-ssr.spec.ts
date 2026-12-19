@@ -4732,4 +4732,402 @@ describe("+page.svelte URL state & Read history initial render", () => {
     },
     30_000,
   );
+
+  it("renders filtered Shortlist copy and Clear filters on SSR for owned_only, book_format, and on_loan_only", async () => {
+    const makeSavedBook = (
+      id: number,
+      title: string,
+      overrides: Record<string, unknown> = {},
+    ) => ({
+      id,
+      recommendation_run_id: "run-saved-filters",
+      title,
+      author: "Shortlist Author",
+      cover_url: "",
+      source_url: `https://example.com/saved-${id}`,
+      source_id: 1,
+      source_name: "Curated",
+      source_enabled: true,
+      quality_status: "accepted",
+      published_on: "2024-06-01",
+      published_kind: "publication",
+      genres: ["Fantasy"],
+      series_label: null,
+      score: 88,
+      metadata_confidence: 0.9,
+      synopsis: "Saved book synopsis.",
+      explanation: [],
+      reason: "Saved",
+      status: "saved",
+      owned: false,
+      book_format: "ebook",
+      active_loan: null,
+      ...overrides,
+    });
+
+    const nonMatchingBooks = [
+      makeSavedBook(8101, "Plain Ebook One"),
+      makeSavedBook(8102, "Plain Ebook Two"),
+    ];
+
+    for (const query of ["owned_only=1", "book_format=audiobook", "on_loan_only=1"]) {
+      mockPage.url = new URL(`http://bookward.test/?view=saved&${query}`);
+      mockPage.shallow = null;
+      const zeroMatchData = await load({
+        url: mockPage.url,
+        data: {
+          ...createPageData(),
+          books: nonMatchingBooks,
+        } as never,
+      } as never);
+      const { body: zeroMatchBody } = render(Page, {
+        props: { data: zeroMatchData as never, form: null },
+      });
+
+      expect(zeroMatchBody).toContain("No shortlist books match these filters");
+      expect(zeroMatchBody).toContain("data-clear-filters");
+      expect(zeroMatchBody).not.toContain("You are all caught up");
+    }
+
+    // Edge case: empty shortlist keeps rendering "Your shortlist is empty" without Clear filters.
+    mockPage.url = new URL("http://bookward.test/?view=saved&owned_only=1");
+    mockPage.shallow = null;
+    const emptyShortlistData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        books: [],
+      } as never,
+    } as never);
+    const { body: emptyShortlistBody } = render(Page, {
+      props: { data: emptyShortlistData as never, form: null },
+    });
+
+    expect(emptyShortlistBody).toContain("Your shortlist is empty");
+    expect(emptyShortlistBody).not.toContain("data-clear-filters");
+  });
+
+  it(
+    "announces Shortlist 'of N' status counts and resets DNF Revisit later and imported DNF items via Clear filters",
+    async () => {
+      const makeSavedBook = (
+        id: number,
+        title: string,
+        overrides: Record<string, unknown> = {},
+      ) => ({
+        id,
+        recommendation_run_id: "run-saved-filters",
+        title,
+        author: "Shortlist Author",
+        cover_url: "",
+        source_url: `https://example.com/saved-${id}`,
+        source_id: 1,
+        source_name: "Curated",
+        source_enabled: true,
+        quality_status: "accepted",
+        published_on: "2024-06-01",
+        published_kind: "publication",
+        genres: ["Fantasy"],
+        series_label: null,
+        score: 88,
+        metadata_confidence: 0.9,
+        synopsis: "Saved book synopsis.",
+        explanation: [],
+        reason: "Saved",
+        status: "saved",
+        owned: false,
+        book_format: "ebook",
+        active_loan: null,
+        ...overrides,
+      });
+
+      const shortlistPartialData = {
+        ...createPageData(),
+        books: [
+          makeSavedBook(8201, "Matching Shortlist Book", {
+            owned: true,
+            book_format: "audiobook",
+            active_loan: {
+              id: 42,
+              book_id: 8201,
+              borrower_name: "Alex",
+              lent_at: "2026-01-10",
+              due_at: null,
+              notes: "",
+              returned_at: null,
+            },
+          }),
+          makeSavedBook(8202, "Other Shortlist Book"),
+        ],
+      };
+
+      const localDnfBook = {
+        id: 8301,
+        recommendation_run_id: "",
+        title: "Local Non-Revisit DNF",
+        author: "Local Author",
+        cover_url: "",
+        source_url: "https://example.com/local-dnf",
+        source_id: null,
+        source_name: "Curated",
+        source_enabled: true,
+        quality_status: "accepted",
+        published_on: "2024-02-01",
+        published_kind: "publication",
+        genres: ["Mystery"],
+        series_label: null,
+        score: 52,
+        metadata_confidence: 0.9,
+        synopsis: "Local DNF synopsis.",
+        explanation: [],
+        reason: "Did not finish",
+        status: "dnf",
+        dnf_reason: "not_for_me",
+        affects_taste: true,
+      };
+      const importedDnfItem = {
+        id: 8302,
+        source: "goodreads",
+        source_label: "Goodreads",
+        shelf_slug: "did-not-finish",
+        title: "Imported Tracker DNF",
+        author: "Tracker Author",
+        additional_authors: "",
+        added_at: "2026-01-05T00:00:00Z",
+        updated_at: "2026-01-05T00:00:00Z",
+      };
+      const dnfData = {
+        ...createPageData(),
+        decisions: [localDnfBook],
+        decisions_has_more: false,
+        decision_slice: {
+          status: "dnf",
+          items: [localDnfBook],
+          has_more: false,
+        },
+      };
+
+      const bundle = await compileSvelteClientBundle({
+        entryFile: "src/routes/__shortlist_and_dnf_filters_entry.ts",
+        includeTailwindAndLayoutCss: false,
+        files: {
+          "src/routes/__shortlist_and_dnf_filters_entry.ts": `
+            import { mount, unmount } from 'svelte';
+            import Page from './+page.svelte';
+            import { page } from '$app/state';
+
+            const shortlistPartialData = ${JSON.stringify(shortlistPartialData)};
+            const localDnfBook = ${JSON.stringify(localDnfBook)};
+            const importedDnfItem = ${JSON.stringify(importedDnfItem)};
+            const dnfData = ${JSON.stringify(dnfData)};
+
+            window.fetch = async (input) => {
+              const url = new URL(typeof input === 'string' ? input : input.toString(), window.location.origin);
+              if (url.pathname === '/api/shelves' && url.searchParams.get('shelf') === 'did-not-finish') {
+                return new Response(
+                  JSON.stringify({ items: [importedDnfItem] }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              if (url.pathname === '/api/recommendations') {
+                const status = url.searchParams.get('status');
+                return new Response(
+                  JSON.stringify({
+                    items: status === 'dnf' ? [localDnfBook] : [],
+                    has_more: false,
+                  }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+            };
+            navigator.sendBeacon = () => true;
+
+            let currentApp = null;
+            window.__mountView = (urlStr, dataObj) => {
+              if (currentApp) {
+                unmount(currentApp);
+                currentApp = null;
+              }
+              const nextUrl = new URL(urlStr);
+              window.history.replaceState({}, '', nextUrl.toString());
+              page.url = nextUrl;
+              page.data = dataObj;
+              const target = document.getElementById('app');
+              target.innerHTML = '';
+              currentApp = mount(Page, {
+                target,
+                props: { data: page.data, form: null },
+              });
+            };
+            window.__shortlistPartialData = shortlistPartialData;
+            window.__dnfData = dnfData;
+          `,
+        },
+      });
+
+      const session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+      try {
+        await session.loadBundle(bundle);
+        const result = await session.evaluate<{
+          ownedStatus: string;
+          formatStatus: string;
+          loanStatus: string;
+          initialHasLocal: boolean;
+          initialHasImported: boolean;
+          filteredPressed: string | null;
+          filteredHasLocal: boolean;
+          filteredHasImported: boolean;
+          filteredHasEmptyHeading: boolean;
+          filteredHasClearButton: boolean;
+          filteredStatus: string;
+          passedTabHasNoPassedHeading: boolean;
+          passedTabHasClearButton: boolean;
+          resetPressed: string | null;
+          resetHasClearButton: boolean;
+          resetHasLocal: boolean;
+          resetHasImported: boolean;
+        }>(`
+          (async () => {
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+            const waitFor = async (predicate, timeoutMs = 2000) => {
+              const start = Date.now();
+              while (Date.now() - start < timeoutMs) {
+                if (predicate()) return true;
+                await wait(50);
+              }
+              return predicate();
+            };
+            const liveStatuses = () =>
+              Array.from(document.querySelectorAll('[role="status"]'))
+                .map((el) => (el.textContent || '').trim())
+                .filter(Boolean)
+                .join(' | ');
+
+            // 1. Shortlist partial-match live status for owned_only, book_format, on_loan_only
+            window.__mountView('http://bookward.test/?view=saved', window.__shortlistPartialData);
+            await wait(250);
+
+            const clickButtonText = (label) => {
+              const btn = Array.from(document.querySelectorAll('button')).find(
+                (el) => (el.textContent || '').replace(/\\s+/g, ' ').trim() === label,
+              );
+              btn?.click();
+            };
+
+            // Toggle Owned only
+            clickButtonText('Owned only');
+            await waitFor(() => liveStatuses().includes('Showing 1 of 2 shortlist books.'));
+            const ownedStatus = liveStatuses();
+            clickButtonText('Owned only');
+            await wait(350);
+
+            // Select Audiobook format
+            const formatSelect = Array.from(document.querySelectorAll('select')).find((el) => {
+              const label = (el.labels?.[0]?.textContent || el.getAttribute('aria-label') || '').toLowerCase();
+              return label.includes('format');
+            });
+            if (formatSelect) {
+              formatSelect.value = 'audiobook';
+              formatSelect.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+            await waitFor(() => liveStatuses().includes('Showing 1 of 2 shortlist books.'));
+            const formatStatus = liveStatuses();
+            if (formatSelect) {
+              formatSelect.value = '';
+              formatSelect.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+            await wait(350);
+
+            // Toggle On loan
+            document.querySelector('[data-shortlist-on-loan-only]')?.click();
+            await waitFor(() => liveStatuses().includes('Showing 1 of 2 shortlist books.'));
+            const loanStatus = liveStatuses();
+
+            // 2. Decisions > Did not finish with Revisit later + imported tracker DNF items
+            window.__mountView('http://bookward.test/?view=decisions&filter=dnf', window.__dnfData);
+            await waitFor(() => (document.body.textContent || '').includes('Imported Tracker DNF'));
+
+            const initialText = document.body.textContent || '';
+            const initialHasLocal = initialText.includes('Local Non-Revisit DNF');
+            const initialHasImported = initialText.includes('Imported Tracker DNF');
+
+            const revisitBtn = document.querySelector('[data-dnf-revisit-filter]');
+            revisitBtn.click();
+            await waitFor(() => Boolean(document.querySelector('[data-clear-filters]')));
+            await waitFor(() => liveStatuses().includes('No books match these filters.'));
+
+            const filteredText = document.body.textContent || '';
+            const filteredPressed = revisitBtn.getAttribute('aria-pressed');
+            const filteredHasLocal = filteredText.includes('Local Non-Revisit DNF');
+            const filteredHasImported = filteredText.includes('Imported Tracker DNF');
+            const filteredHasEmptyHeading = filteredText.includes('No books match these filters');
+            const filteredHasClearButton = Boolean(document.querySelector('[data-clear-filters]'));
+            const filteredStatus = liveStatuses();
+
+            // Switching to Passed while dnfRevisitLaterOnly is true must not mark Passed as filtered
+            clickButtonText('Passed');
+            await waitFor(() => (document.body.textContent || '').includes('No passed books'));
+            const passedText = document.body.textContent || '';
+            const passedTabHasNoPassedHeading = passedText.includes('No passed books');
+            const passedTabHasClearButton = Boolean(document.querySelector('[data-clear-filters]'));
+
+            // Return to Did not finish and click Clear filters
+            clickButtonText('Did not finish');
+            await waitFor(() => Boolean(document.querySelector('[data-clear-filters]')));
+            const clearBtn = document.querySelector('[data-clear-filters]');
+            clearBtn.click();
+            await waitFor(
+              () =>
+                (document.body.textContent || '').includes('Local Non-Revisit DNF') &&
+                (document.body.textContent || '').includes('Imported Tracker DNF'),
+            );
+
+            const resetText = document.body.textContent || '';
+            const resetRevisitBtn = document.querySelector('[data-dnf-revisit-filter]');
+            return {
+              ownedStatus,
+              formatStatus,
+              loanStatus,
+              initialHasLocal,
+              initialHasImported,
+              filteredPressed,
+              filteredHasLocal,
+              filteredHasImported,
+              filteredHasEmptyHeading,
+              filteredHasClearButton,
+              filteredStatus,
+              passedTabHasNoPassedHeading,
+              passedTabHasClearButton,
+              resetPressed: resetRevisitBtn ? resetRevisitBtn.getAttribute('aria-pressed') : null,
+              resetHasClearButton: Boolean(document.querySelector('[data-clear-filters]')),
+              resetHasLocal: resetText.includes('Local Non-Revisit DNF'),
+              resetHasImported: resetText.includes('Imported Tracker DNF'),
+            };
+          })()
+        `);
+
+        expect(result.ownedStatus).toContain("Showing 1 of 2 shortlist books.");
+        expect(result.formatStatus).toContain("Showing 1 of 2 shortlist books.");
+        expect(result.loanStatus).toContain("Showing 1 of 2 shortlist books.");
+        expect(result.initialHasLocal).toBe(true);
+        expect(result.initialHasImported).toBe(true);
+        expect(result.filteredPressed).toBe("true");
+        expect(result.filteredHasLocal).toBe(false);
+        expect(result.filteredHasImported).toBe(false);
+        expect(result.filteredHasEmptyHeading).toBe(true);
+        expect(result.filteredHasClearButton).toBe(true);
+        expect(result.filteredStatus).toContain("No books match these filters.");
+        expect(result.passedTabHasNoPassedHeading).toBe(true);
+        expect(result.passedTabHasClearButton).toBe(false);
+        expect(result.resetPressed).toBe("false");
+        expect(result.resetHasClearButton).toBe(false);
+        expect(result.resetHasLocal).toBe(true);
+        expect(result.resetHasImported).toBe(true);
+      } finally {
+        await session.close();
+      }
+    },
+    30_000,
+  );
 });

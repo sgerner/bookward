@@ -1372,7 +1372,7 @@
   });
 
   const filteredImportedDnfItems = $derived.by(() => {
-    if (decisionsGenre.trim()) return [];
+    if (decisionsGenre.trim() || dnfRevisitLaterOnly) return [];
     const query = decisionsSearch.trim().toLowerCase();
     if (!query) return importedDnfItems;
     return importedDnfItems.filter((item) => {
@@ -4707,6 +4707,7 @@
     if (view === "decisions") {
       decisionsSearch = "";
       decisionsGenre = "";
+      dnfRevisitLaterOnly = false;
       if (decisionFilter !== "read") {
         decisionsLoadError = "";
       }
@@ -12269,6 +12270,38 @@
     };
   });
 
+  function hasActiveFilterForView(view: FilterableView): boolean {
+    const supportsAdvancedFilters =
+      (view === "discover" && !digestVisible) || view === "saved";
+    const hasYearFilter =
+      view === "discover" && !digestVisible
+        ? discoverPublishedAfter !== null || discoverPublishedBefore !== null
+        : view === "saved"
+          ? savedPublishedAfter !== null || savedPublishedBefore !== null
+          : false;
+    return Boolean(
+      searchForView(view).trim() ||
+        genreForView(view).trim() ||
+        (view === "saved" &&
+          (savedTag.trim() ||
+            savedOwnedOnly ||
+            savedBookFormat !== "" ||
+            savedOnLoanOnly)) ||
+        (view === "decisions" &&
+          decisionFilter === "dnf" &&
+          dnfRevisitLaterOnly) ||
+        (supportsAdvancedFilters &&
+          (lengthForView(view) !== "" ||
+            excludedGenresForView(view).length > 0 ||
+            hasYearFilter ||
+            seriesModeForView(view) !== "all" ||
+            authorFamiliarityForView(view) !== "all" ||
+            releaseStatusForView(view) !== "all")) ||
+        (view === "discover" &&
+          (effectiveDiscoverSourceId !== null || hasActiveDiscoverSimilar)),
+    );
+  }
+
   const shellRecommendationStatus = $derived.by(() => {
     if (
       activeView !== "discover" &&
@@ -12281,33 +12314,7 @@
     if (view === "decisions" && decisionFilter === "read") {
       return { message: "", loading: false };
     }
-    const viewSearch = searchForView(view);
-    const viewGenre = genreForView(view);
-    const viewLength =
-      (view === "discover" && !digestVisible) || view === "saved"
-        ? lengthForView(view)
-        : "";
-    const viewHasFilter = Boolean(
-      viewSearch.trim() ||
-        viewGenre.trim() ||
-        (view === "saved" &&
-          (savedTag.trim() ||
-            savedOwnedOnly ||
-            savedBookFormat !== "" ||
-            savedOnLoanOnly)) ||
-        viewLength !== "" ||
-        excludedGenresForView(view).length > 0 ||
-        (view === "discover" && !digestVisible
-          ? discoverPublishedAfter !== null || discoverPublishedBefore !== null
-          : view === "saved"
-            ? savedPublishedAfter !== null || savedPublishedBefore !== null
-            : false) ||
-        seriesModeForView(view) !== "all" ||
-        authorFamiliarityForView(view) !== "all" ||
-        releaseStatusForView(view) !== "all" ||
-        (view === "discover" &&
-          (effectiveDiscoverSourceId !== null || hasActiveDiscoverSimilar)),
-    );
+    const viewHasFilter = hasActiveFilterForView(view);
     const viewSliceHydrated =
       view === "discover"
         ? digestRequested || hydratedSlices.discover
@@ -12914,19 +12921,7 @@
         {@const viewReleaseStatus = viewSupportsReleaseFilter
           ? releaseStatusForView(view)
           : "all"}
-        {@const viewHasFilter = Boolean(
-          viewSearch.trim() ||
-            viewGenre.trim() ||
-            (view === "saved" && savedTag.trim()) ||
-            viewLength !== "" ||
-            viewExcludedGenres.length > 0 ||
-            viewHasYearFilter ||
-            viewSeriesMode !== "all" ||
-            viewAuthorFamiliarity !== "all" ||
-            viewReleaseStatus !== "all" ||
-            (view === "discover" &&
-              (effectiveDiscoverSourceId !== null || hasActiveDiscoverSimilar)),
-        )}
+        {@const viewHasFilter = hasActiveFilterForView(view)}
         {@const viewSliceHydrated =
           view === "discover"
             ? digestRequested || hydratedSlices.discover
