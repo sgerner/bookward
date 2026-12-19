@@ -12,8 +12,8 @@ from afterword_engine import database as db_module
 from afterword_engine import profiles
 from afterword_engine.config import settings
 from afterword_engine.database import (
+    BOOK_QUOTES_MIGRATION_VERSION,
     MIGRATIONS,
-    OWNED_FORMAT_MIGRATION_VERSION,
     READING_CHALLENGES_MIGRATION_VERSION,
     connect,
     initialize,
@@ -69,24 +69,24 @@ def _insert_read(
         return int(cur.lastrowid or 0)
 
 
-def test_migration_58_upgrades_from_v57_and_enforces_foreign_keys(
+def test_migration_59_upgrades_from_v58_and_enforces_foreign_keys(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db_path = tmp_path / "upgrade-57-to-58.db"
+    db_path = tmp_path / "upgrade-58-to-59.db"
     monkeypatch.setattr(settings, "db", str(db_path))
     monkeypatch.setattr(settings, "backup_dir", "")
 
-    # Build a real v57 database by truncating MIGRATIONS at version 57.
+    # Build a real v58 database by truncating MIGRATIONS at version 58.
     full_migrations = list(MIGRATIONS)
     monkeypatch.setattr(
         db_module,
         "MIGRATIONS",
-        [entry for entry in full_migrations if entry[0] <= OWNED_FORMAT_MIGRATION_VERSION],
+        [entry for entry in full_migrations if entry[0] <= BOOK_QUOTES_MIGRATION_VERSION],
     )
     initialize(seed_demo=False)
 
-    # Restore full migrations and upgrade v57 -> v58.
+    # Restore full migrations and upgrade v58 -> v59.
     monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
     initialize(seed_demo=False)
 

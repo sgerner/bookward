@@ -351,6 +351,24 @@ export type ReadCompletion = {
   created_at: string;
 };
 
+export type BookQuoteLocationType = "page" | "chapter" | "percent";
+
+export type BookQuote = {
+  id: number;
+  read_id: number;
+  quote_text: string;
+  location_type: BookQuoteLocationType | null;
+  location_value: string | null;
+  note: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type BookQuoteSearchResult = BookQuote & {
+  book_title: string;
+  book_author: string;
+};
+
 export type ReadingHistoryItem = {
   id: number;
   title: string;
@@ -373,6 +391,8 @@ export type ReadingHistoryItem = {
   series_volume?: string | null;
   series_key?: string | null;
   completions?: ReadCompletion[];
+  quotes?: BookQuote[];
+  quote_count?: number;
   rank_score: number | null;
   algorithm_score: number | null;
   algorithm_explanation: string[];
