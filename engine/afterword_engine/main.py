@@ -35,6 +35,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from .config import settings
+from .atom_feed import (
+    ATOM_MEDIA_TYPE,
+    compute_feed_etag,
+    etag_matches,
+    resolve_feed_saved_view,
+    saved_view_query_kwargs,
+    serialize_atom_feed,
+)
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
 from .dnf_reasons import (
     default_dnf_affects_taste,
@@ -2927,6 +2935,97 @@ async def authenticate_engine_request(request: Request, call_next):
         _mark_private_no_store(response)
         return response
 
+    if path == "/feeds" or path.startswith("/feeds/"):
+        feed_headers = {
+            "Cache-Control": "private, no-store",
+            "Referrer-Policy": "no-referrer",
+        }
+        if request.method.upper() not in {"GET", "HEAD"}:
+            return JSONResponse(
+                {"detail": "Method not allowed"},
+                status_code=405,
+                headers={**feed_headers, "Allow": "GET, HEAD"},
+            )
+        path_parts = [part for part in path.split("/") if part]
+        candidate = path_parts[1] if len(path_parts) >= 2 and path_parts[0] == "feeds" else ""
+        if not identity_store.is_valid_feed_token_format(candidate):
+            return JSONResponse(
+                {"detail": "A valid feed token is required"},
+                status_code=401,
+                headers=feed_headers,
+            )
+        if not await asyncio.to_thread(identity_store.has_cached_feed_token, candidate):
+            try:
+                async with _acquire_api_token_derivation_slot():
+                    feed_token = await asyncio.to_thread(
+                        identity_store.authenticate_feed_token, candidate
+                    )
+            except TimeoutError:
+                return JSONResponse(
+                    {"detail": "Feed token verification is busy. Try again shortly."},
+                    status_code=503,
+                    headers={**feed_headers, "Retry-After": "1"},
+                )
+        else:
+            feed_token = await asyncio.to_thread(
+                identity_store.authenticate_feed_token, candidate
+            )
+        if not feed_token:
+            return JSONResponse(
+                {"detail": "A valid feed token is required"},
+                status_code=401,
+                headers=feed_headers,
+            )
+        request.state.feed_token = feed_token
+        request.state.account = {
+            "profile_id": feed_token["profile_id"],
+            "role": "user",
+            "id": "feed-token",
+        }
+        if has_restore_journal(feed_token["profile_id"]):
+            try:
+                await asyncio.to_thread(
+                    _recover_profile_for_request, feed_token["profile_id"]
+                )
+            except ProfileDeletedError:
+                return JSONResponse(
+                    {"detail": "A valid feed token is required"},
+                    status_code=401,
+                    headers=feed_headers,
+                )
+            except Exception:
+                LOGGER.exception(
+                    "Authenticated profile is unavailable during feed request recovery"
+                )
+                return JSONResponse(
+                    {"detail": RESTORE_FENCE_DETAIL},
+                    status_code=503,
+                    headers=feed_headers,
+                )
+        derived_session_id = f"feed-token:{int(feed_token['id']):06d}"
+        try:
+            with (
+                profile_scope(feed_token["profile_id"]),
+                session_scope(derived_session_id),
+                bind_request_restore_epoch(),
+            ):
+                response = await call_next(request)
+        except ProfileDeletedError:
+            return JSONResponse(
+                {"detail": "A valid feed token is required"},
+                status_code=401,
+                headers=feed_headers,
+            )
+        except RestoreEpochError:
+            return JSONResponse(
+                {"detail": "Profile database was restored during this request; retry the action."},
+                status_code=409,
+                headers=feed_headers,
+            )
+        _mark_private_no_store(response)
+        response.headers["referrer-policy"] = "no-referrer"
+        return response
+
     public_auth = path in {"/auth/config", "/auth/login", "/auth/setup"} or path.startswith("/auth/setup-link/")
     oidc_login_start = path == "/auth/oidc/start" and request.query_params.get("intent", "login") == "login"
     oidc_callback = path == "/auth/oidc/callback"
@@ -5176,6 +5275,12 @@ class ApiTokenCreateIn(BaseModel):
     expires_at: str | None = Field(default=None, max_length=64)
 
 
+class FeedTokenCreateIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    expiration: ApiTokenExpirationPreset | None = None
+    expires_at: str | None = Field(default=None, max_length=64)
+
+
 SUPPORTED_EMBEDDING_BACKENDS = frozenset(
     {"local", "fastembed", "ollama", "openai-compatible"}
 )
@@ -5563,6 +5668,11 @@ def _record_llm_rerank_outcome(
 def api_token_list():
     """Return token metadata without ever returning a token value."""
     return identity_store.list_profile_api_tokens(current_profile_id() or "legacy")
+
+
+def feed_token_list():
+    """Return feed token metadata without ever returning a token value."""
+    return identity_store.list_profile_feed_tokens(current_profile_id() or "legacy")
 
 
 def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
@@ -20581,6 +20691,7 @@ def safe_settings(
     }
     if include_api_tokens:
         result["api_tokens"] = api_token_list()
+        result["feed_tokens"] = feed_token_list()
     return result
 
 
@@ -20632,6 +20743,176 @@ def delete_api_token(token_id: int):
 @app.post("/api/tokens/{token_id}/revoke")
 def revoke_api_token(token_id: int):
     return _revoke_api_token(token_id)
+
+
+def _create_feed_token(payload: FeedTokenCreateIn):
+    expires_arg = (
+        payload.expires_at
+        if "expires_at" in payload.model_fields_set
+        else identity_store._UNSET
+    )
+    try:
+        return identity_store.create_profile_feed_token(
+            current_profile_id() or "legacy",
+            payload.name,
+            expiration=payload.expiration,
+            expires_at=expires_arg,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _revoke_feed_token(token_id: int):
+    try:
+        identity_store.revoke_profile_feed_token(current_profile_id() or "legacy", token_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"revoked": True, "id": token_id, "tokens": feed_token_list()}
+
+
+@app.get("/api/settings/feed-tokens")
+def list_feed_tokens():
+    return {"tokens": feed_token_list()}
+
+
+@app.post("/api/settings/feed-tokens")
+def create_feed_token(payload: FeedTokenCreateIn):
+    return _create_feed_token(payload)
+
+
+@app.delete("/api/settings/feed-tokens/{token_id}")
+def delete_feed_token(token_id: int):
+    return _revoke_feed_token(token_id)
+
+
+@app.post("/api/settings/feed-tokens/{token_id}/revoke")
+def revoke_feed_token(token_id: int):
+    return _revoke_feed_token(token_id)
+
+
+def _render_atom_feed_response(
+    request: Request,
+    *,
+    feed_slug: str,
+    title: str,
+    subtitle: str,
+    items: Sequence[Mapping[str, Any]],
+) -> Response:
+    profile_id = current_profile_id() or "legacy"
+    xml_bytes = serialize_atom_feed(
+        feed_id=f"urn:bookward:feed:{profile_id}:{feed_slug}",
+        title=title,
+        subtitle=subtitle,
+        items=items,
+    )
+    etag = compute_feed_etag(xml_bytes)
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "private, no-store",
+        "Referrer-Policy": "no-referrer",
+    }
+    if etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    if request.method.upper() == "HEAD":
+        return Response(
+            content=b"",
+            status_code=200,
+            media_type=ATOM_MEDIA_TYPE,
+            headers=headers,
+        )
+    return Response(
+        content=xml_bytes,
+        status_code=200,
+        media_type=ATOM_MEDIA_TYPE,
+        headers=headers,
+    )
+
+
+@app.api_route("/feeds/{token}/discover.atom", methods=["GET", "HEAD"])
+def atom_discover_feed(
+    token: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    _ = token
+    items, _run_id, _has_more = tracked_recommendations_page(
+        status="recommended",
+        limit=limit,
+        offset=0,
+        track=False,
+        track_impressions=False,
+    )
+    return _render_atom_feed_response(
+        request,
+        feed_slug="discover",
+        title="Bookward — Discover",
+        subtitle="Personalized book recommendations from Bookward Discover.",
+        items=items,
+    )
+
+
+@app.api_route("/feeds/{token}/shortlist.atom", methods=["GET", "HEAD"])
+def atom_shortlist_feed(
+    token: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    _ = token
+    items, _run_id, _has_more = tracked_recommendations_page(
+        status="saved",
+        limit=limit,
+        offset=0,
+        include_imported=True,
+        track=False,
+        track_impressions=False,
+    )
+    return _render_atom_feed_response(
+        request,
+        feed_slug="shortlist",
+        title="Bookward — Shortlist",
+        subtitle="Saved books on your Bookward Shortlist.",
+        items=items,
+    )
+
+
+@app.api_route("/feeds/{token}/views/{preset_id}.atom", methods=["GET", "HEAD"])
+def atom_saved_view_feed(
+    token: str,
+    preset_id: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    _ = token
+    presets = saved_filter_presets_list()
+    try:
+        preset = resolve_feed_saved_view(preset_id, presets)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    query_kwargs, tag_filter = saved_view_query_kwargs(preset, limit=limit)
+    items, _run_id, _has_more = tracked_recommendations_page(**query_kwargs)
+    if tag_filter:
+        tag_key = tag_filter.casefold()
+        items = [
+            item
+            for item in items
+            if any(
+                str(tag).strip().casefold() == tag_key
+                for tag in (item.get("tags") or [])
+            )
+        ][:limit]
+
+    preset_name = str(preset.get("name") or preset_id).strip() or preset_id
+    view_label = "Shortlist" if str(preset.get("view") or "") == "saved" else "Discover"
+    return _render_atom_feed_response(
+        request,
+        feed_slug=f"view:{preset['id']}",
+        title=f"Bookward — {preset_name}",
+        subtitle=f"Saved {view_label} view from Bookward.",
+        items=items,
+    )
 
 class MutedAuthorIn(BaseModel):
     author: str = Field(min_length=1, max_length=256)

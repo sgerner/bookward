@@ -1,0 +1,419 @@
+"""Tests for revocable Atom 1.0 feeds and feed token management."""
+
+from __future__ import annotations
+
+import json
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, UTC
+
+from fastapi.testclient import TestClient
+
+from afterword_engine import main, profiles
+from afterword_engine.atom_feed import ATOM_NAMESPACE
+from afterword_engine.database import (
+    initialize,
+    profile_scope,
+    save_saved_filter_presets,
+    transaction,
+)
+from auth_helpers import authenticated_headers
+
+ATOM_NS = {"atom": ATOM_NAMESPACE}
+
+
+def _seed_profile_books(
+    profile_id: str,
+    *,
+    discover_books: list[dict] | None = None,
+    shortlist_books: list[dict] | None = None,
+) -> None:
+    with profile_scope(profile_id):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute("DELETE FROM candidates")
+            con.execute("DELETE FROM candidate_quality")
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM sources")
+            cur = con.execute(
+                "INSERT INTO sources(name, url, enabled) VALUES(?, ?, 1)",
+                ("Bookward Test Source", "https://example.com/books.xml"),
+            )
+            source_id = int(cur.lastrowid)
+
+            for book in discover_books or []:
+                cur = con.execute(
+                    """
+                    INSERT INTO candidates(
+                        source_id, title, author, normalized_key, score, genres,
+                        release_date, date_kind, page_count, description,
+                        source_url, status, explanation, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'recommended', ?, ?)
+                    """,
+                    (
+                        source_id,
+                        book["title"],
+                        book["author"],
+                        book["dedupe_key"],
+                        book.get("score", 88.0),
+                        json.dumps(book.get("genres", ["Science Fiction"])),
+                        book.get("release_date", "2025-05-01"),
+                        "day",
+                        book.get("page_count", 350),
+                        book.get("description", "A compelling read."),
+                        book.get("url", "https://example.com/book"),
+                        json.dumps(book.get("reasons", ["Matches your taste"])),
+                        book.get("created_at", "2026-01-10T12:00:00Z"),
+                    ),
+                )
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status) VALUES(?, 'accepted')",
+                    (int(cur.lastrowid),),
+                )
+
+            for book in shortlist_books or []:
+                cur = con.execute(
+                    """
+                    INSERT INTO candidates(
+                        source_id, title, author, normalized_key, score, genres,
+                        release_date, date_kind, page_count, description,
+                        source_url, status, explanation, tags, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'saved', ?, ?, ?)
+                    """,
+                    (
+                        source_id,
+                        book["title"],
+                        book["author"],
+                        book["dedupe_key"],
+                        book.get("score", 92.0),
+                        json.dumps(book.get("genres", ["Fantasy"])),
+                        book.get("release_date", "2024-09-10"),
+                        "day",
+                        book.get("page_count", 410),
+                        book.get("description", "Saved for the weekend."),
+                        book.get("url", "https://example.com/shortlist-book"),
+                        json.dumps(book.get("reasons", ["Saved to Shortlist"])),
+                        json.dumps(book.get("tags", [])),
+                        book.get("created_at", "2026-01-10T12:00:00Z"),
+                    ),
+                )
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status) VALUES(?, 'accepted')",
+                    (int(cur.lastrowid),),
+                )
+
+
+def _create_user_and_headers(username: str) -> tuple[dict, dict[str, str]]:
+    profiles.initialize_auth()
+    if profiles.account_count() == 0:
+        account = profiles.create_first_admin(username, "StrongPass!123456")
+    else:
+        account = profiles.create_account(username, "StrongPass!123456")
+        profiles.update_password(account["id"], "UpdatedPass!123456")
+    session_token, _ = profiles.create_session(account["id"])
+    return account, {"x-bookward-session": session_token}
+
+
+def test_discover_shortlist_and_saved_view_atom_feeds():
+    client = TestClient(main.app)
+    headers = authenticated_headers()
+    account = profiles.resolve_session(headers["x-bookward-session"])
+    assert account is not None
+    profile_id = account["profile_id"]
+
+    _seed_profile_books(
+        profile_id,
+        discover_books=[
+            {
+                "title": "Orbital\x00 Drift\x07",
+                "author": "Ada\x0b Vance",
+                "dedupe_key": "orbital-drift::ada-vance",
+                "genres": ["Science Fiction", "Space Opera"],
+                "description": "Control chars \x01\x02 stripped cleanly.",
+                "url": "https://example.com/orbital-drift",
+                "page_count": 510,
+            },
+            {
+                "title": "Quiet Harbor",
+                "author": "M. Lin",
+                "dedupe_key": "quiet-harbor::m-lin",
+                "genres": ["Mystery"],
+                "description": "A coastal mystery.",
+                "url": "https://example.com/quiet-harbor",
+                "page_count": 240,
+            },
+        ],
+        shortlist_books=[
+            {
+                "title": "The Glass Archive",
+                "author": "N. Patel",
+                "dedupe_key": "the-glass-archive::n-patel",
+                "genres": ["Fantasy"],
+                "tags": ["cozy"],
+                "url": "https://example.com/glass-archive",
+            },
+            {
+                "title": "Iron Meridian",
+                "author": "R. Chen",
+                "dedupe_key": "iron-meridian::r-chen",
+                "genres": ["Science Fiction"],
+                "tags": ["club"],
+                "url": "https://example.com/iron-meridian",
+            },
+        ],
+    )
+
+    with profile_scope(profile_id):
+        save_saved_filter_presets(
+            [
+                {
+                    "id": "scifi-long",
+                    "name": "Long Sci-Fi",
+                    "view": "discover",
+                    "filters": {"genre": "Science Fiction", "length": "long"},
+                },
+                {
+                    "id": "cozy-shortlist",
+                    "name": "Cozy Shortlist",
+                    "view": "saved",
+                    "filters": {"tag": "cozy"},
+                },
+                {
+                    "id": "semantic-vibes",
+                    "name": "Semantic Vibes",
+                    "view": "discover",
+                    "filters": {"q": "dreamy space monastery", "search_mode": "semantic"},
+                },
+            ]
+        )
+
+    created = client.post(
+        "/api/settings/feed-tokens",
+        headers=headers,
+        json={"name": "NetNewsWire"},
+    )
+    assert created.status_code == 200, created.text
+    payload = created.json()
+    feed_token = payload["token"]
+    assert feed_token.startswith("bkf_")
+    assert payload["token_prefix"] == feed_token[:12]
+
+    listed = client.get("/api/settings/feed-tokens", headers=headers)
+    assert listed.status_code == 200
+    assert len(listed.json()["tokens"]) == 1
+    assert "token" not in listed.json()["tokens"][0]
+
+    # Discover Atom feed
+    discover_resp = client.get(f"/feeds/{feed_token}/discover.atom")
+    assert discover_resp.status_code == 200
+    assert discover_resp.headers["content-type"].startswith("application/atom+xml")
+    assert discover_resp.headers["cache-control"] == "private, no-store"
+    assert discover_resp.headers["referrer-policy"] == "no-referrer"
+    etag = discover_resp.headers["etag"]
+    assert etag
+    assert feed_token not in discover_resp.text
+
+    root = ET.fromstring(discover_resp.content)
+    assert root.tag == f"{{{ATOM_NAMESPACE}}}feed"
+    assert root.findtext("atom:title", namespaces=ATOM_NS) == "Bookward — Discover"
+    assert root.findtext("atom:id", namespaces=ATOM_NS) == f"urn:bookward:feed:{profile_id}:discover"
+    entries = root.findall("atom:entry", ATOM_NS)
+    titles = [entry.findtext("atom:title", namespaces=ATOM_NS) for entry in entries]
+    assert "Orbital Drift" in titles
+    assert "Quiet Harbor" in titles
+    assert "The Glass Archive" not in titles
+    orbital = next(e for e in entries if e.findtext("atom:title", namespaces=ATOM_NS) == "Orbital Drift")
+    assert orbital.findtext("atom:author/atom:name", namespaces=ATOM_NS) == "Ada Vance"
+    assert "\x00" not in discover_resp.text
+    assert "\x07" not in discover_resp.text
+
+    # HEAD request returns 200 with headers and empty body
+    head_resp = client.head(f"/feeds/{feed_token}/discover.atom")
+    assert head_resp.status_code == 200
+    assert head_resp.content == b""
+    assert head_resp.headers["etag"] == etag
+    assert head_resp.headers["cache-control"] == "private, no-store"
+    assert head_resp.headers["referrer-policy"] == "no-referrer"
+
+    # ETag conditional request returns 304 Not Modified
+    not_modified = client.get(
+        f"/feeds/{feed_token}/discover.atom",
+        headers={"If-None-Match": etag},
+    )
+    assert not_modified.status_code == 304
+    assert not_modified.content == b""
+    assert not_modified.headers["etag"] == etag
+    assert not_modified.headers["cache-control"] == "private, no-store"
+    assert not_modified.headers["referrer-policy"] == "no-referrer"
+
+    # Shortlist Atom feed
+    shortlist_resp = client.get(f"/feeds/{feed_token}/shortlist.atom")
+    assert shortlist_resp.status_code == 200
+    shortlist_root = ET.fromstring(shortlist_resp.content)
+    shortlist_titles = [
+        entry.findtext("atom:title", namespaces=ATOM_NS)
+        for entry in shortlist_root.findall("atom:entry", ATOM_NS)
+    ]
+    assert shortlist_titles == ["The Glass Archive", "Iron Meridian"] or set(shortlist_titles) == {
+        "The Glass Archive",
+        "Iron Meridian",
+    }
+
+    # Saved Discover view feed
+    scifi_resp = client.get(f"/feeds/{feed_token}/views/scifi-long.atom")
+    assert scifi_resp.status_code == 200
+    scifi_root = ET.fromstring(scifi_resp.content)
+    assert scifi_root.findtext("atom:title", namespaces=ATOM_NS) == "Bookward — Long Sci-Fi"
+    scifi_titles = [
+        entry.findtext("atom:title", namespaces=ATOM_NS)
+        for entry in scifi_root.findall("atom:entry", ATOM_NS)
+    ]
+    assert scifi_titles == ["Orbital Drift"]
+
+    # Saved Shortlist view with tag filter
+    cozy_resp = client.get(f"/feeds/{feed_token}/views/cozy-shortlist.atom")
+    assert cozy_resp.status_code == 200
+    cozy_root = ET.fromstring(cozy_resp.content)
+    cozy_titles = [
+        entry.findtext("atom:title", namespaces=ATOM_NS)
+        for entry in cozy_root.findall("atom:entry", ATOM_NS)
+    ]
+    assert cozy_titles == ["The Glass Archive"]
+
+    # Unknown preset returns 404
+    missing_resp = client.get(f"/feeds/{feed_token}/views/does-not-exist.atom")
+    assert missing_resp.status_code == 404
+
+    # Semantic search preset returns 400
+    semantic_resp = client.get(f"/feeds/{feed_token}/views/semantic-vibes.atom")
+    assert semantic_resp.status_code == 400
+
+
+def test_feed_token_scope_isolation_revocation_and_expiration():
+    client = TestClient(main.app)
+    headers = authenticated_headers()
+    account = profiles.resolve_session(headers["x-bookward-session"])
+    assert account is not None
+    profile_id = account["profile_id"]
+    _seed_profile_books(profile_id)
+
+    api_tok = client.post(
+        "/api/settings/api-tokens",
+        headers=headers,
+        json={"name": "Automation", "scope": "read"},
+    ).json()["token"]
+    feed_created = client.post(
+        "/api/settings/feed-tokens",
+        headers=headers,
+        json={"name": "Miniflux"},
+    ).json()
+    feed_tok = feed_created["token"]
+    feed_tok_id = feed_created["id"]
+
+    # bkw_ API token is rejected on /feeds/*
+    assert client.get(f"/feeds/{api_tok}/discover.atom").status_code == 401
+
+    # bkf_ feed token is rejected on /api/v1/*
+    assert (
+        client.get(
+            "/api/v1/recommendations",
+            headers={"Authorization": f"Bearer {feed_tok}"},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.get(
+            "/api/v1/recommendations",
+            headers={"X-API-Key": feed_tok},
+        ).status_code
+        == 401
+    )
+
+    # Non-GET/HEAD methods are rejected on /feeds/*
+    post_resp = client.post(f"/feeds/{feed_tok}/discover.atom")
+    assert post_resp.status_code == 405
+    assert post_resp.headers["referrer-policy"] == "no-referrer"
+
+    # Valid feed token works before revocation
+    assert client.get(f"/feeds/{feed_tok}/discover.atom").status_code == 200
+
+    # Revocation immediately invalidates the feed token (including cached digest)
+    revoked = client.delete(f"/api/settings/feed-tokens/{feed_tok_id}", headers=headers)
+    assert revoked.status_code == 200
+    assert revoked.json()["revoked"] is True
+    assert client.get(f"/feeds/{feed_tok}/discover.atom").status_code == 401
+
+    # Expired feed token returns 401
+    past_now = datetime.now(UTC) - timedelta(days=10)
+    expired_record = profiles.create_profile_feed_token(
+        profile_id,
+        "Expired Feed",
+        expiration="7d",
+        now=past_now,
+    )
+    assert client.get(f"/feeds/{expired_record['token']}/discover.atom").status_code == 401
+
+
+def test_feed_token_profile_isolation_and_account_deactivation():
+    client = TestClient(main.app)
+    alice, alice_headers = _create_user_and_headers("alice_feeds")
+    bob, bob_headers = _create_user_and_headers("bob_feeds")
+
+    _seed_profile_books(
+        alice["profile_id"],
+        discover_books=[
+            {
+                "title": "Alice Secret Book",
+                "author": "A. Author",
+                "dedupe_key": "alice-secret::a-author",
+            }
+        ],
+    )
+    _seed_profile_books(
+        bob["profile_id"],
+        discover_books=[
+            {
+                "title": "Bob Private Book",
+                "author": "B. Author",
+                "dedupe_key": "bob-private::b-author",
+            }
+        ],
+    )
+
+    alice_token = client.post(
+        "/api/settings/feed-tokens",
+        headers=alice_headers,
+        json={"name": "Alice Reader"},
+    ).json()["token"]
+    bob_token = client.post(
+        "/api/settings/feed-tokens",
+        headers=bob_headers,
+        json={"name": "Bob Reader"},
+    ).json()["token"]
+
+    alice_feed = client.get(f"/feeds/{alice_token}/discover.atom")
+    assert alice_feed.status_code == 200
+    assert "Alice Secret Book" in alice_feed.text
+    assert "Bob Private Book" not in alice_feed.text
+
+    bob_feed = client.get(f"/feeds/{bob_token}/discover.atom")
+    assert bob_feed.status_code == 200
+    assert "Bob Private Book" in bob_feed.text
+    assert "Alice Secret Book" not in bob_feed.text
+
+    # Disabling Bob's account immediately invalidates Bob's feed token
+    profiles.set_account_status(bob["id"], "disabled")
+    assert client.get(f"/feeds/{bob_token}/discover.atom").status_code == 401
+    # Alice's feed token still works
+    assert client.get(f"/feeds/{alice_token}/discover.atom").status_code == 200
+
+    # Deleting an account immediately invalidates its feed token
+    charlie, charlie_headers = _create_user_and_headers("charlie_feeds")
+    _seed_profile_books(charlie["profile_id"])
+    charlie_token = client.post(
+        "/api/settings/feed-tokens",
+        headers=charlie_headers,
+        json={"name": "Charlie Reader"},
+    ).json()["token"]
+    assert client.get(f"/feeds/{charlie_token}/discover.atom").status_code == 200
+    profiles.delete_account(charlie["id"], actor_account_id=alice["id"])
+    assert client.get(f"/feeds/{charlie_token}/discover.atom").status_code == 401

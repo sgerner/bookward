@@ -1494,6 +1494,8 @@
   let shortlistBulkUndoCounter = 0;
   let apiTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
   let revealedApiToken = $state<string | null>(null);
+  let feedTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
+  let revealedFeedToken = $state<string | null>(null);
   let transientNotice = $state<TransientNotice | null>(null);
   let undoBanners = $state<UndoBanner[]>([]);
   let undoBanner = $state<UndoBanner | null>(null);
@@ -5740,6 +5742,9 @@
         const nextToken = tokenForView(view, revealedApiToken);
         if (!nextToken) apiTokenCopyStatus = null;
         revealedApiToken = nextToken;
+        const nextFeedToken = tokenForView(view, revealedFeedToken);
+        if (!nextFeedToken) feedTokenCopyStatus = null;
+        revealedFeedToken = nextFeedToken;
         if (view !== "settings") {
           pendingSettingsSectionId = null;
           pendingSettingsAnchorId = null;
@@ -7107,6 +7112,16 @@
               ),
             }
           : {}),
+        ...(Array.isArray(delta.profile.feed_tokens)
+          ? {
+              feed_tokens: delta.profile.feed_tokens.filter(
+                (token) =>
+                  !token.revoked_at &&
+                  (typeof delta.feedTokenRevokedId !== "number" ||
+                    token.id !== delta.feedTokenRevokedId),
+              ),
+            }
+          : {}),
       };
       if (Array.isArray(delta.profile.muted_authors)) {
         const nextMutedKeys = new Set(
@@ -7410,6 +7425,26 @@
         ...workspaceProfile,
         api_tokens: workspaceProfile.api_tokens.filter(
           (token) => !token.revoked_at && token.id !== delta.apiTokenRevokedId,
+        ),
+      };
+    }
+    if (delta.feedTokenAdded) {
+      const added = delta.feedTokenAdded;
+      workspaceProfile = {
+        ...workspaceProfile,
+        feed_tokens: [
+          added,
+          ...(workspaceProfile.feed_tokens ?? []).filter(
+            (token) => !token.revoked_at && token.id !== added.id,
+          ),
+        ],
+      };
+    }
+    if (typeof delta.feedTokenRevokedId === "number") {
+      workspaceProfile = {
+        ...workspaceProfile,
+        feed_tokens: (workspaceProfile.feed_tokens ?? []).filter(
+          (token) => !token.revoked_at && token.id !== delta.feedTokenRevokedId,
         ),
       };
     }
@@ -11028,6 +11063,13 @@
     } else if (formState) {
       revealedApiToken = null;
       apiTokenCopyStatus = null;
+    }
+    if (formState?.feedToken) {
+      revealedFeedToken = formState.feedToken;
+      feedTokenCopyStatus = null;
+    } else if (formState) {
+      revealedFeedToken = null;
+      feedTokenCopyStatus = null;
     }
   });
 
@@ -15988,6 +16030,8 @@
                 {optimisticLibrarr}
                 {revealedApiToken}
                 bind:apiTokenCopyStatus
+                {revealedFeedToken}
+                bind:feedTokenCopyStatus
                 {setPending}
                 {isPending}
                 onOptimisticUnmuteSeries={optimisticUnmuteSeries}
