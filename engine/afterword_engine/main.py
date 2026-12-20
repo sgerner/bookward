@@ -44,6 +44,10 @@ from .dnf_reasons import (
     validate_affects_taste,
     validate_dnf_reason,
 )
+from .book_link_transfers import (
+    BookLoanTransferConflictError,
+    transfer_book_links_in_connection,
+)
 from .custom_lists import (
     CustomListNotFoundError,
     CustomListNoteMergeConflictError,
@@ -55,7 +59,6 @@ from .custom_lists import (
     delete_custom_list_in_connection,
     get_custom_list_detail_in_connection,
     list_custom_lists_in_connection,
-    migrate_candidate_custom_lists_to_read_in_connection,
     remove_custom_list_item_in_connection,
     reorder_custom_list_item_in_connection,
     update_custom_list_in_connection,
@@ -89,7 +92,6 @@ from .book_loans import (
     normalize_loan_date,
     normalize_loan_direction,
     normalize_loan_note,
-    promote_candidate_active_loan_to_read,
     today_utc_iso_date,
     upsert_active_loan,
 )
@@ -206,7 +208,6 @@ from .reading_challenges import (
     delete_reading_challenge,
     list_reading_challenges,
     list_shortlist_book_options,
-    promote_shortlist_prompts_to_read,
     reorder_challenge_prompts,
     update_challenge_prompt,
     update_reading_challenge,
@@ -11125,6 +11126,37 @@ def delete_reading_history_entry(
                 )
             }
 
+        shortlist_transfer_candidate_id: int | None = None
+        if effective_target == "shortlist":
+            if unmatched_candidates:
+                linked_match = next(
+                    (
+                        int(item["id"])
+                        for item in unmatched_candidates
+                        if int(item["id"]) in deleted_linked_candidate_ids
+                    ),
+                    None,
+                )
+                shortlist_transfer_candidate_id = (
+                    linked_match
+                    if linked_match is not None
+                    else int(unmatched_candidates[0]["id"])
+                )
+            elif already_shortlisted_candidates:
+                shortlist_transfer_candidate_id = int(already_shortlisted_candidates[0]["id"])
+
+        if shortlist_transfer_candidate_id is not None:
+            try:
+                transfer_book_links_in_connection(
+                    con,
+                    source_kind="read",
+                    source_id=read_id,
+                    target_kind="candidate",
+                    target_id=shortlist_transfer_candidate_id,
+                )
+            except (CustomListNoteMergeConflictError, BookLoanTransferConflictError) as exc:
+                raise HTTPException(409, str(exc)) from exc
+
         # Purge per-read scoring batches, run evidence payloads, and read outcomes
         # BEFORE deleting from reads while preserving shared recommendation_runs and
         # sibling/prior candidate impressions and outcomes.
@@ -14242,6 +14274,7 @@ def _mark_candidate_read_in_connection(
     book_format: str | None = None,
     book_format_provided: bool = False,
     strip_unverified_read_isbn: str = "",
+    transfer_summary_out: dict[str, int] | None = None,
 ):
     demo_existing = con.execute(
         "SELECT 1 FROM reads WHERE title=? AND author=? AND source='demo'",
@@ -14404,19 +14437,20 @@ def _mark_candidate_read_in_connection(
             review=target_review,
             source=target_source,
         )
-    promote_candidate_active_loan_to_read(
+    transfer_summary = transfer_book_links_in_connection(
         con,
-        candidate_id=int(candidate["id"]),
-        read_id=read_row_id,
+        source_kind="candidate",
+        source_id=int(candidate["id"]),
+        target_kind="read",
+        target_id=read_row_id,
     )
+    if transfer_summary_out is not None:
+        transfer_summary_out.update(transfer_summary)
     read = con.execute(
         "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,content_warnings "
         "FROM reads WHERE id=?",
         (read_row_id,),
     ).fetchone()
-    migrate_candidate_custom_lists_to_read_in_connection(
-        con, int(candidate["id"]), read_row_id
-    )
     if openlibrary_work_id:
         con.execute(
             "UPDATE reads SET openlibrary_work_id=?,"
@@ -15934,6 +15968,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                 ).fetchall()
             )
         )
+        primary_transfer_summary: dict[str, int] = {}
         try:
             read, already_present = _mark_candidate_read_in_connection(
                 con,
@@ -15957,9 +15992,11 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     if unverified_quality_isbn13 and not prior_read_had_quality_isbn
                     else ""
                 ),
+                transfer_summary_out=primary_transfer_summary,
             )
-        except CustomListNoteMergeConflictError as exc:
+        except (CustomListNoteMergeConflictError, BookLoanTransferConflictError) as exc:
             raise HTTPException(409, str(exc)) from exc
+        promoted_prompt_count = primary_transfer_summary.get("reading_challenge_prompts", 0)
         con.execute(
             "UPDATE candidates SET status='read',shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (candidate_id,),
@@ -15991,15 +16028,17 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         ]
         if transitioned_shortlist_ids:
             for sibling_id in transitioned_shortlist_ids:
-                promote_candidate_active_loan_to_read(
-                    con, candidate_id=sibling_id, read_id=read_id
-                )
                 try:
-                    migrate_candidate_custom_lists_to_read_in_connection(
-                        con, sibling_id, read_id
+                    sibling_summary = transfer_book_links_in_connection(
+                        con,
+                        source_kind="candidate",
+                        source_id=sibling_id,
+                        target_kind="read",
+                        target_id=read_id,
                     )
-                except CustomListNoteMergeConflictError as exc:
+                except (CustomListNoteMergeConflictError, BookLoanTransferConflictError) as exc:
                     raise HTTPException(409, str(exc)) from exc
+                promoted_prompt_count += sibling_summary.get("reading_challenge_prompts", 0)
             refreshed_meta_row = con.execute(
                 "SELECT tags, owned, book_format, content_warnings FROM reads WHERE id=?",
                 (read_id,),
@@ -16013,11 +16052,6 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     "content_warnings": refreshed_meta_row["content_warnings"],
                 }
         _compact_shortlist_positions_in_connection(con)
-        promoted_prompt_count = promote_shortlist_prompts_to_read(
-            con,
-            [candidate_id, *transitioned_shortlist_ids],
-            read_id,
-        )
         reconcile_hidden_candidates(
             con,
             candidate_ids=[candidate_id, *transitioned_shortlist_ids],

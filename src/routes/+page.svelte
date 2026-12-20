@@ -452,8 +452,13 @@
     }
   }
 
-  async function hydrateReadingChallengesIfNeeded() {
-    if (readingChallengesHydrated || readingChallengesLoading) return;
+  async function hydrateReadingChallengesIfNeeded(force = false) {
+    if (!force && (readingChallengesHydrated || readingChallengesLoading)) return;
+    if (force) {
+      readingChallengesGeneration += 1;
+      readingChallengesAbortController?.abort();
+      readingChallengesAbortController = null;
+    }
     readingChallengesLoading = true;
     const generation = readingChallengesGeneration;
     const controller = new AbortController();
@@ -10966,6 +10971,7 @@
     if (customListsLoaded || customListsPanelOpen) {
       await loadCustomLists(true);
     }
+    await hydrateReadingChallengesIfNeeded(true);
     if (activeView === "discover" && hasActiveDiscoverFilter) {
       reloadFilteredDiscover();
     }
@@ -11727,19 +11733,25 @@
 
   $effect(() => {
     const nextChallenges = data.readingChallenges;
+    const nextShortlist = data.challengeShortlistBooks;
+    const loadedFromServer = Boolean(data.readingChallengesLoaded);
+    const alreadyHydrated = untrack(() => readingChallengesHydrated);
     if (previousDataReadingChallenges !== nextChallenges && Array.isArray(nextChallenges)) {
       previousDataReadingChallenges = nextChallenges;
-      workspaceReadingChallenges = nextChallenges;
+      if (loadedFromServer || !alreadyHydrated) {
+        workspaceReadingChallenges = nextChallenges;
+      }
     }
-    const nextShortlist = data.challengeShortlistBooks;
     if (
       previousDataChallengeShortlistBooks !== nextShortlist &&
       Array.isArray(nextShortlist)
     ) {
       previousDataChallengeShortlistBooks = nextShortlist;
-      workspaceChallengeShortlistBooks = nextShortlist;
+      if (loadedFromServer || !alreadyHydrated) {
+        workspaceChallengeShortlistBooks = nextShortlist;
+      }
     }
-    if (data.readingChallengesLoaded) {
+    if (loadedFromServer) {
       readingChallengesHydrated = true;
     }
   });
