@@ -1996,6 +1996,14 @@ def _scrub_account_rows_in_connection(
                 (profile_id,),
             ).rowcount,
         )
+    if profile_id and "feed_tokens" in resolved_tables:
+        changed += max(
+            0,
+            con.execute(
+                "DELETE FROM feed_tokens WHERE profile_id=?",
+                (profile_id,),
+            ).rowcount,
+        )
     if profile_id and "profiles" in resolved_tables:
         if profile_id != "legacy":
             has_other_account = (
@@ -2497,6 +2505,16 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
             elif live_hold is True:
                 hold_to_keep = staged_hold or now_iso
             con.execute("UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,?)", (now_iso,))
+            if (
+                con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='feed_tokens'"
+                ).fetchone()
+                is not None
+            ):
+                con.execute(
+                    "UPDATE feed_tokens SET revoked_at=COALESCE(revoked_at,?)",
+                    (now_iso,),
+                )
             con.execute("DELETE FROM auth_transactions")
             con.execute("DELETE FROM login_attempts")
             con.execute(
@@ -2599,7 +2617,12 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
                 )
         _replace_auth_registry(staged, live, on_replace=mark_replaced)
         _record_auth_backup_state(restore_at=datetime.now(UTC).isoformat(timespec="seconds"))
-        return {"restored": True, "sessions_revoked": True, "api_tokens_revoked": True}
+        return {
+            "restored": True,
+            "sessions_revoked": True,
+            "api_tokens_revoked": True,
+            "feed_tokens_revoked": True,
+        }
     except Exception as exc:
         if replaced and safety_backup:
             safety_path = directory / f"{safety_backup['id']}.sqlite3"

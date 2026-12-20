@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ENGINE_UNAVAILABLE_MESSAGE } from "../../lib/server/engine.js";
 import { GET, HEAD } from "./[...path]/+server.js";
 
 function feedEvent(
@@ -112,5 +113,42 @@ describe("/feeds/[...path] proxy", () => {
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(response.headers.get("referrer-policy")).toBe("no-referrer");
     expect(await response.json()).toEqual({ detail: "A valid feed token is required" });
+  });
+
+  it("preserves 503 feed token busy responses with Retry-After while failing closed on raw 503 errors", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ detail: "Feed token verification is busy. Try again shortly." }),
+          {
+            status: 503,
+            headers: {
+              "content-type": "application/json",
+              "retry-after": "1",
+            },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "sqlite3.OperationalError: database is locked" }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+
+    const busyResponse = await GET(feedEvent("bkf_sample/discover.atom") as never);
+    expect(busyResponse.status).toBe(503);
+    expect(busyResponse.headers.get("retry-after")).toBe("1");
+    expect(busyResponse.headers.get("cache-control")).toBe("private, no-store");
+    expect(busyResponse.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(await busyResponse.json()).toEqual({
+      detail: "Feed token verification is busy. Try again shortly.",
+    });
+
+    const rawErrorResponse = await GET(feedEvent("bkf_sample/discover.atom") as never);
+    expect(rawErrorResponse.status).toBe(503);
+    expect(await rawErrorResponse.json()).toEqual({
+      detail: ENGINE_UNAVAILABLE_MESSAGE,
+    });
   });
 });

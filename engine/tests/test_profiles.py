@@ -3474,12 +3474,26 @@ def test_identity_registry_restore_revokes_restored_sessions_and_tokens(identity
     token_before_backup = profiles.create_profile_api_token(
         reader["profile_id"], "Before backup"
     )["token"]
+    feed_token_before_backup = profiles.create_profile_feed_token(
+        reader["profile_id"], "Feed before backup"
+    )
+    feed_token_revoked_after_backup = profiles.create_profile_feed_token(
+        reader["profile_id"], "Feed revoked after backup"
+    )
+    assert profiles.authenticate_feed_token(feed_token_before_backup["token"]) is not None
+    assert profiles.has_cached_feed_token(feed_token_before_backup["token"]) is True
     session_before_backup, _ = profiles.create_session(reader["id"])
     snapshot = backups.create_auth_backup()
 
+    profiles.revoke_profile_feed_token(
+        reader["profile_id"], feed_token_revoked_after_backup["id"]
+    )
     later_reader = profiles.create_account("later-reader", "later-reader-password-long")
     token_after_backup = profiles.create_profile_api_token(
         later_reader["profile_id"], "After backup"
+    )["token"]
+    feed_token_after_backup = profiles.create_profile_feed_token(
+        later_reader["profile_id"], "Feed after backup"
     )["token"]
     session_after_backup, _ = profiles.create_session(later_reader["id"])
 
@@ -3489,11 +3503,19 @@ def test_identity_registry_restore_revokes_restored_sessions_and_tokens(identity
         "restored": True,
         "sessions_revoked": True,
         "api_tokens_revoked": True,
+        "feed_tokens_revoked": True,
     }
     assert profiles.resolve_session(session_before_backup) is None
     assert profiles.resolve_session(session_after_backup) is None
     assert profiles.authenticate_api_token(token_before_backup) is None
     assert profiles.authenticate_api_token(token_after_backup) is None
+    assert profiles.has_cached_feed_token(feed_token_before_backup["token"]) is False
+    assert profiles.authenticate_feed_token(feed_token_before_backup["token"]) is None
+    assert (
+        profiles.authenticate_feed_token(feed_token_revoked_after_backup["token"])
+        is None
+    )
+    assert profiles.authenticate_feed_token(feed_token_after_backup) is None
     assert profiles.account_by_id(later_reader["id"]) is None
     safety_snapshots = [
         item for item in backups.identity_backup_status()["backups"]
@@ -3530,6 +3552,9 @@ def test_auth_admin_cli_lists_snapshots_requires_confirm_and_restores_registry(
     admin = profiles.create_first_admin("cli-owner", OWNER_PASSWORD)
     reader = profiles.create_account("cli-reader", f"reader-{uuid.uuid4().hex}")
     token_before = profiles.create_profile_api_token(reader["profile_id"], "Before CLI restore")["token"]
+    feed_token_before = profiles.create_profile_feed_token(
+        reader["profile_id"], "Feed before CLI restore"
+    )["token"]
     session_before, _ = profiles.create_session(reader["id"])
     snapshot = backups.create_auth_backup()
 
@@ -3548,6 +3573,9 @@ def test_auth_admin_cli_lists_snapshots_requires_confirm_and_restores_registry(
 
     later_reader = profiles.create_account("cli-later", f"later-{uuid.uuid4().hex}")
     token_after = profiles.create_profile_api_token(later_reader["profile_id"], "After CLI snapshot")["token"]
+    feed_token_after = profiles.create_profile_feed_token(
+        later_reader["profile_id"], "Feed after CLI snapshot"
+    )["token"]
     session_after, _ = profiles.create_session(later_reader["id"])
 
     # 2. `restore` without `--confirm` exits non-zero and leaves live state untouched.
@@ -3558,12 +3586,13 @@ def test_auth_admin_cli_lists_snapshots_requires_confirm_and_restores_registry(
     assert profiles.account_by_id(later_reader["id"]) is not None
     assert profiles.resolve_session(session_before) is not None
     assert profiles.authenticate_api_token(token_before) is not None
+    assert profiles.authenticate_feed_token(feed_token_before) is not None
 
-    # 3. `restore --confirm` restores the snapshot and revokes sessions and API tokens.
+    # 3. `restore --confirm` restores the snapshot and revokes sessions, API tokens, and feed tokens.
     auth_admin.main(["restore", snapshot["id"], "--confirm"])
     assert (
         capsys.readouterr().out.strip()
-        == "Identity registry restored. All sessions and API tokens were revoked."
+        == "Identity registry restored. All sessions, API tokens, and feed tokens were revoked."
     )
     assert profiles.account_by_id(admin["id"]) is not None
     assert profiles.account_by_id(reader["id"]) is not None
@@ -3572,6 +3601,8 @@ def test_auth_admin_cli_lists_snapshots_requires_confirm_and_restores_registry(
     assert profiles.resolve_session(session_after) is None
     assert profiles.authenticate_api_token(token_before) is None
     assert profiles.authenticate_api_token(token_after) is None
+    assert profiles.authenticate_feed_token(feed_token_before) is None
+    assert profiles.authenticate_feed_token(feed_token_after) is None
 
     # 4. Module CLI entrypoint (`python -m afterword_engine.auth_admin`) works end-to-end
     #    against isolated temporary AFTERWORD_DB and AFTERWORD_BACKUP_DIR paths.

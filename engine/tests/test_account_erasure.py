@@ -3519,3 +3519,61 @@ def test_delete_account_tolerates_host_mount_chmod_errors(
         assert profiles.authenticate_api_token(token) is None
     finally:
         file_permissions.clear_chmod_warning_cache()
+
+
+def test_scrub_account_from_auth_backups_deletes_legacy_feed_tokens_and_tolerates_missing_table(
+    identity_store, monkeypatch
+):
+    monkeypatch.setattr(settings, "backup_retention_count", 5)
+    assert identity_store["profile_id"] == "legacy"
+
+    api_token = profiles.create_profile_api_token("legacy", "Legacy API token")
+    feed_token = profiles.create_profile_feed_token("legacy", "Legacy Feed token")
+
+    modern_snap = backups.create_auth_backup(prune=False)
+    pre_feed_snap = backups.create_auth_backup(prune=False)
+    modern_path = backups.auth_backup_directory() / f"{modern_snap['id']}.sqlite3"
+    pre_feed_path = backups.auth_backup_directory() / f"{pre_feed_snap['id']}.sqlite3"
+
+    with sqlite3.connect(pre_feed_path) as con:
+        con.execute("DROP TABLE feed_tokens")
+        con.commit()
+
+    scrubbed = backups.scrub_account_from_auth_backups(
+        identity_store["id"],
+        "legacy",
+        "owner",
+    )
+    assert scrubbed == 2
+
+    with sqlite3.connect(modern_path) as con:
+        assert con.execute(
+            "SELECT status, display_name FROM profiles WHERE id='legacy'"
+        ).fetchone() == ("disabled", "My profile")
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM api_tokens WHERE profile_id='legacy'"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM feed_tokens WHERE profile_id='legacy'"
+            ).fetchone()[0]
+            == 0
+        )
+    modern_bytes = modern_path.read_bytes()
+    assert api_token["token_prefix"].encode("utf-8") not in modern_bytes
+    assert feed_token["token_prefix"].encode("utf-8") not in modern_bytes
+
+    with sqlite3.connect(pre_feed_path) as con:
+        assert con.execute(
+            "SELECT status, display_name FROM profiles WHERE id='legacy'"
+        ).fetchone() == ("disabled", "My profile")
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM api_tokens WHERE profile_id='legacy'"
+            ).fetchone()[0]
+            == 0
+        )
+
