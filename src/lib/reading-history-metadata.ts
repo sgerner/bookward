@@ -248,6 +248,8 @@ export function matchesReadingHistorySearch(
     isbn?: string | null;
     source: string;
     tags?: readonly string[] | null;
+    shelf_location?: string | null;
+    acquisition_source?: string | null;
   },
   rawQuery: string,
 ): boolean {
@@ -265,7 +267,7 @@ export function matchesReadingHistorySearch(
     : "";
   const tagsText = (item.tags ?? []).join(" ");
   const haystack = normalizeTextKey(
-    `${item.title} ${contributors} ${item.additional_authors ?? ""} ${item.narrator ?? ""} ${item.translator ?? ""} ${item.source} ${sourceLabel} ${sourceProvider} ${item.isbn ?? ""} ${tagsText}`,
+    `${item.title} ${contributors} ${item.additional_authors ?? ""} ${item.narrator ?? ""} ${item.translator ?? ""} ${item.source} ${sourceLabel} ${sourceProvider} ${item.isbn ?? ""} ${tagsText} ${item.shelf_location ?? ""} ${item.acquisition_source ?? ""}`,
   );
   if (haystack.includes(normalizedQuery)) {
     return true;

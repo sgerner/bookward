@@ -52,6 +52,10 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       book_format: "print",
       narrator: null,
       translator: null,
+      shelf_location: null,
+      acquisition_source: null,
+      acquired_at: null,
+      purchase_price: null,
       status: "saved",
       job_id: null,
     });
@@ -90,9 +94,96 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       book_format: null,
       narrator: "Moira Quirk",
       translator: "Ken Liu",
+      shelf_location: null,
+      acquisition_source: null,
+      acquired_at: null,
+      purchase_price: null,
       status: "saved",
       job_id: null,
     });
+  });
+
+  it("forwards shelf_location and acquisition metadata updates and clears blanks to null", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 14,
+      owned: true,
+      book_format: "print",
+      shelf_location: "Living Room – Shelf B",
+      acquisition_source: "Powell's",
+      acquired_at: "2025-11",
+      purchase_price: "$18.50",
+      status: "saved",
+      job_id: null,
+    });
+
+    const response = await PUT(
+      makeEvent("14", {
+        shelf_location: "  Living Room – Shelf B  ",
+        acquisition_source: " Powell's ",
+        acquired_at: "2025-11",
+        purchase_price: " $18.50 ",
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngine).toHaveBeenCalledWith(
+      "/api/recommendations/14/metadata",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          shelf_location: "Living Room – Shelf B",
+          acquisition_source: "Powell's",
+          acquired_at: "2025-11",
+          purchase_price: "$18.50",
+        }),
+      },
+    );
+    expect(await response.json()).toEqual({
+      id: 14,
+      owned: true,
+      book_format: "print",
+      narrator: null,
+      translator: null,
+      shelf_location: "Living Room – Shelf B",
+      acquisition_source: "Powell's",
+      acquired_at: "2025-11",
+      purchase_price: "$18.50",
+      status: "saved",
+      job_id: null,
+    });
+
+    mockedEngine.mockResolvedValueOnce({
+      id: 14,
+      owned: true,
+      book_format: "print",
+      shelf_location: null,
+      acquisition_source: null,
+      acquired_at: null,
+      purchase_price: null,
+      status: "saved",
+      job_id: null,
+    });
+    const clearResp = await PUT(
+      makeEvent("14", {
+        shelf_location: "   ",
+        acquisition_source: null,
+        acquired_at: "",
+        purchase_price: null,
+      }),
+    );
+    expect(clearResp.status).toBe(200);
+    expect(mockedEngine).toHaveBeenLastCalledWith(
+      "/api/recommendations/14/metadata",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          shelf_location: null,
+          acquisition_source: null,
+          acquired_at: null,
+          purchase_price: null,
+        }),
+      },
+    );
   });
 
   it("rejects invalid candidate IDs and invalid payloads with HTTP 400", async () => {
@@ -109,6 +200,21 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
     expect((await PUT(makeEvent("14", { book_format: "scroll" }))).status).toBe(
       400,
     );
+    expect(
+      (await PUT(makeEvent("14", { shelf_location: "x".repeat(121) }))).status,
+    ).toBe(400);
+    expect(
+      (await PUT(makeEvent("14", { acquisition_source: 42 }))).status,
+    ).toBe(400);
+    expect(
+      (await PUT(makeEvent("14", { acquired_at: "2025-02-30" }))).status,
+    ).toBe(400);
+    expect(
+      (await PUT(makeEvent("14", { acquired_at: "Nov 2025" }))).status,
+    ).toBe(400);
+    expect(
+      (await PUT(makeEvent("14", { purchase_price: "$".repeat(41) }))).status,
+    ).toBe(400);
     expect((await PUT(makeEvent("14", { narrator: 123 }))).status).toBe(400);
     expect((await PUT(makeEvent("14", { translator: true }))).status).toBe(400);
     expect(mockedEngine).not.toHaveBeenCalled();

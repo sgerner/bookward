@@ -74,4 +74,66 @@ describe("PUT /api/reading-history/[id] proxy tags", () => {
 
     expect(mockedEngine).not.toHaveBeenCalled();
   });
+
+  it("forwards shelf_location and acquisition metadata updates with job_id null", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 7,
+      title: "Dune",
+      author: "Frank Herbert",
+      rating: 5,
+      read_at: "2026-01-02",
+      source: "manual",
+      created_at: "2026-01-02T00:00:00Z",
+      shelf_location: "Study – Top Shelf",
+      acquisition_source: "Bookshop.org",
+      acquired_at: "2025-12-01",
+      purchase_price: "€14.99",
+      job_id: null,
+    });
+
+    const response = await PUT(
+      makeEvent("7", {
+        shelf_location: "  Study – Top Shelf ",
+        acquisition_source: " Bookshop.org ",
+        acquired_at: "2025-12-01",
+        purchase_price: " €14.99 ",
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngine).toHaveBeenCalledWith("/api/reading-history/7", {
+      method: "PUT",
+      body: JSON.stringify({
+        shelf_location: "Study – Top Shelf",
+        acquisition_source: "Bookshop.org",
+        acquired_at: "2025-12-01",
+        purchase_price: "€14.99",
+      }),
+    });
+    const body = await response.json();
+    expect(body.job_id).toBeNull();
+    expect(body.item.shelf_location).toBe("Study – Top Shelf");
+    expect(body.item.acquisition_source).toBe("Bookshop.org");
+    expect(body.item.acquired_at).toBe("2025-12-01");
+    expect(body.item.purchase_price).toBe("€14.99");
+  });
+
+  it("rejects invalid shelf and acquisition metadata payloads with HTTP 400", async () => {
+    mockedEngine.mockReset();
+
+    expect(
+      (await PUT(makeEvent("7", { shelf_location: "a".repeat(121) }))).status,
+    ).toBe(400);
+    expect(
+      (await PUT(makeEvent("7", { acquisition_source: "b".repeat(121) })))
+        .status,
+    ).toBe(400);
+    expect(
+      (await PUT(makeEvent("7", { acquired_at: "2025-13-01" }))).status,
+    ).toBe(400);
+    expect(
+      (await PUT(makeEvent("7", { purchase_price: "9".repeat(41) }))).status,
+    ).toBe(400);
+    expect(mockedEngine).not.toHaveBeenCalled();
+  });
 });

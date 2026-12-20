@@ -30,6 +30,8 @@ import { GET } from "./recommendations/+server";
 afterEach(() => vi.clearAllMocks());
 
 const PAGE_BOOK_KEYS = [
+  "acquired_at",
+  "acquisition_source",
   "active_loan",
   "author",
   "book_format",
@@ -49,6 +51,7 @@ const PAGE_BOOK_KEYS = [
   "page_count",
   "published_kind",
   "published_on",
+  "purchase_price",
   "quality_status",
   "reason",
   "recommendation_run_id",
@@ -58,6 +61,7 @@ const PAGE_BOOK_KEYS = [
   "series_label",
   "series_name",
   "series_volume",
+  "shelf_location",
   "source_enabled",
   "source_id",
   "source_name",
@@ -164,6 +168,10 @@ describe("recommendations endpoint", () => {
           book_format: null,
           narrator: null,
           translator: null,
+          shelf_location: null,
+          acquisition_source: null,
+          acquired_at: null,
+          purchase_price: null,
           active_loan: null,
         },
       ],
@@ -243,6 +251,10 @@ describe("recommendations endpoint", () => {
       book_format: null,
       narrator: null,
       translator: null,
+      shelf_location: null,
+      acquisition_source: null,
+      acquired_at: null,
+      purchase_price: null,
       active_loan: null,
     });
   });

@@ -409,6 +409,10 @@ export type ReadingHistoryItem = {
   book_format?: BookFormat | null;
   narrator?: string | null;
   translator?: string | null;
+  shelf_location?: string | null;
+  acquisition_source?: string | null;
+  acquired_at?: string | null;
+  purchase_price?: string | null;
   active_loan?: BookLoan | null;
   content_warnings?: string | null;
   page_count: number | null;

@@ -356,6 +356,10 @@ export function markCachedReadingHistoryMetadata(
     book_format?: BookFormat | null;
     narrator?: string | null;
     translator?: string | null;
+    shelf_location?: string | null;
+    acquisition_source?: string | null;
+    acquired_at?: string | null;
+    purchase_price?: string | null;
     active_loan?: BookLoan | null;
     content_warnings?: string | null;
   },
@@ -378,6 +382,22 @@ export function markCachedReadingHistoryMetadata(
       patch.translator !== undefined
         ? patch.translator
         : (item.translator ?? null);
+    const nextShelfLocation =
+      patch.shelf_location !== undefined
+        ? patch.shelf_location
+        : (item.shelf_location ?? null);
+    const nextAcquisitionSource =
+      patch.acquisition_source !== undefined
+        ? patch.acquisition_source
+        : (item.acquisition_source ?? null);
+    const nextAcquiredAt =
+      patch.acquired_at !== undefined
+        ? patch.acquired_at
+        : (item.acquired_at ?? null);
+    const nextPurchasePrice =
+      patch.purchase_price !== undefined
+        ? patch.purchase_price
+        : (item.purchase_price ?? null);
     const nextActiveLoan =
       patch.active_loan !== undefined
         ? patch.active_loan
@@ -391,6 +411,10 @@ export function markCachedReadingHistoryMetadata(
       (item.book_format ?? null) === nextFormat &&
       (item.narrator ?? null) === nextNarrator &&
       (item.translator ?? null) === nextTranslator &&
+      (item.shelf_location ?? null) === nextShelfLocation &&
+      (item.acquisition_source ?? null) === nextAcquisitionSource &&
+      (item.acquired_at ?? null) === nextAcquiredAt &&
+      (item.purchase_price ?? null) === nextPurchasePrice &&
       (item.active_loan ?? null) === nextActiveLoan &&
       (item.content_warnings ?? null) === nextContentWarnings
     ) {
@@ -405,6 +429,10 @@ export function markCachedReadingHistoryMetadata(
       book_format: nextFormat,
       narrator: nextNarrator,
       translator: nextTranslator,
+      shelf_location: nextShelfLocation,
+      acquisition_source: nextAcquisitionSource,
+      acquired_at: nextAcquiredAt,
+      purchase_price: nextPurchasePrice,
       active_loan: nextActiveLoan,
       content_warnings: nextContentWarnings,
     };

@@ -200,6 +200,7 @@
     onHistoryItemRated,
     onRequestRemoveRead,
     onPersonalTagsMutated,
+    onOpenFindDuplicates,
     beginScoreMutation,
     onScoreJobQueued,
     catalogAuditJobRunning = false,
@@ -258,6 +259,7 @@
         | { kind: "rename"; result: TagRenameResult }
         | { kind: "delete"; result: TagDeleteResult },
     ) => void;
+    onOpenFindDuplicates?: () => void;
     beginScoreMutation?: (actionKey: string) => {
       seq: number;
       finish: () => void;
@@ -2897,7 +2899,7 @@
           </p>
         </div>
       </div>
-      <div class="flex flex-wrap items-center gap-2.5 sm:shrink-0">
+      <div class="flex flex-wrap items-center gap-2.5 min-w-0 max-w-full">
         <button
           class="btn btn-reflow min-h-11 preset-filled-primary-500"
           type="button"
@@ -2938,6 +2940,16 @@
             <Download size={16} /> Upcoming releases (.ics)
           {/if}
         </button>
+        {#if onOpenFindDuplicates}
+          <button
+            class="btn btn-reflow min-h-11 border border-surface-300-700 preset-tonal-surface"
+            type="button"
+            data-settings-find-duplicates
+            onclick={() => onOpenFindDuplicates()}
+          >
+            Find duplicate books
+          </button>
+        {/if}
       </div>
     </div>
     {#if libraryExportError}

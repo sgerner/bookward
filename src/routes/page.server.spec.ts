@@ -187,6 +187,8 @@ describe("page actions", () => {
 
   it("loads recommendations without creating or forwarding a device cookie", async () => {
     const pageBookKeys = [
+      "acquired_at",
+      "acquisition_source",
       "active_loan",
       "author",
       "book_format",
@@ -208,6 +210,7 @@ describe("page actions", () => {
       "page_count",
       "published_kind",
       "published_on",
+      "purchase_price",
       "quality_status",
       "reason",
       "recommendation_run_id",
@@ -217,6 +220,7 @@ describe("page actions", () => {
       "series_label",
       "series_name",
       "series_volume",
+      "shelf_location",
       "source_enabled",
       "source_id",
       "source_name",
@@ -357,6 +361,10 @@ describe("page actions", () => {
         book_format: null,
         narrator: null,
         translator: null,
+        shelf_location: null,
+        acquisition_source: null,
+        acquired_at: null,
+        purchase_price: null,
         active_loan: null,
       },
     ]);
@@ -401,6 +409,10 @@ describe("page actions", () => {
         book_format: null,
         narrator: null,
         translator: null,
+        shelf_location: null,
+        acquisition_source: null,
+        acquired_at: null,
+        purchase_price: null,
         active_loan: null,
       },
     ]);

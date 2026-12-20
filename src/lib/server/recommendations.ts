@@ -1,6 +1,12 @@
 import { normalizeBookFormat, type BookFormat } from "#lib/book-format.js";
 import { normalizeContributorCredit } from "#lib/reading-history-metadata.js";
 import {
+  normalizeAcquiredAt,
+  normalizeAcquisitionSource,
+  normalizePurchasePrice,
+  normalizeShelfLocation,
+} from "#lib/shelf-acquisition.js";
+import {
   normalizeDnfAffectsTaste,
   normalizeDnfReason,
   type DnfReason,
@@ -49,6 +55,10 @@ export type Recommendation = {
   book_format?: BookFormat | null;
   narrator?: string | null;
   translator?: string | null;
+  shelf_location?: string | null;
+  acquisition_source?: string | null;
+  acquired_at?: string | null;
+  purchase_price?: string | null;
   active_loan?: BookLoan | null;
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
@@ -95,6 +105,10 @@ export type PageBook = {
   book_format: BookFormat | null;
   narrator: string | null;
   translator: string | null;
+  shelf_location: string | null;
+  acquisition_source: string | null;
+  acquired_at: string | null;
+  purchase_price: string | null;
   active_loan: BookLoan | null;
   saved_at?: string | null;
   shortlist_position?: number | null;
@@ -544,6 +558,10 @@ export function toPageBook(book: Recommendation): PageBook {
     book_format: normalizeBookFormat(book.book_format),
     narrator: normalizeContributorCredit(book.narrator),
     translator: normalizeContributorCredit(book.translator),
+    shelf_location: normalizeShelfLocation(book.shelf_location),
+    acquisition_source: normalizeAcquisitionSource(book.acquisition_source),
+    acquired_at: normalizeAcquiredAt(book.acquired_at),
+    purchase_price: normalizePurchasePrice(book.purchase_price),
     active_loan: normalizeBookLoan(book.active_loan),
     ...(book.shortlist_position !== undefined
       ? { shortlist_position: normalizeShortlistPosition(book.shortlist_position) }

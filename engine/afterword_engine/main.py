@@ -107,6 +107,22 @@ from .book_loans import (
     today_utc_iso_date,
     upsert_active_loan,
 )
+from .reading_history_duplicates import (
+    DuplicateMergeError,
+    dismiss_duplicate_pairs,
+    merge_reading_history_entries,
+    scan_reading_history_duplicates,
+)
+from .shelf_acquisition import (
+    normalize_acquired_at,
+    normalize_acquisition_source,
+    normalize_purchase_price,
+    normalize_shelf_location,
+    validate_acquired_at_input,
+    validate_acquisition_source_input,
+    validate_purchase_price_input,
+    validate_shelf_location_input,
+)
 from .database import (
     DEFAULT_DIGEST_APP_URLS,
     DEFAULT_SOURCE_URLS,
@@ -122,6 +138,7 @@ from .database import (
     is_profile_tombstoned,
     llm_rerank_settings,
     load_private_settings as _load_private_settings,
+    MAX_CONTRIBUTOR_CREDIT_LENGTH,
     normalize_contributor_credit,
     private_setting,
     private_settings,
@@ -4612,6 +4629,34 @@ def _validate_book_format_query(value: str | None) -> str | None:
     return cleaned
 
 
+def _validate_shelf_location_http(value: Any) -> str | None:
+    try:
+        return validate_shelf_location_input(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _validate_acquisition_source_http(value: Any) -> str | None:
+    try:
+        return validate_acquisition_source_input(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _validate_acquired_at_http(value: Any) -> str | None:
+    try:
+        return validate_acquired_at_input(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _validate_purchase_price_http(value: Any) -> str | None:
+    try:
+        return validate_purchase_price_input(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 def _validate_contributor_credit_input(value: Any, field_name: str) -> str | None:
     if value is None:
         return None
@@ -4628,6 +4673,10 @@ class CandidateMetadataIn(BaseModel):
     book_format: str | None = None
     narrator: str | None = None
     translator: str | None = None
+    shelf_location: str | None = None
+    acquisition_source: str | None = None
+    acquired_at: str | None = None
+    purchase_price: str | None = None
 
     @field_validator("owned", mode="before")
     @classmethod
@@ -4651,11 +4700,44 @@ class CandidateMetadataIn(BaseModel):
     def validate_translator(cls, value: Any) -> str | None:
         return _validate_contributor_credit_input(value, "translator")
 
+    @field_validator("shelf_location", mode="before")
+    @classmethod
+    def validate_shelf_location(cls, value: Any) -> str | None:
+        return _validate_shelf_location_http(value)
+
+    @field_validator("acquisition_source", mode="before")
+    @classmethod
+    def validate_acquisition_source(cls, value: Any) -> str | None:
+        return _validate_acquisition_source_http(value)
+
+    @field_validator("acquired_at", mode="before")
+    @classmethod
+    def validate_acquired_at(cls, value: Any) -> str | None:
+        return _validate_acquired_at_http(value)
+
+    @field_validator("purchase_price", mode="before")
+    @classmethod
+    def validate_purchase_price(cls, value: Any) -> str | None:
+        return _validate_purchase_price_http(value)
+
     @model_validator(mode="after")
     def require_metadata_field(self) -> "CandidateMetadataIn":
-        if not ({"owned", "book_format", "narrator", "translator"} & self.model_fields_set):
+        if not (
+            {
+                "owned",
+                "book_format",
+                "narrator",
+                "translator",
+                "shelf_location",
+                "acquisition_source",
+                "acquired_at",
+                "purchase_price",
+            }
+            & self.model_fields_set
+        ):
             raise HTTPException(
-                400, "Provide owned, book_format, narrator, or translator to update"
+                400,
+                "Provide owned, book_format, narrator, translator, shelf_location, acquisition_source, acquired_at, or purchase_price to update",
             )
         return self
 
@@ -4976,6 +5058,10 @@ class ReadingHistoryRatingIn(BaseModel):
     narrator: str | None = None
     translator: str | None = None
     content_warnings: str | None = None
+    shelf_location: str | None = None
+    acquisition_source: str | None = None
+    acquired_at: str | None = None
+    purchase_price: str | None = None
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -5040,6 +5126,26 @@ class ReadingHistoryRatingIn(BaseModel):
     def validate_translator(cls, value: Any) -> str | None:
         return _validate_contributor_credit_input(value, "translator")
 
+    @field_validator("shelf_location", mode="before")
+    @classmethod
+    def validate_shelf_location(cls, value: Any) -> str | None:
+        return _validate_shelf_location_http(value)
+
+    @field_validator("acquisition_source", mode="before")
+    @classmethod
+    def validate_acquisition_source(cls, value: Any) -> str | None:
+        return _validate_acquisition_source_http(value)
+
+    @field_validator("acquired_at", mode="before")
+    @classmethod
+    def validate_acquired_at(cls, value: Any) -> str | None:
+        return _validate_acquired_at_http(value)
+
+    @field_validator("purchase_price", mode="before")
+    @classmethod
+    def validate_purchase_price(cls, value: Any) -> str | None:
+        return _validate_purchase_price_http(value)
+
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadingHistoryRatingIn":
         if not (
@@ -5054,11 +5160,15 @@ class ReadingHistoryRatingIn(BaseModel):
                 "narrator",
                 "translator",
                 "content_warnings",
+                "shelf_location",
+                "acquisition_source",
+                "acquired_at",
+                "purchase_price",
             }
             & self.model_fields_set
         ):
             raise ValueError(
-                "Provide rating, read_at, review, exclude_from_recommendations, tags, owned, book_format, narrator, translator, or content_warnings to update"
+                "Provide rating, read_at, review, exclude_from_recommendations, tags, owned, book_format, narrator, translator, content_warnings, shelf_location, acquisition_source, acquired_at, or purchase_price to update"
             )
         return self
 
@@ -5351,6 +5461,74 @@ class BulkReadingHistoryEditIn(BaseModel):
                 "Provide add_tags, remove_tags, or exclude_from_recommendations to update.",
             )
         return self
+
+
+class DuplicateDismissIn(BaseModel):
+    read_ids: list[int] = Field(min_length=2, max_length=50)
+
+    @field_validator("read_ids", mode="before")
+    @classmethod
+    def validate_read_ids(cls, value: Any) -> list[int]:
+        return _validate_positive_id_list(value, "Read IDs")
+
+
+class ReadingHistoryMergeIn(BaseModel):
+    keeper_id: int = Field(gt=0)
+    absorbed_ids: list[int] = Field(min_length=1, max_length=50)
+    title: str | None = Field(default=None, max_length=500)
+    author: str | None = Field(default=None, max_length=500)
+    rating: float | None = None
+    review: str | None = None
+    page_count: int | None = Field(default=None, ge=1, le=50000)
+    isbn: str | None = Field(default=None, max_length=64)
+    book_format: str | None = None
+    owned: bool | None = None
+    exclude_from_recommendations: bool | None = None
+    content_warnings: str | None = None
+    narrator: str | None = None
+    translator: str | None = None
+
+    @field_validator("absorbed_ids", mode="before")
+    @classmethod
+    def validate_absorbed_ids(cls, value: Any) -> list[int]:
+        return _validate_positive_id_list(value, "Absorbed read IDs")
+
+    @field_validator("rating", mode="before")
+    @classmethod
+    def validate_rating(cls, value: Any) -> int | float | None:
+        if value is None:
+            return None
+        return _validate_quarter_star_rating(value)
+
+    @field_validator("review", mode="before")
+    @classmethod
+    def validate_review(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return _validate_read_review(value)
+
+    @field_validator("book_format", mode="before")
+    @classmethod
+    def validate_book_format(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return _validate_book_format_input(value)
+
+    @field_validator("content_warnings", mode="before")
+    @classmethod
+    def validate_content_warnings(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return _validate_content_warnings_note(value)
+
+    @field_validator("narrator", "translator", mode="before")
+    @classmethod
+    def validate_merge_credit(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or len(" ".join(value.split())) > MAX_CONTRIBUTOR_CREDIT_LENGTH:
+            raise HTTPException(400, f"Contributor credits must be text up to {MAX_CONTRIBUTOR_CREDIT_LENGTH} characters.")
+        return normalize_contributor_credit(value)
 
 
 ApiTokenScope = Literal["read", "read_write"]
@@ -6010,6 +6188,16 @@ def _format_recommendation_item(
     formatted["book_format"] = normalize_book_format(formatted.get("book_format"))
     formatted["narrator"] = normalize_contributor_credit(formatted.get("narrator"))
     formatted["translator"] = normalize_contributor_credit(formatted.get("translator"))
+    formatted["shelf_location"] = normalize_shelf_location(
+        formatted.get("shelf_location")
+    )
+    formatted["acquisition_source"] = normalize_acquisition_source(
+        formatted.get("acquisition_source")
+    )
+    formatted["acquired_at"] = normalize_acquired_at(formatted.get("acquired_at"))
+    formatted["purchase_price"] = normalize_purchase_price(
+        formatted.get("purchase_price")
+    )
     formatted["dnf_reason"] = (
         normalize_dnf_reason(formatted.get("dnf_reason"))
         if formatted.get("status") == "dnf"
@@ -9346,6 +9534,7 @@ def reading_history():
                     "r.additional_authors,r.review,"
                     "r.exclude_from_recommendations,r.tags,r.page_count,"
                     "r.owned,r.book_format,r.narrator,r.translator,r.content_warnings,"
+                    "r.shelf_location,r.acquisition_source,r.acquired_at,r.purchase_price,"
                     "m.read_id AS rm_read_id,"
                     "m.verified_work_id AS rm_verified_work_id,"
                     "m.identity_provider AS rm_identity_provider,"
@@ -9365,7 +9554,8 @@ def reading_history():
                 for item in connection.execute(
                     "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
                     "openlibrary_work_id,additional_authors,review,"
-                    "exclude_from_recommendations,tags,page_count,owned,book_format,narrator,translator,content_warnings FROM reads "
+                    "exclude_from_recommendations,tags,page_count,owned,book_format,narrator,translator,content_warnings,"
+                    "shelf_location,acquisition_source,acquired_at,purchase_price FROM reads "
                     f"ORDER BY {READS_RECENT_ORDER_SQL}"
                 ).fetchall()
             ]
@@ -9515,6 +9705,16 @@ def reading_history():
                     "book_format": normalize_book_format(raw.get("book_format")),
                     "narrator": normalize_contributor_credit(raw.get("narrator")),
                     "translator": normalize_contributor_credit(raw.get("translator")),
+                    "shelf_location": normalize_shelf_location(
+                        raw.get("shelf_location")
+                    ),
+                    "acquisition_source": normalize_acquisition_source(
+                        raw.get("acquisition_source")
+                    ),
+                    "acquired_at": normalize_acquired_at(raw.get("acquired_at")),
+                    "purchase_price": normalize_purchase_price(
+                        raw.get("purchase_price")
+                    ),
                     "active_loan": active_loans_by_read_id.get(read_id),
                     "content_warnings": _normalize_content_warnings_note(
                         raw.get("content_warnings")
@@ -10060,6 +10260,10 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     narrator_updated = "narrator" in payload.model_fields_set
     translator_updated = "translator" in payload.model_fields_set
     content_warnings_updated = "content_warnings" in payload.model_fields_set
+    shelf_location_updated = "shelf_location" in payload.model_fields_set
+    acquisition_source_updated = "acquisition_source" in payload.model_fields_set
+    acquired_at_updated = "acquired_at" in payload.model_fields_set
+    purchase_price_updated = "purchase_price" in payload.model_fields_set
     affects_scoring = rating_updated or read_at_updated or exclude_updated
     normalized_read_at = (
         _normalize_read_at_input(payload.read_at, payload.timezone)
@@ -10115,6 +10319,26 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             if content_warnings_updated
             else _normalize_content_warnings_note(existing["content_warnings"])
         )
+        new_shelf_location = (
+            payload.shelf_location
+            if shelf_location_updated
+            else normalize_shelf_location(existing["shelf_location"])
+        )
+        new_acquisition_source = (
+            payload.acquisition_source
+            if acquisition_source_updated
+            else normalize_acquisition_source(existing["acquisition_source"])
+        )
+        new_acquired_at = (
+            payload.acquired_at
+            if acquired_at_updated
+            else normalize_acquired_at(existing["acquired_at"])
+        )
+        new_purchase_price = (
+            payload.purchase_price
+            if purchase_price_updated
+            else normalize_purchase_price(existing["purchase_price"])
+        )
         new_source = str(existing["source"] or "manual")
         if new_source == "demo":
             new_source = "manual_history"
@@ -10123,7 +10347,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, source=?, review=?, "
             "exclude_from_recommendations=?, tags=?, owned=?, book_format=?, "
-            "narrator=?, translator=?, content_warnings=? WHERE id=?",
+            "narrator=?, translator=?, content_warnings=?, shelf_location=?, acquisition_source=?, "
+            "acquired_at=?, purchase_price=? WHERE id=?",
             (
                 new_rating,
                 new_read_at,
@@ -10136,6 +10361,10 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 new_narrator,
                 new_translator,
                 new_content_warnings,
+                new_shelf_location,
+                new_acquisition_source,
+                new_acquired_at,
+                new_purchase_price,
                 read_id,
             ),
         )
@@ -10363,6 +10592,76 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
     }
 
 
+@app.get("/api/reading-history/duplicates")
+def list_reading_history_duplicates(include_dismissed: bool = Query(default=False)):
+    """Scan Reading History for candidate duplicate clusters."""
+    with connect() as con:
+        return scan_reading_history_duplicates(
+            con,
+            include_dismissed=include_dismissed,
+        )
+
+
+@app.post("/api/reading-history/duplicates/dismiss")
+def dismiss_reading_history_duplicate_pair(payload: DuplicateDismissIn):
+    """Persist a dismissed candidate duplicate pair so it does not reappear on future scans."""
+    try:
+        with transaction() as con:
+            dismissed_pairs_count = dismiss_duplicate_pairs(con, payload.read_ids)
+    except DuplicateMergeError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    return {
+        "dismissed": True,
+        "dismissed_pairs_count": dismissed_pairs_count,
+    }
+
+
+@app.post("/api/reading-history/merge")
+def merge_reading_history(payload: ReadingHistoryMergeIn):
+    """Atomically merge one or more duplicate reads into a chosen keeper read."""
+    override_fields = (
+        "title",
+        "author",
+        "rating",
+        "review",
+        "page_count",
+        "isbn",
+        "book_format",
+        "owned",
+        "exclude_from_recommendations",
+        "content_warnings",
+        "narrator",
+        "translator",
+    )
+    overrides: dict[str, Any] = {
+        field: getattr(payload, field)
+        for field in override_fields
+        if field in payload.model_fields_set
+    }
+    try:
+        with transaction() as con:
+            result = merge_reading_history_entries(
+                con,
+                keeper_id=payload.keeper_id,
+                absorbed_ids=payload.absorbed_ids,
+                overrides=overrides,
+            )
+    except DuplicateMergeError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
+    job_id = enqueue_followup_job("score")
+    return {
+        "merged": _serialize_reading_history_read_row(
+            result["keeper_row"],
+            result["completions"],
+        ),
+        "absorbed_ids": result["absorbed_ids"],
+        "summary": result["summary"],
+        "job_id": job_id,
+    }
+
+
 def _serialize_reading_history_read_row(
     updated: dict[str, Any],
     completions: list[dict[str, Any]],
@@ -10392,6 +10691,12 @@ def _serialize_reading_history_read_row(
         "book_format": normalize_book_format(updated.get("book_format")),
         "narrator": normalize_contributor_credit(updated.get("narrator")),
         "translator": normalize_contributor_credit(updated.get("translator")),
+        "shelf_location": normalize_shelf_location(updated.get("shelf_location")),
+        "acquisition_source": normalize_acquisition_source(
+            updated.get("acquisition_source")
+        ),
+        "acquired_at": normalize_acquired_at(updated.get("acquired_at")),
+        "purchase_price": normalize_purchase_price(updated.get("purchase_price")),
         "content_warnings": _normalize_content_warnings_note(
             updated.get("content_warnings")
         ),
@@ -14728,6 +15033,12 @@ def recommendation_list(
         item["book_format"] = normalize_book_format(item.get("book_format"))
         item["narrator"] = normalize_contributor_credit(item.get("narrator"))
         item["translator"] = normalize_contributor_credit(item.get("translator"))
+        item["shelf_location"] = normalize_shelf_location(item.get("shelf_location"))
+        item["acquisition_source"] = normalize_acquisition_source(
+            item.get("acquisition_source")
+        )
+        item["acquired_at"] = normalize_acquired_at(item.get("acquired_at"))
+        item["purchase_price"] = normalize_purchase_price(item.get("purchase_price"))
         item.setdefault("active_loan", None)
         item["explanation"] = normalize_explanation_items(
             _parse_json_list(item.get("explanation")),
@@ -14949,6 +15260,16 @@ def _mark_candidate_read_in_connection(
     candidate_content_warnings = _normalize_content_warnings_note(
         candidate_dict.get("content_warnings")
     )
+    candidate_shelf_location = normalize_shelf_location(
+        candidate_dict.get("shelf_location")
+    )
+    candidate_acquisition_source = normalize_acquisition_source(
+        candidate_dict.get("acquisition_source")
+    )
+    candidate_acquired_at = normalize_acquired_at(candidate_dict.get("acquired_at"))
+    candidate_purchase_price = normalize_purchase_price(
+        candidate_dict.get("purchase_price")
+    )
     if not existing_is_real:
         target_source = "manual_history" if historical else "manual"
         target_rating = rating
@@ -14979,9 +15300,10 @@ def _mark_candidate_read_in_connection(
         )
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
-            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,tags,owned,book_format,narrator,translator,content_warnings) "
+            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,tags,owned,book_format,narrator,translator,content_warnings,"
+            "shelf_location,acquisition_source,acquired_at,purchase_price) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -14998,6 +15320,10 @@ def _mark_candidate_read_in_connection(
                 target_narrator,
                 target_translator,
                 candidate_content_warnings,
+                candidate_shelf_location,
+                candidate_acquisition_source,
+                candidate_acquired_at,
+                candidate_purchase_price,
             ),
         )
         read_row_id = int(cursor.lastrowid)
@@ -15073,8 +15399,25 @@ def _mark_candidate_read_in_connection(
             existing_content_warnings,
             candidate_content_warnings,
         )
+        target_shelf_location = (
+            normalize_shelf_location(existing.get("shelf_location"))
+            or candidate_shelf_location
+        )
+        target_acquisition_source = (
+            normalize_acquisition_source(existing.get("acquisition_source"))
+            or candidate_acquisition_source
+        )
+        target_acquired_at = (
+            normalize_acquired_at(existing.get("acquired_at"))
+            or candidate_acquired_at
+        )
+        target_purchase_price = (
+            normalize_purchase_price(existing.get("purchase_price"))
+            or candidate_purchase_price
+        )
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, content_warnings=? WHERE id=?",
+            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, content_warnings=?, "
+            "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=? WHERE id=?",
             (
                 target_rating,
                 target_read_at,
@@ -15087,6 +15430,10 @@ def _mark_candidate_read_in_connection(
                 target_narrator,
                 target_translator,
                 target_content_warnings,
+                target_shelf_location,
+                target_acquisition_source,
+                target_acquired_at,
+                target_purchase_price,
                 read_row_id,
             ),
         )
@@ -15108,7 +15455,8 @@ def _mark_candidate_read_in_connection(
     if transfer_summary_out is not None:
         transfer_summary_out.update(transfer_summary)
     read = con.execute(
-        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,narrator,translator,content_warnings "
+        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,narrator,translator,content_warnings,"
+        "shelf_location,acquisition_source,acquired_at,purchase_price "
         "FROM reads WHERE id=?",
         (read_row_id,),
     ).fetchone()
@@ -15120,7 +15468,8 @@ def _mark_candidate_read_in_connection(
             (openlibrary_work_id, read["id"]),
         )
         read = con.execute(
-            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,narrator,translator,content_warnings "
+            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,narrator,translator,content_warnings,"
+            "shelf_location,acquisition_source,acquired_at,purchase_price "
             "FROM reads WHERE id=?",
             (read["id"],),
         ).fetchone()
@@ -15815,16 +16164,22 @@ def update_candidate_tags(candidate_id: int, payload: CandidateTagsIn):
 
 @app.put("/api/recommendations/{candidate_id}/metadata")
 def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
-    """Update owned status, book format, narrator, and/or translator on a candidate without rescoring."""
+    """Update owned status, book format, contributor credits, shelf location, and/or acquisition metadata on a candidate without rescoring."""
     if candidate_id <= 0:
         raise HTTPException(404, "Candidate not found")
     owned_updated = "owned" in payload.model_fields_set
     book_format_updated = "book_format" in payload.model_fields_set
     narrator_updated = "narrator" in payload.model_fields_set
     translator_updated = "translator" in payload.model_fields_set
+    shelf_location_updated = "shelf_location" in payload.model_fields_set
+    acquisition_source_updated = "acquisition_source" in payload.model_fields_set
+    acquired_at_updated = "acquired_at" in payload.model_fields_set
+    purchase_price_updated = "purchase_price" in payload.model_fields_set
     with transaction() as con:
         existing = con.execute(
-            "SELECT id, status, owned, book_format, narrator, translator FROM candidates WHERE id=?",
+            "SELECT id, status, owned, book_format, narrator, translator, "
+            "shelf_location, acquisition_source, acquired_at, purchase_price "
+            "FROM candidates WHERE id=?",
             (candidate_id,),
         ).fetchone()
         if not existing:
@@ -15849,9 +16204,41 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
             if translator_updated
             else normalize_contributor_credit(existing["translator"])
         )
+        next_shelf_location = (
+            payload.shelf_location
+            if shelf_location_updated
+            else normalize_shelf_location(existing["shelf_location"])
+        )
+        next_acquisition_source = (
+            payload.acquisition_source
+            if acquisition_source_updated
+            else normalize_acquisition_source(existing["acquisition_source"])
+        )
+        next_acquired_at = (
+            payload.acquired_at
+            if acquired_at_updated
+            else normalize_acquired_at(existing["acquired_at"])
+        )
+        next_purchase_price = (
+            payload.purchase_price
+            if purchase_price_updated
+            else normalize_purchase_price(existing["purchase_price"])
+        )
         con.execute(
-            "UPDATE candidates SET owned=?, book_format=?, narrator=?, translator=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            (next_owned, next_book_format, next_narrator, next_translator, candidate_id),
+            "UPDATE candidates SET owned=?, book_format=?, narrator=?, translator=?, "
+            "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, "
+            "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (
+                next_owned,
+                next_book_format,
+                next_narrator,
+                next_translator,
+                next_shelf_location,
+                next_acquisition_source,
+                next_acquired_at,
+                next_purchase_price,
+                candidate_id,
+            ),
         )
         status = str(existing["status"] or "")
     return {
@@ -15860,6 +16247,10 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         "book_format": next_book_format,
         "narrator": next_narrator,
         "translator": next_translator,
+        "shelf_location": next_shelf_location,
+        "acquisition_source": next_acquisition_source,
+        "acquired_at": next_acquired_at,
+        "purchase_price": next_purchase_price,
         "status": status,
         "job_id": None,
     }
@@ -16617,7 +17008,8 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             con, exclude_quarantined=True
         )
         candidate = con.execute(
-            f"SELECT c.id,c.status,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.content_warnings,{quality_projection} "
+            f"SELECT c.id,c.status,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.content_warnings,"
+            f"c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
             (candidate_id,),
@@ -16722,7 +17114,9 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     raise HTTPException(409, str(exc)) from exc
                 promoted_prompt_count += sibling_summary.get("reading_challenge_prompts", 0)
             refreshed_meta_row = con.execute(
-                "SELECT tags, owned, book_format, narrator, translator, content_warnings FROM reads WHERE id=?",
+                "SELECT tags, owned, book_format, narrator, translator, content_warnings, "
+                "shelf_location, acquisition_source, acquired_at, purchase_price "
+                "FROM reads WHERE id=?",
                 (read_id,),
             ).fetchone()
             if refreshed_meta_row is not None:
@@ -16734,6 +17128,10 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     "narrator": refreshed_meta_row["narrator"],
                     "translator": refreshed_meta_row["translator"],
                     "content_warnings": refreshed_meta_row["content_warnings"],
+                    "shelf_location": refreshed_meta_row["shelf_location"],
+                    "acquisition_source": refreshed_meta_row["acquisition_source"],
+                    "acquired_at": refreshed_meta_row["acquired_at"],
+                    "purchase_price": refreshed_meta_row["purchase_price"],
                 }
         _compact_shortlist_positions_in_connection(con)
         reconcile_hidden_candidates(
@@ -16774,6 +17172,10 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "book_format": normalize_book_format(read["book_format"]),
         "narrator": normalize_contributor_credit(read["narrator"]),
         "translator": normalize_contributor_credit(read["translator"]),
+        "shelf_location": normalize_shelf_location(read["shelf_location"]),
+        "acquisition_source": normalize_acquisition_source(read["acquisition_source"]),
+        "acquired_at": normalize_acquired_at(read["acquired_at"]),
+        "purchase_price": normalize_purchase_price(read["purchase_price"]),
         "content_warnings": _normalize_content_warnings_note(read["content_warnings"]),
         "job_id": job_id,
         "read_work_identities_job_id": read_work_identities_job_id,

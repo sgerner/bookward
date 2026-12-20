@@ -619,3 +619,268 @@ def test_recommendations_combines_owned_format_and_release_asc_sort(
     assert resp.status_code == 200
     titles = [item["title"] for item in resp.json()]
     assert titles == ["Sooner Owned Print", "Later Owned Print"]
+
+
+def test_migration_65_upgrades_populated_contributor_v64_schema_and_is_idempotent(
+    tmp_path: Path, monkeypatch
+):
+    from afterword_engine.database import (
+        NARRATOR_TRANSLATOR_MIGRATION_VERSION,
+        SHELF_ACQUISITION_MIGRATION_VERSION,
+    )
+
+    assert NARRATOR_TRANSLATOR_MIGRATION_VERSION == 64
+    assert SHELF_ACQUISITION_MIGRATION_VERSION == 65
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade64_to_65.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    full_migrations = list(MIGRATIONS)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [
+            entry
+            for entry in full_migrations
+            if entry[0] <= NARRATOR_TRANSLATOR_MIGRATION_VERSION
+        ],
+    )
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        read_cols_before = {
+            str(col[1]) for col in con.execute("PRAGMA table_info(reads)").fetchall()
+        }
+        cand_cols_before = {
+            str(col[1])
+            for col in con.execute("PRAGMA table_info(candidates)").fetchall()
+        }
+        assert {"narrator", "translator"} <= read_cols_before
+        assert {"narrator", "translator"} <= cand_cols_before
+        for col in (
+            "shelf_location",
+            "acquisition_source",
+            "acquired_at",
+            "purchase_price",
+        ):
+            assert col not in read_cols_before
+            assert col not in cand_cols_before
+        con.execute(
+            "INSERT INTO reads(title,author,narrator,translator,rating,read_at,source,owned,book_format) "
+            "VALUES('The Three-Body Problem','Cixin Liu','Luke Daniels','Ken Liu',5,'2025-10-01','manual',1,'print')"
+        )
+        con.execute(
+            "INSERT INTO candidates(title,author,narrator,translator,description,source_url,status,owned,book_format,normalized_key) "
+            "VALUES('Solaris','Stanisław Lem','Simon Vance','Joanna Kilmartin','Ocean planet','https://example.test/solaris','saved',1,'audiobook','solaris::stanislaw lem')"
+        )
+        con.commit()
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    initialize(seed_demo=False)
+    # Replay initialize() to verify idempotency.
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        applied_versions = {
+            int(row["version"])
+            for row in con.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+        assert {
+            NARRATOR_TRANSLATOR_MIGRATION_VERSION,
+            SHELF_ACQUISITION_MIGRATION_VERSION,
+        } <= applied_versions
+
+        read_cols_after = {
+            str(col[1]) for col in con.execute("PRAGMA table_info(reads)").fetchall()
+        }
+        cand_cols_after = {
+            str(col[1])
+            for col in con.execute("PRAGMA table_info(candidates)").fetchall()
+        }
+        expected_new_cols = {
+            "shelf_location",
+            "acquisition_source",
+            "acquired_at",
+            "purchase_price",
+        }
+        assert expected_new_cols <= read_cols_after
+        assert expected_new_cols <= cand_cols_after
+
+        read_row = con.execute(
+            "SELECT narrator, translator, owned, book_format, "
+            "shelf_location, acquisition_source, acquired_at, purchase_price "
+            "FROM reads WHERE title='The Three-Body Problem'"
+        ).fetchone()
+        assert read_row["narrator"] == "Luke Daniels"
+        assert read_row["translator"] == "Ken Liu"
+        assert read_row["owned"] == 1
+        assert read_row["book_format"] == "print"
+        assert read_row["shelf_location"] is None
+        assert read_row["acquisition_source"] is None
+        assert read_row["acquired_at"] is None
+        assert read_row["purchase_price"] is None
+
+        cand_row = con.execute(
+            "SELECT narrator, translator, owned, book_format, "
+            "shelf_location, acquisition_source, acquired_at, purchase_price "
+            "FROM candidates WHERE title='Solaris'"
+        ).fetchone()
+        assert cand_row["narrator"] == "Simon Vance"
+        assert cand_row["translator"] == "Joanna Kilmartin"
+        assert cand_row["owned"] == 1
+        assert cand_row["book_format"] == "audiobook"
+        assert cand_row["shelf_location"] is None
+        assert cand_row["acquisition_source"] is None
+        assert cand_row["acquired_at"] is None
+        assert cand_row["purchase_price"] is None
+
+        # Verify new shelf/acquisition columns are writable alongside preserved contributor fields.
+        con.execute(
+            "UPDATE reads SET shelf_location='Study · Shelf 1', acquisition_source='Powell''s', "
+            "acquired_at='2025-09-15', purchase_price='$18.00' WHERE title='The Three-Body Problem'"
+        )
+        updated_read = con.execute(
+            "SELECT narrator, translator, shelf_location, acquisition_source, acquired_at, purchase_price "
+            "FROM reads WHERE title='The Three-Body Problem'"
+        ).fetchone()
+        assert updated_read["narrator"] == "Luke Daniels"
+        assert updated_read["translator"] == "Ken Liu"
+        assert updated_read["shelf_location"] == "Study · Shelf 1"
+        assert updated_read["acquisition_source"] == "Powell's"
+        assert updated_read["acquired_at"] == "2025-09-15"
+        assert updated_read["purchase_price"] == "$18.00"
+
+
+def test_shelf_and_acquisition_metadata_endpoints_validate_persist_and_preserve(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "shelf-meta.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    initialize(seed_demo=False)
+
+    enqueued_jobs: list[str] = []
+    monkeypatch.setattr(
+        main_module,
+        "enqueue_followup_job",
+        lambda kind, *args, **kwargs: enqueued_jobs.append(str(kind)) or "job-should-not-run",
+    )
+
+    with connect() as con:
+        cid = _seed_candidate(
+            con,
+            title="The Dispossessed",
+            author="Ursula K. Le Guin",
+            status="saved",
+            owned=1,
+            book_format="print",
+        )
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source,owned,book_format) "
+                "VALUES('Hyperion','Dan Simmons',5,'2026-01-12','manual',1,'print') RETURNING id"
+            ).fetchone()[0]
+        )
+        con.commit()
+
+    client = TestClient(app)
+    headers = authenticated_headers()
+
+    # Candidate PUT: set all four fields with trimming and multi-currency price
+    res = client.put(
+        f"/api/recommendations/{cid}/metadata",
+        json={
+            "shelf_location": "  Living Room · Shelf 2  ",
+            "acquisition_source": "  Powell's Books  ",
+            "acquired_at": "2026-02-14",
+            "purchase_price": "  $18.50  ",
+        },
+        headers=headers,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["shelf_location"] == "Living Room · Shelf 2"
+    assert body["acquisition_source"] == "Powell's Books"
+    assert body["acquired_at"] == "2026-02-14"
+    assert body["purchase_price"] == "$18.50"
+    assert body["owned"] is True
+    assert body["book_format"] == "print"
+    assert body["job_id"] is None
+    assert enqueued_jobs == []
+
+    # Candidate partial update preserves untouched fields and clears blank/null
+    partial = client.put(
+        f"/api/recommendations/{cid}/metadata",
+        json={"acquired_at": "2026-02", "purchase_price": "   "},
+        headers=headers,
+    )
+    assert partial.status_code == 200
+    pbody = partial.json()
+    assert pbody["shelf_location"] == "Living Room · Shelf 2"
+    assert pbody["acquisition_source"] == "Powell's Books"
+    assert pbody["acquired_at"] == "2026-02"
+    assert pbody["purchase_price"] is None
+
+    # Candidate GET serialization returns stored fields
+    recs = client.get("/api/recommendations?status=saved", headers=headers)
+    assert recs.status_code == 200
+    rec_item = next(item for item in recs.json() if item["id"] == cid)
+    assert rec_item["shelf_location"] == "Living Room · Shelf 2"
+    assert rec_item["acquisition_source"] == "Powell's Books"
+    assert rec_item["acquired_at"] == "2026-02"
+    assert rec_item["purchase_price"] is None
+
+    # Candidate validation errors
+    for bad_payload in (
+        {"acquired_at": "2026-02-30"},
+        {"acquired_at": "not-a-date"},
+        {"shelf_location": "x" * 121},
+        {"acquisition_source": "y" * 121},
+        {"purchase_price": "z" * 41},
+        {"shelf_location": 123},
+    ):
+        bad = client.put(
+            f"/api/recommendations/{cid}/metadata",
+            json=bad_payload,
+            headers=headers,
+        )
+        assert bad.status_code == 400
+
+    # Reading History PUT: set all four fields without triggering taste recalculation
+    rh_res = client.put(
+        f"/api/reading-history/{read_id}",
+        json={
+            "shelf_location": "Office.Case 1.Shelf 3",
+            "acquisition_source": "Independent Bookshop",
+            "acquired_at": "2025",
+            "purchase_price": "12 EUR",
+        },
+        headers=headers,
+    )
+    assert rh_res.status_code == 200
+    rh_body = rh_res.json()
+    assert rh_body["shelf_location"] == "Office.Case 1.Shelf 3"
+    assert rh_body["acquisition_source"] == "Independent Bookshop"
+    assert rh_body["acquired_at"] == "2025"
+    assert rh_body["purchase_price"] == "12 EUR"
+    assert rh_body["job_id"] is None
+    assert enqueued_jobs == []
+
+    # Reading History partial clear via null preserves other fields
+    rh_clear = client.put(
+        f"/api/reading-history/{read_id}",
+        json={"shelf_location": None},
+        headers=headers,
+    )
+    assert rh_clear.status_code == 200
+    assert rh_clear.json()["shelf_location"] is None
+    assert rh_clear.json()["acquisition_source"] == "Independent Bookshop"
+    assert rh_clear.json()["acquired_at"] == "2025"
+    assert rh_clear.json()["purchase_price"] == "12 EUR"
+
+    # GET /api/reading-history includes the four fields
+    history_res = client.get("/api/reading-history", headers=headers)
+    assert history_res.status_code == 200
+    read_item = next(item for item in history_res.json() if item["id"] == read_id)
+    assert read_item["shelf_location"] is None
+    assert read_item["acquisition_source"] == "Independent Bookshop"
+    assert read_item["acquired_at"] == "2025"
+    assert read_item["purchase_price"] == "12 EUR"
