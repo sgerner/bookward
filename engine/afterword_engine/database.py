@@ -173,6 +173,7 @@ CUSTOM_LISTS_MIGRATION_VERSION = 61
 BOOK_LOANS_MIGRATION_VERSION = 62
 CONTENT_WARNINGS_MIGRATION_VERSION = 63
 NARRATOR_TRANSLATOR_MIGRATION_VERSION = 64
+SHELF_ACQUISITION_MIGRATION_VERSION = 65
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 
@@ -2693,6 +2694,19 @@ MIGRATIONS = [
         ALTER TABLE reads ADD COLUMN translator TEXT;
         ALTER TABLE candidates ADD COLUMN narrator TEXT;
         ALTER TABLE candidates ADD COLUMN translator TEXT;
+        """,
+    ),
+    (
+        SHELF_ACQUISITION_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN shelf_location TEXT;
+        ALTER TABLE reads ADD COLUMN acquisition_source TEXT;
+        ALTER TABLE reads ADD COLUMN acquired_at TEXT;
+        ALTER TABLE reads ADD COLUMN purchase_price TEXT;
+        ALTER TABLE candidates ADD COLUMN shelf_location TEXT;
+        ALTER TABLE candidates ADD COLUMN acquisition_source TEXT;
+        ALTER TABLE candidates ADD COLUMN acquired_at TEXT;
+        ALTER TABLE candidates ADD COLUMN purchase_price TEXT;
         """,
     ),
 ]

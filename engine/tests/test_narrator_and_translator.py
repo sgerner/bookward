@@ -111,8 +111,12 @@ def test_migration_64_adds_nullable_narrator_and_translator_on_fresh_and_upgrade
     initialize(seed_demo=False)
 
     with connect() as con:
-        version = con.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-        assert version == NARRATOR_TRANSLATOR_MIGRATION_VERSION
+        applied_versions = {
+            int(row["version"])
+            for row in con.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+        assert NARRATOR_TRANSLATOR_MIGRATION_VERSION in applied_versions
+        assert max(applied_versions) >= NARRATOR_TRANSLATOR_MIGRATION_VERSION
 
         read_row = con.execute(
             "SELECT narrator, translator FROM reads WHERE title = 'Legacy Read'"

@@ -651,3 +651,75 @@ def test_custom_csv_skipped_shelf_diagnostics_include_raw_shelf_value(database):
         }
     ]
 
+
+def test_librarything_import_maps_shelf_location_and_acquisition_metadata_and_preserves_added_at_fallback(
+    database,
+):
+    lt_tsv = (
+        "Title\tPrimary Author\tCollections\tRating\tDate Read\tDate Acquired\tFrom Where\tCall Number\tPrice\n"
+        "The Left Hand of Darkness\tUrsula K. Le Guin\tYour library\t5\t2025-11-10\t2025-10-01\tPowell's Books\tCase 2.Shelf 1\t$16.95\n"
+        "Piranesi\tSusanna Clarke\tTo read\t\t\t2026-01-15\tLocal Indie\tHallway.Top\t14 EUR\n"
+    ).encode("utf-8")
+
+    result = import_csv(lt_tsv, include_shelves=True)
+    assert result["source"] == "librarything_tsv"
+    assert result["imported"] == 1
+    assert result["shelves"]["to-read"] == 1
+
+    stored_reads = rows(
+        "SELECT title, shelf_location, acquisition_source, acquired_at, purchase_price "
+        "FROM reads WHERE title='The Left Hand of Darkness'"
+    )
+    assert stored_reads == [
+        {
+            "title": "The Left Hand of Darkness",
+            "shelf_location": "Case 2.Shelf 1",
+            "acquisition_source": "Powell's Books",
+            "acquired_at": "2025-10-01",
+            "purchase_price": "$16.95",
+        }
+    ]
+
+    # LibraryThing to-read row keeps date acquired as added_at fallback.
+    shelf_rows = rows(
+        "SELECT title, added_at FROM goodreads_shelf_items WHERE title='Piranesi'"
+    )
+    assert len(shelf_rows) == 1
+    assert shelf_rows[0]["added_at"] == "2026-01-15"
+
+
+def test_candidate_to_read_sync_copies_shelf_and_acquisition_metadata(database):
+    with connect() as con:
+        con.execute(
+            "INSERT INTO candidates("
+            "title,author,description,source_url,status,owned,book_format,"
+            "shelf_location,acquisition_source,acquired_at,purchase_price,normalized_key"
+            ") VALUES("
+            "'Babel','R. F. Kuang','Oxford','https://example.test/babel','saved',1,'print',"
+            "'Study.Shelf 4','Bookshop.org','2026-01-20','$24.00','babel::r f kuang'"
+            ")"
+        )
+        con.commit()
+
+    csv_payload = (
+        "Title,Author,Rating,Date Read\n"
+        "Babel,R. F. Kuang,5,2026-02-10\n"
+    ).encode("utf-8")
+    result = import_csv(csv_payload, include_shelves=True)
+    assert result["imported"] == 1
+
+    synced_read = rows(
+        "SELECT owned, book_format, shelf_location, acquisition_source, acquired_at, purchase_price "
+        "FROM reads WHERE title='Babel'"
+    )
+    assert synced_read == [
+        {
+            "owned": 1,
+            "book_format": "print",
+            "shelf_location": "Study.Shelf 4",
+            "acquisition_source": "Bookshop.org",
+            "acquired_at": "2026-01-20",
+            "purchase_price": "$24.00",
+        }
+    ]
+

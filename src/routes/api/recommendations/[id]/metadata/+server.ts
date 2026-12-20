@@ -5,6 +5,16 @@ import {
   type BookFormat,
 } from "#lib/book-format.js";
 import {
+  normalizeAcquiredAt,
+  normalizeAcquisitionSource,
+  normalizePurchasePrice,
+  normalizeShelfLocation,
+  parseAcquiredAtPayload,
+  parseAcquisitionSourcePayload,
+  parsePurchasePricePayload,
+  parseShelfLocationPayload,
+} from "#lib/shelf-acquisition.js";
+import {
   normalizeContributorCredit,
   parseContributorCreditPayload,
 } from "#lib/reading-history-metadata.js";
@@ -17,12 +27,16 @@ type CandidateMetadataResponse = {
   book_format: BookFormat | null;
   narrator?: string | null;
   translator?: string | null;
+  shelf_location?: string | null;
+  acquisition_source?: string | null;
+  acquired_at?: string | null;
+  purchase_price?: string | null;
   status: string;
   job_id: string | null;
 };
 
 const METADATA_VALIDATION_MESSAGE =
-  "Provide owned (boolean), book_format ('print', 'ebook', 'audiobook', or null), narrator, and/or translator.";
+  "Provide at least one metadata field (owned, book_format, narrator, translator, shelf_location, acquisition_source, acquired_at, or purchase_price).";
 
 const updateErrorMessage = (error: unknown) =>
   error instanceof Error
@@ -62,7 +76,32 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "translator",
   );
-  if (!hasOwned && !hasBookFormat && !hasNarrator && !hasTranslator) {
+  const hasShelfLocation = Object.prototype.hasOwnProperty.call(
+    record,
+    "shelf_location",
+  );
+  const hasAcquisitionSource = Object.prototype.hasOwnProperty.call(
+    record,
+    "acquisition_source",
+  );
+  const hasAcquiredAt = Object.prototype.hasOwnProperty.call(
+    record,
+    "acquired_at",
+  );
+  const hasPurchasePrice = Object.prototype.hasOwnProperty.call(
+    record,
+    "purchase_price",
+  );
+  if (
+    !hasOwned &&
+    !hasBookFormat &&
+    !hasNarrator &&
+    !hasTranslator &&
+    !hasShelfLocation &&
+    !hasAcquisitionSource &&
+    !hasAcquiredAt &&
+    !hasPurchasePrice
+  ) {
     return Response.json(
       { message: METADATA_VALIDATION_MESSAGE },
       { status: 400 },
@@ -74,6 +113,10 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     book_format?: BookFormat | null;
     narrator?: string | null;
     translator?: string | null;
+    shelf_location?: string | null;
+    acquisition_source?: string | null;
+    acquired_at?: string | null;
+    purchase_price?: string | null;
   } = {};
 
   if (hasOwned) {
@@ -119,6 +162,43 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     payload.translator = parsedTranslator.value;
   }
 
+  if (hasShelfLocation) {
+    const parsedShelf = parseShelfLocationPayload(record.shelf_location);
+    if (!parsedShelf.ok) {
+      return Response.json({ message: parsedShelf.message }, { status: 400 });
+    }
+    payload.shelf_location = parsedShelf.value;
+  }
+
+  if (hasAcquisitionSource) {
+    const parsedSource = parseAcquisitionSourcePayload(
+      record.acquisition_source,
+    );
+    if (!parsedSource.ok) {
+      return Response.json({ message: parsedSource.message }, { status: 400 });
+    }
+    payload.acquisition_source = parsedSource.value;
+  }
+
+  if (hasAcquiredAt) {
+    const parsedAcquiredAt = parseAcquiredAtPayload(record.acquired_at);
+    if (!parsedAcquiredAt.ok) {
+      return Response.json(
+        { message: parsedAcquiredAt.message },
+        { status: 400 },
+      );
+    }
+    payload.acquired_at = parsedAcquiredAt.value;
+  }
+
+  if (hasPurchasePrice) {
+    const parsedPrice = parsePurchasePricePayload(record.purchase_price);
+    if (!parsedPrice.ok) {
+      return Response.json({ message: parsedPrice.message }, { status: 400 });
+    }
+    payload.purchase_price = parsedPrice.value;
+  }
+
   try {
     const updated = await engine<CandidateMetadataResponse>(
       `/api/recommendations/${parsedId.value}/metadata`,
@@ -133,6 +213,10 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       book_format: normalizeBookFormat(updated.book_format),
       narrator: normalizeContributorCredit(updated.narrator),
       translator: normalizeContributorCredit(updated.translator),
+      shelf_location: normalizeShelfLocation(updated.shelf_location),
+      acquisition_source: normalizeAcquisitionSource(updated.acquisition_source),
+      acquired_at: normalizeAcquiredAt(updated.acquired_at),
+      purchase_price: normalizePurchasePrice(updated.purchase_price),
       status: updated.status,
       job_id: updated.job_id ?? null,
     });

@@ -18,6 +18,12 @@ import {
   parseBookFormatPayload,
   type BookFormat,
 } from "#lib/book-format.js";
+import {
+  parseAcquiredAtPayload,
+  parseAcquisitionSourcePayload,
+  parsePurchasePricePayload,
+  parseShelfLocationPayload,
+} from "#lib/shelf-acquisition.js";
 import { parseContentWarningsPayload } from "#lib/content-warnings.js";
 import { parseContributorCreditPayload } from "#lib/reading-history-metadata.js";
 import { parsePersonalTagsPayload } from "#lib/personal-tags.js";
@@ -41,6 +47,10 @@ type ReadingHistoryRatingResponse = {
   book_format?: BookFormat | null;
   narrator?: string | null;
   translator?: string | null;
+  shelf_location?: string | null;
+  acquisition_source?: string | null;
+  acquired_at?: string | null;
+  purchase_price?: string | null;
   content_warnings?: string | null;
   completions?: ReadCompletion[];
   job_id: string | null;
@@ -93,6 +103,22 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "book_format",
   );
+  const hasShelfLocation = Object.prototype.hasOwnProperty.call(
+    record,
+    "shelf_location",
+  );
+  const hasAcquisitionSource = Object.prototype.hasOwnProperty.call(
+    record,
+    "acquisition_source",
+  );
+  const hasAcquiredAt = Object.prototype.hasOwnProperty.call(
+    record,
+    "acquired_at",
+  );
+  const hasPurchasePrice = Object.prototype.hasOwnProperty.call(
+    record,
+    "purchase_price",
+  );
   const hasContentWarnings = Object.prototype.hasOwnProperty.call(
     record,
     "content_warnings",
@@ -110,6 +136,10 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasTags &&
     !hasOwned &&
     !hasBookFormat &&
+    !hasShelfLocation &&
+    !hasAcquisitionSource &&
+    !hasAcquiredAt &&
+    !hasPurchasePrice &&
     !hasContentWarnings &&
     !hasNarrator &&
     !hasTranslator
@@ -125,6 +155,10 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     tags?: string[];
     owned?: boolean;
     book_format?: BookFormat | null;
+    shelf_location?: string | null;
+    acquisition_source?: string | null;
+    acquired_at?: string | null;
+    purchase_price?: string | null;
     content_warnings?: string | null;
     narrator?: string | null;
     translator?: string | null;
@@ -182,6 +216,39 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       return Response.json({ message: parsedFormat.message }, { status: 400 });
     }
     payload.book_format = parsedFormat.value;
+  }
+  if (hasShelfLocation) {
+    const parsedShelf = parseShelfLocationPayload(record.shelf_location);
+    if (!parsedShelf.ok) {
+      return Response.json({ message: parsedShelf.message }, { status: 400 });
+    }
+    payload.shelf_location = parsedShelf.value;
+  }
+  if (hasAcquisitionSource) {
+    const parsedSource = parseAcquisitionSourcePayload(
+      record.acquisition_source,
+    );
+    if (!parsedSource.ok) {
+      return Response.json({ message: parsedSource.message }, { status: 400 });
+    }
+    payload.acquisition_source = parsedSource.value;
+  }
+  if (hasAcquiredAt) {
+    const parsedAcquiredAt = parseAcquiredAtPayload(record.acquired_at);
+    if (!parsedAcquiredAt.ok) {
+      return Response.json(
+        { message: parsedAcquiredAt.message },
+        { status: 400 },
+      );
+    }
+    payload.acquired_at = parsedAcquiredAt.value;
+  }
+  if (hasPurchasePrice) {
+    const parsedPrice = parsePurchasePricePayload(record.purchase_price);
+    if (!parsedPrice.ok) {
+      return Response.json({ message: parsedPrice.message }, { status: 400 });
+    }
+    payload.purchase_price = parsedPrice.value;
   }
   if (hasContentWarnings) {
     const parsedWarnings = parseContentWarningsPayload(record.content_warnings);
