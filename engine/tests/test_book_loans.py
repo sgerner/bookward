@@ -611,7 +611,7 @@ def test_library_exports_include_active_loans_and_neutralize_csv_formulas(
     csv_text = export_library_csv(payload)
     rows = list(csv.reader(io.StringIO(csv_text)))
     assert tuple(rows[0]) == LIBRARY_CSV_HEADERS
-    assert LIBRARY_CSV_HEADERS[-13:-9] + LIBRARY_CSV_HEADERS[-5:] == (
+    assert LIBRARY_CSV_HEADERS[-17:-13] + LIBRARY_CSV_HEADERS[-9:-4] == (
         "Owned",
         "Format",
         "Quote Count",
@@ -627,7 +627,7 @@ def test_library_exports_include_active_loans_and_neutralize_csv_formulas(
 
     by_title = {row[0]: row for row in rows[1:]}
     hyperion_row = by_title["Hyperion"]
-    assert hyperion_row[-13:-9] + hyperion_row[-5:] == [
+    assert hyperion_row[-17:-13] + hyperion_row[-9:-4] == [
         "true",
         "print",
         "0",
@@ -639,7 +639,7 @@ def test_library_exports_include_active_loans_and_neutralize_csv_formulas(
         "'+SUM(1,2) note",
     ]
     babel_row = by_title["Babel"]
-    assert babel_row[-13:-9] + babel_row[-5:] == [
+    assert babel_row[-17:-13] + babel_row[-9:-4] == [
         "false",
         "",
         "",
