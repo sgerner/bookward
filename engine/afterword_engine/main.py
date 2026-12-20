@@ -35,6 +35,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from .config import settings
+from .atom_feed import (
+    ATOM_MEDIA_TYPE,
+    compute_feed_etag,
+    etag_matches,
+    resolve_feed_saved_view,
+    saved_view_query_kwargs,
+    serialize_atom_feed,
+)
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
 from .dnf_reasons import (
     default_dnf_affects_taste,
@@ -43,6 +51,10 @@ from .dnf_reasons import (
     resolve_dnf_affects_taste,
     validate_affects_taste,
     validate_dnf_reason,
+)
+from .book_link_transfers import (
+    BookLoanTransferConflictError,
+    transfer_book_links_in_connection,
 )
 from .custom_lists import (
     CustomListNotFoundError,
@@ -55,7 +67,6 @@ from .custom_lists import (
     delete_custom_list_in_connection,
     get_custom_list_detail_in_connection,
     list_custom_lists_in_connection,
-    migrate_candidate_custom_lists_to_read_in_connection,
     remove_custom_list_item_in_connection,
     reorder_custom_list_item_in_connection,
     update_custom_list_in_connection,
@@ -64,6 +75,10 @@ from .custom_lists import (
     validate_list_description,
     validate_list_name,
     validate_positive_int,
+)
+from .calendar_export import (
+    build_upcoming_releases_ics,
+    upcoming_calendar_filename,
 )
 from .library_export import (
     export_library_csv,
@@ -89,7 +104,6 @@ from .book_loans import (
     normalize_loan_date,
     normalize_loan_direction,
     normalize_loan_note,
-    promote_candidate_active_loan_to_read,
     today_utc_iso_date,
     upsert_active_loan,
 )
@@ -144,6 +158,7 @@ from .database import (
     mute_series,
     muted_author_keys,
     muted_authors_list,
+    normalize_muted_author_entry,
     muted_genre_keys,
     muted_genres_list,
     merge_content_warnings_notes,
@@ -217,7 +232,6 @@ from .reading_challenges import (
     delete_reading_challenge,
     list_reading_challenges,
     list_shortlist_book_options,
-    promote_shortlist_prompts_to_read,
     reorder_challenge_prompts,
     update_challenge_prompt,
     update_reading_challenge,
@@ -439,6 +453,7 @@ from .recommendation_filters import (
     _normalize_series_mode,
     _parse_json_list,
     _parse_publication_year as _parse_publication_year,
+    _parse_release_date_sort_parts,
     hydrate_recommendation_series_labels as _shared_hydrate_recommendation_series_labels,
     load_candidate_provenance_series_tags as _load_candidate_provenance_series_tags,
     release_date_sort_key,
@@ -503,9 +518,13 @@ from .identity import (
     ReadIdentityIndex,
     StartedSeriesIndex,
     WorkIdentityIndex,
+    _folded_author_match_key,
     _isbn_match_keys,
     _series_volume_sort_key,
+    book_author_display_map,
     book_author_identity_key,
+    book_author_identity_keys,
+    book_canonical_author_key,
     book_identity,
     book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
@@ -549,21 +568,46 @@ QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY = "candidate_quality_recovery_deferred
 from .read_dates import GOODREADS_RSS_SYNC_HOUR_UTC
 LOGGER = logging.getLogger(__name__)
 
-_SETUP_LINK_TOKEN_RE = re.compile(r"(/auth/setup-link/)[^/?#\s\"]+")
+_SETUP_LINK_TOKEN_RE = re.compile(r"(/auth/setup-link/+)[^/?#\s\"']+")
+_FEED_TOKEN_PATH_RE = re.compile(r"(/feeds/+)[^/?#\s\"']+")
+
+
+def _redact_access_log_tokens(value: str) -> str:
+    if "/auth/setup-link/" in value:
+        value = _SETUP_LINK_TOKEN_RE.sub(r"\1[redacted]", value)
+    if "/feeds/" in value:
+        value = _FEED_TOKEN_PATH_RE.sub(r"\1[redacted]", value)
+    return value
 
 
 class RedactSetupLinkTokensFilter(logging.Filter):
-    """Keep single-use setup/reset tokens out of uvicorn access logs."""
+    """Keep single-use setup/reset and feed bearer tokens out of uvicorn access logs."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         def redact(value):
-            if isinstance(value, str) and "/auth/setup-link/" in value:
-                return _SETUP_LINK_TOKEN_RE.sub(r"\1[redacted]", value)
+            if isinstance(value, str):
+                return _redact_access_log_tokens(value)
             return value
 
-        record.msg = redact(record.msg)
         if isinstance(record.args, tuple):
             record.args = tuple(redact(arg) for arg in record.args)
+        elif isinstance(record.args, dict):
+            record.args = {key: redact(arg) for key, arg in record.args.items()}
+
+        if not record.args:
+            record.msg = redact(record.msg)
+            return True
+
+        try:
+            formatted = record.getMessage()
+        except Exception:
+            record.msg = redact(record.msg)
+            return True
+
+        redacted_formatted = _redact_access_log_tokens(formatted)
+        if redacted_formatted != formatted:
+            record.msg = redacted_formatted
+            record.args = ()
         return True
 
 
@@ -812,6 +856,7 @@ def _configured_service_secret() -> str:
 
 def _sanitize_log_path(path: str) -> str:
     cleaned = re.sub(r"[\x00-\x1f\x7f]", "", path or "")
+    cleaned = _redact_access_log_tokens(cleaned)
     return cleaned[:120] or "/"
 
 
@@ -2936,6 +2981,97 @@ async def authenticate_engine_request(request: Request, call_next):
                 headers={"cache-control": "private, no-store"},
             )
         _mark_private_no_store(response)
+        return response
+
+    if path == "/feeds" or path.startswith("/feeds/"):
+        feed_headers = {
+            "Cache-Control": "private, no-store",
+            "Referrer-Policy": "no-referrer",
+        }
+        if request.method.upper() not in {"GET", "HEAD"}:
+            return JSONResponse(
+                {"detail": "Method not allowed"},
+                status_code=405,
+                headers={**feed_headers, "Allow": "GET, HEAD"},
+            )
+        path_parts = [part for part in path.split("/") if part]
+        candidate = path_parts[1] if len(path_parts) >= 2 and path_parts[0] == "feeds" else ""
+        if not identity_store.is_valid_feed_token_format(candidate):
+            return JSONResponse(
+                {"detail": "A valid feed token is required"},
+                status_code=401,
+                headers=feed_headers,
+            )
+        if not await asyncio.to_thread(identity_store.has_cached_feed_token, candidate):
+            try:
+                async with _acquire_api_token_derivation_slot():
+                    feed_token = await asyncio.to_thread(
+                        identity_store.authenticate_feed_token, candidate
+                    )
+            except TimeoutError:
+                return JSONResponse(
+                    {"detail": "Feed token verification is busy. Try again shortly."},
+                    status_code=503,
+                    headers={**feed_headers, "Retry-After": "1"},
+                )
+        else:
+            feed_token = await asyncio.to_thread(
+                identity_store.authenticate_feed_token, candidate
+            )
+        if not feed_token:
+            return JSONResponse(
+                {"detail": "A valid feed token is required"},
+                status_code=401,
+                headers=feed_headers,
+            )
+        request.state.feed_token = feed_token
+        request.state.account = {
+            "profile_id": feed_token["profile_id"],
+            "role": "user",
+            "id": "feed-token",
+        }
+        if has_restore_journal(feed_token["profile_id"]):
+            try:
+                await asyncio.to_thread(
+                    _recover_profile_for_request, feed_token["profile_id"]
+                )
+            except ProfileDeletedError:
+                return JSONResponse(
+                    {"detail": "A valid feed token is required"},
+                    status_code=401,
+                    headers=feed_headers,
+                )
+            except Exception:
+                LOGGER.exception(
+                    "Authenticated profile is unavailable during feed request recovery"
+                )
+                return JSONResponse(
+                    {"detail": RESTORE_FENCE_DETAIL},
+                    status_code=503,
+                    headers=feed_headers,
+                )
+        derived_session_id = f"feed-token:{int(feed_token['id']):06d}"
+        try:
+            with (
+                profile_scope(feed_token["profile_id"]),
+                session_scope(derived_session_id),
+                bind_request_restore_epoch(),
+            ):
+                response = await call_next(request)
+        except ProfileDeletedError:
+            return JSONResponse(
+                {"detail": "A valid feed token is required"},
+                status_code=401,
+                headers=feed_headers,
+            )
+        except RestoreEpochError:
+            return JSONResponse(
+                {"detail": "Profile database was restored during this request; retry the action."},
+                status_code=409,
+                headers=feed_headers,
+            )
+        _mark_private_no_store(response)
+        response.headers["referrer-policy"] = "no-referrer"
         return response
 
     public_auth = path in {"/auth/config", "/auth/login", "/auth/setup"} or path.startswith("/auth/setup-link/")
@@ -5331,6 +5467,12 @@ class ApiTokenCreateIn(BaseModel):
     expires_at: str | None = Field(default=None, max_length=64)
 
 
+class FeedTokenCreateIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    expiration: ApiTokenExpirationPreset | None = None
+    expires_at: str | None = Field(default=None, max_length=64)
+
+
 SUPPORTED_EMBEDDING_BACKENDS = frozenset(
     {"local", "fastembed", "ollama", "openai-compatible"}
 )
@@ -5718,6 +5860,11 @@ def _record_llm_rerank_outcome(
 def api_token_list():
     """Return token metadata without ever returning a token value."""
     return identity_store.list_profile_api_tokens(current_profile_id() or "legacy")
+
+
+def feed_token_list():
+    """Return feed token metadata without ever returning a token value."""
+    return identity_store.list_profile_feed_tokens(current_profile_id() or "legacy")
 
 
 def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
@@ -9684,6 +9831,294 @@ def reading_history_started_series():
     return results
 
 
+def _author_summary_candidate_payload(
+    candidate: Mapping[str, Any],
+    *,
+    release_status: str | None,
+) -> dict[str, Any]:
+    raw_score = candidate.get("score")
+    score = float(raw_score) if isinstance(raw_score, (int, float)) else None
+    raw_year = candidate.get("first_publication_year")
+    first_pub_year = int(raw_year) if isinstance(raw_year, int) else None
+    return {
+        "id": int(candidate["id"]),
+        "title": str(candidate.get("title") or "").strip(),
+        "author": str(candidate.get("author") or "").strip(),
+        "status": str(candidate.get("status") or "").strip(),
+        "release_date": candidate.get("release_date"),
+        "date_kind": candidate.get("date_kind"),
+        "first_publication_year": first_pub_year,
+        "release_status": release_status,
+        "series_label": candidate.get("series_label"),
+        "series_name": candidate.get("series_name"),
+        "series_volume": candidate.get("series_volume"),
+        "series_continuation": bool(candidate.get("series_continuation")),
+        "score": score,
+        "cover_url": candidate.get("cover_url"),
+        "source_name": candidate.get("source_name"),
+        "recommendation_run_id": candidate.get("recommendation_run_id"),
+    }
+
+
+def _author_candidate_sort_key(
+    indexed_item: tuple[int, dict[str, Any]],
+) -> tuple[int, tuple[int, int, int], int]:
+    idx, payload = indexed_item
+    if payload.get("release_status") == "upcoming":
+        parts = _parse_release_date_sort_parts(
+            payload.get("release_date"),
+            payload.get("date_kind"),
+        )
+        if parts is not None:
+            year, month, day = parts
+            return (0, (year, month or 13, day or 32), idx)
+        return (0, (9999, 13, 32), idx)
+    return (1, (9999, 13, 32), idx)
+
+
+@app.get("/api/authors/summary")
+def author_summary(
+    author: str | None = None,
+    key: str | None = None,
+):
+    """Return a read-only cross-bucket summary for a single canonical author."""
+    raw_author = (author or "").strip()
+    raw_key = (key or "").strip()
+    if not raw_author and not raw_key:
+        raise HTTPException(400, "Author name or key is required.")
+    if len(raw_author) > 256 or len(raw_key) > 256:
+        raise HTTPException(400, "Author query is too long.")
+
+    normalized_entry = normalize_muted_author_entry(raw_author, key=raw_key)
+    canonical_key = normalized_entry["key"] if normalized_entry else ""
+    fallback_display_name = (
+        normalized_entry["name"] if normalized_entry else (raw_author or raw_key)
+    )
+
+    match_keys: set[str] = set()
+    if canonical_key:
+        match_keys.add(canonical_key)
+        folded_canon = _folded_author_match_key(canonical_key)
+        if folded_canon:
+            match_keys.add(folded_canon)
+        canon_from_key = book_canonical_author_key(canonical_key)
+        if canon_from_key:
+            match_keys.add(canon_from_key)
+    if raw_key:
+        for candidate_key in book_author_identity_keys(raw_key):
+            folded = _folded_author_match_key(candidate_key) or candidate_key
+            if folded:
+                match_keys.add(folded)
+        canon_raw_key = book_canonical_author_key(raw_key)
+        if canon_raw_key:
+            folded_raw_key = _folded_author_match_key(canon_raw_key) or canon_raw_key
+            if folded_raw_key:
+                match_keys.add(folded_raw_key)
+                if not canonical_key:
+                    canonical_key = folded_raw_key
+
+    if not canonical_key or not match_keys:
+        raise HTTPException(400, "Valid author name or key is required.")
+
+    with connect() as connection:
+        followed_entries = followed_authors_list(connection=connection)
+        muted_entries = muted_authors_list(connection=connection)
+        matched_followed = next(
+            (item for item in followed_entries if item["key"] in match_keys),
+            None,
+        )
+        matched_muted = next(
+            (item for item in muted_entries if item["key"] in match_keys),
+            None,
+        )
+
+        all_reads = [
+            dict(item)
+            for item in connection.execute(
+                "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
+                "openlibrary_work_id,additional_authors,review,"
+                "exclude_from_recommendations,tags FROM reads "
+                f"ORDER BY {READS_RECENT_ORDER_SQL}"
+            ).fetchall()
+        ]
+        included_reads = [
+            item
+            for item in all_reads
+            if not bool(item.get("exclude_from_recommendations"))
+        ]
+        muted_series = muted_series_list(connection=connection)
+        started_series = (
+            StartedSeriesIndex.from_reads(included_reads, muted_series=muted_series)
+            if included_reads
+            else None
+        )
+
+        display_name_counts: dict[str, int] = {}
+
+        def _record_display_candidates(author_text: object, additional_text: object = None) -> None:
+            for source_text in (author_text, additional_text):
+                raw_text = str(source_text or "").strip()
+                if not raw_text:
+                    continue
+                for k, label in book_author_display_map(raw_text).items():
+                    folded = _folded_author_match_key(k) or k
+                    if (folded in match_keys or k in match_keys) and label:
+                        display_name_counts[label] = display_name_counts.get(label, 0) + 1
+
+        read_items: list[dict[str, Any]] = []
+        ratings: list[float] = []
+        for raw_read in all_reads:
+            if not ReadIdentityIndex.matches_author_keys(raw_read, match_keys):
+                continue
+            _record_display_candidates(
+                raw_read.get("author"), raw_read.get("additional_authors")
+            )
+            meta = derive_series_metadata(raw_read.get("title"))
+            raw_rating = raw_read.get("rating")
+            rating = (
+                float(raw_rating)
+                if isinstance(raw_rating, (int, float)) and float(raw_rating) > 0
+                else None
+            )
+            if rating is not None:
+                ratings.append(rating)
+            read_items.append(
+                {
+                    "id": int(raw_read["id"]),
+                    "title": str(raw_read.get("title") or "").strip(),
+                    "author": str(raw_read.get("author") or "").strip(),
+                    "additional_authors": str(raw_read.get("additional_authors") or "").strip()
+                    or None,
+                    "rating": rating,
+                    "read_at": raw_read.get("read_at"),
+                    "series_label": meta.series_label,
+                    "series_name": meta.series_name,
+                    "series_volume": meta.series_volume,
+                    "exclude_from_recommendations": bool(
+                        raw_read.get("exclude_from_recommendations")
+                    ),
+                    "tags": parse_stored_personal_tags(raw_read.get("tags")),
+                }
+            )
+
+        shortlist_rows = _recommendation_rows(
+            connection,
+            statuses=("saved", "imported"),
+            limit=None,
+            include_imported=True,
+        )
+        discover_rows = _recommendation_rows(
+            connection,
+            statuses=("recommended",),
+            limit=None,
+        )
+        past_decision_rows = _recommendation_rows(
+            connection,
+            statuses=("rejected", "maybe_later", "dnf"),
+            limit=None,
+        )
+
+        matched_by_bucket: dict[str, list[dict[str, Any]]] = {
+            "shortlist": [],
+            "discover": [],
+            "past_decisions": [],
+        }
+        seen_candidate_ids: set[int] = set()
+        for bucket_name, rows_list in (
+            ("shortlist", shortlist_rows),
+            ("discover", discover_rows),
+            ("past_decisions", past_decision_rows),
+        ):
+            for candidate in rows_list:
+                cand_id = int(candidate["id"])
+                if cand_id in seen_candidate_ids:
+                    continue
+                if not ReadIdentityIndex.matches_author_keys(candidate, match_keys):
+                    continue
+                seen_candidate_ids.add(cand_id)
+                _record_display_candidates(candidate.get("author"))
+                matched_by_bucket[bucket_name].append(candidate)
+
+        all_matched_candidates = [
+            *matched_by_bucket["shortlist"],
+            *matched_by_bucket["discover"],
+            *matched_by_bucket["past_decisions"],
+        ]
+        if all_matched_candidates:
+            _hydrate_recommendation_series_labels(
+                all_matched_candidates,
+                connection=connection,
+                started_series=started_series,
+            )
+
+        upcoming_count = 0
+        serialized_buckets: dict[str, list[dict[str, Any]]] = {
+            "shortlist": [],
+            "discover": [],
+            "past_decisions": [],
+        }
+        for bucket_name in ("shortlist", "discover", "past_decisions"):
+            bucket_items: list[dict[str, Any]] = []
+            for candidate in matched_by_bucket[bucket_name]:
+                release_status = _classify_release_status(
+                    candidate.get("release_date"),
+                    candidate.get("date_kind"),
+                    first_publication_year=candidate.get("first_publication_year"),
+                )
+                if bucket_name in ("shortlist", "discover") and release_status == "upcoming":
+                    upcoming_count += 1
+                bucket_items.append(
+                    _author_summary_candidate_payload(
+                        candidate, release_status=release_status
+                    )
+                )
+            if bucket_name in ("shortlist", "discover"):
+                bucket_items = [
+                    item
+                    for _, item in sorted(
+                        enumerate(bucket_items),
+                        key=_author_candidate_sort_key,
+                    )
+                ]
+            serialized_buckets[bucket_name] = bucket_items
+
+        if matched_followed and matched_followed.get("name"):
+            resolved_display_name = matched_followed["name"]
+        elif matched_muted and matched_muted.get("name"):
+            resolved_display_name = matched_muted["name"]
+        elif display_name_counts:
+            resolved_display_name = max(
+                display_name_counts.items(),
+                key=lambda pair: (pair[1], len(pair[0])),
+            )[0]
+        else:
+            resolved_display_name = fallback_display_name
+
+        average_rating = (
+            round(sum(ratings) / len(ratings), 2) if ratings else None
+        )
+
+        return {
+            "display_name": resolved_display_name,
+            "canonical_key": canonical_key,
+            "followed": matched_followed is not None,
+            "muted": matched_muted is not None,
+            "read_count": len(read_items),
+            "average_rating": average_rating,
+            "upcoming_count": upcoming_count,
+            "counts": {
+                "read": len(read_items),
+                "shortlist": len(serialized_buckets["shortlist"]),
+                "discover": len(serialized_buckets["discover"]),
+                "past_decisions": len(serialized_buckets["past_decisions"]),
+            },
+            "read": read_items,
+            "shortlist": serialized_buckets["shortlist"],
+            "discover": serialized_buckets["discover"],
+            "past_decisions": serialized_buckets["past_decisions"],
+        }
+
+
 @app.put("/api/reading-history/{read_id}/loan")
 def upsert_reading_history_loan(read_id: int, payload: BookLoanIn):
     """Create or update the active loan on a read entry without rescoring."""
@@ -9898,6 +10333,20 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 )
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
+        excluded_now = (
+            not bool(existing["exclude_from_recommendations"])
+            and bool(updated.get("exclude_from_recommendations"))
+        )
+        rating_changed = updated.get("rating") != existing["rating"]
+        if excluded_now or rating_changed:
+            active_reads = [
+                dict(row)
+                for row in con.execute(
+                    "SELECT title, author, rating, exclude_from_recommendations "
+                    "FROM reads WHERE COALESCE(exclude_from_recommendations, 0) = 0"
+                ).fetchall()
+            ]
+            _scrub_deleted_read_explanations_in_connection(con, updated, active_reads)
     if affects_scoring:
         clear_llm_rerank_cache(current_profile_id() or "legacy")
         job_id = enqueue_followup_job("score")
@@ -9959,11 +10408,12 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
     with transaction() as con:
         placeholders = ",".join("?" for _ in ids)
         rows = con.execute(
-            f"SELECT id, source, tags, exclude_from_recommendations FROM reads WHERE id IN ({placeholders})",
+            f"SELECT id, title, author, source, tags, exclude_from_recommendations FROM reads WHERE id IN ({placeholders})",
             ids,
         ).fetchall()
         rows_by_id = {int(row["id"]): row for row in rows}
         found_ids = [read_id for read_id in ids if read_id in rows_by_id]
+        newly_excluded_reads: list[dict[str, Any]] = []
 
         for read_id in found_ids:
             row = rows_by_id[read_id]
@@ -10015,6 +10465,13 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                 updated_count += 1
             if exclusion_changed:
                 exclusion_changed_count += 1
+                if not previous_excluded and next_excluded:
+                    newly_excluded_reads.append(
+                        {
+                            "title": row["title"],
+                            "author": row["author"],
+                        }
+                    )
             if capped_tags:
                 capped_count += 1
 
@@ -10030,6 +10487,19 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                     "capped_tags": capped_tags,
                 }
             )
+
+        if newly_excluded_reads:
+            active_reads = [
+                dict(active_row)
+                for active_row in con.execute(
+                    "SELECT title, author, rating, exclude_from_recommendations "
+                    "FROM reads WHERE COALESCE(exclude_from_recommendations, 0) = 0"
+                ).fetchall()
+            ]
+            for excluded_read in newly_excluded_reads:
+                _scrub_deleted_read_explanations_in_connection(
+                    con, excluded_read, active_reads
+                )
 
     if exclusion_changed_count > 0:
         clear_llm_rerank_cache(current_profile_id() or "legacy")
@@ -10664,6 +11134,8 @@ def _scrub_deleted_read_explanations_in_connection(
     deleted_author_key = book_author_identity_key(str(deleted_read.get("author") or ""))
     remaining_rated: list[tuple[dict[str, Any], float]] = []
     for item in remaining_reads:
+        if bool(item.get("exclude_from_recommendations")):
+            continue
         rating_val = parse_valid_read_rating(item.get("rating"))
         if rating_val is not None:
             remaining_rated.append((item, rating_val))
@@ -10682,10 +11154,38 @@ def _scrub_deleted_read_explanations_in_connection(
                     (rem_norm, format_negative_rating_label(rating_val))
                 )
 
-    scrub_author = bool(deleted_author_key) and not any(
-        book_author_identity_key(str(item.get("author") or "")) == deleted_author_key
-        for item, _rating_val in remaining_rated
-    )
+    backed_author_reasons: set[str] = set()
+    if deleted_author_key:
+        author_ratings = [
+            rating_val
+            for item, rating_val in remaining_rated
+            if book_author_identity_key(str(item.get("author") or "")) == deleted_author_key
+        ]
+        if author_ratings:
+            if any(is_positive_rating(rating_val) for rating_val in author_ratings):
+                if any(is_negative_rating(rating_val) for rating_val in author_ratings):
+                    backed_author_reasons.add(
+                        "This author has mixed ratings in your reading history"
+                    )
+                else:
+                    backed_author_reasons.add("You rated a book by this author highly")
+            elif all(is_negative_rating(rating_val) for rating_val in author_ratings):
+                global_mean = sum(
+                    rating_val for _item, rating_val in remaining_rated
+                ) / len(remaining_rated)
+                author_mean = sum(author_ratings) / len(author_ratings)
+                author_delta = (
+                    (len(author_ratings) * author_mean + 5 * global_mean)
+                    / (len(author_ratings) + 5)
+                    - global_mean
+                )
+                if author_delta < 0:
+                    backed_author_reasons.add(
+                        "Reduced: you rated a book by this author poorly"
+                        if len(author_ratings) == 1
+                        else "Reduced: you rated books by this author poorly"
+                    )
+    unbacked_author_reasons = _AUTHOR_HISTORY_REASONS - backed_author_reasons
 
     if deleted_norm_title:
         for crow in con.execute(
@@ -10723,7 +11223,7 @@ def _scrub_deleted_read_explanations_in_connection(
                     (json.dumps(filtered), int(crow["id"])),
                 )
 
-    if scrub_author:
+    if deleted_author_key and unbacked_author_reasons:
         for crow in con.execute(
             "SELECT id, author, explanation FROM candidates "
             "WHERE explanation != '[]' AND explanation LIKE '%author%'"
@@ -10736,7 +11236,7 @@ def _scrub_deleted_read_explanations_in_connection(
                 continue
             if not isinstance(parsed, list):
                 continue
-            filtered = [item for item in parsed if item not in _AUTHOR_HISTORY_REASONS]
+            filtered = [item for item in parsed if item not in unbacked_author_reasons]
             if filtered != parsed:
                 con.execute(
                     "UPDATE candidates SET explanation=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -11390,6 +11890,37 @@ def delete_reading_history_entry(
                     excluded_event_keys=deleted_event_keys,
                 )
             }
+
+        shortlist_transfer_candidate_id: int | None = None
+        if effective_target == "shortlist":
+            if unmatched_candidates:
+                linked_match = next(
+                    (
+                        int(item["id"])
+                        for item in unmatched_candidates
+                        if int(item["id"]) in deleted_linked_candidate_ids
+                    ),
+                    None,
+                )
+                shortlist_transfer_candidate_id = (
+                    linked_match
+                    if linked_match is not None
+                    else int(unmatched_candidates[0]["id"])
+                )
+            elif already_shortlisted_candidates:
+                shortlist_transfer_candidate_id = int(already_shortlisted_candidates[0]["id"])
+
+        if shortlist_transfer_candidate_id is not None:
+            try:
+                transfer_book_links_in_connection(
+                    con,
+                    source_kind="read",
+                    source_id=read_id,
+                    target_kind="candidate",
+                    target_id=shortlist_transfer_candidate_id,
+                )
+            except (CustomListNoteMergeConflictError, BookLoanTransferConflictError) as exc:
+                raise HTTPException(409, str(exc)) from exc
 
         # Purge per-read scoring batches, run evidence payloads, and read outcomes
         # BEFORE deleting from reads while preserving shared recommendation_runs and
@@ -14542,6 +15073,7 @@ def _mark_candidate_read_in_connection(
     translator: str | None = None,
     translator_provided: bool = False,
     strip_unverified_read_isbn: str = "",
+    transfer_summary_out: dict[str, int] | None = None,
 ):
     demo_existing = con.execute(
         "SELECT 1 FROM reads WHERE title=? AND author=? AND source='demo'",
@@ -14768,20 +15300,21 @@ def _mark_candidate_read_in_connection(
             review=target_review,
             source=target_source,
         )
-    promote_candidate_active_loan_to_read(
+    transfer_summary = transfer_book_links_in_connection(
         con,
-        candidate_id=int(candidate["id"]),
-        read_id=read_row_id,
+        source_kind="candidate",
+        source_id=int(candidate["id"]),
+        target_kind="read",
+        target_id=read_row_id,
     )
+    if transfer_summary_out is not None:
+        transfer_summary_out.update(transfer_summary)
     read = con.execute(
         "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,narrator,translator,content_warnings,"
         "shelf_location,acquisition_source,acquired_at,purchase_price "
         "FROM reads WHERE id=?",
         (read_row_id,),
     ).fetchone()
-    migrate_candidate_custom_lists_to_read_in_connection(
-        con, int(candidate["id"]), read_row_id
-    )
     if openlibrary_work_id:
         con.execute(
             "UPDATE reads SET openlibrary_work_id=?,"
@@ -16330,7 +16863,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             con, exclude_quarantined=True
         )
         candidate = con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.content_warnings,"
+            f"SELECT c.id,c.status,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.content_warnings,"
             f"c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
@@ -16339,6 +16872,9 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
         candidate_dict = dict(candidate)
+        prior_status = str(candidate_dict.get("status") or "")
+        if prior_status not in {"saved", "imported"}:
+            clear_unshortlisted_candidate_prompts(con, candidate_id)
         candidate_usable_isbns = _isbn_match_keys(candidate_dict)
         unverified_quality_isbn13, _ = (
             isbn_parts(
@@ -16357,6 +16893,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                 ).fetchall()
             )
         )
+        primary_transfer_summary: dict[str, int] = {}
         try:
             read, already_present = _mark_candidate_read_in_connection(
                 con,
@@ -16384,9 +16921,11 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     if unverified_quality_isbn13 and not prior_read_had_quality_isbn
                     else ""
                 ),
+                transfer_summary_out=primary_transfer_summary,
             )
-        except CustomListNoteMergeConflictError as exc:
+        except (CustomListNoteMergeConflictError, BookLoanTransferConflictError) as exc:
             raise HTTPException(409, str(exc)) from exc
+        promoted_prompt_count = primary_transfer_summary.get("reading_challenge_prompts", 0)
         con.execute(
             "UPDATE candidates SET status='read',shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (candidate_id,),
@@ -16418,15 +16957,17 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         ]
         if transitioned_shortlist_ids:
             for sibling_id in transitioned_shortlist_ids:
-                promote_candidate_active_loan_to_read(
-                    con, candidate_id=sibling_id, read_id=read_id
-                )
                 try:
-                    migrate_candidate_custom_lists_to_read_in_connection(
-                        con, sibling_id, read_id
+                    sibling_summary = transfer_book_links_in_connection(
+                        con,
+                        source_kind="candidate",
+                        source_id=sibling_id,
+                        target_kind="read",
+                        target_id=read_id,
                     )
-                except CustomListNoteMergeConflictError as exc:
+                except (CustomListNoteMergeConflictError, BookLoanTransferConflictError) as exc:
                     raise HTTPException(409, str(exc)) from exc
+                promoted_prompt_count += sibling_summary.get("reading_challenge_prompts", 0)
             refreshed_meta_row = con.execute(
                 "SELECT tags, owned, book_format, narrator, translator, content_warnings, "
                 "shelf_location, acquisition_source, acquired_at, purchase_price "
@@ -16448,11 +16989,6 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     "purchase_price": refreshed_meta_row["purchase_price"],
                 }
         _compact_shortlist_positions_in_connection(con)
-        promoted_prompt_count = promote_shortlist_prompts_to_read(
-            con,
-            [candidate_id, *transitioned_shortlist_ids],
-            read_id,
-        )
         reconcile_hidden_candidates(
             con,
             candidate_ids=[candidate_id, *transitioned_shortlist_ids],
@@ -16810,6 +17346,7 @@ def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
                         candidate_id,
                     ),
                 )
+                clear_unshortlisted_candidate_prompts(con, candidate_id)
                 raw_feedback_id = con.execute(
                     "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) VALUES(?,?,?,?)",
                     (candidate_id, "restore", previous_status, previous_shortlist_position),
@@ -17792,6 +18329,99 @@ def export_library(format: Annotated[str, Query()] = "csv") -> Response:
     return Response(
         content=payload,
         media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@app.get("/api/export/upcoming-releases.ics")
+def export_upcoming_releases_ics(
+    scope: Annotated[str, Query()] = "all",
+    author_familiarity: Annotated[str | None, Query()] = None,
+) -> Response:
+    normalized_scope = (scope or "all").strip().lower()
+    if normalized_scope not in {"all", "shortlist", "discover"}:
+        raise HTTPException(
+            400,
+            "Unsupported export scope. Use 'all', 'shortlist', or 'discover'.",
+        )
+
+    raw_familiarity = (author_familiarity or "").strip().lower()
+    if not raw_familiarity or raw_familiarity == "all":
+        clean_author_familiarity: str | None = None
+    elif raw_familiarity in {"followed_authors", "read_authors", "new_authors"}:
+        clean_author_familiarity = raw_familiarity
+    else:
+        raise HTTPException(
+            400,
+            "Unsupported author_familiarity filter. Use 'all', 'followed_authors', 'read_authors', or 'new_authors'.",
+        )
+
+    if normalized_scope == "shortlist":
+        items, _, _ = tracked_recommendations_page(
+            status="saved",
+            limit=None,
+            release_status="upcoming",
+            sort="release_asc",
+            author_familiarity=clean_author_familiarity,
+            include_imported=True,
+            track=False,
+            track_impressions=False,
+        )
+    elif normalized_scope == "discover":
+        items, _, _ = tracked_recommendations_page(
+            status="recommended",
+            limit=None,
+            release_status="upcoming",
+            sort="release_asc",
+            author_familiarity=clean_author_familiarity,
+            track=False,
+            track_impressions=False,
+        )
+    else:
+        shortlist_items, _, _ = tracked_recommendations_page(
+            status="saved",
+            limit=None,
+            release_status="upcoming",
+            sort="release_asc",
+            author_familiarity=clean_author_familiarity,
+            include_imported=True,
+            track=False,
+            track_impressions=False,
+        )
+        discover_items, _, _ = tracked_recommendations_page(
+            status="recommended",
+            limit=None,
+            release_status="upcoming",
+            sort="release_asc",
+            author_familiarity=clean_author_familiarity,
+            track=False,
+            track_impressions=False,
+        )
+        seen_ids: set[int] = set()
+        merged: list[dict[str, Any]] = []
+        for entry in (*shortlist_items, *discover_items):
+            raw_id = entry.get("id")
+            if raw_id is not None:
+                try:
+                    cid = int(raw_id)
+                except (TypeError, ValueError):
+                    cid = None
+                if cid is not None:
+                    if cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+            merged.append(entry)
+        merged.sort(key=release_date_sort_key)
+        items = merged
+
+    payload = build_upcoming_releases_ics(items, scope=normalized_scope)
+    filename = upcoming_calendar_filename(normalized_scope)
+    return Response(
+        content=payload,
+        media_type="text/calendar; charset=utf-8",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Cache-Control": "private, no-store",
@@ -21022,6 +21652,7 @@ def safe_settings(
     }
     if include_api_tokens:
         result["api_tokens"] = api_token_list()
+        result["feed_tokens"] = feed_token_list()
     return result
 
 
@@ -21073,6 +21704,176 @@ def delete_api_token(token_id: int):
 @app.post("/api/tokens/{token_id}/revoke")
 def revoke_api_token(token_id: int):
     return _revoke_api_token(token_id)
+
+
+def _create_feed_token(payload: FeedTokenCreateIn):
+    expires_arg = (
+        payload.expires_at
+        if "expires_at" in payload.model_fields_set
+        else identity_store._UNSET
+    )
+    try:
+        return identity_store.create_profile_feed_token(
+            current_profile_id() or "legacy",
+            payload.name,
+            expiration=payload.expiration,
+            expires_at=expires_arg,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _revoke_feed_token(token_id: int):
+    try:
+        identity_store.revoke_profile_feed_token(current_profile_id() or "legacy", token_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"revoked": True, "id": token_id, "tokens": feed_token_list()}
+
+
+@app.get("/api/settings/feed-tokens")
+def list_feed_tokens():
+    return {"tokens": feed_token_list()}
+
+
+@app.post("/api/settings/feed-tokens")
+def create_feed_token(payload: FeedTokenCreateIn):
+    return _create_feed_token(payload)
+
+
+@app.delete("/api/settings/feed-tokens/{token_id}")
+def delete_feed_token(token_id: int):
+    return _revoke_feed_token(token_id)
+
+
+@app.post("/api/settings/feed-tokens/{token_id}/revoke")
+def revoke_feed_token(token_id: int):
+    return _revoke_feed_token(token_id)
+
+
+def _render_atom_feed_response(
+    request: Request,
+    *,
+    feed_slug: str,
+    title: str,
+    subtitle: str,
+    items: Sequence[Mapping[str, Any]],
+) -> Response:
+    profile_id = current_profile_id() or "legacy"
+    xml_bytes = serialize_atom_feed(
+        feed_id=f"urn:bookward:feed:{profile_id}:{feed_slug}",
+        title=title,
+        subtitle=subtitle,
+        items=items,
+    )
+    etag = compute_feed_etag(xml_bytes)
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "private, no-store",
+        "Referrer-Policy": "no-referrer",
+    }
+    if etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    if request.method.upper() == "HEAD":
+        return Response(
+            content=b"",
+            status_code=200,
+            media_type=ATOM_MEDIA_TYPE,
+            headers=headers,
+        )
+    return Response(
+        content=xml_bytes,
+        status_code=200,
+        media_type=ATOM_MEDIA_TYPE,
+        headers=headers,
+    )
+
+
+@app.api_route("/feeds/{token}/discover.atom", methods=["GET", "HEAD"])
+def atom_discover_feed(
+    token: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    _ = token
+    items, _run_id, _has_more = tracked_recommendations_page(
+        status="recommended",
+        limit=limit,
+        offset=0,
+        track=False,
+        track_impressions=False,
+    )
+    return _render_atom_feed_response(
+        request,
+        feed_slug="discover",
+        title="Bookward — Discover",
+        subtitle="Personalized book recommendations from Bookward Discover.",
+        items=items,
+    )
+
+
+@app.api_route("/feeds/{token}/shortlist.atom", methods=["GET", "HEAD"])
+def atom_shortlist_feed(
+    token: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    _ = token
+    items, _run_id, _has_more = tracked_recommendations_page(
+        status="saved",
+        limit=limit,
+        offset=0,
+        include_imported=True,
+        track=False,
+        track_impressions=False,
+    )
+    return _render_atom_feed_response(
+        request,
+        feed_slug="shortlist",
+        title="Bookward — Shortlist",
+        subtitle="Saved books on your Bookward Shortlist.",
+        items=items,
+    )
+
+
+@app.api_route("/feeds/{token}/views/{preset_id}.atom", methods=["GET", "HEAD"])
+def atom_saved_view_feed(
+    token: str,
+    preset_id: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    _ = token
+    presets = saved_filter_presets_list()
+    try:
+        preset = resolve_feed_saved_view(preset_id, presets)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    query_kwargs, tag_filter = saved_view_query_kwargs(preset, limit=limit)
+    items, _run_id, _has_more = tracked_recommendations_page(**query_kwargs)
+    if tag_filter:
+        tag_key = tag_filter.casefold()
+        items = [
+            item
+            for item in items
+            if any(
+                str(tag).strip().casefold() == tag_key
+                for tag in (item.get("tags") or [])
+            )
+        ][:limit]
+
+    preset_name = str(preset.get("name") or preset_id).strip() or preset_id
+    view_label = "Shortlist" if str(preset.get("view") or "") == "saved" else "Discover"
+    return _render_atom_feed_response(
+        request,
+        feed_slug=f"view:{preset['id']}",
+        title=f"Bookward — {preset_name}",
+        subtitle=f"Saved {view_label} view from Bookward.",
+        items=items,
+    )
 
 class MutedAuthorIn(BaseModel):
     author: str = Field(min_length=1, max_length=256)

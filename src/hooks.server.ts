@@ -63,6 +63,17 @@ export function isPublicApiPath(pathname: string) {
 	return decoded === '/api/v1' || decoded.startsWith('/api/v1/');
 }
 
+export function isPublicFeedPath(pathname: string) {
+	let decoded: string;
+	try {
+		decoded = decodeURIComponent(pathname).replaceAll('\\', '/');
+	} catch {
+		return false;
+	}
+	if (decoded.split('/').some((segment) => segment === '.' || segment === '..')) return false;
+	return decoded.startsWith('/feeds/') && decoded.length > '/feeds/'.length;
+}
+
 export function isSetupPasswordPath(pathname: string) {
 	let decoded: string;
 	try {
@@ -345,6 +356,11 @@ export const handle: Handle = async ({ event, resolve }) => {
 		const session = event.cookies.get(SESSION_COOKIE);
 
 		if (isPublicApiPath(path)) return withSecurityHeaders(await resolve(event));
+		if (isPublicFeedPath(path)) {
+			const response = withSecurityHeaders(await resolve(event));
+			response.headers.set('referrer-policy', 'no-referrer');
+			return response;
+		}
 		const mutation = !['GET', 'HEAD', 'OPTIONS'].includes(event.request.method);
 		if (mutation) {
 			const origin = event.request.headers.get('origin');

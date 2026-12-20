@@ -1,0 +1,411 @@
+"""Atom 1.0 feed serialization and saved-view resolution for Bookward.
+
+Uses only Python's standard library (``xml.etree.ElementTree``) to serialize
+read-only Atom 1.0 XML feeds for Discover, Shortlist, and saved filter views.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import xml.etree.ElementTree as ET
+from collections.abc import Mapping, Sequence
+from datetime import UTC, date, datetime
+from typing import Any
+from urllib.parse import urlparse
+
+from .digest import is_digest_unsupported_semantic_preset
+
+ATOM_NAMESPACE = "http://www.w3.org/2005/Atom"
+ATOM_MEDIA_TYPE = "application/atom+xml; charset=utf-8"
+
+# XML 1.0 forbids control characters below 0x20 except TAB (0x09), LF (0x0A),
+# CR (0x0D), plus DEL (0x7F), UTF-16 surrogates, and U+FFFE/U+FFFF.
+_XML_ILLEGAL_CHARS_RE = re.compile(
+    r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\uD800-\uDFFF\uFFFE\uFFFF]"
+)
+_EPOCH_FALLBACK = "1970-01-01T00:00:00Z"
+
+
+def sanitize_xml_text(raw: object) -> str:
+    """Strip characters that are illegal in XML 1.0."""
+
+    if raw is None:
+        return ""
+    return _XML_ILLEGAL_CHARS_RE.sub("", str(raw))
+
+
+def _safe_http_url(raw: object) -> str | None:
+    text = sanitize_xml_text(raw).strip()
+    if not text:
+        return None
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return None
+    return text
+
+
+def _format_rfc3339(value: datetime) -> str:
+    if value.tzinfo is None:
+        normalized = value.replace(tzinfo=UTC)
+    else:
+        normalized = value.astimezone(UTC)
+    return normalized.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_atom_timestamp(raw: object) -> datetime | None:
+    """Parse common Bookward ISO/date strings into a UTC datetime."""
+
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
+    if isinstance(raw, date):
+        return datetime(raw.year, raw.month, raw.day, tzinfo=UTC)
+    text = sanitize_xml_text(raw).strip()
+    if not text:
+        return None
+    iso_candidate = text.replace(" ", "T")
+    if iso_candidate.endswith(("Z", "z")):
+        iso_candidate = iso_candidate[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(iso_candidate)
+        return (
+            parsed.replace(tzinfo=UTC)
+            if parsed.tzinfo is None
+            else parsed.astimezone(UTC)
+        )
+    except ValueError:
+        pass
+    year_month = re.fullmatch(r"(\d{4})-(\d{2})", text)
+    if year_month:
+        try:
+            return datetime(int(year_month.group(1)), int(year_month.group(2)), 1, tzinfo=UTC)
+        except ValueError:
+            return None
+    year_only = re.fullmatch(r"(\d{4})", text)
+    if year_only:
+        year_num = int(year_only.group(1))
+        if 1000 <= year_num <= 2100:
+            return datetime(year_num, 1, 1, tzinfo=UTC)
+    return None
+
+
+def _entry_updated_datetime(item: Mapping[str, Any]) -> datetime | None:
+    for field in (
+        "saved_at",
+        "updated_at",
+        "discovered_at",
+        "created_at",
+        "release_date",
+    ):
+        parsed = parse_atom_timestamp(item.get(field))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _entry_published_datetime(item: Mapping[str, Any]) -> datetime | None:
+    for field in ("release_date", "discovered_at", "created_at"):
+        parsed = parse_atom_timestamp(item.get(field))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _string_list(raw: Any) -> list[str]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for entry in raw:
+        cleaned = sanitize_xml_text(entry).strip()
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(cleaned)
+    return result
+
+
+def _build_entry_summary(item: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    author = sanitize_xml_text(item.get("author")).strip()
+    meta_bits: list[str] = []
+    if author:
+        meta_bits.append(f"By {author}")
+    score = item.get("score")
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        pct = round(score * 100) if 0 <= score <= 1 else round(score)
+        meta_bits.append(f"Match score: {pct}%")
+    series_name = sanitize_xml_text(item.get("series")).strip()
+    if series_name:
+        series_pos = sanitize_xml_text(item.get("series_position")).strip()
+        meta_bits.append(
+            f"Series: {series_name} #{series_pos}" if series_pos else f"Series: {series_name}"
+        )
+    page_count = item.get("page_count")
+    if isinstance(page_count, int) and page_count > 0:
+        meta_bits.append(f"{page_count} pages")
+    release_date = sanitize_xml_text(item.get("release_date")).strip()
+    if release_date:
+        meta_bits.append(f"Release: {release_date}")
+    source_name = sanitize_xml_text(item.get("source_name")).strip()
+    if source_name:
+        meta_bits.append(f"Source: {source_name}")
+    if meta_bits:
+        parts.append(" · ".join(meta_bits))
+
+    reasons = _string_list(item.get("reasons"))
+    if reasons:
+        parts.append("Why it matched: " + "; ".join(reasons[:4]))
+
+    description = sanitize_xml_text(item.get("description")).strip()
+    if description:
+        parts.append(description)
+
+    return "\n\n".join(parts)
+
+
+def serialize_atom_feed(
+    *,
+    feed_id: str,
+    title: str,
+    subtitle: str,
+    items: Sequence[Mapping[str, Any]],
+    self_url: str | None = None,
+    alternate_url: str | None = None,
+) -> bytes:
+    """Serialize recommendation items into a UTF-8 Atom 1.0 XML document."""
+
+    ET.register_namespace("", ATOM_NAMESPACE)
+
+    def _tag(name: str) -> str:
+        return f"{{{ATOM_NAMESPACE}}}{name}"
+
+    feed_el = ET.Element(_tag("feed"))
+
+    id_el = ET.SubElement(feed_el, _tag("id"))
+    id_el.text = sanitize_xml_text(feed_id).strip() or "urn:bookward:feed"
+
+    title_el = ET.SubElement(feed_el, _tag("title"))
+    title_el.text = sanitize_xml_text(title).strip() or "Bookward Feed"
+
+    clean_subtitle = sanitize_xml_text(subtitle).strip()
+    if clean_subtitle:
+        subtitle_el = ET.SubElement(feed_el, _tag("subtitle"))
+        subtitle_el.text = clean_subtitle
+
+    entry_timestamps = [_entry_updated_datetime(item) for item in items]
+    latest_dt = max(
+        (ts for ts in entry_timestamps if ts is not None),
+        default=None,
+    )
+    updated_el = ET.SubElement(feed_el, _tag("updated"))
+    updated_el.text = (
+        _format_rfc3339(latest_dt) if latest_dt is not None else _EPOCH_FALLBACK
+    )
+
+    safe_self = _safe_http_url(self_url)
+    if safe_self:
+        ET.SubElement(
+            feed_el,
+            _tag("link"),
+            {"rel": "self", "type": "application/atom+xml", "href": safe_self},
+        )
+    safe_alt = _safe_http_url(alternate_url)
+    if safe_alt:
+        ET.SubElement(
+            feed_el,
+            _tag("link"),
+            {"rel": "alternate", "type": "text/html", "href": safe_alt},
+        )
+
+    generator_el = ET.SubElement(feed_el, _tag("generator"))
+    generator_el.text = "Bookward"
+
+    for idx, item in enumerate(items):
+        entry_el = ET.SubElement(feed_el, _tag("entry"))
+
+        candidate_id = item.get("id")
+        entry_id_el = ET.SubElement(entry_el, _tag("id"))
+        if candidate_id is not None:
+            entry_id_el.text = f"urn:bookward:candidate:{sanitize_xml_text(candidate_id).strip()}"
+        else:
+            fallback_key = hashlib.sha256(
+                f"{item.get('title', '')}\0{item.get('author', '')}\0{idx}".encode("utf-8")
+            ).hexdigest()[:24]
+            entry_id_el.text = f"urn:bookward:entry:{fallback_key}"
+
+        book_title = sanitize_xml_text(item.get("title")).strip() or "Untitled book"
+        entry_title_el = ET.SubElement(entry_el, _tag("title"))
+        entry_title_el.text = book_title
+
+        author_name = sanitize_xml_text(item.get("author")).strip() or "Unknown author"
+        author_el = ET.SubElement(entry_el, _tag("author"))
+        author_name_el = ET.SubElement(author_el, _tag("name"))
+        author_name_el.text = author_name
+
+        item_updated = entry_timestamps[idx] or latest_dt
+        entry_updated_el = ET.SubElement(entry_el, _tag("updated"))
+        entry_updated_el.text = (
+            _format_rfc3339(item_updated) if item_updated is not None else _EPOCH_FALLBACK
+        )
+
+        item_published = _entry_published_datetime(item)
+        if item_published is not None:
+            entry_published_el = ET.SubElement(entry_el, _tag("published"))
+            entry_published_el.text = _format_rfc3339(item_published)
+
+        link_url = _safe_http_url(item.get("source_url")) or _safe_http_url(item.get("url"))
+        if link_url:
+            ET.SubElement(
+                entry_el,
+                _tag("link"),
+                {"rel": "alternate", "type": "text/html", "href": link_url},
+            )
+
+        for genre in _string_list(item.get("genres")):
+            ET.SubElement(entry_el, _tag("category"), {"term": genre})
+
+        summary_text = _build_entry_summary(item)
+        if summary_text:
+            summary_el = ET.SubElement(entry_el, _tag("summary"), {"type": "text"})
+            summary_el.text = summary_text
+
+    ET.indent(feed_el, space="  ")
+    serialized = ET.tostring(feed_el, encoding="unicode", xml_declaration=False)
+    return f'<?xml version="1.0" encoding="UTF-8"?>\n{serialized}\n'.encode("utf-8")
+
+
+def compute_feed_etag(xml_bytes: bytes) -> str:
+    """Compute a deterministic quoted ETag for serialized Atom XML."""
+
+    digest = hashlib.sha256(xml_bytes).hexdigest()[:32]
+    return f'"{digest}"'
+
+
+def etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """Return True if an HTTP If-None-Match header matches ``etag``."""
+
+    if not if_none_match:
+        return False
+    target = etag.strip()
+    if target.startswith("W/"):
+        target = target[2:].strip()
+    for raw_part in if_none_match.split(","):
+        candidate = raw_part.strip()
+        if not candidate:
+            continue
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:].strip()
+        if candidate == target:
+            return True
+    return False
+
+
+def resolve_feed_saved_view(
+    preset_id: str,
+    presets: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Find a saved view preset by ID and reject semantic-search presets.
+
+    Raises:
+        LookupError: if no preset matches ``preset_id``.
+        ValueError: if the matched preset uses semantic search with a query.
+    """
+
+    clean_id = str(preset_id or "").strip()
+    for item in presets:
+        if str(item.get("id") or "").strip() == clean_id:
+            if is_digest_unsupported_semantic_preset(item):
+                raise ValueError(
+                    "Atom feeds do not support saved views with semantic search queries."
+                )
+            return dict(item)
+    raise LookupError("Saved view not found.")
+
+
+def saved_view_query_kwargs(
+    preset: Mapping[str, Any],
+    *,
+    limit: int,
+) -> tuple[dict[str, Any], str]:
+    """Build ``tracked_recommendations_page`` kwargs and optional Shortlist tag filter."""
+
+    view = str(preset.get("view") or "discover").strip().lower()
+    raw_filters = preset.get("filters")
+    filters = raw_filters if isinstance(raw_filters, Mapping) else {}
+
+    search_raw = str(filters.get("q") or "").strip()
+    genre_raw = str(filters.get("genre") or "").strip()
+    exclude_genres_raw = filters.get("exclude_genres")
+    exclude_genres = (
+        [str(g).strip() for g in exclude_genres_raw if str(g).strip()]
+        if isinstance(exclude_genres_raw, Sequence)
+        and not isinstance(exclude_genres_raw, (str, bytes))
+        else None
+    )
+    published_after_raw = filters.get("published_after")
+    published_after = (
+        int(published_after_raw)
+        if isinstance(published_after_raw, int) and not isinstance(published_after_raw, bool)
+        else None
+    )
+    published_before_raw = filters.get("published_before")
+    published_before = (
+        int(published_before_raw)
+        if isinstance(published_before_raw, int) and not isinstance(published_before_raw, bool)
+        else None
+    )
+    length_raw = str(filters.get("length") or "").strip().lower()
+    series_mode_raw = str(filters.get("series_mode") or "").strip().lower()
+    author_familiarity_raw = str(filters.get("author_familiarity") or "").strip().lower()
+    release_status_raw = str(filters.get("release_status") or "").strip().lower()
+    source_id_raw = filters.get("source_id")
+    source_id = (
+        int(source_id_raw)
+        if view == "discover"
+        and isinstance(source_id_raw, int)
+        and not isinstance(source_id_raw, bool)
+        else None
+    )
+    sort_raw = str(filters.get("sort") or "").strip().lower()
+    owned_only = bool(filters.get("owned_only")) if view == "saved" else False
+    book_format_raw = str(filters.get("book_format") or "").strip().lower() if view == "saved" else ""
+    tag_filter = str(filters.get("tag") or "").strip() if view == "saved" else ""
+
+    kwargs: dict[str, Any] = {
+        "status": "saved" if view == "saved" else "recommended",
+        "limit": None if tag_filter else limit,
+        "offset": 0,
+        "search": search_raw or None,
+        "search_mode": "literal",
+        "genre": genre_raw or None,
+        "exclude_genres": exclude_genres or None,
+        "source_id": source_id,
+        "length": length_raw if length_raw and length_raw != "all" else None,
+        "series_mode": series_mode_raw if series_mode_raw and series_mode_raw != "all" else None,
+        "author_familiarity": (
+            author_familiarity_raw
+            if author_familiarity_raw and author_familiarity_raw != "all"
+            else None
+        ),
+        "published_after": published_after,
+        "published_before": published_before,
+        "release_status": (
+            release_status_raw if release_status_raw and release_status_raw != "all" else None
+        ),
+        "owned_only": owned_only,
+        "book_format": book_format_raw or None,
+        "sort": sort_raw or None,
+        "include_imported": view == "saved",
+        "track": False,
+        "track_impressions": False,
+    }
+    return kwargs, tag_filter

@@ -21,6 +21,7 @@
     CircleUserRound,
     Clock,
     Compass,
+    Download,
     EllipsisVertical,
     ExternalLink,
     KeyRound,
@@ -343,6 +344,7 @@
     PageSource,
     RemoveReadBookItem,
   } from "#lib/components/reader/types.js";
+  import type AuthorBacklistModalType from "#lib/components/reader/AuthorBacklistModal.svelte";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
@@ -466,8 +468,14 @@
     }
   }
 
-  async function hydrateReadingChallengesIfNeeded() {
-    if (readingChallengesHydrated || readingChallengesLoading) return;
+  async function hydrateReadingChallengesIfNeeded(options?: { force?: boolean }) {
+    const force = Boolean(options?.force);
+    if (!force && (readingChallengesHydrated || readingChallengesLoading)) return;
+    if (force) {
+      readingChallengesGeneration += 1;
+      readingChallengesAbortController?.abort();
+      readingChallengesAbortController = null;
+    }
     readingChallengesLoading = true;
     const generation = readingChallengesGeneration;
     const controller = new AbortController();
@@ -556,14 +564,18 @@
     typeof ReadingHistoryPanelType | null
   >(null);
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
+  let AuthorBacklistModalComponent = $state<typeof AuthorBacklistModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
+  let authorModalTarget = $state<{ author: string; key?: string | null } | null>(null);
+  let authorModalOpener = $state<Element | null>(null);
 
   let sourcesViewPromise: Promise<typeof SourcesViewType> | null = null;
   let settingsViewPromise: Promise<typeof SettingsViewType> | null = null;
   let readingHistoryPanelPromise: Promise<typeof ReadingHistoryPanelType> | null =
     null;
   let markReadModalPromise: Promise<typeof MarkReadModalType> | null = null;
+  let authorBacklistModalPromise: Promise<typeof AuthorBacklistModalType> | null = null;
   let librarrModalPromise: Promise<typeof LibrarrModalType> | null = null;
 
   function loadSourcesView() {
@@ -651,6 +663,69 @@
         throw error;
       });
     return markReadModalPromise;
+  }
+
+  function loadAuthorBacklistModal() {
+    if (AuthorBacklistModalComponent) {
+      return Promise.resolve(AuthorBacklistModalComponent);
+    }
+    authorBacklistModalPromise ??= import(
+      "#lib/components/reader/AuthorBacklistModal.svelte"
+    )
+      .then((mod) => {
+        AuthorBacklistModalComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        authorBacklistModalPromise = null;
+        throw error;
+      });
+    return authorBacklistModalPromise;
+  }
+
+  function openAuthorBacklistModal(
+    authorName: string,
+    opener?: Element | null,
+    key?: string | null,
+  ) {
+    const cleanedAuthor = authorName.trim();
+    const cleanedKey = key?.trim() ?? "";
+    if (!cleanedAuthor && !cleanedKey) return;
+    authorModalOpener =
+      opener ?? (typeof document !== "undefined" ? document.activeElement : null);
+    authorModalTarget = {
+      author: cleanedAuthor,
+      key: cleanedKey || null,
+    };
+    if (!AuthorBacklistModalComponent) {
+      void loadAuthorBacklistModal();
+    }
+  }
+
+  function closeAuthorBacklistModal() {
+    authorModalTarget = null;
+    authorModalOpener = null;
+  }
+
+  function filterAuthorInView(
+    target: "discover" | "saved" | "decisions" | "history",
+    authorName: string,
+  ) {
+    const cleaned = authorName.trim();
+    if (!cleaned) return;
+    if (target === "history") {
+      go("decisions", "read");
+      setSearchForView("decisions", cleaned);
+      return;
+    }
+    if (target === "decisions") {
+      go("decisions", "all");
+      setSearchForView("decisions", cleaned);
+      return;
+    }
+    clearFiltersForView(target);
+    go(target);
+    setSearchForView(target, cleaned);
   }
 
   function loadLibrarrModal() {
@@ -1510,6 +1585,8 @@
   let shortlistBulkUndoCounter = 0;
   let apiTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
   let revealedApiToken = $state<string | null>(null);
+  let feedTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
+  let revealedFeedToken = $state<string | null>(null);
   let transientNotice = $state<TransientNotice | null>(null);
   let undoBanners = $state<UndoBanner[]>([]);
   let undoBanner = $state<UndoBanner | null>(null);
@@ -2099,9 +2176,68 @@
     discoverAuthorFamiliarity = nextFamiliarity;
     syncViewFilterUrl("discover", { authorFamiliarity: nextFamiliarity });
   }
+  let upcomingCalendarExporting = $state(false);
+  let upcomingCalendarExportError = $state("");
+
+  async function downloadUpcomingCalendar(
+    scope: "shortlist" | "discover",
+    authorFamiliarity: string,
+  ) {
+    if (typeof window === "undefined" || upcomingCalendarExporting) return;
+    upcomingCalendarExporting = true;
+    upcomingCalendarExportError = "";
+    const params = new URLSearchParams({ scope });
+    if (authorFamiliarity && authorFamiliarity !== "all") {
+      params.set("author_familiarity", authorFamiliarity);
+    }
+    const fallbackErrorMessage =
+      "Could not export upcoming releases as an iCalendar (.ics) file. Please try again in a moment.";
+    try {
+      const response = await fetch(`/api/export/upcoming-releases?${params.toString()}`, {
+        headers: { ...profileHeaders },
+      });
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as {
+          message?: unknown;
+          detail?: unknown;
+        };
+        throw new Error(payloadErrorMessage(payload, fallbackErrorMessage));
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("content-disposition") ?? "";
+      const filenameMatch = /filename="?([^";]+)"?/i.exec(disposition);
+      const fallbackDate = new Date().toISOString().slice(0, 10);
+      const filename =
+        filenameMatch?.[1]?.trim() ||
+        `bookward-upcoming-${scope}-${fallbackDate}.ics`;
+      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = filename;
+        link.style.display = "none";
+        document.body.appendChild(link);
+        try {
+          link.click();
+        } finally {
+          link.remove();
+          URL.revokeObjectURL(objectUrl);
+        }
+      }
+    } catch (error) {
+      upcomingCalendarExportError = clientFetchErrorMessage(
+        error,
+        fallbackErrorMessage,
+      );
+    } finally {
+      upcomingCalendarExporting = false;
+    }
+  }
+
   function setReleaseStatusForView(view: FilterableView, value: string) {
     if (view !== "discover" && view !== "saved") return;
     const nextStatus = readReleaseStatus(value);
+    upcomingCalendarExportError = "";
     recommendationsImmediate = false;
     if (view === "saved") {
       if (savedReleaseStatus === nextStatus) return;
@@ -4641,6 +4777,9 @@
   const unfilteredDecisionsHasMore = $derived(
     decisionsHasMoreOverride ?? Boolean(data.decisions_has_more),
   );
+  const wrapUpDnfDecisions = $derived(
+    unfilteredDecisionBooks.filter((book) => book.status === "dnf"),
+  );
   const decisionsHasMore = $derived(
     decisionFilter === "read"
       ? false
@@ -5960,6 +6099,9 @@
         const nextToken = tokenForView(view, revealedApiToken);
         if (!nextToken) apiTokenCopyStatus = null;
         revealedApiToken = nextToken;
+        const nextFeedToken = tokenForView(view, revealedFeedToken);
+        if (!nextFeedToken) feedTokenCopyStatus = null;
+        revealedFeedToken = nextFeedToken;
         if (view !== "settings") {
           pendingSettingsSectionId = null;
           pendingSettingsAnchorId = null;
@@ -7327,6 +7469,16 @@
               ),
             }
           : {}),
+        ...(Array.isArray(delta.profile.feed_tokens)
+          ? {
+              feed_tokens: delta.profile.feed_tokens.filter(
+                (token) =>
+                  !token.revoked_at &&
+                  (typeof delta.feedTokenRevokedId !== "number" ||
+                    token.id !== delta.feedTokenRevokedId),
+              ),
+            }
+          : {}),
       };
       if (Array.isArray(delta.profile.muted_authors)) {
         const nextMutedKeys = new Set(
@@ -7630,6 +7782,26 @@
         ...workspaceProfile,
         api_tokens: workspaceProfile.api_tokens.filter(
           (token) => !token.revoked_at && token.id !== delta.apiTokenRevokedId,
+        ),
+      };
+    }
+    if (delta.feedTokenAdded) {
+      const added = delta.feedTokenAdded;
+      workspaceProfile = {
+        ...workspaceProfile,
+        feed_tokens: [
+          added,
+          ...(workspaceProfile.feed_tokens ?? []).filter(
+            (token) => !token.revoked_at && token.id !== added.id,
+          ),
+        ],
+      };
+    }
+    if (typeof delta.feedTokenRevokedId === "number") {
+      workspaceProfile = {
+        ...workspaceProfile,
+        feed_tokens: (workspaceProfile.feed_tokens ?? []).filter(
+          (token) => !token.revoked_at && token.id !== delta.feedTokenRevokedId,
         ),
       };
     }
@@ -8926,10 +9098,10 @@
     };
   }
 
-  function optimisticMuteAuthor(book: PageBook, closeMenu?: () => void) {
+  function optimisticMuteAuthorByName(authorName: string, closeMenu?: () => void) {
     return () => {
       closeMenu?.();
-      const primary = extractPrimaryMutedAuthor(book.author);
+      const primary = extractPrimaryMutedAuthor(authorName);
       if (!primary) return undefined;
       const previous = [...(workspaceProfile.muted_authors ?? [])];
       const previousFollowed = [...(workspaceProfile.followed_authors ?? [])];
@@ -8964,6 +9136,10 @@
         },
       };
     };
+  }
+
+  function optimisticMuteAuthor(book: PageBook, closeMenu?: () => void) {
+    return optimisticMuteAuthorByName(book.author, closeMenu);
   }
 
   function optimisticUnmuteAuthor(key: string, bannerKey?: string) {
@@ -10684,6 +10860,7 @@
           );
           selectedShortlistIds = remainingSelected;
           void refreshCurrentView();
+          void hydrateReadingChallengesIfNeeded({ force: true });
           void tick().then(() => {
             if (typeof document !== "undefined" && isFocusLost()) {
               (
@@ -11186,6 +11363,7 @@
     if (customListsLoaded || customListsPanelOpen) {
       await loadCustomLists(true);
     }
+    await hydrateReadingChallengesIfNeeded({ force: true });
     if (activeView === "discover" && hasActiveDiscoverFilter) {
       reloadFilteredDiscover();
     }
@@ -11248,6 +11426,13 @@
     } else if (formState) {
       revealedApiToken = null;
       apiTokenCopyStatus = null;
+    }
+    if (formState?.feedToken) {
+      revealedFeedToken = formState.feedToken;
+      feedTokenCopyStatus = null;
+    } else if (formState) {
+      revealedFeedToken = null;
+      feedTokenCopyStatus = null;
     }
   });
 
@@ -11947,11 +12132,16 @@
 
   $effect(() => {
     const nextChallenges = data.readingChallenges;
+    const nextShortlist = data.challengeShortlistBooks;
+    if (!data.readingChallengesLoaded) {
+      previousDataReadingChallenges = nextChallenges;
+      previousDataChallengeShortlistBooks = nextShortlist;
+      return;
+    }
     if (previousDataReadingChallenges !== nextChallenges && Array.isArray(nextChallenges)) {
       previousDataReadingChallenges = nextChallenges;
       workspaceReadingChallenges = nextChallenges;
     }
-    const nextShortlist = data.challengeShortlistBooks;
     if (
       previousDataChallengeShortlistBooks !== nextShortlist &&
       Array.isArray(nextShortlist)
@@ -11959,9 +12149,7 @@
       previousDataChallengeShortlistBooks = nextShortlist;
       workspaceChallengeShortlistBooks = nextShortlist;
     }
-    if (data.readingChallengesLoaded) {
-      readingChallengesHydrated = true;
-    }
+    readingChallengesHydrated = true;
   });
 
   $effect(() => {
@@ -13002,6 +13190,7 @@
           use:stickyShellToast
           inert={Boolean(
             (markReadBook && MarkReadModalComponent) ||
+              (authorModalTarget && AuthorBacklistModalComponent) ||
               (librarrSearchOpen && LibrarrModalComponent) ||
               (removeReadItem && RemoveReadModalComponent),
           )}
@@ -13236,7 +13425,7 @@
             {/each}
             {#if transientNotice}
               <div
-                class="w-full shrink-0"
+                class="grid w-full shrink-0 grid-cols-1"
                 role="group"
                 aria-label={formIsError
                   ? "Action error notification"
@@ -13252,7 +13441,7 @@
                   <div
                     in:fly={{ x: 24, y: -8, duration: motionDuration(240) }}
                     out:fly={{ x: 16, duration: motionDuration(170) }}
-                    class={`relative w-full overflow-hidden rounded-2xl border bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl ${formIsError ? "border-error-500/25" : formIsPending ? "border-secondary-500/25" : "border-success-500/25"}`}
+                    class={`relative col-start-1 row-start-1 w-full overflow-hidden rounded-2xl border bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl ${formIsError ? "border-error-500/25" : formIsPending ? "border-secondary-500/25" : "border-success-500/25"}`}
                   >
                     <span
                       aria-hidden="true"
@@ -13658,6 +13847,26 @@
                   <option value="published">Published now</option>
                   <option value="upcoming">Upcoming</option>
                 </LabeledSelect>
+                {#if viewReleaseStatus === "upcoming"}
+                  <button
+                    type="button"
+                    data-upcoming-calendar-export
+                    class="btn btn-sm btn-reflow min-h-11 shrink-0 gap-1.5 border border-surface-400-600/40 preset-tonal-surface"
+                    aria-disabled={upcomingCalendarExporting || undefined}
+                    aria-busy={upcomingCalendarExporting}
+                    onclick={() =>
+                      void downloadUpcomingCalendar(
+                        view === "saved" ? "shortlist" : "discover",
+                        viewAuthorFamiliarity,
+                      )}
+                  >
+                    {#if upcomingCalendarExporting}
+                      <RefreshCw size={15} class="animate-spin" aria-hidden="true" /> Exporting .ics…
+                    {:else}
+                      <Download size={15} aria-hidden="true" /> Download .ics
+                    {/if}
+                  </button>
+                {/if}
               {/if}
               {#if view === "discover" && !digestVisible}
                 <LabeledSelect
@@ -13808,6 +14017,7 @@
                 {/if}
               {/if}
           </div>
+          <InlineAlert message={upcomingCalendarExportError} class="mt-3" />
         </section>
         {#if (view === "discover" && !digestVisible) || view === "saved"}
           <SavedViewsBar
@@ -14730,11 +14940,12 @@
                       <button
                         type="button"
                         data-author-search
+                        data-author-backlist-trigger
                         class="group focus-ring inline-flex min-h-8 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-left text-base text-surface-700-300 transition-colors hover:text-primary-600-400"
-                        aria-label={`Search books by ${book.author}`}
-                        title={`Search for ${book.author}`}
-                        onclick={() => setSearchForView(view, book.author)}
-                      ><span class="text-reflow">{book.author}</span><Search size={14} class="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" /></button>
+                        aria-label={`View backlist for ${book.author}`}
+                        title={`View all books by ${book.author}`}
+                        onclick={(event) => openAuthorBacklistModal(book.author, event.currentTarget)}
+                      ><span class="text-reflow">{book.author}</span><BookOpen size={14} class="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" /></button>
                       {#if bookAuthorFollowed}
                         <span
                           class="badge badge-sm preset-tonal-primary inline-flex items-center gap-1"
@@ -16119,6 +16330,7 @@
                 author: book.author,
               })}
             onOpenSeriesInView={openStartedSeriesInView}
+            onOpenAuthorModal={openAuthorBacklistModal}
             mutedSeries={workspaceProfile.muted_series ?? []}
             readingGoals={workspaceProfile.reading_goals ?? {}}
             readingChallenges={workspaceReadingChallenges}
@@ -16139,6 +16351,8 @@
             onScoreJobQueued={handleReaderScoreJobQueued}
             {customLists}
             onRefreshCustomLists={() => loadCustomLists(true)}
+            dnfDecisions={wrapUpDnfDecisions}
+            decisionsHasMore={unfilteredDecisionsHasMore}
           />
         {:else}
           <section
@@ -16197,6 +16411,12 @@
         contextKey={`shortlist-position-${shortlistPositionAnnouncementSeq}`}
         announceOnMount={true}
         paused={activeView !== "saved"}
+      />
+      <StatusRegion
+        message={upcomingCalendarExporting ? "Preparing upcoming releases (.ics) calendar export…" : ""}
+        immediate={true}
+        contextKey={activeView}
+        paused={activeView !== "discover" && activeView !== "saved"}
       />
       <!-- Layer each view in the same grid cell so fade intros/outros overlap instead of leaving a blank frame. -->
       <div class="grid min-h-[20rem] min-w-0">
@@ -16330,6 +16550,8 @@
                 {optimisticLibrarr}
                 {revealedApiToken}
                 bind:apiTokenCopyStatus
+                {revealedFeedToken}
+                bind:feedTokenCopyStatus
                 {setPending}
                 {isPending}
                 onOptimisticUnmuteSeries={optimisticUnmuteSeries}
@@ -16417,6 +16639,42 @@
           ></span>{/if}</button
       >{/each}
   </nav>
+  {#if authorModalTarget && AuthorBacklistModalComponent}
+    {@const AuthorBacklistModal = AuthorBacklistModalComponent}
+    <AuthorBacklistModal
+      open={Boolean(authorModalTarget)}
+      author={authorModalTarget.author}
+      authorKey={authorModalTarget.key ?? null}
+      opener={authorModalOpener}
+      profileId={data.user?.profile_id}
+      {activeView}
+      {profileHeaders}
+      {followedAuthors}
+      mutedAuthors={workspaceProfile.muted_authors ?? []}
+      {setPending}
+      {isPending}
+      optimisticFollowAuthor={(authorName) => optimisticFollowAuthor(authorName)}
+      optimisticUnfollowAuthor={(key) => optimisticUnfollowAuthor(key)}
+      optimisticMuteAuthor={(authorName) => optimisticMuteAuthorByName(authorName)}
+      optimisticUnmuteAuthor={(key) => optimisticUnmuteAuthor(key)}
+      {optimisticDecision}
+      onFilterCurrentTab={
+        activeView === "discover" || activeView === "saved" || activeView === "decisions"
+          ? (authorName) => {
+              if (
+                activeView === "discover" ||
+                activeView === "saved" ||
+                activeView === "decisions"
+              ) {
+                setSearchForView(activeView, authorName);
+              }
+            }
+          : undefined
+      }
+      onFilterInView={filterAuthorInView}
+      onClose={closeAuthorBacklistModal}
+    />
+  {/if}
   {#if markReadBook && MarkReadModalComponent}
     {@const MarkReadModal = MarkReadModalComponent}
     <MarkReadModal

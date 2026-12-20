@@ -480,3 +480,39 @@ input.input[readonly][aria-busy='true'] {
 			inset 0 0 0 4px Canvas;
 	}
 }
+
+@media print {
+	[data-sticky-shell],
+	[data-sticky-shell] > #main-content {
+		height: auto !important;
+		max-height: none !important;
+		overflow: visible !important;
+	}
+
+	[data-sticky-shell] > header,
+	[data-sticky-shell] > nav,
+	[data-sticky-toast-stack],
+	[data-wrap-up-controls],
+	[data-wrap-up-header] {
+		display: none !important;
+	}
+
+	body:has([data-reading-wrap-up-open='true']) [data-taste-summary] > :not([data-reading-wrap-up-section]),
+	body:has([data-reading-wrap-up-open='true']) [data-taste-summary] ~ *,
+	body:has([data-reading-wrap-up-open='true']) #main-content > :not(:has([data-reading-wrap-up-open='true'])),
+	body:has([data-reading-wrap-up-open='true']) [aria-label='Read books'] > :not([data-taste-summary]) {
+		display: none !important;
+	}
+
+	[data-reading-wrap-up-section] {
+		border-top: 0 !important;
+		margin-top: 0 !important;
+		padding-top: 0 !important;
+		print-color-adjust: exact;
+		-webkit-print-color-adjust: exact;
+	}
+
+	[data-reading-wrap-up-body] > * {
+		break-inside: avoid;
+	}
+}

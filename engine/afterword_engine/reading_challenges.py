@@ -608,18 +608,27 @@ def promote_shortlist_prompts_to_read(
     if not _tables_exist(con):
         return 0
     placeholders = ",".join("?" for _ in unique_ids)
+    eligible_rows = con.execute(
+        f"SELECT id FROM candidates "
+        f"WHERE id IN ({placeholders}) AND status IN ('saved', 'imported', 'read')",
+        tuple(unique_ids),
+    ).fetchall()
+    eligible_ids = sorted(int(row["id"]) for row in eligible_rows)
+    if not eligible_ids:
+        return 0
+    eligible_placeholders = ",".join("?" for _ in eligible_ids)
     affected_challenges = con.execute(
         f"SELECT DISTINCT challenge_id FROM reading_challenge_prompts "
-        f"WHERE candidate_id IN ({placeholders}) AND read_id IS NULL",
-        tuple(unique_ids),
+        f"WHERE candidate_id IN ({eligible_placeholders}) AND read_id IS NULL",
+        tuple(eligible_ids),
     ).fetchall()
     if not affected_challenges:
         return 0
     cur = con.execute(
         "UPDATE reading_challenge_prompts "
         "SET read_id = ?, candidate_id = NULL, updated_at = CURRENT_TIMESTAMP "
-        f"WHERE candidate_id IN ({placeholders}) AND read_id IS NULL",
-        (read_id, *unique_ids),
+        f"WHERE candidate_id IN ({eligible_placeholders}) AND read_id IS NULL",
+        (read_id, *eligible_ids),
     )
     challenge_ids = [int(row["challenge_id"]) for row in affected_challenges]
     if challenge_ids:

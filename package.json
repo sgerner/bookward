@@ -23,21 +23,21 @@
 	},
 	"dependencies": {
 		"@skeletonlabs/skeleton": "5.0.7",
-		"@lucide/svelte": "1.89.0",
+		"@lucide/svelte": "1.93.0",
 		"zod": "4.6.7"
 	},
 	"devDependencies": {
-		"@types/node": "24.19.4",
+		"@types/node": "24.19.5",
 		"@sveltejs/adapter-node": "6.0.7",
-		"@sveltejs/kit": "3.5.2",
+		"@sveltejs/kit": "3.5.3",
 		"@sveltejs/vite-plugin-svelte": "7.3.3",
 		"@tailwindcss/node": "4.3.5",
 		"@tailwindcss/vite": "4.3.5",
-		"svelte": "5.60.2",
-		"svelte-check": "4.7.9",
+		"svelte": "5.61.1",
+		"svelte-check": "4.8.1",
 		"tailwindcss": "4.3.5",
 		"typescript": "6.0.3",
-		"vite": "8.4.2",
+		"vite": "8.4.4",
 		"vitest": "5.1.2"
 	},
 	"allowScripts": {}

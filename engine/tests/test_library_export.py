@@ -1417,5 +1417,3 @@ def test_combined_contributor_and_shelf_acquisition_round_trip(
         assert reimported_read["acquisition_source"] == "Powell's Books"
         assert reimported_read["acquired_at"] == "2025-11-05"
         assert reimported_read["purchase_price"] == "$19.00"
-
-

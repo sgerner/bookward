@@ -215,6 +215,26 @@ async function buildReaderShellBundle(): Promise<{ js: string; css: string }> {
                 { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } },
               );
             }
+            if (parsed.pathname === '/api/reading-history') {
+              return new Response(
+                JSON.stringify({
+                  items: Array.isArray(harnessProps.data?.history) ? harnessProps.data.history : [],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } },
+              );
+            }
+            if (parsed.pathname === '/api/reading-history/scores') {
+              return new Response(
+                JSON.stringify({ scores: [] }),
+                { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } },
+              );
+            }
+            if (parsed.pathname === '/api/lists') {
+              return new Response(
+                JSON.stringify({ lists: [] }),
+                { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } },
+              );
+            }
             return nativeFetch(input, init);
           };
 
@@ -949,6 +969,305 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
         expect(
           await cdp.evaluate<string>("getComputedStyle(document.getElementById('main-content')).overflowY"),
         ).toBe("visible");
+
+        // 7. Verify AssignToPromptControl promotes to :popover-open with clamped fixed positioning on Shortlist (1280x800, 375x812) and Reading History (375x812)
+        const promptData = {
+          ...data,
+          readingChallengesLoaded: true,
+          readingChallenges: [
+            {
+              id: 1,
+              title: "2026 Reading Challenge",
+              year: "2026",
+              description: "Speculative and translated favorites",
+              archived: false,
+              total_prompts: 2,
+              completed_prompts: 0,
+              planned_prompts: 0,
+              created_at: "2026-01-01T00:00:00Z",
+              updated_at: "2026-01-01T00:00:00Z",
+              prompts: [
+                {
+                  id: 11,
+                  challenge_id: 1,
+                  title: "A space opera with political intrigue",
+                  position: 1,
+                  candidate_id: null,
+                  read_id: null,
+                  status: "open",
+                  completed: false,
+                  planned_book: null,
+                  completed_book: null,
+                  created_at: "2026-01-01T00:00:00Z",
+                  updated_at: "2026-01-01T00:00:00Z",
+                },
+                {
+                  id: 12,
+                  challenge_id: 1,
+                  title: "A Hugo Award winner",
+                  position: 2,
+                  candidate_id: null,
+                  read_id: null,
+                  status: "open",
+                  completed: false,
+                  planned_book: null,
+                  completed_book: null,
+                  created_at: "2026-01-01T00:00:00Z",
+                  updated_at: "2026-01-01T00:00:00Z",
+                },
+              ],
+            },
+          ],
+          history: [
+            {
+              id: 301,
+              title: "Ancillary Justice",
+              author: "Ann Leckie",
+              rating: 5,
+              read_at: "2026-02-14",
+              source: "manual",
+              created_at: "2026-02-14T12:00:00Z",
+              page_count: 409,
+              genres: ["Science Fiction", "Space Opera"],
+              rank_score: null,
+              algorithm_score: null,
+              algorithm_explanation: [],
+              metadata_confidence: 0.95,
+            },
+          ],
+        };
+
+        const checkShortlistPromptPopover = async (viewport: {
+          width: number;
+          height: number;
+          mobile: boolean;
+        }) => {
+          await cdp!.send("Emulation.setDeviceMetricsOverride", {
+            width: viewport.width,
+            height: viewport.height,
+            deviceScaleFactor: 2,
+            mobile: viewport.mobile,
+          });
+          await cdp!.evaluate(
+            `window.__shellHarness.mountHome(${JSON.stringify(promptData)}, null, '/?view=saved')`,
+          );
+          await new Promise((r) => setTimeout(r, 80));
+
+          const openMetrics = await cdp!.evaluate<{
+            articleOverflowX: string;
+            articleOverflowY: string;
+            isPopoverOpen: boolean;
+            position: string;
+            panelLeft: number;
+            panelRight: number;
+            panelTop: number;
+            panelBottom: number;
+            headerBottom: number;
+            bottomLimit: number;
+            planButtonsCount: number;
+            allPlanButtonsHit: boolean;
+          }>(`(async () => {
+            const article = document.querySelector('#main-content article');
+            const trigger = article.querySelector('button[aria-label^="Assign "][aria-controls]');
+            trigger.scrollIntoView({ block: 'center' });
+            await new Promise((r) => requestAnimationFrame(r));
+            const panelId = trigger.getAttribute('aria-controls');
+            trigger.click();
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            await new Promise((r) => setTimeout(r, 40));
+
+            const panel = document.getElementById(panelId);
+            const pr = panel.getBoundingClientRect();
+            const header = document.querySelector('[data-sticky-shell] > header');
+            const nav = document.querySelector('[data-sticky-shell] > nav[aria-label="Mobile navigation"]');
+            const navVisible = nav && getComputedStyle(nav).display !== 'none';
+            const bottomLimit = navVisible ? nav.getBoundingClientRect().top : window.innerHeight;
+            const planButtons = Array.from(panel.querySelectorAll('button[data-assign-prompt-submit]'));
+            const allPlanButtonsHit = planButtons.length > 0 && planButtons.every((btn) => {
+              const br = btn.getBoundingClientRect();
+              const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+              return Boolean(hit && (hit === btn || btn.contains(hit)));
+            });
+            const articleStyle = getComputedStyle(article);
+            return {
+              articleOverflowX: articleStyle.overflowX,
+              articleOverflowY: articleStyle.overflowY,
+              isPopoverOpen: panel.matches(':popover-open'),
+              position: getComputedStyle(panel).position,
+              panelLeft: Math.round(pr.left * 10) / 10,
+              panelRight: Math.round(pr.right * 10) / 10,
+              panelTop: Math.round(pr.top * 10) / 10,
+              panelBottom: Math.round(pr.bottom * 10) / 10,
+              headerBottom: header ? Math.round(header.getBoundingClientRect().bottom * 10) / 10 : 0,
+              bottomLimit: Math.round(bottomLimit * 10) / 10,
+              planButtonsCount: planButtons.length,
+              allPlanButtonsHit,
+            };
+          })()`);
+
+          expect(openMetrics.articleOverflowX).toBe("hidden");
+          expect(openMetrics.articleOverflowY).toBe("hidden");
+          expect(openMetrics.isPopoverOpen).toBe(true);
+          expect(openMetrics.position).toBe("fixed");
+          expect(openMetrics.panelLeft).toBeGreaterThanOrEqual(7.5);
+          expect(openMetrics.panelRight).toBeLessThanOrEqual(viewport.width - 7.5);
+          expect(openMetrics.panelTop).toBeGreaterThanOrEqual(openMetrics.headerBottom + 7.5);
+          expect(openMetrics.panelBottom).toBeLessThanOrEqual(openMetrics.bottomLimit - 7.5);
+          expect(openMetrics.planButtonsCount).toBe(2);
+          expect(openMetrics.allPlanButtonsHit).toBe(true);
+
+          await cdp!.send("Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key: "Escape",
+            code: "Escape",
+            windowsVirtualKeyCode: 27,
+          });
+          await cdp!.send("Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: "Escape",
+            code: "Escape",
+            windowsVirtualKeyCode: 27,
+          });
+          await new Promise((r) => setTimeout(r, 40));
+
+          const escapeMetrics = await cdp!.evaluate<{
+            isPopoverOpen: boolean;
+            panelHidden: boolean;
+            inlineCleared: boolean;
+            focusRestoredToTrigger: boolean;
+          }>(`(() => {
+            const article = document.querySelector('#main-content article');
+            const trigger = article.querySelector('button[aria-label^="Assign "][aria-controls]');
+            const panel = document.getElementById(trigger.getAttribute('aria-controls'));
+            return {
+              isPopoverOpen: panel.matches(':popover-open'),
+              panelHidden: panel.hidden,
+              inlineCleared: !panel.style.left && !panel.style.top && !panel.style.maxHeight,
+              focusRestoredToTrigger: document.activeElement === trigger,
+            };
+          })()`);
+
+          expect(escapeMetrics.isPopoverOpen).toBe(false);
+          expect(escapeMetrics.panelHidden).toBe(true);
+          expect(escapeMetrics.inlineCleared).toBe(true);
+          expect(escapeMetrics.focusRestoredToTrigger).toBe(true);
+        };
+
+        await checkShortlistPromptPopover({ width: 1280, height: 800, mobile: false });
+        await checkShortlistPromptPopover({ width: 375, height: 812, mobile: true });
+
+        // Verify mobile Reading History (375x812) prompt popover causes 0px horizontal overflow and restores focus on Escape
+        await cdp.send("Emulation.setDeviceMetricsOverride", {
+          width: 375,
+          height: 812,
+          deviceScaleFactor: 2,
+          mobile: true,
+        });
+        await cdp.evaluate(
+          `window.__shellHarness.mountHome(${JSON.stringify(promptData)}, null, '/?view=decisions&filter=read')`,
+        );
+
+        const historyMetrics = await cdp.evaluate<{
+          foundTrigger: boolean;
+          isPopoverOpen: boolean;
+          position: string;
+          horizontalOverflow: number;
+          panelLeft: number;
+          panelRight: number;
+          panelTop: number;
+          panelBottom: number;
+          headerBottom: number;
+          navTop: number;
+          assignButtonHit: boolean;
+        }>(`(async () => {
+          let trigger = null;
+          for (let i = 0; i < 60; i++) {
+            trigger = document.querySelector('#main-content button[aria-label^="Assign "][aria-controls]');
+            if (trigger) break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          if (!trigger) {
+            return {
+              foundTrigger: false,
+              isPopoverOpen: false,
+              position: '',
+              horizontalOverflow: -1,
+              panelLeft: -1,
+              panelRight: -1,
+              panelTop: -1,
+              panelBottom: -1,
+              headerBottom: 0,
+              navTop: 0,
+              assignButtonHit: false,
+            };
+          }
+          const panelId = trigger.getAttribute('aria-controls');
+          trigger.scrollIntoView({ block: 'center' });
+          await new Promise((r) => requestAnimationFrame(r));
+          trigger.click();
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          await new Promise((r) => setTimeout(r, 40));
+
+          const panel = document.getElementById(panelId);
+          const pr = panel.getBoundingClientRect();
+          const header = document.querySelector('[data-sticky-shell] > header');
+          const nav = document.querySelector('[data-sticky-shell] > nav[aria-label="Mobile navigation"]');
+          const assignBtn = panel.querySelector('button[data-assign-prompt-submit]');
+          const ar = assignBtn.getBoundingClientRect();
+          const hit = document.elementFromPoint(ar.left + ar.width / 2, ar.top + ar.height / 2);
+
+          return {
+            foundTrigger: true,
+            isPopoverOpen: panel.matches(':popover-open'),
+            position: getComputedStyle(panel).position,
+            horizontalOverflow: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+            panelLeft: Math.round(pr.left * 10) / 10,
+            panelRight: Math.round(pr.right * 10) / 10,
+            panelTop: Math.round(pr.top * 10) / 10,
+            panelBottom: Math.round(pr.bottom * 10) / 10,
+            headerBottom: header ? Math.round(header.getBoundingClientRect().bottom * 10) / 10 : 0,
+            navTop: nav ? Math.round(nav.getBoundingClientRect().top * 10) / 10 : window.innerHeight,
+            assignButtonHit: Boolean(hit && (hit === assignBtn || assignBtn.contains(hit))),
+          };
+        })()`);
+
+        expect(historyMetrics.foundTrigger).toBe(true);
+        expect(historyMetrics.isPopoverOpen).toBe(true);
+        expect(historyMetrics.position).toBe("fixed");
+        expect(historyMetrics.horizontalOverflow).toBe(0);
+        expect(historyMetrics.panelLeft).toBeGreaterThanOrEqual(7.5);
+        expect(historyMetrics.panelRight).toBeLessThanOrEqual(375 - 7.5);
+        expect(historyMetrics.panelTop).toBeGreaterThanOrEqual(historyMetrics.headerBottom + 7.5);
+        expect(historyMetrics.panelBottom).toBeLessThanOrEqual(historyMetrics.navTop - 7.5);
+        expect(historyMetrics.assignButtonHit).toBe(true);
+
+        await cdp.send("Input.dispatchKeyEvent", {
+          type: "keyDown",
+          key: "Escape",
+          code: "Escape",
+          windowsVirtualKeyCode: 27,
+        });
+        await cdp.send("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key: "Escape",
+          code: "Escape",
+          windowsVirtualKeyCode: 27,
+        });
+        await new Promise((r) => setTimeout(r, 40));
+
+        const historyEscape = await cdp.evaluate<{
+          isPopoverOpen: boolean;
+          focusRestoredToTrigger: boolean;
+        }>(`(() => {
+          const trigger = document.querySelector('#main-content button[aria-label^="Assign "][aria-controls]');
+          const panel = document.getElementById(trigger.getAttribute('aria-controls'));
+          return {
+            isPopoverOpen: panel.matches(':popover-open'),
+            focusRestoredToTrigger: document.activeElement === trigger,
+          };
+        })()`);
+        expect(historyEscape.isPopoverOpen).toBe(false);
+        expect(historyEscape.focusRestoredToTrigger).toBe(true);
       } finally {
         await cdp?.close();
       }

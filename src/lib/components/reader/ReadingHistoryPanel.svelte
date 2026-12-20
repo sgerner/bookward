@@ -222,6 +222,8 @@
   } from "#lib/reading-challenges.js";
   import AssignToPromptControl from "./AssignToPromptControl.svelte";
   import ReadingChallengesSection from "./ReadingChallengesSection.svelte";
+  import ReadingWrapUpSection from "./ReadingWrapUpSection.svelte";
+  import type { WrapUpDnfDecisionItem } from "#lib/reading-year-wrap-up.js";
   import {
     computeReadingHistoryTasteSummary,
     computeYearlyReadingGoalProgress,
@@ -332,6 +334,7 @@
     onRequestRemoveRead,
     onFindSimilar,
     onOpenSeriesInView,
+    onOpenAuthorModal = undefined,
     mutedSeries = [],
     readingGoals = {},
     readingChallenges = [],
@@ -352,6 +355,8 @@
     onScoreJobQueued,
     customLists = undefined,
     onRefreshCustomLists = undefined,
+    dnfDecisions = [],
+    decisionsHasMore = false,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -379,6 +384,11 @@
     }) => void;
     onFindSimilar?: (book: { id: number; title: string; author: string }) => void;
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
+    onOpenAuthorModal?: (
+      author: string,
+      opener: HTMLElement | null,
+      key?: string | null,
+    ) => void;
     mutedSeries?: readonly MutedSeries[];
     readingGoals?: ReadingGoalsMap;
     readingChallenges?: ReadingChallenge[];
@@ -413,6 +423,8 @@
     ) => void;
     customLists?: readonly CustomListSummary[];
     onRefreshCustomLists?: () => Promise<void> | void;
+    dnfDecisions?: readonly WrapUpDnfDecisionItem[];
+    decisionsHasMore?: boolean;
   } = $props();
 
   let localCustomLists = $state<CustomListSummary[]>([]);
@@ -4524,6 +4536,14 @@
           onSuccess={announceActionSuccess}
           onError={announceActionError}
         />
+        <ReadingWrapUpSection
+          items={synchronizedReadingHistory}
+          readingGoals={normalizedReadingGoals}
+          defaultYear={activeGoalYear}
+          {dnfDecisions}
+          {decisionsHasMore}
+          onSuccess={announceActionSuccess}
+        />
         {#if tasteSummaryOpen}
           <div
             id="reading-history-taste-summary-body"
@@ -4701,6 +4721,24 @@
                           <span>{followed ? "Following" : "Follow"}</span>
                         </button>
                       </form>
+                      {#if onOpenAuthorModal}
+                        <button
+                          type="button"
+                          data-taste-author-hub={author.key}
+                          aria-label={`View backlist for ${author.name}`}
+                          title={`View all books by ${author.name}`}
+                          class="btn btn-sm focus-ring min-h-10 shrink-0 px-2.5 text-xs preset-tonal-surface"
+                          onclick={(event) =>
+                            onOpenAuthorModal?.(
+                              author.name,
+                              event.currentTarget,
+                              author.key,
+                            )}
+                        >
+                          <BookOpen size={13} aria-hidden="true" />
+                          <span>Backlist</span>
+                        </button>
+                      {/if}
                     </div>
                   {/each}
                 </div>
@@ -5609,7 +5647,26 @@
             {/if}
             <div class="min-w-0 flex-1 basis-[8rem]">
               <h2 class="text-reflow font-semibold leading-5 text-surface-950-50">{item.title}</h2>
-              <p class="text-reflow mt-1 text-sm text-surface-700-300">{contributors}</p>
+              {#if onOpenAuthorModal && (item.author || contributors)}
+                <p class="mt-1 text-sm text-surface-700-300">
+                  <button
+                    type="button"
+                    data-history-author-trigger={item.id}
+                    class="focus-ring inline-flex min-h-8 max-w-full cursor-pointer items-center gap-1 rounded-sm text-left text-sm text-surface-700-300 transition-colors hover:text-primary-600-400"
+                    aria-label={`View backlist for ${item.author || contributors}`}
+                    title={`View all books by ${item.author || contributors}`}
+                    onclick={(event) =>
+                      onOpenAuthorModal?.(
+                        item.author || contributors,
+                        event.currentTarget,
+                      )}
+                  >
+                    <span class="text-reflow">{contributors}</span>
+                  </button>
+                </p>
+              {:else}
+                <p class="text-reflow mt-1 text-sm text-surface-700-300">{contributors}</p>
+              {/if}
               {#if item.narrator || item.translator}
                 <p class="text-reflow mt-0.5 text-xs text-surface-600-400" data-read-contributor-credits={item.id}>
                   {#if item.narrator}<span>Narrated by {item.narrator}</span>{/if}{#if item.narrator && item.translator}<span aria-hidden="true"> · </span>{/if}{#if item.translator}<span>Translated by {item.translator}</span>{/if}
