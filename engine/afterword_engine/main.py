@@ -133,6 +133,7 @@ from .database import (
     mute_series,
     muted_author_keys,
     muted_authors_list,
+    normalize_muted_author_entry,
     muted_genre_keys,
     muted_genres_list,
     merge_content_warnings_notes,
@@ -428,6 +429,7 @@ from .recommendation_filters import (
     _normalize_series_mode,
     _parse_json_list,
     _parse_publication_year as _parse_publication_year,
+    _parse_release_date_sort_parts,
     hydrate_recommendation_series_labels as _shared_hydrate_recommendation_series_labels,
     load_candidate_provenance_series_tags as _load_candidate_provenance_series_tags,
     release_date_sort_key,
@@ -492,9 +494,13 @@ from .identity import (
     ReadIdentityIndex,
     StartedSeriesIndex,
     WorkIdentityIndex,
+    _folded_author_match_key,
     _isbn_match_keys,
     _series_volume_sort_key,
+    book_author_display_map,
     book_author_identity_key,
+    book_author_identity_keys,
+    book_canonical_author_key,
     book_identity,
     book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
@@ -9467,6 +9473,294 @@ def reading_history_started_series():
                 }
             )
     return results
+
+
+def _author_summary_candidate_payload(
+    candidate: Mapping[str, Any],
+    *,
+    release_status: str | None,
+) -> dict[str, Any]:
+    raw_score = candidate.get("score")
+    score = float(raw_score) if isinstance(raw_score, (int, float)) else None
+    raw_year = candidate.get("first_publication_year")
+    first_pub_year = int(raw_year) if isinstance(raw_year, int) else None
+    return {
+        "id": int(candidate["id"]),
+        "title": str(candidate.get("title") or "").strip(),
+        "author": str(candidate.get("author") or "").strip(),
+        "status": str(candidate.get("status") or "").strip(),
+        "release_date": candidate.get("release_date"),
+        "date_kind": candidate.get("date_kind"),
+        "first_publication_year": first_pub_year,
+        "release_status": release_status,
+        "series_label": candidate.get("series_label"),
+        "series_name": candidate.get("series_name"),
+        "series_volume": candidate.get("series_volume"),
+        "series_continuation": bool(candidate.get("series_continuation")),
+        "score": score,
+        "cover_url": candidate.get("cover_url"),
+        "source_name": candidate.get("source_name"),
+        "recommendation_run_id": candidate.get("recommendation_run_id"),
+    }
+
+
+def _author_candidate_sort_key(
+    indexed_item: tuple[int, dict[str, Any]],
+) -> tuple[int, tuple[int, int, int], int]:
+    idx, payload = indexed_item
+    if payload.get("release_status") == "upcoming":
+        parts = _parse_release_date_sort_parts(
+            payload.get("release_date"),
+            payload.get("date_kind"),
+        )
+        if parts is not None:
+            year, month, day = parts
+            return (0, (year, month or 13, day or 32), idx)
+        return (0, (9999, 13, 32), idx)
+    return (1, (9999, 13, 32), idx)
+
+
+@app.get("/api/authors/summary")
+def author_summary(
+    author: str | None = None,
+    key: str | None = None,
+):
+    """Return a read-only cross-bucket summary for a single canonical author."""
+    raw_author = (author or "").strip()
+    raw_key = (key or "").strip()
+    if not raw_author and not raw_key:
+        raise HTTPException(400, "Author name or key is required.")
+    if len(raw_author) > 256 or len(raw_key) > 256:
+        raise HTTPException(400, "Author query is too long.")
+
+    normalized_entry = normalize_muted_author_entry(raw_author, key=raw_key)
+    canonical_key = normalized_entry["key"] if normalized_entry else ""
+    fallback_display_name = (
+        normalized_entry["name"] if normalized_entry else (raw_author or raw_key)
+    )
+
+    match_keys: set[str] = set()
+    if canonical_key:
+        match_keys.add(canonical_key)
+        folded_canon = _folded_author_match_key(canonical_key)
+        if folded_canon:
+            match_keys.add(folded_canon)
+        canon_from_key = book_canonical_author_key(canonical_key)
+        if canon_from_key:
+            match_keys.add(canon_from_key)
+    if raw_key:
+        for candidate_key in book_author_identity_keys(raw_key):
+            folded = _folded_author_match_key(candidate_key) or candidate_key
+            if folded:
+                match_keys.add(folded)
+        canon_raw_key = book_canonical_author_key(raw_key)
+        if canon_raw_key:
+            folded_raw_key = _folded_author_match_key(canon_raw_key) or canon_raw_key
+            if folded_raw_key:
+                match_keys.add(folded_raw_key)
+                if not canonical_key:
+                    canonical_key = folded_raw_key
+
+    if not canonical_key or not match_keys:
+        raise HTTPException(400, "Valid author name or key is required.")
+
+    with connect() as connection:
+        followed_entries = followed_authors_list(connection=connection)
+        muted_entries = muted_authors_list(connection=connection)
+        matched_followed = next(
+            (item for item in followed_entries if item["key"] in match_keys),
+            None,
+        )
+        matched_muted = next(
+            (item for item in muted_entries if item["key"] in match_keys),
+            None,
+        )
+
+        all_reads = [
+            dict(item)
+            for item in connection.execute(
+                "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
+                "openlibrary_work_id,additional_authors,review,"
+                "exclude_from_recommendations,tags FROM reads "
+                f"ORDER BY {READS_RECENT_ORDER_SQL}"
+            ).fetchall()
+        ]
+        included_reads = [
+            item
+            for item in all_reads
+            if not bool(item.get("exclude_from_recommendations"))
+        ]
+        muted_series = muted_series_list(connection=connection)
+        started_series = (
+            StartedSeriesIndex.from_reads(included_reads, muted_series=muted_series)
+            if included_reads
+            else None
+        )
+
+        display_name_counts: dict[str, int] = {}
+
+        def _record_display_candidates(author_text: object, additional_text: object = None) -> None:
+            for source_text in (author_text, additional_text):
+                raw_text = str(source_text or "").strip()
+                if not raw_text:
+                    continue
+                for k, label in book_author_display_map(raw_text).items():
+                    folded = _folded_author_match_key(k) or k
+                    if (folded in match_keys or k in match_keys) and label:
+                        display_name_counts[label] = display_name_counts.get(label, 0) + 1
+
+        read_items: list[dict[str, Any]] = []
+        ratings: list[float] = []
+        for raw_read in all_reads:
+            if not ReadIdentityIndex.matches_author_keys(raw_read, match_keys):
+                continue
+            _record_display_candidates(
+                raw_read.get("author"), raw_read.get("additional_authors")
+            )
+            meta = derive_series_metadata(raw_read.get("title"))
+            raw_rating = raw_read.get("rating")
+            rating = (
+                float(raw_rating)
+                if isinstance(raw_rating, (int, float)) and float(raw_rating) > 0
+                else None
+            )
+            if rating is not None:
+                ratings.append(rating)
+            read_items.append(
+                {
+                    "id": int(raw_read["id"]),
+                    "title": str(raw_read.get("title") or "").strip(),
+                    "author": str(raw_read.get("author") or "").strip(),
+                    "additional_authors": str(raw_read.get("additional_authors") or "").strip()
+                    or None,
+                    "rating": rating,
+                    "read_at": raw_read.get("read_at"),
+                    "series_label": meta.series_label,
+                    "series_name": meta.series_name,
+                    "series_volume": meta.series_volume,
+                    "exclude_from_recommendations": bool(
+                        raw_read.get("exclude_from_recommendations")
+                    ),
+                    "tags": parse_stored_personal_tags(raw_read.get("tags")),
+                }
+            )
+
+        shortlist_rows = _recommendation_rows(
+            connection,
+            statuses=("saved", "imported"),
+            limit=None,
+            include_imported=True,
+        )
+        discover_rows = _recommendation_rows(
+            connection,
+            statuses=("recommended",),
+            limit=None,
+        )
+        past_decision_rows = _recommendation_rows(
+            connection,
+            statuses=("rejected", "maybe_later", "dnf"),
+            limit=None,
+        )
+
+        matched_by_bucket: dict[str, list[dict[str, Any]]] = {
+            "shortlist": [],
+            "discover": [],
+            "past_decisions": [],
+        }
+        seen_candidate_ids: set[int] = set()
+        for bucket_name, rows_list in (
+            ("shortlist", shortlist_rows),
+            ("discover", discover_rows),
+            ("past_decisions", past_decision_rows),
+        ):
+            for candidate in rows_list:
+                cand_id = int(candidate["id"])
+                if cand_id in seen_candidate_ids:
+                    continue
+                if not ReadIdentityIndex.matches_author_keys(candidate, match_keys):
+                    continue
+                seen_candidate_ids.add(cand_id)
+                _record_display_candidates(candidate.get("author"))
+                matched_by_bucket[bucket_name].append(candidate)
+
+        all_matched_candidates = [
+            *matched_by_bucket["shortlist"],
+            *matched_by_bucket["discover"],
+            *matched_by_bucket["past_decisions"],
+        ]
+        if all_matched_candidates:
+            _hydrate_recommendation_series_labels(
+                all_matched_candidates,
+                connection=connection,
+                started_series=started_series,
+            )
+
+        upcoming_count = 0
+        serialized_buckets: dict[str, list[dict[str, Any]]] = {
+            "shortlist": [],
+            "discover": [],
+            "past_decisions": [],
+        }
+        for bucket_name in ("shortlist", "discover", "past_decisions"):
+            bucket_items: list[dict[str, Any]] = []
+            for candidate in matched_by_bucket[bucket_name]:
+                release_status = _classify_release_status(
+                    candidate.get("release_date"),
+                    candidate.get("date_kind"),
+                    first_publication_year=candidate.get("first_publication_year"),
+                )
+                if bucket_name in ("shortlist", "discover") and release_status == "upcoming":
+                    upcoming_count += 1
+                bucket_items.append(
+                    _author_summary_candidate_payload(
+                        candidate, release_status=release_status
+                    )
+                )
+            if bucket_name in ("shortlist", "discover"):
+                bucket_items = [
+                    item
+                    for _, item in sorted(
+                        enumerate(bucket_items),
+                        key=_author_candidate_sort_key,
+                    )
+                ]
+            serialized_buckets[bucket_name] = bucket_items
+
+        if matched_followed and matched_followed.get("name"):
+            resolved_display_name = matched_followed["name"]
+        elif matched_muted and matched_muted.get("name"):
+            resolved_display_name = matched_muted["name"]
+        elif display_name_counts:
+            resolved_display_name = max(
+                display_name_counts.items(),
+                key=lambda pair: (pair[1], len(pair[0])),
+            )[0]
+        else:
+            resolved_display_name = fallback_display_name
+
+        average_rating = (
+            round(sum(ratings) / len(ratings), 2) if ratings else None
+        )
+
+        return {
+            "display_name": resolved_display_name,
+            "canonical_key": canonical_key,
+            "followed": matched_followed is not None,
+            "muted": matched_muted is not None,
+            "read_count": len(read_items),
+            "average_rating": average_rating,
+            "upcoming_count": upcoming_count,
+            "counts": {
+                "read": len(read_items),
+                "shortlist": len(serialized_buckets["shortlist"]),
+                "discover": len(serialized_buckets["discover"]),
+                "past_decisions": len(serialized_buckets["past_decisions"]),
+            },
+            "read": read_items,
+            "shortlist": serialized_buckets["shortlist"],
+            "discover": serialized_buckets["discover"],
+            "past_decisions": serialized_buckets["past_decisions"],
+        }
 
 
 @app.put("/api/reading-history/{read_id}/loan")

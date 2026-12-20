@@ -329,6 +329,7 @@
     PageSource,
     RemoveReadBookItem,
   } from "#lib/components/reader/types.js";
+  import type AuthorBacklistModalType from "#lib/components/reader/AuthorBacklistModal.svelte";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
@@ -542,14 +543,18 @@
     typeof ReadingHistoryPanelType | null
   >(null);
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
+  let AuthorBacklistModalComponent = $state<typeof AuthorBacklistModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
+  let authorModalTarget = $state<{ author: string; key?: string | null } | null>(null);
+  let authorModalOpener = $state<Element | null>(null);
 
   let sourcesViewPromise: Promise<typeof SourcesViewType> | null = null;
   let settingsViewPromise: Promise<typeof SettingsViewType> | null = null;
   let readingHistoryPanelPromise: Promise<typeof ReadingHistoryPanelType> | null =
     null;
   let markReadModalPromise: Promise<typeof MarkReadModalType> | null = null;
+  let authorBacklistModalPromise: Promise<typeof AuthorBacklistModalType> | null = null;
   let librarrModalPromise: Promise<typeof LibrarrModalType> | null = null;
 
   function loadSourcesView() {
@@ -637,6 +642,69 @@
         throw error;
       });
     return markReadModalPromise;
+  }
+
+  function loadAuthorBacklistModal() {
+    if (AuthorBacklistModalComponent) {
+      return Promise.resolve(AuthorBacklistModalComponent);
+    }
+    authorBacklistModalPromise ??= import(
+      "#lib/components/reader/AuthorBacklistModal.svelte"
+    )
+      .then((mod) => {
+        AuthorBacklistModalComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        authorBacklistModalPromise = null;
+        throw error;
+      });
+    return authorBacklistModalPromise;
+  }
+
+  function openAuthorBacklistModal(
+    authorName: string,
+    opener?: Element | null,
+    key?: string | null,
+  ) {
+    const cleanedAuthor = authorName.trim();
+    const cleanedKey = key?.trim() ?? "";
+    if (!cleanedAuthor && !cleanedKey) return;
+    authorModalOpener =
+      opener ?? (typeof document !== "undefined" ? document.activeElement : null);
+    authorModalTarget = {
+      author: cleanedAuthor,
+      key: cleanedKey || null,
+    };
+    if (!AuthorBacklistModalComponent) {
+      void loadAuthorBacklistModal();
+    }
+  }
+
+  function closeAuthorBacklistModal() {
+    authorModalTarget = null;
+    authorModalOpener = null;
+  }
+
+  function filterAuthorInView(
+    target: "discover" | "saved" | "decisions" | "history",
+    authorName: string,
+  ) {
+    const cleaned = authorName.trim();
+    if (!cleaned) return;
+    if (target === "history") {
+      go("decisions", "read");
+      setSearchForView("decisions", cleaned);
+      return;
+    }
+    if (target === "decisions") {
+      go("decisions", "all");
+      setSearchForView("decisions", cleaned);
+      return;
+    }
+    clearFiltersForView(target);
+    go(target);
+    setSearchForView(target, cleaned);
   }
 
   function loadLibrarrModal() {
@@ -8706,10 +8774,10 @@
     };
   }
 
-  function optimisticMuteAuthor(book: PageBook, closeMenu?: () => void) {
+  function optimisticMuteAuthorByName(authorName: string, closeMenu?: () => void) {
     return () => {
       closeMenu?.();
-      const primary = extractPrimaryMutedAuthor(book.author);
+      const primary = extractPrimaryMutedAuthor(authorName);
       if (!primary) return undefined;
       const previous = [...(workspaceProfile.muted_authors ?? [])];
       const previousFollowed = [...(workspaceProfile.followed_authors ?? [])];
@@ -8744,6 +8812,10 @@
         },
       };
     };
+  }
+
+  function optimisticMuteAuthor(book: PageBook, closeMenu?: () => void) {
+    return optimisticMuteAuthorByName(book.author, closeMenu);
   }
 
   function optimisticUnmuteAuthor(key: string, bannerKey?: string) {
@@ -12780,6 +12852,7 @@
           use:stickyShellToast
           inert={Boolean(
             (markReadBook && MarkReadModalComponent) ||
+              (authorModalTarget && AuthorBacklistModalComponent) ||
               (librarrSearchOpen && LibrarrModalComponent) ||
               (removeReadItem && RemoveReadModalComponent),
           )}
@@ -14472,11 +14545,12 @@
                       <button
                         type="button"
                         data-author-search
+                        data-author-backlist-trigger
                         class="group focus-ring inline-flex min-h-8 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-left text-base text-surface-700-300 transition-colors hover:text-primary-600-400"
-                        aria-label={`Search books by ${book.author}`}
-                        title={`Search for ${book.author}`}
-                        onclick={() => setSearchForView(view, book.author)}
-                      ><span class="text-reflow">{book.author}</span><Search size={14} class="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" /></button>
+                        aria-label={`View backlist for ${book.author}`}
+                        title={`View all books by ${book.author}`}
+                        onclick={(event) => openAuthorBacklistModal(book.author, event.currentTarget)}
+                      ><span class="text-reflow">{book.author}</span><BookOpen size={14} class="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" /></button>
                       {#if bookAuthorFollowed}
                         <span
                           class="badge badge-sm preset-tonal-primary inline-flex items-center gap-1"
@@ -15777,6 +15851,7 @@
                 author: book.author,
               })}
             onOpenSeriesInView={openStartedSeriesInView}
+            onOpenAuthorModal={openAuthorBacklistModal}
             mutedSeries={workspaceProfile.muted_series ?? []}
             readingGoals={workspaceProfile.reading_goals ?? {}}
             readingChallenges={workspaceReadingChallenges}
@@ -16075,6 +16150,42 @@
           ></span>{/if}</button
       >{/each}
   </nav>
+  {#if authorModalTarget && AuthorBacklistModalComponent}
+    {@const AuthorBacklistModal = AuthorBacklistModalComponent}
+    <AuthorBacklistModal
+      open={Boolean(authorModalTarget)}
+      author={authorModalTarget.author}
+      authorKey={authorModalTarget.key ?? null}
+      opener={authorModalOpener}
+      profileId={data.user?.profile_id}
+      {activeView}
+      {profileHeaders}
+      {followedAuthors}
+      mutedAuthors={workspaceProfile.muted_authors ?? []}
+      {setPending}
+      {isPending}
+      optimisticFollowAuthor={(authorName) => optimisticFollowAuthor(authorName)}
+      optimisticUnfollowAuthor={(key) => optimisticUnfollowAuthor(key)}
+      optimisticMuteAuthor={(authorName) => optimisticMuteAuthorByName(authorName)}
+      optimisticUnmuteAuthor={(key) => optimisticUnmuteAuthor(key)}
+      {optimisticDecision}
+      onFilterCurrentTab={
+        activeView === "discover" || activeView === "saved" || activeView === "decisions"
+          ? (authorName) => {
+              if (
+                activeView === "discover" ||
+                activeView === "saved" ||
+                activeView === "decisions"
+              ) {
+                setSearchForView(activeView, authorName);
+              }
+            }
+          : undefined
+      }
+      onFilterInView={filterAuthorInView}
+      onClose={closeAuthorBacklistModal}
+    />
+  {/if}
   {#if markReadBook && MarkReadModalComponent}
     {@const MarkReadModal = MarkReadModalComponent}
     <MarkReadModal
