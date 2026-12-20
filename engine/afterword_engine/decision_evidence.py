@@ -159,9 +159,11 @@ _STAGE_DELTA_KEY_SET = frozenset(STAGE_DELTA_FIELDS)
 PROFILE_FIELDS = (
     "id", "candidate_id", "event_type", "value", "occurred_at", "title",
     "author", "additional_authors", "genres", "description", "release_date", "date_kind",
-    "first_publication_year", "publication_work_id",
+    "first_publication_year", "publication_work_id", "exclude_from_recommendations",
 )
-PROFILE_METADATA_FIELDS = ("rated_at", "time_precision", "read_source")
+PROFILE_METADATA_FIELDS = (
+    "rated_at", "time_precision", "read_source", "dnf_reason", "affects_taste",
+)
 REQUEST_FIELDS = (
     "status", "limit", "offset", "recommended_limit", "surface", "build_id",
     "engine_revision", "pipeline_version", "ranking_at", "exploration_enabled",
