@@ -354,6 +354,8 @@ export function markCachedReadingHistoryMetadata(
   patch: {
     owned?: boolean;
     book_format?: BookFormat | null;
+    narrator?: string | null;
+    translator?: string | null;
     active_loan?: BookLoan | null;
     content_warnings?: string | null;
   },
@@ -370,6 +372,12 @@ export function markCachedReadingHistoryMetadata(
       patch.book_format !== undefined
         ? patch.book_format
         : (item.book_format ?? null);
+    const nextNarrator =
+      patch.narrator !== undefined ? patch.narrator : (item.narrator ?? null);
+    const nextTranslator =
+      patch.translator !== undefined
+        ? patch.translator
+        : (item.translator ?? null);
     const nextActiveLoan =
       patch.active_loan !== undefined
         ? patch.active_loan
@@ -381,6 +389,8 @@ export function markCachedReadingHistoryMetadata(
     if (
       Boolean(item.owned) === nextOwned &&
       (item.book_format ?? null) === nextFormat &&
+      (item.narrator ?? null) === nextNarrator &&
+      (item.translator ?? null) === nextTranslator &&
       (item.active_loan ?? null) === nextActiveLoan &&
       (item.content_warnings ?? null) === nextContentWarnings
     ) {
@@ -393,6 +403,8 @@ export function markCachedReadingHistoryMetadata(
       ...item,
       owned: nextOwned,
       book_format: nextFormat,
+      narrator: nextNarrator,
+      translator: nextTranslator,
       active_loan: nextActiveLoan,
       content_warnings: nextContentWarnings,
     };
