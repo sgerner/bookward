@@ -6067,6 +6067,14 @@
     await jumpToSettingsSection("personal-tags-settings");
   }
 
+  let readingHistoryDuplicateOpenVersion = $state(0);
+
+  function openFindDuplicatesInReadingHistory() {
+    go("decisions", "read");
+    readingHistoryDuplicateOpenVersion += 1;
+    requestReadingHistoryPanel({ clearError: true });
+  }
+
   function handlePersonalTagsMutated(
     mutation:
       | { kind: "rename"; result: TagRenameResult }
@@ -15797,6 +15805,7 @@
             onScoreJobQueued={handleReaderScoreJobQueued}
             {customLists}
             onRefreshCustomLists={() => loadCustomLists(true)}
+            duplicateReviewOpenRequestVersion={readingHistoryDuplicateOpenVersion}
           />
         {:else}
           <section
@@ -16002,6 +16011,7 @@
                 onHistoryItemRated={handleHistoryItemRated}
                 onRequestRemoveRead={openRemoveRead}
                 onPersonalTagsMutated={handlePersonalTagsMutated}
+                onOpenFindDuplicates={openFindDuplicatesInReadingHistory}
                 beginScoreMutation={beginReaderScoreMutation}
                 onScoreJobQueued={handleReaderScoreJobQueued}
                 catalogAuditJobRunning={jobTrackerState.catalogAuditRunning}

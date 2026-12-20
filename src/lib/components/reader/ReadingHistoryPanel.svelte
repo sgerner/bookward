@@ -133,6 +133,8 @@
   import { focusFirstInvalidControl } from "#lib/form-errors.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
+  import DuplicateReviewModal from "./DuplicateReviewModal.svelte";
+  import type { MergeReadResponse } from "#lib/reading-history-duplicates.js";
   import StarRating from "#lib/components/StarRating.svelte";
   import StarRatingBadge from "#lib/components/StarRatingBadge.svelte";
   import { formatReadingHistoryStatus } from "#lib/live-status.js";
@@ -340,6 +342,7 @@
     onScoreJobQueued,
     customLists = undefined,
     onRefreshCustomLists = undefined,
+    duplicateReviewOpenRequestVersion = 0,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -401,7 +404,63 @@
     ) => void;
     customLists?: readonly CustomListSummary[];
     onRefreshCustomLists?: () => Promise<void> | void;
+    duplicateReviewOpenRequestVersion?: number;
   } = $props();
+
+  let duplicateReviewOpen = $state(false);
+  let duplicateReviewOpenerEl = $state<HTMLButtonElement | null>(null);
+  let lastDuplicateReviewOpenVersion = untrack(
+    () => duplicateReviewOpenRequestVersion,
+  );
+
+  $effect(() => {
+    if (
+      duplicateReviewOpenRequestVersion > lastDuplicateReviewOpenVersion &&
+      isOpen
+    ) {
+      lastDuplicateReviewOpenVersion = duplicateReviewOpenRequestVersion;
+      duplicateReviewOpen = true;
+    }
+  });
+
+  async function handleDuplicatesMerged(result: MergeReadResponse) {
+    const absorbedSet = new Set(result.absorbed_ids);
+    const mergedRow = result.merged;
+    const entry = getOrCreateReadingHistoryCacheEntry(cacheKey);
+    const updateList = (items: ReadingHistoryItem[]) =>
+      items
+        .filter((row) => !absorbedSet.has(row.id))
+        .map((row) =>
+          row.id === mergedRow.id
+            ? {
+                ...row,
+                title: mergedRow.title,
+                author: mergedRow.author,
+                additional_authors: mergedRow.additional_authors,
+                isbn: mergedRow.isbn,
+                rating: mergedRow.rating,
+                read_at: mergedRow.read_at,
+                source: mergedRow.source,
+                review: mergedRow.review,
+                exclude_from_recommendations:
+                  mergedRow.exclude_from_recommendations,
+                tags: mergedRow.tags,
+                owned: mergedRow.owned,
+                book_format: mergedRow.book_format,
+                content_warnings: mergedRow.content_warnings,
+                completions: mergedRow.completions,
+              }
+            : row,
+        );
+    entry.items = updateList(entry.items);
+    readingHistory = updateList(readingHistory);
+    notifyCachedReadingHistoryItems(cacheKey);
+    if (result.job_id) {
+      onScoreJobQueued?.("reading-history-merge", { job_id: result.job_id });
+    }
+    void refreshHistoryCustomLists();
+    void loadReadingHistory();
+  }
 
   let localCustomLists = $state<CustomListSummary[]>([]);
   let localCustomListsLoaded = $state(false);
@@ -5003,6 +5062,18 @@
       >
         On loan / Due soon
       </button>
+      <button
+        bind:this={duplicateReviewOpenerEl}
+        type="button"
+        data-reading-history-find-duplicates
+        class="btn btn-sm btn-reflow min-h-10 border border-surface-400-600/40 preset-tonal-surface"
+        onclick={() => {
+          duplicateReviewOpen = true;
+        }}
+      >
+        <Search size={14} aria-hidden="true" />
+        <span>Find duplicates</span>
+      </button>
       {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly}
         <button
           type="button"
@@ -6827,6 +6898,17 @@
       </div>
     </div>
   {/if}
+  <DuplicateReviewModal
+    open={duplicateReviewOpen}
+    opener={duplicateReviewOpenerEl}
+    {profileHeaders}
+    onClose={() => {
+      duplicateReviewOpen = false;
+    }}
+    onMerged={handleDuplicatesMerged}
+    {announceActionSuccess}
+    {announceActionError}
+  />
 </section>
 
 <style>

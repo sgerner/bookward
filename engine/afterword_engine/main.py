@@ -93,6 +93,12 @@ from .book_loans import (
     today_utc_iso_date,
     upsert_active_loan,
 )
+from .reading_history_duplicates import (
+    DuplicateMergeError,
+    dismiss_duplicate_pairs,
+    merge_reading_history_entries,
+    scan_reading_history_duplicates,
+)
 from .database import (
     DEFAULT_DIGEST_APP_URLS,
     DEFAULT_SOURCE_URLS,
@@ -5165,6 +5171,55 @@ class BulkReadingHistoryEditIn(BaseModel):
         return self
 
 
+class DuplicateDismissIn(BaseModel):
+    read_ids: list[int] = Field(min_length=2, max_length=50)
+
+    @field_validator("read_ids", mode="before")
+    @classmethod
+    def validate_read_ids(cls, value: Any) -> list[int]:
+        return _validate_positive_id_list(value, "Read IDs")
+
+
+class ReadingHistoryMergeIn(BaseModel):
+    keeper_id: int = Field(gt=0)
+    absorbed_ids: list[int] = Field(min_length=1, max_length=50)
+    title: str | None = Field(default=None, max_length=500)
+    author: str | None = Field(default=None, max_length=500)
+    rating: float | None = None
+    review: str | None = None
+    page_count: int | None = Field(default=None, ge=1, le=50000)
+    isbn: str | None = Field(default=None, max_length=64)
+    book_format: str | None = None
+    owned: bool | None = None
+    exclude_from_recommendations: bool | None = None
+
+    @field_validator("absorbed_ids", mode="before")
+    @classmethod
+    def validate_absorbed_ids(cls, value: Any) -> list[int]:
+        return _validate_positive_id_list(value, "Absorbed read IDs")
+
+    @field_validator("rating", mode="before")
+    @classmethod
+    def validate_rating(cls, value: Any) -> int | float | None:
+        if value is None:
+            return None
+        return _validate_quarter_star_rating(value)
+
+    @field_validator("review", mode="before")
+    @classmethod
+    def validate_review(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return _validate_read_review(value)
+
+    @field_validator("book_format", mode="before")
+    @classmethod
+    def validate_book_format(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return _validate_book_format_input(value)
+
+
 ApiTokenScope = Literal["read", "read_write"]
 ApiTokenExpirationPreset = Literal["7d", "30d", "90d", "1y", "custom", "never"]
 
@@ -9785,6 +9840,73 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
         "capped_count": capped_count,
         "exclusion_changed_count": exclusion_changed_count,
         "items": items_out,
+        "job_id": job_id,
+    }
+
+
+@app.get("/api/reading-history/duplicates")
+def list_reading_history_duplicates(include_dismissed: bool = Query(default=False)):
+    """Scan Reading History for candidate duplicate clusters."""
+    with connect() as con:
+        return scan_reading_history_duplicates(
+            con,
+            include_dismissed=include_dismissed,
+        )
+
+
+@app.post("/api/reading-history/duplicates/dismiss")
+def dismiss_reading_history_duplicate_pair(payload: DuplicateDismissIn):
+    """Persist a dismissed candidate duplicate pair so it does not reappear on future scans."""
+    try:
+        with transaction() as con:
+            dismissed_pairs_count = dismiss_duplicate_pairs(con, payload.read_ids)
+    except DuplicateMergeError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    return {
+        "dismissed": True,
+        "dismissed_pairs_count": dismissed_pairs_count,
+    }
+
+
+@app.post("/api/reading-history/merge")
+def merge_reading_history(payload: ReadingHistoryMergeIn):
+    """Atomically merge one or more duplicate reads into a chosen keeper read."""
+    override_fields = (
+        "title",
+        "author",
+        "rating",
+        "review",
+        "page_count",
+        "isbn",
+        "book_format",
+        "owned",
+        "exclude_from_recommendations",
+    )
+    overrides: dict[str, Any] = {
+        field: getattr(payload, field)
+        for field in override_fields
+        if field in payload.model_fields_set
+    }
+    try:
+        with transaction() as con:
+            result = merge_reading_history_entries(
+                con,
+                keeper_id=payload.keeper_id,
+                absorbed_ids=payload.absorbed_ids,
+                overrides=overrides,
+            )
+    except DuplicateMergeError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
+    job_id = enqueue_followup_job("score")
+    return {
+        "merged": _serialize_reading_history_read_row(
+            result["keeper_row"],
+            result["completions"],
+        ),
+        "absorbed_ids": result["absorbed_ids"],
+        "summary": result["summary"],
         "job_id": job_id,
     }
 
