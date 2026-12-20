@@ -456,8 +456,14 @@
     }
   }
 
-  async function hydrateReadingChallengesIfNeeded() {
-    if (readingChallengesHydrated || readingChallengesLoading) return;
+  async function hydrateReadingChallengesIfNeeded(options?: { force?: boolean }) {
+    const force = Boolean(options?.force);
+    if (!force && (readingChallengesHydrated || readingChallengesLoading)) return;
+    if (force) {
+      readingChallengesGeneration += 1;
+      readingChallengesAbortController?.abort();
+      readingChallengesAbortController = null;
+    }
     readingChallengesLoading = true;
     const generation = readingChallengesGeneration;
     const controller = new AbortController();
@@ -10551,6 +10557,7 @@
           );
           selectedShortlistIds = remainingSelected;
           void refreshCurrentView();
+          void hydrateReadingChallengesIfNeeded({ force: true });
           void tick().then(() => {
             if (typeof document !== "undefined" && isFocusLost()) {
               (
@@ -11814,11 +11821,16 @@
 
   $effect(() => {
     const nextChallenges = data.readingChallenges;
+    const nextShortlist = data.challengeShortlistBooks;
+    if (!data.readingChallengesLoaded) {
+      previousDataReadingChallenges = nextChallenges;
+      previousDataChallengeShortlistBooks = nextShortlist;
+      return;
+    }
     if (previousDataReadingChallenges !== nextChallenges && Array.isArray(nextChallenges)) {
       previousDataReadingChallenges = nextChallenges;
       workspaceReadingChallenges = nextChallenges;
     }
-    const nextShortlist = data.challengeShortlistBooks;
     if (
       previousDataChallengeShortlistBooks !== nextShortlist &&
       Array.isArray(nextShortlist)
@@ -11826,9 +11838,7 @@
       previousDataChallengeShortlistBooks = nextShortlist;
       workspaceChallengeShortlistBooks = nextShortlist;
     }
-    if (data.readingChallengesLoaded) {
-      readingChallengesHydrated = true;
-    }
+    readingChallengesHydrated = true;
   });
 
   $effect(() => {

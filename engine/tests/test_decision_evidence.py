@@ -4184,3 +4184,304 @@ def test_tail_exploration_replay_legacy_archive_missing_seed_or_scope_skips_syst
     assert first_replay["verification"]["matches_archived"] is False
 
 
+@pytest.mark.parametrize(
+    "case_name,dnf_meta,metadata_as_json,expect_penalized,expected_archived_meta",
+    [
+        (
+            "situational-explicit-false",
+            {"dnf_reason": "wrong_mood", "affects_taste": False, "session_id": "private-dnf-session"},
+            False,
+            False,
+            {"dnf_reason": "wrong_mood", "affects_taste": False},
+        ),
+        (
+            "situational-explicit-false-json",
+            {"dnf_reason": "wrong_mood", "affects_taste": False, "session_id": "private-dnf-session"},
+            True,
+            False,
+            {"dnf_reason": "wrong_mood", "affects_taste": False},
+        ),
+        (
+            "situational-reason-only",
+            {"dnf_reason": "wrong_mood", "affects_taste": None, "session_id": "private-dnf-session"},
+            True,
+            False,
+            {"dnf_reason": "wrong_mood"},
+        ),
+        (
+            "explicit-override-true",
+            {"dnf_reason": "wrong_mood", "affects_taste": True, "session_id": "private-dnf-session"},
+            False,
+            True,
+            {"dnf_reason": "wrong_mood", "affects_taste": True},
+        ),
+    ],
+    ids=[
+        "situational-explicit-false",
+        "situational-explicit-false-json",
+        "situational-reason-only",
+        "explicit-override-true",
+    ],
+)
+def test_dnf_metadata_flags_preserved_in_evidence_and_replay_parity(
+    database,
+    case_name,
+    dnf_meta,
+    metadata_as_json,
+    expect_penalized,
+    expected_archived_meta,
+):
+    ranking_at_str = "2026-10-02T19:37:00+00:00"
+    ranking_at = datetime.fromisoformat(ranking_at_str)
+    vec = np.asarray([0.6, 0.2, -0.4], dtype=np.float32)
+
+    with transaction() as con:
+        dark_cand = _candidate(con, f"Dark Candidate {case_name}", "D. Noir", score=80.0)
+        dark_cand["genres"] = ["Dark thriller"]
+        neutral_cand = _candidate(con, f"Neutral Candidate {case_name}", "N. Cozy", score=79.5)
+        neutral_cand["genres"] = ["Cozy baking"]
+        base_pool = [dark_cand, neutral_cand]
+        vectors = {
+            int(dark_cand["id"]): vec,
+            int(neutral_cand["id"]): vec,
+        }
+        _set_embeddings(con, base_pool, vectors)
+
+        events = []
+        for idx in range(8):
+            events.append(
+                {
+                    "id": 1000 + idx,
+                    "candidate_id": None,
+                    "event_type": "save",
+                    "value": None,
+                    "occurred_at": "2026-10-01T10:00:00+00:00",
+                    "title": f"Solar Positive {idx}",
+                    "author": f"Solar Author {idx}",
+                    "genres": json.dumps(["Solar myth"]),
+                    "description": f"Positive baseline book {idx}.",
+                    "metadata": {"session_id": "private-save-session"},
+                }
+            )
+            events.append(
+                {
+                    "id": 2000 + idx,
+                    "candidate_id": None,
+                    "event_type": "dnf",
+                    "value": None,
+                    "occurred_at": "2026-10-01T12:00:00+00:00",
+                    "title": f"Dark DNF {idx}",
+                    "author": f"Dark Author {idx}",
+                    "genres": json.dumps(["Dark thriller"]),
+                    "description": f"DNF book {idx}.",
+                    "metadata": json.dumps(dnf_meta) if metadata_as_json else dict(dnf_meta),
+                }
+            )
+
+        personalized_pool, ranking_diag = personalize_recommendations(
+            base_pool,
+            events,
+            now=ranking_at,
+            interaction_vectors={},
+            candidate_vectors=vectors,
+        )
+        expected_first_id = neutral_cand["id"] if expect_penalized else dark_cand["id"]
+        assert personalized_pool[0]["id"] == expected_first_id
+        dark_after = next(item for item in personalized_pool if item["id"] == dark_cand["id"])
+        if expect_penalized:
+            assert dark_after["score"] < 79.5
+        else:
+            assert dark_after["score"] == 80.0
+
+        evidence = build_decision_evidence(
+            con,
+            base_pool=base_pool,
+            personalized_pool=personalized_pool,
+            final_pool=personalized_pool,
+            interaction_events=events,
+            cached_vectors=vectors,
+            ranking_metadata=ranking_diag,
+            discovery_slate_metadata={
+                "policy_version": "discovery-slate-v4",
+                "applied": False,
+                "reason": "no_qualifying_swaps",
+            },
+            request_context={
+                "status": "recommended",
+                "limit": 24,
+                "offset": 0,
+                "ranking_at": ranking_at_str,
+                "exploration_enabled": False,
+                "exploration_epsilon": 0.0,
+                "exploration_stable_top_k": 8,
+            },
+        )
+
+    assert evidence["capture_status"] == "complete"
+    archived_profile = evidence["interaction_profile"]
+    dnf_snapshots = [item for item in archived_profile if item["event_type"] == "dnf"]
+    save_snapshots = [item for item in archived_profile if item["event_type"] == "save"]
+    assert len(dnf_snapshots) == 8
+    for snap in dnf_snapshots:
+        assert snap.get("metadata") == expected_archived_meta
+        assert "session_id" not in (snap.get("metadata") or {})
+    for snap in save_snapshots:
+        assert "metadata" not in snap
+        assert "exclude_from_recommendations" not in snap
+
+    serialized = json.dumps(
+        {key: value for key, value in evidence.items() if not key.startswith("_")}
+    )
+    assert "private-dnf-session" not in serialized
+    assert "private-save-session" not in serialized
+
+    run_id = create_recommendation_run(personalized_pool, decision_evidence=evidence)
+    with connect() as con:
+        loaded = load_decision_evidence(con, run_id)
+
+    assert loaded is not None
+    verification = verify_decision_evidence_replay(loaded)
+    assert verification["matches_archived"] is True
+    assert verification["max_score_drift"] == 0.0
+    assert verification["max_final_score_drift"] == 0.0
+    assert verification["final_ids_match"] is True
+
+    # Confirm stripping the preserved DNF metadata flags breaks replay parity and flips rankings.
+    stripped = copy.deepcopy(loaded)
+    for item in stripped["decision"]["interaction_profile"]:
+        if item["event_type"] == "dnf":
+            if expect_penalized:
+                item["metadata"].pop("affects_taste", None)
+            else:
+                item.pop("metadata", None)
+    stripped_ver = verify_decision_evidence_replay(stripped)
+    assert stripped_ver["final_ids_match"] is False
+    assert stripped_ver["matches_archived"] is False
+
+
+def test_excluded_read_flag_preserved_in_evidence_and_replay_parity(database):
+    ranking_at_str = "2026-10-02T19:37:00+00:00"
+    ranking_at = datetime.fromisoformat(ranking_at_str)
+    vec = np.asarray([0.6, 0.2, -0.4], dtype=np.float32)
+
+    with transaction() as con:
+        dark_cand = _candidate(con, "Dark Candidate Excluded Read", "D. Noir", score=80.0)
+        dark_cand["genres"] = ["Dark thriller"]
+        neutral_cand = _candidate(con, "Neutral Candidate Excluded Read", "N. Cozy", score=79.5)
+        neutral_cand["genres"] = ["Cozy baking"]
+        base_pool = [dark_cand, neutral_cand]
+        vectors = {
+            int(dark_cand["id"]): vec,
+            int(neutral_cand["id"]): vec,
+        }
+        _set_embeddings(con, base_pool, vectors)
+
+        events = []
+        for idx in range(8):
+            events.append(
+                {
+                    "id": 3000 + idx,
+                    "candidate_id": None,
+                    "event_type": "read",
+                    "value": 5.0,
+                    "occurred_at": "2026-10-01T10:00:00+00:00",
+                    "title": f"Solar Positive Read {idx}",
+                    "author": f"Solar Author {idx}",
+                    "genres": json.dumps(["Solar myth"]),
+                    "description": f"Positive read {idx}.",
+                    "metadata": {"read_source": "manual", "session_id": "private-read-session"},
+                }
+            )
+            events.append(
+                {
+                    "id": 4000 + idx,
+                    "candidate_id": None,
+                    "event_type": "read",
+                    "value": 1.0,
+                    "exclude_from_recommendations": True,
+                    "occurred_at": "2026-10-01T12:00:00+00:00",
+                    "title": f"Dark Excluded Read {idx}",
+                    "author": f"Dark Author {idx}",
+                    "genres": json.dumps(["Dark thriller"]),
+                    "description": f"Excluded 1-star read {idx}.",
+                    "metadata": {"read_source": "manual", "session_id": "private-excluded-session"},
+                }
+            )
+
+        personalized_pool, ranking_diag = personalize_recommendations(
+            base_pool,
+            events,
+            now=ranking_at,
+            interaction_vectors={},
+            candidate_vectors=vectors,
+        )
+        # Excluded 1-star reads must stay neutral so dark_cand keeps its lead over neutral_cand.
+        assert [item["id"] for item in personalized_pool] == [dark_cand["id"], neutral_cand["id"]]
+        assert personalized_pool[0]["score"] == 80.0
+
+        evidence = build_decision_evidence(
+            con,
+            base_pool=base_pool,
+            personalized_pool=personalized_pool,
+            final_pool=personalized_pool,
+            interaction_events=events,
+            cached_vectors=vectors,
+            ranking_metadata=ranking_diag,
+            discovery_slate_metadata={
+                "policy_version": "discovery-slate-v4",
+                "applied": False,
+                "reason": "no_qualifying_swaps",
+            },
+            request_context={
+                "status": "recommended",
+                "limit": 24,
+                "offset": 0,
+                "ranking_at": ranking_at_str,
+                "exploration_enabled": False,
+                "exploration_epsilon": 0.0,
+                "exploration_stable_top_k": 8,
+            },
+        )
+
+    assert evidence["capture_status"] == "complete"
+    archived_profile = evidence["interaction_profile"]
+    excluded_snapshots = [item for item in archived_profile if int(item["id"]) >= 4000]
+    included_snapshots = [item for item in archived_profile if int(item["id"]) < 4000]
+    assert len(excluded_snapshots) == 8
+    assert len(included_snapshots) == 8
+    for snap in excluded_snapshots:
+        assert snap.get("exclude_from_recommendations") is True
+        assert snap.get("metadata") == {"read_source": "manual"}
+        assert "session_id" not in (snap.get("metadata") or {})
+    for snap in included_snapshots:
+        assert "exclude_from_recommendations" not in snap
+        assert snap.get("metadata") == {"read_source": "manual"}
+        assert "session_id" not in (snap.get("metadata") or {})
+
+    serialized = json.dumps(
+        {key: value for key, value in evidence.items() if not key.startswith("_")}
+    )
+    assert "private-read-session" not in serialized
+    assert "private-excluded-session" not in serialized
+
+    run_id = create_recommendation_run(personalized_pool, decision_evidence=evidence)
+    with connect() as con:
+        loaded = load_decision_evidence(con, run_id)
+
+    assert loaded is not None
+    verification = verify_decision_evidence_replay(loaded)
+    assert verification["matches_archived"] is True
+    assert verification["max_score_drift"] == 0.0
+    assert verification["max_final_score_drift"] == 0.0
+    assert verification["final_ids_match"] is True
+
+    # Confirm stripping exclude_from_recommendations from archived evidence flips rankings.
+    stripped = copy.deepcopy(loaded)
+    for item in stripped["decision"]["interaction_profile"]:
+        item.pop("exclude_from_recommendations", None)
+    stripped_ver = verify_decision_evidence_replay(stripped)
+    assert stripped_ver["final_ids_match"] is False
+    assert stripped_ver["matches_archived"] is False
+
+
+

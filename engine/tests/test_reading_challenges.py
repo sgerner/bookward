@@ -21,6 +21,7 @@ from afterword_engine.database import (
 )
 from afterword_engine.library_export import LIBRARY_CSV_HEADERS
 from afterword_engine.main import app
+from afterword_engine.reading_challenges import promote_shortlist_prompts_to_read
 
 
 @pytest.fixture()
@@ -401,3 +402,229 @@ def test_json_export_includes_challenges_and_csv_headers_unchanged(
     assert csv_resp.status_code == 200
     first_line = csv_resp.text.splitlines()[0]
     assert first_line == ",".join(LIBRARY_CSV_HEADERS)
+
+
+def test_bulk_shortlist_removal_clears_prompts_and_resists_resurrection(
+    client: TestClient,
+) -> None:
+    headers = authenticated_headers()
+
+    saved_cid = _insert_candidate("Piranesi", "Susanna Clarke", status="saved")
+    imported_cid = _insert_candidate("Solaris", "Stanislaw Lem", status="imported")
+    kept_cid = _insert_candidate("Left Hand of Darkness", "Ursula K. Le Guin", status="saved")
+
+    challenge = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "2026 Bulk Removal Safety",
+            "prompts": ["Prompt Saved", "Prompt Imported", "Prompt Kept"],
+        },
+    ).json()["challenge"]
+    challenge_id = challenge["id"]
+    p_saved, p_imported, p_kept = [p["id"] for p in challenge["prompts"]]
+
+    client.patch(
+        f"/api/challenges/{challenge_id}/prompts/{p_saved}",
+        headers=headers,
+        json={"candidate_id": saved_cid},
+    )
+    client.patch(
+        f"/api/challenges/{challenge_id}/prompts/{p_imported}",
+        headers=headers,
+        json={"candidate_id": imported_cid},
+    )
+    client.patch(
+        f"/api/challenges/{challenge_id}/prompts/{p_kept}",
+        headers=headers,
+        json={"candidate_id": kept_cid},
+    )
+
+    # Tag-only bulk edit must NOT clear active shortlist prompt links.
+    tag_resp = client.post(
+        "/api/recommendations/bulk-edit",
+        headers=headers,
+        json={
+            "ids": [saved_cid, kept_cid],
+            "add_tags": ["priority"],
+            "remove_from_shortlist": False,
+        },
+    )
+    assert tag_resp.status_code == 200, tag_resp.text
+
+    # Bulk tag restore must NOT clear active shortlist prompt links.
+    restore_resp = client.post(
+        "/api/recommendations/bulk-edit",
+        headers=headers,
+        json={
+            "restore_items": [{"id": saved_cid, "tags": []}, {"id": kept_cid, "tags": []}],
+        },
+    )
+    assert restore_resp.status_code == 200, restore_resp.text
+
+    with connect() as con:
+        rows = {
+            int(r["id"]): r["candidate_id"]
+            for r in con.execute(
+                "SELECT id, candidate_id FROM reading_challenge_prompts WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchall()
+        }
+    assert rows == {p_saved: saved_cid, p_imported: imported_cid, p_kept: kept_cid}
+
+    # Bulk remove saved_cid and imported_cid from Shortlist.
+    bulk_remove = client.post(
+        "/api/recommendations/bulk-edit",
+        headers=headers,
+        json={
+            "ids": [saved_cid, imported_cid],
+            "remove_from_shortlist": True,
+        },
+    )
+    assert bulk_remove.status_code == 200, bulk_remove.text
+
+    # Verify DB candidate_id links are cleared for removed books and preserved for kept_cid.
+    with connect() as con:
+        rows_after = {
+            int(r["id"]): (r["candidate_id"], r["read_id"])
+            for r in con.execute(
+                "SELECT id, candidate_id, read_id FROM reading_challenge_prompts WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchall()
+        }
+    assert rows_after[p_saved] == (None, None)
+    assert rows_after[p_imported] == (None, None)
+    assert rows_after[p_kept] == (kept_cid, None)
+
+    # Re-shortlisting saved_cid must NOT resurrect the abandoned prompt.
+    re_save = client.post(
+        f"/api/recommendations/{saved_cid}/feedback",
+        headers=headers,
+        json={"action": "save"},
+    )
+    assert re_save.status_code == 200, re_save.text
+
+    listed_after_resave = client.get("/api/challenges", headers=headers).json()["challenges"][0]
+    prompts_by_id = {p["id"]: p for p in listed_after_resave["prompts"]}
+    assert prompts_by_id[p_saved]["candidate_id"] is None
+    assert prompts_by_id[p_saved]["status"] == "open"
+    assert prompts_by_id[p_saved]["planned_book"] is None
+    assert prompts_by_id[p_kept]["candidate_id"] == kept_cid
+    assert prompts_by_id[p_kept]["status"] == "planned"
+
+    # Marking imported_cid read after bulk removal must NOT promote its former prompt.
+    mark_resp = client.post(
+        f"/api/recommendations/{imported_cid}/read",
+        headers=headers,
+        json={"rating": 4.0, "read_at": "2026-04-01"},
+    )
+    assert mark_resp.status_code == 200, mark_resp.text
+    assert mark_resp.json()["promoted_prompt_count"] == 0
+
+    listed_after_read = client.get("/api/challenges", headers=headers).json()["challenges"][0]
+    prompts_by_id = {p["id"]: p for p in listed_after_read["prompts"]}
+    assert prompts_by_id[p_imported]["read_id"] is None
+    assert prompts_by_id[p_imported]["status"] == "open"
+
+
+def test_mark_read_from_discover_does_not_promote_orphaned_prompts_and_clears_link(
+    client: TestClient,
+) -> None:
+    headers = authenticated_headers()
+
+    discover_cid = _insert_candidate(
+        "A Memory Called Empire",
+        "Arkady Martine",
+        status="new",
+        isbn13="9781250186430",
+        normalized_key="a memory called empire::arkady martine",
+    )
+    sibling_shortlist_cid = _insert_candidate(
+        "A Memory Called Empire",
+        "Arkady Martine",
+        status="saved",
+        isbn13="9781250186430",
+        normalized_key="a memory called empire::arkady martine::alt",
+    )
+    rejected_cid = _insert_candidate(
+        "Orphaned Rejected Book",
+        "Author X",
+        status="rejected",
+        normalized_key="orphaned rejected book::author x",
+    )
+
+    challenge = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "Pre-existing Orphan Guard",
+            "prompts": ["Orphan Discover", "Active Sibling", "Orphan Rejected"],
+        },
+    ).json()["challenge"]
+    challenge_id = challenge["id"]
+    p_discover, p_sibling, p_rejected = [p["id"] for p in challenge["prompts"]]
+
+    # Seed pre-existing orphaned candidate_id links on non-shortlisted rows
+    # plus a legitimate active shortlist link on sibling_shortlist_cid.
+    with transaction() as con:
+        con.execute(
+            "UPDATE reading_challenge_prompts SET candidate_id = ? WHERE id = ?",
+            (discover_cid, p_discover),
+        )
+        con.execute(
+            "UPDATE reading_challenge_prompts SET candidate_id = ? WHERE id = ?",
+            (sibling_shortlist_cid, p_sibling),
+        )
+        con.execute(
+            "UPDATE reading_challenge_prompts SET candidate_id = ? WHERE id = ?",
+            (rejected_cid, p_rejected),
+        )
+
+    # Direct promote_shortlist_prompts_to_read guard: non-shortlisted/non-read candidates are never promoted.
+    dummy_read_id = _insert_read("Unrelated Read", "Author Y", rating=4.0)
+    with transaction() as con:
+        direct_promoted = promote_shortlist_prompts_to_read(con, [rejected_cid], dummy_read_id)
+    assert direct_promoted == 0
+
+    # Marking discover_cid read should promote ONLY the active sibling shortlist prompt
+    # and clear discover_cid's orphaned link without promoting it.
+    mark_discover = client.post(
+        f"/api/recommendations/{discover_cid}/read",
+        headers=headers,
+        json={"rating": 5.0, "read_at": "2026-04-02"},
+    )
+    assert mark_discover.status_code == 200, mark_discover.text
+    mark_data = mark_discover.json()
+    assert sibling_shortlist_cid in mark_data["transitioned_shortlist_ids"]
+    assert mark_data["promoted_prompt_count"] == 1
+
+    with connect() as con:
+        prompt_rows = {
+            int(r["id"]): (r["candidate_id"], r["read_id"])
+            for r in con.execute(
+                "SELECT id, candidate_id, read_id FROM reading_challenge_prompts WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchall()
+        }
+    assert prompt_rows[p_discover] == (None, None)
+    assert prompt_rows[p_sibling] == (None, mark_data["read_id"])
+    assert prompt_rows[p_rejected] == (rejected_cid, None)
+
+    # Marking rejected_cid read should NOT promote its orphaned prompt and should clear the link.
+    mark_rejected = client.post(
+        f"/api/recommendations/{rejected_cid}/read",
+        headers=headers,
+        json={"rating": 3.0, "read_at": "2026-04-03"},
+    )
+    assert mark_rejected.status_code == 200, mark_rejected.text
+    assert mark_rejected.json()["promoted_prompt_count"] == 0
+
+    with connect() as con:
+        rejected_row = con.execute(
+            "SELECT candidate_id, read_id FROM reading_challenge_prompts WHERE id = ?",
+            (p_rejected,),
+        ).fetchone()
+    assert rejected_row is not None
+    assert rejected_row["candidate_id"] is None
+    assert rejected_row["read_id"] is None
+

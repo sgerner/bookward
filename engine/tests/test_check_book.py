@@ -1718,3 +1718,102 @@ def test_shortlisted_and_imported_override_did_not_finish_and_fallback_on_remova
     assert fallback[0]["library_status"] == "did-not-finish"
     assert fallback[0]["candidate_id"] == saved_dnf_cid
 
+
+def test_check_book_library_status_projects_verified_work_ids_and_ignores_stale_hashes(
+    tmp_path, monkeypatch
+):
+    from afterword_engine import scoring
+    from afterword_engine.identity import read_metadata_identity_hash
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        fresh_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("Harry Potter and the Philosopher's Stone", "J. K. Rowling", 5),
+            ).lastrowid
+            or 0
+        )
+        fresh_read = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (fresh_read_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+            "identity_provider_id, identity_hash) VALUES (?, ?, 'openlibrary', ?, ?)",
+            (
+                fresh_read_id,
+                "/works/OL82563W",
+                "/works/OL82563W",
+                read_metadata_identity_hash(fresh_read),
+            ),
+        )
+
+        stale_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("Northern Lights", "Philip Pullman", 4),
+            ).lastrowid
+            or 0
+        )
+        stale_read = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (stale_read_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+            "identity_provider_id, identity_hash) VALUES (?, ?, 'openlibrary', ?, ?)",
+            (
+                stale_read_id,
+                "/works/OL1516593W",
+                "/works/OL1516593W",
+                read_metadata_identity_hash({**stale_read, "title": "Edited Prior Title"}),
+            ),
+        )
+
+    annotated = scoring.annotate_catalog_matches_with_library_status(
+        [
+            {
+                "title": "Harry Potter and the Sorcerer's Stone",
+                "author": "J. K. Rowling",
+                "openlibrary_work_id": "/works/OL82563W",
+            },
+            {
+                "title": "The Golden Compass",
+                "author": "Philip Pullman",
+                "openlibrary_work_id": "/works/OL1516593W",
+            },
+        ]
+    )
+    assert annotated[0]["library_status"] == "read"
+    assert annotated[0]["library_rating"] == 5.0
+    assert annotated[1]["library_status"] is None
+    assert annotated[1]["library_rating"] is None
+
+    fresh_scored = asyncio.run(
+        scoring.score_single_book(
+            title="Harry Potter and the Sorcerer's Stone",
+            author="J. K. Rowling",
+            description="A young wizard discovers his magical heritage.",
+            genres=["fantasy"],
+            openlibrary_work_id="/works/OL82563W",
+            enrich=False,
+        )
+    )
+    assert fresh_scored["library_status"] == "read"
+    assert fresh_scored["library_rating"] == 5.0
+
+    stale_scored = asyncio.run(
+        scoring.score_single_book(
+            title="The Golden Compass",
+            author="Philip Pullman",
+            description="A girl journeys north to rescue kidnapped children.",
+            genres=["fantasy"],
+            openlibrary_work_id="/works/OL1516593W",
+            enrich=False,
+        )
+    )
+    assert stale_scored["library_status"] is None
+    assert stale_scored["library_rating"] is None
+
+

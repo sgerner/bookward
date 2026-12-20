@@ -1672,8 +1672,15 @@ def _load_library_status_context(reads: list[dict]) -> dict[str, object]:
         event_not_undone_feedback_sql,
         feedback_active_sql,
     )
+    from .ingestion import (
+        load_verified_read_metadata_rows_in_connection,
+        read_identity_rows_with_current_verified_work_ids,
+    )
 
     with connect() as con:
+        read_metadata_rows = (
+            load_verified_read_metadata_rows_in_connection(con) if reads else []
+        )
         shelf_rows = [
             dict(srow)
             for srow in con.execute(
@@ -1708,10 +1715,19 @@ def _load_library_status_context(reads: list[dict]) -> dict[str, object]:
             ).fetchall()
         ]
 
+    projected_reads = (
+        read_identity_rows_with_current_verified_work_ids(reads, read_metadata_rows)
+        if reads
+        else []
+    )
     to_read_rows = [srow for srow in shelf_rows if srow.get("shelf") == "to-read"]
 
     return {
-        "read_index": ReadIdentityIndex.from_reads(reads, retain_rows=True) if reads else None,
+        "read_index": (
+            ReadIdentityIndex.from_reads(projected_reads, retain_rows=True)
+            if projected_reads
+            else None
+        ),
         "shelf_index": (
             ReadIdentityIndex.from_reads(shelf_rows, retain_rows=True) if shelf_rows else None
         ),

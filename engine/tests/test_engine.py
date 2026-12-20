@@ -5184,12 +5184,12 @@ def test_metadata_refresh_rotates_through_sparse_candidates(database, monkeypatc
     with transaction() as con:
         source_id = con.execute("SELECT id FROM sources WHERE url='builtin://upcoming'").fetchone()[0]
         candidate_ids = []
-        for score in range(51):
+        for candidate_score in range(51):
             candidate_ids.append(
                 con.execute(
                     """INSERT INTO candidates(title,author,source_url,source_id,score,normalized_key)
                     VALUES(?,?,?,?,?,?)""",
-                    (f"Sparse book {score}", "A Writer", "https://example.com/book", source_id, score, f"sparse-{score}"),
+                    (f"Sparse book {candidate_score}", "A Writer", "https://example.com/book", source_id, candidate_score, f"sparse-{candidate_score}"),
                 ).lastrowid
             )
 
