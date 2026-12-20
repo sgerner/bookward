@@ -17,6 +17,7 @@ from afterword_engine.custom_lists import (
     CustomListNoteMergeConflictError,
 )
 from afterword_engine.database import connect, initialize, transaction
+from afterword_engine.ingestion import _apply_goodreads_read_rss, import_csv
 from afterword_engine.main import app
 
 
@@ -658,3 +659,521 @@ def test_transfer_book_links_in_connection_validates_arguments_and_returns_count
                 target_kind="candidate",
                 target_id=cand_id,
             )
+
+
+def test_import_csv_transfers_book_links_for_metadata_free_shortlist_candidate(
+    database: str,
+) -> None:
+    cand_id = _insert_candidate(
+        title="The Left Hand of Darkness",
+        author="Ursula K. Le Guin",
+        status="saved",
+        isbn13="9780441478125",
+    )
+
+    with transaction() as con:
+        list_id = int(
+            con.execute("INSERT INTO custom_lists (name) VALUES ('Winter Queue')").lastrowid
+        )
+        list_item_id = int(
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, position, note) "
+                "VALUES (?, ?, 1, 'Read before spring')",
+                (list_id, cand_id),
+            ).lastrowid
+        )
+        challenge_id = int(
+            con.execute(
+                "INSERT INTO reading_challenges (title, year) VALUES ('2026 Sci-Fi', '2026')"
+            ).lastrowid
+        )
+        prompt_id = int(
+            con.execute(
+                "INSERT INTO reading_challenge_prompts "
+                "(challenge_id, position, title, candidate_id) "
+                "VALUES (?, 1, 'Ice planet classic', ?)",
+                (challenge_id, cand_id),
+            ).lastrowid
+        )
+        active_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans "
+                "(candidate_id, direction, counterparty, loaned_at, due_at, note) "
+                "VALUES (?, 'borrowed', 'Central Library', '2026-02-01', '2026-03-01', 'Paperback')",
+                (cand_id,),
+            ).lastrowid
+        )
+        returned_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans "
+                "(candidate_id, direction, counterparty, loaned_at, returned_at, note) "
+                "VALUES (?, 'lent', 'Robin', '2025-11-01', '2025-11-20', 'Prior loan')",
+                (cand_id,),
+            ).lastrowid
+        )
+
+    csv_content = (
+        "Title,Author,ISBN13,My Rating,Date Read,Exclusive Shelf\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,9780441478125,5,2026/03/10,read\n"
+    ).encode("utf-8")
+
+    result = import_csv(csv_content)
+    assert result["imported"] == 1
+
+    with connect() as con:
+        cand_row = con.execute(
+            "SELECT status, shortlist_position FROM candidates WHERE id=?",
+            (cand_id,),
+        ).fetchone()
+        assert cand_row["status"] == "read"
+        assert cand_row["shortlist_position"] is None
+
+        read_row = con.execute(
+            "SELECT id FROM reads WHERE title=? AND author=?",
+            ("The Left Hand of Darkness", "Ursula K. Le Guin"),
+        ).fetchone()
+        assert read_row is not None
+        read_id = int(read_row["id"])
+
+        list_item = con.execute(
+            "SELECT candidate_id, read_id, note FROM custom_list_items WHERE id=?",
+            (list_item_id,),
+        ).fetchone()
+        assert list_item["candidate_id"] is None
+        assert list_item["read_id"] == read_id
+        assert list_item["note"] == "Read before spring"
+
+        prompt_row = con.execute(
+            "SELECT candidate_id, read_id FROM reading_challenge_prompts WHERE id=?",
+            (prompt_id,),
+        ).fetchone()
+        assert prompt_row["candidate_id"] is None
+        assert prompt_row["read_id"] == read_id
+
+        loans = {
+            int(row["id"]): dict(row)
+            for row in con.execute(
+                "SELECT id, candidate_id, read_id, returned_at FROM book_loans"
+            ).fetchall()
+        }
+        assert set(loans) == {active_loan_id, returned_loan_id}
+        assert loans[active_loan_id]["read_id"] == read_id
+        assert loans[returned_loan_id]["read_id"] == read_id
+
+
+def test_goodreads_read_rss_transfers_book_links_for_metadata_free_shortlist_candidate(
+    database: str,
+) -> None:
+    cand_id = _insert_candidate(
+        title="A Wizard of Earthsea",
+        author="Ursula K. Le Guin",
+        status="saved",
+        isbn13="9780547773742",
+    )
+
+    with transaction() as con:
+        list_id = int(
+            con.execute("INSERT INTO custom_lists (name) VALUES ('Fantasy Classics')").lastrowid
+        )
+        list_item_id = int(
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, position, note) "
+                "VALUES (?, ?, 1, 'Archipelago magic')",
+                (list_id, cand_id),
+            ).lastrowid
+        )
+        challenge_id = int(
+            con.execute(
+                "INSERT INTO reading_challenges (title, year) VALUES ('2026 Fantasy', '2026')"
+            ).lastrowid
+        )
+        prompt_id = int(
+            con.execute(
+                "INSERT INTO reading_challenge_prompts "
+                "(challenge_id, position, title, candidate_id) "
+                "VALUES (?, 1, 'Coming-of-age fantasy', ?)",
+                (challenge_id, cand_id),
+            ).lastrowid
+        )
+        loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans "
+                "(candidate_id, direction, counterparty, loaned_at, note) "
+                "VALUES (?, 'borrowed', 'West Branch Library', '2026-02-15', 'Hardcover')",
+                (cand_id,),
+            ).lastrowid
+        )
+
+    rss_content = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Goodreads Read Shelf</title>
+    <item>
+      <title>A Wizard of Earthsea</title>
+      <author_name>Ursula K. Le Guin</author_name>
+      <isbn13>9780547773742</isbn13>
+      <user_rating>5</user_rating>
+      <user_read_at>Tue, 10 Mar 2026 00:00:00 +0000</user_read_at>
+    </item>
+  </channel>
+</rss>
+"""
+
+    imported = _apply_goodreads_read_rss(rss_content)
+    assert imported == 1
+
+    with connect() as con:
+        cand_row = con.execute(
+            "SELECT status FROM candidates WHERE id=?",
+            (cand_id,),
+        ).fetchone()
+        assert cand_row["status"] == "read"
+
+        read_row = con.execute(
+            "SELECT id FROM reads WHERE title=? AND author=?",
+            ("A Wizard of Earthsea", "Ursula K. Le Guin"),
+        ).fetchone()
+        assert read_row is not None
+        read_id = int(read_row["id"])
+
+        list_item = con.execute(
+            "SELECT candidate_id, read_id, note FROM custom_list_items WHERE id=?",
+            (list_item_id,),
+        ).fetchone()
+        assert list_item["candidate_id"] is None
+        assert list_item["read_id"] == read_id
+        assert list_item["note"] == "Archipelago magic"
+
+        prompt_row = con.execute(
+            "SELECT candidate_id, read_id FROM reading_challenge_prompts WHERE id=?",
+            (prompt_id,),
+        ).fetchone()
+        assert prompt_row["candidate_id"] is None
+        assert prompt_row["read_id"] == read_id
+
+        loan_row = con.execute(
+            "SELECT candidate_id, read_id FROM book_loans WHERE id=?",
+            (loan_id,),
+        ).fetchone()
+        assert loan_row["read_id"] == read_id
+
+
+def test_import_csv_skips_loan_conflict_transfer_without_aborting_batch(
+    database: str,
+) -> None:
+    conflict_read_id = _insert_read(
+        title="Dune",
+        author="Frank Herbert",
+        rating=5.0,
+        isbn="9780441172719",
+    )
+    conflict_cand_id = _insert_candidate(
+        title="Dune",
+        author="Frank Herbert",
+        status="saved",
+        isbn13="9780441172719",
+    )
+    ok_cand_id = _insert_candidate(
+        title="Piranesi",
+        author="Susanna Clarke",
+        status="saved",
+        isbn13="9781635575637",
+    )
+
+    with transaction() as con:
+        list_id = int(
+            con.execute("INSERT INTO custom_lists (name) VALUES ('Batch List')").lastrowid
+        )
+        conflict_list_item_id = int(
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, position, note) "
+                "VALUES (?, ?, 1, 'Dune shortlist note')",
+                (list_id, conflict_cand_id),
+            ).lastrowid
+        )
+        ok_list_item_id = int(
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, position, note) "
+                "VALUES (?, ?, 2, 'Piranesi shortlist note')",
+                (list_id, ok_cand_id),
+            ).lastrowid
+        )
+        challenge_id = int(
+            con.execute(
+                "INSERT INTO reading_challenges (title, year) VALUES ('2026 Mix', '2026')"
+            ).lastrowid
+        )
+        conflict_prompt_id = int(
+            con.execute(
+                "INSERT INTO reading_challenge_prompts "
+                "(challenge_id, position, title, candidate_id) "
+                "VALUES (?, 1, 'Desert planet', ?)",
+                (challenge_id, conflict_cand_id),
+            ).lastrowid
+        )
+        ok_prompt_id = int(
+            con.execute(
+                "INSERT INTO reading_challenge_prompts "
+                "(challenge_id, position, title, candidate_id) "
+                "VALUES (?, 2, 'Strange house', ?)",
+                (challenge_id, ok_cand_id),
+            ).lastrowid
+        )
+        read_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans "
+                "(read_id, direction, counterparty, loaned_at) "
+                "VALUES (?, 'lent', 'Sam', '2026-02-01')",
+                (conflict_read_id,),
+            ).lastrowid
+        )
+        cand_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans "
+                "(candidate_id, direction, counterparty, loaned_at) "
+                "VALUES (?, 'borrowed', 'City Library', '2026-02-10')",
+                (conflict_cand_id,),
+            ).lastrowid
+        )
+        ok_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans "
+                "(candidate_id, direction, counterparty, loaned_at) "
+                "VALUES (?, 'borrowed', 'Neighborhood Library', '2026-02-12')",
+                (ok_cand_id,),
+            ).lastrowid
+        )
+
+    csv_content = (
+        "Title,Author,ISBN13,My Rating,Date Read,Exclusive Shelf\n"
+        "Dune,Frank Herbert,9780441172719,5,2026/03/01,read\n"
+        "Piranesi,Susanna Clarke,9781635575637,5,2026/03/05,read\n"
+    ).encode("utf-8")
+
+    result = import_csv(csv_content)
+    assert result["imported"] == 2
+
+    with connect() as con:
+        # Both candidates transitioned to read, and batch completed
+        statuses = {
+            int(row["id"]): row["status"]
+            for row in con.execute("SELECT id, status FROM candidates").fetchall()
+        }
+        assert statuses == {conflict_cand_id: "read", ok_cand_id: "read"}
+
+        # Conflicting candidate had zero partial link mutations
+        read_loan = con.execute(
+            "SELECT candidate_id, read_id FROM book_loans WHERE id=?",
+            (read_loan_id,),
+        ).fetchone()
+        assert read_loan["read_id"] == conflict_read_id
+        assert read_loan["candidate_id"] is None
+
+        cand_loan = con.execute(
+            "SELECT candidate_id, read_id FROM book_loans WHERE id=?",
+            (cand_loan_id,),
+        ).fetchone()
+        assert cand_loan["candidate_id"] == conflict_cand_id
+        assert cand_loan["read_id"] is None
+
+        conflict_li = con.execute(
+            "SELECT candidate_id, read_id FROM custom_list_items WHERE id=?",
+            (conflict_list_item_id,),
+        ).fetchone()
+        assert conflict_li["candidate_id"] == conflict_cand_id
+        assert conflict_li["read_id"] is None
+
+        conflict_pr = con.execute(
+            "SELECT candidate_id, read_id FROM reading_challenge_prompts WHERE id=?",
+            (conflict_prompt_id,),
+        ).fetchone()
+        assert conflict_pr["candidate_id"] == conflict_cand_id
+        assert conflict_pr["read_id"] is None
+
+        # Non-conflicting book transferred all links to its newly imported read
+        ok_read_id = int(
+            con.execute(
+                "SELECT id FROM reads WHERE title='Piranesi' AND author='Susanna Clarke'"
+            ).fetchone()["id"]
+        )
+        ok_li = con.execute(
+            "SELECT candidate_id, read_id, note FROM custom_list_items WHERE id=?",
+            (ok_list_item_id,),
+        ).fetchone()
+        assert ok_li["candidate_id"] is None
+        assert ok_li["read_id"] == ok_read_id
+        assert ok_li["note"] == "Piranesi shortlist note"
+
+        ok_pr = con.execute(
+            "SELECT candidate_id, read_id FROM reading_challenge_prompts WHERE id=?",
+            (ok_prompt_id,),
+        ).fetchone()
+        assert ok_pr["candidate_id"] is None
+        assert ok_pr["read_id"] == ok_read_id
+
+        ok_loan = con.execute(
+            "SELECT read_id FROM book_loans WHERE id=?",
+            (ok_loan_id,),
+        ).fetchone()
+        assert ok_loan["read_id"] == ok_read_id
+
+
+def test_import_csv_skips_list_note_conflict_transfer_without_aborting_batch(
+    database: str,
+) -> None:
+    conflict_read_id = _insert_read(
+        title="Hyperion",
+        author="Dan Simmons",
+        rating=4.5,
+        isbn="9780553283686",
+    )
+    conflict_cand_id = _insert_candidate(
+        title="Hyperion",
+        author="Dan Simmons",
+        status="saved",
+        isbn13="9780553283686",
+    )
+    ok_cand_id = _insert_candidate(
+        title="Kindred",
+        author="Octavia E. Butler",
+        status="saved",
+        isbn13="9780807083697",
+    )
+
+    long_cand_note = "C" * 300
+    long_read_note = "R" * 300
+    assert (
+        len(f"{long_read_note}{CUSTOM_LIST_NOTE_MERGE_SEPARATOR}{long_cand_note}")
+        > MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH
+    )
+
+    with transaction() as con:
+        list_id = int(
+            con.execute("INSERT INTO custom_lists (name) VALUES ('Long Notes')").lastrowid
+        )
+        conflict_read_li_id = int(
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, read_id, position, note) "
+                "VALUES (?, ?, 1, ?)",
+                (list_id, conflict_read_id, long_read_note),
+            ).lastrowid
+        )
+        conflict_cand_li_id = int(
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, position, note) "
+                "VALUES (?, ?, 2, ?)",
+                (list_id, conflict_cand_id, long_cand_note),
+            ).lastrowid
+        )
+        ok_li_id = int(
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, position, note) "
+                "VALUES (?, ?, 3, 'Must-read classic')",
+                (list_id, ok_cand_id),
+            ).lastrowid
+        )
+        challenge_id = int(
+            con.execute(
+                "INSERT INTO reading_challenges (title, year) VALUES ('2026 Shelf', '2026')"
+            ).lastrowid
+        )
+        conflict_prompt_id = int(
+            con.execute(
+                "INSERT INTO reading_challenge_prompts "
+                "(challenge_id, position, title, candidate_id) "
+                "VALUES (?, 1, 'Space opera', ?)",
+                (challenge_id, conflict_cand_id),
+            ).lastrowid
+        )
+        ok_prompt_id = int(
+            con.execute(
+                "INSERT INTO reading_challenge_prompts "
+                "(challenge_id, position, title, candidate_id) "
+                "VALUES (?, 2, 'Time travel', ?)",
+                (challenge_id, ok_cand_id),
+            ).lastrowid
+        )
+        conflict_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans "
+                "(candidate_id, direction, counterparty, loaned_at) "
+                "VALUES (?, 'borrowed', 'Alex', '2026-02-01')",
+                (conflict_cand_id,),
+            ).lastrowid
+        )
+        ok_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans "
+                "(candidate_id, direction, counterparty, loaned_at) "
+                "VALUES (?, 'lent', 'Taylor', '2026-02-02')",
+                (ok_cand_id,),
+            ).lastrowid
+        )
+
+    csv_content = (
+        "Title,Author,ISBN13,My Rating,Date Read,Exclusive Shelf\n"
+        "Hyperion,Dan Simmons,9780553283686,5,2026/03/02,read\n"
+        "Kindred,Octavia E. Butler,9780807083697,5,2026/03/06,read\n"
+    ).encode("utf-8")
+
+    result = import_csv(csv_content)
+    assert result["imported"] == 2
+
+    with connect() as con:
+        # Conflicting candidate preserved both list items, prompt, and loan untouched
+        read_li = con.execute(
+            "SELECT candidate_id, read_id, note FROM custom_list_items WHERE id=?",
+            (conflict_read_li_id,),
+        ).fetchone()
+        assert read_li["read_id"] == conflict_read_id
+        assert read_li["candidate_id"] is None
+        assert read_li["note"] == long_read_note
+
+        cand_li = con.execute(
+            "SELECT candidate_id, read_id, note FROM custom_list_items WHERE id=?",
+            (conflict_cand_li_id,),
+        ).fetchone()
+        assert cand_li["candidate_id"] == conflict_cand_id
+        assert cand_li["read_id"] is None
+        assert cand_li["note"] == long_cand_note
+
+        conflict_pr = con.execute(
+            "SELECT candidate_id, read_id FROM reading_challenge_prompts WHERE id=?",
+            (conflict_prompt_id,),
+        ).fetchone()
+        assert conflict_pr["candidate_id"] == conflict_cand_id
+        assert conflict_pr["read_id"] is None
+
+        conflict_loan = con.execute(
+            "SELECT candidate_id, read_id FROM book_loans WHERE id=?",
+            (conflict_loan_id,),
+        ).fetchone()
+        assert conflict_loan["candidate_id"] == conflict_cand_id
+        assert conflict_loan["read_id"] is None
+
+        # Non-conflicting book transferred all links to its newly imported read
+        ok_read_id = int(
+            con.execute(
+                "SELECT id FROM reads WHERE title='Kindred' AND author='Octavia E. Butler'"
+            ).fetchone()["id"]
+        )
+        ok_li = con.execute(
+            "SELECT candidate_id, read_id, note FROM custom_list_items WHERE id=?",
+            (ok_li_id,),
+        ).fetchone()
+        assert ok_li["candidate_id"] is None
+        assert ok_li["read_id"] == ok_read_id
+        assert ok_li["note"] == "Must-read classic"
+
+        ok_pr = con.execute(
+            "SELECT candidate_id, read_id FROM reading_challenge_prompts WHERE id=?",
+            (ok_prompt_id,),
+        ).fetchone()
+        assert ok_pr["candidate_id"] is None
+        assert ok_pr["read_id"] == ok_read_id
+
+        ok_loan = con.execute(
+            "SELECT read_id FROM book_loans WHERE id=?",
+            (ok_loan_id,),
+        ).fetchone()
+        assert ok_loan["read_id"] == ok_read_id
