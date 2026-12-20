@@ -6,6 +6,8 @@
   import { onMount, tick, untrack } from "svelte";
   import { flip } from "svelte/animate";
   import { SvelteMap } from "svelte/reactivity";
+  import { Tween } from "svelte/motion";
+  import { cubicOut } from "svelte/easing";
   import { fade, fly, scale } from "svelte/transition";
   import {
     ArrowRight,
@@ -796,6 +798,9 @@
   let removeReadRestoreFocus = $state(true);
   let todayIsoDate = $state(formatLocalIsoDate());
   let browserTimeZone = $state(resolveBrowserTimeZone());
+  const discoverPanel = new Tween(0, { easing: cubicOut });
+  const discoverPanelOpen = $derived(discoverPanel.target === 1);
+
   let discoverSearch = $state(
     untrack(() =>
       initialUrlState.view === "discover" && !initialUrlState.digestMode
@@ -13683,13 +13688,8 @@
           importedDnfLoading,
           importedDnfError: Boolean(importedDnfError),
         })}
-        <section class="mb-8 flex min-w-0 flex-col gap-5 px-1 sm:px-0 xl:flex-row xl:items-end xl:justify-between">
-          <h1
-            tabindex="-1"
-            data-view-heading
-            class="text-reflow text-4xl font-semibold leading-[1.05] tracking-tight text-surface-950-50 sm:text-6xl"
-          >{view === "discover" ? "Find your next favorite." : view === "saved" ? "Your shortlist." : view === "decisions" && decisionFilter === "read" ? "Your reading history." : "Past decisions."}</h1>
-          <div class={`flex min-w-0 w-full flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end ${view === "saved" || view === "discover" ? "xl:max-w-3xl" : "xl:max-w-2xl"}`}>
+        {#snippet searchControls()}
+          <div class={`flex min-w-0 w-full flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end ${view === "discover" ? "" : view === "saved" ? "xl:max-w-3xl" : "xl:max-w-2xl"}`}>
               <div class="input flex min-h-11 w-full min-w-0 items-center gap-1 px-0! py-0! sm:min-w-44 sm:flex-1">
                 <label class="flex min-h-11 min-w-0 flex-1 cursor-text items-center gap-2 self-stretch pl-3 pr-2">
                   <Search size={17} class="shrink-0 text-surface-600-400" />
@@ -14025,22 +14025,64 @@
                 {/if}
               {/if}
           </div>
+        {/snippet}
+        {#snippet savedViews()}
+          {#if (view === "discover" && !digestVisible) || view === "saved"}
+            <SavedViewsBar
+              view={view === "saved" ? "saved" : "discover"}
+              profileId={data.user?.profile_id}
+              allPresets={savedFilterPresets}
+              currentFilters={currentPresetFiltersForView(view === "saved" ? "saved" : "discover")}
+              fallbackSourceId={view === "discover" ? (discoverSourceNotice?.source_id ?? null) : null}
+              saveBlockedReason={view === "discover" && hasActiveDiscoverSimilar
+                ? "Clear the similarity filter before saving this view — saved views do not store similar-book filters yet."
+                : ""}
+              {isPending}
+              {setPending}
+              onApply={applySavedFilterPreset}
+            />
+          {/if}
+        {/snippet}
+        <section class={`mb-8 flex min-w-0 flex-col gap-5 px-1 sm:px-0 ${view === "discover" ? "sm:flex-row sm:items-center sm:justify-between" : "xl:flex-row xl:items-end xl:justify-between"}`}>
+          <h1
+            tabindex="-1"
+            data-view-heading
+            class="text-reflow text-4xl font-semibold leading-[1.05] tracking-tight text-surface-950-50 sm:text-6xl"
+          >{view === "discover" ? "Find your next favorite." : view === "saved" ? "Your shortlist." : view === "decisions" && decisionFilter === "read" ? "Your reading history." : "Past decisions."}</h1>
+          {#if view === "discover"}
+            <button
+              type="button"
+              class="btn btn-sm focus-ring min-h-10 shrink-0 self-start rounded-full sm:self-center {viewHasFilter ? 'preset-tonal-primary' : 'preset-tonal-surface'}"
+              aria-expanded={discoverPanelOpen}
+              aria-controls="discover-filters"
+              onclick={() => discoverPanel.set(discoverPanelOpen ? 0 : 1, { duration: motionDuration(200) })}
+            >
+              <Search size={15} />
+              Search &amp; filters{viewHasFilter ? " · Active" : ""}
+              <ChevronDown size={15} class={discoverPanelOpen ? "rotate-180" : ""} />
+            </button>
+          {:else}
+            {@render searchControls()}
+          {/if}
           <InlineAlert message={upcomingCalendarExportError} class="mt-3" />
         </section>
-        {#if (view === "discover" && !digestVisible) || view === "saved"}
-          <SavedViewsBar
-            view={view === "saved" ? "saved" : "discover"}
-            profileId={data.user?.profile_id}
-            allPresets={savedFilterPresets}
-            currentFilters={currentPresetFiltersForView(view === "saved" ? "saved" : "discover")}
-            fallbackSourceId={view === "discover" ? (discoverSourceNotice?.source_id ?? null) : null}
-            saveBlockedReason={view === "discover" && hasActiveDiscoverSimilar
-              ? "Clear the similarity filter before saving this view — saved views do not store similar-book filters yet."
-              : ""}
-            {isPending}
-            {setPending}
-            onApply={applySavedFilterPreset}
-          />
+        {#if view === "discover"}
+          <div
+            id="discover-filters"
+            inert={!discoverPanelOpen}
+            style:display={discoverPanel.current > 0 ? "grid" : "none"}
+            style:grid-template-rows={discoverPanel.current + "fr"}
+            style:opacity={discoverPanel.current}
+          >
+            <div class="min-h-0 min-w-0" class:overflow-hidden={discoverPanel.current < 1}>
+              <div class="mb-5 rounded-2xl border border-surface-200-800 p-4 sm:p-5">
+                {@render searchControls()}
+              </div>
+              {@render savedViews()}
+            </div>
+          </div>
+        {:else}
+          {@render savedViews()}
         {/if}
         {#if view === "saved" && savedTag}
           <div
