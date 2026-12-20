@@ -452,7 +452,8 @@
     }
   }
 
-  async function hydrateReadingChallengesIfNeeded(force = false) {
+  async function hydrateReadingChallengesIfNeeded(options?: { force?: boolean }) {
+    const force = Boolean(options?.force);
     if (!force && (readingChallengesHydrated || readingChallengesLoading)) return;
     if (force) {
       readingChallengesGeneration += 1;
@@ -10469,6 +10470,7 @@
           );
           selectedShortlistIds = remainingSelected;
           void refreshCurrentView();
+          void hydrateReadingChallengesIfNeeded({ force: true });
           void tick().then(() => {
             if (typeof document !== "undefined" && isFocusLost()) {
               (
@@ -10971,7 +10973,7 @@
     if (customListsLoaded || customListsPanelOpen) {
       await loadCustomLists(true);
     }
-    await hydrateReadingChallengesIfNeeded(true);
+    await hydrateReadingChallengesIfNeeded({ force: true });
     if (activeView === "discover" && hasActiveDiscoverFilter) {
       reloadFilteredDiscover();
     }
@@ -11734,26 +11736,23 @@
   $effect(() => {
     const nextChallenges = data.readingChallenges;
     const nextShortlist = data.challengeShortlistBooks;
-    const loadedFromServer = Boolean(data.readingChallengesLoaded);
-    const alreadyHydrated = untrack(() => readingChallengesHydrated);
+    if (!data.readingChallengesLoaded) {
+      previousDataReadingChallenges = nextChallenges;
+      previousDataChallengeShortlistBooks = nextShortlist;
+      return;
+    }
     if (previousDataReadingChallenges !== nextChallenges && Array.isArray(nextChallenges)) {
       previousDataReadingChallenges = nextChallenges;
-      if (loadedFromServer || !alreadyHydrated) {
-        workspaceReadingChallenges = nextChallenges;
-      }
+      workspaceReadingChallenges = nextChallenges;
     }
     if (
       previousDataChallengeShortlistBooks !== nextShortlist &&
       Array.isArray(nextShortlist)
     ) {
       previousDataChallengeShortlistBooks = nextShortlist;
-      if (loadedFromServer || !alreadyHydrated) {
-        workspaceChallengeShortlistBooks = nextShortlist;
-      }
+      workspaceChallengeShortlistBooks = nextShortlist;
     }
-    if (loadedFromServer) {
-      readingChallengesHydrated = true;
-    }
+    readingChallengesHydrated = true;
   });
 
   $effect(() => {

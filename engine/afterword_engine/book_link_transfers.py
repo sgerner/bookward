@@ -167,6 +167,7 @@ def transfer_book_links_in_connection(
     source_id: int,
     target_kind: BookLinkKind,
     target_id: int,
+    promote_challenge_prompts: bool = True,
 ) -> dict[str, int]:
     """Atomically transfer custom_list_items, reading_challenge_prompts, and book_loans.
 
@@ -222,8 +223,10 @@ def transfer_book_links_in_connection(
         target_id=clean_target_id,
     )
 
-    has_challenge_tables = _table_exists(con, "reading_challenge_prompts") and _table_exists(
-        con, "reading_challenges"
+    has_challenge_tables = (
+        promote_challenge_prompts
+        and _table_exists(con, "reading_challenge_prompts")
+        and _table_exists(con, "reading_challenges")
     )
     affected_challenge_ids: list[int] = []
     if has_challenge_tables:
