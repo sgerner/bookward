@@ -2910,7 +2910,7 @@ def send_pinned_llm_json_request(
                         pinned_ip = (
                             (urlparse(target_url).hostname or "") if host_headers else ""
                         )
-                        attempt_timeout: float | httpx.Timeout = remaining
+                        attempt_timeout: float | httpx.Timeout = hop_remaining
                         if host_headers:
                             connect_slice = pinned_attempt_connect_timeout(
                                 connect_deadline,
@@ -2923,7 +2923,7 @@ def send_pinned_llm_json_request(
                                 raise httpx.TimeoutException("LLM request timed out")
                             elif connect_slice is not None:
                                 patched_timeout = with_connect_timeout(
-                                    remaining,
+                                    hop_remaining,
                                     connect_slice,
                                 )
                                 if patched_timeout is not None:
