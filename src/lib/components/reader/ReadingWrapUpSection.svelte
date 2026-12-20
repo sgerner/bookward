@@ -1,0 +1,674 @@
+<script lang="ts">
+  import {
+    Calendar,
+    ChevronDown,
+    Download,
+    Printer,
+  } from "@lucide/svelte";
+  import type { ReadingGoalsMap } from "#lib/reading-goals.js";
+  import {
+    buildWrapUpMarkdownFilename,
+    collectWrapUpYears,
+    computeReadingYearWrapUp,
+    formatReadingYearWrapUpMarkdown,
+    type WrapUpDnfDecisionItem,
+    type WrapUpSourceItem,
+  } from "#lib/reading-year-wrap-up.js";
+
+  let {
+    items = [],
+    readingGoals = {},
+    defaultYear = "",
+    dnfDecisions = [],
+    decisionsHasMore = false,
+    onSuccess,
+  }: {
+    items: readonly WrapUpSourceItem[];
+    readingGoals?: ReadingGoalsMap;
+    defaultYear?: string;
+    dnfDecisions?: readonly WrapUpDnfDecisionItem[];
+    decisionsHasMore?: boolean;
+    onSuccess?: (message: string) => void;
+  } = $props();
+
+  let sectionOpen = $state(false);
+  let chosenYear = $state<string | null>(null);
+
+  const availableYears = $derived(collectWrapUpYears(items));
+  const selectedYear = $derived(
+    chosenYear && availableYears.includes(chosenYear)
+      ? chosenYear
+      : defaultYear && availableYears.includes(defaultYear)
+        ? defaultYear
+        : (availableYears[0] ?? ""),
+  );
+  const selectedGoal = $derived(
+    selectedYear ? (readingGoals[selectedYear] ?? null) : null,
+  );
+  const wrapUp = $derived(
+    selectedYear
+      ? computeReadingYearWrapUp(items, selectedYear, {
+          goal: selectedGoal,
+          dnfDecisions,
+          decisionsHasMore,
+        })
+      : null,
+  );
+
+  function formatRating(rating: number): string {
+    return Number.isInteger(rating)
+      ? `${rating}.0`
+      : rating.toFixed(2).replace(/0$/, "");
+  }
+
+  function handleExportMarkdown() {
+    if (!wrapUp) return;
+    const markdown = formatReadingYearWrapUpMarkdown(wrapUp);
+    const filename = buildWrapUpMarkdownFilename(wrapUp.year);
+    const blob = new Blob([markdown], {
+      type: "text/markdown;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+    }, 1000);
+    onSuccess?.(`Exported ${wrapUp.year} reading wrap-up as Markdown.`);
+  }
+
+  function handlePrintWrapUp() {
+    if (typeof window !== "undefined" && typeof window.print === "function") {
+      window.print();
+    }
+  }
+</script>
+
+<div
+  data-reading-wrap-up-section
+  data-reading-wrap-up-open={sectionOpen ? "true" : "false"}
+  class="mt-4 border-t border-surface-300-700/40 pt-4"
+>
+  <div
+    class="flex flex-wrap items-center justify-between gap-2 print:hidden"
+    data-wrap-up-header
+  >
+    <div class="flex min-w-0 flex-wrap items-center gap-2">
+      <Calendar
+        size={15}
+        class="shrink-0 text-primary-600-400"
+        aria-hidden="true"
+      />
+      <h3 class="text-sm font-semibold text-surface-950-50">Year in review</h3>
+      {#if wrapUp}
+        <span
+          class="rounded-full bg-surface-200-800 px-2 py-0.5 text-xs text-surface-700-300 tabular-nums"
+          data-reading-wrap-up-summary
+        >
+          {wrapUp.year} · {wrapUp.totalCompletions.toLocaleString("en-US")}
+          {wrapUp.totalCompletions === 1 ? " completion" : " completions"}
+          {#if wrapUp.rereadCompletions > 0}
+            · {wrapUp.rereadCompletions.toLocaleString("en-US")}
+            {wrapUp.rereadCompletions === 1 ? " reread" : " rereads"}
+          {/if}
+        </span>
+      {:else}
+        <span class="text-xs text-surface-600-400">
+          Add completion dates to review your reading year
+        </span>
+      {/if}
+    </div>
+    <button
+      type="button"
+      id="reading-wrap-up-toggle"
+      data-reading-wrap-up-toggle
+      class="btn btn-xs btn-reflow focus-ring min-h-9 preset-tonal-surface"
+      aria-expanded={sectionOpen}
+      aria-controls="reading-wrap-up-body"
+      onclick={() => (sectionOpen = !sectionOpen)}
+    >
+      <span>{sectionOpen ? "Hide wrap-up" : "Show wrap-up"}</span>
+      <ChevronDown
+        size={14}
+        aria-hidden="true"
+        class={sectionOpen
+          ? "rotate-180 transition-transform motion-reduce:transition-none"
+          : "transition-transform motion-reduce:transition-none"}
+      />
+    </button>
+  </div>
+
+  {#if sectionOpen}
+    <div
+      id="reading-wrap-up-body"
+      data-reading-wrap-up-body
+      class="mt-3 space-y-4"
+    >
+      {#if wrapUp}
+        <div
+          data-wrap-up-controls
+          class="flex flex-wrap items-end justify-between gap-3 rounded-xl border border-surface-300-700/40 bg-surface-100-900/50 p-3 print:hidden"
+        >
+          <div class="flex flex-col gap-1">
+            <label
+              for="reading-wrap-up-year-select"
+              class="text-xs font-medium text-surface-700-300"
+            >
+              Wrap-up year
+            </label>
+            <select
+              id="reading-wrap-up-year-select"
+              data-reading-wrap-up-year
+              class="select focus-ring min-h-10 min-w-28 bg-surface-50-950 px-3 text-sm tabular-nums"
+              value={selectedYear}
+              onchange={(event) => {
+                chosenYear = event.currentTarget.value;
+              }}
+            >
+              {#each availableYears as yearOption (yearOption)}
+                <option value={yearOption}>{yearOption}</option>
+              {/each}
+            </select>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-wrap-up-export-md
+              class="btn btn-xs btn-reflow focus-ring min-h-10 preset-tonal-primary"
+              onclick={handleExportMarkdown}
+            >
+              <Download size={14} aria-hidden="true" />
+              <span>Export Markdown</span>
+            </button>
+            <button
+              type="button"
+              data-wrap-up-print
+              class="btn btn-xs btn-reflow focus-ring min-h-10 preset-tonal-surface border border-surface-300-700/60"
+              onclick={handlePrintWrapUp}
+            >
+              <Printer size={14} aria-hidden="true" />
+              <span>Print wrap-up</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="hidden print:block" data-wrap-up-print-heading>
+          <h2 class="text-xl font-bold text-surface-950-50">
+            {wrapUp.year} Reading Wrap-Up
+          </h2>
+        </div>
+
+        <div
+          class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4"
+          data-wrap-up-headlines
+        >
+          <div
+            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+            data-wrap-up-stat="completions"
+          >
+            <p class="text-xs font-medium text-surface-700-300">Completions</p>
+            <p class="mt-1 text-2xl font-semibold text-surface-950-50 tabular-nums">
+              {wrapUp.totalCompletions.toLocaleString("en-US")}
+            </p>
+            <p class="mt-0.5 text-xs text-surface-700-300 tabular-nums">
+              {wrapUp.uniqueBooksFinished.toLocaleString("en-US")}
+              {wrapUp.uniqueBooksFinished === 1 ? " unique book" : " unique books"}
+              {#if wrapUp.rereadCompletions > 0}
+                · {wrapUp.rereadCompletions.toLocaleString("en-US")}
+                {wrapUp.rereadCompletions === 1 ? " reread" : " rereads"}
+              {/if}
+            </p>
+          </div>
+
+          <div
+            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+            data-wrap-up-stat="pages"
+          >
+            <p class="text-xs font-medium text-surface-700-300">Pages read</p>
+            <p class="mt-1 text-2xl font-semibold text-surface-950-50 tabular-nums">
+              {wrapUp.completionsWithPageCount > 0
+                ? wrapUp.totalPages.toLocaleString("en-US")
+                : "—"}
+            </p>
+            <p class="mt-0.5 text-xs text-surface-700-300 tabular-nums">
+              {#if wrapUp.averagePages !== null}
+                Avg {Math.round(wrapUp.averagePages).toLocaleString("en-US")} pages
+                ({wrapUp.completionsWithPageCount} of {wrapUp.totalCompletions})
+              {:else}
+                No page counts recorded
+              {/if}
+            </p>
+          </div>
+
+          <div
+            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+            data-wrap-up-stat="rating"
+          >
+            <p class="text-xs font-medium text-surface-700-300">Average rating</p>
+            <p class="mt-1 text-2xl font-semibold text-surface-950-50 tabular-nums">
+              {wrapUp.meanRating !== null
+                ? `${wrapUp.meanRating.toFixed(2)}★`
+                : "Unrated"}
+            </p>
+            <p class="mt-0.5 text-xs text-surface-700-300 tabular-nums">
+              {wrapUp.ratedCount.toLocaleString("en-US")} rated ·
+              {wrapUp.unratedCount.toLocaleString("en-US")} unrated
+            </p>
+          </div>
+
+          <div
+            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+            data-wrap-up-stat="busiest-month"
+          >
+            <p class="text-xs font-medium text-surface-700-300">Busiest month</p>
+            <p class="text-reflow mt-1 text-lg font-semibold text-surface-950-50">
+              {wrapUp.busiestMonth ? wrapUp.busiestMonth.label : "No monthly dates"}
+            </p>
+            <p class="mt-0.5 text-xs text-surface-700-300 tabular-nums">
+              {#if wrapUp.busiestMonth}
+                {wrapUp.busiestMonth.count.toLocaleString("en-US")}
+                {wrapUp.busiestMonth.count === 1 ? " completion" : " completions"}
+              {:else}
+                Only year-only dates recorded
+              {/if}
+            </p>
+          </div>
+        </div>
+
+        {#if wrapUp.goalProgress.hasGoal}
+          <div
+            data-wrap-up-goal
+            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+          >
+            <p class="mb-2 text-xs font-semibold text-surface-950-50">
+              {wrapUp.year} goal progress
+            </p>
+            <div
+              class={`grid grid-cols-1 gap-3 ${wrapUp.goalProgress.booksTarget !== null && wrapUp.goalProgress.pagesTarget !== null ? "md:grid-cols-2" : ""}`}
+            >
+              {#if wrapUp.goalProgress.booksTarget !== null && wrapUp.goalProgress.booksPercent !== null}
+                <div class="space-y-1">
+                  <div class="flex items-baseline justify-between gap-2 text-xs tabular-nums">
+                    <span class="font-medium text-surface-950-50">Books</span>
+                    <span class="text-surface-700-300">
+                      {wrapUp.goalProgress.booksRead.toLocaleString("en-US")} /
+                      {wrapUp.goalProgress.booksTarget.toLocaleString("en-US")}
+                      ({Math.round(wrapUp.goalProgress.booksPercent)}%)
+                    </span>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-label={`${wrapUp.year} wrap-up books goal`}
+                    aria-valuenow={wrapUp.goalProgress.booksRead}
+                    aria-valuemin={0}
+                    aria-valuemax={wrapUp.goalProgress.booksTarget}
+                    class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                  >
+                    <div
+                      class="h-full rounded-full bg-primary-500 transition-[width] motion-reduce:transition-none"
+                      style={`width: ${wrapUp.goalProgress.booksPercent.toFixed(1)}%`}
+                    ></div>
+                  </div>
+                </div>
+              {/if}
+              {#if wrapUp.goalProgress.pagesTarget !== null && wrapUp.goalProgress.pagesPercent !== null}
+                <div class="space-y-1">
+                  <div class="flex items-baseline justify-between gap-2 text-xs tabular-nums">
+                    <span class="font-medium text-surface-950-50">Pages</span>
+                    <span class="text-surface-700-300">
+                      {wrapUp.goalProgress.pagesRead.toLocaleString("en-US")} /
+                      {wrapUp.goalProgress.pagesTarget.toLocaleString("en-US")}
+                      ({Math.round(wrapUp.goalProgress.pagesPercent)}%)
+                    </span>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-label={`${wrapUp.year} wrap-up pages goal`}
+                    aria-valuenow={wrapUp.goalProgress.pagesRead}
+                    aria-valuemin={0}
+                    aria-valuemax={wrapUp.goalProgress.pagesTarget}
+                    class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                  >
+                    <div
+                      class="h-full rounded-full bg-primary-500 transition-[width] motion-reduce:transition-none"
+                      style={`width: ${wrapUp.goalProgress.pagesPercent.toFixed(1)}%`}
+                    ></div>
+                  </div>
+                </div>
+              {/if}
+            </div>
+          </div>
+        {/if}
+
+        <div
+          data-wrap-up-monthly
+          class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+        >
+          <div class="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+            <h4 class="text-xs font-semibold text-surface-950-50">
+              Monthly cadence ({wrapUp.year})
+            </h4>
+            <span class="text-xs text-surface-700-300 tabular-nums">
+              {wrapUp.months
+                .reduce((sum, bucket) => sum + bucket.count, 0)
+                .toLocaleString("en-US")} dated by month
+              {#if wrapUp.yearOnlyCount > 0}
+                · {wrapUp.yearOnlyCount.toLocaleString("en-US")} year-only
+              {/if}
+            </span>
+          </div>
+
+          <div
+            class="grid grid-cols-6 gap-2 sm:grid-cols-12"
+            role="list"
+            aria-label={`Monthly completions for ${wrapUp.year}`}
+          >
+            {#each wrapUp.months as bucket (bucket.month)}
+              <div
+                role="listitem"
+                data-wrap-up-month={bucket.month}
+                class="flex flex-col items-center gap-1"
+              >
+                <span class="text-xs font-medium text-surface-800-200 tabular-nums">
+                  {bucket.count}
+                </span>
+                <div
+                  class="flex h-20 w-full max-w-8 items-end rounded-md bg-surface-300-700/40 p-0.5"
+                  aria-hidden="true"
+                >
+                  <div
+                    class={`w-full rounded-sm transition-[height] motion-reduce:transition-none ${bucket.count > 0 ? "bg-primary-500" : "bg-transparent"}`}
+                    style={`height: ${bucket.count > 0 ? Math.max(10, bucket.percentage).toFixed(1) : "0"}%`}
+                  ></div>
+                </div>
+                <span class="text-[11px] text-surface-700-300">
+                  {bucket.shortLabel}
+                </span>
+              </div>
+            {/each}
+          </div>
+
+          {#if wrapUp.yearOnlyCount > 0}
+            <p
+              data-wrap-up-year-only
+              class="text-reflow mt-3 rounded-lg bg-surface-200-800/60 px-2.5 py-1.5 text-xs text-surface-800-200 tabular-nums"
+            >
+              Year-only completions ({wrapUp.year}): {wrapUp.yearOnlyCount.toLocaleString("en-US")}
+              {wrapUp.yearOnlyCount === 1 ? " completion" : " completions"} recorded
+              without a month — included in yearly totals above.
+            </p>
+          {/if}
+        </div>
+
+        <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div
+            data-wrap-up-format-mix
+            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+          >
+            <h4 class="mb-2.5 text-xs font-semibold text-surface-950-50">
+              Format mix
+            </h4>
+            <div class="space-y-2">
+              {#each wrapUp.formatMix as bucket (bucket.key)}
+                <div data-wrap-up-format={bucket.key} class="space-y-1">
+                  <div class="flex items-center justify-between gap-2 text-xs tabular-nums">
+                    <span class="text-surface-800-200">{bucket.label}</span>
+                    <span class="text-surface-700-300">
+                      {bucket.count.toLocaleString("en-US")} ({Math.round(bucket.percentage)}%)
+                    </span>
+                  </div>
+                  <div
+                    class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                    aria-hidden="true"
+                  >
+                    <div
+                      class={`h-full rounded-full transition-[width] motion-reduce:transition-none ${bucket.key === "unspecified" ? "bg-surface-500/70" : "bg-primary-500/80"}`}
+                      style={`width: ${bucket.percentage.toFixed(1)}%`}
+                    ></div>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          </div>
+
+          <div
+            data-wrap-up-ownership
+            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+          >
+            <h4 class="mb-2.5 text-xs font-semibold text-surface-950-50">
+              Ownership split
+            </h4>
+            <div class="space-y-2.5">
+              <div data-wrap-up-owned="true" class="space-y-1">
+                <div class="flex items-center justify-between gap-2 text-xs tabular-nums">
+                  <span class="text-surface-800-200">Owned</span>
+                  <span class="text-surface-700-300">
+                    {wrapUp.ownership.ownedCount.toLocaleString("en-US")} ({Math.round(wrapUp.ownership.ownedPercentage)}%)
+                  </span>
+                </div>
+                <div
+                  class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                  aria-hidden="true"
+                >
+                  <div
+                    class="h-full rounded-full bg-primary-500/80 transition-[width] motion-reduce:transition-none"
+                    style={`width: ${wrapUp.ownership.ownedPercentage.toFixed(1)}%`}
+                  ></div>
+                </div>
+              </div>
+
+              <div data-wrap-up-owned="false" class="space-y-1">
+                <div class="flex items-center justify-between gap-2 text-xs tabular-nums">
+                  <span class="text-surface-800-200">Not owned</span>
+                  <span class="text-surface-700-300">
+                    {wrapUp.ownership.notOwnedCount.toLocaleString("en-US")} ({Math.round(wrapUp.ownership.notOwnedPercentage)}%)
+                  </span>
+                </div>
+                <div
+                  class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                  aria-hidden="true"
+                >
+                  <div
+                    class="h-full rounded-full bg-surface-500/70 transition-[width] motion-reduce:transition-none"
+                    style={`width: ${wrapUp.ownership.notOwnedPercentage.toFixed(1)}%`}
+                  ></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div
+            data-wrap-up-highlights
+            class="space-y-3 rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+          >
+            <h4 class="text-xs font-semibold text-surface-950-50">
+              Yearly highlights
+            </h4>
+
+            {#if wrapUp.highestRatedBooks.length > 0}
+              <div data-wrap-up-highest-rated>
+                <p class="mb-1 text-[11px] font-medium text-surface-700-300">
+                  Highest-rated reads
+                </p>
+                <ul class="space-y-1 text-xs">
+                  {#each wrapUp.highestRatedBooks as book (`${book.title}-${book.author}`)}
+                    <li class="flex items-baseline justify-between gap-2">
+                      <span class="text-reflow min-w-0 text-surface-950-50">
+                        <span class="font-medium">{book.title}</span>
+                        <span class="text-surface-700-300"> · {book.author}</span>
+                      </span>
+                      <span class="shrink-0 font-medium text-surface-800-200 tabular-nums">
+                        {formatRating(book.rating ?? 0)}★
+                      </span>
+                    </li>
+                  {/each}
+                </ul>
+              </div>
+            {/if}
+
+            {#if wrapUp.longestBook && wrapUp.longestBook.pageCount !== null}
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div
+                  data-wrap-up-longest
+                  class="rounded-lg bg-surface-200-800/50 p-2 text-xs"
+                >
+                  <p class="text-[11px] font-medium text-surface-700-300">
+                    Longest book
+                  </p>
+                  <p class="text-reflow mt-0.5 font-medium text-surface-950-50">
+                    {wrapUp.longestBook.title}
+                  </p>
+                  <p class="text-surface-700-300 tabular-nums">
+                    {wrapUp.longestBook.pageCount.toLocaleString("en-US")} pages
+                  </p>
+                </div>
+                {#if wrapUp.shortestBook && wrapUp.shortestBook.pageCount !== null}
+                  <div
+                    data-wrap-up-shortest
+                    class="rounded-lg bg-surface-200-800/50 p-2 text-xs"
+                  >
+                    <p class="text-[11px] font-medium text-surface-700-300">
+                      Shortest book
+                    </p>
+                    <p class="text-reflow mt-0.5 font-medium text-surface-950-50">
+                      {wrapUp.shortestBook.title}
+                    </p>
+                    <p class="text-surface-700-300 tabular-nums">
+                      {wrapUp.shortestBook.pageCount.toLocaleString("en-US")} pages
+                    </p>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          </div>
+
+          <div
+            data-wrap-up-top-lists
+            class="space-y-3 rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+          >
+            <div>
+              <h4 class="mb-2 text-xs font-semibold text-surface-950-50">
+                Top genres
+              </h4>
+              {#if wrapUp.topGenres.length > 0}
+                <div class="space-y-1.5">
+                  {#each wrapUp.topGenres as genre (genre.key)}
+                    <div class="space-y-0.5">
+                      <div class="flex items-center justify-between gap-2 text-xs tabular-nums">
+                        <span class="min-w-0 truncate text-surface-800-200">
+                          {genre.name}
+                        </span>
+                        <span class="shrink-0 text-surface-700-300">
+                          {genre.count}
+                        </span>
+                      </div>
+                      <div
+                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                        aria-hidden="true"
+                      >
+                        <div
+                          class="h-full rounded-full bg-primary-500/75 transition-[width] motion-reduce:transition-none"
+                          style={`width: ${genre.percentage.toFixed(1)}%`}
+                        ></div>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              {:else}
+                <p class="text-xs text-surface-700-300">No genre data recorded.</p>
+              {/if}
+            </div>
+
+            <div class="border-t border-surface-300-700/40 pt-2.5">
+              <h4 class="mb-2 text-xs font-semibold text-surface-950-50">
+                Top authors
+              </h4>
+              {#if wrapUp.topAuthors.length > 0}
+                <div class="space-y-1.5">
+                  {#each wrapUp.topAuthors as author (author.key)}
+                    <div class="space-y-0.5">
+                      <div class="flex items-center justify-between gap-2 text-xs tabular-nums">
+                        <span class="min-w-0 truncate text-surface-800-200">
+                          {author.name}
+                        </span>
+                        <span class="shrink-0 text-surface-700-300">
+                          {author.meanRating !== null
+                            ? `${author.bookCount} · ${author.meanRating.toFixed(1)}★`
+                            : `${author.bookCount} · Unrated`}
+                        </span>
+                      </div>
+                      <div
+                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                        aria-hidden="true"
+                      >
+                        <div
+                          class="h-full rounded-full bg-primary-500/75 transition-[width] motion-reduce:transition-none"
+                          style={`width: ${author.percentage.toFixed(1)}%`}
+                        ></div>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              {:else}
+                <p class="text-xs text-surface-700-300">No author data recorded.</p>
+              {/if}
+            </div>
+          </div>
+        </div>
+
+        {#if wrapUp.dnf.totalCount > 0 || wrapUp.dnf.hasMoreUnloaded}
+          <div
+            data-wrap-up-dnf
+            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+          >
+            <div class="flex flex-wrap items-baseline justify-between gap-2">
+              <h4 class="text-xs font-semibold text-surface-950-50">
+                Did Not Finish (library decisions)
+              </h4>
+              <span class="text-xs text-surface-700-300 tabular-nums">
+                {wrapUp.dnf.totalCount.toLocaleString("en-US")} total ·
+                {wrapUp.dnf.situationalCount.toLocaleString("en-US")} situational ·
+                {wrapUp.dnf.tasteAffectingCount.toLocaleString("en-US")} taste-affecting
+              </span>
+            </div>
+
+            {#if wrapUp.dnf.byReason.length > 0}
+              <div class="mt-2 flex flex-wrap gap-1.5">
+                {#each wrapUp.dnf.byReason as reason (reason.key)}
+                  <span
+                    class="rounded-full border border-surface-300-700/60 bg-surface-200-800/60 px-2.5 py-0.5 text-xs text-surface-800-200 tabular-nums"
+                  >
+                    {reason.label} ({reason.situational ? "situational" : "taste"}): {reason.count}
+                  </span>
+                {/each}
+              </div>
+            {/if}
+
+            {#if wrapUp.dnf.hasMoreUnloaded}
+              <p
+                data-wrap-up-dnf-unloaded-note
+                class="text-reflow mt-2 text-xs text-surface-700-300"
+              >
+                Additional decisions are not loaded yet; load more in Decisions to include all DNF entries.
+              </p>
+            {/if}
+          </div>
+        {/if}
+      {:else}
+        <p
+          data-wrap-up-empty
+          class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3 text-xs text-surface-700-300"
+        >
+          No completed books with explicit read dates yet. Add a year, month, or date to finished books to generate your annual wrap-up.
+        </p>
+      {/if}
+    </div>
+  {/if}
+</div>

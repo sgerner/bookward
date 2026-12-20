@@ -1,0 +1,358 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildWrapUpMarkdownFilename,
+  collectWrapUpYears,
+  computeReadingYearWrapUp,
+  extractCompletionDatePrecision,
+  formatReadingYearWrapUpMarkdown,
+  summarizeDnfDecisions,
+  type WrapUpDnfDecisionItem,
+  type WrapUpSourceItem,
+} from "./reading-year-wrap-up.js";
+
+describe("reading-year-wrap-up", () => {
+  it("parses day, month, and year-only read_at values and ignores invalid inputs", () => {
+    expect(extractCompletionDatePrecision("2026-03-14")).toEqual({
+      year: "2026",
+      month: 3,
+      day: 14,
+      precision: "day",
+      sortKey: "2026-03-14",
+    });
+    expect(extractCompletionDatePrecision("2026/07/04")).toEqual({
+      year: "2026",
+      month: 7,
+      day: 4,
+      precision: "day",
+      sortKey: "2026-07-04",
+    });
+    expect(extractCompletionDatePrecision("2026-11-02T18:30:00Z")).toEqual({
+      year: "2026",
+      month: 11,
+      day: 2,
+      precision: "day",
+      sortKey: "2026-11-02",
+    });
+    expect(extractCompletionDatePrecision("2026-05")).toEqual({
+      year: "2026",
+      month: 5,
+      day: null,
+      precision: "month",
+      sortKey: "2026-05-00",
+    });
+    expect(extractCompletionDatePrecision("2026")).toEqual({
+      year: "2026",
+      month: null,
+      day: null,
+      precision: "year",
+      sortKey: "2026-00-00",
+    });
+
+    expect(extractCompletionDatePrecision(null)).toBeNull();
+    expect(extractCompletionDatePrecision("")).toBeNull();
+    expect(extractCompletionDatePrecision("2026-02-30")).toBeNull();
+    expect(extractCompletionDatePrecision("not-a-date")).toBeNull();
+  });
+
+  it("collects distinct explicit completion years sorted descending and never falls back to created_at", () => {
+    const items: Array<WrapUpSourceItem & { created_at: string }> = [
+      {
+        id: 1,
+        title: "Book A",
+        author: "Author A",
+        rating: 4,
+        read_at: "2024",
+        created_at: "2026-02-01T12:00:00Z",
+      },
+      {
+        id: 2,
+        title: "Book B",
+        author: "Author B",
+        rating: 5,
+        read_at: null,
+        created_at: "2026-06-01T12:00:00Z",
+      },
+      {
+        id: 3,
+        title: "Book C",
+        author: "Author C",
+        rating: 4.5,
+        read_at: "2026-03-10",
+        created_at: "2026-03-10T12:00:00Z",
+        completions: [
+          { id: 10, read_at: "2023-08-01", rating: 4 },
+          { id: 11, read_at: "2026-03-10", rating: 5 },
+        ],
+      },
+    ];
+
+    expect(collectWrapUpYears(items)).toEqual(["2026", "2024", "2023"]);
+  });
+
+  it("buckets monthly completions, keeps YYYY year-only entries separate, and reconciles totals", () => {
+    const items: WrapUpSourceItem[] = [
+      {
+        id: 1,
+        title: "Winter Read",
+        author: "Ursula K. Le Guin",
+        rating: 5,
+        read_at: "2026-01-18",
+        page_count: 300,
+        genres: ["Science Fiction", "Classics"],
+        book_format: "print",
+        owned: true,
+      },
+      {
+        id: 2,
+        title: "Month Only Read",
+        author: "Ted Chiang",
+        rating: 4.5,
+        read_at: "2026-01",
+        page_count: 350,
+        genres: ["Science Fiction", "Short Stories"],
+        book_format: "ebook",
+        owned: false,
+      },
+      {
+        id: 3,
+        title: "Year Only Read",
+        author: "Susanna Clarke",
+        rating: 4,
+        read_at: "2026",
+        page_count: 250,
+        genres: ["Fantasy"],
+        book_format: "audiobook",
+        owned: false,
+      },
+      {
+        id: 4,
+        title: "Unformatted Read",
+        author: "Becky Chambers",
+        rating: null,
+        read_at: "2026-09-12",
+        page_count: 160,
+        genres: ["Science Fiction"],
+        book_format: null,
+        owned: true,
+      },
+      {
+        id: 5,
+        title: "Prior Year Read",
+        author: "Prior Author",
+        rating: 5,
+        read_at: "2025-12-31",
+        page_count: 800,
+        genres: ["History"],
+        book_format: "print",
+        owned: true,
+      },
+      {
+        id: 6,
+        title: "Undated Read",
+        author: "No Date Author",
+        rating: 3,
+        read_at: null,
+        page_count: 400,
+      },
+    ];
+
+    const wrapUp = computeReadingYearWrapUp(items, "2026", {
+      goal: { books_target: 10, pages_target: 2000 },
+    });
+
+    expect(wrapUp.year).toBe("2026");
+    expect(wrapUp.totalCompletions).toBe(4);
+    expect(wrapUp.uniqueBooksFinished).toBe(4);
+    expect(wrapUp.rereadCompletions).toBe(0);
+    expect(wrapUp.yearOnlyCount).toBe(1);
+
+    const monthlySum = wrapUp.months.reduce((sum, bucket) => sum + bucket.count, 0);
+    expect(monthlySum).toBe(3);
+    expect(monthlySum + wrapUp.yearOnlyCount).toBe(wrapUp.totalCompletions);
+    expect(wrapUp.months[0]).toMatchObject({
+      month: 1,
+      shortLabel: "Jan",
+      label: "January",
+      count: 2,
+      percentage: 100,
+    });
+    expect(wrapUp.months[8]).toMatchObject({
+      month: 9,
+      shortLabel: "Sep",
+      label: "September",
+      count: 1,
+      percentage: 50,
+    });
+
+    expect(wrapUp.totalPages).toBe(1060);
+    expect(wrapUp.completionsWithPageCount).toBe(4);
+    expect(wrapUp.averagePages).toBeCloseTo(265, 5);
+    expect(wrapUp.ratedCount).toBe(3);
+    expect(wrapUp.unratedCount).toBe(1);
+    expect(wrapUp.meanRating).toBeCloseTo(4.5, 5);
+
+    expect(wrapUp.goalProgress.hasGoal).toBe(true);
+    expect(wrapUp.goalProgress.booksRead).toBe(4);
+    expect(wrapUp.goalProgress.booksTarget).toBe(10);
+    expect(wrapUp.goalProgress.pagesRead).toBe(1060);
+    expect(wrapUp.goalProgress.pagesTarget).toBe(2000);
+
+    expect(wrapUp.formatMix.map((f) => [f.key, f.count, f.percentage])).toEqual([
+      ["print", 1, 25],
+      ["ebook", 1, 25],
+      ["audiobook", 1, 25],
+      ["unspecified", 1, 25],
+    ]);
+    expect(wrapUp.ownership).toEqual({
+      ownedCount: 2,
+      notOwnedCount: 2,
+      ownedPercentage: 50,
+      notOwnedPercentage: 50,
+    });
+
+    expect(wrapUp.busiestMonth?.label).toBe("January");
+    expect(wrapUp.busiestMonth?.count).toBe(2);
+    expect(wrapUp.longestBook?.title).toBe("Month Only Read");
+    expect(wrapUp.shortestBook?.title).toBe("Unformatted Read");
+    expect(wrapUp.highestRatedBooks.map((b) => b.title)).toEqual([
+      "Winter Read",
+      "Month Only Read",
+      "Year Only Read",
+    ]);
+    expect(wrapUp.topGenres[0]).toMatchObject({
+      name: "Science Fiction",
+      count: 3,
+    });
+  });
+
+  it("tracks both same-year and cross-year multi-completion rereads accurately", () => {
+    const items: WrapUpSourceItem[] = [
+      {
+        id: 1,
+        title: "Read Twice in 2026",
+        author: "Author One",
+        rating: 4,
+        read_at: "2026-10-05",
+        page_count: 200,
+        book_format: "print",
+        owned: true,
+        completions: [
+          { id: 101, read_at: "2026-02-01", rating: 4 },
+          { id: 102, read_at: "2026-10-05", rating: 5 },
+        ],
+      },
+      {
+        id: 2,
+        title: "Reread From 2023",
+        author: "Author Two",
+        rating: 5,
+        read_at: "2026-06-20",
+        page_count: 400,
+        book_format: "ebook",
+        owned: false,
+        completions: [
+          { id: 201, read_at: "2023-04-10", rating: 4.5 },
+          { id: 202, read_at: "2026-06-20", rating: 5 },
+        ],
+      },
+    ];
+
+    const wrapUp = computeReadingYearWrapUp(items, "2026");
+
+    expect(wrapUp.totalCompletions).toBe(3);
+    expect(wrapUp.uniqueBooksFinished).toBe(2);
+    expect(wrapUp.rereadCompletions).toBe(2);
+    expect(wrapUp.totalPages).toBe(800);
+    expect(wrapUp.ratedCount).toBe(3);
+    expect(wrapUp.meanRating).toBeCloseTo((4 + 5 + 5) / 3, 5);
+    expect(wrapUp.months[1].count).toBe(1);
+    expect(wrapUp.months[5].count).toBe(1);
+    expect(wrapUp.months[9].count).toBe(1);
+    // Format and ownership are counted per unique book finished
+    expect(wrapUp.formatMix.find((f) => f.key === "print")?.count).toBe(1);
+    expect(wrapUp.formatMix.find((f) => f.key === "ebook")?.count).toBe(1);
+    expect(wrapUp.ownership.ownedCount).toBe(1);
+    expect(wrapUp.ownership.notOwnedCount).toBe(1);
+  });
+
+  it("groups DNF decisions into situational vs taste-affecting reasons and tracks unloaded flag", () => {
+    const decisions: WrapUpDnfDecisionItem[] = [
+      { id: 1, status: "dnf", dnf_reason: "loan_expired", affects_taste: null },
+      { id: 2, status: "dnf", dnf_reason: "wrong_mood", affects_taste: false },
+      { id: 3, status: "dnf", dnf_reason: "pacing", affects_taste: true },
+      { id: 4, status: "dnf", dnf_reason: "pacing", affects_taste: null },
+      { id: 5, status: "dnf", dnf_reason: "writing_style", affects_taste: false },
+      { id: 6, status: "dnf", dnf_reason: null, affects_taste: null },
+      { id: 7, status: "dismissed", dnf_reason: "pacing", affects_taste: true },
+    ];
+
+    const dnf = summarizeDnfDecisions(decisions, true);
+    expect(dnf.totalCount).toBe(6);
+    expect(dnf.situationalCount).toBe(3);
+    expect(dnf.tasteAffectingCount).toBe(3);
+    expect(dnf.hasMoreUnloaded).toBe(true);
+    expect(dnf.byReason[0]).toEqual({
+      key: "pacing:t",
+      label: "Pacing",
+      count: 2,
+      situational: false,
+    });
+  });
+
+  it("formats a clean UTF-8 Markdown wrap-up document and filename", () => {
+    const items: WrapUpSourceItem[] = [
+      {
+        id: 1,
+        title: "The Left Hand of Darkness",
+        author: "Ursula K. Le Guin",
+        rating: 5,
+        read_at: "2026-03-12",
+        page_count: 304,
+        genres: ["Science Fiction"],
+        book_format: "print",
+        owned: true,
+      },
+      {
+        id: 2,
+        title: "Piranesi",
+        author: "Susanna Clarke",
+        rating: 4.5,
+        read_at: "2026",
+        page_count: 245,
+        genres: ["Fantasy"],
+        book_format: "ebook",
+        owned: false,
+      },
+    ];
+    const dnfDecisions: WrapUpDnfDecisionItem[] = [
+      { id: 10, status: "dnf", dnf_reason: "loan_expired", affects_taste: false },
+      { id: 11, status: "dnf", dnf_reason: "pacing", affects_taste: true },
+    ];
+
+    const wrapUp = computeReadingYearWrapUp(items, "2026", {
+      goal: { books_target: 12, pages_target: 4000 },
+      dnfDecisions,
+      decisionsHasMore: true,
+    });
+
+    const markdown = formatReadingYearWrapUpMarkdown(wrapUp);
+    expect(buildWrapUpMarkdownFilename("2026")).toBe("bookward-2026-reading-wrap-up.md");
+    expect(buildWrapUpMarkdownFilename("bad")).toBe("bookward-summary-reading-wrap-up.md");
+
+    expect(markdown).toContain("# 2026 Reading Wrap-Up");
+    expect(markdown).toContain("**Total completions:** 2 (2 unique books)");
+    expect(markdown).toContain("**Yearly goal:** 2 / 12 books (17%) · 549 / 4,000 pages (14%)");
+    expect(markdown).toContain("| March | 1 |");
+    expect(markdown).toContain("**Year-only dates (2026):** 1 completion");
+    expect(markdown).toContain("- Print: 1 (50%)");
+    expect(markdown).toContain("- Ebook: 1 (50%)");
+    expect(markdown).toContain("- Owned: 1 (50%)");
+    expect(markdown).toContain("**Busiest month:** March (1 completion)");
+    expect(markdown).toContain("**Longest book:** The Left Hand of Darkness by Ursula K. Le Guin (304 pages)");
+    expect(markdown).toContain("**Shortest book:** Piranesi by Susanna Clarke (245 pages)");
+    expect(markdown).toContain("The Left Hand of Darkness by Ursula K. Le Guin (5.0★)");
+    expect(markdown).toContain("## Did Not Finish (Library Decisions)");
+    expect(markdown).toContain("1 situational / revisit later, 1 taste-affecting");
+    expect(markdown).toContain("Additional decisions have not been loaded yet");
+  });
+});

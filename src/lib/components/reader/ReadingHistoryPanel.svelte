@@ -220,6 +220,8 @@
   } from "#lib/reading-challenges.js";
   import AssignToPromptControl from "./AssignToPromptControl.svelte";
   import ReadingChallengesSection from "./ReadingChallengesSection.svelte";
+  import ReadingWrapUpSection from "./ReadingWrapUpSection.svelte";
+  import type { WrapUpDnfDecisionItem } from "#lib/reading-year-wrap-up.js";
   import {
     computeReadingHistoryTasteSummary,
     computeYearlyReadingGoalProgress,
@@ -340,6 +342,8 @@
     onScoreJobQueued,
     customLists = undefined,
     onRefreshCustomLists = undefined,
+    dnfDecisions = [],
+    decisionsHasMore = false,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -401,6 +405,8 @@
     ) => void;
     customLists?: readonly CustomListSummary[];
     onRefreshCustomLists?: () => Promise<void> | void;
+    dnfDecisions?: readonly WrapUpDnfDecisionItem[];
+    decisionsHasMore?: boolean;
   } = $props();
 
   let localCustomLists = $state<CustomListSummary[]>([]);
@@ -4399,6 +4405,14 @@
           onChallengesUpdated={onReadingChallengesUpdated}
           onSuccess={announceActionSuccess}
           onError={announceActionError}
+        />
+        <ReadingWrapUpSection
+          items={synchronizedReadingHistory}
+          readingGoals={normalizedReadingGoals}
+          defaultYear={activeGoalYear}
+          {dnfDecisions}
+          {decisionsHasMore}
+          onSuccess={announceActionSuccess}
         />
         {#if tasteSummaryOpen}
           <div

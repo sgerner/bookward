@@ -1,0 +1,452 @@
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  CdpBrowserSession,
+  compileSvelteClientBundle,
+} from "../svelte-dom-test-harness";
+
+describe("ReadingHistoryPanel year-in-review wrap-up in Chromium", () => {
+  let session: CdpBrowserSession;
+
+  beforeAll(async () => {
+    const bundle = await compileSvelteClientBundle({
+      entryFile: "src/lib/components/reader/__virtual_wrap_up_entry.ts",
+      files: {
+        "src/lib/components/reader/__virtual_WrapUpHost.svelte": `
+          <script lang="ts">
+            import ReadingHistoryPanel from "./ReadingHistoryPanel.svelte";
+
+            const cacheKey = {};
+            const sessionKey = {};
+            const readingGoals = {
+              "2026": { books_target: 10, pages_target: 3000 },
+            };
+            const dnfDecisions = [
+              { id: 901, status: "dnf", dnf_reason: "loan_expired", affects_taste: false },
+              { id: 902, status: "dnf", dnf_reason: "pacing", affects_taste: true },
+              { id: 903, status: "dnf", dnf_reason: "writing_style", affects_taste: null },
+            ];
+            const announcements: string[] = [];
+
+            function handleSuccess(message: string) {
+              announcements.push(message);
+              (window as unknown as Record<string, unknown>).__wrapUpAnnouncements = [...announcements];
+            }
+          </script>
+
+          <div data-sticky-shell class="min-h-screen bg-surface-50-950 text-surface-950-50">
+            <header class="border-b border-surface-300-700/40 px-6 py-3">
+              <span class="font-semibold">Bookward</span>
+            </header>
+            <main id="main-content" class="mx-auto max-w-5xl p-6">
+              <ReadingHistoryPanel
+                {cacheKey}
+                {sessionKey}
+                isOpen={true}
+                serverHistory={[]}
+                decisionsSearch=""
+                todayIsoDate="2026-12-19"
+                browserTimeZone="UTC"
+                profileHeaders={{}}
+                {readingGoals}
+                {dnfDecisions}
+                decisionsHasMore={true}
+                announceActionSuccess={handleSuccess}
+                announceActionError={() => {}}
+              />
+            </main>
+            <nav aria-label="Mobile navigation" class="px-6 py-2">Nav</nav>
+          </div>
+        `,
+        "src/lib/components/reader/__virtual_wrap_up_entry.ts": `
+          import "../../../routes/layout.css";
+          import { mount } from "svelte";
+          import Host from "./__virtual_WrapUpHost.svelte";
+
+          let fetchCount = 0;
+          let printCount = 0;
+          let downloadedFilename = "";
+          let downloadedMarkdown = "";
+
+          const items = [
+            {
+              id: 1,
+              title: "The Left Hand of Darkness",
+              author: "Ursula K. Le Guin",
+              additional_authors: "",
+              rating: 5,
+              read_at: "2026-03-14",
+              page_count: 304,
+              genres: ["Science Fiction", "Classics"],
+              book_format: "print",
+              owned: true,
+              source: "manual",
+              created_at: "2026-03-14T12:00:00Z",
+              rank_score: null,
+              algorithm_score: 96,
+              algorithm_explanation: [],
+              metadata_confidence: 1,
+              completions: [
+                {
+                  id: 101,
+                  read_id: 1,
+                  read_at: "2024-05-01",
+                  rating: 4.5,
+                  review: "",
+                  source: "manual",
+                  created_at: "2024-05-01T12:00:00Z",
+                },
+                {
+                  id: 102,
+                  read_id: 1,
+                  read_at: "2026-03-14",
+                  rating: 5,
+                  review: "",
+                  source: "manual",
+                  created_at: "2026-03-14T12:00:00Z",
+                },
+              ],
+            },
+            {
+              id: 2,
+              title: "Piranesi",
+              author: "Susanna Clarke",
+              additional_authors: "",
+              rating: 4.5,
+              read_at: "2026",
+              page_count: 245,
+              genres: ["Fantasy"],
+              book_format: "ebook",
+              owned: false,
+              source: "manual",
+              created_at: "2026-07-01T12:00:00Z",
+              rank_score: null,
+              algorithm_score: 92,
+              algorithm_explanation: [],
+              metadata_confidence: 1,
+            },
+            {
+              id: 3,
+              title: "The Way of Kings",
+              author: "Brandon Sanderson",
+              additional_authors: "",
+              rating: 4,
+              read_at: "2026-03-29",
+              page_count: 1007,
+              genres: ["Fantasy"],
+              book_format: "audiobook",
+              owned: true,
+              source: "manual",
+              created_at: "2026-03-29T12:00:00Z",
+              rank_score: null,
+              algorithm_score: 89,
+              algorithm_explanation: [],
+              metadata_confidence: 1,
+            },
+            {
+              id: 4,
+              title: "Exhalation",
+              author: "Ted Chiang",
+              additional_authors: "",
+              rating: 5,
+              read_at: "2025-11-10",
+              page_count: 352,
+              genres: ["Science Fiction", "Short Stories"],
+              book_format: "print",
+              owned: true,
+              source: "manual",
+              created_at: "2025-11-10T12:00:00Z",
+              rank_score: null,
+              algorithm_score: 95,
+              algorithm_explanation: [],
+              metadata_confidence: 1,
+            },
+          ];
+
+          const originalCreateObjectURL = URL.createObjectURL.bind(URL);
+          const blobsByUrl = new Map<string, Blob>();
+          URL.createObjectURL = (blob: Blob | MediaSource) => {
+            const url = originalCreateObjectURL(blob);
+            if (blob instanceof Blob) {
+              blobsByUrl.set(url, blob);
+            }
+            return url;
+          };
+
+          const originalAnchorClick = HTMLAnchorElement.prototype.click;
+          HTMLAnchorElement.prototype.click = function () {
+            if (this.download) {
+              downloadedFilename = this.download;
+              const blob = blobsByUrl.get(this.href);
+              if (blob) {
+                void blob.text().then((text) => {
+                  downloadedMarkdown = text;
+                });
+              }
+              return;
+            }
+            return originalAnchorClick.call(this);
+          };
+
+          window.print = () => {
+            printCount += 1;
+          };
+
+          (window as unknown as Record<string, unknown>).__wrapUpHarness = {
+            getFetchCount: () => fetchCount,
+            getPrintCount: () => printCount,
+            getDownloadedFilename: () => downloadedFilename,
+            getDownloadedMarkdown: () => downloadedMarkdown,
+          };
+
+          window.fetch = async (input, init) => {
+            fetchCount += 1;
+            const url =
+              typeof input === "string"
+                ? input
+                : input instanceof URL
+                  ? input.href
+                  : input.url;
+            const method = (init?.method ?? "GET").toUpperCase();
+
+            if (url.includes("/api/reading-history/scores")) {
+              return new Response(JSON.stringify({ scores: [] }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            if (url.includes("/api/reading-history") && method === "GET") {
+              return new Response(JSON.stringify({ items }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return new Response(JSON.stringify({}), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          };
+
+          const target = document.createElement("div");
+          document.body.appendChild(target);
+          mount(Host, { target });
+        `,
+      },
+    });
+
+    session = await CdpBrowserSession.launch();
+    if (process.env.CAPTURE_WRAP_UP_SHOTS === "1") {
+      const assetsDir = resolve(
+        process.cwd(),
+        ".svelte-kit/output/client/_app/immutable/assets",
+      );
+      const cssFile = readdirSync(assetsDir).find(
+        (name) => name.startsWith("0.") && name.endsWith(".css"),
+      );
+      if (cssFile) {
+        bundle.css = readFileSync(resolve(assetsDir, cssFile), "utf8");
+      }
+    }
+    await session.loadBundle(bundle);
+  }, 60_000);
+
+  afterAll(async () => {
+    await session?.close();
+  });
+
+  it("renders collapsed by default and opens via keyboard with accessible labels and accurate 2026 stats", async () => {
+    const initial = await session.evaluate<{
+      toggleExists: boolean;
+      ariaExpanded: string | null;
+      bodyPresent: boolean;
+      summaryText: string;
+    }>(`(async () => {
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-reading-wrap-up-toggle]')) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const toggle = document.querySelector('[data-reading-wrap-up-toggle]');
+      return {
+        toggleExists: Boolean(toggle),
+        ariaExpanded: toggle?.getAttribute('aria-expanded') ?? null,
+        bodyPresent: Boolean(document.querySelector('[data-reading-wrap-up-body]')),
+        summaryText: document.querySelector('[data-reading-wrap-up-summary]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+      };
+    })()`);
+
+    expect(initial.toggleExists).toBe(true);
+    expect(initial.ariaExpanded).toBe("false");
+    expect(initial.bodyPresent).toBe(false);
+    expect(initial.summaryText).toContain("2026");
+    expect(initial.summaryText).toContain("3 completions");
+    expect(initial.summaryText).toContain("1 reread");
+
+    const expanded = await session.evaluate<{
+      ariaExpanded: string | null;
+      bodyPresent: boolean;
+      yearLabelText: string;
+      selectedYear: string;
+      yearOptions: string[];
+      completionsText: string;
+      marchCount: string;
+      yearOnlyText: string;
+      dnfText: string;
+      dnfUnloadedNote: boolean;
+      longestText: string;
+      shortestText: string;
+    }>(`(async () => {
+      const toggle = document.querySelector('[data-reading-wrap-up-toggle]');
+      toggle.focus();
+      toggle.click();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const select = document.querySelector('[data-reading-wrap-up-year]');
+      const label = document.querySelector('label[for="reading-wrap-up-year-select"]');
+      return {
+        ariaExpanded: toggle.getAttribute('aria-expanded'),
+        bodyPresent: Boolean(document.querySelector('[data-reading-wrap-up-body]')),
+        yearLabelText: label?.textContent?.trim() ?? '',
+        selectedYear: select?.value ?? '',
+        yearOptions: Array.from(select?.options ?? []).map((opt) => opt.value),
+        completionsText: document.querySelector('[data-wrap-up-stat="completions"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        marchCount: document.querySelector('[data-wrap-up-month="3"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        yearOnlyText: document.querySelector('[data-wrap-up-year-only]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        dnfText: document.querySelector('[data-wrap-up-dnf]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        dnfUnloadedNote: Boolean(document.querySelector('[data-wrap-up-dnf-unloaded-note]')),
+        longestText: document.querySelector('[data-wrap-up-longest]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        shortestText: document.querySelector('[data-wrap-up-shortest]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+      };
+    })()`);
+
+    expect(expanded.ariaExpanded).toBe("true");
+    expect(expanded.bodyPresent).toBe(true);
+    expect(expanded.yearLabelText).toBe("Wrap-up year");
+    expect(expanded.selectedYear).toBe("2026");
+    expect(expanded.yearOptions).toEqual(["2026", "2025", "2024"]);
+    expect(expanded.completionsText).toContain("3");
+    expect(expanded.completionsText).toContain("1 reread");
+    expect(expanded.marchCount).toContain("2");
+    expect(expanded.yearOnlyText).toContain("1 completion");
+    expect(expanded.dnfText).toContain("3 total");
+    expect(expanded.dnfText).toContain("1 situational");
+    expect(expanded.dnfText).toContain("2 taste-affecting");
+    expect(expanded.dnfUnloadedNote).toBe(true);
+    expect(expanded.longestText).toContain("The Way of Kings");
+    expect(expanded.shortestText).toContain("Piranesi");
+  });
+
+  it("switches years cleanly and exports Markdown via Blob without network requests", async () => {
+    const afterSwitch = await session.evaluate<{
+      selectedYear: string;
+      completionsText: string;
+      novemberCount: string;
+      yearOnlyPresent: boolean;
+      highestRatedText: string;
+    }>(`(async () => {
+      const select = document.querySelector('[data-reading-wrap-up-year]');
+      select.value = '2025';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return {
+        selectedYear: select.value,
+        completionsText: document.querySelector('[data-wrap-up-stat="completions"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        novemberCount: document.querySelector('[data-wrap-up-month="11"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        yearOnlyPresent: Boolean(document.querySelector('[data-wrap-up-year-only]')),
+        highestRatedText: document.querySelector('[data-wrap-up-highest-rated]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+      };
+    })()`);
+
+    expect(afterSwitch.selectedYear).toBe("2025");
+    expect(afterSwitch.completionsText).toContain("1");
+    expect(afterSwitch.novemberCount).toContain("1");
+    expect(afterSwitch.yearOnlyPresent).toBe(false);
+    expect(afterSwitch.highestRatedText).toContain("Exhalation");
+
+    const exportResult = await session.evaluate<{
+      fetchDelta: number;
+      filename: string;
+      markdown: string;
+      printCount: number;
+      announcements: string[];
+    }>(`(async () => {
+      const harness = window.__wrapUpHarness;
+      const beforeFetch = harness.getFetchCount();
+      document.querySelector('[data-wrap-up-export-md]').click();
+      document.querySelector('[data-wrap-up-print]').click();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return {
+        fetchDelta: harness.getFetchCount() - beforeFetch,
+        filename: harness.getDownloadedFilename(),
+        markdown: harness.getDownloadedMarkdown(),
+        printCount: harness.getPrintCount(),
+        announcements: window.__wrapUpAnnouncements ?? [],
+      };
+    })()`);
+
+    expect(exportResult.fetchDelta).toBe(0);
+    expect(exportResult.filename).toBe("bookward-2025-reading-wrap-up.md");
+    expect(exportResult.markdown).toContain("# 2025 Reading Wrap-Up");
+    expect(exportResult.markdown).toContain("| November | 1 |");
+    expect(exportResult.markdown).toContain("Exhalation by Ted Chiang (5.0★)");
+    expect(exportResult.printCount).toBe(1);
+    expect(exportResult.announcements).toContain(
+      "Exported 2025 reading wrap-up as Markdown.",
+    );
+  });
+
+  it("hides navigation chrome and wrap-up controls under @media print while keeping wrap-up content visible", async () => {
+    await session.evaluate(`(async () => {
+      const select = document.querySelector('[data-reading-wrap-up-year]');
+      select.value = '2026';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    })()`);
+
+    if (process.env.CAPTURE_WRAP_UP_SHOTS === "1") {
+      await session.send("Emulation.setDeviceMetricsOverride", {
+        width: 1200,
+        height: 1120,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      const screenPng = await session.captureScreenshot();
+      writeFileSync("/tmp/reading-wrap-up-expanded.png", screenPng);
+    }
+
+    await session.send("Emulation.setEmulatedMedia", { media: "print" });
+
+    const printStyles = await session.evaluate<{
+      headerDisplay: string;
+      navDisplay: string;
+      controlsDisplay: string;
+      bodyDisplay: string;
+      printHeadingDisplay: string;
+    }>(`(() => {
+      const header = document.querySelector('[data-sticky-shell] > header');
+      const nav = document.querySelector('[data-sticky-shell] > nav');
+      const controls = document.querySelector('[data-wrap-up-controls]');
+      const body = document.querySelector('[data-reading-wrap-up-body]');
+      const printHeading = document.querySelector('[data-wrap-up-print-heading]');
+      return {
+        headerDisplay: header ? getComputedStyle(header).display : 'missing',
+        navDisplay: nav ? getComputedStyle(nav).display : 'missing',
+        controlsDisplay: controls ? getComputedStyle(controls).display : 'missing',
+        bodyDisplay: body ? getComputedStyle(body).display : 'missing',
+        printHeadingDisplay: printHeading ? getComputedStyle(printHeading).display : 'missing',
+      };
+    })()`);
+
+    expect(printStyles.headerDisplay).toBe("none");
+    expect(printStyles.navDisplay).toBe("none");
+    expect(printStyles.controlsDisplay).toBe("none");
+    expect(printStyles.bodyDisplay).not.toBe("none");
+    expect(printStyles.printHeadingDisplay).toBe("block");
+
+    if (process.env.CAPTURE_WRAP_UP_SHOTS === "1") {
+      const printPng = await session.captureScreenshot();
+      writeFileSync("/tmp/reading-wrap-up-print.png", printPng);
+    }
+
+    await session.send("Emulation.setEmulatedMedia", { media: "screen" });
+  });
+});

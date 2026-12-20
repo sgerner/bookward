@@ -4423,6 +4423,9 @@
   const unfilteredDecisionsHasMore = $derived(
     decisionsHasMoreOverride ?? Boolean(data.decisions_has_more),
   );
+  const wrapUpDnfDecisions = $derived(
+    unfilteredDecisionBooks.filter((book) => book.status === "dnf"),
+  );
   const decisionsHasMore = $derived(
     decisionFilter === "read"
       ? false
@@ -15797,6 +15800,8 @@
             onScoreJobQueued={handleReaderScoreJobQueued}
             {customLists}
             onRefreshCustomLists={() => loadCustomLists(true)}
+            dnfDecisions={wrapUpDnfDecisions}
+            decisionsHasMore={unfilteredDecisionsHasMore}
           />
         {:else}
           <section
