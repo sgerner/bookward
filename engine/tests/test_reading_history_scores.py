@@ -674,6 +674,8 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
         "title",
         "author",
         "additional_authors",
+        "narrator",
+        "translator",
         "isbn",
         "rating",
         "read_at",
