@@ -15908,7 +15908,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             con, exclude_quarantined=True
         )
         candidate = con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,{quality_projection} "
+            f"SELECT c.id,c.status,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
             (candidate_id,),
@@ -15916,6 +15916,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
         candidate_dict = dict(candidate)
+        prior_status = str(candidate_dict.get("status") or "")
         candidate_usable_isbns = _isbn_match_keys(candidate_dict)
         unverified_quality_isbn13, _ = (
             isbn_parts(
@@ -16013,9 +16014,17 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     "content_warnings": refreshed_meta_row["content_warnings"],
                 }
         _compact_shortlist_positions_in_connection(con)
+        candidate_was_shortlisted = prior_status in {"saved", "imported"}
+        if not candidate_was_shortlisted:
+            clear_unshortlisted_candidate_prompts(con, candidate_id)
+        promotable_candidate_ids = (
+            [candidate_id, *transitioned_shortlist_ids]
+            if candidate_was_shortlisted
+            else list(transitioned_shortlist_ids)
+        )
         promoted_prompt_count = promote_shortlist_prompts_to_read(
             con,
-            [candidate_id, *transitioned_shortlist_ids],
+            promotable_candidate_ids,
             read_id,
         )
         reconcile_hidden_candidates(
@@ -16369,6 +16378,7 @@ def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
                         candidate_id,
                     ),
                 )
+                clear_unshortlisted_candidate_prompts(con, candidate_id)
                 raw_feedback_id = con.execute(
                     "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) VALUES(?,?,?,?)",
                     (candidate_id, "restore", previous_status, previous_shortlist_position),
