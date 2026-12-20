@@ -1900,9 +1900,10 @@
             ariaLabel="Import method"
             idPrefix="import-mode-tab"
             panelId="import-mode-panel"
-            activeClass="preset-tonal-primary"
-            inactiveClass="bg-surface-500/10 text-surface-800-200 hover:bg-surface-500/20 hover:text-surface-950-50"
-            class="mb-6 grid min-w-0 grid-cols-2 gap-2 sm:flex sm:flex-wrap"
+            variant="underline"
+            activeClass="text-primary-700-300"
+            inactiveClass="text-surface-700-300 hover:text-surface-950-50"
+            class="mb-6 flex min-w-0 flex-wrap gap-x-1 border-b border-surface-200-800"
           />
 
           <div
