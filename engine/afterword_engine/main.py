@@ -546,21 +546,46 @@ QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY = "candidate_quality_recovery_deferred
 from .read_dates import GOODREADS_RSS_SYNC_HOUR_UTC
 LOGGER = logging.getLogger(__name__)
 
-_SETUP_LINK_TOKEN_RE = re.compile(r"(/auth/setup-link/)[^/?#\s\"]+")
+_SETUP_LINK_TOKEN_RE = re.compile(r"(/auth/setup-link/+)[^/?#\s\"']+")
+_FEED_TOKEN_PATH_RE = re.compile(r"(/feeds/+)[^/?#\s\"']+")
+
+
+def _redact_access_log_tokens(value: str) -> str:
+    if "/auth/setup-link/" in value:
+        value = _SETUP_LINK_TOKEN_RE.sub(r"\1[redacted]", value)
+    if "/feeds/" in value:
+        value = _FEED_TOKEN_PATH_RE.sub(r"\1[redacted]", value)
+    return value
 
 
 class RedactSetupLinkTokensFilter(logging.Filter):
-    """Keep single-use setup/reset tokens out of uvicorn access logs."""
+    """Keep single-use setup/reset and feed bearer tokens out of uvicorn access logs."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         def redact(value):
-            if isinstance(value, str) and "/auth/setup-link/" in value:
-                return _SETUP_LINK_TOKEN_RE.sub(r"\1[redacted]", value)
+            if isinstance(value, str):
+                return _redact_access_log_tokens(value)
             return value
 
-        record.msg = redact(record.msg)
         if isinstance(record.args, tuple):
             record.args = tuple(redact(arg) for arg in record.args)
+        elif isinstance(record.args, dict):
+            record.args = {key: redact(arg) for key, arg in record.args.items()}
+
+        if not record.args:
+            record.msg = redact(record.msg)
+            return True
+
+        try:
+            formatted = record.getMessage()
+        except Exception:
+            record.msg = redact(record.msg)
+            return True
+
+        redacted_formatted = _redact_access_log_tokens(formatted)
+        if redacted_formatted != formatted:
+            record.msg = redacted_formatted
+            record.args = ()
         return True
 
 
@@ -809,6 +834,7 @@ def _configured_service_secret() -> str:
 
 def _sanitize_log_path(path: str) -> str:
     cleaned = re.sub(r"[\x00-\x1f\x7f]", "", path or "")
+    cleaned = _redact_access_log_tokens(cleaned)
     return cleaned[:120] or "/"
 
 

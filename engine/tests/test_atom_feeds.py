@@ -417,3 +417,95 @@ def test_feed_token_profile_isolation_and_account_deactivation():
     assert client.get(f"/feeds/{charlie_token}/discover.atom").status_code == 200
     profiles.delete_account(charlie["id"], actor_account_id=alice["id"])
     assert client.get(f"/feeds/{charlie_token}/discover.atom").status_code == 401
+
+
+def test_uvicorn_access_log_redacts_feed_tokens(caplog):
+    import logging
+
+    from uvicorn.logging import AccessFormatter
+
+    main.install_access_log_redaction()
+    main.install_access_log_redaction()  # idempotent
+    access_logger = logging.getLogger("uvicorn.access")
+    assert len([f for f in access_logger.filters if type(f).__name__ == "RedactSetupLinkTokensFilter"]) == 1
+
+    synthetic_token = "bkf_synthetic_feed_token_do_not_log_9876543210"
+    previous_propagate = access_logger.propagate
+    access_logger.propagate = True
+    try:
+        with caplog.at_level(logging.INFO, logger="uvicorn.access"):
+            # Standard uvicorn tuple-argument access log records
+            access_logger.info(
+                '%s - "%s %s HTTP/%s" %d',
+                "127.0.0.1:1234",
+                "GET",
+                f"/feeds/{synthetic_token}/discover.atom",
+                "1.1",
+                200,
+            )
+            access_logger.info(
+                '%s - "%s %s HTTP/%s" %d',
+                "127.0.0.1:1234",
+                "GET",
+                f"/feeds/{synthetic_token}/shortlist.atom?tag=sci-fi",
+                "1.1",
+                200,
+            )
+            access_logger.info(
+                '%s - "%s %s HTTP/%s" %d',
+                "127.0.0.1:1234",
+                "HEAD",
+                f"/feeds/{synthetic_token}/views/preset-1.atom",
+                "1.1",
+                304,
+            )
+            # Pre-formatted message (no tuple arguments)
+            access_logger.info(
+                f'127.0.0.1:1234 - "GET /feeds/{synthetic_token}/discover.atom HTTP/1.1" 200'
+            )
+            # Split format string where token is passed separately
+            access_logger.info(
+                '127.0.0.1:1234 - "GET /feeds/%s/discover.atom HTTP/1.1" %d',
+                synthetic_token,
+                200,
+            )
+            # Dict-formatted arguments
+            access_logger.info(
+                '127.0.0.1:1234 - "GET %(path)s HTTP/1.1" 200',
+                {"path": f"/feeds/{synthetic_token}/views/preset-2.atom"},
+            )
+            # Non-feed route remains intact
+            access_logger.info(
+                '%s - "%s %s HTTP/%s" %d',
+                "127.0.0.1:1234",
+                "GET",
+                "/api/health",
+                "1.1",
+                200,
+            )
+    finally:
+        access_logger.propagate = previous_propagate
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 7
+    assert synthetic_token not in "\n".join(messages)
+    assert "/feeds/[redacted]/discover.atom" in messages[0]
+    assert "/feeds/[redacted]/shortlist.atom?tag=sci-fi" in messages[1]
+    assert "/feeds/[redacted]/views/preset-1.atom" in messages[2]
+    assert "/feeds/[redacted]/discover.atom" in messages[3]
+    assert "/feeds/[redacted]/discover.atom" in messages[4]
+    assert "/feeds/[redacted]/views/preset-2.atom" in messages[5]
+    assert "/api/health" in messages[6]
+
+    # Verify uvicorn's AccessFormatter still formats tuple-arg records cleanly and without leaking the token
+    formatter = AccessFormatter(fmt='%(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False)
+    for record in caplog.records[:3]:
+        formatted = formatter.format(record)
+        assert synthetic_token not in formatted
+        assert "/feeds/[redacted]/" in formatted
+
+    # Also verify _sanitize_log_path redacts feed tokens for warning logs
+    sanitized = main._sanitize_log_path(f"/feeds/{synthetic_token}/discover.atom")
+    assert synthetic_token not in sanitized
+    assert sanitized == "/feeds/[redacted]/discover.atom"
+
