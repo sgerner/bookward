@@ -254,7 +254,17 @@
   } from "#lib/muted-authors.js";
   import ExternalLookupControl from "./ExternalLookupControl.svelte";
   import BookLoanControls from "./BookLoanControls.svelte";
+  import BookShelfAcquisitionControls from "./BookShelfAcquisitionControls.svelte";
   import RemoveReadModal from "./RemoveReadModal.svelte";
+  import {
+    collectDistinctMetadataValues,
+    matchesMetadataFilter,
+    normalizeAcquiredAt,
+    normalizeAcquisitionSource,
+    normalizePurchasePrice,
+    normalizeShelfLocation,
+    type ShelfAcquisitionMetadata,
+  } from "#lib/shelf-acquisition.js";
   import {
     normalizeBookLoan,
     type BookLoan,
@@ -546,6 +556,8 @@
   let readingHistoryTagFilter = $state("all");
   let readingHistoryOwnedOnly = $state(false);
   let readingHistoryFormatFilter = $state<BookFormatFilter>("");
+  let readingHistoryShelfFilter = $state("");
+  let readingHistoryAcquisitionSourceFilter = $state("");
   let readingHistoryOnLoanOnly = $state(false);
   let pendingReadMetadataIds = $state<Set<number>>(new Set());
   let readMetadataErrors = $state<Record<number, string>>({});
@@ -1185,6 +1197,8 @@
       readingHistoryTagFilter = "all";
       readingHistoryOwnedOnly = false;
       readingHistoryFormatFilter = "";
+      readingHistoryShelfFilter = "";
+      readingHistoryAcquisitionSourceFilter = "";
     }
     ensureReadHistoryItemVisible(readId);
     await tick();
@@ -2058,9 +2072,16 @@
 
   async function persistReadOwnedAndFormat(
     item: ReadingHistoryItem,
-    patch: { owned?: boolean; book_format?: BookFormat | null },
-  ) {
-    if (pendingReadMetadataIds.has(item.id)) return;
+    patch: {
+      owned?: boolean;
+      book_format?: BookFormat | null;
+      shelf_location?: string | null;
+      acquisition_source?: string | null;
+      acquired_at?: string | null;
+      purchase_price?: string | null;
+    },
+  ): Promise<boolean> {
+    if (pendingReadMetadataIds.has(item.id)) return false;
     const generation = readingHistoryGeneration;
     const requestCacheKey = activeCacheKey;
     const isStale = () =>
@@ -2084,16 +2105,23 @@
         body: JSON.stringify(patch),
       });
       const payload = (await response.json().catch(() => ({}))) as {
-        item?: { owned?: boolean; book_format?: BookFormat | null };
+        item?: {
+          owned?: boolean;
+          book_format?: BookFormat | null;
+          shelf_location?: string | null;
+          acquisition_source?: string | null;
+          acquired_at?: string | null;
+          purchase_price?: string | null;
+        };
         message?: string;
         detail?: string;
       };
-      if (isStale()) return;
+      if (isStale()) return false;
       if (!response.ok) {
         throw new Error(
           payloadErrorMessage(
             payload,
-            "Book ownership and format could not be saved.",
+            "Book metadata could not be saved.",
           ),
         );
       }
@@ -2109,9 +2137,37 @@
           : patch.book_format !== undefined
             ? patch.book_format
             : normalizeBookFormat(item.book_format);
+      const persistedShelfLocation =
+        payload.item && "shelf_location" in payload.item
+          ? normalizeShelfLocation(payload.item.shelf_location)
+          : patch.shelf_location !== undefined
+            ? patch.shelf_location
+            : normalizeShelfLocation(item.shelf_location);
+      const persistedAcquisitionSource =
+        payload.item && "acquisition_source" in payload.item
+          ? normalizeAcquisitionSource(payload.item.acquisition_source)
+          : patch.acquisition_source !== undefined
+            ? patch.acquisition_source
+            : normalizeAcquisitionSource(item.acquisition_source);
+      const persistedAcquiredAt =
+        payload.item && "acquired_at" in payload.item
+          ? normalizeAcquiredAt(payload.item.acquired_at)
+          : patch.acquired_at !== undefined
+            ? patch.acquired_at
+            : normalizeAcquiredAt(item.acquired_at);
+      const persistedPurchasePrice =
+        payload.item && "purchase_price" in payload.item
+          ? normalizePurchasePrice(payload.item.purchase_price)
+          : patch.purchase_price !== undefined
+            ? patch.purchase_price
+            : normalizePurchasePrice(item.purchase_price);
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         owned: persistedOwned,
         book_format: persistedFormat,
+        shelf_location: persistedShelfLocation,
+        acquisition_source: persistedAcquisitionSource,
+        acquired_at: persistedAcquiredAt,
+        purchase_price: persistedPurchasePrice,
       });
       if (patch.owned !== undefined) {
         announceActionSuccess(
@@ -2125,15 +2181,31 @@
             ? `Updated format for ${item.title} to ${persistedFormat}.`
             : `Cleared format for ${item.title}.`,
         );
+      } else if (
+        patch.shelf_location !== undefined ||
+        patch.acquisition_source !== undefined ||
+        patch.acquired_at !== undefined ||
+        patch.purchase_price !== undefined
+      ) {
+        announceActionSuccess(
+          persistedShelfLocation ||
+            persistedAcquisitionSource ||
+            persistedAcquiredAt ||
+            persistedPurchasePrice
+            ? `Saved shelf and acquisition details for ${item.title}.`
+            : `Cleared shelf and acquisition details for ${item.title}.`,
+        );
       }
+      return true;
     } catch (error) {
-      if (isStale()) return;
+      if (isStale()) return false;
       const errorMessage = clientFetchErrorMessage(
         error,
-        "Book ownership and format could not be saved.",
+        "Book metadata could not be saved.",
       );
       readMetadataErrors = { ...readMetadataErrors, [item.id]: errorMessage };
       announceActionError(errorMessage);
+      return false;
     } finally {
       if (!isStale()) {
         const remaining = new Set(pendingReadMetadataIds);
@@ -2954,6 +3026,17 @@
         ) ?? null),
   );
 
+  const readingHistoryShelfLocations = $derived(
+    collectDistinctMetadataValues(
+      synchronizedReadingHistory.map((item) => item.shelf_location),
+    ),
+  );
+  const readingHistoryAcquisitionSources = $derived(
+    collectDistinctMetadataValues(
+      synchronizedReadingHistory.map((item) => item.acquisition_source),
+    ),
+  );
+
   const matchingReadingHistory = $derived.by(() => {
     return synchronizedReadingHistory.filter((item) => {
       const excluded = Boolean(item.exclude_from_recommendations);
@@ -2973,6 +3056,11 @@
         (!readingHistoryOwnedOnly || Boolean(item.owned)) &&
         (!readingHistoryFormatFilter ||
           normalizeBookFormat(item.book_format) === readingHistoryFormatFilter) &&
+        matchesMetadataFilter(item.shelf_location, readingHistoryShelfFilter) &&
+        matchesMetadataFilter(
+          item.acquisition_source,
+          readingHistoryAcquisitionSourceFilter,
+        ) &&
         (!readingHistoryOnLoanOnly || Boolean(item.active_loan)) &&
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter) &&
@@ -3461,6 +3549,8 @@
           readingHistoryExclusionFilter !== "all" ||
           readingHistoryOwnedOnly ||
           Boolean(readingHistoryFormatFilter) ||
+          Boolean(readingHistoryShelfFilter.trim()) ||
+          Boolean(readingHistoryAcquisitionSourceFilter.trim()) ||
           readingHistoryOnLoanOnly ||
           activeReadingHistorySourceFilter !== "all" ||
           activeReadingHistoryTagFilter !== "all",
@@ -4053,6 +4143,8 @@
       readingHistoryTagFilter = "all";
       readingHistoryOwnedOnly = false;
       readingHistoryFormatFilter = "";
+      readingHistoryShelfFilter = "";
+      readingHistoryAcquisitionSourceFilter = "";
       readingHistoryOnLoanOnly = false;
       pendingReadMetadataIds = new Set();
       readMetadataErrors = {};
@@ -5003,7 +5095,45 @@
       >
         On loan / Due soon
       </button>
-      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly}
+      <input
+        type="search"
+        data-reading-history-shelf-filter
+        list="reading-history-shelf-locations"
+        aria-label="Filter read books by shelf location"
+        placeholder="Shelf location…"
+        bind:value={readingHistoryShelfFilter}
+        oninput={() => (immediate = false)}
+        class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+          readingHistoryShelfFilter.trim()
+            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+            : "preset-tonal-surface"
+        }`}
+      />
+      <input
+        type="search"
+        data-reading-history-acquisition-source-filter
+        list="reading-history-acquisition-sources"
+        aria-label="Filter read books by acquisition source"
+        placeholder="Acquired from…"
+        bind:value={readingHistoryAcquisitionSourceFilter}
+        oninput={() => (immediate = false)}
+        class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+          readingHistoryAcquisitionSourceFilter.trim()
+            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+            : "preset-tonal-surface"
+        }`}
+      />
+      <datalist id="reading-history-shelf-locations">
+        {#each readingHistoryShelfLocations as location (location)}
+          <option value={location}></option>
+        {/each}
+      </datalist>
+      <datalist id="reading-history-acquisition-sources">
+        {#each readingHistoryAcquisitionSources as source (source)}
+          <option value={source}></option>
+        {/each}
+      </datalist>
+      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim()}
         <button
           type="button"
           data-clear-reading-history-owned-format
@@ -5011,6 +5141,8 @@
           onclick={() => {
             readingHistoryOwnedOnly = false;
             readingHistoryFormatFilter = "";
+            readingHistoryShelfFilter = "";
+            readingHistoryAcquisitionSourceFilter = "";
             readingHistoryOnLoanOnly = false;
             immediate = false;
           }}
@@ -5638,6 +5770,20 @@
                 error={readLoanErrors[item.id] ?? ""}
                 onSave={(input) => persistReadLoan(item, input)}
                 onReturn={() => returnReadLoan(item)}
+              />
+              <BookShelfAcquisitionControls
+                itemId={item.id}
+                scope="history"
+                bookTitle={item.title}
+                shelfLocation={item.shelf_location ?? null}
+                acquisitionSource={item.acquisition_source ?? null}
+                acquiredAt={item.acquired_at ?? null}
+                purchasePrice={item.purchase_price ?? null}
+                shelfDatalistId="reading-history-shelf-locations"
+                sourceDatalistId="reading-history-acquisition-sources"
+                pending={readMetaPending}
+                onSave={(input: ShelfAcquisitionMetadata) =>
+                  persistReadOwnedAndFormat(item, input)}
               />
             </div>
             {#if readMetaError}
@@ -6813,8 +6959,8 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, format, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, format, shelf, acquisition, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
         {#if hasActiveTasteFilters}
           <button
             type="button"

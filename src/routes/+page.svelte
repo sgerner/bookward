@@ -79,6 +79,16 @@
     type BookLoanInput,
   } from "#lib/book-loans.js";
   import BookLoanControls from "#lib/components/reader/BookLoanControls.svelte";
+  import BookShelfAcquisitionControls from "#lib/components/reader/BookShelfAcquisitionControls.svelte";
+  import {
+    collectDistinctMetadataValues,
+    matchesMetadataFilter,
+    normalizeAcquiredAt,
+    normalizeAcquisitionSource,
+    normalizePurchasePrice,
+    normalizeShelfLocation,
+    type ShelfAcquisitionMetadata,
+  } from "#lib/shelf-acquisition.js";
   import {
     buildFollowedAuthorKeySet,
     buildMutedAuthorKeySet,
@@ -847,6 +857,8 @@
         : false,
     ),
   );
+  let savedShelfLocationFilter = $state("");
+  let savedAcquisitionSourceFilter = $state("");
   let savedLength = $state<BookLengthBucket>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -1545,6 +1557,9 @@
   let bookShortlistPositionOverrides = $state<Record<number, number | null>>({});
   let bookOwnedOverrides = $state<Record<number, boolean>>({});
   let bookFormatOverrides = $state<Record<number, BookFormat | null>>({});
+  let bookShelfAcquisitionOverrides = $state<
+    Record<number, Partial<ShelfAcquisitionMetadata>>
+  >({});
   let bookDnfOverrides = $state<
     Record<number, { dnf_reason: DnfReason | null; affects_taste: boolean | null }>
   >({});
@@ -2293,7 +2308,7 @@
       matchesSeriesMode &&
       matchesAuthorFamiliarity &&
       (!query ||
-        `${book.title} ${book.author} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""}`
+        `${book.title} ${book.author} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
@@ -2324,6 +2339,10 @@
     const ownedOverride = bookOwnedOverrides[book.id];
     const formatOverride =
       book.id in bookFormatOverrides ? bookFormatOverrides[book.id] : undefined;
+    const shelfAcquisitionOverride =
+      book.id in bookShelfAcquisitionOverrides
+        ? bookShelfAcquisitionOverrides[book.id]
+        : undefined;
     const dnfOverride =
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
     const loanOverride =
@@ -2340,6 +2359,7 @@
       shortlistPosOverride === undefined &&
       ownedOverride === undefined &&
       formatOverride === undefined &&
+      shelfAcquisitionOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
       contentWarningsOverride === undefined
@@ -2356,6 +2376,9 @@
             ...(ownedOverride !== undefined ? { owned: ownedOverride } : {}),
             ...(formatOverride !== undefined
               ? { book_format: formatOverride }
+              : {}),
+            ...(shelfAcquisitionOverride !== undefined
+              ? shelfAcquisitionOverride
               : {}),
             ...(dnfOverride !== undefined
               ? {
@@ -2384,6 +2407,10 @@
     const ownedOverride = bookOwnedOverrides[book.id];
     const formatOverride =
       book.id in bookFormatOverrides ? bookFormatOverrides[book.id] : undefined;
+    const shelfAcquisitionOverride =
+      book.id in bookShelfAcquisitionOverrides
+        ? bookShelfAcquisitionOverrides[book.id]
+        : undefined;
     const dnfOverride =
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
     const loanOverride =
@@ -2400,6 +2427,7 @@
       shortlistPosOverride === undefined &&
       ownedOverride === undefined &&
       formatOverride === undefined &&
+      shelfAcquisitionOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
       contentWarningsOverride === undefined
@@ -2416,6 +2444,9 @@
             ...(ownedOverride !== undefined ? { owned: ownedOverride } : {}),
             ...(formatOverride !== undefined
               ? { book_format: formatOverride }
+              : {}),
+            ...(shelfAcquisitionOverride !== undefined
+              ? shelfAcquisitionOverride
               : {}),
             ...(dnfOverride !== undefined
               ? {
@@ -2492,6 +2523,7 @@
     bookMetadataEpoch += 1;
     bookOwnedOverrides = {};
     bookFormatOverrides = {};
+    bookShelfAcquisitionOverrides = {};
     bookDnfOverrides = {};
     openDnfSelectorBookId = null;
     dnfDraftReason = null;
@@ -3793,6 +3825,14 @@
       bookFormat: savedBookFormat,
     });
   });
+  const shortlistShelfLocations = $derived(
+    collectDistinctMetadataValues(savedBooks.map((book) => book.shelf_location)),
+  );
+  const shortlistAcquisitionSources = $derived(
+    collectDistinctMetadataValues(
+      savedBooks.map((book) => book.acquisition_source),
+    ),
+  );
   const shortlistBooks = $derived.by(() => {
     if (activeSavedSemanticKey !== "") {
       if (savedSemanticLoadedKey !== activeSavedSemanticKey) {
@@ -3809,6 +3849,15 @@
           !savedBookFormat
             ? true
             : normalizeBookFormat(book.book_format) === savedBookFormat,
+        )
+        .filter((book) =>
+          matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter),
+        )
+        .filter((book) =>
+          matchesMetadataFilter(
+            book.acquisition_source,
+            savedAcquisitionSourceFilter,
+          ),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return reconciled;
@@ -3816,24 +3865,30 @@
       return sortShortlistBooks(reconciled, shortlistSort);
     }
     return sortShortlistBooks(
-      savedBooks.filter((book) =>
-        matchesBookFilter(
-          book,
-          savedSearch,
-          savedGenre,
-          null,
-          savedExcludedGenres,
-          savedPublishedAfter,
-          savedPublishedBefore,
-          savedLength,
-          savedSeriesMode,
-          savedAuthorFamiliarity,
-          savedReleaseStatus,
-          savedTag,
-          savedOwnedOnly,
-          savedBookFormat,
-          savedOnLoanOnly,
-        ),
+      savedBooks.filter(
+        (book) =>
+          matchesBookFilter(
+            book,
+            savedSearch,
+            savedGenre,
+            null,
+            savedExcludedGenres,
+            savedPublishedAfter,
+            savedPublishedBefore,
+            savedLength,
+            savedSeriesMode,
+            savedAuthorFamiliarity,
+            savedReleaseStatus,
+            savedTag,
+            savedOwnedOnly,
+            savedBookFormat,
+            savedOnLoanOnly,
+          ) &&
+          matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
+          matchesMetadataFilter(
+            book.acquisition_source,
+            savedAcquisitionSourceFilter,
+          ),
       ),
       shortlistSort,
     );
@@ -3844,9 +3899,16 @@
 
   async function updateBookOwnedAndFormat(
     book: PageBook,
-    patch: { owned?: boolean; book_format?: BookFormat | null },
-  ) {
-    if (pendingBookMetadataIds.has(book.id)) return;
+    patch: {
+      owned?: boolean;
+      book_format?: BookFormat | null;
+      shelf_location?: string | null;
+      acquisition_source?: string | null;
+      acquired_at?: string | null;
+      purchase_price?: string | null;
+    },
+  ): Promise<boolean> {
+    if (pendingBookMetadataIds.has(book.id)) return false;
     const capturedEpoch = bookMetadataEpoch;
     const capturedProfileId = data.user?.profile_id;
     const isStale = () =>
@@ -3856,6 +3918,13 @@
     const prevOwnedOverride = bookOwnedOverrides[book.id];
     const hadFormatOverride = book.id in bookFormatOverrides;
     const prevFormatOverride = bookFormatOverrides[book.id];
+    const hadShelfAcquisitionOverride = book.id in bookShelfAcquisitionOverrides;
+    const prevShelfAcquisitionOverride = bookShelfAcquisitionOverrides[book.id];
+    const hasShelfAcquisitionPatch =
+      patch.shelf_location !== undefined ||
+      patch.acquisition_source !== undefined ||
+      patch.acquired_at !== undefined ||
+      patch.purchase_price !== undefined;
 
     const nextPending = new Set(pendingBookMetadataIds);
     nextPending.add(book.id);
@@ -3874,6 +3943,26 @@
         [book.id]: patch.book_format,
       };
     }
+    if (hasShelfAcquisitionPatch) {
+      bookShelfAcquisitionOverrides = {
+        ...bookShelfAcquisitionOverrides,
+        [book.id]: {
+          ...(prevShelfAcquisitionOverride ?? {}),
+          ...(patch.shelf_location !== undefined
+            ? { shelf_location: patch.shelf_location }
+            : {}),
+          ...(patch.acquisition_source !== undefined
+            ? { acquisition_source: patch.acquisition_source }
+            : {}),
+          ...(patch.acquired_at !== undefined
+            ? { acquired_at: patch.acquired_at }
+            : {}),
+          ...(patch.purchase_price !== undefined
+            ? { purchase_price: patch.purchase_price }
+            : {}),
+        },
+      };
+    }
 
     try {
       const response = await fetch(`/api/recommendations/${book.id}/metadata`, {
@@ -3887,15 +3976,19 @@
       const payload = (await response.json().catch(() => ({}))) as {
         owned?: boolean;
         book_format?: BookFormat | null;
+        shelf_location?: string | null;
+        acquisition_source?: string | null;
+        acquired_at?: string | null;
+        purchase_price?: string | null;
         message?: string;
         detail?: string;
       };
-      if (isStale()) return;
+      if (isStale()) return false;
       if (!response.ok) {
         throw new Error(
           payloadErrorMessage(
             payload,
-            "Book ownership and format could not be saved.",
+            "Book metadata could not be saved.",
           ),
         );
       }
@@ -3911,8 +4004,39 @@
           [book.id]: normalizeBookFormat(payload.book_format),
         };
       }
+      if (
+        hasShelfAcquisitionPatch ||
+        "shelf_location" in payload ||
+        "acquisition_source" in payload ||
+        "acquired_at" in payload ||
+        "purchase_price" in payload
+      ) {
+        bookShelfAcquisitionOverrides = {
+          ...bookShelfAcquisitionOverrides,
+          [book.id]: {
+            ...(bookShelfAcquisitionOverrides[book.id] ?? {}),
+            ...("shelf_location" in payload
+              ? { shelf_location: normalizeShelfLocation(payload.shelf_location) }
+              : {}),
+            ...("acquisition_source" in payload
+              ? {
+                  acquisition_source: normalizeAcquisitionSource(
+                    payload.acquisition_source,
+                  ),
+                }
+              : {}),
+            ...("acquired_at" in payload
+              ? { acquired_at: normalizeAcquiredAt(payload.acquired_at) }
+              : {}),
+            ...("purchase_price" in payload
+              ? { purchase_price: normalizePurchasePrice(payload.purchase_price) }
+              : {}),
+          },
+        };
+      }
+      return true;
     } catch (error) {
-      if (isStale()) return;
+      if (isStale()) return false;
       if (patch.owned !== undefined) {
         const rolledBack = { ...bookOwnedOverrides };
         if (hadOwnedOverride) rolledBack[book.id] = prevOwnedOverride;
@@ -3925,11 +4049,21 @@
         else delete rolledBack[book.id];
         bookFormatOverrides = rolledBack;
       }
+      if (hasShelfAcquisitionPatch) {
+        const rolledBack = { ...bookShelfAcquisitionOverrides };
+        if (hadShelfAcquisitionOverride) {
+          rolledBack[book.id] = prevShelfAcquisitionOverride;
+        } else {
+          delete rolledBack[book.id];
+        }
+        bookShelfAcquisitionOverrides = rolledBack;
+      }
       const message = clientFetchErrorMessage(
         error,
-        "Book ownership and format could not be saved.",
+        "Book metadata could not be saved.",
       );
       bookMetadataErrors = { ...bookMetadataErrors, [book.id]: message };
+      return false;
     } finally {
       if (!isStale()) {
         const remaining = new Set(pendingBookMetadataIds);
@@ -4758,6 +4892,8 @@
       savedOwnedOnly = false;
       savedBookFormat = "";
       savedOnLoanOnly = false;
+      savedShelfLocationFilter = "";
+      savedAcquisitionSourceFilter = "";
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -12494,7 +12630,9 @@
           (savedTag.trim() ||
             savedOwnedOnly ||
             savedBookFormat !== "" ||
-            savedOnLoanOnly)) ||
+            savedOnLoanOnly ||
+            savedShelfLocationFilter.trim() ||
+            savedAcquisitionSourceFilter.trim())) ||
         (view === "decisions" &&
           decisionFilter === "dnf" &&
           dnfRevisitLaterOnly) ||
@@ -13507,6 +13645,42 @@
                 >
                   On loan / Due soon
                 </button>
+                <input
+                  type="search"
+                  data-shortlist-shelf-filter
+                  list="shortlist-shelf-locations"
+                  aria-label="Filter shortlist by shelf location"
+                  placeholder="Shelf location…"
+                  bind:value={savedShelfLocationFilter}
+                  class={`input min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
+                    savedShelfLocationFilter.trim()
+                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                      : "preset-tonal-surface"
+                  }`}
+                />
+                <input
+                  type="search"
+                  data-shortlist-acquisition-source-filter
+                  list="shortlist-acquisition-sources"
+                  aria-label="Filter shortlist by acquisition source"
+                  placeholder="Acquired from…"
+                  bind:value={savedAcquisitionSourceFilter}
+                  class={`input min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
+                    savedAcquisitionSourceFilter.trim()
+                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                      : "preset-tonal-surface"
+                  }`}
+                />
+                <datalist id="shortlist-shelf-locations">
+                  {#each shortlistShelfLocations as location (location)}
+                    <option value={location}></option>
+                  {/each}
+                </datalist>
+                <datalist id="shortlist-acquisition-sources">
+                  {#each shortlistAcquisitionSources as source (source)}
+                    <option value={source}></option>
+                  {/each}
+                </datalist>
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
                   selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
@@ -14752,6 +14926,20 @@
                       error={bookLoanErrors[book.id] ?? ""}
                       onSave={(input) => saveBookLoan(book, input)}
                       onReturn={() => returnBookLoan(book)}
+                    />
+                    <BookShelfAcquisitionControls
+                      itemId={book.id}
+                      scope="shortlist"
+                      bookTitle={book.title}
+                      shelfLocation={book.shelf_location}
+                      acquisitionSource={book.acquisition_source}
+                      acquiredAt={book.acquired_at}
+                      purchasePrice={book.purchase_price}
+                      shelfDatalistId="shortlist-shelf-locations"
+                      sourceDatalistId="shortlist-acquisition-sources"
+                      pending={bookMetaPending}
+                      onSave={(input: ShelfAcquisitionMetadata) =>
+                        updateBookOwnedAndFormat(book, input)}
                     />
                   </div>
                   {#if bookMetaError}

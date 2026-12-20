@@ -172,6 +172,7 @@ READING_CHALLENGES_MIGRATION_VERSION = 60
 CUSTOM_LISTS_MIGRATION_VERSION = 61
 BOOK_LOANS_MIGRATION_VERSION = 62
 CONTENT_WARNINGS_MIGRATION_VERSION = 63
+SHELF_ACQUISITION_MIGRATION_VERSION = 64
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2647,6 +2648,19 @@ MIGRATIONS = [
         """
         ALTER TABLE candidates ADD COLUMN content_warnings TEXT;
         ALTER TABLE reads ADD COLUMN content_warnings TEXT;
+        """,
+    ),
+    (
+        SHELF_ACQUISITION_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN shelf_location TEXT;
+        ALTER TABLE reads ADD COLUMN acquisition_source TEXT;
+        ALTER TABLE reads ADD COLUMN acquired_at TEXT;
+        ALTER TABLE reads ADD COLUMN purchase_price TEXT;
+        ALTER TABLE candidates ADD COLUMN shelf_location TEXT;
+        ALTER TABLE candidates ADD COLUMN acquisition_source TEXT;
+        ALTER TABLE candidates ADD COLUMN acquired_at TEXT;
+        ALTER TABLE candidates ADD COLUMN purchase_price TEXT;
         """,
     ),
 ]

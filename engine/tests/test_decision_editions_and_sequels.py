@@ -1221,6 +1221,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         READING_CHALLENGES_MIGRATION_VERSION,
         READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION,
         READS_REVIEW_MIGRATION_VERSION,
+        SHELF_ACQUISITION_MIGRATION_VERSION,
         SHORTLIST_POSITION_MIGRATION_VERSION,
         rows,
     )
@@ -1248,6 +1249,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         < CUSTOM_LISTS_MIGRATION_VERSION
         < BOOK_LOANS_MIGRATION_VERSION
         < CONTENT_WARNINGS_MIGRATION_VERSION
+        < SHELF_ACQUISITION_MIGRATION_VERSION
         == MIGRATIONS[-1][0]
         == len(MIGRATIONS)
     )

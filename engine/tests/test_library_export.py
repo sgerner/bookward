@@ -728,7 +728,7 @@ def test_export_library_combined_owned_format_and_dnf_alignment_csv_and_json(dat
 
         raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
         assert tuple(raw_rows[0]) == LIBRARY_CSV_HEADERS
-        assert LIBRARY_CSV_HEADERS[-13:-7] == (
+        assert LIBRARY_CSV_HEADERS[-17:-11] == (
             "Owned",
             "Format",
             "Quote Count",
@@ -923,7 +923,7 @@ def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignme
 
         raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
         assert tuple(raw_rows[0]) == LIBRARY_CSV_HEADERS
-        assert LIBRARY_CSV_HEADERS[-13:-9] + LIBRARY_CSV_HEADERS[-5:] == (
+        assert LIBRARY_CSV_HEADERS[-17:-13] + LIBRARY_CSV_HEADERS[-9:-4] == (
             "Owned",
             "Format",
             "Quote Count",
@@ -1039,3 +1039,124 @@ def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignme
         decisions_by_title = {item["title"]: item for item in body["decisions"]}
         assert decisions_by_title["Endless Tome"]["owned"] is True
         assert decisions_by_title["Endless Tome"]["book_format"] == "print"
+
+
+def test_export_library_includes_shelf_location_and_acquisition_metadata_with_formula_neutralization(
+    database,
+) -> None:
+    headers = authenticated_headers()
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads "
+            "(title, author, rating, read_at, source, owned, book_format, "
+            "shelf_location, acquisition_source, acquired_at, purchase_price, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Dune",
+                "Frank Herbert",
+                5.0,
+                "2026-01-12",
+                "manual",
+                1,
+                "print",
+                "=Case 1.Shelf 2",
+                "+Powell's Books",
+                "2025-11-05",
+                "@$18.50",
+                "2026-01-12 09:00:00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, note, shortlist_position, owned, book_format, "
+            "shelf_location, acquisition_source, acquired_at, purchase_price, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Piranesi",
+                "Susanna Clarke",
+                "saved",
+                "On physical shelf",
+                1,
+                1,
+                "print",
+                "Living Room · Top",
+                "Gift",
+                "2026-02",
+                "12 EUR",
+                "piranesi::susanna clarke",
+                "2026-02-01 12:00:00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, note, owned, book_format, "
+            "shelf_location, acquisition_source, acquired_at, purchase_price, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Paused Volume",
+                "A. Writer",
+                "dnf",
+                "Maybe later",
+                1,
+                "print",
+                "-Basement Box",
+                "Used Shop",
+                "2024",
+                "$5",
+                "paused volume::a writer",
+                "2026-02-02 12:00:00",
+            ),
+        )
+
+    with TestClient(app) as client:
+        csv_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert csv_res.status_code == 200
+        raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
+        assert raw_rows[0][-4:] == [
+            "Shelf Location",
+            "Acquisition Source",
+            "Acquired At",
+            "Purchase Price",
+        ]
+        for row in raw_rows[1:]:
+            assert len(row) == len(LIBRARY_CSV_HEADERS)
+
+        by_title = {
+            row["Title"]: row for row in csv.DictReader(io.StringIO(csv_res.text))
+        }
+        assert by_title["Dune"]["Shelf Location"] == "'=Case 1.Shelf 2"
+        assert by_title["Dune"]["Acquisition Source"] == "'+Powell's Books"
+        assert by_title["Dune"]["Acquired At"] == "2025-11-05"
+        assert by_title["Dune"]["Purchase Price"] == "'@$18.50"
+
+        assert by_title["Piranesi"]["Shelf Location"] == "Living Room · Top"
+        assert by_title["Piranesi"]["Acquisition Source"] == "Gift"
+        assert by_title["Piranesi"]["Acquired At"] == "2026-02"
+        assert by_title["Piranesi"]["Purchase Price"] == "12 EUR"
+
+        assert by_title["Paused Volume"]["Shelf Location"] == "'-Basement Box"
+        assert by_title["Paused Volume"]["Acquisition Source"] == "Used Shop"
+        assert by_title["Paused Volume"]["Acquired At"] == "2024"
+        assert by_title["Paused Volume"]["Purchase Price"] == "$5"
+
+        json_res = client.get("/api/export/library?format=json", headers=headers)
+        assert json_res.status_code == 200
+        payload = json_res.json()
+        reads_by_title = {item["title"]: item for item in payload["reads"]}
+        assert reads_by_title["Dune"]["shelf_location"] == "=Case 1.Shelf 2"
+        assert reads_by_title["Dune"]["acquisition_source"] == "+Powell's Books"
+        assert reads_by_title["Dune"]["acquired_at"] == "2025-11-05"
+        assert reads_by_title["Dune"]["purchase_price"] == "@$18.50"
+
+        shortlist_by_title = {item["title"]: item for item in payload["shortlist"]}
+        assert shortlist_by_title["Piranesi"]["shelf_location"] == "Living Room · Top"
+        assert shortlist_by_title["Piranesi"]["acquisition_source"] == "Gift"
+        assert shortlist_by_title["Piranesi"]["acquired_at"] == "2026-02"
+        assert shortlist_by_title["Piranesi"]["purchase_price"] == "12 EUR"
+
+        decisions_by_title = {item["title"]: item for item in payload["decisions"]}
+        assert decisions_by_title["Paused Volume"]["shelf_location"] == "-Basement Box"
+        assert decisions_by_title["Paused Volume"]["acquisition_source"] == "Used Shop"
+        assert decisions_by_title["Paused Volume"]["acquired_at"] == "2024"
+        assert decisions_by_title["Paused Volume"]["purchase_price"] == "$5"
+

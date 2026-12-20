@@ -41,6 +41,16 @@ from .book_format import (
     parse_csv_book_format,
     parse_csv_owned_flag,
 )
+from .shelf_acquisition import (
+    normalize_acquired_at,
+    normalize_acquisition_source,
+    normalize_purchase_price,
+    normalize_shelf_location,
+    parse_csv_acquired_at,
+    parse_csv_acquisition_source,
+    parse_csv_purchase_price,
+    parse_csv_shelf_location,
+)
 from .catalog_guards import (
     catalog_derivative_subjects_conflict,
     catalog_language_allowed,
@@ -2945,6 +2955,26 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
         existing["book_format"] = incoming_format
     else:
         existing["book_format"] = existing_format
+    for field_name, normalizer in (
+        ("shelf_location", normalize_shelf_location),
+        ("acquisition_source", normalize_acquisition_source),
+        ("acquired_at", normalize_acquired_at),
+        ("purchase_price", normalize_purchase_price),
+    ):
+        incoming_val = normalizer(incoming.get(field_name))
+        existing_val = normalizer(existing.get(field_name))
+        if incoming_val is not None and (
+            existing_val is None
+            or (
+                existing_day is not None
+                and incoming_day is not None
+                and incoming_day >= existing_day
+            )
+            or (incoming_day is not None and existing_day is None)
+        ):
+            existing[field_name] = incoming_val
+        else:
+            existing[field_name] = existing_val
 
     existing_completions = list(existing.get("completions") or ())
     incoming_completions = list(incoming.get("completions") or ())
@@ -3982,6 +4012,10 @@ def _parse_csv_import(
                 continue
             owned = parse_csv_owned_flag(row_map)
             book_format = parse_csv_book_format(row_map)
+            shelf_location = parse_csv_shelf_location(row_map)
+            acquisition_source = parse_csv_acquisition_source(row_map)
+            acquired_at = parse_csv_acquired_at(row_map)
+            purchase_price = parse_csv_purchase_price(row_map)
             if shelf in GOODREADS_SHELF_NAMES:
                 shelf_rows.append(
                     (
@@ -4095,6 +4129,10 @@ def _parse_csv_import(
                 "tags": tags,
                 "owned": owned,
                 "book_format": book_format,
+                "shelf_location": shelf_location,
+                "acquisition_source": acquisition_source,
+                "acquired_at": acquired_at,
+                "purchase_price": purchase_price,
                 "completions": _build_row_completions(
                     row_read_dates,
                     read_at=read_at,
@@ -4183,6 +4221,26 @@ def preview_csv(content: bytes) -> dict[str, Any]:
             **(
                 {"book_format": entry["book_format"]}
                 if entry.get("book_format")
+                else {}
+            ),
+            **(
+                {"shelf_location": entry["shelf_location"]}
+                if entry.get("shelf_location")
+                else {}
+            ),
+            **(
+                {"acquisition_source": entry["acquisition_source"]}
+                if entry.get("acquisition_source")
+                else {}
+            ),
+            **(
+                {"acquired_at": entry["acquired_at"]}
+                if entry.get("acquired_at")
+                else {}
+            ),
+            **(
+                {"purchase_price": entry["purchase_price"]}
+                if entry.get("purchase_price")
                 else {}
             ),
         }
@@ -4916,7 +4974,8 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     shortlisted = [
         dict(row)
         for row in con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,{quality_projection} "
+            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,"
+            f"c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,{quality_projection} "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.status IN ('saved','imported') "
@@ -4931,6 +4990,10 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     owned_by_read_id: dict[int, int] = {}
     format_by_read_id: dict[int, str] = {}
     content_warnings_by_read_id: dict[int, list[str]] = {}
+    shelf_location_by_read_id: dict[int, str] = {}
+    acquisition_source_by_read_id: dict[int, str] = {}
+    acquired_at_by_read_id: dict[int, str] = {}
+    purchase_price_by_read_id: dict[int, str] = {}
     for candidate in shortlisted:
         matched_rows = read_index.matching_rows(candidate)
         if not matched_rows:
@@ -4942,11 +5005,25 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
         candidate_content_warnings = normalize_content_warnings_note(
             candidate.get("content_warnings")
         )
+        candidate_shelf_location = normalize_shelf_location(
+            candidate.get("shelf_location")
+        )
+        candidate_acquisition_source = normalize_acquisition_source(
+            candidate.get("acquisition_source")
+        )
+        candidate_acquired_at = normalize_acquired_at(candidate.get("acquired_at"))
+        candidate_purchase_price = normalize_purchase_price(
+            candidate.get("purchase_price")
+        )
         if (
             not candidate_tags
             and not candidate_owned
             and candidate_format is None
             and candidate_content_warnings is None
+            and candidate_shelf_location is None
+            and candidate_acquisition_source is None
+            and candidate_acquired_at is None
+            and candidate_purchase_price is None
         ):
             continue
         target_read_ids: list[int] = []
@@ -4973,6 +5050,26 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                 content_warnings_by_read_id.setdefault(read_id, []).append(
                     candidate_content_warnings
                 )
+            if (
+                candidate_shelf_location is not None
+                and read_id not in shelf_location_by_read_id
+            ):
+                shelf_location_by_read_id[read_id] = candidate_shelf_location
+            if (
+                candidate_acquisition_source is not None
+                and read_id not in acquisition_source_by_read_id
+            ):
+                acquisition_source_by_read_id[read_id] = candidate_acquisition_source
+            if (
+                candidate_acquired_at is not None
+                and read_id not in acquired_at_by_read_id
+            ):
+                acquired_at_by_read_id[read_id] = candidate_acquired_at
+            if (
+                candidate_purchase_price is not None
+                and read_id not in purchase_price_by_read_id
+            ):
+                purchase_price_by_read_id[read_id] = candidate_purchase_price
     for start in range(0, len(matched_ids), 400):
         chunk = matched_ids[start : start + 400]
         placeholders = ",".join("?" for _ in chunk)
@@ -4987,18 +5084,33 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                 *owned_by_read_id.keys(),
                 *format_by_read_id.keys(),
                 *content_warnings_by_read_id.keys(),
+                *shelf_location_by_read_id.keys(),
+                *acquisition_source_by_read_id.keys(),
+                *acquired_at_by_read_id.keys(),
+                *purchase_price_by_read_id.keys(),
             )
         )
     )
     if metadata_read_ids:
         existing_meta_by_read_id: dict[
-            int, tuple[list[str], int, str | None, str | None]
+            int,
+            tuple[
+                list[str],
+                int,
+                str | None,
+                str | None,
+                str | None,
+                str | None,
+                str | None,
+                str | None,
+            ],
         ] = {}
         for start in range(0, len(metadata_read_ids), 400):
             chunk = metadata_read_ids[start : start + 400]
             placeholders = ",".join("?" for _ in chunk)
             for read_row in con.execute(
-                f"SELECT id,tags,owned,book_format,content_warnings FROM reads WHERE id IN ({placeholders})",
+                f"SELECT id,tags,owned,book_format,content_warnings,shelf_location,acquisition_source,acquired_at,purchase_price "
+                f"FROM reads WHERE id IN ({placeholders})",
                 chunk,
             ).fetchall():
                 existing_meta_by_read_id[int(read_row["id"])] = (
@@ -5006,6 +5118,10 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                     int(bool(read_row["owned"])),
                     normalize_book_format(read_row["book_format"]),
                     normalize_content_warnings_note(read_row["content_warnings"]),
+                    normalize_shelf_location(read_row["shelf_location"]),
+                    normalize_acquisition_source(read_row["acquisition_source"]),
+                    normalize_acquired_at(read_row["acquired_at"]),
+                    normalize_purchase_price(read_row["purchase_price"]),
                 )
         for read_id in metadata_read_ids:
             if read_id not in existing_meta_by_read_id:
@@ -5015,6 +5131,10 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                 existing_owned,
                 existing_format,
                 existing_content_warnings,
+                existing_shelf_location,
+                existing_acquisition_source,
+                existing_acquired_at,
+                existing_purchase_price,
             ) = existing_meta_by_read_id[read_id]
             incoming_tags = tags_by_read_id.get(read_id, [])
             merged_tags = normalize_personal_tags([*existing_tags, *incoming_tags])
@@ -5025,19 +5145,41 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                 existing_content_warnings,
                 *incoming_content_warnings,
             )
+            merged_shelf_location = (
+                existing_shelf_location or shelf_location_by_read_id.get(read_id)
+            )
+            merged_acquisition_source = (
+                existing_acquisition_source
+                or acquisition_source_by_read_id.get(read_id)
+            )
+            merged_acquired_at = existing_acquired_at or acquired_at_by_read_id.get(
+                read_id
+            )
+            merged_purchase_price = (
+                existing_purchase_price or purchase_price_by_read_id.get(read_id)
+            )
             if (
                 merged_tags != existing_tags
                 or merged_owned != existing_owned
                 or merged_format != existing_format
                 or merged_content_warnings != existing_content_warnings
+                or merged_shelf_location != existing_shelf_location
+                or merged_acquisition_source != existing_acquisition_source
+                or merged_acquired_at != existing_acquired_at
+                or merged_purchase_price != existing_purchase_price
             ):
                 con.execute(
-                    "UPDATE reads SET tags=?, owned=?, book_format=?, content_warnings=? WHERE id=?",
+                    "UPDATE reads SET tags=?, owned=?, book_format=?, content_warnings=?, "
+                    "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=? WHERE id=?",
                     (
                         json.dumps(merged_tags, ensure_ascii=False),
                         merged_owned,
                         merged_format,
                         merged_content_warnings,
+                        merged_shelf_location,
+                        merged_acquisition_source,
+                        merged_acquired_at,
+                        merged_purchase_price,
                         read_id,
                     ),
                 )
@@ -5164,7 +5306,34 @@ class ExistingReadReconciler:
             raw_completions: Sequence[Mapping[str, Any]] | None = None
             raw_owned: object = 0
             raw_book_format: object = None
-            if len(raw_row) == 15:
+            raw_shelf_location: object = None
+            raw_acquisition_source: object = None
+            raw_acquired_at: object = None
+            raw_purchase_price: object = None
+            if len(raw_row) == 19:
+                (
+                    title,
+                    author,
+                    additional_authors,
+                    raw_rating,
+                    raw_read_at,
+                    raw_isbn,
+                    source,
+                    raw_allow_isbn_update,
+                    raw_openlibrary_work_id,
+                    raw_review,
+                    raw_page_count,
+                    raw_tags,
+                    raw_completions,
+                    raw_owned,
+                    raw_book_format,
+                    raw_shelf_location,
+                    raw_acquisition_source,
+                    raw_acquired_at,
+                    raw_purchase_price,
+                ) = raw_row
+                allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
+            elif len(raw_row) == 15:
                 (
                     title,
                     author,
@@ -5182,7 +5351,7 @@ class ExistingReadReconciler:
                     raw_owned,
                     raw_book_format,
                 ) = raw_row
-                allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
+                allow_isbn_update = bool(raw_allow_isbn_update)
             elif len(raw_row) == 13:
                 (
                     title,
@@ -5312,6 +5481,12 @@ class ExistingReadReconciler:
             incoming_tags_json = json.dumps(incoming_tags, ensure_ascii=False)
             incoming_owned = int(bool(raw_owned))
             incoming_book_format = normalize_book_format(raw_book_format)
+            incoming_shelf_location = normalize_shelf_location(raw_shelf_location)
+            incoming_acquisition_source = normalize_acquisition_source(
+                raw_acquisition_source
+            )
+            incoming_acquired_at = normalize_acquired_at(raw_acquired_at)
+            incoming_purchase_price = normalize_purchase_price(raw_purchase_price)
             incoming = {
                 "title": title,
                 "author": author,
@@ -5326,6 +5501,10 @@ class ExistingReadReconciler:
                 "tags": incoming_tags_json,
                 "owned": incoming_owned,
                 "book_format": incoming_book_format,
+                "shelf_location": incoming_shelf_location,
+                "acquisition_source": incoming_acquisition_source,
+                "acquired_at": incoming_acquired_at,
+                "purchase_price": incoming_purchase_price,
             }
             shelf_delete_keys.append((str(title), str(author)))
             self._touched_items.append(incoming)
@@ -5337,9 +5516,10 @@ class ExistingReadReconciler:
                 cursor = self.con.execute(
                     "INSERT INTO reads("
                     "title,author,additional_authors,rating,read_at,isbn,source,"
-                    "openlibrary_work_id,openlibrary_lookup_attempted_at,review,page_count,tags,owned,book_format"
+                    "openlibrary_work_id,openlibrary_lookup_attempted_at,review,page_count,tags,owned,book_format,"
+                    "shelf_location,acquisition_source,acquired_at,purchase_price"
                     ") VALUES(?,?,?,?,?,?,?,?,"
-                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?)",
+                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?)",
                     (
                         title,
                         author,
@@ -5355,6 +5535,10 @@ class ExistingReadReconciler:
                         incoming_tags_json,
                         incoming_owned,
                         incoming_book_format,
+                        incoming_shelf_location,
+                        incoming_acquisition_source,
+                        incoming_acquired_at,
+                        incoming_purchase_price,
                     ),
                 )
                 inserted_read_id = int(cursor.lastrowid)
@@ -5405,6 +5589,10 @@ class ExistingReadReconciler:
                     "tags": incoming_tags_json,
                     "owned": incoming_owned,
                     "book_format": incoming_book_format,
+                    "shelf_location": incoming_shelf_location,
+                    "acquisition_source": incoming_acquisition_source,
+                    "acquired_at": incoming_acquired_at,
+                    "purchase_price": incoming_purchase_price,
                 }
                 projected = self._project_row(inserted)
                 idx = self._matcher.add(projected)
@@ -5542,9 +5730,38 @@ class ExistingReadReconciler:
             else:
                 target_book_format = incoming_book_format
 
+            def _resolve_optional_meta(
+                existing_val: str | None, incoming_val: str | None
+            ) -> str | None:
+                if incoming_val is None:
+                    return existing_val
+                if existing_val is None:
+                    return incoming_val
+                if older_than_prior_batch or older_dated_variant:
+                    return existing_val
+                return incoming_val
+
+            target_shelf_location = _resolve_optional_meta(
+                normalize_shelf_location(matched.get("shelf_location")),
+                incoming_shelf_location,
+            )
+            target_acquisition_source = _resolve_optional_meta(
+                normalize_acquisition_source(matched.get("acquisition_source")),
+                incoming_acquisition_source,
+            )
+            target_acquired_at = _resolve_optional_meta(
+                normalize_acquired_at(matched.get("acquired_at")),
+                incoming_acquired_at,
+            )
+            target_purchase_price = _resolve_optional_meta(
+                normalize_purchase_price(matched.get("purchase_price")),
+                incoming_purchase_price,
+            )
+
             self.con.execute(
                 "UPDATE reads SET additional_authors=?,rating=?,read_at=?,"
-                "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=?,review=?,page_count=?,tags=?,owned=?,book_format=? "
+                "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=?,review=?,page_count=?,tags=?,owned=?,book_format=?,"
+                "shelf_location=?,acquisition_source=?,acquired_at=?,purchase_price=? "
                 "WHERE id=?",
                 (
                     target_additional,
@@ -5558,6 +5775,10 @@ class ExistingReadReconciler:
                     target_tags_json,
                     target_owned,
                     target_book_format,
+                    target_shelf_location,
+                    target_acquisition_source,
+                    target_acquired_at,
+                    target_purchase_price,
                     read_id,
                 ),
             )
@@ -5616,6 +5837,10 @@ class ExistingReadReconciler:
                 tags=target_tags_json,
                 owned=target_owned,
                 book_format=target_book_format,
+                shelf_location=target_shelf_location,
+                acquisition_source=target_acquisition_source,
+                acquired_at=target_acquired_at,
+                purchase_price=target_purchase_price,
             )
             projected = self._project_row(updated)
             self.items[match_idx] = projected
@@ -7679,7 +7904,52 @@ def _upsert_imported_reads(
 
     normalized_rows: list[tuple] = []
     for raw_item in read_rows:
-        if len(raw_item) == 15:
+        if len(raw_item) == 19:
+            (
+                title,
+                author,
+                additional_authors,
+                rating,
+                read_at,
+                isbn,
+                source,
+                allow_isbn_update,
+                openlibrary_work_id,
+                review,
+                page_count,
+                tags,
+                completions,
+                owned,
+                book_format,
+                shelf_location,
+                acquisition_source,
+                acquired_at,
+                purchase_price,
+            ) = raw_item
+            normalized_rows.append(
+                (
+                    title,
+                    author,
+                    additional_authors or "",
+                    rating,
+                    read_at or None,
+                    isbn or None,
+                    source,
+                    bool(allow_isbn_update),
+                    book_openlibrary_work_id({"openlibrary_work_id": openlibrary_work_id}),
+                    normalize_read_review(review, truncate=True),
+                    parse_page_count(page_count),
+                    parse_stored_personal_tags(tags),
+                    tuple(completions or ()),
+                    int(bool(owned)),
+                    normalize_book_format(book_format),
+                    normalize_shelf_location(shelf_location),
+                    normalize_acquisition_source(acquisition_source),
+                    normalize_acquired_at(acquired_at),
+                    normalize_purchase_price(purchase_price),
+                )
+            )
+        elif len(raw_item) == 15:
             (
                 title,
                 author,
@@ -8164,6 +8434,10 @@ def _persist_imported_history(
                         tuple(entry.get("completions") or ()),
                         int(bool(entry.get("owned"))),
                         normalize_book_format(entry.get("book_format")),
+                        normalize_shelf_location(entry.get("shelf_location")),
+                        normalize_acquisition_source(entry.get("acquisition_source")),
+                        normalize_acquired_at(entry.get("acquired_at")),
+                        normalize_purchase_price(entry.get("purchase_price")),
                     )
                     for entry in parsed_read_entries
                 ],
