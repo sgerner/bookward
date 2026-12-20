@@ -74,6 +74,10 @@
     type BookFormatFilter,
   } from "#lib/book-format.js";
   import {
+    MAX_CONTRIBUTOR_CREDIT_LENGTH,
+    normalizeContributorCredit,
+  } from "#lib/reading-history-metadata.js";
+  import {
     normalizeBookLoan,
     type BookLoan,
     type BookLoanInput,
@@ -1557,6 +1561,8 @@
   let bookShortlistPositionOverrides = $state<Record<number, number | null>>({});
   let bookOwnedOverrides = $state<Record<number, boolean>>({});
   let bookFormatOverrides = $state<Record<number, BookFormat | null>>({});
+  let bookNarratorOverrides = $state<Record<number, string | null>>({});
+  let bookTranslatorOverrides = $state<Record<number, string | null>>({});
   let bookShelfAcquisitionOverrides = $state<
     Record<number, Partial<ShelfAcquisitionMetadata>>
   >({});
@@ -2308,7 +2314,7 @@
       matchesSeriesMode &&
       matchesAuthorFamiliarity &&
       (!query ||
-        `${book.title} ${book.author} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
+        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
@@ -2339,6 +2345,14 @@
     const ownedOverride = bookOwnedOverrides[book.id];
     const formatOverride =
       book.id in bookFormatOverrides ? bookFormatOverrides[book.id] : undefined;
+    const narratorOverride =
+      book.id in bookNarratorOverrides
+        ? bookNarratorOverrides[book.id]
+        : undefined;
+    const translatorOverride =
+      book.id in bookTranslatorOverrides
+        ? bookTranslatorOverrides[book.id]
+        : undefined;
     const shelfAcquisitionOverride =
       book.id in bookShelfAcquisitionOverrides
         ? bookShelfAcquisitionOverrides[book.id]
@@ -2359,6 +2373,8 @@
       shortlistPosOverride === undefined &&
       ownedOverride === undefined &&
       formatOverride === undefined &&
+      narratorOverride === undefined &&
+      translatorOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
@@ -2376,6 +2392,12 @@
             ...(ownedOverride !== undefined ? { owned: ownedOverride } : {}),
             ...(formatOverride !== undefined
               ? { book_format: formatOverride }
+              : {}),
+            ...(narratorOverride !== undefined
+              ? { narrator: narratorOverride }
+              : {}),
+            ...(translatorOverride !== undefined
+              ? { translator: translatorOverride }
               : {}),
             ...(shelfAcquisitionOverride !== undefined
               ? shelfAcquisitionOverride
@@ -2407,6 +2429,14 @@
     const ownedOverride = bookOwnedOverrides[book.id];
     const formatOverride =
       book.id in bookFormatOverrides ? bookFormatOverrides[book.id] : undefined;
+    const narratorOverride =
+      book.id in bookNarratorOverrides
+        ? bookNarratorOverrides[book.id]
+        : undefined;
+    const translatorOverride =
+      book.id in bookTranslatorOverrides
+        ? bookTranslatorOverrides[book.id]
+        : undefined;
     const shelfAcquisitionOverride =
       book.id in bookShelfAcquisitionOverrides
         ? bookShelfAcquisitionOverrides[book.id]
@@ -2427,6 +2457,8 @@
       shortlistPosOverride === undefined &&
       ownedOverride === undefined &&
       formatOverride === undefined &&
+      narratorOverride === undefined &&
+      translatorOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
@@ -2444,6 +2476,12 @@
             ...(ownedOverride !== undefined ? { owned: ownedOverride } : {}),
             ...(formatOverride !== undefined
               ? { book_format: formatOverride }
+              : {}),
+            ...(narratorOverride !== undefined
+              ? { narrator: narratorOverride }
+              : {}),
+            ...(translatorOverride !== undefined
+              ? { translator: translatorOverride }
               : {}),
             ...(shelfAcquisitionOverride !== undefined
               ? shelfAcquisitionOverride
@@ -2523,6 +2561,8 @@
     bookMetadataEpoch += 1;
     bookOwnedOverrides = {};
     bookFormatOverrides = {};
+    bookNarratorOverrides = {};
+    bookTranslatorOverrides = {};
     bookShelfAcquisitionOverrides = {};
     bookDnfOverrides = {};
     openDnfSelectorBookId = null;
@@ -3902,6 +3942,8 @@
     patch: {
       owned?: boolean;
       book_format?: BookFormat | null;
+      narrator?: string | null;
+      translator?: string | null;
       shelf_location?: string | null;
       acquisition_source?: string | null;
       acquired_at?: string | null;
@@ -3918,6 +3960,10 @@
     const prevOwnedOverride = bookOwnedOverrides[book.id];
     const hadFormatOverride = book.id in bookFormatOverrides;
     const prevFormatOverride = bookFormatOverrides[book.id];
+    const hadNarratorOverride = book.id in bookNarratorOverrides;
+    const prevNarratorOverride = bookNarratorOverrides[book.id];
+    const hadTranslatorOverride = book.id in bookTranslatorOverrides;
+    const prevTranslatorOverride = bookTranslatorOverrides[book.id];
     const hadShelfAcquisitionOverride = book.id in bookShelfAcquisitionOverrides;
     const prevShelfAcquisitionOverride = bookShelfAcquisitionOverrides[book.id];
     const hasShelfAcquisitionPatch =
@@ -3941,6 +3987,18 @@
       bookFormatOverrides = {
         ...bookFormatOverrides,
         [book.id]: patch.book_format,
+      };
+    }
+    if (patch.narrator !== undefined) {
+      bookNarratorOverrides = {
+        ...bookNarratorOverrides,
+        [book.id]: patch.narrator,
+      };
+    }
+    if (patch.translator !== undefined) {
+      bookTranslatorOverrides = {
+        ...bookTranslatorOverrides,
+        [book.id]: patch.translator,
       };
     }
     if (hasShelfAcquisitionPatch) {
@@ -3976,6 +4034,8 @@
       const payload = (await response.json().catch(() => ({}))) as {
         owned?: boolean;
         book_format?: BookFormat | null;
+        narrator?: string | null;
+        translator?: string | null;
         shelf_location?: string | null;
         acquisition_source?: string | null;
         acquired_at?: string | null;
@@ -4002,6 +4062,18 @@
         bookFormatOverrides = {
           ...bookFormatOverrides,
           [book.id]: normalizeBookFormat(payload.book_format),
+        };
+      }
+      if ("narrator" in payload) {
+        bookNarratorOverrides = {
+          ...bookNarratorOverrides,
+          [book.id]: normalizeContributorCredit(payload.narrator),
+        };
+      }
+      if ("translator" in payload) {
+        bookTranslatorOverrides = {
+          ...bookTranslatorOverrides,
+          [book.id]: normalizeContributorCredit(payload.translator),
         };
       }
       if (
@@ -4048,6 +4120,18 @@
         if (hadFormatOverride) rolledBack[book.id] = prevFormatOverride;
         else delete rolledBack[book.id];
         bookFormatOverrides = rolledBack;
+      }
+      if (patch.narrator !== undefined) {
+        const rolledBack = { ...bookNarratorOverrides };
+        if (hadNarratorOverride) rolledBack[book.id] = prevNarratorOverride;
+        else delete rolledBack[book.id];
+        bookNarratorOverrides = rolledBack;
+      }
+      if (patch.translator !== undefined) {
+        const rolledBack = { ...bookTranslatorOverrides };
+        if (hadTranslatorOverride) rolledBack[book.id] = prevTranslatorOverride;
+        else delete rolledBack[book.id];
+        bookTranslatorOverrides = rolledBack;
       }
       if (hasShelfAcquisitionPatch) {
         const rolledBack = { ...bookShelfAcquisitionOverrides };
@@ -14659,6 +14743,28 @@
                       {/if}
                     </div>
                   {/if}
+                  {#if book.narrator || book.translator}
+                    <div class="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-600-400" data-book-contributor-credits={book.id}>
+                      {#if book.narrator}
+                        <button
+                          type="button"
+                          data-narrator-search
+                          class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-sm text-left transition-colors hover:text-primary-600-400"
+                          aria-label={`Search books narrated by ${book.narrator}`}
+                          onclick={() => setSearchForView(view, book.narrator ?? "")}
+                        >Narrated by {book.narrator}</button>
+                      {/if}
+                      {#if book.translator}
+                        <button
+                          type="button"
+                          data-translator-search
+                          class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-sm text-left transition-colors hover:text-primary-600-400"
+                          aria-label={`Search books translated by ${book.translator}`}
+                          onclick={() => setSearchForView(view, book.translator ?? "")}
+                        >Translated by {book.translator}</button>
+                      {/if}
+                    </div>
+                  {/if}
                 </div>
                 {#if (view === "discover" || view === "saved")}
                   {@const matchedWarnings = getBookMatchedContentWarnings(book)}
@@ -14940,6 +15046,54 @@
                       pending={bookMetaPending}
                       onSave={(input: ShelfAcquisitionMetadata) =>
                         updateBookOwnedAndFormat(book, input)}
+                    />
+                  </div>
+                  <div class="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2" data-book-contributor-controls={book.id}>
+                    <input
+                      type="text"
+                      data-book-narrator-input={book.id}
+                      aria-label={`Narrator for ${book.title}`}
+                      placeholder="Narrator…"
+                      maxlength={MAX_CONTRIBUTOR_CREDIT_LENGTH}
+                      disabled={bookMetaPending}
+                      value={book.narrator ?? ""}
+                      onchange={(event) => {
+                        const nextVal = normalizeContributorCredit(
+                          (event.currentTarget as HTMLInputElement).value,
+                        );
+                        if (nextVal === normalizeContributorCredit(book.narrator)) return;
+                        void updateBookOwnedAndFormat(book, { narrator: nextVal });
+                      }}
+                      onkeydown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          (event.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                      class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                    />
+                    <input
+                      type="text"
+                      data-book-translator-input={book.id}
+                      aria-label={`Translator for ${book.title}`}
+                      placeholder="Translator…"
+                      maxlength={MAX_CONTRIBUTOR_CREDIT_LENGTH}
+                      disabled={bookMetaPending}
+                      value={book.translator ?? ""}
+                      onchange={(event) => {
+                        const nextVal = normalizeContributorCredit(
+                          (event.currentTarget as HTMLInputElement).value,
+                        );
+                        if (nextVal === normalizeContributorCredit(book.translator)) return;
+                        void updateBookOwnedAndFormat(book, { translator: nextVal });
+                      }}
+                      onkeydown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          (event.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                      class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
                     />
                   </div>
                   {#if bookMetaError}

@@ -1160,3 +1160,262 @@ def test_export_library_includes_shelf_location_and_acquisition_metadata_with_fo
         assert decisions_by_title["Paused Volume"]["acquired_at"] == "2024"
         assert decisions_by_title["Paused Volume"]["purchase_price"] == "$5"
 
+
+def test_library_export_includes_narrator_and_translator_with_csv_neutralization(
+    database,
+):
+    headers = authenticated_headers()
+    with connect() as con:
+        con.execute(
+            "INSERT INTO reads "
+            "(title, author, narrator, translator, rating, source) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "The Three-Body Problem",
+                "Cixin Liu",
+                "=CMD('calc')",
+                "+Ken Liu",
+                5,
+                "storygraph_csv",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, narrator, translator, status, normalized_key) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "Solaris",
+                "Stanisław Lem",
+                "-Simon Vance",
+                "@Joanna Kilmartin",
+                "saved",
+                "solaris::stanislaw lem",
+            ),
+        )
+
+    with TestClient(app) as client:
+        csv_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert csv_res.status_code == 200
+        rows = list(csv.DictReader(io.StringIO(csv_res.text)))
+        assert "Narrator" in LIBRARY_CSV_HEADERS
+        assert "Translator" in LIBRARY_CSV_HEADERS
+        by_title = {row["Title"]: row for row in rows}
+        assert by_title["The Three-Body Problem"]["Narrator"] == "'=CMD('calc')"
+        assert by_title["The Three-Body Problem"]["Translator"] == "'+Ken Liu"
+        assert by_title["Solaris"]["Narrator"] == "'-Simon Vance"
+        assert by_title["Solaris"]["Translator"] == "'@Joanna Kilmartin"
+
+        json_res = client.get("/api/export/library?format=json", headers=headers)
+        assert json_res.status_code == 200
+        body = json_res.json()
+        assert body["reads"][0]["narrator"] == "=CMD('calc')"
+        assert body["reads"][0]["translator"] == "+Ken Liu"
+        assert body["shortlist"][0]["narrator"] == "-Simon Vance"
+        assert body["shortlist"][0]["translator"] == "@Joanna Kilmartin"
+
+
+def test_combined_contributor_and_shelf_acquisition_round_trip(
+    database, tmp_path, monkeypatch
+) -> None:
+    """Exercise API partial updates, JSON/CSV export, and CSV re-import with both metadata sets."""
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize
+    from afterword_engine.ingestion import import_csv
+
+    headers = authenticated_headers()
+    with transaction() as con:
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads "
+                "(title, author, narrator, translator, rating, read_at, source, owned, book_format, "
+                "shelf_location, acquisition_source, acquired_at, purchase_price, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "The Three-Body Problem",
+                    "Cixin Liu",
+                    "Luke Daniels",
+                    "Ken Liu",
+                    5.0,
+                    "2026-01-15",
+                    "manual",
+                    1,
+                    "print",
+                    "Study · Shelf 2",
+                    "Powell's Books",
+                    "2025-11-05",
+                    "$18.50",
+                    "2026-01-15 10:00:00",
+                ),
+            ).lastrowid
+        )
+        source_id = int(con.execute("SELECT id FROM sources LIMIT 1").fetchone()["id"])
+        cand_id = int(
+            con.execute(
+                "INSERT INTO candidates "
+                "(title, author, narrator, translator, description, source_url, source_id, "
+                "status, owned, book_format, shelf_location, acquisition_source, acquired_at, "
+                "purchase_price, normalized_key, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "Solaris",
+                    "Stanisław Lem",
+                    "Simon Vance",
+                    "Joanna Kilmartin",
+                    "Ocean planet",
+                    "https://example.test/solaris",
+                    source_id,
+                    "saved",
+                    1,
+                    "audiobook",
+                    "Living Room · Top",
+                    "Bookshop.org",
+                    "2026-02",
+                    "€14.99",
+                    "solaris::stanislaw lem",
+                    "2026-02-01 12:00:00",
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status, metadata_confidence) "
+            "VALUES(?, 'accepted', 0.9)",
+            (cand_id,),
+        )
+
+    with TestClient(app) as client:
+        # Partial update of shelf/acquisition preserves narrator & translator on reads.
+        rh_shelf = client.put(
+            f"/api/reading-history/{read_id}",
+            json={"shelf_location": "Office · Shelf 1", "purchase_price": "$19.00"},
+            headers=headers,
+        )
+        assert rh_shelf.status_code == 200
+        rh_shelf_body = rh_shelf.json()
+        assert rh_shelf_body["narrator"] == "Luke Daniels"
+        assert rh_shelf_body["translator"] == "Ken Liu"
+        assert rh_shelf_body["shelf_location"] == "Office · Shelf 1"
+        assert rh_shelf_body["acquisition_source"] == "Powell's Books"
+        assert rh_shelf_body["acquired_at"] == "2025-11-05"
+        assert rh_shelf_body["purchase_price"] == "$19.00"
+        assert rh_shelf_body["job_id"] is None
+
+        # Partial update of narrator preserves shelf/acquisition on reads.
+        rh_contrib = client.put(
+            f"/api/reading-history/{read_id}",
+            json={"narrator": "Rosalind Chao"},
+            headers=headers,
+        )
+        assert rh_contrib.status_code == 200
+        rh_contrib_body = rh_contrib.json()
+        assert rh_contrib_body["narrator"] == "Rosalind Chao"
+        assert rh_contrib_body["translator"] == "Ken Liu"
+        assert rh_contrib_body["shelf_location"] == "Office · Shelf 1"
+        assert rh_contrib_body["acquisition_source"] == "Powell's Books"
+        assert rh_contrib_body["acquired_at"] == "2025-11-05"
+        assert rh_contrib_body["purchase_price"] == "$19.00"
+
+        # Partial update of shelf/acquisition preserves narrator & translator on candidates.
+        cand_shelf = client.put(
+            f"/api/recommendations/{cand_id}/metadata",
+            json={"acquisition_source": "Independent Bookshop"},
+            headers=headers,
+        )
+        assert cand_shelf.status_code == 200
+        cand_shelf_body = cand_shelf.json()
+        assert cand_shelf_body["narrator"] == "Simon Vance"
+        assert cand_shelf_body["translator"] == "Joanna Kilmartin"
+        assert cand_shelf_body["shelf_location"] == "Living Room · Top"
+        assert cand_shelf_body["acquisition_source"] == "Independent Bookshop"
+        assert cand_shelf_body["acquired_at"] == "2026-02"
+        assert cand_shelf_body["purchase_price"] == "€14.99"
+        assert cand_shelf_body["job_id"] is None
+
+        # Partial update of translator preserves shelf/acquisition on candidates.
+        cand_contrib = client.put(
+            f"/api/recommendations/{cand_id}/metadata",
+            json={"translator": "Bill Johnston"},
+            headers=headers,
+        )
+        assert cand_contrib.status_code == 200
+        cand_contrib_body = cand_contrib.json()
+        assert cand_contrib_body["narrator"] == "Simon Vance"
+        assert cand_contrib_body["translator"] == "Bill Johnston"
+        assert cand_contrib_body["shelf_location"] == "Living Room · Top"
+        assert cand_contrib_body["acquisition_source"] == "Independent Bookshop"
+        assert cand_contrib_body["acquired_at"] == "2026-02"
+        assert cand_contrib_body["purchase_price"] == "€14.99"
+
+        # Export JSON and CSV and verify both metadata sets are present across reads and shortlist.
+        json_res = client.get("/api/export/library?format=json", headers=headers)
+        assert json_res.status_code == 200
+        exported_json = json_res.json()
+        read_json = next(
+            item
+            for item in exported_json["reads"]
+            if item["title"] == "The Three-Body Problem"
+        )
+        assert read_json["narrator"] == "Rosalind Chao"
+        assert read_json["translator"] == "Ken Liu"
+        assert read_json["shelf_location"] == "Office · Shelf 1"
+        assert read_json["acquisition_source"] == "Powell's Books"
+        assert read_json["acquired_at"] == "2025-11-05"
+        assert read_json["purchase_price"] == "$19.00"
+
+        cand_json = next(
+            item for item in exported_json["shortlist"] if item["title"] == "Solaris"
+        )
+        assert cand_json["narrator"] == "Simon Vance"
+        assert cand_json["translator"] == "Bill Johnston"
+        assert cand_json["shelf_location"] == "Living Room · Top"
+        assert cand_json["acquisition_source"] == "Independent Bookshop"
+        assert cand_json["acquired_at"] == "2026-02"
+        assert cand_json["purchase_price"] == "€14.99"
+
+        csv_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert csv_res.status_code == 200
+        csv_bytes = csv_res.content
+        by_title = {
+            row["Title"]: row for row in csv.DictReader(io.StringIO(csv_res.text))
+        }
+        assert by_title["The Three-Body Problem"]["Narrator"] == "Rosalind Chao"
+        assert by_title["The Three-Body Problem"]["Translator"] == "Ken Liu"
+        assert by_title["The Three-Body Problem"]["Shelf Location"] == "Office · Shelf 1"
+        assert (
+            by_title["The Three-Body Problem"]["Acquisition Source"] == "Powell's Books"
+        )
+        assert by_title["The Three-Body Problem"]["Acquired At"] == "2025-11-05"
+        assert by_title["The Three-Body Problem"]["Purchase Price"] == "$19.00"
+
+        assert by_title["Solaris"]["Narrator"] == "Simon Vance"
+        assert by_title["Solaris"]["Translator"] == "Bill Johnston"
+        assert by_title["Solaris"]["Shelf Location"] == "Living Room · Top"
+        assert by_title["Solaris"]["Acquisition Source"] == "Independent Bookshop"
+        assert by_title["Solaris"]["Acquired At"] == "2026-02"
+        assert by_title["Solaris"]["Purchase Price"] == "€14.99"
+
+    # Re-import the exported CSV into a fresh database and verify all 6 fields survive.
+    fresh_db = tmp_path / "roundtrip-reimport.db"
+    monkeypatch.setattr(settings, "db", str(fresh_db))
+    monkeypatch.setenv("AFTERWORD_DB", str(fresh_db))
+    initialize(seed_demo=False)
+
+    reimport_result = import_csv(csv_bytes, include_shelves=True)
+    assert reimport_result["imported"] == 1
+
+    with connect() as con:
+        reimported_read = con.execute(
+            "SELECT narrator, translator, owned, book_format, "
+            "shelf_location, acquisition_source, acquired_at, purchase_price "
+            "FROM reads WHERE title = 'The Three-Body Problem'"
+        ).fetchone()
+        assert reimported_read is not None
+        assert reimported_read["narrator"] == "Rosalind Chao"
+        assert reimported_read["translator"] == "Ken Liu"
+        assert reimported_read["owned"] == 1
+        assert reimported_read["book_format"] == "print"
+        assert reimported_read["shelf_location"] == "Office · Shelf 1"
+        assert reimported_read["acquisition_source"] == "Powell's Books"
+        assert reimported_read["acquired_at"] == "2025-11-05"
+        assert reimported_read["purchase_price"] == "$19.00"
+
+

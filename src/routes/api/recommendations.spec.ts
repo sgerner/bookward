@@ -45,6 +45,7 @@ const PAGE_BOOK_KEYS = [
   "known_author",
   "matched_content_warnings",
   "metadata_confidence",
+  "narrator",
   "note",
   "owned",
   "page_count",
@@ -69,6 +70,7 @@ const PAGE_BOOK_KEYS = [
   "synopsis",
   "tags",
   "title",
+  "translator",
 ];
 
 describe("recommendations endpoint", () => {
@@ -164,6 +166,8 @@ describe("recommendations endpoint", () => {
           tags: [],
           owned: false,
           book_format: null,
+          narrator: null,
+          translator: null,
           shelf_location: null,
           acquisition_source: null,
           acquired_at: null,
@@ -245,6 +249,8 @@ describe("recommendations endpoint", () => {
       tags: [],
       owned: false,
       book_format: null,
+      narrator: null,
+      translator: null,
       shelf_location: null,
       acquisition_source: null,
       acquired_at: null,

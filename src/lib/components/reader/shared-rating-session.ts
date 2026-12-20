@@ -354,6 +354,8 @@ export function markCachedReadingHistoryMetadata(
   patch: {
     owned?: boolean;
     book_format?: BookFormat | null;
+    narrator?: string | null;
+    translator?: string | null;
     shelf_location?: string | null;
     acquisition_source?: string | null;
     acquired_at?: string | null;
@@ -374,6 +376,12 @@ export function markCachedReadingHistoryMetadata(
       patch.book_format !== undefined
         ? patch.book_format
         : (item.book_format ?? null);
+    const nextNarrator =
+      patch.narrator !== undefined ? patch.narrator : (item.narrator ?? null);
+    const nextTranslator =
+      patch.translator !== undefined
+        ? patch.translator
+        : (item.translator ?? null);
     const nextShelfLocation =
       patch.shelf_location !== undefined
         ? patch.shelf_location
@@ -401,6 +409,8 @@ export function markCachedReadingHistoryMetadata(
     if (
       Boolean(item.owned) === nextOwned &&
       (item.book_format ?? null) === nextFormat &&
+      (item.narrator ?? null) === nextNarrator &&
+      (item.translator ?? null) === nextTranslator &&
       (item.shelf_location ?? null) === nextShelfLocation &&
       (item.acquisition_source ?? null) === nextAcquisitionSource &&
       (item.acquired_at ?? null) === nextAcquiredAt &&
@@ -417,6 +427,8 @@ export function markCachedReadingHistoryMetadata(
       ...item,
       owned: nextOwned,
       book_format: nextFormat,
+      narrator: nextNarrator,
+      translator: nextTranslator,
       shelf_location: nextShelfLocation,
       acquisition_source: nextAcquisitionSource,
       acquired_at: nextAcquiredAt,

@@ -79,8 +79,10 @@ from .database import (
     bind_request_restore_epoch,
     database_lock,
     demote_orphaned_recommended_candidates,
+    join_contributor_credits,
     merge_content_warnings_notes,
     normalize_content_warnings_note,
+    normalize_contributor_credit,
     normalize_key,
     persist_metadata_field_provenance,
     private_setting,
@@ -2593,7 +2595,46 @@ def _calibre_authors(authors_raw: str, author_sort_raw: str) -> tuple[str, str]:
     return _split_author_contributors(raw)
 
 
-def _librarything_authors(row_map: dict[str, str]) -> tuple[str, str]:
+_STORYGRAPH_AUTHOR_ROLE_RE = re.compile(r"\(([^)]*)\)")
+_STORYGRAPH_COAUTHOR_ROLES = frozenset({"author", "co-author", "coauthor", "writer"})
+_CONTRIBUTOR_NARRATOR_ROLES = frozenset({"narrator", "reader", "performer"})
+_CONTRIBUTOR_TRANSLATOR_ROLES = frozenset({"translator"})
+_CONTRIBUTOR_PREFIX_ROLE_RE = re.compile(
+    r"^\s*(narrator|reader|performer|translator)\s*:\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _extract_contributor_roles(candidate: str) -> tuple[str, set[str]]:
+    roles: set[str] = set()
+    working = str(candidate or "").strip()
+    prefix_match = _CONTRIBUTOR_PREFIX_ROLE_RE.match(working)
+    if prefix_match:
+        roles.add(prefix_match.group(1).strip().casefold())
+        working = prefix_match.group(2).strip()
+    for match in _STORYGRAPH_AUTHOR_ROLE_RE.findall(working):
+        for token in re.split(r"[,;/&]+", match):
+            cleaned_role = token.strip().casefold()
+            if cleaned_role:
+                roles.add(cleaned_role)
+    cleaned_name = re.sub(r"\s*\([^)]*\)\s*", " ", working)
+    cleaned_name = re.sub(r"\s+", " ", cleaned_name).strip()
+    return cleaned_name, roles
+
+
+def _parse_csv_contributor_list(value: object) -> list[str]:
+    text = str(value or "").strip()
+    if not text:
+        return []
+    parts: list[str] = []
+    for segment in re.split(r"\s*[;|]\s*", text):
+        parts.extend(_split_storygraph_author_list(segment))
+    return parts
+
+
+def _librarything_authors_and_roles(
+    row_map: dict[str, str],
+) -> tuple[str, str, str | None, str | None]:
     first_last = row_map.get("author (first, last)", "")
     if first_last:
         primary = first_last[:300]
@@ -2609,7 +2650,7 @@ def _librarything_authors(row_map: dict[str, str]) -> tuple[str, str]:
         primary = _flip_last_first_author(raw_primary)
     secondary_raw = row_map.get("other authors") or row_map.get("secondary author") or ""
     if not secondary_raw:
-        return primary, ""
+        return primary, "", None, None
     if ";" in secondary_raw or "|" in secondary_raw or "&" in secondary_raw:
         raw_parts = re.split(r"\s*[;|&]\s*", secondary_raw)
     elif _looks_like_librarything_inverted_single(secondary_raw):
@@ -2618,7 +2659,17 @@ def _librarything_authors(row_map: dict[str, str]) -> tuple[str, str]:
         sec_primary, sec_rest = _split_author_contributors(secondary_raw)
         raw_parts = [part for part in (sec_primary, sec_rest) if part]
     secondary_parts: list[str] = []
+    narrators: list[str] = []
+    translators: list[str] = []
     for part in raw_parts:
+        role_name, roles = _extract_contributor_roles(part)
+        if role_name and (roles & (_CONTRIBUTOR_NARRATOR_ROLES | _CONTRIBUTOR_TRANSLATOR_ROLES)):
+            flipped_role_name = _flip_last_first_author(role_name)
+            if flipped_role_name:
+                if roles & _CONTRIBUTOR_NARRATOR_ROLES:
+                    narrators.append(flipped_role_name)
+                if roles & _CONTRIBUTOR_TRANSLATOR_ROLES:
+                    translators.append(flipped_role_name)
         # LibraryThing exposes translator/editor credits as "Other Authors";
         # keep their role notes instead of applying StoryGraph's author-only filter.
         cleaned = _clean_storygraph_coauthor(part)
@@ -2635,7 +2686,17 @@ def _librarything_authors(row_map: dict[str, str]) -> tuple[str, str]:
         flipped = _flip_last_first_author(cleaned)
         if flipped:
             secondary_parts.append(flipped)
-    return primary, ", ".join(secondary_parts)[:500]
+    return (
+        primary,
+        ", ".join(secondary_parts)[:500],
+        join_contributor_credits(narrators),
+        join_contributor_credits(translators),
+    )
+
+
+def _librarything_authors(row_map: dict[str, str]) -> tuple[str, str]:
+    primary, secondary, _, _ = _librarything_authors_and_roles(row_map)
+    return primary, secondary
 
 
 def _split_storygraph_author_list(value) -> list[str]:
@@ -2651,10 +2712,6 @@ def _split_storygraph_author_list(value) -> list[str]:
     return merged
 
 
-_STORYGRAPH_AUTHOR_ROLE_RE = re.compile(r"\(([^)]*)\)")
-_STORYGRAPH_COAUTHOR_ROLES = frozenset({"author", "co-author", "coauthor", "writer"})
-
-
 def _clean_storygraph_coauthor(candidate: str) -> str:
     roles = [
         match.strip().casefold()
@@ -2667,17 +2724,31 @@ def _clean_storygraph_coauthor(candidate: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def _storygraph_authors(authors_value, contributors_value=None) -> tuple[str, str]:
+def _storygraph_authors_and_roles(
+    authors_value, contributors_value=None
+) -> tuple[str, str, str | None, str | None]:
     author_list = _split_storygraph_author_list(authors_value)
     if not author_list:
-        return "", ""
-    primary_clean = re.sub(r"\s*\([^)]*\)\s*", " ", author_list[0])
-    primary = re.sub(r"\s+", " ", primary_clean).strip()[:300]
+        return "", "", None, None
+    primary_clean, primary_roles = _extract_contributor_roles(author_list[0])
+    primary = primary_clean[:300]
     if not primary:
-        return "", ""
+        return "", "", None, None
     seen = {primary.casefold()}
     secondary: list[str] = []
+    narrators: list[str] = []
+    translators: list[str] = []
+    if primary_roles & _CONTRIBUTOR_NARRATOR_ROLES:
+        narrators.append(primary)
+    if primary_roles & _CONTRIBUTOR_TRANSLATOR_ROLES:
+        translators.append(primary)
     for candidate in (*author_list[1:], *_split_storygraph_author_list(contributors_value)):
+        role_name, roles = _extract_contributor_roles(candidate)
+        if role_name:
+            if roles & _CONTRIBUTOR_NARRATOR_ROLES:
+                narrators.append(role_name)
+            if roles & _CONTRIBUTOR_TRANSLATOR_ROLES:
+                translators.append(role_name)
         cleaned = _clean_storygraph_coauthor(candidate)
         if not cleaned:
             continue
@@ -2686,7 +2757,19 @@ def _storygraph_authors(authors_value, contributors_value=None) -> tuple[str, st
             continue
         seen.add(norm)
         secondary.append(cleaned)
-    return primary, ", ".join(secondary)[:500]
+    return (
+        primary,
+        ", ".join(secondary)[:500],
+        join_contributor_credits(narrators),
+        join_contributor_credits(translators),
+    )
+
+
+def _storygraph_authors(authors_value, contributors_value=None) -> tuple[str, str]:
+    primary, secondary, _, _ = _storygraph_authors_and_roles(
+        authors_value, contributors_value
+    )
+    return primary, secondary
 
 
 def _storygraph_isbn(value) -> str | None:
@@ -2975,6 +3058,12 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
             existing[field_name] = incoming_val
         else:
             existing[field_name] = existing_val
+    existing_narrator = normalize_contributor_credit(existing.get("narrator"))
+    incoming_narrator = normalize_contributor_credit(incoming.get("narrator"))
+    existing["narrator"] = existing_narrator or incoming_narrator
+    existing_translator = normalize_contributor_credit(existing.get("translator"))
+    incoming_translator = normalize_contributor_credit(incoming.get("translator"))
+    existing["translator"] = existing_translator or incoming_translator
 
     existing_completions = list(existing.get("completions") or ())
     incoming_completions = list(incoming.get("completions") or ())
@@ -3492,8 +3581,15 @@ def _parse_csv_import(
             private_notes_raw = ""
             row_read_dates: list[str] = []
             raw_tag_values: tuple[str | None, ...] = ()
+            extracted_narrator: str | None = None
+            extracted_translator: str | None = None
             if source == "storygraph_csv":
-                author, additional_authors = _storygraph_authors(
+                (
+                    author,
+                    additional_authors,
+                    extracted_narrator,
+                    extracted_translator,
+                ) = _storygraph_authors_and_roles(
                     row_map.get("authors"), row_map.get("contributors")
                 )
                 raw_shelf_value = row_map.get("read status", "")
@@ -3769,7 +3865,12 @@ def _parse_csv_import(
                     shelf = _classify_tags_only(row_map.get("tags", ""))
                 raw_tag_values = (row_map.get("tags"),)
             elif source == "librarything_tsv":
-                author, additional_authors = _librarything_authors(row_map)
+                (
+                    author,
+                    additional_authors,
+                    extracted_narrator,
+                    extracted_translator,
+                ) = _librarything_authors_and_roles(row_map)
                 isbn = _extract_canonical_isbn(
                     row_map.get("isbn13"),
                     row_map.get("isbn_13"),
@@ -4016,6 +4117,28 @@ def _parse_csv_import(
             acquisition_source = parse_csv_acquisition_source(row_map)
             acquired_at = parse_csv_acquired_at(row_map)
             purchase_price = parse_csv_purchase_price(row_map)
+            direct_narrators = _parse_csv_contributor_list(
+                _first_present(row_map, "narrator", "narrators")
+            )
+            direct_translators = _parse_csv_contributor_list(
+                _first_present(row_map, "translator", "translators")
+            )
+            narrator = join_contributor_credits(
+                [
+                    *(_parse_csv_contributor_list(extracted_narrator) if extracted_narrator else ()),
+                    *direct_narrators,
+                ]
+            )
+            translator = join_contributor_credits(
+                [
+                    *(
+                        _parse_csv_contributor_list(extracted_translator)
+                        if extracted_translator
+                        else ()
+                    ),
+                    *direct_translators,
+                ]
+            )
             if shelf in GOODREADS_SHELF_NAMES:
                 shelf_rows.append(
                     (
@@ -4028,6 +4151,8 @@ def _parse_csv_import(
                         openlibrary_work_id or None,
                         owned,
                         book_format,
+                        narrator,
+                        translator,
                     )
                 )
                 shelf_dedupe_key = (shelf, _csv_read_work_key(title, author))
@@ -4129,6 +4254,8 @@ def _parse_csv_import(
                 "tags": tags,
                 "owned": owned,
                 "book_format": book_format,
+                "narrator": narrator,
+                "translator": translator,
                 "shelf_location": shelf_location,
                 "acquisition_source": acquisition_source,
                 "acquired_at": acquired_at,
@@ -4223,6 +4350,8 @@ def preview_csv(content: bytes) -> dict[str, Any]:
                 if entry.get("book_format")
                 else {}
             ),
+            **({"narrator": entry["narrator"]} if entry.get("narrator") else {}),
+            **({"translator": entry["translator"]} if entry.get("translator") else {}),
             **(
                 {"shelf_location": entry["shelf_location"]}
                 if entry.get("shelf_location")
@@ -4975,7 +5104,7 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
         dict(row)
         for row in con.execute(
             f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,"
-            f"c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,{quality_projection} "
+            f"c.narrator,c.translator,c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,{quality_projection} "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.status IN ('saved','imported') "
@@ -4990,6 +5119,8 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     owned_by_read_id: dict[int, int] = {}
     format_by_read_id: dict[int, str] = {}
     content_warnings_by_read_id: dict[int, list[str]] = {}
+    narrator_by_read_id: dict[int, str] = {}
+    translator_by_read_id: dict[int, str] = {}
     shelf_location_by_read_id: dict[int, str] = {}
     acquisition_source_by_read_id: dict[int, str] = {}
     acquired_at_by_read_id: dict[int, str] = {}
@@ -5005,6 +5136,8 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
         candidate_content_warnings = normalize_content_warnings_note(
             candidate.get("content_warnings")
         )
+        candidate_narrator = normalize_contributor_credit(candidate.get("narrator"))
+        candidate_translator = normalize_contributor_credit(candidate.get("translator"))
         candidate_shelf_location = normalize_shelf_location(
             candidate.get("shelf_location")
         )
@@ -5020,6 +5153,8 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
             and not candidate_owned
             and candidate_format is None
             and candidate_content_warnings is None
+            and candidate_narrator is None
+            and candidate_translator is None
             and candidate_shelf_location is None
             and candidate_acquisition_source is None
             and candidate_acquired_at is None
@@ -5050,6 +5185,10 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                 content_warnings_by_read_id.setdefault(read_id, []).append(
                     candidate_content_warnings
                 )
+            if candidate_narrator is not None and read_id not in narrator_by_read_id:
+                narrator_by_read_id[read_id] = candidate_narrator
+            if candidate_translator is not None and read_id not in translator_by_read_id:
+                translator_by_read_id[read_id] = candidate_translator
             if (
                 candidate_shelf_location is not None
                 and read_id not in shelf_location_by_read_id
@@ -5084,6 +5223,8 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                 *owned_by_read_id.keys(),
                 *format_by_read_id.keys(),
                 *content_warnings_by_read_id.keys(),
+                *narrator_by_read_id.keys(),
+                *translator_by_read_id.keys(),
                 *shelf_location_by_read_id.keys(),
                 *acquisition_source_by_read_id.keys(),
                 *acquired_at_by_read_id.keys(),
@@ -5103,13 +5244,16 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                 str | None,
                 str | None,
                 str | None,
+                str | None,
+                str | None,
             ],
         ] = {}
         for start in range(0, len(metadata_read_ids), 400):
             chunk = metadata_read_ids[start : start + 400]
             placeholders = ",".join("?" for _ in chunk)
             for read_row in con.execute(
-                f"SELECT id,tags,owned,book_format,content_warnings,shelf_location,acquisition_source,acquired_at,purchase_price "
+                f"SELECT id,tags,owned,book_format,content_warnings,narrator,translator,"
+                f"shelf_location,acquisition_source,acquired_at,purchase_price "
                 f"FROM reads WHERE id IN ({placeholders})",
                 chunk,
             ).fetchall():
@@ -5118,6 +5262,8 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                     int(bool(read_row["owned"])),
                     normalize_book_format(read_row["book_format"]),
                     normalize_content_warnings_note(read_row["content_warnings"]),
+                    normalize_contributor_credit(read_row["narrator"]),
+                    normalize_contributor_credit(read_row["translator"]),
                     normalize_shelf_location(read_row["shelf_location"]),
                     normalize_acquisition_source(read_row["acquisition_source"]),
                     normalize_acquired_at(read_row["acquired_at"]),
@@ -5131,6 +5277,8 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                 existing_owned,
                 existing_format,
                 existing_content_warnings,
+                existing_narrator,
+                existing_translator,
                 existing_shelf_location,
                 existing_acquisition_source,
                 existing_acquired_at,
@@ -5145,6 +5293,8 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                 existing_content_warnings,
                 *incoming_content_warnings,
             )
+            merged_narrator = existing_narrator or narrator_by_read_id.get(read_id)
+            merged_translator = existing_translator or translator_by_read_id.get(read_id)
             merged_shelf_location = (
                 existing_shelf_location or shelf_location_by_read_id.get(read_id)
             )
@@ -5163,6 +5313,8 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                 or merged_owned != existing_owned
                 or merged_format != existing_format
                 or merged_content_warnings != existing_content_warnings
+                or merged_narrator != existing_narrator
+                or merged_translator != existing_translator
                 or merged_shelf_location != existing_shelf_location
                 or merged_acquisition_source != existing_acquisition_source
                 or merged_acquired_at != existing_acquired_at
@@ -5170,12 +5322,15 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
             ):
                 con.execute(
                     "UPDATE reads SET tags=?, owned=?, book_format=?, content_warnings=?, "
+                    "narrator=?, translator=?, "
                     "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=? WHERE id=?",
                     (
                         json.dumps(merged_tags, ensure_ascii=False),
                         merged_owned,
                         merged_format,
                         merged_content_warnings,
+                        merged_narrator,
+                        merged_translator,
                         merged_shelf_location,
                         merged_acquisition_source,
                         merged_acquired_at,
@@ -5306,11 +5461,13 @@ class ExistingReadReconciler:
             raw_completions: Sequence[Mapping[str, Any]] | None = None
             raw_owned: object = 0
             raw_book_format: object = None
+            raw_narrator: object = None
+            raw_translator: object = None
             raw_shelf_location: object = None
             raw_acquisition_source: object = None
             raw_acquired_at: object = None
             raw_purchase_price: object = None
-            if len(raw_row) == 19:
+            if len(raw_row) == 21:
                 (
                     title,
                     author,
@@ -5327,12 +5484,35 @@ class ExistingReadReconciler:
                     raw_completions,
                     raw_owned,
                     raw_book_format,
+                    raw_narrator,
+                    raw_translator,
                     raw_shelf_location,
                     raw_acquisition_source,
                     raw_acquired_at,
                     raw_purchase_price,
                 ) = raw_row
                 allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
+            elif len(raw_row) == 17:
+                (
+                    title,
+                    author,
+                    additional_authors,
+                    raw_rating,
+                    raw_read_at,
+                    raw_isbn,
+                    source,
+                    raw_allow_isbn_update,
+                    raw_openlibrary_work_id,
+                    raw_review,
+                    raw_page_count,
+                    raw_tags,
+                    raw_completions,
+                    raw_owned,
+                    raw_book_format,
+                    raw_narrator,
+                    raw_translator,
+                ) = raw_row
+                allow_isbn_update = bool(raw_allow_isbn_update)
             elif len(raw_row) == 15:
                 (
                     title,
@@ -5481,6 +5661,8 @@ class ExistingReadReconciler:
             incoming_tags_json = json.dumps(incoming_tags, ensure_ascii=False)
             incoming_owned = int(bool(raw_owned))
             incoming_book_format = normalize_book_format(raw_book_format)
+            incoming_narrator = normalize_contributor_credit(raw_narrator)
+            incoming_translator = normalize_contributor_credit(raw_translator)
             incoming_shelf_location = normalize_shelf_location(raw_shelf_location)
             incoming_acquisition_source = normalize_acquisition_source(
                 raw_acquisition_source
@@ -5501,6 +5683,8 @@ class ExistingReadReconciler:
                 "tags": incoming_tags_json,
                 "owned": incoming_owned,
                 "book_format": incoming_book_format,
+                "narrator": incoming_narrator,
+                "translator": incoming_translator,
                 "shelf_location": incoming_shelf_location,
                 "acquisition_source": incoming_acquisition_source,
                 "acquired_at": incoming_acquired_at,
@@ -5517,9 +5701,9 @@ class ExistingReadReconciler:
                     "INSERT INTO reads("
                     "title,author,additional_authors,rating,read_at,isbn,source,"
                     "openlibrary_work_id,openlibrary_lookup_attempted_at,review,page_count,tags,owned,book_format,"
-                    "shelf_location,acquisition_source,acquired_at,purchase_price"
+                    "narrator,translator,shelf_location,acquisition_source,acquired_at,purchase_price"
                     ") VALUES(?,?,?,?,?,?,?,?,"
-                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?)",
+                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         title,
                         author,
@@ -5535,6 +5719,8 @@ class ExistingReadReconciler:
                         incoming_tags_json,
                         incoming_owned,
                         incoming_book_format,
+                        incoming_narrator,
+                        incoming_translator,
                         incoming_shelf_location,
                         incoming_acquisition_source,
                         incoming_acquired_at,
@@ -5589,6 +5775,8 @@ class ExistingReadReconciler:
                     "tags": incoming_tags_json,
                     "owned": incoming_owned,
                     "book_format": incoming_book_format,
+                    "narrator": incoming_narrator,
+                    "translator": incoming_translator,
                     "shelf_location": incoming_shelf_location,
                     "acquisition_source": incoming_acquisition_source,
                     "acquired_at": incoming_acquired_at,
@@ -5741,6 +5929,10 @@ class ExistingReadReconciler:
                     return existing_val
                 return incoming_val
 
+            existing_narrator = normalize_contributor_credit(matched.get("narrator"))
+            target_narrator = existing_narrator or incoming_narrator
+            existing_translator = normalize_contributor_credit(matched.get("translator"))
+            target_translator = existing_translator or incoming_translator
             target_shelf_location = _resolve_optional_meta(
                 normalize_shelf_location(matched.get("shelf_location")),
                 incoming_shelf_location,
@@ -5761,7 +5953,7 @@ class ExistingReadReconciler:
             self.con.execute(
                 "UPDATE reads SET additional_authors=?,rating=?,read_at=?,"
                 "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=?,review=?,page_count=?,tags=?,owned=?,book_format=?,"
-                "shelf_location=?,acquisition_source=?,acquired_at=?,purchase_price=? "
+                "narrator=?,translator=?,shelf_location=?,acquisition_source=?,acquired_at=?,purchase_price=? "
                 "WHERE id=?",
                 (
                     target_additional,
@@ -5775,6 +5967,8 @@ class ExistingReadReconciler:
                     target_tags_json,
                     target_owned,
                     target_book_format,
+                    target_narrator,
+                    target_translator,
                     target_shelf_location,
                     target_acquisition_source,
                     target_acquired_at,
@@ -5837,6 +6031,8 @@ class ExistingReadReconciler:
                 tags=target_tags_json,
                 owned=target_owned,
                 book_format=target_book_format,
+                narrator=target_narrator,
+                translator=target_translator,
                 shelf_location=target_shelf_location,
                 acquisition_source=target_acquisition_source,
                 acquired_at=target_acquired_at,
@@ -7494,6 +7690,19 @@ GoodreadsCsvShelfRow = (
     tuple[str, str, str, str, str | None, str | None]
     | tuple[str, str, str, str, str | None, str | None, str | None]
     | tuple[str, str, str, str, str | None, str | None, str | None, int, str | None]
+    | tuple[
+        str,
+        str,
+        str,
+        str,
+        str | None,
+        str | None,
+        str | None,
+        int,
+        str | None,
+        str | None,
+        str | None,
+    ]
 )
 ImportedReadRow = (
     tuple[str, str, str, float | None, str | None, str | None, str]
@@ -7545,6 +7754,48 @@ ImportedReadRow = (
         list[str],
         Sequence[Mapping[str, Any]],
         int,
+        str | None,
+    ]
+    | tuple[
+        str,
+        str,
+        str,
+        float | None,
+        str | None,
+        str | None,
+        str,
+        bool,
+        str | None,
+        str,
+        int | None,
+        list[str],
+        Sequence[Mapping[str, Any]],
+        int,
+        str | None,
+        str | None,
+        str | None,
+    ]
+    | tuple[
+        str,
+        str,
+        str,
+        float | None,
+        str | None,
+        str | None,
+        str,
+        bool,
+        str | None,
+        str,
+        int | None,
+        list[str],
+        Sequence[Mapping[str, Any]],
+        int,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
         str | None,
     ]
 )
@@ -7745,12 +7996,14 @@ def _upsert_goodreads_shelf_items(
     *,
     source: str,
 ) -> None:
-    """Upsert 5-, 6-, 7-, or 9-tuple shelf rows while preserving non-empty metadata on conflict."""
+    """Upsert 5-, 6-, 7-, 9-, or 11-tuple shelf rows while preserving non-empty metadata on conflict."""
     normalized_rows = []
     candidate_metadata_rows: list[dict[str, Any]] = []
     for item in shelf_rows:
         owned_val = 0
         book_format_val: str | None = None
+        narrator_val: str | None = None
+        translator_val: str | None = None
         if len(item) == 5:
             shelf, title, author, isbn, added_at = item
             additional_authors = ""
@@ -7777,9 +8030,28 @@ def _upsert_goodreads_shelf_items(
             additional_authors = additional_authors or ""
             owned_val = int(bool(raw_owned))
             book_format_val = normalize_book_format(raw_book_format)
+        elif len(item) == 11:
+            (
+                shelf,
+                title,
+                author,
+                additional_authors,
+                isbn,
+                added_at,
+                raw_work_id,
+                raw_owned,
+                raw_book_format,
+                raw_narrator,
+                raw_translator,
+            ) = item
+            additional_authors = additional_authors or ""
+            owned_val = int(bool(raw_owned))
+            book_format_val = normalize_book_format(raw_book_format)
+            narrator_val = normalize_contributor_credit(raw_narrator)
+            translator_val = normalize_contributor_credit(raw_translator)
         else:
             raise ValueError(
-                f"Expected 5-, 6-, 7-, or 9-tuple shelf row, got {len(item)} values"
+                f"Expected 5-, 6-, 7-, 9-, or 11-tuple shelf row, got {len(item)} values"
             )
         openlibrary_work_id = (
             book_openlibrary_work_id({"openlibrary_work_id": raw_work_id}) or None
@@ -7796,7 +8068,12 @@ def _upsert_goodreads_shelf_items(
                 added_at or None,
             )
         )
-        if owned_val or book_format_val is not None:
+        if (
+            owned_val
+            or book_format_val is not None
+            or narrator_val is not None
+            or translator_val is not None
+        ):
             candidate_metadata_rows.append(
                 {
                     "title": title,
@@ -7806,6 +8083,8 @@ def _upsert_goodreads_shelf_items(
                     "openlibrary_work_id": openlibrary_work_id or "",
                     "owned": owned_val,
                     "book_format": book_format_val,
+                    "narrator": narrator_val,
+                    "translator": translator_val,
                 }
             )
     if not normalized_rows:
@@ -7848,7 +8127,7 @@ def _propagate_shelf_owned_format_to_candidates(
     candidates = [
         dict(row)
         for row in con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.owned,c.book_format,{quality_projection} "
+            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.owned,c.book_format,c.narrator,c.translator,{quality_projection} "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.status != 'read' "
@@ -7858,15 +8137,19 @@ def _propagate_shelf_owned_format_to_candidates(
     if not candidates:
         return
     shelf_index = ReadIdentityIndex.from_reads(list(metadata_rows), retain_rows=True)
-    updates: list[tuple[int, str | None, int]] = []
+    updates: list[tuple[int, str | None, str | None, str | None, int]] = []
     for candidate in candidates:
         matched = shelf_index.matching_rows(candidate)
         if not matched:
             continue
         existing_owned = int(bool(candidate.get("owned")))
         existing_format = normalize_book_format(candidate.get("book_format"))
+        existing_narrator = normalize_contributor_credit(candidate.get("narrator"))
+        existing_translator = normalize_contributor_credit(candidate.get("translator"))
         next_owned = existing_owned
         next_format = existing_format
+        next_narrator = existing_narrator
+        next_translator = existing_translator
         for item in matched:
             if not isinstance(item, Mapping):
                 continue
@@ -7876,11 +8159,26 @@ def _propagate_shelf_owned_format_to_candidates(
                 incoming_fmt = normalize_book_format(item.get("book_format"))
                 if incoming_fmt is not None:
                     next_format = incoming_fmt
-        if next_owned != existing_owned or next_format != existing_format:
-            updates.append((next_owned, next_format, int(candidate["id"])))
+            if next_narrator is None:
+                incoming_narr = normalize_contributor_credit(item.get("narrator"))
+                if incoming_narr is not None:
+                    next_narrator = incoming_narr
+            if next_translator is None:
+                incoming_trans = normalize_contributor_credit(item.get("translator"))
+                if incoming_trans is not None:
+                    next_translator = incoming_trans
+        if (
+            next_owned != existing_owned
+            or next_format != existing_format
+            or next_narrator != existing_narrator
+            or next_translator != existing_translator
+        ):
+            updates.append(
+                (next_owned, next_format, next_narrator, next_translator, int(candidate["id"]))
+            )
     if updates:
         con.executemany(
-            "UPDATE candidates SET owned=?, book_format=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE candidates SET owned=?, book_format=?, narrator=?, translator=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
             updates,
         )
 
@@ -7904,7 +8202,7 @@ def _upsert_imported_reads(
 
     normalized_rows: list[tuple] = []
     for raw_item in read_rows:
-        if len(raw_item) == 19:
+        if len(raw_item) == 21:
             (
                 title,
                 author,
@@ -7921,6 +8219,8 @@ def _upsert_imported_reads(
                 completions,
                 owned,
                 book_format,
+                narrator,
+                translator,
                 shelf_location,
                 acquisition_source,
                 acquired_at,
@@ -7943,10 +8243,53 @@ def _upsert_imported_reads(
                     tuple(completions or ()),
                     int(bool(owned)),
                     normalize_book_format(book_format),
+                    normalize_contributor_credit(narrator),
+                    normalize_contributor_credit(translator),
                     normalize_shelf_location(shelf_location),
                     normalize_acquisition_source(acquisition_source),
                     normalize_acquired_at(acquired_at),
                     normalize_purchase_price(purchase_price),
+                )
+            )
+        elif len(raw_item) == 17:
+            (
+                title,
+                author,
+                additional_authors,
+                rating,
+                read_at,
+                isbn,
+                source,
+                allow_isbn_update,
+                openlibrary_work_id,
+                review,
+                page_count,
+                tags,
+                completions,
+                owned,
+                book_format,
+                narrator,
+                translator,
+            ) = raw_item
+            normalized_rows.append(
+                (
+                    title,
+                    author,
+                    additional_authors or "",
+                    rating,
+                    read_at or None,
+                    isbn or None,
+                    source,
+                    bool(allow_isbn_update),
+                    book_openlibrary_work_id({"openlibrary_work_id": openlibrary_work_id}),
+                    normalize_read_review(review, truncate=True),
+                    parse_page_count(page_count),
+                    parse_stored_personal_tags(tags),
+                    tuple(completions or ()),
+                    int(bool(owned)),
+                    normalize_book_format(book_format),
+                    normalize_contributor_credit(narrator),
+                    normalize_contributor_credit(translator),
                 )
             )
         elif len(raw_item) == 15:
@@ -8434,6 +8777,8 @@ def _persist_imported_history(
                         tuple(entry.get("completions") or ()),
                         int(bool(entry.get("owned"))),
                         normalize_book_format(entry.get("book_format")),
+                        normalize_contributor_credit(entry.get("narrator")),
+                        normalize_contributor_credit(entry.get("translator")),
                         normalize_shelf_location(entry.get("shelf_location")),
                         normalize_acquisition_source(entry.get("acquisition_source")),
                         normalize_acquired_at(entry.get("acquired_at")),

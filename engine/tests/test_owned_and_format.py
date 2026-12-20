@@ -621,18 +621,18 @@ def test_recommendations_combines_owned_format_and_release_asc_sort(
     assert titles == ["Sooner Owned Print", "Later Owned Print"]
 
 
-def test_migration_64_upgrades_populated_v63_schema_and_is_idempotent(
+def test_migration_65_upgrades_populated_contributor_v64_schema_and_is_idempotent(
     tmp_path: Path, monkeypatch
 ):
     from afterword_engine.database import (
-        CONTENT_WARNINGS_MIGRATION_VERSION,
+        NARRATOR_TRANSLATOR_MIGRATION_VERSION,
         SHELF_ACQUISITION_MIGRATION_VERSION,
     )
 
-    assert CONTENT_WARNINGS_MIGRATION_VERSION == 63
-    assert SHELF_ACQUISITION_MIGRATION_VERSION == 64
+    assert NARRATOR_TRANSLATOR_MIGRATION_VERSION == 64
+    assert SHELF_ACQUISITION_MIGRATION_VERSION == 65
 
-    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade63_to_64.db"))
+    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade64_to_65.db"))
     monkeypatch.setattr(settings, "backup_dir", "")
     full_migrations = list(MIGRATIONS)
     monkeypatch.setattr(
@@ -641,7 +641,7 @@ def test_migration_64_upgrades_populated_v63_schema_and_is_idempotent(
         [
             entry
             for entry in full_migrations
-            if entry[0] <= CONTENT_WARNINGS_MIGRATION_VERSION
+            if entry[0] <= NARRATOR_TRANSLATOR_MIGRATION_VERSION
         ],
     )
     initialize(seed_demo=False)
@@ -654,6 +654,8 @@ def test_migration_64_upgrades_populated_v63_schema_and_is_idempotent(
             str(col[1])
             for col in con.execute("PRAGMA table_info(candidates)").fetchall()
         }
+        assert {"narrator", "translator"} <= read_cols_before
+        assert {"narrator", "translator"} <= cand_cols_before
         for col in (
             "shelf_location",
             "acquisition_source",
@@ -663,12 +665,12 @@ def test_migration_64_upgrades_populated_v63_schema_and_is_idempotent(
             assert col not in read_cols_before
             assert col not in cand_cols_before
         con.execute(
-            "INSERT INTO reads(title,author,rating,read_at,source,owned,book_format) "
-            "VALUES('Dune','Frank Herbert',5,'2025-10-01','manual',1,'print')"
+            "INSERT INTO reads(title,author,narrator,translator,rating,read_at,source,owned,book_format) "
+            "VALUES('The Three-Body Problem','Cixin Liu','Luke Daniels','Ken Liu',5,'2025-10-01','manual',1,'print')"
         )
         con.execute(
-            "INSERT INTO candidates(title,author,description,source_url,status,owned,book_format,normalized_key) "
-            "VALUES('Piranesi','Susanna Clarke','House','https://example.test/piranesi','saved',1,'ebook','piranesi::susanna clarke')"
+            "INSERT INTO candidates(title,author,narrator,translator,description,source_url,status,owned,book_format,normalized_key) "
+            "VALUES('Solaris','Stanisław Lem','Simon Vance','Joanna Kilmartin','Ocean planet','https://example.test/solaris','saved',1,'audiobook','solaris::stanislaw lem')"
         )
         con.commit()
 
@@ -678,6 +680,15 @@ def test_migration_64_upgrades_populated_v63_schema_and_is_idempotent(
     initialize(seed_demo=False)
 
     with connect() as con:
+        applied_versions = {
+            int(row["version"])
+            for row in con.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+        assert {
+            NARRATOR_TRANSLATOR_MIGRATION_VERSION,
+            SHELF_ACQUISITION_MIGRATION_VERSION,
+        } <= applied_versions
+
         read_cols_after = {
             str(col[1]) for col in con.execute("PRAGMA table_info(reads)").fetchall()
         }
@@ -695,9 +706,12 @@ def test_migration_64_upgrades_populated_v63_schema_and_is_idempotent(
         assert expected_new_cols <= cand_cols_after
 
         read_row = con.execute(
-            "SELECT owned, book_format, shelf_location, acquisition_source, acquired_at, purchase_price "
-            "FROM reads WHERE title='Dune'"
+            "SELECT narrator, translator, owned, book_format, "
+            "shelf_location, acquisition_source, acquired_at, purchase_price "
+            "FROM reads WHERE title='The Three-Body Problem'"
         ).fetchone()
+        assert read_row["narrator"] == "Luke Daniels"
+        assert read_row["translator"] == "Ken Liu"
         assert read_row["owned"] == 1
         assert read_row["book_format"] == "print"
         assert read_row["shelf_location"] is None
@@ -706,15 +720,34 @@ def test_migration_64_upgrades_populated_v63_schema_and_is_idempotent(
         assert read_row["purchase_price"] is None
 
         cand_row = con.execute(
-            "SELECT owned, book_format, shelf_location, acquisition_source, acquired_at, purchase_price "
-            "FROM candidates WHERE title='Piranesi'"
+            "SELECT narrator, translator, owned, book_format, "
+            "shelf_location, acquisition_source, acquired_at, purchase_price "
+            "FROM candidates WHERE title='Solaris'"
         ).fetchone()
+        assert cand_row["narrator"] == "Simon Vance"
+        assert cand_row["translator"] == "Joanna Kilmartin"
         assert cand_row["owned"] == 1
-        assert cand_row["book_format"] == "ebook"
+        assert cand_row["book_format"] == "audiobook"
         assert cand_row["shelf_location"] is None
         assert cand_row["acquisition_source"] is None
         assert cand_row["acquired_at"] is None
         assert cand_row["purchase_price"] is None
+
+        # Verify new shelf/acquisition columns are writable alongside preserved contributor fields.
+        con.execute(
+            "UPDATE reads SET shelf_location='Study · Shelf 1', acquisition_source='Powell''s', "
+            "acquired_at='2025-09-15', purchase_price='$18.00' WHERE title='The Three-Body Problem'"
+        )
+        updated_read = con.execute(
+            "SELECT narrator, translator, shelf_location, acquisition_source, acquired_at, purchase_price "
+            "FROM reads WHERE title='The Three-Body Problem'"
+        ).fetchone()
+        assert updated_read["narrator"] == "Luke Daniels"
+        assert updated_read["translator"] == "Ken Liu"
+        assert updated_read["shelf_location"] == "Study · Shelf 1"
+        assert updated_read["acquisition_source"] == "Powell's"
+        assert updated_read["acquired_at"] == "2025-09-15"
+        assert updated_read["purchase_price"] == "$18.00"
 
 
 def test_shelf_and_acquisition_metadata_endpoints_validate_persist_and_preserve(

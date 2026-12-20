@@ -1,4 +1,5 @@
 import { normalizeBookFormat, type BookFormat } from "#lib/book-format.js";
+import { normalizeContributorCredit } from "#lib/reading-history-metadata.js";
 import {
   normalizeAcquiredAt,
   normalizeAcquisitionSource,
@@ -52,6 +53,8 @@ export type Recommendation = {
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;
+  narrator?: string | null;
+  translator?: string | null;
   shelf_location?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
@@ -100,6 +103,8 @@ export type PageBook = {
   tags: string[];
   owned: boolean;
   book_format: BookFormat | null;
+  narrator: string | null;
+  translator: string | null;
   shelf_location: string | null;
   acquisition_source: string | null;
   acquired_at: string | null;
@@ -551,6 +556,8 @@ export function toPageBook(book: Recommendation): PageBook {
     tags: normalizePersonalTags(book.tags),
     owned: book.owned === true,
     book_format: normalizeBookFormat(book.book_format),
+    narrator: normalizeContributorCredit(book.narrator),
+    translator: normalizeContributorCredit(book.translator),
     shelf_location: normalizeShelfLocation(book.shelf_location),
     acquisition_source: normalizeAcquisitionSource(book.acquisition_source),
     acquired_at: normalizeAcquiredAt(book.acquired_at),

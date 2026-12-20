@@ -14,6 +14,10 @@ import {
   parsePurchasePricePayload,
   parseShelfLocationPayload,
 } from "#lib/shelf-acquisition.js";
+import {
+  normalizeContributorCredit,
+  parseContributorCreditPayload,
+} from "#lib/reading-history-metadata.js";
 import { parseCandidateId } from "#lib/reading-history-reviews.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 
@@ -21,6 +25,8 @@ type CandidateMetadataResponse = {
   id: number;
   owned: boolean;
   book_format: BookFormat | null;
+  narrator?: string | null;
+  translator?: string | null;
   shelf_location?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
@@ -30,7 +36,7 @@ type CandidateMetadataResponse = {
 };
 
 const METADATA_VALIDATION_MESSAGE =
-  "Provide at least one metadata field (owned, book_format, shelf_location, acquisition_source, acquired_at, or purchase_price).";
+  "Provide at least one metadata field (owned, book_format, narrator, translator, shelf_location, acquisition_source, acquired_at, or purchase_price).";
 
 const updateErrorMessage = (error: unknown) =>
   error instanceof Error
@@ -65,6 +71,11 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "book_format",
   );
+  const hasNarrator = Object.prototype.hasOwnProperty.call(record, "narrator");
+  const hasTranslator = Object.prototype.hasOwnProperty.call(
+    record,
+    "translator",
+  );
   const hasShelfLocation = Object.prototype.hasOwnProperty.call(
     record,
     "shelf_location",
@@ -84,6 +95,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
   if (
     !hasOwned &&
     !hasBookFormat &&
+    !hasNarrator &&
+    !hasTranslator &&
     !hasShelfLocation &&
     !hasAcquisitionSource &&
     !hasAcquiredAt &&
@@ -98,6 +111,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
   const payload: {
     owned?: boolean;
     book_format?: BookFormat | null;
+    narrator?: string | null;
+    translator?: string | null;
     shelf_location?: string | null;
     acquisition_source?: string | null;
     acquired_at?: string | null;
@@ -120,6 +135,31 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       return Response.json({ message: parsedFormat.message }, { status: 400 });
     }
     payload.book_format = parsedFormat.value;
+  }
+
+  if (hasNarrator) {
+    const parsedNarrator = parseContributorCreditPayload(
+      record.narrator,
+      "Narrator",
+    );
+    if (!parsedNarrator.ok) {
+      return Response.json({ message: parsedNarrator.message }, { status: 400 });
+    }
+    payload.narrator = parsedNarrator.value;
+  }
+
+  if (hasTranslator) {
+    const parsedTranslator = parseContributorCreditPayload(
+      record.translator,
+      "Translator",
+    );
+    if (!parsedTranslator.ok) {
+      return Response.json(
+        { message: parsedTranslator.message },
+        { status: 400 },
+      );
+    }
+    payload.translator = parsedTranslator.value;
   }
 
   if (hasShelfLocation) {
@@ -171,6 +211,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       id: updated.id,
       owned: Boolean(updated.owned),
       book_format: normalizeBookFormat(updated.book_format),
+      narrator: normalizeContributorCredit(updated.narrator),
+      translator: normalizeContributorCredit(updated.translator),
       shelf_location: normalizeShelfLocation(updated.shelf_location),
       acquisition_source: normalizeAcquisitionSource(updated.acquisition_source),
       acquired_at: normalizeAcquiredAt(updated.acquired_at),

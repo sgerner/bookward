@@ -25,6 +25,7 @@ import {
   parseShelfLocationPayload,
 } from "#lib/shelf-acquisition.js";
 import { parseContentWarningsPayload } from "#lib/content-warnings.js";
+import { parseContributorCreditPayload } from "#lib/reading-history-metadata.js";
 import { parsePersonalTagsPayload } from "#lib/personal-tags.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 import type { ReadCompletion } from "#lib/components/reader/types.js";
@@ -44,6 +45,8 @@ type ReadingHistoryRatingResponse = {
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;
+  narrator?: string | null;
+  translator?: string | null;
   shelf_location?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
@@ -120,6 +123,11 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "content_warnings",
   );
+  const hasNarrator = Object.prototype.hasOwnProperty.call(record, "narrator");
+  const hasTranslator = Object.prototype.hasOwnProperty.call(
+    record,
+    "translator",
+  );
   if (
     !hasRating &&
     !hasReadAt &&
@@ -132,7 +140,9 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasAcquisitionSource &&
     !hasAcquiredAt &&
     !hasPurchasePrice &&
-    !hasContentWarnings
+    !hasContentWarnings &&
+    !hasNarrator &&
+    !hasTranslator
   ) {
     return Response.json({ message: RATING_VALIDATION_MESSAGE }, { status: 400 });
   }
@@ -150,6 +160,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     acquired_at?: string | null;
     purchase_price?: string | null;
     content_warnings?: string | null;
+    narrator?: string | null;
+    translator?: string | null;
     timezone?: string;
   } = {};
   if (hasRating) {
@@ -244,6 +256,29 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       return Response.json({ message: parsedWarnings.message }, { status: 400 });
     }
     payload.content_warnings = parsedWarnings.value;
+  }
+  if (hasNarrator) {
+    const parsedNarrator = parseContributorCreditPayload(
+      record.narrator,
+      "Narrator",
+    );
+    if (!parsedNarrator.ok) {
+      return Response.json({ message: parsedNarrator.message }, { status: 400 });
+    }
+    payload.narrator = parsedNarrator.value;
+  }
+  if (hasTranslator) {
+    const parsedTranslator = parseContributorCreditPayload(
+      record.translator,
+      "Translator",
+    );
+    if (!parsedTranslator.ok) {
+      return Response.json(
+        { message: parsedTranslator.message },
+        { status: 400 },
+      );
+    }
+    payload.translator = parsedTranslator.value;
   }
   if (timezone) payload.timezone = timezone;
 

@@ -211,8 +211,10 @@
     removePersonalTag,
   } from "#lib/personal-tags.js";
   import {
+    MAX_CONTRIBUTOR_CREDIT_LENGTH,
     formatReadContributors,
     matchesReadingHistorySearch,
+    normalizeContributorCredit,
   } from "#lib/reading-history-metadata.js";
   import type {
     ChallengeShortlistOption,
@@ -2075,6 +2077,8 @@
     patch: {
       owned?: boolean;
       book_format?: BookFormat | null;
+      narrator?: string | null;
+      translator?: string | null;
       shelf_location?: string | null;
       acquisition_source?: string | null;
       acquired_at?: string | null;
@@ -2108,6 +2112,8 @@
         item?: {
           owned?: boolean;
           book_format?: BookFormat | null;
+          narrator?: string | null;
+          translator?: string | null;
           shelf_location?: string | null;
           acquisition_source?: string | null;
           acquired_at?: string | null;
@@ -2137,6 +2143,18 @@
           : patch.book_format !== undefined
             ? patch.book_format
             : normalizeBookFormat(item.book_format);
+      const persistedNarrator =
+        payload.item && "narrator" in payload.item
+          ? normalizeContributorCredit(payload.item.narrator)
+          : patch.narrator !== undefined
+            ? normalizeContributorCredit(patch.narrator)
+            : normalizeContributorCredit(item.narrator);
+      const persistedTranslator =
+        payload.item && "translator" in payload.item
+          ? normalizeContributorCredit(payload.item.translator)
+          : patch.translator !== undefined
+            ? normalizeContributorCredit(patch.translator)
+            : normalizeContributorCredit(item.translator);
       const persistedShelfLocation =
         payload.item && "shelf_location" in payload.item
           ? normalizeShelfLocation(payload.item.shelf_location)
@@ -2164,6 +2182,8 @@
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         owned: persistedOwned,
         book_format: persistedFormat,
+        narrator: persistedNarrator,
+        translator: persistedTranslator,
         shelf_location: persistedShelfLocation,
         acquisition_source: persistedAcquisitionSource,
         acquired_at: persistedAcquiredAt,
@@ -2194,6 +2214,18 @@
             persistedPurchasePrice
             ? `Saved shelf and acquisition details for ${item.title}.`
             : `Cleared shelf and acquisition details for ${item.title}.`,
+        );
+      } else if (patch.narrator !== undefined) {
+        announceActionSuccess(
+          persistedNarrator
+            ? `Updated narrator for ${item.title}.`
+            : `Cleared narrator for ${item.title}.`,
+        );
+      } else if (patch.translator !== undefined) {
+        announceActionSuccess(
+          persistedTranslator
+            ? `Updated translator for ${item.title}.`
+            : `Cleared translator for ${item.title}.`,
         );
       }
       return true;
@@ -5578,6 +5610,11 @@
             <div class="min-w-0 flex-1 basis-[8rem]">
               <h2 class="text-reflow font-semibold leading-5 text-surface-950-50">{item.title}</h2>
               <p class="text-reflow mt-1 text-sm text-surface-700-300">{contributors}</p>
+              {#if item.narrator || item.translator}
+                <p class="text-reflow mt-0.5 text-xs text-surface-600-400" data-read-contributor-credits={item.id}>
+                  {#if item.narrator}<span>Narrated by {item.narrator}</span>{/if}{#if item.narrator && item.translator}<span aria-hidden="true"> · </span>{/if}{#if item.translator}<span>Translated by {item.translator}</span>{/if}
+                </p>
+              {/if}
               {#if item.series_label}
                 <p class="mt-1.5">
                   <span class="badge badge-sm preset-tonal-surface tabular-nums" data-read-series-badge={item.id}>{item.series_label}</span>
@@ -5784,6 +5821,54 @@
                 pending={readMetaPending}
                 onSave={(input: ShelfAcquisitionMetadata) =>
                   persistReadOwnedAndFormat(item, input)}
+              />
+            </div>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <input
+                type="text"
+                data-read-narrator-input={item.id}
+                aria-label={`Narrator for ${item.title}`}
+                placeholder="Narrator…"
+                maxlength={MAX_CONTRIBUTOR_CREDIT_LENGTH}
+                disabled={readMetaPending}
+                value={item.narrator ?? ""}
+                onchange={(event) => {
+                  const nextVal = normalizeContributorCredit(
+                    (event.currentTarget as HTMLInputElement).value,
+                  );
+                  if (nextVal === normalizeContributorCredit(item.narrator)) return;
+                  void persistReadOwnedAndFormat(item, { narrator: nextVal });
+                }}
+                onkeydown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    (event.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+                class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+              />
+              <input
+                type="text"
+                data-read-translator-input={item.id}
+                aria-label={`Translator for ${item.title}`}
+                placeholder="Translator…"
+                maxlength={MAX_CONTRIBUTOR_CREDIT_LENGTH}
+                disabled={readMetaPending}
+                value={item.translator ?? ""}
+                onchange={(event) => {
+                  const nextVal = normalizeContributorCredit(
+                    (event.currentTarget as HTMLInputElement).value,
+                  );
+                  if (nextVal === normalizeContributorCredit(item.translator)) return;
+                  void persistReadOwnedAndFormat(item, { translator: nextVal });
+                }}
+                onkeydown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    (event.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+                class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
               />
             </div>
             {#if readMetaError}

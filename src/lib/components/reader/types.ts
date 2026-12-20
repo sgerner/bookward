@@ -393,6 +393,8 @@ export type ReadingHistoryItem = {
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;
+  narrator?: string | null;
+  translator?: string | null;
   shelf_location?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
