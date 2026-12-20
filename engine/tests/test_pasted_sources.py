@@ -19,6 +19,28 @@ from afterword_engine.main import _reconcile_post_audit_sources, app
 from auth_helpers import authenticated_headers
 
 
+def test_pasted_review_list_uses_headings_instead_of_cover_captions():
+    sample = """
+    Image
+    The cover of “First Light,” by Ana Lane
+    First Light
+    by Ana Lane
+
+    A novel about a family divided by the choices they made decades ago. The story follows three siblings as they return to the house where they grew up and discover what their parents left behind. Read our review.
+    The book cover of “North: A Journey” by Sam Lake.
+    North
+    by Sam Lake
+    The Cover of Darkness by Jo West
+    """
+    result = parse_pasted_book_list_detailed(sample)
+    assert [(item["title"], item["author"]) for item in result["items"]] == [
+        ("First Light", "Ana Lane"),
+        ("North", "Sam Lake"),
+        ("The Cover of Darkness", "Jo West"),
+    ]
+    assert result["skipped"] == 4
+
+
 def test_parse_pasted_book_list_formats():
     sample = """
     1. THE MINISTRY OF TIME, by Kaliane Bradley. (Avid Reader, $29.) A time-travel romance.
