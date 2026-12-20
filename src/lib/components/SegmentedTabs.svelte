@@ -25,6 +25,7 @@
 		activeClass = 'preset-filled-secondary-500',
 		inactiveClass = 'preset-tonal-surface text-surface-700-300 hover:preset-tonal-secondary',
 		focusClass = 'focus-ring',
+		variant = 'pill',
 		class: className = 'flex min-w-0 flex-wrap items-center gap-2',
 		onSelect,
 	}: {
@@ -42,6 +43,7 @@
 		activeClass?: string;
 		inactiveClass?: string;
 		focusClass?: string;
+		variant?: 'pill' | 'underline';
 		class?: string;
 		onSelect?: (nextValue: Value) => void;
 	} = $props();
@@ -140,7 +142,8 @@
 			disabled={tab.disabled}
 			tabindex={!tab.disabled && activeIndex === index ? 0 : -1}
 			data-selected={selected ? 'true' : 'false'}
-			class={`segmented-tab relative flex min-h-10 min-w-0 items-center justify-center gap-1.5 rounded-full px-4 py-2 text-center text-sm leading-tight ${selected ? `font-semibold ${activeClass}` : `font-normal ${inactiveClass}`} ${focusClass}`.trim()}
+			data-variant={variant}
+			class={`segmented-tab relative flex min-h-10 min-w-0 items-center justify-center gap-1.5 text-center text-sm leading-tight ${variant === 'pill' ? 'rounded-full px-4 py-2' : 'px-3 pt-2 pb-2.5'} ${selected ? `font-semibold ${activeClass}` : `font-normal ${inactiveClass}`} ${focusClass}`.trim()}
 			onclick={() => activateIndex(index)}
 		>
 			<span>{tab.label}</span>{#if tab.count !== undefined}{' '}<span
@@ -152,16 +155,23 @@
 
 <style>
 	.segmented-tab {
-		border: 1px solid transparent;
 		transition:
 			background-color 160ms ease,
 			border-color 160ms ease,
-			color 160ms ease,
-			box-shadow 160ms ease;
+			color 160ms ease;
 	}
 
-	.segmented-tab[data-selected='true'] {
-		box-shadow: 0 6px 18px -8px color-mix(in oklab, currentColor 45%, transparent);
+	.segmented-tab[data-variant='pill'] {
+		border: 1px solid transparent;
+	}
+
+	.segmented-tab[data-variant='underline'] {
+		margin-bottom: -1px;
+		border-bottom: 2px solid transparent;
+	}
+
+	.segmented-tab[data-variant='underline'][data-selected='true'] {
+		border-bottom-color: var(--color-primary-500);
 	}
 
 	.segmented-tab-count {
