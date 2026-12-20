@@ -21,6 +21,7 @@
     CircleUserRound,
     Clock,
     Compass,
+    Download,
     EllipsisVertical,
     ExternalLink,
     KeyRound,
@@ -2078,9 +2079,68 @@
     discoverAuthorFamiliarity = nextFamiliarity;
     syncViewFilterUrl("discover", { authorFamiliarity: nextFamiliarity });
   }
+  let upcomingCalendarExporting = $state(false);
+  let upcomingCalendarExportError = $state("");
+
+  async function downloadUpcomingCalendar(
+    scope: "shortlist" | "discover",
+    authorFamiliarity: string,
+  ) {
+    if (typeof window === "undefined" || upcomingCalendarExporting) return;
+    upcomingCalendarExporting = true;
+    upcomingCalendarExportError = "";
+    const params = new URLSearchParams({ scope });
+    if (authorFamiliarity && authorFamiliarity !== "all") {
+      params.set("author_familiarity", authorFamiliarity);
+    }
+    const fallbackErrorMessage =
+      "Could not export upcoming releases as an iCalendar (.ics) file. Please try again in a moment.";
+    try {
+      const response = await fetch(`/api/export/upcoming-releases?${params.toString()}`, {
+        headers: { ...profileHeaders },
+      });
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as {
+          message?: unknown;
+          detail?: unknown;
+        };
+        throw new Error(payloadErrorMessage(payload, fallbackErrorMessage));
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("content-disposition") ?? "";
+      const filenameMatch = /filename="?([^";]+)"?/i.exec(disposition);
+      const fallbackDate = new Date().toISOString().slice(0, 10);
+      const filename =
+        filenameMatch?.[1]?.trim() ||
+        `bookward-upcoming-${scope}-${fallbackDate}.ics`;
+      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = filename;
+        link.style.display = "none";
+        document.body.appendChild(link);
+        try {
+          link.click();
+        } finally {
+          link.remove();
+          URL.revokeObjectURL(objectUrl);
+        }
+      }
+    } catch (error) {
+      upcomingCalendarExportError = clientFetchErrorMessage(
+        error,
+        fallbackErrorMessage,
+      );
+    } finally {
+      upcomingCalendarExporting = false;
+    }
+  }
+
   function setReleaseStatusForView(view: FilterableView, value: string) {
     if (view !== "discover" && view !== "saved") return;
     const nextStatus = readReleaseStatus(value);
+    upcomingCalendarExportError = "";
     recommendationsImmediate = false;
     if (view === "saved") {
       if (savedReleaseStatus === nextStatus) return;
@@ -13436,6 +13496,26 @@
                   <option value="published">Published now</option>
                   <option value="upcoming">Upcoming</option>
                 </LabeledSelect>
+                {#if viewReleaseStatus === "upcoming"}
+                  <button
+                    type="button"
+                    data-upcoming-calendar-export
+                    class="btn btn-sm btn-reflow min-h-11 shrink-0 gap-1.5 border border-surface-400-600/40 preset-tonal-surface"
+                    aria-disabled={upcomingCalendarExporting || undefined}
+                    aria-busy={upcomingCalendarExporting}
+                    onclick={() =>
+                      void downloadUpcomingCalendar(
+                        view === "saved" ? "shortlist" : "discover",
+                        viewAuthorFamiliarity,
+                      )}
+                  >
+                    {#if upcomingCalendarExporting}
+                      <RefreshCw size={15} class="animate-spin" aria-hidden="true" /> Exporting .ics…
+                    {:else}
+                      <Download size={15} aria-hidden="true" /> Download .ics
+                    {/if}
+                  </button>
+                {/if}
               {/if}
               {#if view === "discover" && !digestVisible}
                 <LabeledSelect
@@ -13550,6 +13630,23 @@
                 {/if}
               {/if}
           </div>
+          <StatusRegion
+            message={upcomingCalendarExporting ? "Preparing upcoming releases (.ics) calendar export…" : ""}
+            immediate
+          />
+          <StatusRegion
+            role="alert"
+            message={upcomingCalendarExportError}
+            immediate
+          />
+          {#if upcomingCalendarExportError}
+            <p
+              class="mt-3 border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6"
+              role="alert"
+            >
+              {upcomingCalendarExportError}
+            </p>
+          {/if}
         </section>
         {#if (view === "discover" && !digestVisible) || view === "saved"}
           <SavedViewsBar

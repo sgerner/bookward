@@ -376,15 +376,23 @@
     return `${parts[0]}, ${parts[1]}, and ${parts[2]}`;
   }
 
-  let libraryExportFormat = $state<"csv" | "json" | null>(null);
+  let libraryExportFormat = $state<"csv" | "json" | "ics" | null>(null);
   let libraryExportError = $state("");
 
-  async function downloadLibraryExport(format: "csv" | "json") {
+  async function downloadLibraryExport(format: "csv" | "json" | "ics") {
     if (typeof window === "undefined" || libraryExportFormat !== null) return;
     libraryExportFormat = format;
     libraryExportError = "";
+    const endpoint =
+      format === "ics"
+        ? "/api/export/upcoming-releases?scope=all"
+        : `/api/export/library?format=${format}`;
+    const fallbackErrorMessage =
+      format === "ics"
+        ? "Could not export upcoming releases as an iCalendar (.ics) file. Please try again in a moment."
+        : `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`;
     try {
-      const response = await fetch(`/api/export/library?format=${format}`, {
+      const response = await fetch(endpoint, {
         headers: { ...profileHeaders },
       });
       if (!response.ok) {
@@ -392,20 +400,17 @@
           message?: unknown;
           detail?: unknown;
         };
-        throw new Error(
-          payloadErrorMessage(
-            payload,
-            `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`,
-          ),
-        );
+        throw new Error(payloadErrorMessage(payload, fallbackErrorMessage));
       }
       const blob = await response.blob();
       const disposition = response.headers.get("content-disposition") ?? "";
       const filenameMatch = /filename="?([^";]+)"?/i.exec(disposition);
       const fallbackDate = new Date().toISOString().slice(0, 10);
-      const filename =
-        filenameMatch?.[1]?.trim() ||
-        `bookward-library-${fallbackDate}.${format}`;
+      const fallbackFilename =
+        format === "ics"
+          ? `bookward-upcoming-releases-${fallbackDate}.ics`
+          : `bookward-library-${fallbackDate}.${format}`;
+      const filename = filenameMatch?.[1]?.trim() || fallbackFilename;
       if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
         const objectUrl = URL.createObjectURL(blob);
         const link = document.createElement("a");
@@ -421,10 +426,7 @@
         }
       }
     } catch (error) {
-      libraryExportError = clientFetchErrorMessage(
-        error,
-        `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`,
-      );
+      libraryExportError = clientFetchErrorMessage(error, fallbackErrorMessage);
     } finally {
       libraryExportFormat = null;
     }
@@ -2807,7 +2809,11 @@
     class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
   >
     <StatusRegion
-      message={libraryExportFormat ? `Preparing ${libraryExportFormat.toUpperCase()} library export…` : ""}
+      message={libraryExportFormat === "ics"
+        ? "Preparing upcoming releases (.ics) calendar export…"
+        : libraryExportFormat
+          ? `Preparing ${libraryExportFormat.toUpperCase()} library export…`
+          : ""}
       immediate
       paused={activeView !== "settings"}
     />
@@ -2830,10 +2836,10 @@
             >
               Export your library
             </h2>
-            <span class="badge preset-tonal-surface">CSV &amp; JSON</span>
+            <span class="badge preset-tonal-surface">CSV, JSON &amp; ICS</span>
           </div>
           <p class="mt-1 text-sm leading-6 text-surface-700-300">
-            Download your active profile&rsquo;s reading history, shortlist, and past decisions in open formats. CSV opens in spreadsheets. Bookward can re-import reading history from CSV, but skips shortlist and decision rows. JSON preserves full reread history, shortlist positions, tags, and notes.
+            Download your active profile&rsquo;s reading history, shortlist, and past decisions in open formats. CSV opens in spreadsheets. Bookward can re-import reading history from CSV, but skips shortlist and decision rows. JSON preserves full reread history, shortlist positions, tags, and notes. Export upcoming releases as an iCalendar (.ics) file to import release dates into Google Calendar, Apple Calendar, or any calendar app.
           </p>
         </div>
       </div>
@@ -2862,6 +2868,20 @@
             <RefreshCw size={16} class="animate-spin" /> Exporting JSON…
           {:else}
             <Download size={16} /> Download JSON
+          {/if}
+        </button>
+        <button
+          class="btn btn-reflow min-h-11 border border-surface-300-700 preset-tonal-surface"
+          type="button"
+          data-settings-export-ics
+          onclick={() => downloadLibraryExport("ics")}
+          disabled={libraryExportFormat !== null}
+          aria-busy={libraryExportFormat === "ics"}
+        >
+          {#if libraryExportFormat === "ics"}
+            <RefreshCw size={16} class="animate-spin" /> Exporting .ics…
+          {:else}
+            <Download size={16} /> Upcoming releases (.ics)
           {/if}
         </button>
       </div>

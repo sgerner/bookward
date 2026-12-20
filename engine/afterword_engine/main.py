@@ -65,6 +65,10 @@ from .custom_lists import (
     validate_list_name,
     validate_positive_int,
 )
+from .calendar_export import (
+    build_upcoming_releases_ics,
+    upcoming_calendar_filename,
+)
 from .library_export import (
     export_library_csv,
     export_library_json,
@@ -17351,6 +17355,99 @@ def export_library(format: Annotated[str, Query()] = "csv") -> Response:
     return Response(
         content=payload,
         media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@app.get("/api/export/upcoming-releases.ics")
+def export_upcoming_releases_ics(
+    scope: Annotated[str, Query()] = "all",
+    author_familiarity: Annotated[str | None, Query()] = None,
+) -> Response:
+    normalized_scope = (scope or "all").strip().lower()
+    if normalized_scope not in {"all", "shortlist", "discover"}:
+        raise HTTPException(
+            400,
+            "Unsupported export scope. Use 'all', 'shortlist', or 'discover'.",
+        )
+
+    raw_familiarity = (author_familiarity or "").strip().lower()
+    if not raw_familiarity or raw_familiarity == "all":
+        clean_author_familiarity: str | None = None
+    elif raw_familiarity in {"followed_authors", "read_authors", "new_authors"}:
+        clean_author_familiarity = raw_familiarity
+    else:
+        raise HTTPException(
+            400,
+            "Unsupported author_familiarity filter. Use 'all', 'followed_authors', 'read_authors', or 'new_authors'.",
+        )
+
+    if normalized_scope == "shortlist":
+        items, _, _ = tracked_recommendations_page(
+            status="saved",
+            limit=None,
+            release_status="upcoming",
+            sort="release_asc",
+            author_familiarity=clean_author_familiarity,
+            include_imported=True,
+            track=False,
+            track_impressions=False,
+        )
+    elif normalized_scope == "discover":
+        items, _, _ = tracked_recommendations_page(
+            status="recommended",
+            limit=None,
+            release_status="upcoming",
+            sort="release_asc",
+            author_familiarity=clean_author_familiarity,
+            track=False,
+            track_impressions=False,
+        )
+    else:
+        shortlist_items, _, _ = tracked_recommendations_page(
+            status="saved",
+            limit=None,
+            release_status="upcoming",
+            sort="release_asc",
+            author_familiarity=clean_author_familiarity,
+            include_imported=True,
+            track=False,
+            track_impressions=False,
+        )
+        discover_items, _, _ = tracked_recommendations_page(
+            status="recommended",
+            limit=None,
+            release_status="upcoming",
+            sort="release_asc",
+            author_familiarity=clean_author_familiarity,
+            track=False,
+            track_impressions=False,
+        )
+        seen_ids: set[int] = set()
+        merged: list[dict[str, Any]] = []
+        for entry in (*shortlist_items, *discover_items):
+            raw_id = entry.get("id")
+            if raw_id is not None:
+                try:
+                    cid = int(raw_id)
+                except (TypeError, ValueError):
+                    cid = None
+                if cid is not None:
+                    if cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+            merged.append(entry)
+        merged.sort(key=release_date_sort_key)
+        items = merged
+
+    payload = build_upcoming_releases_ics(items, scope=normalized_scope)
+    filename = upcoming_calendar_filename(normalized_scope)
+    return Response(
+        content=payload,
+        media_type="text/calendar; charset=utf-8",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Cache-Control": "private, no-store",
