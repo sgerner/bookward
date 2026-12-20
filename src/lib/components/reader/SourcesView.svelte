@@ -827,17 +827,14 @@
     {
       value: "permanent" as const,
       label: "Permanent",
-      count: permanentSources.length + 1,
     },
     {
       value: "one_time" as const,
       label: "One-time",
-      count: oneTimeSources.length,
     },
     {
       value: "pasted" as const,
       label: "Pasted lists",
-      count: pastedSources.length,
     },
   ]);
 
@@ -1822,8 +1819,8 @@
   idPrefix="sources-panel-tab"
   panelId="sources-active-panel"
   activeClass="preset-filled-primary-500"
-  inactiveClass="text-surface-700-300 hover:bg-surface-500/10 hover:text-surface-950-50"
-  class="mb-5 flex min-w-0 w-full flex-wrap items-center gap-1 rounded-2xl bg-surface-50-950/60 p-1 sm:w-fit"
+  inactiveClass="bg-surface-500/10 text-surface-800-200 hover:bg-surface-500/20 hover:text-surface-950-50"
+  class="mb-5 grid min-w-0 grid-cols-2 gap-2 sm:flex sm:flex-wrap"
 />
 
 <div
@@ -1904,8 +1901,8 @@
             idPrefix="import-mode-tab"
             panelId="import-mode-panel"
             activeClass="preset-tonal-primary"
-            inactiveClass="text-surface-700-300 hover:bg-surface-500/10 hover:text-surface-950-50"
-            class="mb-6 flex min-w-0 w-full flex-wrap items-center gap-1 rounded-2xl bg-surface-100-900/50 p-1"
+            inactiveClass="bg-surface-500/10 text-surface-800-200 hover:bg-surface-500/20 hover:text-surface-950-50"
+            class="mb-6 grid min-w-0 grid-cols-2 gap-2 sm:flex sm:flex-wrap"
           />
 
           <div
