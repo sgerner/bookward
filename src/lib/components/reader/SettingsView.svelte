@@ -4935,7 +4935,7 @@
         <input class="input mt-2" name="name" maxlength="100" placeholder="Miniflux / NetNewsWire" required />
       </label>
       <label class="block min-w-0 text-sm font-medium text-surface-800-200">
-        Expiration
+        Feed token expiration
         <select class="select mt-2 min-h-11" name="expiration" bind:value={feedTokenExpiration}>
           <option value="never">No expiration</option>
           <option value="7d">7 days</option>
@@ -4947,7 +4947,7 @@
       </label>
       {#if feedTokenExpiration === "custom"}
         <label class="block min-w-0 text-sm font-medium text-surface-800-200 sm:col-span-2">
-          Custom expiration date (UTC)
+          Custom feed token expiration date (UTC)
           <input
             class="input mt-2 min-h-11"
             type="date"
