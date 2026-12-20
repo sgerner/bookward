@@ -2041,6 +2041,12 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             ),
           ).toBe(2);
 
+          await cdp.eval(`(async () => {
+            document.querySelector('[aria-controls="discover-filters"]').click();
+            for (let i = 0; i < 30 && !document.querySelector('#discover-filters select').offsetHeight; i++) {
+              await new Promise((resolve) => requestAnimationFrame(resolve));
+            }
+          })()`);
           // 3d. Focused native <select> yields Escape without dismissing toasts
           await cdp.eval(`(() => {
             const selectEl = document.querySelector('#main-content select');
