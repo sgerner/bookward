@@ -14,8 +14,11 @@ from afterword_engine.database import connect, initialize, transaction
 from afterword_engine.identity import read_metadata_identity_hash
 from afterword_engine.library_export import build_library_export_payload
 from afterword_engine.main import app
+from afterword_engine import reading_history_duplicates
 from afterword_engine.reading_history_duplicates import (
     ActiveLoanConflictError,
+    ContentWarningsMergeConflictError,
+    CustomListNoteConflictError,
     merge_reading_history_entries,
 )
 
@@ -626,3 +629,504 @@ def test_merge_transaction_rolls_back_on_active_loan_error(database):
 
     with connect() as con:
         assert con.execute("SELECT COUNT(*) FROM reads WHERE id IN (?,?)", (r1, r2)).fetchone()[0] == 2
+
+
+def test_merge_rejects_over_limit_content_warnings_without_truncating(database):
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+    keeper_cw = "A" * 600
+    absorbed_cw = "B" * 500
+    with transaction() as con:
+        keeper_id = _insert_read(
+            con,
+            title="The Poppy War",
+            author="R. F. Kuang",
+            rating=5,
+            content_warnings=keeper_cw,
+        )
+        absorbed_id = _insert_read(
+            con,
+            title="The Poppy War: Special Edition",
+            author="R. F. Kuang",
+            rating=4,
+            content_warnings=absorbed_cw,
+        )
+
+    # Direct function call raises recoverable 409 conflict
+    with pytest.raises(ContentWarningsMergeConflictError) as exc_info:
+        with transaction() as con:
+            merge_reading_history_entries(
+                con,
+                keeper_id=keeper_id,
+                absorbed_ids=[absorbed_id],
+            )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.combined_length == 1101
+
+    # HTTP endpoint returns 409 and leaves both rows and their full content warnings intact
+    resp = client.post(
+        "/api/reading-history/merge",
+        json={"keeper_id": keeper_id, "absorbed_ids": [absorbed_id]},
+    )
+    assert resp.status_code == 409
+    assert "content warnings" in resp.json()["detail"].lower()
+    assert "1000" in resp.json()["detail"]
+
+    with connect() as con:
+        rows = {
+            int(r["id"]): r["content_warnings"]
+            for r in con.execute(
+                "SELECT id, content_warnings FROM reads WHERE id IN (?,?)",
+                (keeper_id, absorbed_id),
+            ).fetchall()
+        }
+        assert rows == {keeper_id: keeper_cw, absorbed_id: absorbed_cw}
+
+    # Recoverable: explicit combined content_warnings within 1000 chars succeeds
+    ok_resp = client.post(
+        "/api/reading-history/merge",
+        json={
+            "keeper_id": keeper_id,
+            "absorbed_ids": [absorbed_id],
+            "content_warnings": "War violence; substance abuse",
+        },
+    )
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert ok_resp.json()["merged"]["content_warnings"] == "War violence; substance abuse"
+
+
+def test_merge_preserves_absorbed_openlibrary_work_id_without_read_metadata(database):
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+    with transaction() as con:
+        # Case 1: No read_metadata rows at all; absorbed carries openlibrary_work_id + isbn
+        keeper_id = _insert_read(
+            con,
+            title="Dune",
+            author="Frank Herbert",
+            rating=5,
+            isbn=None,
+            openlibrary_work_id="",
+        )
+        absorbed_id = _insert_read(
+            con,
+            title="Dune: Deluxe Edition",
+            author="Frank Herbert",
+            rating=4,
+            isbn="9780441172719",
+            openlibrary_work_id="OL893415W",
+        )
+
+        # Case 2: Absorbed has BOTH openlibrary_work_id and read_metadata
+        keeper2_id = _insert_read(
+            con,
+            title="Children of Dune",
+            author="Frank Herbert",
+            rating=5,
+            isbn=None,
+            openlibrary_work_id="",
+        )
+        absorbed2_id = _insert_read(
+            con,
+            title="Children of Dune: Anniversary Edition",
+            author="Frank Herbert",
+            rating=4,
+            isbn=None,
+            openlibrary_work_id="OL893420W",
+        )
+        id_hash = read_metadata_identity_hash(
+            {"title": "Children of Dune", "author": "Frank Herbert", "isbn": None}
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+            "identity_provider_id, identity_hash, description) "
+            "VALUES(?, 'OL893420W', 'openlibrary', 'OL893420W', ?, 'Book 3')",
+            (absorbed2_id, id_hash),
+        )
+
+    resp1 = client.post(
+        "/api/reading-history/merge",
+        json={"keeper_id": keeper_id, "absorbed_ids": [absorbed_id]},
+    )
+    assert resp1.status_code == 200, resp1.text
+
+    resp2 = client.post(
+        "/api/reading-history/merge",
+        json={"keeper_id": keeper2_id, "absorbed_ids": [absorbed2_id]},
+    )
+    assert resp2.status_code == 200, resp2.text
+
+    with connect() as con:
+        k1 = con.execute(
+            "SELECT isbn, openlibrary_work_id FROM reads WHERE id=?",
+            (keeper_id,),
+        ).fetchone()
+        assert k1["isbn"] == "9780441172719"
+        assert k1["openlibrary_work_id"] == "OL893415W"
+        assert (
+            con.execute(
+                "SELECT 1 FROM read_metadata WHERE read_id=?", (keeper_id,)
+            ).fetchone()
+            is None
+        )
+
+        k2 = con.execute(
+            "SELECT openlibrary_work_id FROM reads WHERE id=?",
+            (keeper2_id,),
+        ).fetchone()
+        assert k2["openlibrary_work_id"] == "OL893420W"
+        meta2 = con.execute(
+            "SELECT verified_work_id, description FROM read_metadata WHERE read_id=?",
+            (keeper2_id,),
+        ).fetchone()
+        assert meta2 is not None
+        assert meta2["verified_work_id"] == "OL893420W"
+        assert meta2["description"] == "Book 3"
+
+
+def test_merge_enforces_custom_list_note_limit_and_compacts_affected_lists(database):
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+    keeper_note = "K" * 300
+    absorbed_note = "A" * 250
+    with transaction() as con:
+        keeper_id = _insert_read(con, title="Piranesi", author="Susanna Clarke", rating=5)
+        absorbed_id = _insert_read(
+            con,
+            title="Piranesi: Hardcover",
+            author="Susanna Clarke",
+            rating=4,
+        )
+        other_id = _insert_read(con, title="Jonathan Strange", author="Susanna Clarke", rating=5)
+        list_id = int(
+            con.execute(
+                "INSERT INTO custom_lists(name, description) VALUES('Dreamy Fantasy', '')"
+            ).lastrowid
+            or 0
+        )
+        keeper_item_id = int(
+            con.execute(
+                "INSERT INTO custom_list_items(list_id, read_id, position, note) VALUES(?,?,1,?)",
+                (list_id, keeper_id, keeper_note),
+            ).lastrowid
+            or 0
+        )
+        absorbed_item_id = int(
+            con.execute(
+                "INSERT INTO custom_list_items(list_id, read_id, position, note) VALUES(?,?,2,?)",
+                (list_id, absorbed_id, absorbed_note),
+            ).lastrowid
+            or 0
+        )
+        other_item_id = int(
+            con.execute(
+                "INSERT INTO custom_list_items(list_id, read_id, position, note) VALUES(?,?,3,?)",
+                (list_id, other_id, "Third item"),
+            ).lastrowid
+            or 0
+        )
+
+    # Combined note is 551 chars (> 500) -> rejected with 409 and zero mutations
+    with pytest.raises(CustomListNoteConflictError) as exc_info:
+        with transaction() as con:
+            merge_reading_history_entries(
+                con,
+                keeper_id=keeper_id,
+                absorbed_ids=[absorbed_id],
+            )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.conflicts[0]["list_name"] == "Dreamy Fantasy"
+
+    conflict_resp = client.post(
+        "/api/reading-history/merge",
+        json={"keeper_id": keeper_id, "absorbed_ids": [absorbed_id]},
+    )
+    assert conflict_resp.status_code == 409
+    assert "dreamy fantasy" in conflict_resp.json()["detail"].lower()
+    assert "500" in conflict_resp.json()["detail"]
+
+    with connect() as con:
+        items_before = con.execute(
+            "SELECT id, read_id, position, note FROM custom_list_items WHERE list_id=? ORDER BY position ASC",
+            (list_id,),
+        ).fetchall()
+        assert [(int(r["id"]), int(r["position"]), r["note"]) for r in items_before] == [
+            (keeper_item_id, 1, keeper_note),
+            (absorbed_item_id, 2, absorbed_note),
+            (other_item_id, 3, "Third item"),
+        ]
+
+    # Shorten notes so combined <= 500 chars, merge, and verify list positions are compacted to [1, 2]
+    with transaction() as con:
+        con.execute(
+            "UPDATE custom_list_items SET note=? WHERE id=?",
+            ("Keeper short note", keeper_item_id),
+        )
+        con.execute(
+            "UPDATE custom_list_items SET note=? WHERE id=?",
+            ("Absorbed short note", absorbed_item_id),
+        )
+
+    ok_resp = client.post(
+        "/api/reading-history/merge",
+        json={"keeper_id": keeper_id, "absorbed_ids": [absorbed_id]},
+    )
+    assert ok_resp.status_code == 200, ok_resp.text
+
+    with connect() as con:
+        items_after = con.execute(
+            "SELECT id, read_id, position, note FROM custom_list_items WHERE list_id=? ORDER BY position ASC",
+            (list_id,),
+        ).fetchall()
+        assert [(int(r["id"]), int(r["read_id"]), int(r["position"])) for r in items_after] == [
+            (keeper_item_id, keeper_id, 1),
+            (other_item_id, other_id, 2),
+        ]
+        assert items_after[0]["note"] == "Keeper short note\nAbsorbed short note"
+
+
+def test_merge_rolls_back_all_child_tables_on_mid_merge_failure(database, monkeypatch):
+    with transaction() as con:
+        keeper_id = _insert_read(
+            con,
+            title="The Left Hand of Darkness",
+            author="Ursula K. Le Guin",
+            rating=5,
+            read_at="2024-01-01",
+            tags=["sci-fi"],
+        )
+        absorbed_id = _insert_read(
+            con,
+            title="The Left Hand of Darkness: 50th Anniversary",
+            author="Ursula K. Le Guin",
+            rating=4,
+            read_at="2025-02-02",
+            tags=["classic"],
+        )
+        other_id = _insert_read(
+            con,
+            title="Existing Collision",
+            author="Ursula K. Le Guin",
+            rating=3,
+        )
+        con.execute(
+            "INSERT INTO book_quotes(read_id, quote_text, location_type, location_value, note) "
+            "VALUES(?,?,?,?,?)",
+            (absorbed_id, "Light is the left hand of darkness.", "page", "233", "Classic"),
+        )
+        list_id = int(
+            con.execute(
+                "INSERT INTO custom_lists(name, description) VALUES('Sci-Fi Essentials', '')"
+            ).lastrowid
+            or 0
+        )
+        con.execute(
+            "INSERT INTO custom_list_items(list_id, read_id, position, note) VALUES(?,?,1,?)",
+            (list_id, keeper_id, "Keep"),
+        )
+        con.execute(
+            "INSERT INTO custom_list_items(list_id, read_id, position, note) VALUES(?,?,2,?)",
+            (list_id, absorbed_id, "Absorb"),
+        )
+        con.execute(
+            "INSERT INTO book_loans(read_id, direction, counterparty, loaned_at, returned_at) "
+            "VALUES(?,?,?,?,?)",
+            (absorbed_id, "lent", "Sam", "2024-05-01", "2024-06-01"),
+        )
+        challenge_id = int(
+            con.execute(
+                "INSERT INTO reading_challenges(title, year) VALUES('2025 Challenge', '2025')"
+            ).lastrowid
+            or 0
+        )
+        prompt_id = int(
+            con.execute(
+                "INSERT INTO reading_challenge_prompts(challenge_id, title, position, read_id) "
+                "VALUES(?,?,0,?)",
+                (challenge_id, "Classic sci-fi", absorbed_id),
+            ).lastrowid
+            or 0
+        )
+        cand_id = int(
+            con.execute(
+                "INSERT INTO candidates(title, author, normalized_key) VALUES('Cand','Auth','cand|auth')"
+            ).lastrowid
+            or 0
+        )
+        con.execute(
+            "INSERT INTO association_evidence(provider, seed_read_id, candidate_id, external_id) "
+            "VALUES('openlibrary', ?, ?, 'ext-rollback')",
+            (absorbed_id, cand_id),
+        )
+        con.execute(
+            "INSERT INTO embeddings(entity_type, entity_id, backend, model, vector, dimensions, content_hash) "
+            "VALUES('read', ?, 'local', 'hashing-768', X'0001', 1, 'hash-rb')",
+            (absorbed_id,),
+        )
+
+    def _snapshot() -> dict[str, object]:
+        with connect() as con:
+            return {
+                "reads": [
+                    dict(r)
+                    for r in con.execute(
+                        "SELECT id, title, author, rating, tags FROM reads ORDER BY id"
+                    ).fetchall()
+                ],
+                "completions": [
+                    dict(r)
+                    for r in con.execute(
+                        "SELECT read_id, read_at, rating FROM read_completions ORDER BY id"
+                    ).fetchall()
+                ],
+                "quotes": [
+                    dict(r)
+                    for r in con.execute(
+                        "SELECT read_id, quote_text, note FROM book_quotes ORDER BY id"
+                    ).fetchall()
+                ],
+                "list_items": [
+                    dict(r)
+                    for r in con.execute(
+                        "SELECT read_id, position, note FROM custom_list_items ORDER BY id"
+                    ).fetchall()
+                ],
+                "loans": [
+                    dict(r)
+                    for r in con.execute(
+                        "SELECT read_id, counterparty FROM book_loans ORDER BY id"
+                    ).fetchall()
+                ],
+                "prompts": [
+                    dict(r)
+                    for r in con.execute(
+                        "SELECT id, read_id FROM reading_challenge_prompts WHERE id=?",
+                        (prompt_id,),
+                    ).fetchall()
+                ],
+                "evidence": [
+                    dict(r)
+                    for r in con.execute(
+                        "SELECT seed_read_id, external_id FROM association_evidence ORDER BY external_id"
+                    ).fetchall()
+                ],
+                "embeddings": [
+                    dict(r)
+                    for r in con.execute(
+                        "SELECT entity_id, content_hash FROM embeddings WHERE entity_type='read' ORDER BY entity_id"
+                    ).fetchall()
+                ],
+            }
+
+    before = _snapshot()
+
+    # 1. Mid-merge UNIQUE(title, author) failure after child-table re-parenting and absorbed delete
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+    conflict_resp = client.post(
+        "/api/reading-history/merge",
+        json={
+            "keeper_id": keeper_id,
+            "absorbed_ids": [absorbed_id],
+            "title": "Existing Collision",
+        },
+    )
+    assert conflict_resp.status_code == 409
+    assert _snapshot() == before
+    assert other_id > 0
+
+    # 2. Simulated unexpected failure late in merge (after UPDATE reads) rolls back entire transaction
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated mid-merge failure")
+
+    monkeypatch.setattr(reading_history_duplicates, "sync_read_from_completions", _boom)
+    with pytest.raises(RuntimeError, match="simulated mid-merge failure"):
+        with transaction() as con:
+            merge_reading_history_entries(
+                con,
+                keeper_id=keeper_id,
+                absorbed_ids=[absorbed_id],
+            )
+    assert _snapshot() == before
+
+
+def test_merge_preserves_narrator_and_translator_credits_when_columns_exist(database):
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+    with transaction() as con:
+        # Simulate PR #887 Migration 64 adding narrator and translator columns on reads
+        con.execute("ALTER TABLE reads ADD COLUMN narrator TEXT")
+        con.execute("ALTER TABLE reads ADD COLUMN translator TEXT")
+
+        keeper_id = _insert_read(
+            con,
+            title="The Odyssey",
+            author="Homer",
+            rating=5,
+        )
+        absorbed_id = _insert_read(
+            con,
+            title="The Odyssey: Audiobook Edition",
+            author="Homer",
+            rating=4,
+        )
+        con.execute(
+            "UPDATE reads SET narrator=?, translator=? WHERE id=?",
+            (None, "Emily Wilson", keeper_id),
+        )
+        con.execute(
+            "UPDATE reads SET narrator=?, translator=? WHERE id=?",
+            ("Claire Danes", "Robert Fagles", absorbed_id),
+        )
+
+    scan = client.get("/api/reading-history/duplicates")
+    assert scan.status_code == 200
+    reads_by_id = {r["id"]: r for r in scan.json()["groups"][0]["reads"]}
+    assert reads_by_id[keeper_id]["narrator"] is None
+    assert reads_by_id[keeper_id]["translator"] == "Emily Wilson"
+    assert reads_by_id[absorbed_id]["narrator"] == "Claire Danes"
+    assert reads_by_id[absorbed_id]["translator"] == "Robert Fagles"
+
+    resp = client.post(
+        "/api/reading-history/merge",
+        json={"keeper_id": keeper_id, "absorbed_ids": [absorbed_id]},
+    )
+    assert resp.status_code == 200, resp.text
+    merged = resp.json()["merged"]
+    assert merged["narrator"] == "Claire Danes"
+    assert merged["translator"] == "Emily Wilson, Robert Fagles"
+
+    with connect() as con:
+        row = con.execute(
+            "SELECT narrator, translator FROM reads WHERE id=?",
+            (keeper_id,),
+        ).fetchone()
+        assert row["narrator"] == "Claire Danes"
+        assert row["translator"] == "Emily Wilson, Robert Fagles"
+
+    # Explicit overrides for narrator/translator also work cleanly
+    with transaction() as con:
+        extra_id = _insert_read(
+            con,
+            title="The Odyssey (Unabridged)",
+            author="Homer",
+            rating=None,
+        )
+        con.execute(
+            "UPDATE reads SET narrator=?, translator=? WHERE id=?",
+            ("Ian McKellen", "Emily Wilson", extra_id),
+        )
+
+    override_resp = client.post(
+        "/api/reading-history/merge",
+        json={
+            "keeper_id": keeper_id,
+            "absorbed_ids": [extra_id],
+            "narrator": "Claire Danes",
+            "translator": "Emily Wilson",
+        },
+    )
+    assert override_resp.status_code == 200, override_resp.text
+    assert override_resp.json()["merged"]["narrator"] == "Claire Danes"
+    assert override_resp.json()["merged"]["translator"] == "Emily Wilson"
+

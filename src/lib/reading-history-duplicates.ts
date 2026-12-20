@@ -32,6 +32,8 @@ export type DuplicateReadCandidate = {
   tags: string[];
   owned: boolean;
   book_format: BookFormat | null;
+  narrator?: string | null;
+  translator?: string | null;
   content_warnings: string | null;
   exclude_from_recommendations: boolean;
   verified_work_id: string | null;
@@ -64,6 +66,9 @@ export type MergeReadOverrides = {
   book_format?: BookFormat | null;
   owned?: boolean;
   exclude_from_recommendations?: boolean;
+  content_warnings?: string | null;
+  narrator?: string | null;
+  translator?: string | null;
 };
 
 export type MergeReadRequest = MergeReadOverrides & {
@@ -100,6 +105,8 @@ export type MergeReadResponse = {
     tags: string[];
     owned: boolean;
     book_format: BookFormat | null;
+    narrator?: string | null;
+    translator?: string | null;
     content_warnings: string | null;
     completions: ReadCompletion[];
   };

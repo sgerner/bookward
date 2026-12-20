@@ -17,6 +17,9 @@ const ALLOWED_OVERRIDE_KEYS = new Set([
   "book_format",
   "owned",
   "exclude_from_recommendations",
+  "content_warnings",
+  "narrator",
+  "translator",
 ]);
 
 export const POST: RequestHandler = async ({ request }) => {

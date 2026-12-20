@@ -10,6 +10,10 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .book_format import normalize_book_format
+from .custom_lists import (
+    MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
+    _compact_list_positions_in_connection,
+)
 from .database import (
     fetch_read_completions_map,
     private_setting,
@@ -31,6 +35,7 @@ from .read_profile import _duplicate_read_sort_key
 
 DISMISSED_DUPLICATE_PAIRS_SETTING_KEY = "reading_history_dismissed_duplicate_pairs"
 MAX_CONTENT_WARNINGS_NOTE_LENGTH = 1000
+MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 
 MATCH_REASON_PRIORITY: dict[str, int] = {
     "isbn": 0,
@@ -70,12 +75,49 @@ class MergeUniqueConflictError(DuplicateMergeError):
         super().__init__(message, status_code=409)
 
 
+class ContentWarningsMergeConflictError(DuplicateMergeError):
+    """Raised when combining content warnings exceeds the 1000-character limit."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        combined_length: int,
+        max_length: int = MAX_CONTENT_WARNINGS_NOTE_LENGTH,
+    ) -> None:
+        super().__init__(message, status_code=409)
+        self.combined_length = combined_length
+        self.max_length = max_length
+
+
+class CustomListNoteConflictError(DuplicateMergeError):
+    """Raised when combining custom list item notes exceeds the 500-character limit."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        conflicts: list[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(message, status_code=409)
+        self.conflicts = conflicts or []
+
+
 def _table_exists(con: sqlite3.Connection, table_name: str) -> bool:
     found = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
         (table_name,),
     ).fetchone()
     return found is not None
+
+
+def _table_columns(con: sqlite3.Connection, table_name: str) -> set[str]:
+    if not _table_exists(con, table_name):
+        return set()
+    return {
+        str(row["name"])
+        for row in con.execute(f"PRAGMA table_info({table_name})").fetchall()
+    }
 
 
 def _normalize_pair(id_a: int, id_b: int) -> tuple[int, int]:
@@ -171,14 +213,20 @@ def _prune_dismissed_pairs_for_deleted_reads(
 
 def _load_reads_with_metadata(con: sqlite3.Connection) -> tuple[list[dict[str, Any]], set[int]]:
     has_meta = _table_exists(con, "read_metadata")
+    reads_columns = _table_columns(con, "reads")
+    optional_credit_cols = [
+        col for col in ("narrator", "translator") if col in reads_columns
+    ]
     if has_meta:
+        optional_select = "".join(f"r.{col}, " for col in optional_credit_cols)
         raw_reads = [
             dict(row)
             for row in con.execute(
                 "SELECT r.id, r.title, r.author, r.rating, r.read_at, r.isbn, "
                 "r.source, r.created_at, r.openlibrary_work_id, "
                 "r.additional_authors, r.review, r.exclude_from_recommendations, "
-                "r.tags, r.page_count, r.owned, r.book_format, r.content_warnings, "
+                f"r.tags, r.page_count, r.owned, r.book_format, {optional_select}"
+                "r.content_warnings, "
                 "m.verified_work_id AS rm_verified_work_id, "
                 "m.identity_provider AS rm_identity_provider, "
                 "m.identity_provider_id AS rm_identity_provider_id, "
@@ -197,12 +245,13 @@ def _load_reads_with_metadata(con: sqlite3.Connection) -> tuple[list[dict[str, A
             ).fetchall()
         ]
     else:
+        optional_select = "".join(f"{col}, " for col in optional_credit_cols)
         raw_reads = [
             dict(row)
             for row in con.execute(
                 "SELECT id, title, author, rating, read_at, isbn, source, created_at, "
                 "openlibrary_work_id, additional_authors, review, "
-                "exclude_from_recommendations, tags, page_count, owned, book_format, "
+                f"exclude_from_recommendations, tags, page_count, owned, book_format, {optional_select}"
                 "content_warnings FROM reads ORDER BY id ASC"
             ).fetchall()
         ]
@@ -325,6 +374,8 @@ def _serialize_candidate_read(
         "tags": parse_stored_personal_tags(row.get("tags")),
         "owned": bool(row.get("owned")),
         "book_format": normalize_book_format(row.get("book_format")),
+        "narrator": _normalize_contributor_credit(row.get("narrator")),
+        "translator": _normalize_contributor_credit(row.get("translator")),
         "content_warnings": _normalize_content_warnings_note(
             row.get("content_warnings")
         ),
@@ -594,6 +645,42 @@ def scan_reading_history_duplicates(
     }
 
 
+def _normalize_contributor_credit(
+    value: Any, *, max_length: int = MAX_CONTRIBUTOR_CREDIT_LENGTH
+) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    cleaned = re.sub(r"\s+", " ", str(value)).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_length:
+        cleaned = cleaned[:max_length].strip()
+    return cleaned or None
+
+
+def _merge_contributor_credits(
+    values: Sequence[Any], *, max_length: int = MAX_CONTRIBUTOR_CREDIT_LENGTH
+) -> str | None:
+    seen: set[str] = set()
+    parts: list[str] = []
+    for raw in values:
+        normalized = _normalize_contributor_credit(raw, max_length=max_length)
+        if not normalized:
+            continue
+        for segment in normalized.split(","):
+            cleaned = _normalize_contributor_credit(segment, max_length=max_length)
+            if not cleaned:
+                continue
+            key = cleaned.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            parts.append(cleaned)
+    if not parts:
+        return None
+    return _normalize_contributor_credit(", ".join(parts), max_length=max_length)
+
+
 def _normalize_content_warnings_note(value: Any) -> str | None:
     if value is None:
         return None
@@ -617,7 +704,13 @@ def _merge_content_warnings(values: Sequence[Any]) -> str | None:
         return None
     combined = "\n".join(parts)
     if len(combined) > MAX_CONTENT_WARNINGS_NOTE_LENGTH:
-        combined = combined[:MAX_CONTENT_WARNINGS_NOTE_LENGTH].rstrip()
+        raise ContentWarningsMergeConflictError(
+            f"Cannot merge books: combining content warnings would be {len(combined)} "
+            f"characters (limit is {MAX_CONTENT_WARNINGS_NOTE_LENGTH}). "
+            f"Shorten or combine the content warnings before merging.",
+            combined_length=len(combined),
+            max_length=MAX_CONTENT_WARNINGS_NOTE_LENGTH,
+        )
     return combined or None
 
 
@@ -713,6 +806,42 @@ def merge_reading_history_entries(
     keeper_row = rows_by_id[keeper_id]
     absorbed_rows = [rows_by_id[rid] for rid in clean_absorbed]
     all_rows = [keeper_row, *absorbed_rows]
+    reads_columns = _table_columns(con, "reads")
+    has_narrator = "narrator" in reads_columns
+    has_translator = "translator" in reads_columns
+
+    # Pre-validate scalar overrides and conflict-prone note merges before any DB mutation.
+    next_title = (
+        str(overrides["title"]).strip()
+        if "title" in overrides and overrides["title"] is not None
+        else str(keeper_row["title"])
+    )
+    if not next_title:
+        raise DuplicateMergeError("Title cannot be empty.")
+
+    next_author = (
+        str(overrides["author"]).strip()
+        if "author" in overrides and overrides["author"] is not None
+        else str(keeper_row["author"])
+    )
+    if not next_author:
+        raise DuplicateMergeError("Author cannot be empty.")
+
+    if "content_warnings" in overrides:
+        next_content_warnings = _normalize_content_warnings_note(
+            overrides["content_warnings"]
+        )
+        if (
+            next_content_warnings is not None
+            and len(next_content_warnings) > MAX_CONTENT_WARNINGS_NOTE_LENGTH
+        ):
+            raise DuplicateMergeError(
+                f"Content warnings note must be {MAX_CONTENT_WARNINGS_NOTE_LENGTH} characters or fewer."
+            )
+    else:
+        next_content_warnings = _merge_content_warnings(
+            [row.get("content_warnings") for row in all_rows]
+        )
 
     # 1. Check active loan conflicts before any mutation (protects idx_book_loans_active_read).
     if _table_exists(con, "book_loans"):
@@ -727,7 +856,108 @@ def merge_reading_history_entries(
                 "Return one loan first before merging."
             )
 
-    # Snapshot read_metadata before any deletes (read_metadata has ON DELETE CASCADE).
+    abs_placeholders = ",".join("?" for _ in clean_absorbed)
+
+    # 1b. Plan custom_list_items moves/merges and reject combined notes > 500 chars before mutating.
+    has_custom_list_items = _table_exists(con, "custom_list_items")
+    has_custom_lists = _table_exists(con, "custom_lists")
+    planned_list_actions: list[tuple[str, int, int, int | None, str | None]] = []
+    if has_custom_list_items:
+        if has_custom_lists:
+            keeper_list_rows = con.execute(
+                "SELECT cli.id, cli.list_id, cli.note, cl.name AS list_name "
+                "FROM custom_list_items cli "
+                "LEFT JOIN custom_lists cl ON cl.id = cli.list_id "
+                "WHERE cli.read_id=?",
+                (keeper_id,),
+            ).fetchall()
+            absorbed_list_rows = con.execute(
+                "SELECT cli.id, cli.list_id, cli.note, cl.name AS list_name "
+                "FROM custom_list_items cli "
+                "LEFT JOIN custom_lists cl ON cl.id = cli.list_id "
+                f"WHERE cli.read_id IN ({abs_placeholders}) ORDER BY cli.id ASC",
+                clean_absorbed,
+            ).fetchall()
+        else:
+            keeper_list_rows = con.execute(
+                "SELECT id, list_id, note, '' AS list_name FROM custom_list_items WHERE read_id=?",
+                (keeper_id,),
+            ).fetchall()
+            absorbed_list_rows = con.execute(
+                f"SELECT id, list_id, note, '' AS list_name FROM custom_list_items "
+                f"WHERE read_id IN ({abs_placeholders}) ORDER BY id ASC",
+                clean_absorbed,
+            ).fetchall()
+
+        simulated_list_items: dict[int, dict[str, Any]] = {
+            int(row["list_id"]): {
+                "id": int(row["id"]),
+                "note": str(row["note"] or ""),
+                "list_name": str(row["list_name"] or f"List #{int(row['list_id'])}"),
+            }
+            for row in keeper_list_rows
+        }
+        list_note_conflicts_by_list: dict[int, dict[str, Any]] = {}
+        for row in absorbed_list_rows:
+            item_id = int(row["id"])
+            list_id = int(row["list_id"])
+            list_name = str(row["list_name"] or f"List #{list_id}")
+            item_note = str(row["note"] or "")
+            existing_item = simulated_list_items.get(list_id)
+            if existing_item is None:
+                planned_list_actions.append(("move", item_id, list_id, None, None))
+                simulated_list_items[list_id] = {
+                    "id": item_id,
+                    "note": item_note,
+                    "list_name": list_name,
+                }
+            else:
+                merged_note = _merge_notes(str(existing_item["note"]), item_note)
+                if len(merged_note) > MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH:
+                    prev_conflict = list_note_conflicts_by_list.get(list_id)
+                    if prev_conflict is None or len(merged_note) > int(
+                        prev_conflict["combined_length"]
+                    ):
+                        list_note_conflicts_by_list[list_id] = {
+                            "list_id": list_id,
+                            "list_name": list_name,
+                            "existing_item_id": int(existing_item["id"]),
+                            "absorbed_item_id": item_id,
+                            "combined_length": len(merged_note),
+                            "max_length": MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
+                        }
+                    continue
+                note_update = (
+                    merged_note if merged_note != str(existing_item["note"]) else None
+                )
+                planned_list_actions.append(
+                    ("merge", item_id, list_id, int(existing_item["id"]), note_update)
+                )
+                existing_item["note"] = merged_note
+
+        if list_note_conflicts_by_list:
+            conflicts = [
+                list_note_conflicts_by_list[lid]
+                for lid in sorted(list_note_conflicts_by_list)
+            ]
+            if len(conflicts) == 1:
+                conflict = conflicts[0]
+                message = (
+                    f"Cannot merge books: combining list notes in '{conflict['list_name']}' "
+                    f"would be {conflict['combined_length']} characters "
+                    f"(limit is {MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH}). "
+                    f"Shorten or combine one of the list notes and try again."
+                )
+            else:
+                list_names = ", ".join(f"'{c['list_name']}'" for c in conflicts)
+                message = (
+                    f"Cannot merge books: combining list notes in lists {list_names} "
+                    f"would exceed the {MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH}-character note limit. "
+                    f"Shorten or combine the conflicting list notes and try again."
+                )
+            raise CustomListNoteConflictError(message, conflicts=conflicts)
+
+    # Snapshot read_metadata and openlibrary_work_id before any deletes (read_metadata has ON DELETE CASCADE).
     has_read_metadata = _table_exists(con, "read_metadata")
     keeper_meta = None
     absorbed_meta_source = None
@@ -738,7 +968,6 @@ def merge_reading_history_entries(
         ).fetchone()
         keeper_meta = dict(keeper_meta_row) if keeper_meta_row else None
         if not keeper_meta or not str(keeper_meta.get("verified_work_id") or "").strip():
-            abs_placeholders = ",".join("?" for _ in clean_absorbed)
             abs_meta_rows = [
                 dict(row)
                 for row in con.execute(
@@ -756,7 +985,25 @@ def merge_reading_history_entries(
             if abs_meta_rows:
                 absorbed_meta_source = abs_meta_rows[0]
 
-    abs_placeholders = ",".join("?" for _ in clean_absorbed)
+    target_meta = (
+        keeper_meta
+        if keeper_meta and str(keeper_meta.get("verified_work_id") or "").strip()
+        else (absorbed_meta_source or keeper_meta)
+    )
+    keeper_ol_work_id = str(keeper_row.get("openlibrary_work_id") or "").strip()
+    ol_work_id_candidates: list[dict[str, Any]] = []
+    if absorbed_meta_source is not None:
+        ol_work_id_candidates.append(rows_by_id[int(absorbed_meta_source["read_id"])])
+    ol_work_id_candidates.extend(absorbed_rows)
+    target_ol_work_id = keeper_ol_work_id or next(
+        (
+            str(row.get("openlibrary_work_id") or "").strip()
+            for row in ol_work_id_candidates
+            if str(row.get("openlibrary_work_id") or "").strip()
+        ),
+        "",
+    )
+
     summary: dict[str, int] = {
         "completions_moved": 0,
         "completions_deduplicated": 0,
@@ -844,46 +1091,36 @@ def merge_reading_history_entries(
                 keeper_quotes_by_key[qkey] = quote
                 summary["quotes_moved"] += 1
 
-    # 2c. Re-parent custom_list_items (merging notes when both belong to the same list_id).
-    if _table_exists(con, "custom_list_items"):
-        keeper_list_items = {
-            int(row["list_id"]): dict(row)
-            for row in con.execute(
-                "SELECT id, list_id, note FROM custom_list_items WHERE read_id=?",
-                (keeper_id,),
-            ).fetchall()
-        }
-        absorbed_list_items = [
-            dict(row)
-            for row in con.execute(
-                f"SELECT id, list_id, note FROM custom_list_items "
-                f"WHERE read_id IN ({abs_placeholders}) ORDER BY id ASC",
-                clean_absorbed,
-            ).fetchall()
-        ]
-        for item in absorbed_list_items:
-            list_id = int(item["list_id"])
-            existing_item = keeper_list_items.get(list_id)
-            if existing_item is not None:
-                merged_note = _merge_notes(
-                    str(existing_item.get("note") or ""),
-                    str(item.get("note") or ""),
-                )
-                if merged_note != str(existing_item.get("note") or ""):
+    # 2c. Re-parent custom_list_items, enforce 500-char note limit, and compact affected lists.
+    if has_custom_list_items and planned_list_actions:
+        lists_to_compact: set[int] = set()
+        affected_lists: set[int] = set()
+        for action, item_id, list_id, existing_item_id, note_update in planned_list_actions:
+            affected_lists.add(list_id)
+            if action == "merge":
+                if note_update is not None and existing_item_id is not None:
                     con.execute(
                         "UPDATE custom_list_items SET note=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (merged_note, int(existing_item["id"])),
+                        (note_update, existing_item_id),
                     )
-                    existing_item["note"] = merged_note
-                con.execute("DELETE FROM custom_list_items WHERE id=?", (int(item["id"]),))
+                con.execute("DELETE FROM custom_list_items WHERE id=?", (item_id,))
+                lists_to_compact.add(list_id)
                 summary["custom_lists_merged"] += 1
             else:
                 con.execute(
                     "UPDATE custom_list_items SET read_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (keeper_id, int(item["id"])),
+                    (keeper_id, item_id),
                 )
-                keeper_list_items[list_id] = item
                 summary["custom_lists_moved"] += 1
+
+        for list_id in sorted(lists_to_compact):
+            _compact_list_positions_in_connection(con, list_id)
+        if has_custom_lists:
+            for list_id in sorted(affected_lists):
+                con.execute(
+                    "UPDATE custom_lists SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (list_id,),
+                )
 
     # 2d. Re-parent book_loans.
     if _table_exists(con, "book_loans"):
@@ -928,45 +1165,7 @@ def merge_reading_history_entries(
             )
         summary["association_evidence_moved"] = moved_evidence
 
-    # 2h. Copy read_metadata from absorbed row if keeper lacks enrichment.
-    if has_read_metadata and absorbed_meta_source is not None:
-        con.execute(
-            "INSERT OR REPLACE INTO read_metadata "
-            "(read_id, verified_work_id, identity_provider, identity_provider_id, "
-            "identity_evidence, metadata_provenance, identity_hash, description, "
-            "description_kind, genres, cover_url, release_date, date_kind, metadata_checked_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                keeper_id,
-                absorbed_meta_source["verified_work_id"],
-                absorbed_meta_source["identity_provider"],
-                absorbed_meta_source["identity_provider_id"],
-                absorbed_meta_source["identity_evidence"],
-                absorbed_meta_source["metadata_provenance"],
-                absorbed_meta_source["identity_hash"],
-                absorbed_meta_source["description"],
-                absorbed_meta_source["description_kind"],
-                absorbed_meta_source["genres"],
-                absorbed_meta_source["cover_url"],
-                absorbed_meta_source["release_date"],
-                absorbed_meta_source["date_kind"],
-                absorbed_meta_source["metadata_checked_at"],
-            ),
-        )
-        if not str(keeper_row.get("openlibrary_work_id") or "").strip():
-            source_ol = str(
-                rows_by_id[int(absorbed_meta_source["read_id"])].get(
-                    "openlibrary_work_id"
-                )
-                or ""
-            ).strip()
-            if source_ol:
-                con.execute(
-                    "UPDATE reads SET openlibrary_work_id=? WHERE id=?",
-                    (source_ol, keeper_id),
-                )
-
-    # 2i. Delete stale embeddings for absorbed reads.
+    # 2h. Delete stale embeddings for absorbed reads.
     if _table_exists(con, "embeddings"):
         con.execute(
             f"DELETE FROM embeddings WHERE entity_type='read' AND entity_id IN ({abs_placeholders})",
@@ -980,22 +1179,6 @@ def merge_reading_history_entries(
     )
 
     # 4. Compute unioned scalar fields + explicit overrides for keeper.
-    next_title = (
-        str(overrides["title"]).strip()
-        if "title" in overrides and overrides["title"] is not None
-        else str(keeper_row["title"])
-    )
-    if not next_title:
-        raise DuplicateMergeError("Title cannot be empty.")
-
-    next_author = (
-        str(overrides["author"]).strip()
-        if "author" in overrides and overrides["author"] is not None
-        else str(keeper_row["author"])
-    )
-    if not next_author:
-        raise DuplicateMergeError("Author cannot be empty.")
-
     next_additional_authors = _merge_additional_authors(
         [row.get("additional_authors") for row in all_rows]
     )
@@ -1052,40 +1235,130 @@ def merge_reading_history_entries(
     next_tags = normalize_personal_tags(combined_tags_raw)
     next_tags_json = json.dumps(next_tags, ensure_ascii=False)
 
-    next_content_warnings = _merge_content_warnings(
-        [row.get("content_warnings") for row in all_rows]
-    )
-
     next_source = str(keeper_row.get("source") or "manual")
     if next_source == "demo":
         next_source = "manual_history"
 
-    # Update keeper row; if title/author/isbn changed, read_metadata_clear_on_source_identity_change
-    # fires automatically to clear stale work IDs for clean re-verification.
+    update_assignments = [
+        "title=?",
+        "author=?",
+        "additional_authors=?",
+        "isbn=?",
+        "page_count=?",
+        "tags=?",
+        "owned=?",
+        "book_format=?",
+        "content_warnings=?",
+        "exclude_from_recommendations=?",
+        "source=?",
+    ]
+    update_params: list[Any] = [
+        next_title,
+        next_author,
+        next_additional_authors,
+        next_isbn,
+        next_page_count,
+        next_tags_json,
+        next_owned,
+        next_book_format,
+        next_content_warnings,
+        next_exclude,
+        next_source,
+    ]
+    if has_narrator:
+        if "narrator" in overrides:
+            next_narrator = _normalize_contributor_credit(overrides["narrator"])
+        else:
+            next_narrator = _merge_contributor_credits(
+                [row.get("narrator") for row in all_rows]
+            )
+        update_assignments.append("narrator=?")
+        update_params.append(next_narrator)
+    if has_translator:
+        if "translator" in overrides:
+            next_translator = _normalize_contributor_credit(overrides["translator"])
+        else:
+            next_translator = _merge_contributor_credits(
+                [row.get("translator") for row in all_rows]
+            )
+        update_assignments.append("translator=?")
+        update_params.append(next_translator)
+    update_params.append(keeper_id)
+
+    keeper_isbn_before = str(keeper_row.get("isbn") or "").strip() or None
+    explicit_identity_override = any(
+        key in overrides for key in ("title", "author", "isbn")
+    ) and (
+        next_title != str(keeper_row["title"])
+        or next_author != str(keeper_row["author"])
+        or next_isbn != keeper_isbn_before
+    )
+
+    # Update keeper row; if title/author/isbn changed via override,
+    # read_metadata_clear_on_source_identity_change fires automatically to clear stale work IDs.
     try:
         con.execute(
-            "UPDATE reads SET title=?, author=?, additional_authors=?, isbn=?, "
-            "page_count=?, tags=?, owned=?, book_format=?, content_warnings=?, "
-            "exclude_from_recommendations=?, source=? WHERE id=?",
-            (
-                next_title,
-                next_author,
-                next_additional_authors,
-                next_isbn,
-                next_page_count,
-                next_tags_json,
-                next_owned,
-                next_book_format,
-                next_content_warnings,
-                next_exclude,
-                next_source,
-                keeper_id,
-            ),
+            f"UPDATE reads SET {', '.join(update_assignments)} WHERE id=?",
+            update_params,
         )
     except sqlite3.IntegrityError as exc:
         raise MergeUniqueConflictError(
             "Another book in your reading history already uses that exact title and author."
         ) from exc
+
+    # 4b. Preserve openlibrary_work_id (even without read_metadata) and read_metadata when
+    # identity was not explicitly overridden. Update openlibrary_work_id BEFORE inserting
+    # read_metadata so read_metadata_clear_on_work_identity_change does not delete it.
+    if not explicit_identity_override:
+        current_ol_row = con.execute(
+            "SELECT openlibrary_work_id FROM reads WHERE id=?",
+            (keeper_id,),
+        ).fetchone()
+        current_ol = (
+            str(current_ol_row["openlibrary_work_id"] or "").strip()
+            if current_ol_row is not None
+            else ""
+        )
+        ol_updated = False
+        if target_ol_work_id and current_ol != target_ol_work_id:
+            con.execute(
+                "UPDATE reads SET openlibrary_work_id=? WHERE id=?",
+                (target_ol_work_id, keeper_id),
+            )
+            ol_updated = True
+        if has_read_metadata and target_meta is not None:
+            existing_meta_now = con.execute(
+                "SELECT 1 FROM read_metadata WHERE read_id=?",
+                (keeper_id,),
+            ).fetchone()
+            if (
+                absorbed_meta_source is not None
+                or ol_updated
+                or existing_meta_now is None
+            ):
+                con.execute(
+                    "INSERT OR REPLACE INTO read_metadata "
+                    "(read_id, verified_work_id, identity_provider, identity_provider_id, "
+                    "identity_evidence, metadata_provenance, identity_hash, description, "
+                    "description_kind, genres, cover_url, release_date, date_kind, metadata_checked_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        keeper_id,
+                        target_meta["verified_work_id"],
+                        target_meta["identity_provider"],
+                        target_meta["identity_provider_id"],
+                        target_meta["identity_evidence"],
+                        target_meta["metadata_provenance"],
+                        target_meta["identity_hash"],
+                        target_meta["description"],
+                        target_meta["description_kind"],
+                        target_meta["genres"],
+                        target_meta["cover_url"],
+                        target_meta["release_date"],
+                        target_meta["date_kind"],
+                        target_meta["metadata_checked_at"],
+                    ),
+                )
 
     # 5. Resynchronize keeper summary read_at/rating/review from completions, then apply explicit overrides.
     synced = sync_read_from_completions(con, keeper_id)

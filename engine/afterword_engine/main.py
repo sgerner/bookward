@@ -95,6 +95,7 @@ from .book_loans import (
 )
 from .reading_history_duplicates import (
     DuplicateMergeError,
+    _normalize_contributor_credit,
     dismiss_duplicate_pairs,
     merge_reading_history_entries,
     scan_reading_history_duplicates,
@@ -5192,6 +5193,9 @@ class ReadingHistoryMergeIn(BaseModel):
     book_format: str | None = None
     owned: bool | None = None
     exclude_from_recommendations: bool | None = None
+    content_warnings: str | None = None
+    narrator: str | None = None
+    translator: str | None = None
 
     @field_validator("absorbed_ids", mode="before")
     @classmethod
@@ -5218,6 +5222,31 @@ class ReadingHistoryMergeIn(BaseModel):
         if value is None:
             return None
         return _validate_book_format_input(value)
+
+    @field_validator("content_warnings", mode="before")
+    @classmethod
+    def validate_content_warnings(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return _validate_content_warnings_note(value)
+
+    @field_validator("narrator", mode="before")
+    @classmethod
+    def validate_narrator(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise HTTPException(400, "narrator must be a string or null.")
+        return _normalize_contributor_credit(value)
+
+    @field_validator("translator", mode="before")
+    @classmethod
+    def validate_translator(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise HTTPException(400, "translator must be a string or null.")
+        return _normalize_contributor_credit(value)
 
 
 ApiTokenScope = Literal["read", "read_write"]
@@ -9881,6 +9910,9 @@ def merge_reading_history(payload: ReadingHistoryMergeIn):
         "book_format",
         "owned",
         "exclude_from_recommendations",
+        "content_warnings",
+        "narrator",
+        "translator",
     )
     overrides: dict[str, Any] = {
         field: getattr(payload, field)
@@ -9938,6 +9970,16 @@ def _serialize_reading_history_read_row(
         "tags": normalize_personal_tags(_parse_json_list(updated.get("tags"))),
         "owned": bool(updated.get("owned")),
         "book_format": normalize_book_format(updated.get("book_format")),
+        **(
+            {"narrator": _normalize_contributor_credit(updated.get("narrator"))}
+            if "narrator" in updated
+            else {}
+        ),
+        **(
+            {"translator": _normalize_contributor_credit(updated.get("translator"))}
+            if "translator" in updated
+            else {}
+        ),
         "content_warnings": _normalize_content_warnings_note(
             updated.get("content_warnings")
         ),
