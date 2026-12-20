@@ -5047,11 +5047,11 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
             "WHERE status IN ('saved','imported') AND shortlist_position IS NOT NULL "
             "ORDER BY shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
         ).fetchall()
-        for expected_pos, row in enumerate(ranked_rows, start=1):
-            if row["shortlist_position"] != expected_pos:
+        for expected_pos, ranked_row in enumerate(ranked_rows, start=1):
+            if ranked_row["shortlist_position"] != expected_pos:
                 con.execute(
                     "UPDATE candidates SET shortlist_position=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (expected_pos, int(row["id"])),
+                    (expected_pos, int(ranked_row["id"])),
                 )
     return matched_ids
 
