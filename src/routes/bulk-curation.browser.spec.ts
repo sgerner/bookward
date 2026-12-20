@@ -53,10 +53,34 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
             />
           </main>
         `,
+        "src/routes/__virtual_ShortlistHost.svelte": `
+          <script lang="ts">
+            import ReaderPage from "./+page.svelte";
+
+            let {
+              initialData,
+            }: {
+              initialData: Record<string, unknown>;
+            } = $props();
+
+            let pageData = $state<Record<string, unknown>>(initialData);
+
+            export function simulateUnloadedChallengesRefresh() {
+              pageData = {
+                ...pageData,
+                readingChallenges: [],
+                challengeShortlistBooks: [],
+                readingChallengesLoaded: false,
+              };
+            }
+          </script>
+
+          <ReaderPage data={pageData as never} form={null} />
+        `,
         "src/routes/__virtual_bulk_curation_entry.svelte.ts": `
           import { flushSync, mount, unmount } from "svelte";
           import { goto } from "$app/navigation";
-          import ReaderPage from "./+page.svelte";
+          import ShortlistHost from "./__virtual_ShortlistHost.svelte";
           import ReadingHistoryBulkHost from "./__virtual_ReadingHistoryBulkHost.svelte";
           import SettingsView from "../lib/components/reader/SettingsView.svelte";
 
@@ -140,6 +164,9 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
             },
             digestReview: { requested: false, ids: [], books: [] },
             sources: [],
+            readingChallenges: [],
+            challengeShortlistBooks: [],
+            readingChallengesLoaded: false,
             profile: {
               goodreads_url: "",
               goodreads_rss_last_sync_at: "",
@@ -204,6 +231,48 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
             ]);
 
           let shortlistState = createInitialShortlistState();
+
+          const createInitialChallengesState = () => [
+            {
+              id: 71,
+              title: "2026 Reading Bingo",
+              year: "2026",
+              description: "Prompt list",
+              archived: false,
+              total_prompts: 2,
+              completed_prompts: 0,
+              planned_prompts: 2,
+              prompts: [
+                {
+                  id: 701,
+                  challenge_id: 71,
+                  title: "Labyrinthine fantasy",
+                  position: 0,
+                  candidate_id: 301,
+                  read_id: null,
+                  status: "planned",
+                  completed: false,
+                  planned_book: { id: 301, title: "Piranesi", author: "Susanna Clarke", status: "saved" },
+                  completed_book: null,
+                },
+                {
+                  id: 702,
+                  challenge_id: 71,
+                  title: "Classic philosophical sci-fi",
+                  position: 1,
+                  candidate_id: 302,
+                  read_id: null,
+                  status: "planned",
+                  completed: false,
+                  planned_book: { id: 302, title: "Solaris", author: "Stanislaw Lem", status: "saved" },
+                  completed_book: null,
+                },
+              ],
+            },
+          ];
+
+          let challengesState = createInitialChallengesState();
+          let challengeFetchCount = 0;
 
           const createInitialHistoryState = () => [
             {
@@ -304,6 +373,23 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
                 if (parsed.remove_from_shortlist) {
                   current.status = "recommended";
                   decision_id = 9000 + id;
+                  challengesState = challengesState.map((challenge) => {
+                    const prompts = challenge.prompts.map((prompt) =>
+                      prompt.candidate_id === id
+                        ? {
+                            ...prompt,
+                            candidate_id: null,
+                            status: "open",
+                            planned_book: null,
+                          }
+                        : prompt,
+                    );
+                    return {
+                      ...challenge,
+                      planned_prompts: prompts.filter((p) => p.status === "planned").length,
+                      prompts,
+                    };
+                  });
                 }
                 shortlistState.set(id, current);
                 return {
@@ -432,6 +518,30 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
                 },
               );
             }
+            if (url.includes("/api/challenges")) {
+              challengeFetchCount += 1;
+              const shortlist_books = Array.from(shortlistState.entries())
+                .filter(([, entry]) => entry.status === "saved" || entry.status === "imported")
+                .map(([id, entry]) => {
+                  const book = initialData.books.find((b) => b.id === id);
+                  return {
+                    id,
+                    title: book?.title ?? "",
+                    author: book?.author ?? "",
+                    status: entry.status,
+                  };
+                });
+              return new Response(
+                JSON.stringify({
+                  challenges: challengesState,
+                  shortlist_books,
+                }),
+                {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                },
+              );
+            }
             if (url.includes("/api/reading-history/scores")) {
               return new Response(JSON.stringify({ scores: [] }), {
                 status: 200,
@@ -455,23 +565,31 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
 
           const mountShortlist = async () => {
             shortlistState = createInitialShortlistState();
+            challengesState = createInitialChallengesState();
+            challengeFetchCount = 0;
             if (activeApp) {
               unmount(activeApp);
               activeApp = null;
             }
             root.innerHTML = "";
             await goto("/?view=saved", { replaceState: true, shallow: true });
-            activeApp = mount(ReaderPage, {
+            activeApp = mount(ShortlistHost, {
               target: root,
               props: {
-                data: {
+                initialData: {
                   ...initialData,
                   books: initialData.books.map((b) => ({ ...b, tags: [...b.tags] })),
                 },
-                form: null,
               },
             }) as Record<string, unknown>;
             flushSync();
+          };
+
+          const simulateUnloadedChallengesRefresh = () => {
+            if (activeApp && typeof activeApp.simulateUnloadedChallengesRefresh === "function") {
+              (activeApp.simulateUnloadedChallengesRefresh as () => void)();
+              flushSync();
+            }
           };
 
           const mountReadingHistory = () => {
@@ -490,6 +608,8 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
           (window as unknown as Record<string, unknown>).__bulkCurationHarness = {
             mountShortlist,
             mountReadingHistory,
+            simulateUnloadedChallengesRefresh,
+            getChallengeFetchCount: () => challengeFetchCount,
             getRequests: () => requests,
             clearRequests: () => {
               requests.length = 0;
@@ -903,5 +1023,64 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
     expect(result.shortlistFocusWithRemainingVisible).toBe("select-all");
     expect(result.shortlistFocusWhenAllHidden).toBe("done");
     expect(result.historyFocusWithRemainingVisible).toBe("select-all");
+  });
+
+  it("refetches /api/challenges after bulk shortlist removal and preserves hydrated challenge state across unloaded refreshCurrentView data", async () => {
+    const result = await session.evaluate<{
+      fetchesBeforeRemove: number;
+      assignButtonBeforeRemove: boolean;
+      fetchesAfterRemove: number;
+      assignButtonAfterUnloadedRefresh: boolean;
+      promptTextAfterRefresh: string;
+    }>(`(async () => {
+      const h = window.__bulkCurationHarness;
+      h.clearRequests();
+      await h.mountShortlist();
+      await new Promise((r) => setTimeout(r, 80));
+
+      const fetchesBeforeRemove = h.getChallengeFetchCount();
+      const assignButtonBeforeRemove = Boolean(
+        document.querySelector('button[aria-label="Assign Solaris to a challenge prompt"]'),
+      );
+
+      document.querySelector('[data-shortlist-select-toggle]').click();
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelector('[data-shortlist-select-checkbox="301"]').click();
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelector('[data-shortlist-bulk-remove-books-btn]').click();
+      await new Promise((r) => setTimeout(r, 100));
+
+      const fetchesAfterRemove = h.getChallengeFetchCount();
+
+      // Simulate SvelteKit refreshCurrentView() returning unloaded readingChallenges defaults.
+      h.simulateUnloadedChallengesRefresh();
+      await new Promise((r) => setTimeout(r, 60));
+
+      const solarisAssignBtn = document.querySelector(
+        'button[aria-label="Assign Solaris to a challenge prompt"]',
+      );
+      const assignButtonAfterUnloadedRefresh = Boolean(solarisAssignBtn);
+      solarisAssignBtn?.click();
+      await new Promise((r) => setTimeout(r, 60));
+
+      const dialog = document.querySelector('[role="dialog"][aria-label="Assign Solaris to a challenge prompt"]');
+      const promptTextAfterRefresh = dialog?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+
+      return {
+        fetchesBeforeRemove,
+        assignButtonBeforeRemove,
+        fetchesAfterRemove,
+        assignButtonAfterUnloadedRefresh,
+        promptTextAfterRefresh,
+      };
+    })()`);
+
+    expect(result.fetchesBeforeRemove).toBe(1);
+    expect(result.assignButtonBeforeRemove).toBe(true);
+    expect(result.fetchesAfterRemove).toBe(2);
+    expect(result.assignButtonAfterUnloadedRefresh).toBe(true);
+    expect(result.promptTextAfterRefresh).toContain("Labyrinthine fantasy");
+    expect(result.promptTextAfterRefresh).not.toContain("Piranesi");
+    expect(result.promptTextAfterRefresh).toContain("Classic philosophical sci-fi");
   });
 });

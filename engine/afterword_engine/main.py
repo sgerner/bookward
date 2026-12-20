@@ -9640,6 +9640,20 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 )
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
+        excluded_now = (
+            not bool(existing["exclude_from_recommendations"])
+            and bool(updated.get("exclude_from_recommendations"))
+        )
+        rating_changed = updated.get("rating") != existing["rating"]
+        if excluded_now or rating_changed:
+            active_reads = [
+                dict(row)
+                for row in con.execute(
+                    "SELECT title, author, rating, exclude_from_recommendations "
+                    "FROM reads WHERE COALESCE(exclude_from_recommendations, 0) = 0"
+                ).fetchall()
+            ]
+            _scrub_deleted_read_explanations_in_connection(con, updated, active_reads)
     if affects_scoring:
         clear_llm_rerank_cache(current_profile_id() or "legacy")
         job_id = enqueue_followup_job("score")
@@ -9701,11 +9715,12 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
     with transaction() as con:
         placeholders = ",".join("?" for _ in ids)
         rows = con.execute(
-            f"SELECT id, source, tags, exclude_from_recommendations FROM reads WHERE id IN ({placeholders})",
+            f"SELECT id, title, author, source, tags, exclude_from_recommendations FROM reads WHERE id IN ({placeholders})",
             ids,
         ).fetchall()
         rows_by_id = {int(row["id"]): row for row in rows}
         found_ids = [read_id for read_id in ids if read_id in rows_by_id]
+        newly_excluded_reads: list[dict[str, Any]] = []
 
         for read_id in found_ids:
             row = rows_by_id[read_id]
@@ -9757,6 +9772,13 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                 updated_count += 1
             if exclusion_changed:
                 exclusion_changed_count += 1
+                if not previous_excluded and next_excluded:
+                    newly_excluded_reads.append(
+                        {
+                            "title": row["title"],
+                            "author": row["author"],
+                        }
+                    )
             if capped_tags:
                 capped_count += 1
 
@@ -9772,6 +9794,19 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                     "capped_tags": capped_tags,
                 }
             )
+
+        if newly_excluded_reads:
+            active_reads = [
+                dict(active_row)
+                for active_row in con.execute(
+                    "SELECT title, author, rating, exclude_from_recommendations "
+                    "FROM reads WHERE COALESCE(exclude_from_recommendations, 0) = 0"
+                ).fetchall()
+            ]
+            for excluded_read in newly_excluded_reads:
+                _scrub_deleted_read_explanations_in_connection(
+                    con, excluded_read, active_reads
+                )
 
     if exclusion_changed_count > 0:
         clear_llm_rerank_cache(current_profile_id() or "legacy")
@@ -10398,6 +10433,8 @@ def _scrub_deleted_read_explanations_in_connection(
     deleted_author_key = book_author_identity_key(str(deleted_read.get("author") or ""))
     remaining_rated: list[tuple[dict[str, Any], float]] = []
     for item in remaining_reads:
+        if bool(item.get("exclude_from_recommendations")):
+            continue
         rating_val = parse_valid_read_rating(item.get("rating"))
         if rating_val is not None:
             remaining_rated.append((item, rating_val))
@@ -10416,10 +10453,38 @@ def _scrub_deleted_read_explanations_in_connection(
                     (rem_norm, format_negative_rating_label(rating_val))
                 )
 
-    scrub_author = bool(deleted_author_key) and not any(
-        book_author_identity_key(str(item.get("author") or "")) == deleted_author_key
-        for item, _rating_val in remaining_rated
-    )
+    backed_author_reasons: set[str] = set()
+    if deleted_author_key:
+        author_ratings = [
+            rating_val
+            for item, rating_val in remaining_rated
+            if book_author_identity_key(str(item.get("author") or "")) == deleted_author_key
+        ]
+        if author_ratings:
+            if any(is_positive_rating(rating_val) for rating_val in author_ratings):
+                if any(is_negative_rating(rating_val) for rating_val in author_ratings):
+                    backed_author_reasons.add(
+                        "This author has mixed ratings in your reading history"
+                    )
+                else:
+                    backed_author_reasons.add("You rated a book by this author highly")
+            elif all(is_negative_rating(rating_val) for rating_val in author_ratings):
+                global_mean = sum(
+                    rating_val for _item, rating_val in remaining_rated
+                ) / len(remaining_rated)
+                author_mean = sum(author_ratings) / len(author_ratings)
+                author_delta = (
+                    (len(author_ratings) * author_mean + 5 * global_mean)
+                    / (len(author_ratings) + 5)
+                    - global_mean
+                )
+                if author_delta < 0:
+                    backed_author_reasons.add(
+                        "Reduced: you rated a book by this author poorly"
+                        if len(author_ratings) == 1
+                        else "Reduced: you rated books by this author poorly"
+                    )
+    unbacked_author_reasons = _AUTHOR_HISTORY_REASONS - backed_author_reasons
 
     if deleted_norm_title:
         for crow in con.execute(
@@ -10457,7 +10522,7 @@ def _scrub_deleted_read_explanations_in_connection(
                     (json.dumps(filtered), int(crow["id"])),
                 )
 
-    if scrub_author:
+    if deleted_author_key and unbacked_author_reasons:
         for crow in con.execute(
             "SELECT id, author, explanation FROM candidates "
             "WHERE explanation != '[]' AND explanation LIKE '%author%'"
@@ -10470,7 +10535,7 @@ def _scrub_deleted_read_explanations_in_connection(
                 continue
             if not isinstance(parsed, list):
                 continue
-            filtered = [item for item in parsed if item not in _AUTHOR_HISTORY_REASONS]
+            filtered = [item for item in parsed if item not in unbacked_author_reasons]
             if filtered != parsed:
                 con.execute(
                     "UPDATE candidates SET explanation=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -15908,7 +15973,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             con, exclude_quarantined=True
         )
         candidate = con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,{quality_projection} "
+            f"SELECT c.id,c.status,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
             (candidate_id,),
@@ -15916,6 +15981,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
         candidate_dict = dict(candidate)
+        prior_status = str(candidate_dict.get("status") or "")
         candidate_usable_isbns = _isbn_match_keys(candidate_dict)
         unverified_quality_isbn13, _ = (
             isbn_parts(
@@ -16013,9 +16079,17 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     "content_warnings": refreshed_meta_row["content_warnings"],
                 }
         _compact_shortlist_positions_in_connection(con)
+        candidate_was_shortlisted = prior_status in {"saved", "imported"}
+        if not candidate_was_shortlisted:
+            clear_unshortlisted_candidate_prompts(con, candidate_id)
+        promotable_candidate_ids = (
+            [candidate_id, *transitioned_shortlist_ids]
+            if candidate_was_shortlisted
+            else list(transitioned_shortlist_ids)
+        )
         promoted_prompt_count = promote_shortlist_prompts_to_read(
             con,
-            [candidate_id, *transitioned_shortlist_ids],
+            promotable_candidate_ids,
             read_id,
         )
         reconcile_hidden_candidates(
@@ -16369,6 +16443,7 @@ def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
                         candidate_id,
                     ),
                 )
+                clear_unshortlisted_candidate_prompts(con, candidate_id)
                 raw_feedback_id = con.execute(
                     "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) VALUES(?,?,?,?)",
                     (candidate_id, "restore", previous_status, previous_shortlist_position),
