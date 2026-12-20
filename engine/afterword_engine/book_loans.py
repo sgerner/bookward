@@ -16,6 +16,19 @@ MAX_LOAN_COUNTERPARTY_LENGTH = 200
 MAX_LOAN_NOTE_LENGTH = 500
 
 
+class BookLoanTransferConflictError(ValueError):
+    """Raised when both source and target books hold distinct active loans during link transfer."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        conflicts: list[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.conflicts = conflicts or []
+
+
 def today_utc_iso_date() -> str:
     """Return today's UTC date formatted as YYYY-MM-DD."""
     return datetime.now(UTC).date().isoformat()

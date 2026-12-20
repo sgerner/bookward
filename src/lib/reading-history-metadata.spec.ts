@@ -104,6 +104,24 @@ describe("reading-history-metadata", () => {
     expect(matchesReadingHistorySearch(historicalManual, "Max Gladstone")).toBe(
       true,
     );
+
+    const translatedAudiobook = {
+      title: "The Three-Body Problem",
+      author: "Cixin Liu",
+      narrator: "Luke Daniels",
+      translator: "Ken Liu",
+      isbn: null,
+      source: "storygraph_csv",
+    };
+    expect(matchesReadingHistorySearch(translatedAudiobook, "luke daniels")).toBe(
+      true,
+    );
+    expect(matchesReadingHistorySearch(translatedAudiobook, "KEN LIU")).toBe(
+      true,
+    );
+    expect(matchesReadingHistorySearch(translatedAudiobook, "Moira Quirk")).toBe(
+      false,
+    );
   });
 
   it("identifies ISBN-like search queries without false positives on numeric titles", () => {

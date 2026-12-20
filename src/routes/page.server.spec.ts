@@ -202,6 +202,7 @@ describe("page actions", () => {
       "known_author",
       "matched_content_warnings",
       "metadata_confidence",
+      "narrator",
       "note",
       "owned",
       "page_count",
@@ -224,6 +225,7 @@ describe("page actions", () => {
       "synopsis",
       "tags",
       "title",
+      "translator",
     ];
     const overview = {
           recommendation_run_id: "run-1234",
@@ -353,6 +355,8 @@ describe("page actions", () => {
         tags: [],
         owned: false,
         book_format: null,
+        narrator: null,
+        translator: null,
         active_loan: null,
       },
     ]);
@@ -395,6 +399,8 @@ describe("page actions", () => {
         tags: [],
         owned: false,
         book_format: null,
+        narrator: null,
+        translator: null,
         active_loan: null,
       },
     ]);

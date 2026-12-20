@@ -206,11 +206,45 @@ export function matchesIsbnSearch(
   return Boolean(derivedIsbn10 && derivedIsbn10.includes(normalizedQuery));
 }
 
+export const MAX_CONTRIBUTOR_CREDIT_LENGTH = 300;
+
+export function normalizeContributorCredit(
+  value: unknown,
+  maxLength: number = MAX_CONTRIBUTOR_CREDIT_LENGTH,
+): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = value.normalize("NFKC").replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  return cleaned.length > maxLength ? cleaned.slice(0, maxLength).trim() || null : cleaned;
+}
+
+export function parseContributorCreditPayload(
+  value: unknown,
+  fieldLabel: string = "Contributor",
+): { ok: true; value: string | null } | { ok: false; message: string } {
+  if (value === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof value !== "string") {
+    return { ok: false, message: `${fieldLabel} must be a string or null.` };
+  }
+  const cleaned = value.normalize("NFKC").replace(/\s+/g, " ").trim();
+  if (cleaned.length > MAX_CONTRIBUTOR_CREDIT_LENGTH) {
+    return {
+      ok: false,
+      message: `${fieldLabel} must be ${MAX_CONTRIBUTOR_CREDIT_LENGTH} characters or fewer.`,
+    };
+  }
+  return { ok: true, value: cleaned || null };
+}
+
 export function matchesReadingHistorySearch(
   item: {
     title: string;
     author: string;
     additional_authors?: string | null;
+    narrator?: string | null;
+    translator?: string | null;
     isbn?: string | null;
     source: string;
     tags?: readonly string[] | null;
@@ -231,7 +265,7 @@ export function matchesReadingHistorySearch(
     : "";
   const tagsText = (item.tags ?? []).join(" ");
   const haystack = normalizeTextKey(
-    `${item.title} ${contributors} ${item.additional_authors ?? ""} ${item.source} ${sourceLabel} ${sourceProvider} ${item.isbn ?? ""} ${tagsText}`,
+    `${item.title} ${contributors} ${item.additional_authors ?? ""} ${item.narrator ?? ""} ${item.translator ?? ""} ${item.source} ${sourceLabel} ${sourceProvider} ${item.isbn ?? ""} ${tagsText}`,
   );
   if (haystack.includes(normalizedQuery)) {
     return true;

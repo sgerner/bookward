@@ -12,6 +12,7 @@ from .secrets import auth_registry_key
 
 
 TOKEN_PREFIX = "bkw_"
+FEED_TOKEN_PREFIX = "bkf_"
 TOKEN_MAX_LENGTH = 128
 TOKEN_HASH_SALT = b"bookward-api-token-v1:"
 TOKEN_HASH_ITERATIONS = 600_000
@@ -21,6 +22,12 @@ def generate_api_token() -> str:
     """Return a high-entropy token suitable for the Authorization header."""
 
     return TOKEN_PREFIX + secrets.token_urlsafe(32)
+
+
+def generate_feed_token() -> str:
+    """Return a high-entropy revocable token scoped exclusively to Atom feeds."""
+
+    return FEED_TOKEN_PREFIX + secrets.token_urlsafe(32)
 
 
 def hash_api_token(token: str, *, key: bytes | None = None) -> str:

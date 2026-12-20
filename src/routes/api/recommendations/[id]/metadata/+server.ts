@@ -4,6 +4,10 @@ import {
   parseBookFormatPayload,
   type BookFormat,
 } from "#lib/book-format.js";
+import {
+  normalizeContributorCredit,
+  parseContributorCreditPayload,
+} from "#lib/reading-history-metadata.js";
 import { parseCandidateId } from "#lib/reading-history-reviews.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 
@@ -11,12 +15,14 @@ type CandidateMetadataResponse = {
   id: number;
   owned: boolean;
   book_format: BookFormat | null;
+  narrator?: string | null;
+  translator?: string | null;
   status: string;
   job_id: string | null;
 };
 
 const METADATA_VALIDATION_MESSAGE =
-  "Provide owned (boolean) and/or book_format ('print', 'ebook', 'audiobook', or null).";
+  "Provide owned (boolean), book_format ('print', 'ebook', 'audiobook', or null), narrator, and/or translator.";
 
 const updateErrorMessage = (error: unknown) =>
   error instanceof Error
@@ -51,7 +57,12 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "book_format",
   );
-  if (!hasOwned && !hasBookFormat) {
+  const hasNarrator = Object.prototype.hasOwnProperty.call(record, "narrator");
+  const hasTranslator = Object.prototype.hasOwnProperty.call(
+    record,
+    "translator",
+  );
+  if (!hasOwned && !hasBookFormat && !hasNarrator && !hasTranslator) {
     return Response.json(
       { message: METADATA_VALIDATION_MESSAGE },
       { status: 400 },
@@ -61,6 +72,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
   const payload: {
     owned?: boolean;
     book_format?: BookFormat | null;
+    narrator?: string | null;
+    translator?: string | null;
   } = {};
 
   if (hasOwned) {
@@ -81,6 +94,31 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     payload.book_format = parsedFormat.value;
   }
 
+  if (hasNarrator) {
+    const parsedNarrator = parseContributorCreditPayload(
+      record.narrator,
+      "Narrator",
+    );
+    if (!parsedNarrator.ok) {
+      return Response.json({ message: parsedNarrator.message }, { status: 400 });
+    }
+    payload.narrator = parsedNarrator.value;
+  }
+
+  if (hasTranslator) {
+    const parsedTranslator = parseContributorCreditPayload(
+      record.translator,
+      "Translator",
+    );
+    if (!parsedTranslator.ok) {
+      return Response.json(
+        { message: parsedTranslator.message },
+        { status: 400 },
+      );
+    }
+    payload.translator = parsedTranslator.value;
+  }
+
   try {
     const updated = await engine<CandidateMetadataResponse>(
       `/api/recommendations/${parsedId.value}/metadata`,
@@ -93,6 +131,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       id: updated.id,
       owned: Boolean(updated.owned),
       book_format: normalizeBookFormat(updated.book_format),
+      narrator: normalizeContributorCredit(updated.narrator),
+      translator: normalizeContributorCredit(updated.translator),
       status: updated.status,
       job_id: updated.job_id ?? null,
     });

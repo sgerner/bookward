@@ -1,0 +1,116 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { GET, HEAD } from "./[...path]/+server.js";
+
+function feedEvent(
+  path: string | undefined,
+  options: { method?: string; search?: string; headers?: Record<string, string> } = {},
+) {
+  const method = options.method ?? "GET";
+  const search = options.search ?? "";
+  const url = new URL(`http://afterword.test/feeds/${path ?? ""}${search}`);
+  return {
+    params: { path },
+    url,
+    request: new Request(url, { method, headers: options.headers }),
+    getClientAddress: () => "127.0.0.1",
+  };
+}
+
+describe("/feeds/[...path] proxy", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("proxies GET Atom feeds with ETag and security headers", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response('<?xml version="1.0"?><feed/>', {
+        status: 200,
+        headers: {
+          "content-type": "application/atom+xml; charset=utf-8",
+          etag: '"abc123"',
+          "cache-control": "private, no-store",
+          "referrer-policy": "no-referrer",
+        },
+      }),
+    );
+
+    const response = await GET(
+      feedEvent("bkf_sample/discover.atom", {
+        search: "?limit=25",
+        headers: { accept: "application/atom+xml" },
+      }) as never,
+    );
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [target, init] = fetchSpy.mock.calls[0]!;
+    expect(target).toBe("http://127.0.0.1:8000/feeds/bkf_sample/discover.atom?limit=25");
+    expect(init?.method).toBe("GET");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/atom+xml; charset=utf-8");
+    expect(response.headers.get("etag")).toBe('"abc123"');
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(await response.text()).toContain("<feed/>");
+  });
+
+  it("proxies HEAD and 304 Not Modified responses without a body", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 200,
+          headers: {
+            "content-type": "application/atom+xml; charset=utf-8",
+            etag: '"abc123"',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 304,
+          headers: { etag: '"abc123"' },
+        }),
+      );
+
+    const headResponse = await HEAD(
+      feedEvent("bkf_sample/shortlist.atom", { method: "HEAD" }) as never,
+    );
+    expect(headResponse.status).toBe(200);
+    expect(await headResponse.text()).toBe("");
+    expect(headResponse.headers.get("etag")).toBe('"abc123"');
+    expect(headResponse.headers.get("referrer-policy")).toBe("no-referrer");
+
+    const notModified = await GET(
+      feedEvent("bkf_sample/shortlist.atom", {
+        headers: { "if-none-match": '"abc123"' },
+      }) as never,
+    );
+    expect(notModified.status).toBe(304);
+    expect(await notModified.text()).toBe("");
+    expect(notModified.headers.get("etag")).toBe('"abc123"');
+    expect(notModified.headers.get("cache-control")).toBe("private, no-store");
+  });
+
+  it("rejects traversal paths with 404 without calling upstream", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const response = await GET(feedEvent("bkf_sample/../settings") as never);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(response.status).toBe(404);
+    expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+  });
+
+  it("passes through 401 errors with sanitized JSON", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ detail: "A valid feed token is required" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const response = await GET(feedEvent("bkf_revoked/discover.atom") as never);
+    expect(response.status).toBe(401);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(await response.json()).toEqual({ detail: "A valid feed token is required" });
+  });
+});

@@ -106,17 +106,153 @@
       };
     };
   }
+  function positionPromptMenu(
+    node: HTMLElement,
+    initial: { open: boolean; panelId: string },
+  ) {
+    let current = initial;
+    let observer: ResizeObserver | null = null;
+    let listening = false;
+
+    const clearInlinePosition = (panelEl: HTMLElement | null) => {
+      if (!panelEl) return;
+      panelEl.style.removeProperty("left");
+      panelEl.style.removeProperty("top");
+      panelEl.style.removeProperty("max-height");
+    };
+
+    const syncPosition = () => {
+      if (!current.open || typeof window === "undefined") return;
+      const panelEl =
+        (document.getElementById(current.panelId) as HTMLElement | null) ??
+        node.closest<HTMLElement>('[role="dialog"]');
+      if (!panelEl) return;
+      const siteHeaderEl = document.querySelector<HTMLElement>(
+        "[data-sticky-shell] > header",
+      );
+      const mobileNavEl = document.querySelector<HTMLElement>(
+        '[data-sticky-shell] > nav[aria-label="Mobile navigation"]',
+      );
+      const triggerEl = Array.from(
+        document.querySelectorAll<HTMLElement>(
+          "[data-popover-root] > button[aria-controls]",
+        ),
+      ).find((btn) => btn.getAttribute("aria-controls") === current.panelId);
+      if (!triggerEl) return;
+
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      let headerBottom = 0;
+      if (siteHeaderEl) {
+        const headerPos = getComputedStyle(siteHeaderEl).position;
+        if (headerPos === "sticky" || headerPos === "fixed") {
+          headerBottom = Math.max(0, siteHeaderEl.getBoundingClientRect().bottom);
+        }
+      }
+      const minTop = Math.max(8, Math.ceil(headerBottom + 8));
+
+      let bottomLimit = vh;
+      if (mobileNavEl) {
+        const navStyle = getComputedStyle(mobileNavEl);
+        if (navStyle.display !== "none") {
+          bottomLimit = Math.min(
+            vh,
+            Math.max(0, mobileNavEl.getBoundingClientRect().top),
+          );
+        }
+      }
+      const maxBottom = Math.max(minTop + 80, Math.floor(bottomLimit - 8));
+      panelEl.style.maxHeight = `${Math.max(80, maxBottom - minTop)}px`;
+
+      const triggerRect = triggerEl.getBoundingClientRect();
+      const panelRect = panelEl.getBoundingClientRect();
+      const panelWidth =
+        panelRect.width || Math.min(320, Math.max(180, vw - 16));
+      const panelHeight = panelRect.height || 200;
+
+      const rawLeft = triggerRect.left;
+      const clampedLeft = Math.min(
+        Math.max(8, Math.round(rawLeft)),
+        Math.max(8, Math.floor(vw - panelWidth - 8)),
+      );
+
+      const GAP = 8;
+      const belowTop = Math.max(minTop, triggerRect.bottom + GAP);
+      const aboveTop = triggerRect.top - GAP - panelHeight;
+      const spaceBelow = maxBottom - (triggerRect.bottom + GAP);
+      const spaceAbove = triggerRect.top - GAP - minTop;
+
+      let nextTop: number;
+      if (belowTop + panelHeight <= maxBottom || spaceBelow >= spaceAbove) {
+        nextTop = Math.round(
+          Math.min(belowTop, Math.max(minTop, maxBottom - panelHeight)),
+        );
+      } else if (aboveTop >= minTop) {
+        nextTop = Math.round(
+          Math.min(aboveTop, Math.max(minTop, maxBottom - panelHeight)),
+        );
+      } else {
+        nextTop = minTop;
+      }
+
+      panelEl.style.left = `${clampedLeft}px`;
+      panelEl.style.top = `${nextTop}px`;
+    };
+
+    const startListening = () => {
+      if (listening || typeof window === "undefined") return;
+      listening = true;
+      window.addEventListener("resize", syncPosition);
+      window.addEventListener("scroll", syncPosition, true);
+      if (typeof ResizeObserver !== "undefined") {
+        observer = new ResizeObserver(syncPosition);
+        observer.observe(node);
+      }
+      requestAnimationFrame(syncPosition);
+    };
+
+    const stopListening = () => {
+      if (!listening || typeof window === "undefined") return;
+      listening = false;
+      window.removeEventListener("resize", syncPosition);
+      window.removeEventListener("scroll", syncPosition, true);
+      observer?.disconnect();
+      observer = null;
+      const panelEl =
+        (document.getElementById(current.panelId) as HTMLElement | null) ??
+        node.closest<HTMLElement>('[role="dialog"]');
+      clearInlinePosition(panelEl);
+    };
+
+    if (current.open) startListening();
+
+    return {
+      update(next: { open: boolean; panelId: string }) {
+        current = next;
+        if (current.open) {
+          startListening();
+          syncPosition();
+        } else {
+          stopListening();
+        }
+      },
+      destroy() {
+        stopListening();
+      },
+    };
+  }
 </script>
 
 {#if activeChallenges.length > 0}
   <PopoverDialog
     bind:open
+    topLayer
     triggerClass={compact
       ? "btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
       : "btn btn-sm btn-reflow min-h-10 preset-tonal-surface"}
     triggerLabel={`Assign ${bookTitle} to a challenge prompt`}
     dialogLabel={`Assign ${bookTitle} to a challenge prompt`}
-    panelClass="absolute left-0 top-full z-30 mt-2 w-80 max-w-[min(22rem,calc(100vw-1.5rem))] rounded-xl border border-surface-300-700 bg-surface-50-950 p-3 shadow-xl"
+    panelClass="fixed left-0 top-0 right-auto bottom-auto z-50 m-0 min-w-0 w-[min(20rem,calc(100vw-1rem))] overflow-x-hidden overflow-y-auto rounded-xl border border-surface-300-700 bg-surface-50-950 p-3 shadow-xl"
   >
     {#snippet trigger()}
       <ListChecks size={compact ? 14 : 15} aria-hidden="true" />
@@ -124,8 +260,12 @@
         {assignedCount > 0 ? `Prompt (${assignedCount})` : "Assign to prompt"}
       </span>
     {/snippet}
-    {#snippet children({ close })}
-      <div class="space-y-2.5" data-assign-to-prompt-panel>
+    {#snippet children({ close, panelId })}
+      <div
+        class="space-y-2.5"
+        data-assign-to-prompt-panel
+        use:positionPromptMenu={{ open, panelId }}
+      >
         <div class="flex items-start justify-between gap-2 border-b border-surface-300-700/40 pb-2">
           <div class="min-w-0">
             <p class="text-xs font-semibold text-surface-950-50">

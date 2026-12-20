@@ -1039,3 +1039,56 @@ def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignme
         decisions_by_title = {item["title"]: item for item in body["decisions"]}
         assert decisions_by_title["Endless Tome"]["owned"] is True
         assert decisions_by_title["Endless Tome"]["book_format"] == "print"
+
+
+def test_library_export_includes_narrator_and_translator_with_csv_neutralization(
+    database,
+):
+    headers = authenticated_headers()
+    with connect() as con:
+        con.execute(
+            "INSERT INTO reads "
+            "(title, author, narrator, translator, rating, source) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "The Three-Body Problem",
+                "Cixin Liu",
+                "=CMD('calc')",
+                "+Ken Liu",
+                5,
+                "storygraph_csv",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, narrator, translator, status, normalized_key) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "Solaris",
+                "Stanisław Lem",
+                "-Simon Vance",
+                "@Joanna Kilmartin",
+                "saved",
+                "solaris::stanislaw lem",
+            ),
+        )
+
+    with TestClient(app) as client:
+        csv_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert csv_res.status_code == 200
+        rows = list(csv.DictReader(io.StringIO(csv_res.text)))
+        assert "Narrator" in LIBRARY_CSV_HEADERS
+        assert "Translator" in LIBRARY_CSV_HEADERS
+        by_title = {row["Title"]: row for row in rows}
+        assert by_title["The Three-Body Problem"]["Narrator"] == "'=CMD('calc')"
+        assert by_title["The Three-Body Problem"]["Translator"] == "'+Ken Liu"
+        assert by_title["Solaris"]["Narrator"] == "'-Simon Vance"
+        assert by_title["Solaris"]["Translator"] == "'@Joanna Kilmartin"
+
+        json_res = client.get("/api/export/library?format=json", headers=headers)
+        assert json_res.status_code == 200
+        body = json_res.json()
+        assert body["reads"][0]["narrator"] == "=CMD('calc')"
+        assert body["reads"][0]["translator"] == "+Ken Liu"
+        assert body["shortlist"][0]["narrator"] == "-Simon Vance"
+        assert body["shortlist"][0]["translator"] == "@Joanna Kilmartin"

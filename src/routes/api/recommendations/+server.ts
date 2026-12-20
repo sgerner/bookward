@@ -137,6 +137,8 @@ const querySchema = z
         })
         .optional(),
     ),
+    narrator: z.string().trim().max(300).optional(),
+    translator: z.string().trim().max(300).optional(),
     on_loan_only: z.preprocess(
       (value) => {
         if (value === undefined || value === null || value === "") return undefined;
@@ -274,6 +276,12 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.book_format) {
     params.set("book_format", parsed.data.book_format);
+  }
+  if (parsed.data.narrator) {
+    params.set("narrator", parsed.data.narrator);
+  }
+  if (parsed.data.translator) {
+    params.set("translator", parsed.data.translator);
   }
   if (parsed.data.on_loan_only) {
     params.set("on_loan_only", "true");

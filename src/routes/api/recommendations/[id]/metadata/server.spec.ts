@@ -50,6 +50,8 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       id: 14,
       owned: true,
       book_format: "print",
+      narrator: null,
+      translator: null,
       status: "saved",
       job_id: null,
     });
@@ -58,15 +60,36 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       id: 14,
       owned: true,
       book_format: null,
+      narrator: "Moira Quirk",
+      translator: "Ken Liu",
       status: "saved",
       job_id: null,
     });
-    const clearResp = await PUT(makeEvent("14", { book_format: null }));
+    const clearResp = await PUT(
+      makeEvent("14", {
+        book_format: null,
+        narrator: "  Moira   Quirk ",
+        translator: "Ken Liu",
+      }),
+    );
     expect(clearResp.status).toBe(200);
+    expect(mockedEngine).toHaveBeenLastCalledWith(
+      "/api/recommendations/14/metadata",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          book_format: null,
+          narrator: "Moira Quirk",
+          translator: "Ken Liu",
+        }),
+      },
+    );
     expect(await clearResp.json()).toEqual({
       id: 14,
       owned: true,
       book_format: null,
+      narrator: "Moira Quirk",
+      translator: "Ken Liu",
       status: "saved",
       job_id: null,
     });
@@ -86,6 +109,8 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
     expect((await PUT(makeEvent("14", { book_format: "scroll" }))).status).toBe(
       400,
     );
+    expect((await PUT(makeEvent("14", { narrator: 123 }))).status).toBe(400);
+    expect((await PUT(makeEvent("14", { translator: true }))).status).toBe(400);
     expect(mockedEngine).not.toHaveBeenCalled();
   });
 
