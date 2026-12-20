@@ -25,7 +25,7 @@
 		activeClass = 'preset-filled-secondary-500',
 		inactiveClass = 'preset-tonal-surface text-surface-700-300 hover:preset-tonal-secondary',
 		focusClass = 'focus-ring',
-		class: className = 'flex min-w-0 w-full flex-wrap items-center gap-1 rounded-2xl bg-surface-50-950/60 p-1 sm:w-auto',
+		class: className = 'flex min-w-0 flex-wrap items-center gap-2',
 		onSelect,
 	}: {
 		tabs: readonly SegmentedTabOption<Value>[];
@@ -140,7 +140,7 @@
 			disabled={tab.disabled}
 			tabindex={!tab.disabled && activeIndex === index ? 0 : -1}
 			data-selected={selected ? 'true' : 'false'}
-			class={`segmented-tab relative flex min-h-10 min-w-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-2 text-center text-sm leading-tight sm:flex-none sm:px-4 ${selected ? `font-semibold ${activeClass}` : `font-normal ${inactiveClass}`} ${focusClass}`.trim()}
+			class={`segmented-tab relative flex min-h-10 min-w-0 items-center justify-center gap-1.5 rounded-full px-4 py-2 text-center text-sm leading-tight ${selected ? `font-semibold ${activeClass}` : `font-normal ${inactiveClass}`} ${focusClass}`.trim()}
 			onclick={() => activateIndex(index)}
 		>
 			<span>{tab.label}</span>{#if tab.count !== undefined}{' '}<span
@@ -151,11 +151,6 @@
 </div>
 
 <style>
-	.segmented-tablist {
-		border: 1px solid color-mix(in oklab, var(--control-border, currentColor) 35%, transparent);
-		backdrop-filter: blur(8px);
-	}
-
 	.segmented-tab {
 		border: 1px solid transparent;
 		transition:
