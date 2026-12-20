@@ -4451,6 +4451,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
         GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION,
         HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION,
         LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION,
+        NARRATOR_TRANSLATOR_MIGRATION_VERSION,
         OWNED_FORMAT_MIGRATION_VERSION,
         PAGE_COUNT_MIGRATION_VERSION,
         PERSONAL_TAGS_MIGRATION_VERSION,
@@ -4483,7 +4484,8 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     assert READING_CHALLENGES_MIGRATION_VERSION < MIGRATIONS[-1][0]
     assert CUSTOM_LISTS_MIGRATION_VERSION < MIGRATIONS[-1][0]
     assert BOOK_LOANS_MIGRATION_VERSION < MIGRATIONS[-1][0]
-    assert CONTENT_WARNINGS_MIGRATION_VERSION == MIGRATIONS[-1][0]
+    assert CONTENT_WARNINGS_MIGRATION_VERSION < MIGRATIONS[-1][0]
+    assert NARRATOR_TRANSLATOR_MIGRATION_VERSION == MIGRATIONS[-1][0]
     db_module._validate_migrations()
 
     for invalid_migrations in (

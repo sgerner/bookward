@@ -953,3 +953,495 @@ def test_delete_reading_history_endpoint_end_to_end(tmp_path, monkeypatch):
                 )
                 == []
             )
+
+
+def _seed_read_with_exclusion(
+    con,
+    *,
+    title: str,
+    author: str,
+    rating: float | None,
+    excluded: bool = False,
+) -> int:
+    con.execute(
+        "INSERT INTO reads(title, author, rating, source, exclude_from_recommendations) "
+        "VALUES(?, ?, ?, 'manual', ?)",
+        (title, author, rating, int(excluded)),
+    )
+    return int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+
+def _recommendation_explanations_by_id(client: TestClient) -> dict[int, list[str]]:
+    resp = client.get("/api/recommendations?status=recommended&limit=100")
+    assert resp.status_code == 200
+    payload = resp.json()
+    items = payload["items"] if isinstance(payload, dict) else payload
+    return {int(item["id"]): list(item.get("explanation") or []) for item in items}
+
+
+def test_scrub_helper_ignores_excluded_reads_and_validates_author_reasons(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "scrub_helper_author.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        cand_excluded_sibling = _seed_source_and_candidate(
+            con,
+            title="Orbit One",
+            author="Author Excl",
+            explanation=[
+                format_positive_read_explanation("Excl Title"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="orbit-one|author-excl",
+        )
+        cand_mixed_to_pos = _seed_source_and_candidate(
+            con,
+            title="Orbit Two",
+            author="Author MixedToPos",
+            explanation=[
+                "This author has mixed ratings in your reading history",
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="orbit-two|author-mixedtopos",
+        )
+        cand_pos_to_mixed = _seed_source_and_candidate(
+            con,
+            title="Orbit Three",
+            author="Author PosToMixed",
+            explanation=[
+                "You rated a book by this author highly",
+                "This author has mixed ratings in your reading history",
+                "From Test Feed",
+            ],
+            normalized_key="orbit-three|author-postomixed",
+        )
+        cand_plural_to_singular = _seed_source_and_candidate(
+            con,
+            title="Orbit Four",
+            author="Author Neg",
+            explanation=[
+                "Reduced: you rated books by this author poorly",
+                "Reduced: you rated a book by this author poorly",
+                "From Test Feed",
+            ],
+            normalized_key="orbit-four|author-neg",
+        )
+        cand_neg_zero_delta = _seed_source_and_candidate(
+            con,
+            title="Orbit Five",
+            author="Author ZeroDelta",
+            explanation=[
+                "Reduced: you rated a book by this author poorly",
+                "From Test Feed",
+            ],
+            normalized_key="orbit-five|author-zerodelta",
+        )
+        cand_neutral = _seed_source_and_candidate(
+            con,
+            title="Orbit Six",
+            author="Author Neutral",
+            explanation=[
+                "You rated a book by this author highly",
+                "Reduced: you rated a book by this author poorly",
+                "From Test Feed",
+            ],
+            normalized_key="orbit-six|author-neutral",
+        )
+
+        # 1. Excluded sibling read does not keep title or author reasons backed.
+        _scrub_deleted_read_explanations_in_connection(
+            con,
+            {"title": "Excl Title", "author": "Author Excl"},
+            [
+                {
+                    "title": "Excl Title",
+                    "author": "Author Excl",
+                    "rating": 5.0,
+                    "exclude_from_recommendations": 1,
+                }
+            ],
+        )
+
+        # 2. Only a positive active read remains: mixed is scrubbed, positive is kept.
+        _scrub_deleted_read_explanations_in_connection(
+            con,
+            {"title": "Low Book", "author": "Author MixedToPos"},
+            [{"title": "High Book", "author": "Author MixedToPos", "rating": 5.0}],
+        )
+
+        # 3. Both positive and negative active reads remain: positive is scrubbed, mixed is kept.
+        _scrub_deleted_read_explanations_in_connection(
+            con,
+            {"title": "Other Book", "author": "Author PosToMixed"},
+            [
+                {"title": "High Book", "author": "Author PosToMixed", "rating": 5.0},
+                {"title": "Low Book", "author": "Author PosToMixed", "rating": 1.0},
+            ],
+        )
+
+        # 4. Single negative active read remains with higher global mean: plural is scrubbed, singular is kept.
+        _scrub_deleted_read_explanations_in_connection(
+            con,
+            {"title": "Bad Book 2", "author": "Author Neg"},
+            [
+                {"title": "Bad Book 1", "author": "Author Neg", "rating": 1.0},
+                {"title": "Anchor Great", "author": "Author Anchor", "rating": 5.0},
+            ],
+        )
+
+        # 5. Single negative active read is the only rated read (author_delta == 0): singular is scrubbed.
+        _scrub_deleted_read_explanations_in_connection(
+            con,
+            {"title": "Solo Bad 2", "author": "Author ZeroDelta"},
+            [{"title": "Solo Bad 1", "author": "Author ZeroDelta", "rating": 1.0}],
+        )
+
+        # 6. Only a neutral 3★ active read remains: all author reasons are scrubbed.
+        _scrub_deleted_read_explanations_in_connection(
+            con,
+            {"title": "Old Fav", "author": "Author Neutral"},
+            [{"title": "Mid Book", "author": "Author Neutral", "rating": 3.0}],
+        )
+
+    with connect() as con:
+        def _expl(cid: int) -> list[str]:
+            return json.loads(
+                con.execute(
+                    "SELECT explanation FROM candidates WHERE id=?", (cid,)
+                ).fetchone()[0]
+            )
+
+        assert _expl(cand_excluded_sibling["id"]) == ["From Test Feed"]
+        assert _expl(cand_mixed_to_pos["id"]) == [
+            "You rated a book by this author highly",
+            "From Test Feed",
+        ]
+        assert _expl(cand_pos_to_mixed["id"]) == [
+            "This author has mixed ratings in your reading history",
+            "From Test Feed",
+        ]
+        assert _expl(cand_plural_to_singular["id"]) == [
+            "Reduced: you rated a book by this author poorly",
+            "From Test Feed",
+        ]
+        assert _expl(cand_neg_zero_delta["id"]) == ["From Test Feed"]
+        assert _expl(cand_neutral["id"]) == ["From Test Feed"]
+
+
+def test_single_exclusion_and_v1_update_scrub_stale_explanations(tmp_path, monkeypatch):
+    from afterword_engine import profiles
+    from auth_helpers import authenticated_headers
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "single_excl_scrub.db"))
+    initialize(seed_demo=False)
+    headers = authenticated_headers()
+    v1_token = profiles.create_profile_api_token(
+        "legacy", "scrub-v1-test", scope="read_write"
+    )["token"]
+
+    with transaction() as con:
+        solo_id = _seed_read_with_exclusion(
+            con, title="Solo Gem", author="Solo Author", rating=5.0
+        )
+        shared_id = _seed_read_with_exclusion(
+            con, title="Shared Epic", author="Shared Author", rating=5.0
+        )
+        _seed_read_with_exclusion(
+            con, title="Shared Epic", author="Shared Author (Edition)", rating=4.0
+        )
+        _seed_read_with_exclusion(
+            con, title="Shared Followup", author="Shared Author", rating=4.5
+        )
+        v1_id = _seed_read_with_exclusion(
+            con, title="V1 Favorite", author="V1 Author", rating=5.0
+        )
+
+        cand_solo = _seed_source_and_candidate(
+            con,
+            title="Solo Rec",
+            author="Solo Author",
+            explanation=[
+                format_positive_read_explanation("Solo Gem"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="solo-rec|solo-author",
+        )
+        cand_shared = _seed_source_and_candidate(
+            con,
+            title="Shared Rec",
+            author="Shared Author",
+            explanation=[
+                format_positive_read_explanation("Shared Epic"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="shared-rec|shared-author",
+        )
+        cand_v1 = _seed_source_and_candidate(
+            con,
+            title="V1 Rec",
+            author="V1 Author",
+            explanation=[
+                format_positive_read_explanation("V1 Favorite"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="v1-rec|v1-author",
+        )
+
+    with TestClient(app, headers=headers) as client:
+        resp_solo = client.put(
+            f"/api/reading-history/{solo_id}",
+            json={"exclude_from_recommendations": True},
+        )
+        assert resp_solo.status_code == 200
+        assert resp_solo.json()["job_id"] is not None
+
+        resp_shared = client.put(
+            f"/api/reading-history/{shared_id}",
+            json={"exclude_from_recommendations": True},
+        )
+        assert resp_shared.status_code == 200
+        assert resp_shared.json()["job_id"] is not None
+
+        resp_v1 = client.put(
+            f"/api/v1/reading-history/{v1_id}",
+            json={"exclude_from_recommendations": True},
+            headers={"Authorization": f"Bearer {v1_token}"},
+        )
+        assert resp_v1.status_code == 200
+        assert resp_v1.json()["job_id"] is not None
+
+        explanations = _recommendation_explanations_by_id(client)
+        assert explanations[cand_solo["id"]] == ["From Test Feed"]
+        assert explanations[cand_shared["id"]] == [
+            format_positive_read_explanation("Shared Epic"),
+            "You rated a book by this author highly",
+            "From Test Feed",
+        ]
+        assert explanations[cand_v1["id"]] == ["From Test Feed"]
+
+
+def test_rating_edits_scrub_stale_explanations(tmp_path, monkeypatch):
+    from auth_helpers import authenticated_headers
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "rating_edits_scrub.db"))
+    initialize(seed_demo=False)
+    headers = authenticated_headers()
+
+    with transaction() as con:
+        _seed_read_with_exclusion(
+            con, title="Anchor Five", author="Anchor Author", rating=5.0
+        )
+        r_5_to_1 = _seed_read_with_exclusion(
+            con, title="Drop To One", author="Author One", rating=5.0
+        )
+        r_5_to_3 = _seed_read_with_exclusion(
+            con, title="Drop To Three", author="Author Three", rating=5.0
+        )
+        r_5_to_null = _seed_read_with_exclusion(
+            con, title="Drop To Null", author="Author Null", rating=5.0
+        )
+        r_1_to_5 = _seed_read_with_exclusion(
+            con, title="Rise To Five", author="Author Rise", rating=1.0
+        )
+        r_mixed_drop = _seed_read_with_exclusion(
+            con, title="Mixed Drop", author="Author Mixed", rating=5.0
+        )
+        _seed_read_with_exclusion(
+            con, title="Mixed Stay", author="Author Mixed", rating=5.0
+        )
+
+        cand_1 = _seed_source_and_candidate(
+            con,
+            title="Rec One",
+            author="Author One",
+            explanation=[
+                format_positive_read_explanation("Drop To One"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="rec-one|author-one",
+        )
+        cand_3 = _seed_source_and_candidate(
+            con,
+            title="Rec Three",
+            author="Author Three",
+            explanation=[
+                format_positive_read_explanation("Drop To Three"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="rec-three|author-three",
+        )
+        cand_null = _seed_source_and_candidate(
+            con,
+            title="Rec Null",
+            author="Author Null",
+            explanation=[
+                format_positive_read_explanation("Drop To Null"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="rec-null|author-null",
+        )
+        cand_rise = _seed_source_and_candidate(
+            con,
+            title="Rec Rise",
+            author="Author Rise",
+            explanation=[
+                format_negative_read_explanation(1.0, "Rise To Five"),
+                "Reduced: you rated a book by this author poorly",
+                "From Test Feed",
+            ],
+            normalized_key="rec-rise|author-rise",
+        )
+        cand_mixed_pos = _seed_source_and_candidate(
+            con,
+            title="Rec Mixed Pos",
+            author="Author Mixed",
+            explanation=[
+                "You rated a book by this author highly",
+                "This author has mixed ratings in your reading history",
+                "From Test Feed",
+            ],
+            normalized_key="rec-mixed-pos|author-mixed",
+        )
+
+    with TestClient(app, headers=headers) as client:
+        assert client.put(f"/api/reading-history/{r_5_to_1}", json={"rating": 1}).status_code == 200
+        assert client.put(f"/api/reading-history/{r_5_to_3}", json={"rating": 3}).status_code == 200
+        assert client.put(f"/api/reading-history/{r_5_to_null}", json={"rating": None}).status_code == 200
+        assert client.put(f"/api/reading-history/{r_1_to_5}", json={"rating": 5}).status_code == 200
+        assert client.put(f"/api/reading-history/{r_mixed_drop}", json={"rating": 1}).status_code == 200
+
+        explanations = _recommendation_explanations_by_id(client)
+        assert explanations[cand_1["id"]] == ["From Test Feed"]
+        assert explanations[cand_3["id"]] == ["From Test Feed"]
+        assert explanations[cand_null["id"]] == ["From Test Feed"]
+        assert explanations[cand_rise["id"]] == ["From Test Feed"]
+        assert explanations[cand_mixed_pos["id"]] == [
+            "From Test Feed",
+            "This author has mixed ratings in your reading history",
+        ]
+
+
+def test_bulk_exclusion_and_restore_items_scrub_stale_explanations(
+    tmp_path, monkeypatch
+):
+    from auth_helpers import authenticated_headers
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "bulk_excl_scrub.db"))
+    initialize(seed_demo=False)
+    headers = authenticated_headers()
+
+    with transaction() as con:
+        r_bulk = _seed_read_with_exclusion(
+            con, title="Bulk Book One", author="Bulk Author One", rating=5.0
+        )
+        r_restore = _seed_read_with_exclusion(
+            con, title="Bulk Book Two", author="Bulk Author Two", rating=5.0
+        )
+
+        cand_bulk = _seed_source_and_candidate(
+            con,
+            title="Bulk Rec One",
+            author="Bulk Author One",
+            explanation=[
+                format_positive_read_explanation("Bulk Book One"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="bulk-rec-one|bulk-author-one",
+        )
+        cand_restore = _seed_source_and_candidate(
+            con,
+            title="Bulk Rec Two",
+            author="Bulk Author Two",
+            explanation=[
+                format_positive_read_explanation("Bulk Book Two"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="bulk-rec-two|bulk-author-two",
+        )
+
+    with TestClient(app, headers=headers) as client:
+        resp_bulk = client.post(
+            "/api/reading-history/bulk-edit",
+            json={"ids": [r_bulk], "exclude_from_recommendations": True},
+        )
+        assert resp_bulk.status_code == 200
+        assert resp_bulk.json()["job_id"] is not None
+
+        explanations_after_bulk = _recommendation_explanations_by_id(client)
+        assert explanations_after_bulk[cand_bulk["id"]] == ["From Test Feed"]
+        assert explanations_after_bulk[cand_restore["id"]] == [
+            format_positive_read_explanation("Bulk Book Two"),
+            "You rated a book by this author highly",
+            "From Test Feed",
+        ]
+
+        resp_restore = client.post(
+            "/api/reading-history/bulk-edit",
+            json={
+                "restore_items": [
+                    {"id": r_restore, "exclude_from_recommendations": True}
+                ]
+            },
+        )
+        assert resp_restore.status_code == 200
+        assert resp_restore.json()["job_id"] is not None
+
+        explanations_after_restore = _recommendation_explanations_by_id(client)
+        assert explanations_after_restore[cand_restore["id"]] == ["From Test Feed"]
+
+
+def test_delete_with_excluded_sibling_scrubs_stale_explanations(tmp_path, monkeypatch):
+    from auth_helpers import authenticated_headers
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "delete_excl_sibling.db"))
+    initialize(seed_demo=False)
+    headers = authenticated_headers()
+
+    with transaction() as con:
+        active_id = _seed_read_with_exclusion(
+            con, title="Twin Star", author="Twin Author", rating=5.0, excluded=False
+        )
+        _seed_read_with_exclusion(
+            con,
+            title="Twin Star",
+            author="Twin Author (Edition 2)",
+            rating=5.0,
+            excluded=True,
+        )
+        _seed_read_with_exclusion(
+            con,
+            title="Twin Star Sequel",
+            author="Twin Author",
+            rating=5.0,
+            excluded=True,
+        )
+        cand = _seed_source_and_candidate(
+            con,
+            title="Twin Rec",
+            author="Twin Author",
+            explanation=[
+                format_positive_read_explanation("Twin Star"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="twin-rec|twin-author",
+        )
+
+    with TestClient(app, headers=headers) as client:
+        resp = client.delete(f"/api/reading-history/{active_id}")
+        assert resp.status_code == 200
+
+        explanations = _recommendation_explanations_by_id(client)
+        assert explanations[cand["id"]] == ["From Test Feed"]

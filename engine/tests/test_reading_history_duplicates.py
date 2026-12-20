@@ -1054,10 +1054,6 @@ def test_merge_preserves_narrator_and_translator_credits_when_columns_exist(data
     headers = authenticated_headers()
     client = TestClient(app, headers=headers)
     with transaction() as con:
-        # Simulate PR #887 Migration 64 adding narrator and translator columns on reads
-        con.execute("ALTER TABLE reads ADD COLUMN narrator TEXT")
-        con.execute("ALTER TABLE reads ADD COLUMN translator TEXT")
-
         keeper_id = _insert_read(
             con,
             title="The Odyssey",

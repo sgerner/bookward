@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Isolated Playwright tooling environment for scripts/reflow_overlay_audit.py"
 requires-python = ">=3.12"
 dependencies = [
-  "playwright==1.65.3",
+  "playwright==1.66.0",
 ]
 
 [tool.uv]

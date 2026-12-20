@@ -21,6 +21,7 @@
     Mail,
     MessageCircle,
     RefreshCw,
+    Rss,
     Search,
     Send,
     Settings2,
@@ -183,6 +184,8 @@
     optimisticLibrarr,
     revealedApiToken,
     apiTokenCopyStatus = $bindable<ApiTokenCopyStatus | null>(null),
+    revealedFeedToken = null,
+    feedTokenCopyStatus = $bindable<ApiTokenCopyStatus | null>(null),
     setPending,
     isPending,
     onOptimisticUnmuteSeries,
@@ -230,6 +233,8 @@
     optimisticLibrarr: OptimisticFactory;
     revealedApiToken: string | null;
     apiTokenCopyStatus?: ApiTokenCopyStatus | null;
+    revealedFeedToken?: string | null;
+    feedTokenCopyStatus?: ApiTokenCopyStatus | null;
     setPending: SetPendingFn;
     isPending: (key: string) => boolean;
     onOptimisticUnmuteSeries?: (key: string, bannerKey?: string) => OptimisticFactory;
@@ -378,15 +383,23 @@
     return `${parts[0]}, ${parts[1]}, and ${parts[2]}`;
   }
 
-  let libraryExportFormat = $state<"csv" | "json" | null>(null);
+  let libraryExportFormat = $state<"csv" | "json" | "ics" | null>(null);
   let libraryExportError = $state("");
 
-  async function downloadLibraryExport(format: "csv" | "json") {
+  async function downloadLibraryExport(format: "csv" | "json" | "ics") {
     if (typeof window === "undefined" || libraryExportFormat !== null) return;
     libraryExportFormat = format;
     libraryExportError = "";
+    const endpoint =
+      format === "ics"
+        ? "/api/export/upcoming-releases?scope=all"
+        : `/api/export/library?format=${format}`;
+    const fallbackErrorMessage =
+      format === "ics"
+        ? "Could not export upcoming releases as an iCalendar (.ics) file. Please try again in a moment."
+        : `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`;
     try {
-      const response = await fetch(`/api/export/library?format=${format}`, {
+      const response = await fetch(endpoint, {
         headers: { ...profileHeaders },
       });
       if (!response.ok) {
@@ -394,20 +407,17 @@
           message?: unknown;
           detail?: unknown;
         };
-        throw new Error(
-          payloadErrorMessage(
-            payload,
-            `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`,
-          ),
-        );
+        throw new Error(payloadErrorMessage(payload, fallbackErrorMessage));
       }
       const blob = await response.blob();
       const disposition = response.headers.get("content-disposition") ?? "";
       const filenameMatch = /filename="?([^";]+)"?/i.exec(disposition);
       const fallbackDate = new Date().toISOString().slice(0, 10);
-      const filename =
-        filenameMatch?.[1]?.trim() ||
-        `bookward-library-${fallbackDate}.${format}`;
+      const fallbackFilename =
+        format === "ics"
+          ? `bookward-upcoming-releases-${fallbackDate}.ics`
+          : `bookward-library-${fallbackDate}.${format}`;
+      const filename = filenameMatch?.[1]?.trim() || fallbackFilename;
       if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
         const objectUrl = URL.createObjectURL(blob);
         const link = document.createElement("a");
@@ -423,10 +433,7 @@
         }
       }
     } catch (error) {
-      libraryExportError = clientFetchErrorMessage(
-        error,
-        `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`,
-      );
+      libraryExportError = clientFetchErrorMessage(error, fallbackErrorMessage);
     } finally {
       libraryExportFormat = null;
     }
@@ -1773,6 +1780,23 @@
       (token) => !token.revoked_at && !revokedApiTokenIds.has(token.id),
     ),
   );
+  let revokedFeedTokenIds = $state(new Set<number>());
+  let feedTokenExpiration = $state<ApiTokenExpirationPreset>("never");
+  let customFeedTokenDate = $state("");
+  const feedTokens = $derived(
+    (profile.feed_tokens ?? []).filter(
+      (token) => !token.revoked_at && !revokedFeedTokenIds.has(token.id),
+    ),
+  );
+  const feedSupportedSavedViews = $derived(
+    normalizeSavedFilterPresets(profile.saved_filter_presets ?? []).filter(
+      (preset) =>
+        !(
+          preset.filters.search_mode === "semantic" &&
+          preset.filters.q.trim().length > 0
+        ),
+    ),
+  );
 
   let digestEnabledOverride = $state<boolean | null>(null);
   let digestOnlyNewOverride = $state<boolean | null>(null);
@@ -1849,6 +1873,9 @@
     apiTokenScope = DEFAULT_API_TOKEN_SCOPE;
     apiTokenExpiration = DEFAULT_API_TOKEN_EXPIRATION;
     customApiTokenDate = "";
+    revokedFeedTokenIds = new Set();
+    feedTokenExpiration = "never";
+    customFeedTokenDate = "";
     digestDeliveries = data.digestDeliveries ?? null;
   });
 
@@ -2206,6 +2233,26 @@
     };
   }
 
+  function optimisticRevokeFeedToken(formData: FormData) {
+    const id = Number(formData.get("id"));
+    if (!Number.isInteger(id)) return;
+    const previous = revokedFeedTokenIds.has(id);
+    revokedFeedTokenIds = new Set([...revokedFeedTokenIds, id]);
+    return {
+      commit: () => {
+        const next = new Set(revokedFeedTokenIds);
+        next.delete(id);
+        revokedFeedTokenIds = next;
+      },
+      rollback: () => {
+        if (previous) return;
+        const next = new Set(revokedFeedTokenIds);
+        next.delete(id);
+        revokedFeedTokenIds = next;
+      },
+    };
+  }
+
   function optimisticDigestSettings(formData: FormData) {
     const previousOverrides = {
       enabled: digestEnabledOverride,
@@ -2304,6 +2351,15 @@
       revealedApiToken ?? "",
       navigator.clipboard,
     );
+  }
+
+  async function copyFeedUrl(url: string, label: string) {
+    feedTokenCopyStatus = null;
+    await tick();
+    const result = await copyApiTokenText(url, navigator.clipboard);
+    feedTokenCopyStatus = result.error
+      ? result
+      : { error: false, message: `${label} copied to clipboard.` };
   }
 
   const backupDisplayTime = new Intl.DateTimeFormat("en", {
@@ -2809,7 +2865,11 @@
     class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
   >
     <StatusRegion
-      message={libraryExportFormat ? `Preparing ${libraryExportFormat.toUpperCase()} library export…` : ""}
+      message={libraryExportFormat === "ics"
+        ? "Preparing upcoming releases (.ics) calendar export…"
+        : libraryExportFormat
+          ? `Preparing ${libraryExportFormat.toUpperCase()} library export…`
+          : ""}
       immediate
       paused={activeView !== "settings"}
     />
@@ -2832,10 +2892,10 @@
             >
               Export your library
             </h2>
-            <span class="badge preset-tonal-surface">CSV &amp; JSON</span>
+            <span class="badge preset-tonal-surface">CSV, JSON &amp; ICS</span>
           </div>
           <p class="mt-1 text-sm leading-6 text-surface-700-300">
-            Download your active profile&rsquo;s reading history, shortlist, and past decisions in open formats. CSV opens in spreadsheets. Bookward can re-import reading history from CSV, but skips shortlist and decision rows. JSON preserves full reread history, shortlist positions, tags, and notes.
+            Download your active profile&rsquo;s reading history, shortlist, and past decisions in open formats. CSV opens in spreadsheets. Bookward can re-import reading history from CSV, but skips shortlist and decision rows. JSON preserves full reread history, shortlist positions, tags, and notes. Export upcoming releases as an iCalendar (.ics) file to import release dates into Google Calendar, Apple Calendar, or any calendar app.
           </p>
         </div>
       </div>
@@ -2864,6 +2924,20 @@
             <RefreshCw size={16} class="animate-spin" /> Exporting JSON…
           {:else}
             <Download size={16} /> Download JSON
+          {/if}
+        </button>
+        <button
+          class="btn btn-reflow min-h-11 border border-surface-300-700 preset-tonal-surface"
+          type="button"
+          data-settings-export-ics
+          onclick={() => downloadLibraryExport("ics")}
+          disabled={libraryExportFormat !== null}
+          aria-busy={libraryExportFormat === "ics"}
+        >
+          {#if libraryExportFormat === "ics"}
+            <RefreshCw size={16} class="animate-spin" /> Exporting .ics…
+          {:else}
+            <Download size={16} /> Upcoming releases (.ics)
           {/if}
         </button>
         {#if onOpenFindDuplicates}
@@ -4786,6 +4860,172 @@
                     <input type="hidden" name="id" value={token.id} />
                     <p class="text-xs text-surface-700-300">Apps using this token will lose access to Bookward.</p>
                     <button class="btn btn-sm btn-reflow min-h-9 preset-filled-error-500" type="submit" aria-label={`Confirm revoke: ${token.name}`} aria-disabled={isPending(`revoke-api-token-${token.id}`)} aria-busy={isPending(`revoke-api-token-${token.id}`)}>Confirm revoke</button>
+                  </form>
+                </details>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
+  </section>
+  <section
+    id="settings-atom-feeds"
+    aria-labelledby="settings-atom-feeds-heading"
+    in:fly={{
+      y: 12,
+      duration: motionDuration(300),
+      delay: motionDelay(4),
+    }}
+    class="card preset-tonal-surface p-5 sm:p-6"
+  >
+    <div class="mb-5 flex items-start gap-3">
+      <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"
+        ><Rss size={19} /></span
+      >
+      <div class="min-w-0 flex-1">
+        <h2 id="settings-atom-feeds-heading" class="text-reflow text-lg font-semibold text-surface-950-50">Atom feeds</h2>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">
+          Subscribe to Discover, Shortlist, and saved views from any RSS or Atom reader using a private, read-only feed token. Feed URLs are shown only once when created and can be revoked at any time.
+        </p>
+      </div>
+    </div>
+
+    {#if revealedFeedToken}
+      {@const discoverFeedUrl = `${page.url.origin}/feeds/${revealedFeedToken}/discover.atom`}
+      {@const shortlistFeedUrl = `${page.url.origin}/feeds/${revealedFeedToken}/shortlist.atom`}
+      <div class="mb-5 border-l-2 border-success-500 preset-tonal-success p-4">
+        <div class="flex items-start gap-3">
+          <Check size={18} class="mt-0.5 shrink-0" aria-hidden="true" />
+          <div class="min-w-0 flex-1">
+            <div role="alert">
+              <p class="font-semibold">Copy your feed URLs now</p>
+              <p class="mt-1 text-xs leading-5">For your security, Bookward will not display this feed token again. Treat these URLs as private.</p>
+            </div>
+            <ul class="mt-3 grid gap-2.5">
+              <li class="flex flex-wrap items-center gap-2 rounded bg-surface-950-50/10 p-2">
+                <div class="min-w-0 flex-1 basis-[10rem]">
+                  <span class="block text-xs font-semibold">Discover</span>
+                  <code class="url-reflow mt-0.5 block text-xs">{discoverFeedUrl}</code>
+                </div>
+                <button
+                  class="btn btn-sm min-h-9 shrink-0 preset-tonal-success"
+                  type="button"
+                  title="Copy Discover Atom feed URL"
+                  aria-label="Copy Discover Atom feed URL"
+                  onclick={() => void copyFeedUrl(discoverFeedUrl, "Discover feed URL")}
+                ><Copy size={14} /> Copy</button>
+              </li>
+              <li class="flex flex-wrap items-center gap-2 rounded bg-surface-950-50/10 p-2">
+                <div class="min-w-0 flex-1 basis-[10rem]">
+                  <span class="block text-xs font-semibold">Shortlist</span>
+                  <code class="url-reflow mt-0.5 block text-xs">{shortlistFeedUrl}</code>
+                </div>
+                <button
+                  class="btn btn-sm min-h-9 shrink-0 preset-tonal-success"
+                  type="button"
+                  title="Copy Shortlist Atom feed URL"
+                  aria-label="Copy Shortlist Atom feed URL"
+                  onclick={() => void copyFeedUrl(shortlistFeedUrl, "Shortlist feed URL")}
+                ><Copy size={14} /> Copy</button>
+              </li>
+              {#each feedSupportedSavedViews as preset (preset.id)}
+                {@const viewFeedUrl = `${page.url.origin}/feeds/${revealedFeedToken}/views/${encodeURIComponent(preset.id)}.atom`}
+                <li class="flex flex-wrap items-center gap-2 rounded bg-surface-950-50/10 p-2">
+                  <div class="min-w-0 flex-1 basis-[10rem]">
+                    <span class="block text-xs font-semibold">{preset.name} ({preset.view === "saved" ? "Shortlist" : "Discover"})</span>
+                    <code class="url-reflow mt-0.5 block text-xs">{viewFeedUrl}</code>
+                  </div>
+                  <button
+                    class="btn btn-sm min-h-9 shrink-0 preset-tonal-success"
+                    type="button"
+                    title={`Copy ${preset.name} Atom feed URL`}
+                    aria-label={`Copy ${preset.name} Atom feed URL`}
+                    onclick={() => void copyFeedUrl(viewFeedUrl, `${preset.name} feed URL`)}
+                  ><Copy size={14} /> Copy</button>
+                </li>
+              {/each}
+            </ul>
+          </div>
+        </div>
+      </div>
+    {/if}
+    <StatusRegion
+      message={feedTokenCopyStatus && !feedTokenCopyStatus.error ? feedTokenCopyStatus.message : ""}
+      immediate
+      paused={activeView !== "settings"}
+      class={feedTokenCopyStatus && !feedTokenCopyStatus.error ? "mb-3 text-xs text-surface-700-300" : "sr-only"}
+    />
+    {#if feedTokenCopyStatus?.error}
+      <InlineAlert message={feedTokenCopyStatus.message} size="sm" class="mb-3" />
+    {/if}
+
+    <form method="POST" action="?/createFeedToken" aria-labelledby="settings-atom-feeds-heading" use:enhance={setPending("create-feed-token")} class="grid min-w-0 gap-3 sm:grid-cols-2">
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+      <label class="block min-w-0 text-sm font-medium text-surface-800-200">
+        Feed token name
+        <input class="input mt-2" name="name" maxlength="100" placeholder="Miniflux / NetNewsWire" required />
+      </label>
+      <label class="block min-w-0 text-sm font-medium text-surface-800-200">
+        Feed token expiration
+        <select class="select mt-2 min-h-11" name="expiration" bind:value={feedTokenExpiration}>
+          <option value="never">No expiration</option>
+          <option value="7d">7 days</option>
+          <option value="30d">30 days</option>
+          <option value="90d">90 days</option>
+          <option value="1y">1 year</option>
+          <option value="custom">Custom date</option>
+        </select>
+      </label>
+      {#if feedTokenExpiration === "custom"}
+        <label class="block min-w-0 text-sm font-medium text-surface-800-200 sm:col-span-2">
+          Custom feed token expiration date (UTC)
+          <input
+            class="input mt-2 min-h-11"
+            type="date"
+            name="expires_at"
+            min={minCustomApiTokenDate}
+            max={maxCustomApiTokenDate}
+            bind:value={customFeedTokenDate}
+            required
+          />
+          <span class="mt-1 block text-xs font-normal text-surface-700-300">
+            Choose a UTC date between 1 and 366 days from today.
+          </span>
+        </label>
+      {/if}
+      <div class="min-w-0 sm:col-span-2 sm:flex sm:justify-end">
+        <button class="btn btn-reflow min-h-11 w-full preset-filled-primary-500 sm:w-auto" type="submit" aria-disabled={isPending("create-feed-token")} aria-busy={isPending("create-feed-token")}>
+          {#if isPending("create-feed-token")}<RefreshCw size={16} class="animate-spin" />{:else}<Rss size={16} />{/if} Generate feed token
+        </button>
+      </div>
+    </form>
+
+    {#if feedTokens.length}
+      <div class="mt-6 border-t border-surface-300-700/40 pt-5">
+        <h3 class="text-sm font-semibold text-surface-950-50">Active feed tokens</h3>
+        <ul class="mt-3 divide-y divide-surface-300-700/40 border border-surface-300-700/40">
+          {#each feedTokens as token (token.id)}
+            <li class="flex flex-wrap items-center gap-3 p-3">
+              <div class="min-w-0 flex-1 basis-[8rem]">
+                <div class="flex flex-wrap items-center gap-2">
+                  <p class="text-reflow text-sm font-medium text-surface-950-50">{token.name}</p>
+                  <span class="badge preset-tonal-surface">Atom feeds</span>
+                  {#if isApiTokenExpired(token.expires_at)}<span class="badge preset-tonal-warning">Expired</span>{/if}
+                </div>
+                <p class="mt-1 text-xs leading-5 text-surface-700-300"><code class="code-reflow wrap-anywhere">{token.token_prefix}…</code> · Created {formatApiTokenTimestamp(token.created_at)}</p>
+                <p class="mt-1 text-xs leading-5 text-surface-700-300">Last used {token.last_used_at ? formatApiTokenTimestamp(token.last_used_at) : "Never"} · Expires {token.expires_at ? formatApiTokenTimestamp(token.expires_at) : "Never"}</p>
+              </div>
+              {#if token.revoked_at}
+                <span class="badge preset-tonal-error">Revoked</span>
+              {:else}
+                <details>
+                  <summary id={`settings-revoke-feed-token-heading-${token.id}`} class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke feed token ${token.name}`}><Trash size={14} /> Revoke</summary>
+                  <form method="POST" action="?/revokeFeedToken" aria-labelledby={`settings-revoke-feed-token-heading-${token.id}`} use:enhance={setPending(`revoke-feed-token-${token.id}`, optimisticRevokeFeedToken)} class="mt-2 grid max-w-xs justify-items-start gap-2">
+                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                    <input type="hidden" name="id" value={token.id} />
+                    <p class="text-xs text-surface-700-300">Feed readers subscribed with this token will stop receiving updates.</p>
+                    <button class="btn btn-sm btn-reflow min-h-9 preset-filled-error-500" type="submit" aria-label={`Confirm revoke feed token: ${token.name}`} aria-disabled={isPending(`revoke-feed-token-${token.id}`)} aria-busy={isPending(`revoke-feed-token-${token.id}`)}>Confirm revoke</button>
                   </form>
                 </details>
               {/if}

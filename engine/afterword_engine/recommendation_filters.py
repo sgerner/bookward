@@ -15,7 +15,7 @@ from datetime import date
 from typing import Any, Literal
 
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
-from .database import rows
+from .database import normalize_contributor_credit, rows
 from .identity import (
     ReadIdentityIndex,
     StartedSeriesIndex,
@@ -323,6 +323,8 @@ def _matches_recommendation_filter(
     followed_author_keys: Collection[str] | None = None,
     owned_only: bool = False,
     book_format: str | None = None,
+    narrator: str | None = None,
+    translator: str | None = None,
     on_loan_only: bool = False,
     today: date | None = None,
 ) -> bool:
@@ -338,6 +340,8 @@ def _matches_recommendation_filter(
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
     clean_book_format = _normalize_book_format_filter(book_format)
+    narrator_norm = (normalize_contributor_credit(narrator) or "").casefold()
+    translator_norm = (normalize_contributor_credit(translator) or "").casefold()
     excluded_norms = {
         value.strip().casefold()
         for value in (exclude_genres or ())
@@ -356,6 +360,8 @@ def _matches_recommendation_filter(
         and clean_author_familiarity is None
         and not owned_only
         and clean_book_format is None
+        and not narrator_norm
+        and not translator_norm
         and not on_loan_only
     ):
         return True
@@ -363,6 +369,16 @@ def _matches_recommendation_filter(
         return False
     if clean_book_format is not None:
         if normalize_book_format(item.get("book_format")) != clean_book_format:
+            return False
+    if narrator_norm:
+        item_narrator = (normalize_contributor_credit(item.get("narrator")) or "").casefold()
+        if narrator_norm not in item_narrator:
+            return False
+    if translator_norm:
+        item_translator = (
+            normalize_contributor_credit(item.get("translator")) or ""
+        ).casefold()
+        if translator_norm not in item_translator:
             return False
     if on_loan_only and not item.get("active_loan"):
         return False
@@ -469,7 +485,9 @@ def _matches_recommendation_filter(
             series_label = meta.series_label or ""
             series_name = meta.series_name or ""
         haystack = (
-            f"{item.get('title', '')} {item.get('author', '')} {series_label} {series_name} "
+            f"{item.get('title', '')} {item.get('author', '')} "
+            f"{item.get('narrator') or ''} {item.get('translator') or ''} "
+            f"{series_label} {series_name} "
             f"{' '.join(genres)} {item.get('description', '')} {item.get('note', '')}"
         ).casefold()
         if search_norm not in haystack:

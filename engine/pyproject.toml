@@ -4,11 +4,11 @@ version = "0.1.0"
 description = "Independent ingestion and recommendation engine for Bookward"
 requires-python = ">=3.12"
 dependencies = [
-  "fastapi==0.166.0",
-  "uvicorn[standard]==0.56.0",
+  "fastapi==0.168.1",
+  "uvicorn[standard]==0.58.0",
   "httpx==0.29.0",
   "feedparser==6.0.14",
-  "fastembed==0.9.1",
+  "fastembed==0.10.0",
   "beautifulsoup4==4.15.0",
   "cryptography==51.0.1",
   "numpy==2.5.5",
@@ -21,7 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 local-model = ["sentence-transformers==6.3.0"]
-dev = ["mypy==2.4.1", "pytest==9.2.0", "pytest-xdist==3.8.0", "respx==0.23.1", "ruff==0.17.6"]
+dev = ["mypy==2.5.0", "pytest==9.2.0", "pytest-xdist==3.9.0", "respx==0.23.1", "ruff==0.17.7"]
 
 [tool.ruff]
 target-version = "py312"

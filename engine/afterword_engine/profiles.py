@@ -28,10 +28,12 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.hmac import HMAC
 
 from .api_tokens import (
+    FEED_TOKEN_PREFIX,
     TOKEN_MAX_LENGTH,
     TOKEN_PREFIX,
     fallback_api_token_hashes,
     generate_api_token,
+    generate_feed_token,
     hash_api_token,
     legacy_hash_api_token,
     token_prefix,
@@ -226,6 +228,19 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_profile_api_tokens
     ON api_tokens(profile_id, revoked_at, created_at DESC);
+CREATE TABLE IF NOT EXISTS feed_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    token_prefix TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_used_at TEXT,
+    revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_profile_feed_tokens
+    ON feed_tokens(profile_id, revoked_at, created_at DESC);
 CREATE TABLE IF NOT EXISTS password_setup_tokens (
     token_hash TEXT PRIMARY KEY,
     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -350,6 +365,7 @@ class _CachedTokenDigest:
 _AUTH_CACHE_LOCK = threading.Lock()
 _CACHE_REGISTRY_IDENTITY: tuple[str, int, int] | None = None
 _VERIFIED_TOKEN_DIGESTS: OrderedDict[str, _CachedTokenDigest] = OrderedDict()
+_VERIFIED_FEED_TOKEN_DIGESTS: OrderedDict[str, _CachedTokenDigest] = OrderedDict()
 
 
 def _registry_file_identity(path: Path | None = None) -> tuple[str, int, int] | None:
@@ -371,6 +387,7 @@ def _sync_cache_registry_identity_unlocked() -> None:
     identity = _registry_file_identity()
     if identity != _CACHE_REGISTRY_IDENTITY:
         _VERIFIED_TOKEN_DIGESTS.clear()
+        _VERIFIED_FEED_TOKEN_DIGESTS.clear()
         _CACHE_REGISTRY_IDENTITY = identity
 
 
@@ -379,6 +396,15 @@ def is_valid_api_token_format(token: str | None) -> bool:
         token
         and len(token) <= TOKEN_MAX_LENGTH
         and token.startswith(TOKEN_PREFIX)
+        and not any(character.isspace() for character in token)
+    )
+
+
+def is_valid_feed_token_format(token: str | None) -> bool:
+    return bool(
+        token
+        and len(token) <= TOKEN_MAX_LENGTH
+        and token.startswith(FEED_TOKEN_PREFIX)
         and not any(character.isspace() for character in token)
     )
 
@@ -399,6 +425,16 @@ def has_cached_api_token(token: str | None) -> bool:
         return cache_key in _VERIFIED_TOKEN_DIGESTS
 
 
+def has_cached_feed_token(token: str | None) -> bool:
+    """Return True if a feed token's HMAC key is currently in the verified digest cache."""
+    if not is_valid_feed_token_format(token):
+        return False
+    cache_key = _token_cache_key(token)
+    with _AUTH_CACHE_LOCK:
+        _sync_cache_registry_identity_unlocked()
+        return cache_key in _VERIFIED_FEED_TOKEN_DIGESTS
+
+
 def _get_cached_token_digest(cache_key: str) -> _CachedTokenDigest | None:
     with _AUTH_CACHE_LOCK:
         _sync_cache_registry_identity_unlocked()
@@ -417,23 +453,44 @@ def _store_cached_token_digest(cache_key: str, entry: _CachedTokenDigest) -> Non
             _VERIFIED_TOKEN_DIGESTS.popitem(last=False)
 
 
+def _get_cached_feed_token_digest(cache_key: str) -> _CachedTokenDigest | None:
+    with _AUTH_CACHE_LOCK:
+        _sync_cache_registry_identity_unlocked()
+        entry = _VERIFIED_FEED_TOKEN_DIGESTS.get(cache_key)
+        if entry is not None:
+            _VERIFIED_FEED_TOKEN_DIGESTS.move_to_end(cache_key)
+        return entry
+
+
+def _store_cached_feed_token_digest(cache_key: str, entry: _CachedTokenDigest) -> None:
+    with _AUTH_CACHE_LOCK:
+        _sync_cache_registry_identity_unlocked()
+        _VERIFIED_FEED_TOKEN_DIGESTS[cache_key] = entry
+        _VERIFIED_FEED_TOKEN_DIGESTS.move_to_end(cache_key)
+        while len(_VERIFIED_FEED_TOKEN_DIGESTS) > TOKEN_CACHE_MAX_ENTRIES:
+            _VERIFIED_FEED_TOKEN_DIGESTS.popitem(last=False)
+
+
 def invalidate_auth_caches(
     *,
     account_id: str | None = None,
     profile_id: str | None = None,
     token_id: int | None = None,
+    feed_token_id: int | None = None,
     cache_key: str | None = None,
     clear_all: bool = False,
 ) -> None:
-    """Immediately drop cached API token digests matching the invalidated scope."""
+    """Immediately drop cached API and feed token digests matching the invalidated scope."""
     global _CACHE_REGISTRY_IDENTITY
     with _AUTH_CACHE_LOCK:
         if clear_all:
             _VERIFIED_TOKEN_DIGESTS.clear()
+            _VERIFIED_FEED_TOKEN_DIGESTS.clear()
             _CACHE_REGISTRY_IDENTITY = _registry_file_identity()
             return
         if cache_key is not None:
             _VERIFIED_TOKEN_DIGESTS.pop(cache_key, None)
+            _VERIFIED_FEED_TOKEN_DIGESTS.pop(cache_key, None)
         if token_id is not None or profile_id is not None or account_id is not None:
             stale_keys = [
                 key
@@ -444,6 +501,16 @@ def invalidate_auth_caches(
             ]
             for key in stale_keys:
                 _VERIFIED_TOKEN_DIGESTS.pop(key, None)
+        if feed_token_id is not None or profile_id is not None or account_id is not None:
+            stale_feed_keys = [
+                key
+                for key, item in _VERIFIED_FEED_TOKEN_DIGESTS.items()
+                if (feed_token_id is not None and item.token_id == feed_token_id)
+                or (profile_id is not None and item.profile_id == profile_id)
+                or (account_id is not None and item.account_id == account_id)
+            ]
+            for key in stale_feed_keys:
+                _VERIFIED_FEED_TOKEN_DIGESTS.pop(key, None)
 
 
 def utc_now() -> datetime:
@@ -2798,6 +2865,11 @@ def set_account_status(account_id: str, status: str):
                 "WHERE profile_id=?",
                 (target["profile_id"],),
             )
+            con.execute(
+                "UPDATE feed_tokens SET revoked_at=COALESCE(revoked_at,CURRENT_TIMESTAMP) "
+                "WHERE profile_id=?",
+                (target["profile_id"],),
+            )
     invalidate_auth_caches(account_id=account_id, profile_id=target["profile_id"])
 
 
@@ -2955,9 +3027,14 @@ def reset_password_by_target(
             "SELECT profile_id FROM accounts WHERE id=?", (account_id,)
         ).fetchone()
         if profile_row:
+            now_revoke = iso(utc_now())
             con.execute(
                 "UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE profile_id=?",
-                (iso(utc_now()), profile_row["profile_id"]),
+                (now_revoke, profile_row["profile_id"]),
+            )
+            con.execute(
+                "UPDATE feed_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE profile_id=?",
+                (now_revoke, profile_row["profile_id"]),
             )
     if profile_row:
         invalidate_auth_caches(profile_id=profile_row["profile_id"])
@@ -3069,6 +3146,11 @@ def delete_account(
             "WHERE profile_id=? AND revoked_at IS NULL",
             (profile_id,),
         )
+        con.execute(
+            "UPDATE feed_tokens SET revoked_at=COALESCE(revoked_at,CURRENT_TIMESTAMP) "
+            "WHERE profile_id=? AND revoked_at IS NULL",
+            (profile_id,),
+        )
         con.commit()
     invalidate_auth_caches(account_id=target_id, profile_id=profile_id)
 
@@ -3117,6 +3199,7 @@ def delete_account(
                     "UPDATE profiles SET status='disabled',display_name='My profile' WHERE id='legacy'"
                 )
                 con.execute("DELETE FROM api_tokens WHERE profile_id='legacy'")
+                con.execute("DELETE FROM feed_tokens WHERE profile_id='legacy'")
             con.execute(
                 "DELETE FROM auth_meta WHERE key=?",
                 (f"{ERASURE_PENDING_PREFIX}{target_id}",),
@@ -3224,6 +3307,7 @@ def recover_incomplete_account_erasures() -> int:
                     con.execute("PRAGMA secure_delete=ON")
                     con.execute("BEGIN IMMEDIATE")
                     con.execute("DELETE FROM api_tokens WHERE profile_id=?", (profile_id,))
+                    con.execute("DELETE FROM feed_tokens WHERE profile_id=?", (profile_id,))
                     con.execute("DELETE FROM profiles WHERE id=?", (profile_id,))
                     con.commit()
                 _vacuum_auth_registry()
@@ -3952,6 +4036,304 @@ def _complete_api_token_auth(
         "profile_id": found["profile_id"],
         "token_hash": resolved_hash,
         "scope": token_scope,
+        "expires_at": token_expires_at,
+    }
+
+
+def create_profile_feed_token(
+    profile_id: str,
+    name: str,
+    *,
+    expiration: str | None = None,
+    expires_at: str | None | object = _UNSET,
+    now: datetime | None = None,
+) -> dict:
+    clean_name = name.strip()
+    if not clean_name or len(clean_name) > 120:
+        raise ValueError("Feed token name must contain 1 to 120 characters.")
+    resolved_expiration = (
+        "never" if expiration is None and expires_at is _UNSET else expiration
+    )
+    resolved_expires_at = resolve_api_token_expires_at(
+        expiration=resolved_expiration,
+        expires_at=expires_at,
+        now=now,
+    )
+    raw = generate_feed_token()
+    with auth_connect() as con:
+        cursor = con.execute(
+            "INSERT INTO feed_tokens(profile_id,name,token_prefix,token_hash,expires_at) "
+            "VALUES(?,?,?,?,?)",
+            (
+                profile_id,
+                clean_name,
+                token_prefix(raw),
+                hash_api_token(raw),
+                resolved_expires_at,
+            ),
+        )
+        found = con.execute(
+            "SELECT id,name,token_prefix,expires_at,created_at,last_used_at,revoked_at "
+            "FROM feed_tokens WHERE id=?",
+            (cursor.lastrowid,),
+        ).fetchone()
+    return {**dict(found), "token": raw}
+
+
+def list_profile_feed_tokens(profile_id: str) -> list[dict]:
+    with auth_connect() as con:
+        return [
+            dict(row)
+            for row in con.execute(
+                "SELECT id,name,token_prefix,expires_at,created_at,last_used_at,revoked_at "
+                "FROM feed_tokens "
+                "WHERE profile_id=? AND revoked_at IS NULL "
+                "ORDER BY created_at DESC,id DESC",
+                (profile_id,),
+            )
+        ]
+
+
+def revoke_profile_feed_token(profile_id: str, token_id: int) -> None:
+    now_iso = iso(utc_now())
+    with auth_connect() as con:
+        changed = con.execute(
+            "UPDATE feed_tokens SET revoked_at=COALESCE(revoked_at,?) "
+            "WHERE id=? AND profile_id=?",
+            (now_iso, token_id, profile_id),
+        ).rowcount
+    if not changed:
+        raise LookupError("Feed token not found.")
+    invalidate_auth_caches(profile_id=profile_id, feed_token_id=token_id)
+
+
+_ACTIVE_FEED_TOKEN_QUERY = (
+    "SELECT t.id,t.name,t.profile_id,t.token_hash,t.expires_at,a.id AS account_id "
+    "FROM feed_tokens t "
+    "JOIN profiles p ON p.id=t.profile_id "
+    "LEFT JOIN accounts a ON a.profile_id=p.id "
+    "WHERE t.token_hash=? AND t.revoked_at IS NULL "
+    "AND (t.expires_at IS NULL OR COALESCE(julianday(t.expires_at) > julianday(?), 0)) "
+    "AND p.status='active' AND COALESCE(a.status,'active')='active'"
+)
+
+_ACTIVE_FEED_PREFIX_QUERY = (
+    "SELECT 1 FROM feed_tokens "
+    "WHERE token_prefix=? AND revoked_at IS NULL "
+    "AND (expires_at IS NULL OR COALESCE(julianday(expires_at) > julianday(?), 0)) "
+    "LIMIT 1"
+)
+
+
+def authenticate_feed_token(token: str) -> dict | None:
+    """Verify a revocable Atom feed token against live registry state."""
+    if not is_valid_feed_token_format(token):
+        return None
+    now_dt = utc_now()
+    now_iso = iso(now_dt)
+    cache_key = _token_cache_key(token)
+    cached = _get_cached_feed_token_digest(cache_key)
+    current_hash: str | None = cached.token_hash if cached is not None else None
+
+    if cached is not None and current_hash is not None:
+        if is_api_token_expired(cached.expires_at, now=now_dt):
+            invalidate_auth_caches(
+                cache_key=cache_key,
+                feed_token_id=cached.token_id,
+                profile_id=cached.profile_id,
+            )
+            return None
+        with auth_connect() as con:
+            found = con.execute(
+                _ACTIVE_FEED_TOKEN_QUERY, (current_hash, now_iso)
+            ).fetchone()
+            if found is not None:
+                return _complete_feed_token_auth(
+                    con,
+                    found=found,
+                    cache_key=cache_key,
+                    resolved_hash=current_hash,
+                    expected_hash=current_hash,
+                    needs_upgrade=False,
+                    now_iso=now_iso,
+                )
+            invalidate_auth_caches(
+                cache_key=cache_key,
+                feed_token_id=cached.token_id,
+                profile_id=cached.profile_id,
+            )
+            if (
+                con.execute(
+                    "SELECT 1 FROM feed_tokens WHERE token_hash=? LIMIT 1",
+                    (current_hash,),
+                ).fetchone()
+                is not None
+            ):
+                return None
+            has_active_prefix = (
+                con.execute(
+                    _ACTIVE_FEED_PREFIX_QUERY, (token_prefix(token), now_iso)
+                ).fetchone()
+                is not None
+            )
+            if not has_active_prefix:
+                return None
+
+    current_hash = hash_api_token(token)
+    should_check_fallback = False
+
+    with auth_connect() as con:
+        found = con.execute(
+            _ACTIVE_FEED_TOKEN_QUERY, (current_hash, now_iso)
+        ).fetchone()
+        if found is None:
+            if (
+                con.execute(
+                    "SELECT 1 FROM feed_tokens WHERE token_hash=? LIMIT 1",
+                    (current_hash,),
+                ).fetchone()
+                is not None
+            ):
+                return None
+            should_check_fallback = (
+                con.execute(
+                    _ACTIVE_FEED_PREFIX_QUERY, (token_prefix(token), now_iso)
+                ).fetchone()
+                is not None
+            )
+            if not should_check_fallback:
+                return None
+        else:
+            return _complete_feed_token_auth(
+                con,
+                found=found,
+                cache_key=cache_key,
+                resolved_hash=current_hash,
+                expected_hash=current_hash,
+                needs_upgrade=False,
+                now_iso=now_iso,
+            )
+
+    fallback_hashes = fallback_api_token_hashes(token)
+    if not fallback_hashes:
+        return None
+    with auth_connect() as con:
+        found = con.execute(
+            _ACTIVE_FEED_TOKEN_QUERY, (current_hash, now_iso)
+        ).fetchone()
+        expected_hash = current_hash
+        needs_upgrade = False
+        if found is None:
+            for candidate_hash in fallback_hashes:
+                found = con.execute(
+                    _ACTIVE_FEED_TOKEN_QUERY, (candidate_hash, now_iso)
+                ).fetchone()
+                if found is not None:
+                    expected_hash = candidate_hash
+                    needs_upgrade = candidate_hash != current_hash
+                    break
+            if found is None:
+                found = con.execute(
+                    _ACTIVE_FEED_TOKEN_QUERY, (current_hash, now_iso)
+                ).fetchone()
+                if found is None:
+                    return None
+        return _complete_feed_token_auth(
+            con,
+            found=found,
+            cache_key=cache_key,
+            resolved_hash=current_hash,
+            expected_hash=expected_hash,
+            needs_upgrade=needs_upgrade,
+            now_iso=now_iso,
+        )
+
+
+def _complete_feed_token_auth(
+    con: sqlite3.Connection,
+    *,
+    found: sqlite3.Row,
+    cache_key: str,
+    resolved_hash: str,
+    expected_hash: str,
+    needs_upgrade: bool,
+    now_iso: str,
+) -> dict | None:
+    from .database import is_profile_tombstoned
+
+    if is_profile_tombstoned(str(found["profile_id"])):
+        invalidate_auth_caches(
+            cache_key=cache_key,
+            feed_token_id=int(found["id"]),
+            profile_id=found["profile_id"],
+        )
+        return None
+    con.execute("BEGIN IMMEDIATE")
+    if needs_upgrade:
+        updated = con.execute(
+            "UPDATE feed_tokens SET token_hash=?,last_used_at=CURRENT_TIMESTAMP "
+            "WHERE id=? AND token_hash=? AND revoked_at IS NULL "
+            "AND (expires_at IS NULL OR COALESCE(julianday(expires_at) > julianday(?), 0)) "
+            "AND EXISTS ("
+            "SELECT 1 FROM profiles p LEFT JOIN accounts a ON a.profile_id=p.id "
+            "WHERE p.id=? AND p.status='active' AND COALESCE(a.status,'active')='active'"
+            ")",
+            (resolved_hash, found["id"], expected_hash, now_iso, found["profile_id"]),
+        ).rowcount
+        if not updated:
+            updated = con.execute(
+                "UPDATE feed_tokens SET last_used_at=CURRENT_TIMESTAMP "
+                "WHERE id=? AND token_hash=? AND revoked_at IS NULL "
+                "AND (expires_at IS NULL OR COALESCE(julianday(expires_at) > julianday(?), 0)) "
+                "AND EXISTS ("
+                "SELECT 1 FROM profiles p LEFT JOIN accounts a ON a.profile_id=p.id "
+                "WHERE p.id=? AND p.status='active' AND COALESCE(a.status,'active')='active'"
+                ")",
+                (found["id"], resolved_hash, now_iso, found["profile_id"]),
+            ).rowcount
+    else:
+        updated = con.execute(
+            "UPDATE feed_tokens SET last_used_at=CURRENT_TIMESTAMP "
+            "WHERE id=? AND token_hash=? AND revoked_at IS NULL "
+            "AND (expires_at IS NULL OR COALESCE(julianday(expires_at) > julianday(?), 0)) "
+            "AND EXISTS ("
+            "SELECT 1 FROM profiles p LEFT JOIN accounts a ON a.profile_id=p.id "
+            "WHERE p.id=? AND p.status='active' AND COALESCE(a.status,'active')='active'"
+            ")",
+            (found["id"], expected_hash, now_iso, found["profile_id"]),
+        ).rowcount
+    if not updated:
+        con.rollback()
+        invalidate_auth_caches(
+            cache_key=cache_key,
+            feed_token_id=int(found["id"]),
+            profile_id=found["profile_id"],
+        )
+        return None
+    account_id = found["account_id"]
+    if account_id is None:
+        owner = con.execute(
+            "SELECT id FROM accounts WHERE profile_id=?", (found["profile_id"],)
+        ).fetchone()
+        account_id = owner["id"] if owner is not None else None
+    con.commit()
+    token_expires_at = found["expires_at"]
+    _store_cached_feed_token_digest(
+        cache_key,
+        _CachedTokenDigest(
+            token_hash=resolved_hash,
+            token_id=int(found["id"]),
+            profile_id=found["profile_id"],
+            account_id=account_id,
+            scope="read",
+            expires_at=token_expires_at,
+        ),
+    )
+    return {
+        "id": found["id"],
+        "name": found["name"],
+        "profile_id": found["profile_id"],
+        "token_hash": resolved_hash,
         "expires_at": token_expires_at,
     }
 

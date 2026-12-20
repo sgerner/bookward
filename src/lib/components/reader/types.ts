@@ -51,6 +51,7 @@ export type PageProfile = Omit<
   | "external_link_templates"
   | "saved_filter_presets"
   | "reading_goals"
+  | "feed_tokens"
 > & {
   default_source_id?: number | null;
   muted_authors?: MutedAuthor[];
@@ -62,9 +63,19 @@ export type PageProfile = Omit<
   external_link_templates?: ExternalLinkTemplate[];
   saved_filter_presets?: SavedFilterPreset[];
   reading_goals?: ReadingGoalsMap;
+  feed_tokens?: FeedTokenEntry[];
 };
 export type PageBackupStatus = BackupStatus;
 export type ApiTokenEntry = PageProfile["api_tokens"][number];
+export type FeedTokenEntry = {
+  id: number;
+  name: string;
+  token_prefix: string;
+  expires_at?: string | null;
+  created_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+};
 
 export type ActionDeltaPayload = {
   books?: BookStatusDelta[];
@@ -78,6 +89,8 @@ export type ActionDeltaPayload = {
   candidateEligibility?: CandidateEligibilityPatch[];
   apiTokenAdded?: ApiTokenEntry;
   apiTokenRevokedId?: number;
+  feedTokenAdded?: FeedTokenEntry;
+  feedTokenRevokedId?: number;
   profile?: Partial<PageProfile>;
   backupStatus?: Partial<PageBackupStatus>;
   catalogQuality?: CatalogQuality;
@@ -108,6 +121,7 @@ export type FormState =
       source_id?: number;
       status?: string;
       token?: string;
+      feedToken?: string;
       id?: number;
       undo_id?: number;
       undo_decisions?: Array<{ id: number; decision_id: number }>;
@@ -393,6 +407,8 @@ export type ReadingHistoryItem = {
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;
+  narrator?: string | null;
+  translator?: string | null;
   active_loan?: BookLoan | null;
   content_warnings?: string | null;
   page_count: number | null;

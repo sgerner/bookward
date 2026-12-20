@@ -213,8 +213,10 @@
     removePersonalTag,
   } from "#lib/personal-tags.js";
   import {
+    MAX_CONTRIBUTOR_CREDIT_LENGTH,
     formatReadContributors,
     matchesReadingHistorySearch,
+    normalizeContributorCredit,
   } from "#lib/reading-history-metadata.js";
   import type {
     ChallengeShortlistOption,
@@ -222,6 +224,8 @@
   } from "#lib/reading-challenges.js";
   import AssignToPromptControl from "./AssignToPromptControl.svelte";
   import ReadingChallengesSection from "./ReadingChallengesSection.svelte";
+  import ReadingWrapUpSection from "./ReadingWrapUpSection.svelte";
+  import type { WrapUpDnfDecisionItem } from "#lib/reading-year-wrap-up.js";
   import {
     computeReadingHistoryTasteSummary,
     computeYearlyReadingGoalProgress,
@@ -322,6 +326,7 @@
     onRequestRemoveRead,
     onFindSimilar,
     onOpenSeriesInView,
+    onOpenAuthorModal = undefined,
     mutedSeries = [],
     readingGoals = {},
     readingChallenges = [],
@@ -343,6 +348,8 @@
     customLists = undefined,
     onRefreshCustomLists = undefined,
     duplicateReviewOpenRequestVersion = 0,
+    dnfDecisions = [],
+    decisionsHasMore = false,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -370,6 +377,11 @@
     }) => void;
     onFindSimilar?: (book: { id: number; title: string; author: string }) => void;
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
+    onOpenAuthorModal?: (
+      author: string,
+      opener: HTMLElement | null,
+      key?: string | null,
+    ) => void;
     mutedSeries?: readonly MutedSeries[];
     readingGoals?: ReadingGoalsMap;
     readingChallenges?: ReadingChallenge[];
@@ -405,6 +417,8 @@
     customLists?: readonly CustomListSummary[];
     onRefreshCustomLists?: () => Promise<void> | void;
     duplicateReviewOpenRequestVersion?: number;
+    dnfDecisions?: readonly WrapUpDnfDecisionItem[];
+    decisionsHasMore?: boolean;
   } = $props();
 
   let duplicateReviewOpen = $state(false);
@@ -2117,7 +2131,12 @@
 
   async function persistReadOwnedAndFormat(
     item: ReadingHistoryItem,
-    patch: { owned?: boolean; book_format?: BookFormat | null },
+    patch: {
+      owned?: boolean;
+      book_format?: BookFormat | null;
+      narrator?: string | null;
+      translator?: string | null;
+    },
   ) {
     if (pendingReadMetadataIds.has(item.id)) return;
     const generation = readingHistoryGeneration;
@@ -2143,7 +2162,12 @@
         body: JSON.stringify(patch),
       });
       const payload = (await response.json().catch(() => ({}))) as {
-        item?: { owned?: boolean; book_format?: BookFormat | null };
+        item?: {
+          owned?: boolean;
+          book_format?: BookFormat | null;
+          narrator?: string | null;
+          translator?: string | null;
+        };
         message?: string;
         detail?: string;
       };
@@ -2152,7 +2176,7 @@
         throw new Error(
           payloadErrorMessage(
             payload,
-            "Book ownership and format could not be saved.",
+            "Book metadata could not be saved.",
           ),
         );
       }
@@ -2168,9 +2192,23 @@
           : patch.book_format !== undefined
             ? patch.book_format
             : normalizeBookFormat(item.book_format);
+      const persistedNarrator =
+        payload.item && "narrator" in payload.item
+          ? normalizeContributorCredit(payload.item.narrator)
+          : patch.narrator !== undefined
+            ? normalizeContributorCredit(patch.narrator)
+            : normalizeContributorCredit(item.narrator);
+      const persistedTranslator =
+        payload.item && "translator" in payload.item
+          ? normalizeContributorCredit(payload.item.translator)
+          : patch.translator !== undefined
+            ? normalizeContributorCredit(patch.translator)
+            : normalizeContributorCredit(item.translator);
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         owned: persistedOwned,
         book_format: persistedFormat,
+        narrator: persistedNarrator,
+        translator: persistedTranslator,
       });
       if (patch.owned !== undefined) {
         announceActionSuccess(
@@ -2184,12 +2222,24 @@
             ? `Updated format for ${item.title} to ${persistedFormat}.`
             : `Cleared format for ${item.title}.`,
         );
+      } else if (patch.narrator !== undefined) {
+        announceActionSuccess(
+          persistedNarrator
+            ? `Updated narrator for ${item.title}.`
+            : `Cleared narrator for ${item.title}.`,
+        );
+      } else if (patch.translator !== undefined) {
+        announceActionSuccess(
+          persistedTranslator
+            ? `Updated translator for ${item.title}.`
+            : `Cleared translator for ${item.title}.`,
+        );
       }
     } catch (error) {
       if (isStale()) return;
       const errorMessage = clientFetchErrorMessage(
         error,
-        "Book ownership and format could not be saved.",
+        "Book metadata could not be saved.",
       );
       readMetadataErrors = { ...readMetadataErrors, [item.id]: errorMessage };
       announceActionError(errorMessage);
@@ -4459,6 +4509,14 @@
           onSuccess={announceActionSuccess}
           onError={announceActionError}
         />
+        <ReadingWrapUpSection
+          items={synchronizedReadingHistory}
+          readingGoals={normalizedReadingGoals}
+          defaultYear={activeGoalYear}
+          {dnfDecisions}
+          {decisionsHasMore}
+          onSuccess={announceActionSuccess}
+        />
         {#if tasteSummaryOpen}
           <div
             id="reading-history-taste-summary-body"
@@ -4636,6 +4694,24 @@
                           <span>{followed ? "Following" : "Follow"}</span>
                         </button>
                       </form>
+                      {#if onOpenAuthorModal}
+                        <button
+                          type="button"
+                          data-taste-author-hub={author.key}
+                          aria-label={`View backlist for ${author.name}`}
+                          title={`View all books by ${author.name}`}
+                          class="btn btn-sm focus-ring min-h-10 shrink-0 px-2.5 text-xs preset-tonal-surface"
+                          onclick={(event) =>
+                            onOpenAuthorModal?.(
+                              author.name,
+                              event.currentTarget,
+                              author.key,
+                            )}
+                        >
+                          <BookOpen size={13} aria-hidden="true" />
+                          <span>Backlist</span>
+                        </button>
+                      {/if}
                     </div>
                   {/each}
                 </div>
@@ -5516,7 +5592,31 @@
             {/if}
             <div class="min-w-0 flex-1 basis-[8rem]">
               <h2 class="text-reflow font-semibold leading-5 text-surface-950-50">{item.title}</h2>
-              <p class="text-reflow mt-1 text-sm text-surface-700-300">{contributors}</p>
+              {#if onOpenAuthorModal && (item.author || contributors)}
+                <p class="mt-1 text-sm text-surface-700-300">
+                  <button
+                    type="button"
+                    data-history-author-trigger={item.id}
+                    class="focus-ring inline-flex min-h-8 max-w-full cursor-pointer items-center gap-1 rounded-sm text-left text-sm text-surface-700-300 transition-colors hover:text-primary-600-400"
+                    aria-label={`View backlist for ${item.author || contributors}`}
+                    title={`View all books by ${item.author || contributors}`}
+                    onclick={(event) =>
+                      onOpenAuthorModal?.(
+                        item.author || contributors,
+                        event.currentTarget,
+                      )}
+                  >
+                    <span class="text-reflow">{contributors}</span>
+                  </button>
+                </p>
+              {:else}
+                <p class="text-reflow mt-1 text-sm text-surface-700-300">{contributors}</p>
+              {/if}
+              {#if item.narrator || item.translator}
+                <p class="text-reflow mt-0.5 text-xs text-surface-600-400" data-read-contributor-credits={item.id}>
+                  {#if item.narrator}<span>Narrated by {item.narrator}</span>{/if}{#if item.narrator && item.translator}<span aria-hidden="true"> · </span>{/if}{#if item.translator}<span>Translated by {item.translator}</span>{/if}
+                </p>
+              {/if}
               {#if item.series_label}
                 <p class="mt-1.5">
                   <span class="badge badge-sm preset-tonal-surface tabular-nums" data-read-series-badge={item.id}>{item.series_label}</span>
@@ -5709,6 +5809,54 @@
                 error={readLoanErrors[item.id] ?? ""}
                 onSave={(input) => persistReadLoan(item, input)}
                 onReturn={() => returnReadLoan(item)}
+              />
+            </div>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <input
+                type="text"
+                data-read-narrator-input={item.id}
+                aria-label={`Narrator for ${item.title}`}
+                placeholder="Narrator…"
+                maxlength={MAX_CONTRIBUTOR_CREDIT_LENGTH}
+                disabled={readMetaPending}
+                value={item.narrator ?? ""}
+                onchange={(event) => {
+                  const nextVal = normalizeContributorCredit(
+                    (event.currentTarget as HTMLInputElement).value,
+                  );
+                  if (nextVal === normalizeContributorCredit(item.narrator)) return;
+                  void persistReadOwnedAndFormat(item, { narrator: nextVal });
+                }}
+                onkeydown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    (event.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+                class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+              />
+              <input
+                type="text"
+                data-read-translator-input={item.id}
+                aria-label={`Translator for ${item.title}`}
+                placeholder="Translator…"
+                maxlength={MAX_CONTRIBUTOR_CREDIT_LENGTH}
+                disabled={readMetaPending}
+                value={item.translator ?? ""}
+                onchange={(event) => {
+                  const nextVal = normalizeContributorCredit(
+                    (event.currentTarget as HTMLInputElement).value,
+                  );
+                  if (nextVal === normalizeContributorCredit(item.translator)) return;
+                  void persistReadOwnedAndFormat(item, { translator: nextVal });
+                }}
+                onkeydown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    (event.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+                class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
               />
             </div>
             {#if readMetaError}
