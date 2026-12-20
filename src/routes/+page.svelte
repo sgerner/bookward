@@ -13630,23 +13630,7 @@
                 {/if}
               {/if}
           </div>
-          <StatusRegion
-            message={upcomingCalendarExporting ? "Preparing upcoming releases (.ics) calendar export…" : ""}
-            immediate
-          />
-          <StatusRegion
-            role="alert"
-            message={upcomingCalendarExportError}
-            immediate
-          />
-          {#if upcomingCalendarExportError}
-            <p
-              class="mt-3 border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6"
-              role="alert"
-            >
-              {upcomingCalendarExportError}
-            </p>
-          {/if}
+          <InlineAlert message={upcomingCalendarExportError} class="mt-3" />
         </section>
         {#if (view === "discover" && !digestVisible) || view === "saved"}
           <SavedViewsBar
@@ -15952,6 +15936,12 @@
         contextKey={`shortlist-position-${shortlistPositionAnnouncementSeq}`}
         announceOnMount={true}
         paused={activeView !== "saved"}
+      />
+      <StatusRegion
+        message={upcomingCalendarExporting ? "Preparing upcoming releases (.ics) calendar export…" : ""}
+        immediate={true}
+        contextKey={activeView}
+        paused={activeView !== "discover" && activeView !== "saved"}
       />
       <!-- Layer each view in the same grid cell so fade intros/outros overlap instead of leaving a blank frame. -->
       <div class="grid min-h-[20rem] min-w-0">
