@@ -172,6 +172,43 @@ READING_CHALLENGES_MIGRATION_VERSION = 60
 CUSTOM_LISTS_MIGRATION_VERSION = 61
 BOOK_LOANS_MIGRATION_VERSION = 62
 CONTENT_WARNINGS_MIGRATION_VERSION = 63
+NARRATOR_TRANSLATOR_MIGRATION_VERSION = 64
+
+MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
+
+
+def normalize_contributor_credit(
+    value: object, *, max_length: int = MAX_CONTRIBUTOR_CREDIT_LENGTH
+) -> str | None:
+    """Trim whitespace, collapse internal spaces, cap length, and return None when empty."""
+    if value is None or isinstance(value, bool):
+        return None
+    cleaned = re.sub(r"\s+", " ", str(value)).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_length:
+        cleaned = cleaned[:max_length].strip()
+    return cleaned or None
+
+
+def join_contributor_credits(
+    values: Sequence[object], *, max_length: int = MAX_CONTRIBUTOR_CREDIT_LENGTH
+) -> str | None:
+    """Normalize, deduplicate case-insensitively, and join contributor credits with ', '."""
+    seen: set[str] = set()
+    parts: list[str] = []
+    for raw in values:
+        cleaned = normalize_contributor_credit(raw, max_length=max_length)
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        parts.append(cleaned)
+    if not parts:
+        return None
+    return normalize_contributor_credit(", ".join(parts), max_length=max_length)
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2647,6 +2684,15 @@ MIGRATIONS = [
         """
         ALTER TABLE candidates ADD COLUMN content_warnings TEXT;
         ALTER TABLE reads ADD COLUMN content_warnings TEXT;
+        """,
+    ),
+    (
+        NARRATOR_TRANSLATOR_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN narrator TEXT;
+        ALTER TABLE reads ADD COLUMN translator TEXT;
+        ALTER TABLE candidates ADD COLUMN narrator TEXT;
+        ALTER TABLE candidates ADD COLUMN translator TEXT;
         """,
     ),
 ]

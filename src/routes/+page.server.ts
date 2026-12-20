@@ -258,6 +258,15 @@ type Overview = {
       last_used_at: string | null;
       revoked_at: string | null;
     }>;
+    feed_tokens?: Array<{
+      id: number;
+      name: string;
+      token_prefix: string;
+      expires_at?: string | null;
+      created_at: string;
+      last_used_at: string | null;
+      revoked_at: string | null;
+    }>;
     muted_authors?: MutedAuthor[];
     followed_authors?: FollowedAuthor[];
     muted_series?: MutedSeries[];
@@ -775,6 +784,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           digest: defaultDigest,
           llm_rerank: toProfileLlmRerank(undefined),
           api_tokens: [],
+          feed_tokens: [],
           muted_authors: [] as MutedAuthor[],
           followed_authors: [] as FollowedAuthor[],
           muted_series: [] as MutedSeries[],
@@ -1175,6 +1185,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       // restarted onto the API-token migration.
       api_tokens: Array.isArray(overview.settings.api_tokens)
         ? overview.settings.api_tokens
+        : [],
+      feed_tokens: Array.isArray(overview.settings.feed_tokens)
+        ? overview.settings.feed_tokens
         : [],
       muted_authors: Array.isArray(overview.settings.muted_authors)
         ? overview.settings.muted_authors.filter(
@@ -2228,6 +2241,100 @@ export const actions: Actions = {
                     .map((token) => ({
                       ...token,
                       scope: token.scope ?? "read_write",
+                      expires_at: token.expires_at ?? null,
+                    })),
+                },
+              }
+            : {}),
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  createFeedToken: async ({ request }) => {
+    const data = await request.formData();
+    const name = z.string().trim().min(1).max(100).safeParse(data.get("name"));
+    if (!name.success) return fail(400, { message: "Give the feed token a name." });
+    const expiration = z
+      .enum(["7d", "30d", "90d", "1y", "custom", "never"])
+      .safeParse(data.get("expiration") ?? "never");
+    if (!expiration.success)
+      return fail(400, { message: "Choose a valid feed token expiration." });
+    const customExpiration =
+      expiration.data === "custom"
+        ? validateCustomApiTokenDate(formText(data, "expires_at"))
+        : null;
+    if (customExpiration && !customExpiration.ok)
+      return fail(400, { message: customExpiration.message });
+    try {
+      const result = await engine<{
+        id?: number;
+        name?: string;
+        token_prefix?: string;
+        expires_at?: string | null;
+        created_at?: string;
+        last_used_at?: string | null;
+        revoked_at?: string | null;
+        token: string;
+      }>("/api/settings/feed-tokens", {
+        method: "POST",
+        body: JSON.stringify({
+          name: name.data,
+          expiration: expiration.data,
+          ...(customExpiration?.ok ? { expires_at: customExpiration.value } : {}),
+        }),
+      });
+      const tokenMetadata =
+        typeof result.id === "number"
+          ? {
+              id: result.id,
+              name: typeof result.name === "string" ? result.name : name.data,
+              token_prefix:
+                typeof result.token_prefix === "string"
+                  ? result.token_prefix
+                  : result.token.slice(0, 12),
+              expires_at: result.expires_at ?? null,
+              created_at:
+                typeof result.created_at === "string"
+                  ? result.created_at
+                  : new Date().toISOString(),
+              last_used_at: result.last_used_at ?? null,
+              revoked_at: result.revoked_at ?? null,
+            }
+          : null;
+      return {
+        message: "Feed token created. Copy your feed URLs now; the token will not be shown again.",
+        feedToken: result.token,
+        ...(tokenMetadata ? { delta: { feedTokenAdded: tokenMetadata } } : {}),
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  revokeFeedToken: async ({ request }) => {
+    const id = idSchema.safeParse((await request.formData()).get("id"));
+    if (!id.success) return fail(400, { message: "Invalid feed token." });
+    try {
+      const result = await engine<{
+        revoked?: boolean;
+        id?: number;
+        tokens?: Overview["settings"]["feed_tokens"];
+      }>(`/api/settings/feed-tokens/${id.data}`, {
+        method: "DELETE",
+        body: "",
+      });
+      return {
+        message: "Feed token revoked.",
+        delta: {
+          feedTokenRevokedId: id.data,
+          ...(Array.isArray(result?.tokens)
+            ? {
+                profile: {
+                  feed_tokens: result.tokens
+                    .filter((token) => !token.revoked_at)
+                    .map((token) => ({
+                      ...token,
                       expires_at: token.expires_at ?? null,
                     })),
                 },

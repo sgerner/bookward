@@ -1,4 +1,5 @@
 import { normalizeBookFormat, type BookFormat } from "#lib/book-format.js";
+import { normalizeContributorCredit } from "#lib/reading-history-metadata.js";
 import {
   normalizeDnfAffectsTaste,
   normalizeDnfReason,
@@ -46,6 +47,8 @@ export type Recommendation = {
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;
+  narrator?: string | null;
+  translator?: string | null;
   active_loan?: BookLoan | null;
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
@@ -90,6 +93,8 @@ export type PageBook = {
   tags: string[];
   owned: boolean;
   book_format: BookFormat | null;
+  narrator: string | null;
+  translator: string | null;
   active_loan: BookLoan | null;
   saved_at?: string | null;
   shortlist_position?: number | null;
@@ -537,6 +542,8 @@ export function toPageBook(book: Recommendation): PageBook {
     tags: normalizePersonalTags(book.tags),
     owned: book.owned === true,
     book_format: normalizeBookFormat(book.book_format),
+    narrator: normalizeContributorCredit(book.narrator),
+    translator: normalizeContributorCredit(book.translator),
     active_loan: normalizeBookLoan(book.active_loan),
     ...(book.shortlist_position !== undefined
       ? { shortlist_position: normalizeShortlistPosition(book.shortlist_position) }

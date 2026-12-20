@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { forwardedAddress } from '@sveltejs/adapter-server/runtime';
 import { isActionFailure, isHttpError, isRedirect } from '@sveltejs/kit';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { handle, init, isPublicApiPath, withSecurityHeaders } from './hooks.server';
+import { handle, init, isPublicApiPath, isPublicFeedPath, withSecurityHeaders } from './hooks.server';
 import { RESTORE_FENCE_DETAIL } from '#lib/restore-fence.js';
 import {
 	ENGINE_UNAVAILABLE_MESSAGE,
@@ -144,6 +144,34 @@ describe('authentication boundary', () => {
 		expect(isPublicApiPath('/api/v1/%5c%2e%2e%5csettings')).toBe(false);
 		expect(isPublicApiPath('/api/v10/recommendations')).toBe(false);
 		expect(isPublicApiPath('/settings')).toBe(false);
+	});
+
+	it('recognizes only non-traversal /feeds/* paths as public feed routes', () => {
+		expect(isPublicFeedPath('/feeds/bkf_abc123/discover.atom')).toBe(true);
+		expect(isPublicFeedPath('/feeds/bkf_abc123/views/sci-fi.atom')).toBe(true);
+		expect(isPublicFeedPath('/feeds/')).toBe(false);
+		expect(isPublicFeedPath('/feeds')).toBe(false);
+		expect(isPublicFeedPath('/feeds/%2e%2e/settings')).toBe(false);
+		expect(isPublicFeedPath('/feeds/bkf_abc/%5c%2e%2e%5csettings')).toBe(false);
+	});
+
+	it('allows public feed paths without a browser session and enforces Referrer-Policy: no-referrer', async () => {
+		const resolve = vi.fn().mockResolvedValue(
+			new Response('<feed/>', {
+				status: 200,
+				headers: { 'content-type': 'application/atom+xml; charset=utf-8' }
+			})
+		);
+		const response = await handle({
+			event: eventFor(new Request('http://afterword.test/feeds/bkf_test123/discover.atom')),
+			resolve
+		} as never);
+
+		expect(resolve).toHaveBeenCalledTimes(1);
+		expect(response.status).toBe(200);
+		expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+		expect(response.headers.get('x-frame-options')).toBe('DENY');
+		expect(response.headers.get('referrer-policy')).toBe('no-referrer');
 	});
 
 	it('adds baseline browser security headers to every response', () => {

@@ -1,0 +1,850 @@
+import {
+  BOOK_FORMAT_OPTIONS,
+  normalizeBookFormat,
+  type BookFormat,
+} from "./book-format.js";
+import {
+  formatDnfReasonLabel,
+  isRevisitLaterDnfBook,
+  normalizeDnfAffectsTaste,
+  normalizeDnfReason,
+  type DnfReason,
+} from "./dnf-reasons.js";
+import type { ReadingGoal } from "./reading-goals.js";
+import {
+  parseCalendarDateParts,
+  parsePartialCalendarDate,
+} from "./reading-history-dates.js";
+import {
+  extractReadContributors,
+  normalizeContributorKey,
+} from "./reading-history-metadata.js";
+import {
+  computeYearlyReadingGoalProgress,
+  type TasteSummarySourceItem,
+  type TopAuthorSummary,
+  type TopGenreSummary,
+  type YearlyReadingGoalProgress,
+} from "./reading-history-taste-summary.js";
+
+export type CompletionDatePrecision = "day" | "month" | "year";
+
+export type ParsedCompletionDate = {
+  year: string;
+  month: number | null;
+  day: number | null;
+  precision: CompletionDatePrecision;
+  sortKey: string;
+};
+
+export type WrapUpCompletionLike = {
+  id?: number;
+  read_at: string | null;
+  rating?: number | null;
+};
+
+export type WrapUpSourceItem = Omit<TasteSummarySourceItem, "completions"> & {
+  id?: number;
+  title: string;
+  completions?: readonly WrapUpCompletionLike[];
+  book_format?: BookFormat | string | null;
+  owned?: boolean | null;
+};
+
+export type WrapUpDnfDecisionItem = {
+  id?: number;
+  title?: string;
+  author?: string;
+  status: string;
+  dnf_reason?: DnfReason | string | null;
+  affects_taste?: boolean | null;
+};
+
+export type MonthlyReadingBucket = {
+  month: number;
+  shortLabel: string;
+  label: string;
+  count: number;
+  percentage: number;
+};
+
+export type FormatMixKey = BookFormat | "unspecified";
+
+export type FormatMixBucket = {
+  key: FormatMixKey;
+  label: string;
+  count: number;
+  percentage: number;
+};
+
+export type OwnershipSplit = {
+  ownedCount: number;
+  notOwnedCount: number;
+  ownedPercentage: number;
+  notOwnedPercentage: number;
+};
+
+export type DnfReasonCount = {
+  key: string;
+  label: string;
+  count: number;
+  situational: boolean;
+};
+
+export type DnfWrapUpSummary = {
+  totalCount: number;
+  situationalCount: number;
+  tasteAffectingCount: number;
+  byReason: DnfReasonCount[];
+  hasMoreUnloaded: boolean;
+};
+
+export type YearlyBookHighlight = {
+  id?: number;
+  title: string;
+  author: string;
+  rating: number | null;
+  pageCount: number | null;
+};
+
+export type BusiestMonthHighlight = {
+  count: number;
+  months: MonthlyReadingBucket[];
+  label: string;
+};
+
+export type ReadingYearWrapUp = {
+  year: string;
+  totalCompletions: number;
+  uniqueBooksFinished: number;
+  rereadCompletions: number;
+  totalPages: number;
+  completionsWithPageCount: number;
+  averagePages: number | null;
+  ratedCount: number;
+  unratedCount: number;
+  meanRating: number | null;
+  goalProgress: YearlyReadingGoalProgress;
+  months: MonthlyReadingBucket[];
+  yearOnlyCount: number;
+  formatMix: FormatMixBucket[];
+  ownership: OwnershipSplit;
+  dnf: DnfWrapUpSummary;
+  highestRatedBooks: YearlyBookHighlight[];
+  longestBook: YearlyBookHighlight | null;
+  shortestBook: YearlyBookHighlight | null;
+  busiestMonth: BusiestMonthHighlight | null;
+  topGenres: TopGenreSummary[];
+  topAuthors: TopAuthorSummary[];
+};
+
+const MONTH_DEFINITIONS: ReadonlyArray<{
+  month: number;
+  shortLabel: string;
+  label: string;
+}> = [
+  { month: 1, shortLabel: "Jan", label: "January" },
+  { month: 2, shortLabel: "Feb", label: "February" },
+  { month: 3, shortLabel: "Mar", label: "March" },
+  { month: 4, shortLabel: "Apr", label: "April" },
+  { month: 5, shortLabel: "May", label: "May" },
+  { month: 6, shortLabel: "Jun", label: "June" },
+  { month: 7, shortLabel: "Jul", label: "July" },
+  { month: 8, shortLabel: "Aug", label: "August" },
+  { month: 9, shortLabel: "Sep", label: "September" },
+  { month: 10, shortLabel: "Oct", label: "October" },
+  { month: 11, shortLabel: "Nov", label: "November" },
+  { month: 12, shortLabel: "Dec", label: "December" },
+];
+
+function parseValidRating(rating: number | null | undefined): number | null {
+  if (
+    typeof rating !== "number" ||
+    !Number.isFinite(rating) ||
+    rating <= 0 ||
+    rating > 5
+  ) {
+    return null;
+  }
+  return rating;
+}
+
+function parseValidPageCount(
+  pageCount: number | null | undefined,
+): number | null {
+  if (
+    typeof pageCount !== "number" ||
+    !Number.isFinite(pageCount) ||
+    pageCount <= 0
+  ) {
+    return null;
+  }
+  return Math.round(pageCount);
+}
+
+/**
+ * Parses an explicit `read_at` string (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`,
+ * slash-delimited equivalents, or ISO datetime prefix) into year, optional month,
+ * and precision. Never inspects `created_at`.
+ */
+export function extractCompletionDatePrecision(
+  readAt: string | null | undefined,
+): ParsedCompletionDate | null {
+  if (!readAt) return null;
+  const trimmed = readAt.trim();
+  if (!trimmed) return null;
+
+  const partial = parsePartialCalendarDate(trimmed);
+  if (partial) {
+    const yearStr = String(partial.year);
+    if (partial.kind === "year") {
+      return {
+        year: yearStr,
+        month: null,
+        day: null,
+        precision: "year",
+        sortKey: `${yearStr}-00-00`,
+      };
+    }
+    const mm = String(partial.month).padStart(2, "0");
+    return {
+      year: yearStr,
+      month: partial.month,
+      day: null,
+      precision: "month",
+      sortKey: `${yearStr}-${mm}-00`,
+    };
+  }
+
+  const normalizedSlashes = trimmed.replace(/\//g, "-");
+  if (/^\d{4}-\d{2}-\d{2}$/.test(normalizedSlashes)) {
+    const parts = parseCalendarDateParts(normalizedSlashes);
+    if (!parts) return null;
+    return {
+      year: String(parts.year),
+      month: parts.month,
+      day: parts.day,
+      precision: "day",
+      sortKey: parts.iso,
+    };
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}[ T]/.test(normalizedSlashes)) {
+    const parts = parseCalendarDateParts(normalizedSlashes.slice(0, 10));
+    if (!parts) return null;
+    return {
+      year: String(parts.year),
+      month: parts.month,
+      day: parts.day,
+      precision: "day",
+      sortKey: parts.iso,
+    };
+  }
+
+  return null;
+}
+
+type IndexedCompletion = {
+  parsed: ParsedCompletionDate | null;
+  rating: number | null;
+  originalIndex: number;
+};
+
+function resolveChronologicalCompletions(
+  item: Pick<WrapUpSourceItem, "read_at" | "rating" | "completions">,
+): IndexedCompletion[] {
+  const itemRating = parseValidRating(item.rating);
+  const rawList: IndexedCompletion[] =
+    Array.isArray(item.completions) && item.completions.length > 0
+      ? item.completions.map((completion, index) => ({
+          parsed: extractCompletionDatePrecision(completion.read_at),
+          rating: parseValidRating(completion.rating) ?? itemRating,
+          originalIndex: index,
+        }))
+      : [
+          {
+            parsed: extractCompletionDatePrecision(item.read_at),
+            rating: itemRating,
+            originalIndex: 0,
+          },
+        ];
+
+  return rawList.sort((left, right) => {
+    if (left.parsed && right.parsed) {
+      if (left.parsed.sortKey !== right.parsed.sortKey) {
+        return left.parsed.sortKey.localeCompare(right.parsed.sortKey);
+      }
+      return left.originalIndex - right.originalIndex;
+    }
+    if (left.parsed) return -1;
+    if (right.parsed) return 1;
+    return left.originalIndex - right.originalIndex;
+  });
+}
+
+/**
+ * Returns all 4-digit years that have at least one explicit completion date,
+ * sorted descending (most recent year first).
+ */
+export function collectWrapUpYears(
+  items: readonly Pick<WrapUpSourceItem, "read_at" | "completions">[],
+): string[] {
+  const years = new Set<string>();
+  for (const item of items) {
+    if (Array.isArray(item.completions) && item.completions.length > 0) {
+      for (const completion of item.completions) {
+        const parsed = extractCompletionDatePrecision(completion.read_at);
+        if (parsed) years.add(parsed.year);
+      }
+    } else {
+      const parsed = extractCompletionDatePrecision(item.read_at);
+      if (parsed) years.add(parsed.year);
+    }
+  }
+  return Array.from(years).sort((left, right) => Number(right) - Number(left));
+}
+
+export function summarizeDnfDecisions(
+  decisions: readonly WrapUpDnfDecisionItem[] = [],
+  hasMoreUnloaded = false,
+): DnfWrapUpSummary {
+  let situationalCount = 0;
+  let tasteAffectingCount = 0;
+  const reasonMap = new Map<
+    string,
+    { label: string; count: number; situational: boolean }
+  >();
+
+  for (const item of decisions) {
+    if (item.status !== "dnf") continue;
+    const normalizedReason = normalizeDnfReason(item.dnf_reason);
+    const normalizedAffectsTaste = normalizeDnfAffectsTaste(item.affects_taste);
+    const situational = isRevisitLaterDnfBook({
+      status: item.status,
+      dnf_reason: normalizedReason,
+      affects_taste: normalizedAffectsTaste,
+    });
+
+    if (situational) {
+      situationalCount += 1;
+    } else {
+      tasteAffectingCount += 1;
+    }
+
+    const reasonKey = normalizedReason ?? "unspecified";
+    const reasonLabel = formatDnfReasonLabel(normalizedReason) ?? "Unspecified";
+    const bucketKey = `${reasonKey}:${situational ? "s" : "t"}`;
+    const existing = reasonMap.get(bucketKey);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      reasonMap.set(bucketKey, {
+        label: reasonLabel,
+        count: 1,
+        situational,
+      });
+    }
+  }
+
+  const byReason: DnfReasonCount[] = Array.from(reasonMap.entries())
+    .map(([key, bucket]) => ({
+      key,
+      label: bucket.label,
+      count: bucket.count,
+      situational: bucket.situational,
+    }))
+    .sort((left, right) => {
+      if (right.count !== left.count) return right.count - left.count;
+      return left.label.localeCompare(right.label);
+    });
+
+  return {
+    totalCount: situationalCount + tasteAffectingCount,
+    situationalCount,
+    tasteAffectingCount,
+    byReason,
+    hasMoreUnloaded: Boolean(hasMoreUnloaded),
+  };
+}
+
+export function computeReadingYearWrapUp(
+  items: readonly WrapUpSourceItem[],
+  year: string,
+  options?: {
+    goal?: ReadingGoal | null;
+    dnfDecisions?: readonly WrapUpDnfDecisionItem[];
+    decisionsHasMore?: boolean;
+  },
+): ReadingYearWrapUp {
+  const monthCounts = new Array<number>(12).fill(0);
+  let yearOnlyCount = 0;
+  let totalCompletions = 0;
+  let uniqueBooksFinished = 0;
+  let rereadCompletions = 0;
+  let totalPages = 0;
+  let completionsWithPageCount = 0;
+  let ratedCount = 0;
+  let ratingSum = 0;
+
+  const formatCounts: Record<FormatMixKey, number> = {
+    print: 0,
+    ebook: 0,
+    audiobook: 0,
+    unspecified: 0,
+  };
+  let ownedCount = 0;
+  let notOwnedCount = 0;
+
+  const genreMap = new Map<string, { name: string; count: number }>();
+  const authorMap = new Map<
+    string,
+    { name: string; bookCount: number; ratedCount: number; ratingSum: number }
+  >();
+
+  const finishedBooks: YearlyBookHighlight[] = [];
+
+  for (const item of items) {
+    const orderedCompletions = resolveChronologicalCompletions(item);
+    const matchedInYear: Array<{
+      parsed: ParsedCompletionDate;
+      rating: number | null;
+      isReread: boolean;
+    }> = [];
+
+    for (let index = 0; index < orderedCompletions.length; index += 1) {
+      const entry = orderedCompletions[index];
+      if (!entry.parsed || entry.parsed.year !== year) continue;
+      matchedInYear.push({
+        parsed: entry.parsed,
+        rating: entry.rating,
+        isReread: index > 0,
+      });
+    }
+
+    if (matchedInYear.length === 0) continue;
+
+    uniqueBooksFinished += 1;
+    const validPages = parseValidPageCount(item.page_count);
+    let bestBookRating: number | null = null;
+
+    for (const completion of matchedInYear) {
+      totalCompletions += 1;
+      if (completion.isReread) {
+        rereadCompletions += 1;
+      }
+
+      if (completion.parsed.month !== null) {
+        monthCounts[completion.parsed.month - 1] += 1;
+      } else {
+        yearOnlyCount += 1;
+      }
+
+      if (validPages !== null) {
+        totalPages += validPages;
+        completionsWithPageCount += 1;
+      }
+
+      if (completion.rating !== null) {
+        ratedCount += 1;
+        ratingSum += completion.rating;
+        if (bestBookRating === null || completion.rating > bestBookRating) {
+          bestBookRating = completion.rating;
+        }
+      }
+    }
+
+    const format = normalizeBookFormat(item.book_format);
+    formatCounts[format ?? "unspecified"] += 1;
+
+    if (item.owned === true) {
+      ownedCount += 1;
+    } else {
+      notOwnedCount += 1;
+    }
+
+    if (Array.isArray(item.genres) && item.genres.length > 0) {
+      const seenGenres = new Set<string>();
+      for (const rawGenre of item.genres) {
+        if (typeof rawGenre !== "string") continue;
+        const cleaned = rawGenre.trim().replace(/\s+/g, " ");
+        if (!cleaned) continue;
+        const key = cleaned.toLowerCase();
+        if (seenGenres.has(key)) continue;
+        seenGenres.add(key);
+        let bucket = genreMap.get(key);
+        if (!bucket) {
+          bucket = { name: cleaned, count: 0 };
+          genreMap.set(key, bucket);
+        }
+        bucket.count += 1;
+      }
+    }
+
+    const contributors = extractReadContributors(
+      item.author,
+      item.additional_authors,
+    );
+    for (const contributor of contributors) {
+      const key = normalizeContributorKey(contributor);
+      if (!key) continue;
+      let bucket = authorMap.get(key);
+      if (!bucket) {
+        bucket = {
+          name: contributor,
+          bookCount: 0,
+          ratedCount: 0,
+          ratingSum: 0,
+        };
+        authorMap.set(key, bucket);
+      }
+      bucket.bookCount += 1;
+      if (bestBookRating !== null) {
+        bucket.ratedCount += 1;
+        bucket.ratingSum += bestBookRating;
+      }
+    }
+
+    finishedBooks.push({
+      id: item.id,
+      title: item.title,
+      author: item.author,
+      rating: bestBookRating,
+      pageCount: validPages,
+    });
+  }
+
+  const maxMonthlyCount = Math.max(...monthCounts, 0);
+  const months: MonthlyReadingBucket[] = MONTH_DEFINITIONS.map((def, index) => {
+    const count = monthCounts[index];
+    return {
+      month: def.month,
+      shortLabel: def.shortLabel,
+      label: def.label,
+      count,
+      percentage: maxMonthlyCount > 0 ? (count / maxMonthlyCount) * 100 : 0,
+    };
+  });
+
+  const busiestMonth: BusiestMonthHighlight | null =
+    maxMonthlyCount > 0
+      ? (() => {
+          const peakMonths = months.filter((m) => m.count === maxMonthlyCount);
+          return {
+            count: maxMonthlyCount,
+            months: peakMonths,
+            label: peakMonths.map((m) => m.label).join(", "),
+          };
+        })()
+      : null;
+
+  const formatMix: FormatMixBucket[] = [
+    ...BOOK_FORMAT_OPTIONS.map((opt) => ({
+      key: opt.value as FormatMixKey,
+      label: opt.label,
+      count: formatCounts[opt.value],
+      percentage:
+        uniqueBooksFinished > 0
+          ? (formatCounts[opt.value] / uniqueBooksFinished) * 100
+          : 0,
+    })),
+    {
+      key: "unspecified" as FormatMixKey,
+      label: "Unspecified",
+      count: formatCounts.unspecified,
+      percentage:
+        uniqueBooksFinished > 0
+          ? (formatCounts.unspecified / uniqueBooksFinished) * 100
+          : 0,
+    },
+  ];
+
+  const ownership: OwnershipSplit = {
+    ownedCount,
+    notOwnedCount,
+    ownedPercentage:
+      uniqueBooksFinished > 0 ? (ownedCount / uniqueBooksFinished) * 100 : 0,
+    notOwnedPercentage:
+      uniqueBooksFinished > 0 ? (notOwnedCount / uniqueBooksFinished) * 100 : 0,
+  };
+
+  const ratedBooks = finishedBooks
+    .filter((book) => book.rating !== null)
+    .sort((left, right) => {
+      const ratingDiff = (right.rating ?? 0) - (left.rating ?? 0);
+      if (ratingDiff !== 0) return ratingDiff;
+      const pageDiff = (right.pageCount ?? 0) - (left.pageCount ?? 0);
+      if (pageDiff !== 0) return pageDiff;
+      return left.title.localeCompare(right.title);
+    });
+  const highestRatedBooks = ratedBooks.slice(0, 3);
+
+  const booksWithPages = finishedBooks.filter((book) => book.pageCount !== null);
+  const longestBook =
+    booksWithPages.length > 0
+      ? [...booksWithPages].sort((left, right) => {
+          const diff = (right.pageCount ?? 0) - (left.pageCount ?? 0);
+          return diff !== 0 ? diff : left.title.localeCompare(right.title);
+        })[0]
+      : null;
+  const shortestBook =
+    booksWithPages.length > 0
+      ? [...booksWithPages].sort((left, right) => {
+          const diff = (left.pageCount ?? 0) - (right.pageCount ?? 0);
+          return diff !== 0 ? diff : left.title.localeCompare(right.title);
+        })[0]
+      : null;
+
+  const topGenres: TopGenreSummary[] = Array.from(genreMap.entries())
+    .map(([key, bucket]) => ({
+      key,
+      name: bucket.name,
+      count: bucket.count,
+      percentage:
+        uniqueBooksFinished > 0
+          ? (bucket.count / uniqueBooksFinished) * 100
+          : 0,
+    }))
+    .sort((left, right) => {
+      if (right.count !== left.count) return right.count - left.count;
+      return left.name.localeCompare(right.name);
+    })
+    .slice(0, 5);
+
+  const sortedAuthors = Array.from(authorMap.entries())
+    .map(([key, bucket]) => ({
+      key,
+      name: bucket.name,
+      bookCount: bucket.bookCount,
+      ratedCount: bucket.ratedCount,
+      meanRating:
+        bucket.ratedCount > 0 ? bucket.ratingSum / bucket.ratedCount : null,
+    }))
+    .sort((left, right) => {
+      if (right.bookCount !== left.bookCount) {
+        return right.bookCount - left.bookCount;
+      }
+      const leftMean = left.meanRating ?? -1;
+      const rightMean = right.meanRating ?? -1;
+      if (rightMean !== leftMean) return rightMean - leftMean;
+      return left.name.localeCompare(right.name);
+    })
+    .slice(0, 5);
+
+  const maxAuthorBookCount = Math.max(
+    ...sortedAuthors.map((author) => author.bookCount),
+    0,
+  );
+  const topAuthors: TopAuthorSummary[] = sortedAuthors.map((author) => ({
+    ...author,
+    percentage:
+      maxAuthorBookCount > 0
+        ? (author.bookCount / maxAuthorBookCount) * 100
+        : 0,
+  }));
+
+  const unratedCount = totalCompletions - ratedCount;
+  const meanRating = ratedCount > 0 ? ratingSum / ratedCount : null;
+  const averagePages =
+    completionsWithPageCount > 0 ? totalPages / completionsWithPageCount : null;
+
+  const goalProgress = computeYearlyReadingGoalProgress(
+    items,
+    year,
+    options?.goal ?? null,
+  );
+  const dnf = summarizeDnfDecisions(
+    options?.dnfDecisions ?? [],
+    options?.decisionsHasMore ?? false,
+  );
+
+  return {
+    year,
+    totalCompletions,
+    uniqueBooksFinished,
+    rereadCompletions,
+    totalPages,
+    completionsWithPageCount,
+    averagePages,
+    ratedCount,
+    unratedCount,
+    meanRating,
+    goalProgress,
+    months,
+    yearOnlyCount,
+    formatMix,
+    ownership,
+    dnf,
+    highestRatedBooks,
+    longestBook,
+    shortestBook,
+    busiestMonth,
+    topGenres,
+    topAuthors,
+  };
+}
+
+function formatNumber(value: number): string {
+  return value.toLocaleString("en-US");
+}
+
+function formatPercent(value: number): string {
+  return `${Math.round(value)}%`;
+}
+
+function formatRatingValue(value: number): string {
+  return Number.isInteger(value) ? `${value}.0` : value.toFixed(2).replace(/0$/, "");
+}
+
+export function buildWrapUpMarkdownFilename(year: string): string {
+  const safeYear = /^\d{4}$/.test(year.trim()) ? year.trim() : "summary";
+  return `bookward-${safeYear}-reading-wrap-up.md`;
+}
+
+export function formatReadingYearWrapUpMarkdown(
+  wrapUp: ReadingYearWrapUp,
+): string {
+  const lines: string[] = [];
+  lines.push(`# ${wrapUp.year} Reading Wrap-Up`);
+  lines.push("");
+
+  lines.push("## Overview");
+  lines.push("");
+  lines.push(
+    `- **Total completions:** ${formatNumber(wrapUp.totalCompletions)} (${formatNumber(wrapUp.uniqueBooksFinished)} unique ${wrapUp.uniqueBooksFinished === 1 ? "book" : "books"}${wrapUp.rereadCompletions > 0 ? `, ${formatNumber(wrapUp.rereadCompletions)} ${wrapUp.rereadCompletions === 1 ? "reread" : "rereads"}` : ""})`,
+  );
+  if (wrapUp.completionsWithPageCount > 0) {
+    lines.push(
+      `- **Total pages:** ${formatNumber(wrapUp.totalPages)} (avg ${formatNumber(Math.round(wrapUp.averagePages ?? 0))} pages across ${formatNumber(wrapUp.completionsWithPageCount)} ${wrapUp.completionsWithPageCount === 1 ? "completion" : "completions"} with page count)`,
+    );
+  } else {
+    lines.push("- **Total pages:** Not recorded");
+  }
+  if (wrapUp.meanRating !== null) {
+    lines.push(
+      `- **Average rating:** ${wrapUp.meanRating.toFixed(2)} / 5 (${formatNumber(wrapUp.ratedCount)} rated, ${formatNumber(wrapUp.unratedCount)} unrated)`,
+    );
+  } else {
+    lines.push(`- **Average rating:** Unrated (${formatNumber(wrapUp.unratedCount)} unrated)`);
+  }
+
+  if (wrapUp.goalProgress.hasGoal) {
+    const goalParts: string[] = [];
+    if (wrapUp.goalProgress.booksTarget !== null) {
+      goalParts.push(
+        `${formatNumber(wrapUp.goalProgress.booksRead)} / ${formatNumber(wrapUp.goalProgress.booksTarget)} books (${formatPercent(wrapUp.goalProgress.booksPercent ?? 0)})`,
+      );
+    }
+    if (wrapUp.goalProgress.pagesTarget !== null) {
+      goalParts.push(
+        `${formatNumber(wrapUp.goalProgress.pagesRead)} / ${formatNumber(wrapUp.goalProgress.pagesTarget)} pages (${formatPercent(wrapUp.goalProgress.pagesPercent ?? 0)})`,
+      );
+    }
+    lines.push(`- **Yearly goal:** ${goalParts.join(" · ")}`);
+  }
+  lines.push("");
+
+  lines.push("## Monthly Cadence");
+  lines.push("");
+  lines.push("| Month | Completions |");
+  lines.push("| --- | ---: |");
+  for (const bucket of wrapUp.months) {
+    lines.push(`| ${bucket.label} | ${formatNumber(bucket.count)} |`);
+  }
+  if (wrapUp.yearOnlyCount > 0) {
+    lines.push("");
+    lines.push(
+      `- **Year-only dates (${wrapUp.year}):** ${formatNumber(wrapUp.yearOnlyCount)} ${wrapUp.yearOnlyCount === 1 ? "completion" : "completions"} (included in yearly total, excluded from monthly bars)`,
+    );
+  }
+  lines.push("");
+
+  lines.push("## Format & Ownership");
+  lines.push("");
+  lines.push("### Format Mix");
+  for (const bucket of wrapUp.formatMix) {
+    lines.push(
+      `- ${bucket.label}: ${formatNumber(bucket.count)} (${formatPercent(bucket.percentage)})`,
+    );
+  }
+  lines.push("");
+  lines.push("### Ownership Split");
+  lines.push(
+    `- Owned: ${formatNumber(wrapUp.ownership.ownedCount)} (${formatPercent(wrapUp.ownership.ownedPercentage)})`,
+  );
+  lines.push(
+    `- Not owned: ${formatNumber(wrapUp.ownership.notOwnedCount)} (${formatPercent(wrapUp.ownership.notOwnedPercentage)})`,
+  );
+  lines.push("");
+
+  lines.push("## Highlights");
+  lines.push("");
+  if (wrapUp.busiestMonth) {
+    lines.push(
+      `- **Busiest month:** ${wrapUp.busiestMonth.label} (${formatNumber(wrapUp.busiestMonth.count)} ${wrapUp.busiestMonth.count === 1 ? "completion" : "completions"})`,
+    );
+  }
+  if (wrapUp.longestBook && wrapUp.longestBook.pageCount !== null) {
+    lines.push(
+      `- **Longest book:** ${wrapUp.longestBook.title} by ${wrapUp.longestBook.author} (${formatNumber(wrapUp.longestBook.pageCount)} pages)`,
+    );
+  }
+  if (
+    wrapUp.shortestBook &&
+    wrapUp.shortestBook.pageCount !== null &&
+    (wrapUp.longestBook === null ||
+      wrapUp.shortestBook.title !== wrapUp.longestBook.title ||
+      wrapUp.shortestBook.author !== wrapUp.longestBook.author)
+  ) {
+    lines.push(
+      `- **Shortest book:** ${wrapUp.shortestBook.title} by ${wrapUp.shortestBook.author} (${formatNumber(wrapUp.shortestBook.pageCount)} pages)`,
+    );
+  }
+  if (wrapUp.highestRatedBooks.length > 0) {
+    lines.push("- **Highest-rated reads:**");
+    for (const book of wrapUp.highestRatedBooks) {
+      lines.push(
+        `  - ${book.title} by ${book.author} (${formatRatingValue(book.rating ?? 0)}★)`,
+      );
+    }
+  }
+  if (wrapUp.topGenres.length > 0) {
+    lines.push("- **Top genres:**");
+    for (const genre of wrapUp.topGenres) {
+      lines.push(
+        `  - ${genre.name}: ${formatNumber(genre.count)} (${formatPercent(genre.percentage)})`,
+      );
+    }
+  }
+  if (wrapUp.topAuthors.length > 0) {
+    lines.push("- **Top authors:**");
+    for (const author of wrapUp.topAuthors) {
+      const ratingNote =
+        author.meanRating !== null ? ` · ${author.meanRating.toFixed(1)}★` : "";
+      lines.push(
+        `  - ${author.name}: ${formatNumber(author.bookCount)} ${author.bookCount === 1 ? "book" : "books"}${ratingNote}`,
+      );
+    }
+  }
+  lines.push("");
+
+  if (wrapUp.dnf.totalCount > 0 || wrapUp.dnf.hasMoreUnloaded) {
+    lines.push("## Did Not Finish (Library Decisions)");
+    lines.push("");
+    lines.push(
+      `- **Total DNF:** ${formatNumber(wrapUp.dnf.totalCount)} (${formatNumber(wrapUp.dnf.situationalCount)} situational / revisit later, ${formatNumber(wrapUp.dnf.tasteAffectingCount)} taste-affecting)`,
+    );
+    for (const reason of wrapUp.dnf.byReason) {
+      lines.push(
+        `  - ${reason.label} (${reason.situational ? "situational" : "taste-affecting"}): ${formatNumber(reason.count)}`,
+      );
+    }
+    if (wrapUp.dnf.hasMoreUnloaded) {
+      lines.push(
+        "- *Note: Additional decisions have not been loaded yet; load more decisions to include all DNF entries.*",
+      );
+    }
+    lines.push("");
+  }
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}

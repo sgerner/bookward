@@ -1,0 +1,854 @@
+<script lang="ts">
+  import { enhance, type SubmitFunction } from "$app/forms";
+  import {
+    BookOpen,
+    Bookmark,
+    Calendar,
+    Clock,
+    EyeOff,
+    Filter,
+    RefreshCw,
+    RotateCcw,
+    ThumbsDown,
+    UserCheck,
+    UserPlus,
+    X,
+  } from "@lucide/svelte";
+  import type { FocusTarget } from "#lib/actions/modal-focus.js";
+  import InlineAlert from "#lib/components/InlineAlert.svelte";
+  import ModalDialog from "#lib/components/ModalDialog.svelte";
+  import ProfileField from "#lib/components/ProfileField.svelte";
+  import StarRatingBadge from "#lib/components/StarRatingBadge.svelte";
+  import {
+    buildFollowedAuthorKeySet,
+    buildMutedAuthorKeySet,
+    findMatchedFollowedAuthor,
+    isAuthorFollowed,
+    isAuthorMuted,
+    type FollowedAuthor,
+    type MutedAuthor,
+  } from "#lib/muted-authors.js";
+  import type {
+    AuthorSummaryCandidateItem,
+    AuthorSummaryResponse,
+  } from "../../../routes/api/authors/summary/+server.js";
+  import type { OptimisticContext, OptimisticFactory, SetPendingFn } from "./types.js";
+
+  let {
+    open = false,
+    author = "",
+    authorKey = null,
+    opener = undefined,
+    fallback = undefined,
+    profileId = undefined,
+    activeView = "discover",
+    profileHeaders = {},
+    followedAuthors = undefined,
+    mutedAuthors = undefined,
+    setPending = undefined,
+    isPending = undefined,
+    optimisticFollowAuthor = undefined,
+    optimisticUnfollowAuthor = undefined,
+    optimisticMuteAuthor = undefined,
+    optimisticUnmuteAuthor = undefined,
+    optimisticDecision = undefined,
+    onFilterCurrentTab = undefined,
+    onFilterInView = undefined,
+    onClose,
+  }: {
+    open?: boolean;
+    author?: string;
+    authorKey?: string | null;
+    opener?: Element | null;
+    fallback?: FocusTarget | readonly FocusTarget[];
+    profileId?: string | null;
+    activeView?: string;
+    profileHeaders?: Record<string, string>;
+    followedAuthors?: readonly FollowedAuthor[];
+    mutedAuthors?: readonly MutedAuthor[];
+    setPending?: SetPendingFn;
+    isPending?: (key: string) => boolean;
+    optimisticFollowAuthor?: (authorName: string) => OptimisticFactory;
+    optimisticUnfollowAuthor?: (key: string) => OptimisticFactory;
+    optimisticMuteAuthor?: (authorName: string) => OptimisticFactory;
+    optimisticUnmuteAuthor?: (key: string) => OptimisticFactory;
+    optimisticDecision?: OptimisticFactory;
+    onFilterCurrentTab?: (authorName: string) => void;
+    onFilterInView?: (
+      target: "discover" | "saved" | "decisions" | "history",
+      authorName: string,
+    ) => void;
+    onClose: () => void;
+  } = $props();
+
+  const noopSubmit: SubmitFunction = () => async ({ update }) => {
+    await update({ reset: false });
+  };
+
+  let loading = $state(false);
+  let error = $state("");
+  let summary = $state<AuthorSummaryResponse | null>(null);
+  let retrySeq = $state(0);
+
+  const resolvedName = $derived(
+    summary?.display_name?.trim() ||
+      author.trim() ||
+      authorKey?.trim() ||
+      "Author",
+  );
+  const resolvedKey = $derived(
+    summary?.canonical_key?.trim() || authorKey?.trim().toLowerCase() || "",
+  );
+
+  const followedAuthorKeySet = $derived(
+    buildFollowedAuthorKeySet(followedAuthors ?? []),
+  );
+  const mutedAuthorKeySet = $derived(
+    buildMutedAuthorKeySet(mutedAuthors ?? []),
+  );
+  const matchedFollowed = $derived(
+    followedAuthors
+      ? (followedAuthors.find((entry) => resolvedKey && entry.key === resolvedKey) ??
+          findMatchedFollowedAuthor(resolvedName, followedAuthors))
+      : undefined,
+  );
+  const matchedMuted = $derived(
+    mutedAuthors
+      ? (mutedAuthors.find((entry) => resolvedKey && entry.key === resolvedKey) ??
+          findMatchedFollowedAuthor(resolvedName, mutedAuthors))
+      : undefined,
+  );
+
+  const isFollowed = $derived(
+    followedAuthors !== undefined
+      ? Boolean(
+          matchedFollowed ||
+            (resolvedKey && followedAuthorKeySet.has(resolvedKey)) ||
+            isAuthorFollowed(resolvedName, followedAuthorKeySet),
+        )
+      : Boolean(summary?.followed),
+  );
+  const isMuted = $derived(
+    mutedAuthors !== undefined
+      ? Boolean(
+          matchedMuted ||
+            (resolvedKey && mutedAuthorKeySet.has(resolvedKey)) ||
+            isAuthorMuted(resolvedName, mutedAuthorKeySet),
+        )
+      : Boolean(summary?.muted),
+  );
+
+  const followPendingKey = $derived(
+    `${isFollowed ? "unfollow" : "follow"}-modal-author-${resolvedKey || resolvedName}`,
+  );
+  const mutePendingKey = $derived(
+    `${isMuted ? "unmute" : "mute"}-modal-author-${resolvedKey || resolvedName}`,
+  );
+  const followPending = $derived(isPending?.(followPendingKey) ?? false);
+  const mutePending = $derived(isPending?.(mutePendingKey) ?? false);
+
+  const totalBookCount = $derived(
+    summary
+      ? summary.read.length +
+          summary.shortlist.length +
+          summary.discover.length +
+          summary.past_decisions.length
+      : 0,
+  );
+
+  $effect(() => {
+    const trimmedAuthor = author.trim();
+    const trimmedKey = authorKey?.trim() ?? "";
+    const currentRetry = retrySeq;
+    const headers = profileHeaders;
+    void currentRetry;
+
+    if (!open || (!trimmedAuthor && !trimmedKey)) {
+      loading = false;
+      error = "";
+      return;
+    }
+
+    const controller = new AbortController();
+    loading = true;
+    error = "";
+
+    const params = new URLSearchParams();
+    if (trimmedAuthor) params.set("author", trimmedAuthor);
+    if (trimmedKey) params.set("key", trimmedKey);
+
+    void fetch(`/api/authors/summary?${params.toString()}`, {
+      headers,
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        const payload = await response.json().catch(() => null);
+        if (!response.ok) {
+          const message =
+            payload && typeof payload.message === "string" && payload.message.trim()
+              ? payload.message
+              : "Author backlist could not be loaded.";
+          throw new Error(message);
+        }
+        summary = payload as AuthorSummaryResponse;
+        loading = false;
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        error =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : "Author backlist could not be loaded.";
+        loading = false;
+      });
+
+    return () => {
+      controller.abort();
+    };
+  });
+
+  function retryLoad() {
+    retrySeq += 1;
+  }
+
+  function formatPastDecisionStatus(status: string): string {
+    if (status === "maybe_later") return "Maybe later";
+    if (status === "dnf") return "Did not finish";
+    if (status === "rejected") return "Passed";
+    return status;
+  }
+
+  function formatReleaseDate(item: AuthorSummaryCandidateItem): string | null {
+    if (item.release_date && item.date_kind !== "source") {
+      return item.release_date;
+    }
+    if (item.first_publication_year) {
+      return String(item.first_publication_year);
+    }
+    return null;
+  }
+
+  function moveCandidateInSummary(
+    current: AuthorSummaryResponse,
+    candidateId: number,
+    nextStatus: string,
+  ): AuthorSummaryResponse {
+    const allCandidates = [
+      ...current.shortlist,
+      ...current.discover,
+      ...current.past_decisions,
+    ];
+    const target = allCandidates.find((item) => item.id === candidateId);
+    if (!target) return current;
+
+    const updatedItem: AuthorSummaryCandidateItem = {
+      ...target,
+      status: nextStatus,
+    };
+    const nextShortlist = current.shortlist.filter((item) => item.id !== candidateId);
+    const nextDiscover = current.discover.filter((item) => item.id !== candidateId);
+    const nextPast = current.past_decisions.filter((item) => item.id !== candidateId);
+
+    if (nextStatus === "saved" || nextStatus === "imported") {
+      nextShortlist.unshift(updatedItem);
+    } else if (nextStatus === "recommended") {
+      nextDiscover.unshift(updatedItem);
+    } else if (
+      nextStatus === "rejected" ||
+      nextStatus === "maybe_later" ||
+      nextStatus === "dnf"
+    ) {
+      nextPast.unshift(updatedItem);
+    }
+
+    const upcomingCount = [...nextShortlist, ...nextDiscover].filter(
+      (item) => item.release_status === "upcoming",
+    ).length;
+
+    return {
+      ...current,
+      upcoming_count: upcomingCount,
+      counts: {
+        read: current.read.length,
+        shortlist: nextShortlist.length,
+        discover: nextDiscover.length,
+        past_decisions: nextPast.length,
+      },
+      shortlist: nextShortlist,
+      discover: nextDiscover,
+      past_decisions: nextPast,
+    };
+  }
+
+  function optimisticModalDecision(
+    formData: FormData,
+    context?: OptimisticContext,
+  ) {
+    const parentChange = optimisticDecision?.(formData, context);
+    const id = Number(formData.get("id"));
+    const status = String(formData.get("status") ?? "");
+    const previousSummary = summary;
+    if (summary && Number.isInteger(id) && status) {
+      summary = moveCandidateInSummary(summary, id, status);
+    }
+    return {
+      rollback() {
+        if (previousSummary) {
+          summary = previousSummary;
+        }
+        parentChange?.rollback?.();
+      },
+    };
+  }
+
+  function enhanceDecision(actionKey: string): SubmitFunction {
+    if (setPending) {
+      return setPending(actionKey, optimisticModalDecision);
+    }
+    return noopSubmit;
+  }
+
+  function handleFilterCurrentTab() {
+    if (!onFilterCurrentTab) return;
+    onFilterCurrentTab(resolvedName);
+    onClose();
+  }
+
+  function handleFilterBucket(
+    target: "discover" | "saved" | "decisions" | "history",
+  ) {
+    if (!onFilterInView) return;
+    onFilterInView(target, resolvedName);
+    onClose();
+  }
+</script>
+
+<ModalDialog
+  {open}
+  ariaLabelledby="author-backlist-modal-title"
+  {opener}
+  {fallback}
+  {onClose}
+  class="card w-[min(46rem,calc(100vw-1.5rem))] preset-filled-surface-100-900 p-5 shadow-2xl sm:p-6"
+>
+  <div data-author-backlist-modal class="flex flex-col gap-4">
+    <div class="flex items-start justify-between gap-3">
+      <div class="min-w-0">
+        <p class="text-xs font-semibold uppercase tracking-[0.16em] text-surface-600-400">
+          Author backlist
+        </p>
+        <h2
+          id="author-backlist-modal-title"
+          class="text-reflow mt-0.5 text-xl font-semibold text-surface-950-50 sm:text-2xl"
+        >
+          {resolvedName}
+        </h2>
+        {#if summary}
+          <div class="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+            <span class="badge badge-sm preset-tonal-success tabular-nums" data-author-summary-read-count>
+              {summary.read_count} read
+            </span>
+            {#if summary.average_rating !== null}
+              <span class="badge badge-sm preset-tonal-surface tabular-nums" data-author-summary-avg-rating>
+                {summary.average_rating.toFixed(1)} ★ avg
+              </span>
+            {/if}
+            {#if summary.upcoming_count > 0}
+              <span class="badge badge-sm preset-tonal-secondary tabular-nums" data-author-summary-upcoming-count>
+                {summary.upcoming_count} upcoming
+              </span>
+            {/if}
+            {#if isFollowed}
+              <span class="badge badge-sm preset-tonal-primary" data-author-modal-following-badge>
+                Following
+              </span>
+            {/if}
+            {#if isMuted}
+              <span class="badge badge-sm preset-tonal-warning" data-author-modal-muted-badge>
+                Muted
+              </span>
+            {/if}
+          </div>
+        {/if}
+      </div>
+      <button
+        type="button"
+        data-author-modal-close
+        class="btn btn-icon btn-sm focus-ring min-h-10 min-w-10 shrink-0 preset-tonal-surface"
+        aria-label="Close author backlist"
+        onclick={onClose}
+      >
+        <X size={16} aria-hidden="true" />
+      </button>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-2 border-y border-surface-300-700/40 py-3">
+      <form
+        method="POST"
+        action={isFollowed ? "?/unfollowAuthor" : "?/followAuthor"}
+        class="shrink-0"
+        use:enhance={setPending
+          ? setPending(
+              followPendingKey,
+              isFollowed
+                ? optimisticUnfollowAuthor?.(matchedFollowed?.key ?? resolvedKey)
+                : optimisticFollowAuthor?.(resolvedName),
+            )
+          : noopSubmit}
+      >
+        <ProfileField {profileId} view={activeView} />
+        {#if isFollowed}
+          <input type="hidden" name="key" value={matchedFollowed?.key ?? resolvedKey} />
+          <input type="hidden" name="name" value={matchedFollowed?.name ?? resolvedName} />
+        {:else}
+          <input type="hidden" name="author" value={resolvedName} />
+        {/if}
+        <button
+          type="submit"
+          data-author-modal-follow-toggle
+          aria-pressed={isFollowed}
+          aria-label={isFollowed ? `Unfollow ${resolvedName}` : `Follow ${resolvedName}`}
+          aria-disabled={followPending || undefined}
+          aria-busy={followPending}
+          class={`btn btn-sm focus-ring min-h-10 px-3 text-xs ${isFollowed ? "preset-tonal-primary" : "preset-filled-primary-500"}`}
+        >
+          {#if followPending}
+            <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+          {:else if isFollowed}
+            <UserCheck size={14} aria-hidden="true" />
+          {:else}
+            <UserPlus size={14} aria-hidden="true" />
+          {/if}
+          <span>{isFollowed ? "Following" : "Follow"}</span>
+        </button>
+      </form>
+
+      <form
+        method="POST"
+        action={isMuted ? "?/unmuteAuthor" : "?/muteAuthor"}
+        class="shrink-0"
+        use:enhance={setPending
+          ? setPending(
+              mutePendingKey,
+              isMuted
+                ? optimisticUnmuteAuthor?.(matchedMuted?.key ?? resolvedKey)
+                : optimisticMuteAuthor?.(resolvedName),
+            )
+          : noopSubmit}
+      >
+        <ProfileField {profileId} view={activeView} />
+        {#if isMuted}
+          <input type="hidden" name="key" value={matchedMuted?.key ?? resolvedKey} />
+          <input type="hidden" name="name" value={matchedMuted?.name ?? resolvedName} />
+        {:else}
+          <input type="hidden" name="author" value={resolvedName} />
+        {/if}
+        <button
+          type="submit"
+          data-author-modal-mute-toggle
+          aria-pressed={isMuted}
+          aria-label={isMuted ? `Unmute ${resolvedName}` : `Mute ${resolvedName}`}
+          aria-disabled={mutePending || undefined}
+          aria-busy={mutePending}
+          class={`btn btn-sm focus-ring min-h-10 px-3 text-xs ${isMuted ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+        >
+          {#if mutePending}
+            <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+          {:else}
+            <EyeOff size={14} aria-hidden="true" />
+          {/if}
+          <span>{isMuted ? "Unmute author" : "Mute author"}</span>
+        </button>
+      </form>
+
+      {#if onFilterCurrentTab}
+        <button
+          type="button"
+          data-author-modal-filter-tab
+          class="btn btn-sm focus-ring ml-auto min-h-10 px-3 text-xs preset-tonal-surface"
+          onclick={handleFilterCurrentTab}
+        >
+          <Filter size={14} aria-hidden="true" />
+          <span>Filter current tab</span>
+        </button>
+      {/if}
+    </div>
+
+    {#if loading}
+      <div
+        data-author-modal-loading
+        aria-busy="true"
+        class="flex min-h-40 items-center justify-center gap-3 rounded-lg preset-tonal-surface p-6 text-sm text-surface-700-300"
+      >
+        <RefreshCw size={16} class="animate-spin" aria-hidden="true" />
+        <span>Loading author backlist…</span>
+      </div>
+    {:else if error}
+      <div
+        data-author-modal-error
+        class="flex flex-col items-start gap-3 rounded-lg preset-tonal-surface p-4"
+      >
+        <InlineAlert message={error} />
+        <button
+          type="button"
+          data-author-modal-retry
+          class="btn btn-sm focus-ring min-h-10 preset-filled-primary-500"
+          onclick={retryLoad}
+        >
+          <RefreshCw size={14} aria-hidden="true" />
+          <span>Try again</span>
+        </button>
+      </div>
+    {:else if summary && totalBookCount === 0}
+      <div
+        data-author-modal-empty
+        class="rounded-lg preset-tonal-surface p-6 text-center text-sm text-surface-700-300"
+      >
+        No books by <strong class="font-semibold text-surface-950-50">{resolvedName}</strong> were found across your Reading History, Shortlist, Discover, or Past Decisions yet.
+      </div>
+    {:else if summary}
+      <div class="flex flex-col gap-5">
+        <!-- Reading History -->
+        <section aria-labelledby="author-bucket-read-heading" data-author-bucket="read">
+          <div class="mb-2 flex items-center justify-between gap-2">
+            <h3
+              id="author-bucket-read-heading"
+              class="flex items-center gap-2 text-sm font-semibold text-surface-950-50"
+            >
+              <BookOpen size={15} aria-hidden="true" />
+              <span>Reading History</span>
+              <span class="badge badge-sm preset-tonal-success tabular-nums">{summary.read.length}</span>
+            </h3>
+            {#if onFilterInView && summary.read.length > 0}
+              <button
+                type="button"
+                data-author-bucket-filter="history"
+                class="btn btn-xs focus-ring min-h-8 px-2.5 text-xs preset-tonal-surface"
+                onclick={() => handleFilterBucket("history")}
+              >
+                Filter History
+              </button>
+            {/if}
+          </div>
+          {#if summary.read.length > 0}
+            <ul class="space-y-2">
+              {#each summary.read as item (item.id)}
+                <li class="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-surface-300-700/40 bg-surface-50-950/60 p-3">
+                  <div class="min-w-0 flex-1">
+                    <p class="text-reflow text-sm font-medium text-surface-950-50">{item.title}</p>
+                    <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
+                      {#if item.series_label}
+                        <span class="badge badge-sm preset-tonal-surface tabular-nums">{item.series_label}</span>
+                      {/if}
+                      {#if item.read_at}
+                        <span class="tabular-nums">Read {item.read_at}</span>
+                      {/if}
+                      {#if item.exclude_from_recommendations}
+                        <span class="badge badge-sm border border-warning-500/40 preset-tonal-warning">
+                          Excluded from recs
+                        </span>
+                      {/if}
+                    </div>
+                  </div>
+                  <div class="shrink-0">
+                    {#if item.rating !== null && item.rating > 0}
+                      <StarRatingBadge rating={item.rating} />
+                    {:else}
+                      <span class="badge badge-sm preset-tonal-surface">Unrated</span>
+                    {/if}
+                  </div>
+                </li>
+              {/each}
+            </ul>
+          {:else}
+            <p class="text-xs text-surface-700-300">No read books recorded yet.</p>
+          {/if}
+        </section>
+
+        <!-- Shortlist -->
+        <section aria-labelledby="author-bucket-shortlist-heading" data-author-bucket="shortlist">
+          <div class="mb-2 flex items-center justify-between gap-2">
+            <h3
+              id="author-bucket-shortlist-heading"
+              class="flex items-center gap-2 text-sm font-semibold text-surface-950-50"
+            >
+              <Bookmark size={15} aria-hidden="true" />
+              <span>Shortlist</span>
+              <span class="badge badge-sm preset-tonal-secondary tabular-nums">{summary.shortlist.length}</span>
+            </h3>
+            {#if onFilterInView && summary.shortlist.length > 0}
+              <button
+                type="button"
+                data-author-bucket-filter="saved"
+                class="btn btn-xs focus-ring min-h-8 px-2.5 text-xs preset-tonal-surface"
+                onclick={() => handleFilterBucket("saved")}
+              >
+                Filter Shortlist
+              </button>
+            {/if}
+          </div>
+          {#if summary.shortlist.length > 0}
+            <ul class="space-y-2">
+              {#each summary.shortlist as book (book.id)}
+                {@const releaseText = formatReleaseDate(book)}
+                <li
+                  data-author-book-id={book.id}
+                  class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+                >
+                  <div class="min-w-0 flex-1">
+                    <p class="text-reflow text-sm font-medium text-surface-950-50">{book.title}</p>
+                    <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
+                      {#if book.release_status === "upcoming"}
+                        <span
+                          data-upcoming-release-badge={book.id}
+                          class="badge badge-sm preset-tonal-secondary inline-flex items-center gap-1"
+                        >
+                          <Calendar size={12} aria-hidden="true" />
+                          <span>Upcoming{releaseText ? ` · ${releaseText}` : ""}</span>
+                        </span>
+                      {:else if releaseText}
+                        <span class="tabular-nums">{releaseText}</span>
+                      {/if}
+                      {#if book.series_label}
+                        <span class="badge badge-sm preset-tonal-surface tabular-nums">{book.series_label}</span>
+                      {/if}
+                    </div>
+                  </div>
+                  <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <form
+                      method="POST"
+                      action="?/decide"
+                      use:enhance={enhanceDecision(`restore-${book.id}`)}
+                    >
+                      <ProfileField {profileId} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} />
+                      <input type="hidden" name="status" value="recommended" />
+                      <button
+                        type="submit"
+                        class="btn btn-xs focus-ring min-h-9 px-2.5 text-xs preset-tonal-surface"
+                        aria-label={`Remove ${book.title} from Shortlist`}
+                        aria-busy={isPending?.(`restore-${book.id}`) ?? false}
+                      >
+                        <RotateCcw size={13} aria-hidden="true" />
+                        <span>Remove</span>
+                      </button>
+                    </form>
+                  </div>
+                </li>
+              {/each}
+            </ul>
+          {:else}
+            <p class="text-xs text-surface-700-300">No shortlisted books.</p>
+          {/if}
+        </section>
+
+        <!-- Discover -->
+        <section aria-labelledby="author-bucket-discover-heading" data-author-bucket="discover">
+          <div class="mb-2 flex items-center justify-between gap-2">
+            <h3
+              id="author-bucket-discover-heading"
+              class="flex items-center gap-2 text-sm font-semibold text-surface-950-50"
+            >
+              <span>Discover</span>
+              <span class="badge badge-sm preset-tonal-primary tabular-nums">{summary.discover.length}</span>
+            </h3>
+            {#if onFilterInView && summary.discover.length > 0}
+              <button
+                type="button"
+                data-author-bucket-filter="discover"
+                class="btn btn-xs focus-ring min-h-8 px-2.5 text-xs preset-tonal-surface"
+                onclick={() => handleFilterBucket("discover")}
+              >
+                Filter Discover
+              </button>
+            {/if}
+          </div>
+          {#if summary.discover.length > 0}
+            <ul class="space-y-2">
+              {#each summary.discover as book (book.id)}
+                {@const releaseText = formatReleaseDate(book)}
+                <li
+                  data-author-book-id={book.id}
+                  class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+                >
+                  <div class="min-w-0 flex-1">
+                    <p class="text-reflow text-sm font-medium text-surface-950-50">{book.title}</p>
+                    <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
+                      {#if book.release_status === "upcoming"}
+                        <span
+                          data-upcoming-release-badge={book.id}
+                          class="badge badge-sm preset-tonal-secondary inline-flex items-center gap-1"
+                        >
+                          <Calendar size={12} aria-hidden="true" />
+                          <span>Upcoming{releaseText ? ` · ${releaseText}` : ""}</span>
+                        </span>
+                      {:else if releaseText}
+                        <span class="tabular-nums">{releaseText}</span>
+                      {/if}
+                      {#if book.series_label}
+                        <span class="badge badge-sm preset-tonal-surface tabular-nums">{book.series_label}</span>
+                      {/if}
+                    </div>
+                  </div>
+                  <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <form
+                      method="POST"
+                      action="?/decide"
+                      use:enhance={enhanceDecision(`save-${book.id}`)}
+                    >
+                      <ProfileField {profileId} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} />
+                      <input type="hidden" name="status" value="saved" />
+                      {#if book.recommendation_run_id}
+                        <input type="hidden" name="run_id" value={book.recommendation_run_id} />
+                      {/if}
+                      <button
+                        type="submit"
+                        data-author-modal-shortlist={book.id}
+                        class="btn btn-xs focus-ring min-h-9 px-2.5 text-xs preset-filled-primary-500"
+                        aria-label={`Shortlist ${book.title}`}
+                        aria-busy={isPending?.(`save-${book.id}`) ?? false}
+                      >
+                        <Bookmark size={13} aria-hidden="true" />
+                        <span>Shortlist</span>
+                      </button>
+                    </form>
+                    <form
+                      method="POST"
+                      action="?/decide"
+                      use:enhance={enhanceDecision(`later-${book.id}`)}
+                    >
+                      <ProfileField {profileId} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} />
+                      <input type="hidden" name="status" value="maybe_later" />
+                      {#if book.recommendation_run_id}
+                        <input type="hidden" name="run_id" value={book.recommendation_run_id} />
+                      {/if}
+                      <button
+                        type="submit"
+                        class="btn btn-icon btn-xs focus-ring min-h-9 min-w-9 preset-tonal-surface"
+                        aria-label={`Maybe later on ${book.title}`}
+                        title="Maybe later"
+                        aria-busy={isPending?.(`later-${book.id}`) ?? false}
+                      >
+                        <Clock size={14} aria-hidden="true" />
+                      </button>
+                    </form>
+                    <form
+                      method="POST"
+                      action="?/decide"
+                      use:enhance={enhanceDecision(`pass-${book.id}`)}
+                    >
+                      <ProfileField {profileId} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} />
+                      <input type="hidden" name="status" value="rejected" />
+                      {#if book.recommendation_run_id}
+                        <input type="hidden" name="run_id" value={book.recommendation_run_id} />
+                      {/if}
+                      <button
+                        type="submit"
+                        class="btn btn-icon btn-xs focus-ring min-h-9 min-w-9 preset-tonal-surface"
+                        aria-label={`Pass on ${book.title}`}
+                        title="Pass"
+                        aria-busy={isPending?.(`pass-${book.id}`) ?? false}
+                      >
+                        <ThumbsDown size={14} aria-hidden="true" />
+                      </button>
+                    </form>
+                  </div>
+                </li>
+              {/each}
+            </ul>
+          {:else}
+            <p class="text-xs text-surface-700-300">No active Discover recommendations.</p>
+          {/if}
+        </section>
+
+        <!-- Past Decisions -->
+        <section aria-labelledby="author-bucket-decisions-heading" data-author-bucket="past_decisions">
+          <div class="mb-2 flex items-center justify-between gap-2">
+            <h3
+              id="author-bucket-decisions-heading"
+              class="flex items-center gap-2 text-sm font-semibold text-surface-950-50"
+            >
+              <span>Past Decisions</span>
+              <span class="badge badge-sm preset-tonal-surface tabular-nums">{summary.past_decisions.length}</span>
+            </h3>
+            {#if onFilterInView && summary.past_decisions.length > 0}
+              <button
+                type="button"
+                data-author-bucket-filter="decisions"
+                class="btn btn-xs focus-ring min-h-8 px-2.5 text-xs preset-tonal-surface"
+                onclick={() => handleFilterBucket("decisions")}
+              >
+                Filter Decisions
+              </button>
+            {/if}
+          </div>
+          {#if summary.past_decisions.length > 0}
+            <ul class="space-y-2">
+              {#each summary.past_decisions as book (book.id)}
+                <li
+                  data-author-book-id={book.id}
+                  class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+                >
+                  <div class="min-w-0 flex-1">
+                    <p class="text-reflow text-sm font-medium text-surface-950-50">{book.title}</p>
+                    <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
+                      <span class="badge badge-sm preset-tonal-surface">
+                        {formatPastDecisionStatus(book.status)}
+                      </span>
+                      {#if book.series_label}
+                        <span class="badge badge-sm preset-tonal-surface tabular-nums">{book.series_label}</span>
+                      {/if}
+                    </div>
+                  </div>
+                  <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <form
+                      method="POST"
+                      action="?/decide"
+                      use:enhance={enhanceDecision(`save-${book.id}`)}
+                    >
+                      <ProfileField {profileId} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} />
+                      <input type="hidden" name="status" value="saved" />
+                      <button
+                        type="submit"
+                        class="btn btn-xs focus-ring min-h-9 px-2.5 text-xs preset-tonal-primary"
+                        aria-label={`Shortlist ${book.title}`}
+                        aria-busy={isPending?.(`save-${book.id}`) ?? false}
+                      >
+                        <Bookmark size={13} aria-hidden="true" />
+                        <span>Shortlist</span>
+                      </button>
+                    </form>
+                    <form
+                      method="POST"
+                      action="?/decide"
+                      use:enhance={enhanceDecision(`restore-${book.id}`)}
+                    >
+                      <ProfileField {profileId} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} />
+                      <input type="hidden" name="status" value="recommended" />
+                      <button
+                        type="submit"
+                        class="btn btn-xs focus-ring min-h-9 px-2.5 text-xs preset-tonal-surface"
+                        aria-label={`Restore ${book.title} to Discover`}
+                        aria-busy={isPending?.(`restore-${book.id}`) ?? false}
+                      >
+                        <RotateCcw size={13} aria-hidden="true" />
+                        <span>Restore</span>
+                      </button>
+                    </form>
+                  </div>
+                </li>
+              {/each}
+            </ul>
+          {:else}
+            <p class="text-xs text-surface-700-300">No past decisions for this author.</p>
+          {/if}
+        </section>
+      </div>
+    {/if}
+  </div>
+</ModalDialog>
