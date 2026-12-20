@@ -101,7 +101,6 @@ function resolveOptions(importer: string, ssr = false) {
 	return {
 		attributes: {},
 		importerRawId: importer,
-		importerPhase: 'evaluation' as const,
 		importerAttributes: {},
 		isEntry: false,
 		ssr,
@@ -109,7 +108,7 @@ function resolveOptions(importer: string, ssr = false) {
 }
 
 function loadOptions(id: string, ssr = false) {
-	return { rawId: id, attributes: {}, phase: 'evaluation' as const, ssr };
+	return { rawId: id, attributes: {}, ssr };
 }
 
 describe('theme preferences', () => {
