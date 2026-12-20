@@ -624,6 +624,12 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 		);
 
 		// Discover Genre LabeledSelect filters visible book cards via server-backed getter/setter binding
+		await session.evaluate(`(async () => {
+			document.querySelector('[aria-controls="discover-filters"]').click();
+			for (let i = 0; i < 30 && !document.querySelector('#discover-filters select').offsetHeight; i++) {
+			  await new Promise((resolve) => requestAnimationFrame(resolve));
+			}
+		})()`);
 		const discoverGenreAx = await session.getAxSummary('main select');
 		expect(discoverGenreAx.name).toBe('Genre for books');
 
