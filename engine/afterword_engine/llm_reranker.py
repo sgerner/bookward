@@ -2875,6 +2875,7 @@ def send_pinned_llm_json_request(
             follow_redirects=False,
             trust_env=False,
         ) as client:
+            deadline = time.monotonic() + float(timeout)
             for active_body, can_fallback in bodies:
                 target_urls = initial_target_urls
                 host_headers = initial_host_headers
@@ -2882,6 +2883,7 @@ def send_pinned_llm_json_request(
                 current_url = initial_current_url
                 schema_rejected = False
                 for _hop in range(max(0, max_redirects) + 1):
+                    pinned_ip = ""
                     logical_host = (
                         (urlparse(current_url).hostname or "").lower().rstrip(".")
                         if host_headers
@@ -2889,32 +2891,43 @@ def send_pinned_llm_json_request(
                     )
                     merged_headers = {**base_headers, **host_headers}
                     attempts = target_urls[:PINNED_MAX_CONNECT_ATTEMPTS]
-                    base_timeout = getattr(client, "timeout", None)
-                    if base_timeout is None:
-                        base_timeout = timeout
                     connect_start = time.monotonic()
-                    connect_deadline = connect_start + float(timeout)
+                    hop_remaining = deadline - connect_start
+                    if hop_remaining <= 0:
+                        raise httpx.TimeoutException("LLM request timed out")
+                    connect_deadline = min(deadline, connect_start + float(timeout))
                     response = None
                     last_exc: httpx.RequestError | None = None
                     for attempt_idx, target_url in enumerate(attempts):
+                        attempt_now = (
+                            connect_start if attempt_idx == 0 else time.monotonic()
+                        )
+                        remaining = deadline - attempt_now
+                        if remaining <= 0:
+                            if last_exc is not None:
+                                raise last_exc
+                            raise httpx.TimeoutException("LLM request timed out")
                         pinned_ip = (
                             (urlparse(target_url).hostname or "") if host_headers else ""
                         )
-                        attempt_timeout: httpx.Timeout | None = None
+                        attempt_timeout: float | httpx.Timeout = remaining
                         if host_headers:
                             connect_slice = pinned_attempt_connect_timeout(
                                 connect_deadline,
                                 remaining_attempts=len(attempts) - attempt_idx,
-                                now=connect_start if attempt_idx == 0 else None,
+                                now=attempt_now,
                             )
                             if connect_slice is not None and connect_slice <= 0:
                                 if last_exc is not None:
                                     raise last_exc
+                                raise httpx.TimeoutException("LLM request timed out")
                             elif connect_slice is not None:
-                                attempt_timeout = with_connect_timeout(
-                                    base_timeout,
+                                patched_timeout = with_connect_timeout(
+                                    remaining,
                                     connect_slice,
                                 )
+                                if patched_timeout is not None:
+                                    attempt_timeout = patched_timeout
                         if verb == "POST" and active_body is not None:
                             request = _build_llm_post_request(
                                 client,
@@ -2970,6 +2983,8 @@ def send_pinned_llm_json_request(
                             )
                             if _hop >= max_redirects:
                                 raise ValueError("Too many redirects from LLM endpoint")
+                            if time.monotonic() >= deadline:
+                                raise httpx.TimeoutException("LLM request timed out")
                             pinned_ip = ""
                             logical_host = ""
                             target_urls, host_headers, extensions = (

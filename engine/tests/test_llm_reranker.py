@@ -9385,3 +9385,203 @@ def test_indexed_active_discovery_decisions_avoid_quadratic_matches_index_scans(
     assert evidence_count == 15 + llm_reranker.MAX_DISLIKED_READS + 15 + 15
 
 
+def test_probe_llm_reranker_enforces_shared_wall_clock_deadline_across_schema_fallback(
+    monkeypatch,
+) -> None:
+    import httpx
+    import pytest
+    import afterword_engine.llm_reranker as reranker_module
+    from afterword_engine.config import settings
+
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "llamacpp")
+    real_httpx_client = httpx.Client
+
+    # Case 1: strict_body consumes 16s and returns 422 -> plain_body only gets remaining 9s.
+    clock = [100.0]
+    monkeypatch.setattr(reranker_module.time, "monotonic", lambda: clock[0])
+    seen_timeouts: list[dict[str, float | None]] = []
+
+    def partial_budget_handler(request: httpx.Request) -> httpx.Response:
+        seen_timeouts.append(dict(request.extensions.get("timeout") or {}))
+        body = json.loads(request.content.decode())
+        if "response_format" in body:
+            clock[0] += 16.0
+            return httpx.Response(
+                422,
+                json={"error": "response_format not supported"},
+                request=request,
+            )
+        clock[0] += 5.0
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"adjustments": []}'}}]},
+            request=request,
+        )
+
+    def partial_client_factory(*args, **kwargs):
+        return real_httpx_client(
+            *args,
+            transport=httpx.MockTransport(partial_budget_handler),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", partial_client_factory)
+
+    res = reranker_module.probe_llm_reranker(
+        api_url="http://llamacpp:8080/v1",
+        model="local-gguf",
+        mode="openai-compatible",
+        timeout_seconds=25.0,
+    )
+    assert res == {"ok": True, "checked": True, "model": "local-gguf"}
+    assert len(seen_timeouts) == 2
+    assert seen_timeouts[0]["read"] == pytest.approx(25.0)
+    assert seen_timeouts[1]["read"] == pytest.approx(9.0)
+    assert seen_timeouts[1]["connect"] == pytest.approx(9.0)
+
+    # Case 2: strict_body consumes the entire 25s deadline before returning 422 ->
+    # plain_body fallback is skipped and httpx.TimeoutException is raised.
+    clock[0] = 200.0
+    exhausted_requests: list[dict] = []
+
+    def exhausted_budget_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        exhausted_requests.append(body)
+        clock[0] += 25.0
+        return httpx.Response(
+            422,
+            json={"error": "response_format not supported"},
+            request=request,
+        )
+
+    def exhausted_client_factory(*args, **kwargs):
+        return real_httpx_client(
+            *args,
+            transport=httpx.MockTransport(exhausted_budget_handler),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", exhausted_client_factory)
+
+    with pytest.raises(RuntimeError, match="timed out") as exc_info:
+        reranker_module.probe_llm_reranker(
+            api_url="http://llamacpp:8080/v1",
+            model="local-gguf",
+            mode="openai-compatible",
+            timeout_seconds=25.0,
+        )
+    assert isinstance(exc_info.value.__cause__, httpx.TimeoutException)
+    assert len(exhausted_requests) == 1
+    assert "response_format" in exhausted_requests[0]
+
+
+def test_send_pinned_llm_json_request_enforces_shared_deadline_across_redirects(
+    monkeypatch,
+) -> None:
+    import socket
+    import httpx
+    import pytest
+    import afterword_engine.llm_reranker as reranker_module
+    from afterword_engine.config import settings
+
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "")
+
+    dns_calls = 0
+
+    def dual_ip_public_dns(host: str, port: int, *args, **kwargs):
+        nonlocal dns_calls
+        dns_calls += 1
+        assert host == "llm.example.test"
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.35", port or 443)),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", dual_ip_public_dns)
+    real_httpx_client = httpx.Client
+
+    # Case 1: Two same-origin redirects shrink remaining read/connect timeouts across hops.
+    clock = [500.0]
+    monkeypatch.setattr(reranker_module.time, "monotonic", lambda: clock[0])
+    hop_timeouts: list[dict[str, float | None]] = []
+
+    def redirect_budget_handler(request: httpx.Request) -> httpx.Response:
+        hop_index = len(hop_timeouts)
+        hop_timeouts.append(dict(request.extensions.get("timeout") or {}))
+        if hop_index == 0:
+            clock[0] += 10.0
+            return httpx.Response(
+                307, headers={"location": "/v1/hop1"}, request=request
+            )
+        if hop_index == 1:
+            clock[0] += 10.0
+            return httpx.Response(
+                307, headers={"location": "/v1/hop2"}, request=request
+            )
+        return httpx.Response(200, json={"ok": True}, request=request)
+
+    def redirect_client_factory(*args, **kwargs):
+        return real_httpx_client(
+            *args,
+            transport=httpx.MockTransport(redirect_budget_handler),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", redirect_client_factory)
+
+    payload = reranker_module.send_pinned_llm_json_request(
+        method="POST",
+        api_url="https://llm.example.test/v1/chat/completions",
+        api_key="sk-test-secret",
+        json_body={"model": "gpt-4o-mini", "messages": []},
+        timeout_seconds=25.0,
+        mode="openai-compatible",
+    )
+    assert payload == {"ok": True}
+    assert len(hop_timeouts) == 3
+    # Hop 0: 25s remaining, 2 pinned IPs -> connect slice = 12.5s, read = 25.0s
+    assert hop_timeouts[0]["read"] == pytest.approx(25.0)
+    assert hop_timeouts[0]["connect"] == pytest.approx(12.5)
+    # Hop 1: 15s remaining, 2 pinned IPs -> connect slice = 7.5s, read = 15.0s
+    assert hop_timeouts[1]["read"] == pytest.approx(15.0)
+    assert hop_timeouts[1]["connect"] == pytest.approx(7.5)
+    # Hop 2: 5s remaining, 2 pinned IPs -> connect slice = 2.5s, read = 5.0s
+    assert hop_timeouts[2]["read"] == pytest.approx(5.0)
+    assert hop_timeouts[2]["connect"] == pytest.approx(2.5)
+
+    # Case 2: First hop consumes the entire deadline before returning 307 ->
+    # second hop is not resolved or sent, and TimeoutException is raised.
+    dns_calls = 0
+    clock[0] = 800.0
+    expired_hops = 0
+
+    def expired_redirect_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal expired_hops
+        expired_hops += 1
+        clock[0] += 25.0
+        return httpx.Response(307, headers={"location": "/v1/hop1"}, request=request)
+
+    def expired_client_factory(*args, **kwargs):
+        return real_httpx_client(
+            *args,
+            transport=httpx.MockTransport(expired_redirect_handler),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", expired_client_factory)
+
+    with pytest.raises(RuntimeError, match="timed out") as exc_info:
+        reranker_module.send_pinned_llm_json_request(
+            method="POST",
+            api_url="https://llm.example.test/v1/chat/completions",
+            api_key="sk-test-secret",
+            json_body={"model": "gpt-4o-mini", "messages": []},
+            timeout_seconds=25.0,
+            mode="openai-compatible",
+        )
+    assert isinstance(exc_info.value.__cause__, httpx.TimeoutException)
+    assert expired_hops == 1
+    assert dns_calls == 1
+
+
+
