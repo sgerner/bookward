@@ -1,5 +1,3 @@
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   CdpBrowserSession,
@@ -236,18 +234,6 @@ describe("ReadingHistoryPanel year-in-review wrap-up in Chromium", () => {
     });
 
     session = await CdpBrowserSession.launch();
-    if (process.env.CAPTURE_WRAP_UP_SHOTS === "1") {
-      const assetsDir = resolve(
-        process.cwd(),
-        ".svelte-kit/output/client/_app/immutable/assets",
-      );
-      const cssFile = readdirSync(assetsDir).find(
-        (name) => name.startsWith("0.") && name.endsWith(".css"),
-      );
-      if (cssFile) {
-        bundle.css = readFileSync(resolve(assetsDir, cssFile), "utf8");
-      }
-    }
     await session.loadBundle(bundle);
   }, 60_000);
 
@@ -402,17 +388,6 @@ describe("ReadingHistoryPanel year-in-review wrap-up in Chromium", () => {
       await new Promise((resolve) => setTimeout(resolve, 25));
     })()`);
 
-    if (process.env.CAPTURE_WRAP_UP_SHOTS === "1") {
-      await session.send("Emulation.setDeviceMetricsOverride", {
-        width: 1200,
-        height: 1120,
-        deviceScaleFactor: 1,
-        mobile: false,
-      });
-      const screenPng = await session.captureScreenshot();
-      writeFileSync("/tmp/reading-wrap-up-expanded.png", screenPng);
-    }
-
     await session.send("Emulation.setEmulatedMedia", { media: "print" });
 
     const printStyles = await session.evaluate<{
@@ -441,11 +416,6 @@ describe("ReadingHistoryPanel year-in-review wrap-up in Chromium", () => {
     expect(printStyles.controlsDisplay).toBe("none");
     expect(printStyles.bodyDisplay).not.toBe("none");
     expect(printStyles.printHeadingDisplay).toBe("block");
-
-    if (process.env.CAPTURE_WRAP_UP_SHOTS === "1") {
-      const printPng = await session.captureScreenshot();
-      writeFileSync("/tmp/reading-wrap-up-print.png", printPng);
-    }
 
     await session.send("Emulation.setEmulatedMedia", { media: "screen" });
   });
