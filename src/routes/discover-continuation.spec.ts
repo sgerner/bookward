@@ -511,9 +511,21 @@ describe("+page.svelte Discover seed continuity across SSR, mixed, zero-exposure
       discoverNav.click();
       await waitFor(() => Boolean(document.querySelector('input[aria-label="Search recommendations"]')), 'discover search');
       const searchInput = document.querySelector('input[aria-label="Search recommendations"]');
+      const toggle = document.querySelector('[aria-controls="discover-filters"]');
+      const panel = document.getElementById('discover-filters');
+      if (!panel.inert || searchInput.getClientRects().length || toggle.ariaExpanded !== 'false') {
+        throw new Error('Discover should start with search and filters collapsed');
+      }
+      toggle.click();
+      await waitFor(() => toggle.ariaExpanded === 'true' && !panel.inert && searchInput.offsetHeight > 0, 'open filters');
       searchInput.value = 'Dune';
       searchInput.dispatchEvent(new Event('input', { bubbles: true }));
       await waitFor(() => Boolean(document.querySelector('[data-book-card="408"]')), 'filtered initial Dune page');
+      toggle.click();
+      await waitFor(() => panel.inert && !searchInput.getClientRects().length, 'close filters');
+      if (searchInput.value !== 'Dune' || toggle.ariaExpanded !== 'false') {
+        throw new Error('Closing filters should preserve the search');
+      }
       const filteredInitialCardCount = document.querySelectorAll('[data-book-card]').length;
 
       // Filtered Load more -> exact-limit terminal page (411..418, has_more: false)

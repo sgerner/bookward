@@ -563,7 +563,7 @@ describe("SourcesView pasted list import banners", () => {
 });
 
 describe("SourcesView triage counts and list-panel toolbar layout", () => {
-  it("includes Bookward demo books in the Permanent tab count so it matches the All status chip", () => {
+  it("includes Bookward demo books in the All status chip count on the Permanent panel", () => {
     const secondPermanent: PageSource = {
       ...sampleSource,
       id: 18,
@@ -575,9 +575,7 @@ describe("SourcesView triage counts and list-panel toolbar layout", () => {
     const { body } = renderSourcesView(null, [sampleSource, secondPermanent]);
 
     // 2 permanent custom sources + 1 Bookward demo books = 3
-    expect(body).toMatch(
-      /id="sources-panel-tab-permanent"[\s\S]*?Permanent[\s\S]*?<span[^>]*segmented-tab-count[^>]*>3<\/span>/,
-    );
+    expect(body).not.toContain("segmented-tab-count");
     expect(body).toMatch(
       /aria-label="Filter sources by status"[\s\S]*?<span>All<\/span>\s*<span[^>]*>3<\/span>/,
     );

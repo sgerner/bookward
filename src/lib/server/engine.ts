@@ -211,6 +211,7 @@ export const IDENTITY_BACKUP_FAILED_MESSAGE =
 const SAFE_EXACT_5XX_MESSAGES = new Set([
   RESTORE_FENCE_DETAIL,
   'API token verification is busy. Try again shortly.',
+  'Feed token verification is busy. Try again shortly.',
   'Password verification is busy. Try again shortly.',
   IMPORT_QUEUE_FULL_MESSAGE,
   IDENTITY_BACKUP_FAILED_MESSAGE,
@@ -310,7 +311,7 @@ export function sanitizeEngineMessage(detail: unknown, status: number): string {
     }
   }
   cleaned = cleaned
-    .replace(/\bbkw_[A-Za-z0-9_-]+/g, '[redacted]')
+    .replace(/\bbk[wf]_[A-Za-z0-9_-]+/g, '[redacted]')
     .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
     .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1[redacted]@');
 

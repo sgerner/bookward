@@ -41,6 +41,9 @@ from .book_format import (
     parse_csv_book_format,
     parse_csv_owned_flag,
 )
+from .book_link_transfers import transfer_book_links_in_connection
+from .book_loans import BookLoanTransferConflictError
+from .custom_lists import CustomListNoteMergeConflictError
 from .shelf_acquisition import (
     normalize_acquired_at,
     normalize_acquisition_source,
@@ -5091,7 +5094,9 @@ def load_verified_read_metadata_rows_in_connection(con) -> list[dict]:
         return []
 
 
-def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
+def transition_matching_shortlist_candidates_to_read(
+    con, items, *, transfer_links: bool = True
+) -> list[int]:
     """Transition all shortlisted (`saved` / `imported`) candidates matching ``items`` to `read`."""
 
     rows_list = [dict(item) for item in items if item]
@@ -5115,6 +5120,7 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
         return []
     read_index = ReadIdentityIndex.from_reads(rows_list, retain_rows=True)
     matched_ids: list[int] = []
+    link_target_read_id_by_candidate_id: dict[int, int] = {}
     tags_by_read_id: dict[int, list[str]] = {}
     owned_by_read_id: dict[int, int] = {}
     format_by_read_id: dict[int, str] = {}
@@ -5129,7 +5135,23 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
         matched_rows = read_index.matching_rows(candidate)
         if not matched_rows:
             continue
-        matched_ids.append(int(candidate["id"]))
+        candidate_id = int(candidate["id"])
+        matched_ids.append(candidate_id)
+        target_read_ids: list[int] = []
+        for matched_row in matched_rows:
+            if not isinstance(matched_row, Mapping):
+                continue
+            raw_read_id = matched_row.get("read_id")
+            if isinstance(raw_read_id, bool) or raw_read_id is None:
+                continue
+            try:
+                read_id = int(raw_read_id)
+            except (TypeError, ValueError):
+                continue
+            if read_id > 0 and read_id not in target_read_ids:
+                target_read_ids.append(read_id)
+        if target_read_ids:
+            link_target_read_id_by_candidate_id[candidate_id] = target_read_ids[0]
         candidate_tags = parse_stored_personal_tags(candidate.get("tags"))
         candidate_owned = int(bool(candidate.get("owned")))
         candidate_format = normalize_book_format(candidate.get("book_format"))
@@ -5161,19 +5183,6 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
             and candidate_purchase_price is None
         ):
             continue
-        target_read_ids: list[int] = []
-        for matched_row in matched_rows:
-            if not isinstance(matched_row, Mapping):
-                continue
-            raw_read_id = matched_row.get("read_id")
-            if isinstance(raw_read_id, bool) or raw_read_id is None:
-                continue
-            try:
-                read_id = int(raw_read_id)
-            except (TypeError, ValueError):
-                continue
-            if read_id > 0 and read_id not in target_read_ids:
-                target_read_ids.append(read_id)
         for read_id in target_read_ids:
             if candidate_tags:
                 tags_by_read_id.setdefault(read_id, []).extend(candidate_tags)
@@ -5216,6 +5225,21 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
             f"UPDATE candidates SET status='read',shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
             chunk,
         )
+    if transfer_links and link_target_read_id_by_candidate_id:
+        for candidate_id, read_id in link_target_read_id_by_candidate_id.items():
+            try:
+                transfer_book_links_in_connection(
+                    con,
+                    source_kind="candidate",
+                    source_id=candidate_id,
+                    target_kind="read",
+                    target_id=read_id,
+                )
+            except (
+                BookLoanTransferConflictError,
+                CustomListNoteMergeConflictError,
+            ):
+                continue
     metadata_read_ids = list(
         dict.fromkeys(
             (
@@ -13965,6 +13989,17 @@ def parse_pasted_book_list_detailed(
         line, isbn_val = _strip_pasted_isbn(line)
         if not line:
             record_skip(line_no, raw_line, "No book title or author found on this line")
+            index += 1
+            continue
+
+        # Copied review pages include image alt text and prose with apparent
+        # author separators ("by" or an em dash). Keep the actual heading/byline.
+        if re.match(r'^the (?:book )?cover of [“"].+[”"],? by ', line, re.IGNORECASE):
+            record_skip(line_no, raw_line, "Book cover caption")
+            index += 1
+            continue
+        if len(line) > 180 and line.lower().endswith("read our review."):
+            record_skip(line_no, raw_line, "Book review paragraph")
             index += 1
             continue
 

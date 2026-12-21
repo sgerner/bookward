@@ -10,7 +10,13 @@ from fastapi.testclient import TestClient
 from auth_helpers import authenticated_headers
 
 from afterword_engine.config import settings
-from afterword_engine.database import connect, initialize, transaction
+from afterword_engine.database import (
+    connect,
+    initialize,
+    reset_profile_history,
+    transaction,
+    upsert_setting,
+)
 from afterword_engine.identity import read_metadata_identity_hash
 from afterword_engine.library_export import build_library_export_payload
 from afterword_engine.main import app
@@ -1163,3 +1169,159 @@ def test_duplicate_merge_preserves_acquisition_data_and_rejects_conflicts(databa
     with transaction() as con:
         row = con.execute("SELECT shelf_location, purchase_price FROM reads WHERE id=?", (keeper,)).fetchone()
         assert tuple(row) == ("Hall", "12.50")
+
+
+def test_reset_profile_history_clears_dismissed_duplicate_pairs(database):
+    client = TestClient(app, headers=authenticated_headers())
+    with transaction() as con:
+        r1 = _insert_read(
+            con,
+            title="Mistborn: The Final Empire",
+            author="Brandon Sanderson",
+            rating=5,
+        )
+        r2 = _insert_read(
+            con,
+            title="Mistborn: Boxed Set",
+            author="Brandon Sanderson",
+            rating=4,
+        )
+        upsert_setting("unrelated_reset_test_key", "keep-me", connection=con)
+
+    dismiss_resp = client.post(
+        "/api/reading-history/duplicates/dismiss",
+        json={"read_ids": [r1, r2]},
+    )
+    assert dismiss_resp.status_code == 200
+    assert dismiss_resp.json()["dismissed_pairs_count"] == 1
+
+    reset_result = reset_profile_history()
+    assert reset_result["reset"] is True
+    assert reset_result["reads_removed"] == 2
+
+    with connect() as con:
+        dismissed_row = con.execute(
+            "SELECT value FROM settings WHERE key=?",
+            (reading_history_duplicates.DISMISSED_DUPLICATE_PAIRS_SETTING_KEY,),
+        ).fetchone()
+        unrelated_row = con.execute(
+            "SELECT value FROM settings WHERE key='unrelated_reset_test_key'"
+        ).fetchone()
+    assert dismissed_row is None
+    assert unrelated_row is not None and unrelated_row["value"] == "keep-me"
+
+    with transaction() as con:
+        new_r1 = _insert_read(
+            con,
+            title="Dune: Deluxe Edition",
+            author="Frank Herbert",
+            rating=5,
+        )
+        new_r2 = _insert_read(
+            con,
+            title="Dune: Collectors Edition",
+            author="Frank Herbert",
+            rating=4,
+        )
+    assert (new_r1, new_r2) == (r1, r2)
+
+    scan = client.get("/api/reading-history/duplicates")
+    assert scan.status_code == 200
+    body = scan.json()
+    assert body["total_groups"] == 1
+    assert body["dismissed_pairs_count"] == 0
+    assert {r["id"] for r in body["groups"][0]["reads"]} == {new_r1, new_r2}
+
+
+def test_delete_reading_history_entry_prunes_dismissed_duplicate_pairs(database):
+    client = TestClient(app, headers=authenticated_headers())
+    with transaction() as con:
+        unrelated_a = _insert_read(
+            con,
+            title="Piranesi: Hardcover",
+            author="Susanna Clarke",
+            rating=5,
+        )
+        unrelated_b = _insert_read(
+            con,
+            title="Piranesi: Paperback",
+            author="Susanna Clarke",
+            rating=4,
+        )
+        standalone = _insert_read(
+            con,
+            title="Project Hail Mary",
+            author="Andy Weir",
+            rating=5,
+        )
+        target_a = _insert_read(
+            con,
+            title="Mistborn: The Final Empire",
+            author="Brandon Sanderson",
+            rating=5,
+        )
+        target_b = _insert_read(
+            con,
+            title="Mistborn: Boxed Set",
+            author="Brandon Sanderson",
+            rating=4,
+        )
+
+    assert (
+        client.post(
+            "/api/reading-history/duplicates/dismiss",
+            json={"read_ids": [unrelated_a, unrelated_b]},
+        ).status_code
+        == 200
+    )
+    dismiss_second = client.post(
+        "/api/reading-history/duplicates/dismiss",
+        json={"read_ids": [target_a, target_b]},
+    )
+    assert dismiss_second.status_code == 200
+    assert dismiss_second.json()["dismissed_pairs_count"] == 2
+
+    # Deleting a read not in any dismissed pair leaves existing dismissed pairs intact.
+    del_standalone = client.delete(f"/api/reading-history/{standalone}")
+    assert del_standalone.status_code == 200
+    with connect() as con:
+        assert reading_history_duplicates.load_dismissed_duplicate_pairs(con) == {
+            (unrelated_a, unrelated_b),
+            (target_a, target_b),
+        }
+
+    # Deleting the top-ID read prunes its dismissed pair while keeping unrelated pairs.
+    del_target = client.delete(f"/api/reading-history/{target_b}")
+    assert del_target.status_code == 200
+    with connect() as con:
+        assert reading_history_duplicates.load_dismissed_duplicate_pairs(con) == {
+            (unrelated_a, unrelated_b),
+        }
+
+    # A newly inserted duplicate reuses target_b's ID and must not be hidden.
+    with transaction() as con:
+        recycled_b = _insert_read(
+            con,
+            title="Mistborn: Anniversary Edition",
+            author="Brandon Sanderson",
+            rating=4.5,
+        )
+    assert recycled_b == target_b
+
+    scan = client.get("/api/reading-history/duplicates")
+    assert scan.status_code == 200
+    body = scan.json()
+    assert body["total_groups"] == 1
+    assert body["dismissed_pairs_count"] == 1
+    assert {r["id"] for r in body["groups"][0]["reads"]} == {target_a, recycled_b}
+
+    # Malformed dismissed-pairs setting must not break single-read deletion.
+    with transaction() as con:
+        upsert_setting(
+            reading_history_duplicates.DISMISSED_DUPLICATE_PAIRS_SETTING_KEY,
+            "{not-valid-json",
+            connection=con,
+        )
+    del_recycled = client.delete(f"/api/reading-history/{recycled_b}")
+    assert del_recycled.status_code == 200
+
