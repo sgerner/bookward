@@ -140,7 +140,9 @@ from .database import (
     llm_rerank_settings,
     load_private_settings as _load_private_settings,
     MAX_CONTRIBUTOR_CREDIT_LENGTH,
+    normalize_audio_minutes,
     normalize_contributor_credit,
+    validate_audio_minutes_input,
     private_setting,
     private_settings,
     profile_restore_generation,
@@ -4674,6 +4676,7 @@ class CandidateMetadataIn(BaseModel):
     book_format: str | None = None
     narrator: str | None = None
     translator: str | None = None
+    audio_minutes: int | None = None
     shelf_location: str | None = None
     acquisition_source: str | None = None
     acquired_at: str | None = None
@@ -4700,6 +4703,11 @@ class CandidateMetadataIn(BaseModel):
     @classmethod
     def validate_translator(cls, value: Any) -> str | None:
         return _validate_contributor_credit_input(value, "translator")
+
+    @field_validator("audio_minutes", mode="before")
+    @classmethod
+    def validate_audio_minutes(cls, value: Any) -> int | None:
+        return validate_audio_minutes_input(value)
 
     @field_validator("shelf_location", mode="before")
     @classmethod
@@ -4729,6 +4737,7 @@ class CandidateMetadataIn(BaseModel):
                 "book_format",
                 "narrator",
                 "translator",
+                "audio_minutes",
                 "shelf_location",
                 "acquisition_source",
                 "acquired_at",
@@ -4738,7 +4747,7 @@ class CandidateMetadataIn(BaseModel):
         ):
             raise HTTPException(
                 400,
-                "Provide owned, book_format, narrator, translator, shelf_location, acquisition_source, acquired_at, or purchase_price to update",
+                "Provide owned, book_format, narrator, translator, audio_minutes, shelf_location, acquisition_source, acquired_at, or purchase_price to update",
             )
         return self
 
@@ -4999,6 +5008,7 @@ class MarkReadIn(BaseModel):
     book_format: str | None = None
     narrator: str | None = None
     translator: str | None = None
+    audio_minutes: int | None = None
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     session_id: str | None = Field(
         default=None,
@@ -5046,6 +5056,11 @@ class MarkReadIn(BaseModel):
     def validate_translator(cls, value: Any) -> str | None:
         return _validate_contributor_credit_input(value, "translator")
 
+    @field_validator("audio_minutes", mode="before")
+    @classmethod
+    def validate_audio_minutes(cls, value: Any) -> int | None:
+        return validate_audio_minutes_input(value)
+
 
 class ReadingHistoryRatingIn(BaseModel):
     rating: int | float | None = None
@@ -5058,6 +5073,7 @@ class ReadingHistoryRatingIn(BaseModel):
     book_format: str | None = None
     narrator: str | None = None
     translator: str | None = None
+    audio_minutes: int | None = None
     content_warnings: str | None = None
     shelf_location: str | None = None
     acquisition_source: str | None = None
@@ -5127,6 +5143,11 @@ class ReadingHistoryRatingIn(BaseModel):
     def validate_translator(cls, value: Any) -> str | None:
         return _validate_contributor_credit_input(value, "translator")
 
+    @field_validator("audio_minutes", mode="before")
+    @classmethod
+    def validate_audio_minutes(cls, value: Any) -> int | None:
+        return validate_audio_minutes_input(value)
+
     @field_validator("shelf_location", mode="before")
     @classmethod
     def validate_shelf_location(cls, value: Any) -> str | None:
@@ -5160,6 +5181,7 @@ class ReadingHistoryRatingIn(BaseModel):
                 "book_format",
                 "narrator",
                 "translator",
+                "audio_minutes",
                 "content_warnings",
                 "shelf_location",
                 "acquisition_source",
@@ -5169,7 +5191,7 @@ class ReadingHistoryRatingIn(BaseModel):
             & self.model_fields_set
         ):
             raise ValueError(
-                "Provide rating, read_at, review, exclude_from_recommendations, tags, owned, book_format, narrator, translator, content_warnings, shelf_location, acquisition_source, acquired_at, or purchase_price to update"
+                "Provide rating, read_at, review, exclude_from_recommendations, tags, owned, book_format, narrator, translator, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, or purchase_price to update"
             )
         return self
 
@@ -5488,6 +5510,7 @@ class ReadingHistoryMergeIn(BaseModel):
     content_warnings: str | None = None
     narrator: str | None = None
     translator: str | None = None
+    audio_minutes: int | None = None
 
     @field_validator("absorbed_ids", mode="before")
     @classmethod
@@ -5530,6 +5553,11 @@ class ReadingHistoryMergeIn(BaseModel):
         if not isinstance(value, str) or len(" ".join(value.split())) > MAX_CONTRIBUTOR_CREDIT_LENGTH:
             raise HTTPException(400, f"Contributor credits must be text up to {MAX_CONTRIBUTOR_CREDIT_LENGTH} characters.")
         return normalize_contributor_credit(value)
+
+    @field_validator("audio_minutes", mode="before")
+    @classmethod
+    def validate_merge_audio_minutes(cls, value: Any) -> int | None:
+        return validate_audio_minutes_input(value)
 
 
 ApiTokenScope = Literal["read", "read_write"]
@@ -6189,6 +6217,7 @@ def _format_recommendation_item(
     formatted["book_format"] = normalize_book_format(formatted.get("book_format"))
     formatted["narrator"] = normalize_contributor_credit(formatted.get("narrator"))
     formatted["translator"] = normalize_contributor_credit(formatted.get("translator"))
+    formatted["audio_minutes"] = normalize_audio_minutes(formatted.get("audio_minutes"))
     formatted["shelf_location"] = normalize_shelf_location(
         formatted.get("shelf_location")
     )
@@ -9533,7 +9562,7 @@ def reading_history():
                     "SELECT r.id,r.title,r.author,r.rating,r.read_at,r.isbn,"
                     "r.source,r.created_at,r.openlibrary_work_id,"
                     "r.additional_authors,r.review,"
-                    "r.exclude_from_recommendations,r.tags,r.page_count,"
+                    "r.exclude_from_recommendations,r.tags,r.page_count,r.audio_minutes,"
                     "r.owned,r.book_format,r.narrator,r.translator,r.content_warnings,"
                     "r.shelf_location,r.acquisition_source,r.acquired_at,r.purchase_price,"
                     "m.read_id AS rm_read_id,"
@@ -9555,7 +9584,7 @@ def reading_history():
                 for item in connection.execute(
                     "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
                     "openlibrary_work_id,additional_authors,review,"
-                    "exclude_from_recommendations,tags,page_count,owned,book_format,narrator,translator,content_warnings,"
+                    "exclude_from_recommendations,tags,page_count,audio_minutes,owned,book_format,narrator,translator,content_warnings,"
                     "shelf_location,acquisition_source,acquired_at,purchase_price FROM reads "
                     f"ORDER BY {READS_RECENT_ORDER_SQL}"
                 ).fetchall()
@@ -9706,6 +9735,7 @@ def reading_history():
                     "book_format": normalize_book_format(raw.get("book_format")),
                     "narrator": normalize_contributor_credit(raw.get("narrator")),
                     "translator": normalize_contributor_credit(raw.get("translator")),
+                    "audio_minutes": normalize_audio_minutes(raw.get("audio_minutes")),
                     "shelf_location": normalize_shelf_location(
                         raw.get("shelf_location")
                     ),
@@ -10260,6 +10290,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     book_format_updated = "book_format" in payload.model_fields_set
     narrator_updated = "narrator" in payload.model_fields_set
     translator_updated = "translator" in payload.model_fields_set
+    audio_minutes_updated = "audio_minutes" in payload.model_fields_set
     content_warnings_updated = "content_warnings" in payload.model_fields_set
     shelf_location_updated = "shelf_location" in payload.model_fields_set
     acquisition_source_updated = "acquisition_source" in payload.model_fields_set
@@ -10315,6 +10346,11 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             if translator_updated
             else normalize_contributor_credit(existing["translator"])
         )
+        new_audio_minutes = (
+            payload.audio_minutes
+            if audio_minutes_updated
+            else normalize_audio_minutes(existing["audio_minutes"])
+        )
         new_content_warnings = (
             payload.content_warnings
             if content_warnings_updated
@@ -10348,7 +10384,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, source=?, review=?, "
             "exclude_from_recommendations=?, tags=?, owned=?, book_format=?, "
-            "narrator=?, translator=?, content_warnings=?, shelf_location=?, acquisition_source=?, "
+            "narrator=?, translator=?, audio_minutes=?, content_warnings=?, shelf_location=?, acquisition_source=?, "
             "acquired_at=?, purchase_price=? WHERE id=?",
             (
                 new_rating,
@@ -10361,6 +10397,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 new_book_format,
                 new_narrator,
                 new_translator,
+                new_audio_minutes,
                 new_content_warnings,
                 new_shelf_location,
                 new_acquisition_source,
@@ -10633,6 +10670,7 @@ def merge_reading_history(payload: ReadingHistoryMergeIn):
         "content_warnings",
         "narrator",
         "translator",
+        "audio_minutes",
     )
     overrides: dict[str, Any] = {
         field: getattr(payload, field)
@@ -10692,6 +10730,7 @@ def _serialize_reading_history_read_row(
         "book_format": normalize_book_format(updated.get("book_format")),
         "narrator": normalize_contributor_credit(updated.get("narrator")),
         "translator": normalize_contributor_credit(updated.get("translator")),
+        "audio_minutes": normalize_audio_minutes(updated.get("audio_minutes")),
         "shelf_location": normalize_shelf_location(updated.get("shelf_location")),
         "acquisition_source": normalize_acquisition_source(
             updated.get("acquisition_source")
@@ -15035,6 +15074,7 @@ def recommendation_list(
         item["book_format"] = normalize_book_format(item.get("book_format"))
         item["narrator"] = normalize_contributor_credit(item.get("narrator"))
         item["translator"] = normalize_contributor_credit(item.get("translator"))
+        item["audio_minutes"] = normalize_audio_minutes(item.get("audio_minutes"))
         item["shelf_location"] = normalize_shelf_location(item.get("shelf_location"))
         item["acquisition_source"] = normalize_acquisition_source(
             item.get("acquisition_source")
@@ -15219,6 +15259,8 @@ def _mark_candidate_read_in_connection(
     narrator_provided: bool = False,
     translator: str | None = None,
     translator_provided: bool = False,
+    audio_minutes: int | None = None,
+    audio_minutes_provided: bool = False,
     strip_unverified_read_isbn: str = "",
     transfer_summary_out: dict[str, int] | None = None,
 ):
@@ -15259,6 +15301,7 @@ def _mark_candidate_read_in_connection(
     candidate_format = normalize_book_format(candidate_dict.get("book_format"))
     candidate_narrator = normalize_contributor_credit(candidate_dict.get("narrator"))
     candidate_translator = normalize_contributor_credit(candidate_dict.get("translator"))
+    candidate_audio_minutes = normalize_audio_minutes(candidate_dict.get("audio_minutes"))
     candidate_content_warnings = _normalize_content_warnings_note(
         candidate_dict.get("content_warnings")
     )
@@ -15300,12 +15343,17 @@ def _mark_candidate_read_in_connection(
             if translator_provided
             else candidate_translator
         )
+        target_audio_minutes = (
+            normalize_audio_minutes(audio_minutes)
+            if audio_minutes_provided
+            else candidate_audio_minutes
+        )
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
-            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,tags,owned,book_format,narrator,translator,content_warnings,"
+            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
             "shelf_location,acquisition_source,acquired_at,purchase_price) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -15321,6 +15369,7 @@ def _mark_candidate_read_in_connection(
                 target_book_format,
                 target_narrator,
                 target_translator,
+                target_audio_minutes,
                 candidate_content_warnings,
                 candidate_shelf_location,
                 candidate_acquisition_source,
@@ -15394,6 +15443,12 @@ def _mark_candidate_read_in_connection(
             if translator_provided
             else (existing_translator or candidate_translator)
         )
+        existing_audio_minutes = normalize_audio_minutes(existing.get("audio_minutes"))
+        target_audio_minutes = (
+            normalize_audio_minutes(audio_minutes)
+            if audio_minutes_provided
+            else (existing_audio_minutes or candidate_audio_minutes)
+        )
         existing_content_warnings = _normalize_content_warnings_note(
             existing.get("content_warnings")
         )
@@ -15418,7 +15473,7 @@ def _mark_candidate_read_in_connection(
             or candidate_purchase_price
         )
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, content_warnings=?, "
+            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, audio_minutes=?, content_warnings=?, "
             "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=? WHERE id=?",
             (
                 target_rating,
@@ -15431,6 +15486,7 @@ def _mark_candidate_read_in_connection(
                 target_book_format,
                 target_narrator,
                 target_translator,
+                target_audio_minutes,
                 target_content_warnings,
                 target_shelf_location,
                 target_acquisition_source,
@@ -15457,7 +15513,7 @@ def _mark_candidate_read_in_connection(
     if transfer_summary_out is not None:
         transfer_summary_out.update(transfer_summary)
     read = con.execute(
-        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,narrator,translator,content_warnings,"
+        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
         "shelf_location,acquisition_source,acquired_at,purchase_price "
         "FROM reads WHERE id=?",
         (read_row_id,),
@@ -15470,7 +15526,7 @@ def _mark_candidate_read_in_connection(
             (openlibrary_work_id, read["id"]),
         )
         read = con.execute(
-            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,narrator,translator,content_warnings,"
+            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
             "shelf_location,acquisition_source,acquired_at,purchase_price "
             "FROM reads WHERE id=?",
             (read["id"],),
@@ -16173,13 +16229,14 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     book_format_updated = "book_format" in payload.model_fields_set
     narrator_updated = "narrator" in payload.model_fields_set
     translator_updated = "translator" in payload.model_fields_set
+    audio_minutes_updated = "audio_minutes" in payload.model_fields_set
     shelf_location_updated = "shelf_location" in payload.model_fields_set
     acquisition_source_updated = "acquisition_source" in payload.model_fields_set
     acquired_at_updated = "acquired_at" in payload.model_fields_set
     purchase_price_updated = "purchase_price" in payload.model_fields_set
     with transaction() as con:
         existing = con.execute(
-            "SELECT id, status, owned, book_format, narrator, translator, "
+            "SELECT id, status, owned, book_format, narrator, translator, audio_minutes, "
             "shelf_location, acquisition_source, acquired_at, purchase_price "
             "FROM candidates WHERE id=?",
             (candidate_id,),
@@ -16206,6 +16263,11 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
             if translator_updated
             else normalize_contributor_credit(existing["translator"])
         )
+        next_audio_minutes = (
+            payload.audio_minutes
+            if audio_minutes_updated
+            else normalize_audio_minutes(existing["audio_minutes"])
+        )
         next_shelf_location = (
             payload.shelf_location
             if shelf_location_updated
@@ -16227,7 +16289,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
             else normalize_purchase_price(existing["purchase_price"])
         )
         con.execute(
-            "UPDATE candidates SET owned=?, book_format=?, narrator=?, translator=?, "
+            "UPDATE candidates SET owned=?, book_format=?, narrator=?, translator=?, audio_minutes=?, "
             "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, "
             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (
@@ -16235,6 +16297,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
                 next_book_format,
                 next_narrator,
                 next_translator,
+                next_audio_minutes,
                 next_shelf_location,
                 next_acquisition_source,
                 next_acquired_at,
@@ -16249,6 +16312,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         "book_format": next_book_format,
         "narrator": next_narrator,
         "translator": next_translator,
+        "audio_minutes": next_audio_minutes,
         "shelf_location": next_shelf_location,
         "acquisition_source": next_acquisition_source,
         "acquired_at": next_acquired_at,
@@ -17010,7 +17074,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             con, exclude_quarantined=True
         )
         candidate = con.execute(
-            f"SELECT c.id,c.status,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.content_warnings,"
+            f"SELECT c.id,c.status,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.audio_minutes,c.content_warnings,"
             f"c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
@@ -17063,6 +17127,8 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                 narrator_provided="narrator" in payload.model_fields_set,
                 translator=payload.translator,
                 translator_provided="translator" in payload.model_fields_set,
+                audio_minutes=payload.audio_minutes,
+                audio_minutes_provided="audio_minutes" in payload.model_fields_set,
                 strip_unverified_read_isbn=(
                     unverified_quality_isbn13
                     if unverified_quality_isbn13 and not prior_read_had_quality_isbn
@@ -17117,7 +17183,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     raise HTTPException(409, str(exc)) from exc
                 promoted_prompt_count += sibling_summary.get("reading_challenge_prompts", 0)
             refreshed_meta_row = con.execute(
-                "SELECT tags, owned, book_format, narrator, translator, content_warnings, "
+                "SELECT tags, owned, book_format, narrator, translator, audio_minutes, content_warnings, "
                 "shelf_location, acquisition_source, acquired_at, purchase_price "
                 "FROM reads WHERE id=?",
                 (read_id,),
@@ -17130,6 +17196,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     "book_format": refreshed_meta_row["book_format"],
                     "narrator": refreshed_meta_row["narrator"],
                     "translator": refreshed_meta_row["translator"],
+                    "audio_minutes": refreshed_meta_row["audio_minutes"],
                     "content_warnings": refreshed_meta_row["content_warnings"],
                     "shelf_location": refreshed_meta_row["shelf_location"],
                     "acquisition_source": refreshed_meta_row["acquisition_source"],
@@ -17175,6 +17242,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "book_format": normalize_book_format(read["book_format"]),
         "narrator": normalize_contributor_credit(read["narrator"]),
         "translator": normalize_contributor_credit(read["translator"]),
+        "audio_minutes": normalize_audio_minutes(read["audio_minutes"]),
         "shelf_location": normalize_shelf_location(read["shelf_location"]),
         "acquisition_source": normalize_acquisition_source(read["acquisition_source"]),
         "acquired_at": normalize_acquired_at(read["acquired_at"]),
@@ -22297,6 +22365,7 @@ class ReadingGoalMutationIn(BaseModel):
     year: Any = None
     books_target: Any = None
     pages_target: Any = None
+    hours_target: Any = None
     clear: bool = False
 
 
@@ -22308,6 +22377,7 @@ def update_reading_goals(payload: ReadingGoalMutationIn):
             normalized_year,
             books_target=payload.books_target,
             pages_target=payload.pages_target,
+            hours_target=payload.hours_target,
             clear=payload.clear,
         )
     except ValueError as exc:

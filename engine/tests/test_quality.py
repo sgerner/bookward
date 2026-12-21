@@ -4442,6 +4442,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     from afterword_engine.database import (
         BOOK_QUOTES_MIGRATION_VERSION,
         BOOK_LOANS_MIGRATION_VERSION,
+        AUDIO_MINUTES_MIGRATION_VERSION,
         CANDIDATES_NOTE_MIGRATION_VERSION,
         CONTENT_WARNINGS_MIGRATION_VERSION,
         CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION,
@@ -4487,7 +4488,8 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     assert BOOK_LOANS_MIGRATION_VERSION < MIGRATIONS[-1][0]
     assert CONTENT_WARNINGS_MIGRATION_VERSION < MIGRATIONS[-1][0]
     assert NARRATOR_TRANSLATOR_MIGRATION_VERSION < MIGRATIONS[-1][0]
-    assert SHELF_ACQUISITION_MIGRATION_VERSION == MIGRATIONS[-1][0]
+    assert SHELF_ACQUISITION_MIGRATION_VERSION < MIGRATIONS[-1][0]
+    assert AUDIO_MINUTES_MIGRATION_VERSION == MIGRATIONS[-1][0]
     db_module._validate_migrations()
 
     for invalid_migrations in (

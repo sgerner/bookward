@@ -48,6 +48,7 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Note",
     "Content Warnings",
     "Page Count",
+    "Audio Minutes",
     "Read Count",
     "Shortlist Position",
     "Exclude From Recommendations",
@@ -164,7 +165,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
     with connect() as con:
         read_rows = con.execute(
             "SELECT id, title, author, rating, read_at, isbn, review, tags, "
-            "content_warnings, page_count, source, exclude_from_recommendations, created_at, "
+            "content_warnings, page_count, audio_minutes, source, exclude_from_recommendations, created_at, "
             "owned, book_format, narrator, translator, "
             "shelf_location, acquisition_source, acquired_at, purchase_price "
             "FROM reads "
@@ -311,6 +312,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "content_warnings": _clean_optional_str(item["content_warnings"]),
                     "tags": parse_stored_personal_tags(item["tags"]),
                     "page_count": _normalize_positive_int(item["page_count"]),
+                    "audio_minutes": _normalize_positive_int(item["audio_minutes"]),
                     "source": str(item["source"] or ""),
                     "exclude_from_recommendations": bool(
                         item["exclude_from_recommendations"]
@@ -334,7 +336,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             )
 
         shortlist_rows = con.execute(
-            "SELECT id, title, author, status, note, content_warnings, tags, page_count, release_date, "
+            "SELECT id, title, author, status, note, content_warnings, tags, page_count, audio_minutes, release_date, "
             "source_url, shortlist_position, isbn10, isbn13, updated_at, "
             "owned, book_format, narrator, translator, "
             "shelf_location, acquisition_source, acquired_at, purchase_price "
@@ -365,6 +367,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 "content_warnings": _clean_optional_str(item["content_warnings"]),
                 "tags": parse_stored_personal_tags(item["tags"]),
                 "page_count": _normalize_positive_int(item["page_count"]),
+                "audio_minutes": _normalize_positive_int(item["audio_minutes"]),
                 "release_date": _clean_optional_str(item["release_date"]),
                 "source_url": str(item["source_url"] or ""),
                 "shortlist_position": _normalize_positive_int(
@@ -389,7 +392,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         ]
 
         decision_query = (
-            "SELECT c.id, c.title, c.author, c.status, c.note, c.content_warnings, c.tags, c.page_count, "
+            "SELECT c.id, c.title, c.author, c.status, c.note, c.content_warnings, c.tags, c.page_count, c.audio_minutes, "
             "c.isbn10, c.isbn13, c.owned, c.book_format, c.narrator, c.translator, "
             "c.shelf_location, c.acquisition_source, c.acquired_at, c.purchase_price, "
             "c.dnf_reason, c.affects_taste, "
@@ -436,6 +439,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "note": str(item["note"] or ""),
                     "tags": parse_stored_personal_tags(item["tags"]),
                     "page_count": _normalize_positive_int(item["page_count"]),
+                    "audio_minutes": _normalize_positive_int(item["audio_minutes"]),
                     "isbn": _preferred_isbn(item["isbn13"], item["isbn10"]),
                     "owned": bool(item["owned"]),
                     "book_format": normalize_book_format(item["book_format"]),
@@ -521,6 +525,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "",
                 neutralize_csv_cell(str(item.get("content_warnings") or "")),
                 _format_number(item.get("page_count")),
+                _format_number(item.get("audio_minutes")),
                 str(read_count),
                 "",
                 "true" if item.get("exclude_from_recommendations") else "false",
@@ -559,6 +564,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("note") or "")),
                 neutralize_csv_cell(str(item.get("content_warnings") or "")),
                 _format_number(item.get("page_count")),
+                _format_number(item.get("audio_minutes")),
                 "",
                 _format_number(item.get("shortlist_position")),
                 "",
@@ -600,6 +606,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("note") or "")),
                 neutralize_csv_cell(str(item.get("content_warnings") or "")),
                 _format_number(item.get("page_count")),
+                _format_number(item.get("audio_minutes")),
                 "",
                 "",
                 "",

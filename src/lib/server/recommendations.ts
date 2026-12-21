@@ -1,3 +1,4 @@
+import { normalizeAudioMinutes } from "#lib/audio-duration.js";
 import { normalizeBookFormat, type BookFormat } from "#lib/book-format.js";
 import { normalizeContributorCredit } from "#lib/reading-history-metadata.js";
 import {
@@ -55,6 +56,7 @@ export type Recommendation = {
   book_format?: BookFormat | null;
   narrator?: string | null;
   translator?: string | null;
+  audio_minutes?: number | null;
   shelf_location?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
@@ -105,6 +107,7 @@ export type PageBook = {
   book_format: BookFormat | null;
   narrator: string | null;
   translator: string | null;
+  audio_minutes: number | null;
   shelf_location: string | null;
   acquisition_source: string | null;
   acquired_at: string | null;
@@ -558,6 +561,7 @@ export function toPageBook(book: Recommendation): PageBook {
     book_format: normalizeBookFormat(book.book_format),
     narrator: normalizeContributorCredit(book.narrator),
     translator: normalizeContributorCredit(book.translator),
+    audio_minutes: normalizeAudioMinutes(book.audio_minutes),
     shelf_location: normalizeShelfLocation(book.shelf_location),
     acquisition_source: normalizeAcquisitionSource(book.acquisition_source),
     acquired_at: normalizeAcquiredAt(book.acquired_at),

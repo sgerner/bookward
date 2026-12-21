@@ -531,11 +531,85 @@ describe("reading-history-taste-summary", () => {
       booksRead: 2,
       pagesRead: 750,
       booksWithPageCount: 2,
+      listeningMinutes: 0,
+      listeningHours: 0,
+      booksWithAudioMinutes: 0,
       booksTarget: null,
       pagesTarget: null,
+      hoursTarget: null,
       booksPercent: null,
       pagesPercent: null,
+      hoursPercent: null,
       hasGoal: false,
     });
+  });
+
+  it("computes yearly listening hours progress across audiobooks and hours-only goals", () => {
+    const items = [
+      {
+        id: 1,
+        title: "Audio One",
+        author: "Narrated Author",
+        rating: 5,
+        status: "read",
+        book_format: "audiobook",
+        audio_minutes: 750,
+        read_at: "2026-02-10",
+      },
+      {
+        id: 2,
+        title: "Audio Two",
+        author: "Narrated Author",
+        rating: 4,
+        status: "read",
+        book_format: "audiobook",
+        audio_minutes: 450,
+        read_at: "2026-04-12",
+      },
+      {
+        id: 3,
+        title: "Audio Missing Duration",
+        author: "Narrated Author",
+        rating: null,
+        status: "read",
+        book_format: "audiobook",
+        audio_minutes: null,
+        read_at: "2026-05-01",
+      },
+      {
+        id: 4,
+        title: "Print Book",
+        author: "Print Author",
+        rating: 4,
+        status: "read",
+        book_format: "print",
+        page_count: 300,
+        read_at: "2026-06-01",
+      },
+      {
+        id: 5,
+        title: "Last Year Audio",
+        author: "Narrated Author",
+        rating: 5,
+        status: "read",
+        book_format: "audiobook",
+        audio_minutes: 600,
+        read_at: "2025-11-10",
+      },
+    ];
+
+    const progress = computeYearlyReadingGoalProgress(items, "2026", {
+      books_target: null,
+      pages_target: null,
+      hours_target: 40,
+    });
+    expect(progress.listeningMinutes).toBe(1200);
+    expect(progress.listeningHours).toBe(20);
+    expect(progress.booksWithAudioMinutes).toBe(2);
+    expect(progress.hoursTarget).toBe(40);
+    expect(progress.hoursPercent).toBeCloseTo(50, 5);
+    expect(progress.booksPercent).toBeNull();
+    expect(progress.pagesPercent).toBeNull();
+    expect(progress.hasGoal).toBe(true);
   });
 });

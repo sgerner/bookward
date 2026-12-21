@@ -174,8 +174,39 @@ BOOK_LOANS_MIGRATION_VERSION = 62
 CONTENT_WARNINGS_MIGRATION_VERSION = 63
 NARRATOR_TRANSLATOR_MIGRATION_VERSION = 64
 SHELF_ACQUISITION_MIGRATION_VERSION = 65
+AUDIO_MINUTES_MIGRATION_VERSION = 66
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
+MIN_AUDIO_MINUTES = 1
+MAX_AUDIO_MINUTES = 60_000
+
+
+def normalize_audio_minutes(value: object) -> int | None:
+    """Return a positive audio duration in minutes within safe bounds, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        parsed = value
+    else:
+        return None
+    if parsed < MIN_AUDIO_MINUTES or parsed > MAX_AUDIO_MINUTES:
+        return None
+    return parsed
+
+
+def validate_audio_minutes_input(value: object) -> int | None:
+    """Validate an API audio_minutes input, allowing None or a bounded positive int."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"audio_minutes must be a whole number between {MIN_AUDIO_MINUTES} and {MAX_AUDIO_MINUTES:,}, or null."
+        )
+    if value < MIN_AUDIO_MINUTES or value > MAX_AUDIO_MINUTES:
+        raise ValueError(
+            f"audio_minutes must be a whole number between {MIN_AUDIO_MINUTES} and {MAX_AUDIO_MINUTES:,}, or null."
+        )
+    return value
 
 
 def normalize_contributor_credit(
@@ -2707,6 +2738,13 @@ MIGRATIONS = [
         ALTER TABLE candidates ADD COLUMN acquisition_source TEXT;
         ALTER TABLE candidates ADD COLUMN acquired_at TEXT;
         ALTER TABLE candidates ADD COLUMN purchase_price TEXT;
+        """,
+    ),
+    (
+        AUDIO_MINUTES_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN audio_minutes INTEGER;
+        ALTER TABLE candidates ADD COLUMN audio_minutes INTEGER;
         """,
     ),
 ]
@@ -8057,6 +8095,8 @@ READING_GOAL_MIN_BOOKS = 1
 READING_GOAL_MAX_BOOKS = 5000
 READING_GOAL_MIN_PAGES = 1
 READING_GOAL_MAX_PAGES = 1_000_000
+READING_GOAL_MIN_HOURS = 1
+READING_GOAL_MAX_HOURS = 10_000
 MAX_READING_GOAL_YEARS = 100
 
 _READING_GOAL_YEAR_RE = re.compile(r"^[1-9][0-9]{3}$")
@@ -8152,14 +8192,23 @@ def parse_reading_goals(raw: object) -> dict[str, dict[str, int | None]]:
                 min_value=READING_GOAL_MIN_PAGES,
                 max_value=READING_GOAL_MAX_PAGES,
             )
+            hours_target = validate_reading_goal_target(
+                raw_entry.get("hours_target"),
+                label="Listening hours target",
+                min_value=READING_GOAL_MIN_HOURS,
+                max_value=READING_GOAL_MAX_HOURS,
+            )
         except ValueError:
             continue
-        if books_target is None and pages_target is None:
+        if books_target is None and pages_target is None and hours_target is None:
             continue
-        result[year_key] = {
+        entry: dict[str, int | None] = {
             "books_target": books_target,
             "pages_target": pages_target,
         }
+        if hours_target is not None:
+            entry["hours_target"] = hours_target
+        result[year_key] = entry
     return dict(sorted(result.items(), key=lambda item: item[0], reverse=True))
 
 
@@ -8199,6 +8248,7 @@ def mutate_reading_goal(
     *,
     books_target: object = None,
     pages_target: object = None,
+    hours_target: object = None,
     clear: bool = False,
     connection=None,
 ) -> tuple[dict[str, int | None] | None, dict[str, dict[str, int | None]], bool]:
@@ -8220,12 +8270,22 @@ def mutate_reading_goal(
             min_value=READING_GOAL_MIN_PAGES,
             max_value=READING_GOAL_MAX_PAGES,
         )
-        if parsed_books is None and parsed_pages is None:
-            raise ValueError("Enter a books target, a pages target, or both.")
+        parsed_hours = validate_reading_goal_target(
+            hours_target,
+            label="Listening hours target",
+            min_value=READING_GOAL_MIN_HOURS,
+            max_value=READING_GOAL_MAX_HOURS,
+        )
+        if parsed_books is None and parsed_pages is None and parsed_hours is None:
+            raise ValueError(
+                "Enter at least one target: books, pages, or listening hours."
+            )
         next_goal = {
             "books_target": parsed_books,
             "pages_target": parsed_pages,
         }
+        if parsed_hours is not None:
+            next_goal["hours_target"] = parsed_hours
 
     def _apply(
         con,

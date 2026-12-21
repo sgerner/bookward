@@ -5125,6 +5125,7 @@ export const actions: Actions = {
     const rawYear = String(data.get("year") ?? "").trim();
     const rawBooks = String(data.get("books_target") ?? "").trim();
     const rawPages = String(data.get("pages_target") ?? "").trim();
+    const rawHours = String(data.get("hours_target") ?? "").trim();
     const clearValue = String(data.get("clear") ?? "").trim().toLowerCase();
     const clear = clearValue === "1" || clearValue === "true";
 
@@ -5132,6 +5133,7 @@ export const actions: Actions = {
       year: rawYear,
       booksTarget: rawBooks,
       pagesTarget: rawPages,
+      hoursTarget: rawHours,
       clear,
     });
     if (!check.ok) {
@@ -5151,6 +5153,7 @@ export const actions: Actions = {
           year: check.year,
           books_target: check.books_target,
           pages_target: check.pages_target,
+          hours_target: check.hours_target ?? null,
           clear: check.clear,
         }),
       });

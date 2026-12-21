@@ -1,5 +1,9 @@
 import type { RequestHandler } from "./$types";
 import {
+  normalizeAudioMinutes,
+  parseAudioMinutesPayload,
+} from "#lib/audio-duration.js";
+import {
   normalizeBookFormat,
   parseBookFormatPayload,
   type BookFormat,
@@ -27,6 +31,7 @@ type CandidateMetadataResponse = {
   book_format: BookFormat | null;
   narrator?: string | null;
   translator?: string | null;
+  audio_minutes?: number | null;
   shelf_location?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
@@ -36,7 +41,7 @@ type CandidateMetadataResponse = {
 };
 
 const METADATA_VALIDATION_MESSAGE =
-  "Provide at least one metadata field (owned, book_format, narrator, translator, shelf_location, acquisition_source, acquired_at, or purchase_price).";
+  "Provide at least one metadata field (owned, book_format, narrator, translator, audio_minutes, shelf_location, acquisition_source, acquired_at, or purchase_price).";
 
 const updateErrorMessage = (error: unknown) =>
   error instanceof Error
@@ -76,6 +81,10 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "translator",
   );
+  const hasAudioMinutes = Object.prototype.hasOwnProperty.call(
+    record,
+    "audio_minutes",
+  );
   const hasShelfLocation = Object.prototype.hasOwnProperty.call(
     record,
     "shelf_location",
@@ -97,6 +106,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasBookFormat &&
     !hasNarrator &&
     !hasTranslator &&
+    !hasAudioMinutes &&
     !hasShelfLocation &&
     !hasAcquisitionSource &&
     !hasAcquiredAt &&
@@ -113,6 +123,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     book_format?: BookFormat | null;
     narrator?: string | null;
     translator?: string | null;
+    audio_minutes?: number | null;
     shelf_location?: string | null;
     acquisition_source?: string | null;
     acquired_at?: string | null;
@@ -160,6 +171,17 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       );
     }
     payload.translator = parsedTranslator.value;
+  }
+
+  if (hasAudioMinutes) {
+    const parsedAudioMinutes = parseAudioMinutesPayload(record.audio_minutes);
+    if (!parsedAudioMinutes.ok) {
+      return Response.json(
+        { message: parsedAudioMinutes.message },
+        { status: 400 },
+      );
+    }
+    payload.audio_minutes = parsedAudioMinutes.value;
   }
 
   if (hasShelfLocation) {
@@ -213,6 +235,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       book_format: normalizeBookFormat(updated.book_format),
       narrator: normalizeContributorCredit(updated.narrator),
       translator: normalizeContributorCredit(updated.translator),
+      audio_minutes: normalizeAudioMinutes(updated.audio_minutes),
       shelf_location: normalizeShelfLocation(updated.shelf_location),
       acquisition_source: normalizeAcquisitionSource(updated.acquisition_source),
       acquired_at: normalizeAcquiredAt(updated.acquired_at),

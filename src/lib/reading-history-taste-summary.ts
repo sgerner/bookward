@@ -1,3 +1,4 @@
+import { normalizeAudioMinutes } from "./audio-duration.js";
 import { matchesBookLength } from "./page-state.js";
 import type { ReadingGoal } from "./reading-goals.js";
 import {
@@ -59,6 +60,7 @@ export type TasteSummarySourceItem = {
   read_at: string | null;
   completions?: readonly TasteSummaryCompletionLike[];
   page_count?: number | null;
+  audio_minutes?: number | null;
   genres?: readonly string[] | null;
 };
 
@@ -491,10 +493,15 @@ export type YearlyReadingGoalProgress = {
   booksRead: number;
   pagesRead: number;
   booksWithPageCount: number;
+  listeningMinutes: number;
+  listeningHours: number;
+  booksWithAudioMinutes: number;
   booksTarget: number | null;
   pagesTarget: number | null;
+  hoursTarget: number | null;
   booksPercent: number | null;
   pagesPercent: number | null;
+  hoursPercent: number | null;
   hasGoal: boolean;
 };
 
@@ -506,6 +513,8 @@ export function computeYearlyReadingGoalProgress(
   let booksRead = 0;
   let pagesRead = 0;
   let booksWithPageCount = 0;
+  let listeningMinutes = 0;
+  let booksWithAudioMinutes = 0;
 
   for (const item of items) {
     const completionsInYear = extractItemCompletionYears(item).filter(
@@ -518,8 +527,14 @@ export function computeYearlyReadingGoalProgress(
       pagesRead += validPages * completionsInYear;
       booksWithPageCount += completionsInYear;
     }
+    const validAudio = normalizeAudioMinutes(item.audio_minutes);
+    if (validAudio !== null) {
+      listeningMinutes += validAudio * completionsInYear;
+      booksWithAudioMinutes += completionsInYear;
+    }
   }
 
+  const listeningHours = listeningMinutes / 60;
   const booksTarget =
     typeof goal?.books_target === "number" && goal.books_target > 0
       ? goal.books_target
@@ -528,14 +543,22 @@ export function computeYearlyReadingGoalProgress(
     typeof goal?.pages_target === "number" && goal.pages_target > 0
       ? goal.pages_target
       : null;
+  const hoursTarget =
+    typeof goal?.hours_target === "number" && goal.hours_target > 0
+      ? goal.hours_target
+      : null;
 
   return {
     year,
     booksRead,
     pagesRead,
     booksWithPageCount,
+    listeningMinutes,
+    listeningHours,
+    booksWithAudioMinutes,
     booksTarget,
     pagesTarget,
+    hoursTarget,
     booksPercent:
       booksTarget !== null
         ? Math.min(100, (booksRead / booksTarget) * 100)
@@ -544,6 +567,10 @@ export function computeYearlyReadingGoalProgress(
       pagesTarget !== null
         ? Math.min(100, (pagesRead / pagesTarget) * 100)
         : null,
-    hasGoal: booksTarget !== null || pagesTarget !== null,
+    hoursPercent:
+      hoursTarget !== null
+        ? Math.min(100, (listeningHours / hoursTarget) * 100)
+        : null,
+    hasGoal: booksTarget !== null || pagesTarget !== null || hoursTarget !== null,
   };
 }

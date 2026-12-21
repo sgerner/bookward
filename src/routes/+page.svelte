@@ -70,6 +70,11 @@
   import ToggleButtonGroup from "#lib/components/ToggleButtonGroup.svelte";
   import type { ApiTokenCopyStatus } from "#lib/api-token-clipboard.js";
   import {
+    formatAudioDuration,
+    normalizeAudioMinutes,
+    parseAudioDurationInput,
+  } from "#lib/audio-duration.js";
+  import {
     BOOK_FORMAT_OPTIONS,
     normalizeBookFormat,
     normalizeBookFormatFilter,
@@ -1645,6 +1650,7 @@
   let bookFormatOverrides = $state<Record<number, BookFormat | null>>({});
   let bookNarratorOverrides = $state<Record<number, string | null>>({});
   let bookTranslatorOverrides = $state<Record<number, string | null>>({});
+  let bookAudioMinutesOverrides = $state<Record<number, number | null>>({});
   let bookShelfAcquisitionOverrides = $state<
     Record<number, Partial<ShelfAcquisitionMetadata>>
   >({});
@@ -2494,6 +2500,10 @@
       book.id in bookTranslatorOverrides
         ? bookTranslatorOverrides[book.id]
         : undefined;
+    const audioMinutesOverride =
+      book.id in bookAudioMinutesOverrides
+        ? bookAudioMinutesOverrides[book.id]
+        : undefined;
     const shelfAcquisitionOverride =
       book.id in bookShelfAcquisitionOverrides
         ? bookShelfAcquisitionOverrides[book.id]
@@ -2516,6 +2526,7 @@
       formatOverride === undefined &&
       narratorOverride === undefined &&
       translatorOverride === undefined &&
+      audioMinutesOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
@@ -2539,6 +2550,9 @@
               : {}),
             ...(translatorOverride !== undefined
               ? { translator: translatorOverride }
+              : {}),
+            ...(audioMinutesOverride !== undefined
+              ? { audio_minutes: audioMinutesOverride }
               : {}),
             ...(shelfAcquisitionOverride !== undefined
               ? shelfAcquisitionOverride
@@ -2578,6 +2592,10 @@
       book.id in bookTranslatorOverrides
         ? bookTranslatorOverrides[book.id]
         : undefined;
+    const audioMinutesOverride =
+      book.id in bookAudioMinutesOverrides
+        ? bookAudioMinutesOverrides[book.id]
+        : undefined;
     const shelfAcquisitionOverride =
       book.id in bookShelfAcquisitionOverrides
         ? bookShelfAcquisitionOverrides[book.id]
@@ -2600,6 +2618,7 @@
       formatOverride === undefined &&
       narratorOverride === undefined &&
       translatorOverride === undefined &&
+      audioMinutesOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
@@ -2623,6 +2642,9 @@
               : {}),
             ...(translatorOverride !== undefined
               ? { translator: translatorOverride }
+              : {}),
+            ...(audioMinutesOverride !== undefined
+              ? { audio_minutes: audioMinutesOverride }
               : {}),
             ...(shelfAcquisitionOverride !== undefined
               ? shelfAcquisitionOverride
@@ -2704,6 +2726,7 @@
     bookFormatOverrides = {};
     bookNarratorOverrides = {};
     bookTranslatorOverrides = {};
+    bookAudioMinutesOverrides = {};
     bookShelfAcquisitionOverrides = {};
     bookDnfOverrides = {};
     openDnfSelectorBookId = null;
@@ -4085,6 +4108,7 @@
       book_format?: BookFormat | null;
       narrator?: string | null;
       translator?: string | null;
+      audio_minutes?: number | null;
       shelf_location?: string | null;
       acquisition_source?: string | null;
       acquired_at?: string | null;
@@ -4105,6 +4129,8 @@
     const prevNarratorOverride = bookNarratorOverrides[book.id];
     const hadTranslatorOverride = book.id in bookTranslatorOverrides;
     const prevTranslatorOverride = bookTranslatorOverrides[book.id];
+    const hadAudioMinutesOverride = book.id in bookAudioMinutesOverrides;
+    const prevAudioMinutesOverride = bookAudioMinutesOverrides[book.id];
     const hadShelfAcquisitionOverride = book.id in bookShelfAcquisitionOverrides;
     const prevShelfAcquisitionOverride = bookShelfAcquisitionOverrides[book.id];
     const hasShelfAcquisitionPatch =
@@ -4142,6 +4168,12 @@
         [book.id]: patch.translator,
       };
     }
+    if (patch.audio_minutes !== undefined) {
+      bookAudioMinutesOverrides = {
+        ...bookAudioMinutesOverrides,
+        [book.id]: patch.audio_minutes,
+      };
+    }
     if (hasShelfAcquisitionPatch) {
       bookShelfAcquisitionOverrides = {
         ...bookShelfAcquisitionOverrides,
@@ -4177,6 +4209,7 @@
         book_format?: BookFormat | null;
         narrator?: string | null;
         translator?: string | null;
+        audio_minutes?: number | null;
         shelf_location?: string | null;
         acquisition_source?: string | null;
         acquired_at?: string | null;
@@ -4215,6 +4248,12 @@
         bookTranslatorOverrides = {
           ...bookTranslatorOverrides,
           [book.id]: normalizeContributorCredit(payload.translator),
+        };
+      }
+      if ("audio_minutes" in payload) {
+        bookAudioMinutesOverrides = {
+          ...bookAudioMinutesOverrides,
+          [book.id]: normalizeAudioMinutes(payload.audio_minutes),
         };
       }
       if (
@@ -4273,6 +4312,15 @@
         if (hadTranslatorOverride) rolledBack[book.id] = prevTranslatorOverride;
         else delete rolledBack[book.id];
         bookTranslatorOverrides = rolledBack;
+      }
+      if (patch.audio_minutes !== undefined) {
+        const rolledBack = { ...bookAudioMinutesOverrides };
+        if (hadAudioMinutesOverride) {
+          rolledBack[book.id] = prevAudioMinutesOverride;
+        } else {
+          delete rolledBack[book.id];
+        }
+        bookAudioMinutesOverrides = rolledBack;
       }
       if (hasShelfAcquisitionPatch) {
         const rolledBack = { ...bookShelfAcquisitionOverrides };
@@ -15309,7 +15357,12 @@
                         updateBookOwnedAndFormat(book, input)}
                     />
                   </div>
-                  <div class="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2" data-book-contributor-controls={book.id}>
+                  {@const showBookAudioDuration =
+                    bookFormat === "audiobook" || book.audio_minutes != null}
+                  <div
+                    class={`grid grid-cols-1 gap-2 pt-1 ${showBookAudioDuration ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}
+                    data-book-contributor-controls={book.id}
+                  >
                     <input
                       type="text"
                       data-book-narrator-input={book.id}
@@ -15356,6 +15409,48 @@
                       }}
                       class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
                     />
+                    {#if showBookAudioDuration}
+                      <input
+                        type="text"
+                        data-book-audio-minutes-input={book.id}
+                        aria-label={`Audio duration for ${book.title}`}
+                        placeholder="Duration (e.g. 12h 30m)…"
+                        maxlength={32}
+                        disabled={bookMetaPending}
+                        value={formatAudioDuration(book.audio_minutes)}
+                        onchange={(event) => {
+                          const inputEl = event.currentTarget as HTMLInputElement;
+                          const parsed = parseAudioDurationInput(inputEl.value);
+                          if (!parsed.ok) {
+                            bookMetadataErrors = {
+                              ...bookMetadataErrors,
+                              [book.id]: parsed.message,
+                            };
+                            return;
+                          }
+                          if (book.id in bookMetadataErrors) {
+                            const nextErrors = { ...bookMetadataErrors };
+                            delete nextErrors[book.id];
+                            bookMetadataErrors = nextErrors;
+                          }
+                          if (parsed.value === normalizeAudioMinutes(book.audio_minutes)) {
+                            inputEl.value = formatAudioDuration(parsed.value);
+                            return;
+                          }
+                          inputEl.value = formatAudioDuration(parsed.value);
+                          void updateBookOwnedAndFormat(book, {
+                            audio_minutes: parsed.value,
+                          });
+                        }}
+                        onkeydown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            (event.currentTarget as HTMLInputElement).blur();
+                          }
+                        }}
+                        class="input focus-ring min-h-9 rounded-lg px-2.5 py-1 text-xs tabular-nums preset-tonal-surface"
+                      />
+                    {/if}
                   </div>
                   {#if bookMetaError}
                     <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{bookMetaError}</p>
