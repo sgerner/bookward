@@ -7474,3 +7474,114 @@ def test_attribute_read_outcomes_drops_read_timezone_for_timestamp_precision_rea
     parsed = json.loads(ev["metadata"])
     assert parsed["time_precision"] == "timestamp"
     assert "read_timezone" not in parsed
+
+
+def test_event_active_embedding_signal_preserves_active_undo_feedback_dnf(database):
+    from afterword_engine.event_reversals import (
+        event_active_embedding_signal_sql,
+        filter_active_embedding_signal_events,
+    )
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM recommendation_events")
+        con.execute("DELETE FROM feedback")
+
+        cids: dict[str, int] = {}
+        for key, title in (
+            ("active_undo_dnf", "Active Undo Back To DNF"),
+            ("superseded_undo_dnf", "Superseded Undo Back To DNF"),
+            ("undo_restore", "Undo Back To Restore"),
+            ("undo_maybe_later", "Undo Back To Maybe Later"),
+        ):
+            cid = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,score,status,source_id,genres,normalized_key) "
+                    "VALUES(?, 'Test Author', 80, 'dnf', ?, '[\"Sci-Fi\"]', ?)",
+                    (title, source_id, f"undo-dnf-{key}"),
+                ).lastrowid
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                (cid,),
+            )
+            cids[key] = cid
+
+        # 1. Active undo-feedback:* compensation returning candidate to DNF (no newer active lifecycle row).
+        con.execute(
+            "INSERT INTO feedback(id,candidate_id,action,previous_status,created_at,undone_at) "
+            "VALUES(101,?,'save','dnf','2026-10-01T10:00:00Z','2026-10-01T10:05:00Z')",
+            (cids["active_undo_dnf"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('feedback:101',?,'save','ui','2026-10-01T10:00:00Z')",
+            (cids["active_undo_dnf"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('undo-feedback:101',?,'dnf','ui_undo','2026-10-01T10:05:00Z')",
+            (cids["active_undo_dnf"],),
+        )
+
+        # 2. Superseded undo-feedback:* DNF compensation followed by a newer active save.
+        con.execute(
+            "INSERT INTO feedback(id,candidate_id,action,previous_status,created_at,undone_at) "
+            "VALUES(102,?,'reject','dnf','2026-10-02T10:00:00Z','2026-10-02T10:05:00Z')",
+            (cids["superseded_undo_dnf"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('feedback:102',?,'reject','ui','2026-10-02T10:00:00Z')",
+            (cids["superseded_undo_dnf"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('undo-feedback:102',?,'dnf','ui_undo','2026-10-02T10:05:00Z')",
+            (cids["superseded_undo_dnf"],),
+        )
+        con.execute(
+            "INSERT INTO feedback(id,candidate_id,action,previous_status,created_at,undone_at) "
+            "VALUES(103,?,'save','dnf','2026-10-02T10:10:00Z',NULL)",
+            (cids["superseded_undo_dnf"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('feedback:103',?,'save','ui','2026-10-02T10:10:00Z')",
+            (cids["superseded_undo_dnf"],),
+        )
+
+        # 3. No-signal undo-feedback:* compensations (restore and maybe_later) remain excluded.
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('undo-feedback:104',?,'restore','ui_undo','2026-10-03T10:05:00Z')",
+            (cids["undo_restore"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('undo-feedback:105',?,'maybe_later','ui_undo','2026-10-04T10:05:00Z')",
+            (cids["undo_maybe_later"],),
+        )
+
+        sql_keys = {
+            r["event_key"]
+            for r in con.execute(
+                f"SELECT e.event_key FROM recommendation_events e "
+                f"WHERE {event_active_embedding_signal_sql('e', 'uf', 'en', 'ufn')}"
+            ).fetchall()
+        }
+        raw_events = [
+            dict(r) for r in con.execute("SELECT * FROM recommendation_events").fetchall()
+        ]
+        raw_feedback = [dict(r) for r in con.execute("SELECT * FROM feedback").fetchall()]
+
+    py_keys = {
+        ev["event_key"]
+        for ev in filter_active_embedding_signal_events(raw_events, raw_feedback)
+    }
+    expected_keys = {"undo-feedback:101", "feedback:103"}
+    assert sql_keys == expected_keys
+    assert py_keys == expected_keys
+
