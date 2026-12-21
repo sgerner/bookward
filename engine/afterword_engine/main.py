@@ -109,6 +109,7 @@ from .book_loans import (
 )
 from .reading_history_duplicates import (
     DuplicateMergeError,
+    _prune_dismissed_pairs_for_deleted_reads,
     dismiss_duplicate_pairs,
     merge_reading_history_entries,
     scan_reading_history_duplicates,
@@ -12117,6 +12118,7 @@ def delete_reading_history_entry(
         # ON DELETE CASCADE and AFTER DELETE triggers clean association_evidence,
         # read_metadata, metadata_field_provenance, and read embeddings.
         con.execute("DELETE FROM reads WHERE id=?", (read_id,))
+        _prune_dismissed_pairs_for_deleted_reads(con, [read_id])
 
         if affected_custom_list_ids:
             has_custom_lists = _table_exists(con, "custom_lists")

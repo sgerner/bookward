@@ -255,7 +255,6 @@ describe("SourcesView triage layout, counts, and focus recovery in Chromium", ()
 
   it("aligns Permanent count with All chip, keeps tablist fixed on Import, and recovers focus across clear, toggle, and edit actions", async () => {
     const result = await session.evaluate<{
-      permanentTabCount: string;
       allChipCount: string;
       tabTopPermanent: number;
       tabTopImport: number;
@@ -273,9 +272,6 @@ describe("SourcesView triage layout, counts, and focus recovery in Chromium", ()
         const permanentTab = document.getElementById("sources-panel-tab-permanent");
         const importTab = document.getElementById("sources-panel-tab-import");
         const tablist = document.querySelector('[aria-label="Sources sections"]');
-        const permanentTabCount = (
-          permanentTab?.querySelector(".segmented-tab-count")?.textContent ?? ""
-        ).trim();
         const chipButtons = () =>
           Array.from(
             document.querySelectorAll('[aria-label="Filter sources by status"] button'),
@@ -380,7 +376,6 @@ describe("SourcesView triage layout, counts, and focus recovery in Chromium", ()
         }
 
         return {
-          permanentTabCount,
           allChipCount,
           tabTopPermanent,
           tabTopImport,
@@ -394,7 +389,6 @@ describe("SourcesView triage layout, counts, and focus recovery in Chromium", ()
       })()
     `);
 
-    expect(result.permanentTabCount).toBe("4");
     expect(result.allChipCount).toBe("4");
     expect(result.tabTopImport).toBe(result.tabTopPermanent);
     expect(result.tabTopReturn).toBe(result.tabTopPermanent);

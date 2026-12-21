@@ -8,9 +8,7 @@
 </script>
 
 <script lang="ts" generics="Value extends string = string">
-	import { fade, scale } from 'svelte/transition';
 	import { rovingFocus } from '#lib/actions/roving-focus.js';
-	import { motionDuration } from '#lib/motion.js';
 
 	let {
 		tabs,
@@ -27,7 +25,8 @@
 		activeClass = 'preset-filled-secondary-500',
 		inactiveClass = 'preset-tonal-surface text-surface-700-300 hover:preset-tonal-secondary',
 		focusClass = 'focus-ring',
-		class: className = 'flex min-w-0 w-full flex-wrap items-center gap-1 rounded-container preset-tonal-surface p-1 sm:w-auto',
+		variant = 'pill',
+		class: className = 'flex min-w-0 flex-wrap items-center gap-2',
 		onSelect,
 	}: {
 		tabs: readonly SegmentedTabOption<Value>[];
@@ -44,6 +43,7 @@
 		activeClass?: string;
 		inactiveClass?: string;
 		focusClass?: string;
+		variant?: 'pill' | 'underline';
 		class?: string;
 		onSelect?: (nextValue: Value) => void;
 	} = $props();
@@ -142,51 +142,47 @@
 			disabled={tab.disabled}
 			tabindex={!tab.disabled && activeIndex === index ? 0 : -1}
 			data-selected={selected ? 'true' : 'false'}
-			class={`segmented-tab text-reflow relative flex min-h-9 min-w-0 flex-1 items-center justify-center gap-1 rounded-base px-2 py-1.5 pb-2 text-center text-xs leading-tight sm:flex-none sm:px-3 ${selected ? `font-semibold ${activeClass}` : `font-normal ${inactiveClass}`} ${focusClass}`.trim()}
+			data-variant={variant}
+			class={`segmented-tab relative flex min-h-10 min-w-0 items-center justify-center gap-1.5 text-center text-sm leading-tight ${variant === 'pill' ? 'rounded-full px-4 py-2' : 'px-3 pt-2 pb-2.5'} ${selected ? `font-semibold ${activeClass}` : `font-normal ${inactiveClass}`} ${focusClass}`.trim()}
 			onclick={() => activateIndex(index)}
 		>
-			<span class="text-reflow">{tab.label}</span>{#if tab.count !== undefined}{' '}<span
-					class="segmented-tab-count ml-0.5 tabular-nums">{tab.count}</span
-				>{/if}{#if selected}<span
-					in:scale={{ duration: motionDuration(150) }}
-					out:fade={{ duration: motionDuration(90) }}
-					class="segmented-tab-bar"
-					aria-hidden="true"
-				></span>{/if}
+			<span>{tab.label}</span>{#if tab.count !== undefined}{' '}<span
+					class="segmented-tab-count rounded-full px-1.5 py-0.5 text-xs leading-none tabular-nums">{tab.count}</span
+				>{/if}
 		</button>
 	{/each}
 </div>
 
 <style>
-	.segmented-tablist {
-		border: 1px solid var(--control-border, currentColor);
-	}
-
 	.segmented-tab {
-		border: 1px solid var(--control-border, currentColor);
 		transition:
-			background-color 140ms ease,
-			border-color 140ms ease,
-			color 140ms ease,
-			box-shadow 140ms ease;
+			background-color 160ms ease,
+			border-color 160ms ease,
+			color 160ms ease;
 	}
 
-	.segmented-tab[data-selected='true'] {
-		border: 2px solid var(--control-border-strong, currentColor);
+	.segmented-tab[data-variant='pill'] {
+		border: 1px solid transparent;
+	}
+
+	.segmented-tab[data-variant='underline'] {
+		margin-bottom: -1px;
+		border-bottom: 2px solid transparent;
+	}
+
+	.segmented-tab[data-variant='underline'][data-selected='true'] {
+		border-bottom-color: var(--color-primary-500);
 	}
 
 	.segmented-tab-count {
+		background-color: color-mix(in oklab, currentColor 16%, transparent);
 		color: inherit;
 	}
 
-	.segmented-tab-bar {
-		position: absolute;
-		right: 0.5rem;
-		bottom: 0.1875rem;
-		left: 0.5rem;
-		height: 2px;
-		border-radius: 9999px;
-		background-color: currentColor;
+	@media (prefers-reduced-motion: reduce) {
+		.segmented-tab {
+			transition: none;
+		}
 	}
 
 	@media (forced-colors: active) {
@@ -214,9 +210,5 @@
 			opacity: 1;
 		}
 
-		.segmented-tab-bar {
-			forced-color-adjust: none;
-			background-color: HighlightText;
-		}
 	}
 </style>
