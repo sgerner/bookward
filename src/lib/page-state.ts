@@ -20,6 +20,12 @@ import {
 } from "./book-format.js";
 import { type DnfReason } from "./dnf-reasons.js";
 import { parseOnLoanFlagQuery } from "./book-loans.js";
+import {
+  normalizeMoods,
+  normalizePaceFilter,
+  type BookMood,
+  type BookPaceFilter,
+} from "./mood-pace.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "dnf" | "read";
@@ -168,6 +174,10 @@ export type UrlViewState = {
   savedOnLoanOnly?: boolean;
   bookFormat?: BookFormatFilter;
   savedBookFormat?: BookFormatFilter;
+  moods?: BookMood[];
+  savedMoods?: BookMood[];
+  pace?: BookPaceFilter;
+  savedPace?: BookPaceFilter;
 };
 
 export type UrlLike = {
@@ -921,6 +931,25 @@ export function readUrlViewState(
     view === "saved"
       ? parseOnLoanFlagQuery(url.searchParams.get("on_loan_only"))
       : false;
+  const rawMoodValues =
+    view === "saved"
+      ? typeof url.searchParams.getAll === "function"
+        ? url.searchParams.getAll("mood")
+        : (() => {
+            const single = url.searchParams.get("mood");
+            return single ? [single] : [];
+          })()
+      : [];
+  const moods: BookMood[] =
+    view === "saved"
+      ? normalizeMoods(
+          rawMoodValues.flatMap((entry) => entry.split(",")),
+        )
+      : [];
+  const pace: BookPaceFilter =
+    view === "saved"
+      ? normalizePaceFilter(url.searchParams.get("pace"))
+      : "";
   return {
     view,
     decisionFilter,
@@ -944,6 +973,8 @@ export function readUrlViewState(
     ...(ownedOnly ? { ownedOnly } : {}),
     ...(bookFormat ? { bookFormat } : {}),
     ...(onLoanOnly ? { onLoanOnly } : {}),
+    ...(moods.length > 0 ? { moods } : {}),
+    ...(pace ? { pace } : {}),
   };
 }
 
@@ -972,6 +1003,8 @@ export function buildViewUrl(
     ownedOnly?: boolean;
     bookFormat?: BookFormatFilter;
     onLoanOnly?: boolean;
+    moods?: readonly BookMood[];
+    pace?: BookPaceFilter;
     clearDigestPeriod?: boolean;
   },
 ): URL {
@@ -1062,6 +1095,8 @@ export function buildViewUrl(
   url.searchParams.delete("owned_only");
   url.searchParams.delete("book_format");
   url.searchParams.delete("on_loan_only");
+  url.searchParams.delete("mood");
+  url.searchParams.delete("pace");
   if ((next.view === "discover" && !digestMode) || next.view === "saved") {
     const normalizedSearch = (next.searchQuery ?? "")
       .trim()
@@ -1140,6 +1175,13 @@ export function buildViewUrl(
       }
       if (next.onLoanOnly) {
         url.searchParams.set("on_loan_only", "1");
+      }
+      for (const mood of normalizeMoods(next.moods)) {
+        url.searchParams.append("mood", mood);
+      }
+      const normalizedPace = normalizePaceFilter(next.pace);
+      if (normalizedPace) {
+        url.searchParams.set("pace", normalizedPace);
       }
     }
   }
@@ -1227,6 +1269,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
   ownedOnly?: boolean;
   bookFormat?: BookFormatFilter;
   onLoanOnly?: boolean;
+  moods?: readonly BookMood[];
+  pace?: BookPaceFilter;
   preserveDigestPeriod?: boolean;
 }): URL {
   return buildViewUrl(params.baseUrl, {
@@ -1251,6 +1295,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
     ownedOnly: params.ownedOnly,
     bookFormat: params.bookFormat,
     onLoanOnly: params.onLoanOnly,
+    moods: params.moods,
+    pace: params.pace,
     clearDigestPeriod: !params.preserveDigestPeriod,
   });
 }
@@ -1559,6 +1605,29 @@ export function createUrlNavigationController(
           options.setState({
             savedOnLoanOnly: nextOnLoanOnly,
             onLoanOnly: nextOnLoanOnly,
+          });
+        }
+        const nextMoods = normalizeMoods(nextUrlState.moods);
+        const previousMoods = normalizeMoods(
+          previous.savedMoods ?? previous.moods,
+        );
+        const moodsChanged =
+          previousMoods.length !== nextMoods.length ||
+          previousMoods.some((mood, index) => mood !== nextMoods[index]);
+        if (moodsChanged) {
+          options.setState({
+            savedMoods: nextMoods,
+            moods: nextMoods,
+          });
+        }
+        const nextPace = normalizePaceFilter(nextUrlState.pace);
+        const previousPace = normalizePaceFilter(
+          previous.savedPace ?? previous.pace,
+        );
+        if (previousPace !== nextPace) {
+          options.setState({
+            savedPace: nextPace,
+            pace: nextPace,
           });
         }
       }
@@ -1941,6 +2010,9 @@ export function createUrlNavigationController(
               : "",
           onLoanOnly:
             view === "saved" ? Boolean(current.savedOnLoanOnly) : false,
+          moods: view === "saved" ? normalizeMoods(current.savedMoods) : [],
+          pace:
+            view === "saved" ? normalizePaceFilter(current.savedPace) : "",
           clearDigestPeriod: !keepDigestMode,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {

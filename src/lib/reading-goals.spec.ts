@@ -121,4 +121,61 @@ describe("reading-goals", () => {
       );
     }
   });
+
+  it("supports optional hours_target alone or alongside books/pages targets", () => {
+    const normalized = normalizeReadingGoals({
+      "2026": { books_target: 24, pages_target: null, hours_target: "50" },
+      "2025": { hours_target: 100 },
+      "2024": { hours_target: 0 },
+      "2023": { hours_target: 10_001 },
+      "2022": { hours_target: true },
+    });
+
+    expect(normalized).toEqual({
+      "2026": { books_target: 24, pages_target: null, hours_target: 50 },
+      "2025": { books_target: null, pages_target: null, hours_target: 100 },
+    });
+
+    expect(
+      validateReadingGoalInput({
+        year: "2026",
+        booksTarget: "",
+        pagesTarget: "",
+        hoursTarget: "75",
+      }),
+    ).toEqual({
+      ok: true,
+      year: "2026",
+      books_target: null,
+      pages_target: null,
+      hours_target: 75,
+      clear: false,
+    });
+
+    expect(
+      validateReadingGoalInput({
+        year: "2026",
+        booksTarget: "12",
+        pagesTarget: "3000",
+        hoursTarget: "40",
+      }),
+    ).toEqual({
+      ok: true,
+      year: "2026",
+      books_target: 12,
+      pages_target: 3000,
+      hours_target: 40,
+      clear: false,
+    });
+
+    for (const badHours of ["0", "-5", "10001", "12.5", "hrs"]) {
+      const result = validateReadingGoalInput({
+        year: "2026",
+        booksTarget: "",
+        pagesTarget: "",
+        hoursTarget: badHours,
+      });
+      expect(result.ok, `Expected invalid for hoursTarget=${badHours}`).toBe(false);
+    }
+  });
 });

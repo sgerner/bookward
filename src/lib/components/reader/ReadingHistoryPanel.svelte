@@ -242,11 +242,19 @@
     type ReadingHistoryYearFilter,
   } from "#lib/reading-history-taste-summary.js";
   import {
+    formatAudioDuration,
+    formatListeningHours,
+    normalizeAudioMinutes,
+    parseAudioDurationInput,
+  } from "#lib/audio-duration.js";
+  import {
     isValidReadingGoalYear,
     normalizeReadingGoals,
     READING_GOAL_MAX_BOOKS,
+    READING_GOAL_MAX_HOURS,
     READING_GOAL_MAX_PAGES,
     READING_GOAL_MIN_BOOKS,
+    READING_GOAL_MIN_HOURS,
     READING_GOAL_MIN_PAGES,
     validateReadingGoalInput,
     type ReadingGoalsMap,
@@ -261,13 +269,27 @@
   import ExternalLookupControl from "./ExternalLookupControl.svelte";
   import BookLoanControls from "./BookLoanControls.svelte";
   import BookShelfAcquisitionControls from "./BookShelfAcquisitionControls.svelte";
+  import BookMoodPaceControls from "./BookMoodPaceControls.svelte";
+  import {
+    MOOD_OPTIONS,
+    PACE_OPTIONS,
+    matchesMoodsAndPaceFilter,
+    normalizeMoods,
+    normalizePace,
+    type BookMood,
+    type BookMoodPaceMetadata,
+    type BookPace,
+    type BookPaceFilter,
+  } from "#lib/mood-pace.js";
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
+    MAX_RECOMMENDED_BY_LENGTH,
     collectDistinctMetadataValues,
     matchesMetadataFilter,
     normalizeAcquiredAt,
     normalizeAcquisitionSource,
     normalizePurchasePrice,
+    normalizeRecommendedBy,
     normalizeShelfLocation,
     type ShelfAcquisitionMetadata,
   } from "#lib/shelf-acquisition.js";
@@ -634,7 +656,10 @@
   let readingHistoryFormatFilter = $state<BookFormatFilter>("");
   let readingHistoryShelfFilter = $state("");
   let readingHistoryAcquisitionSourceFilter = $state("");
+  let readingHistoryRecommendedByFilter = $state("");
   let readingHistoryOnLoanOnly = $state(false);
+  let readingHistoryPaceFilter = $state<BookPaceFilter>("");
+  let readingHistoryMoodFilters = $state<BookMood[]>([]);
   let pendingReadMetadataIds = $state<Set<number>>(new Set());
   let readMetadataErrors = $state<Record<number, string>>({});
   let pendingReadLoanIds = $state<Set<number>>(new Set());
@@ -715,6 +740,13 @@
   let quotesImportRequestSeq = 0;
   let quotesImportAbortController: AbortController | null = null;
   let quotesImportInputEl = $state<HTMLInputElement | null>(null);
+
+  let resurfacedQuote = $state<BookQuoteSearchResult | null>(null);
+  let resurfacedQuoteTotal = $state(0);
+  let resurfacedQuoteState = $state<"idle" | "loading" | "ready" | "error">("idle");
+  let resurfacedQuoteError = $state("");
+  let resurfacedQuoteRequestSeq = 0;
+  let resurfacedQuoteAbortController: AbortController | null = null;
 
   function getItemQuotes(item: ReadingHistoryItem): BookQuote[] {
     return Array.isArray(item.quotes) ? item.quotes : [];
@@ -966,6 +998,7 @@
         await closeNewQuoteForm(item.id, true);
         if (quotesSearchOpen) {
           void runQuotesSearch(quotesSearchQuery);
+          void loadResurfacedQuote({ markSurfaced: false });
         }
       }
       announceActionSuccess(`Saved quote for ${item.title}.`);
@@ -1081,6 +1114,7 @@
         await closeEditQuoteForm(item.id, draft.id);
         if (quotesSearchOpen) {
           void runQuotesSearch(quotesSearchQuery);
+          void loadResurfacedQuote({ markSurfaced: false });
         }
       }
       announceActionSuccess(`Updated quote for ${item.title}.`);
@@ -1163,6 +1197,7 @@
         }
         if (quotesSearchOpen) {
           void runQuotesSearch(quotesSearchQuery);
+          void loadResurfacedQuote({ markSurfaced: false });
         }
       }
       announceActionSuccess(`Removed quote from ${item.title}.`);
@@ -1239,11 +1274,93 @@
     }
   }
 
+  async function loadResurfacedQuote(options?: {
+    excludeId?: number | null;
+    markSurfaced?: boolean;
+  }) {
+    const seq = ++resurfacedQuoteRequestSeq;
+    resurfacedQuoteAbortController?.abort();
+    const controller = new AbortController();
+    resurfacedQuoteAbortController = controller;
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      seq !== resurfacedQuoteRequestSeq ||
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    resurfacedQuoteState = "loading";
+    resurfacedQuoteError = "";
+
+    const excludeId =
+      options?.excludeId && options.excludeId > 0 ? options.excludeId : null;
+    const isAdvance = Boolean(options?.markSurfaced);
+
+    try {
+      let response: Response;
+      if (isAdvance) {
+        response = await fetch("/api/quotes/resurface", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify(
+            excludeId !== null ? { exclude_id: excludeId } : {},
+          ),
+          signal: controller.signal,
+        });
+      } else {
+        const params = new URLSearchParams();
+        if (excludeId !== null) {
+          params.set("exclude_id", String(excludeId));
+        }
+        const qs = params.toString();
+        const url = qs ? `/api/quotes/resurface?${qs}` : "/api/quotes/resurface";
+        response = await fetch(url, {
+          headers: { ...profileHeaders },
+          signal: controller.signal,
+        });
+      }
+      const payload = (await response.json().catch(() => ({}))) as {
+        quote?: BookQuoteSearchResult | null;
+        total?: number;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Could not load a saved quote."),
+        );
+      }
+      if (isStale()) return;
+      resurfacedQuote =
+        payload.quote && typeof payload.quote === "object" ? payload.quote : null;
+      resurfacedQuoteTotal =
+        typeof payload.total === "number"
+          ? payload.total
+          : resurfacedQuote
+            ? 1
+            : 0;
+      resurfacedQuoteState = "ready";
+    } catch (error) {
+      if (controller.signal.aborted || isStale()) return;
+      resurfacedQuoteError = clientFetchErrorMessage(
+        error,
+        "Could not load a saved quote.",
+      );
+      resurfacedQuoteState = "error";
+    }
+  }
+
   async function toggleQuotesSearchPanel() {
     quotesSearchOpen = !quotesSearchOpen;
     if (quotesSearchOpen) {
       if (quotesSearchState === "idle") {
         void runQuotesSearch(quotesSearchQuery);
+      }
+      if (resurfacedQuoteState === "idle") {
+        void loadResurfacedQuote({ markSurfaced: false });
       }
       await tick();
       if (typeof document !== "undefined") {
@@ -1251,6 +1368,7 @@
       }
     } else {
       quotesSearchAbortController?.abort();
+      resurfacedQuoteAbortController?.abort();
       await tick();
       if (typeof document !== "undefined") {
         (
@@ -1523,6 +1641,9 @@
       readingHistoryFormatFilter = "";
       readingHistoryShelfFilter = "";
       readingHistoryAcquisitionSourceFilter = "";
+      readingHistoryRecommendedByFilter = "";
+      readingHistoryPaceFilter = "";
+      readingHistoryMoodFilters = [];
     }
     ensureReadHistoryItemVisible(readId);
     await tick();
@@ -2401,10 +2522,14 @@
       book_format?: BookFormat | null;
       narrator?: string | null;
       translator?: string | null;
+      audio_minutes?: number | null;
+      recommended_by?: string | null;
       shelf_location?: string | null;
       acquisition_source?: string | null;
       acquired_at?: string | null;
       purchase_price?: string | null;
+      moods?: BookMood[];
+      pace?: BookPace | null;
     },
   ): Promise<boolean> {
     if (pendingReadMetadataIds.has(item.id)) return false;
@@ -2436,10 +2561,14 @@
           book_format?: BookFormat | null;
           narrator?: string | null;
           translator?: string | null;
+          audio_minutes?: number | null;
+          recommended_by?: string | null;
           shelf_location?: string | null;
           acquisition_source?: string | null;
           acquired_at?: string | null;
           purchase_price?: string | null;
+          moods?: BookMood[];
+          pace?: BookPace | null;
         };
         message?: string;
         detail?: string;
@@ -2477,6 +2606,18 @@
           : patch.translator !== undefined
             ? normalizeContributorCredit(patch.translator)
             : normalizeContributorCredit(item.translator);
+      const persistedAudioMinutes =
+        payload.item && "audio_minutes" in payload.item
+          ? normalizeAudioMinutes(payload.item.audio_minutes)
+          : patch.audio_minutes !== undefined
+            ? normalizeAudioMinutes(patch.audio_minutes)
+            : normalizeAudioMinutes(item.audio_minutes);
+      const persistedRecommendedBy =
+        payload.item && "recommended_by" in payload.item
+          ? normalizeRecommendedBy(payload.item.recommended_by)
+          : patch.recommended_by !== undefined
+            ? normalizeRecommendedBy(patch.recommended_by)
+            : normalizeRecommendedBy(item.recommended_by);
       const persistedShelfLocation =
         payload.item && "shelf_location" in payload.item
           ? normalizeShelfLocation(payload.item.shelf_location)
@@ -2501,15 +2642,31 @@
           : patch.purchase_price !== undefined
             ? patch.purchase_price
             : normalizePurchasePrice(item.purchase_price);
+      const persistedMoods =
+        payload.item && "moods" in payload.item
+          ? normalizeMoods(payload.item.moods)
+          : patch.moods !== undefined
+            ? normalizeMoods(patch.moods)
+            : normalizeMoods(item.moods);
+      const persistedPace =
+        payload.item && "pace" in payload.item
+          ? normalizePace(payload.item.pace)
+          : patch.pace !== undefined
+            ? normalizePace(patch.pace)
+            : normalizePace(item.pace);
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         owned: persistedOwned,
         book_format: persistedFormat,
         narrator: persistedNarrator,
         translator: persistedTranslator,
+        audio_minutes: persistedAudioMinutes,
+        recommended_by: persistedRecommendedBy,
         shelf_location: persistedShelfLocation,
         acquisition_source: persistedAcquisitionSource,
         acquired_at: persistedAcquiredAt,
         purchase_price: persistedPurchasePrice,
+        moods: persistedMoods,
+        pace: persistedPace,
       });
       if (patch.owned !== undefined) {
         announceActionSuccess(
@@ -2548,6 +2705,24 @@
           persistedTranslator
             ? `Updated translator for ${item.title}.`
             : `Cleared translator for ${item.title}.`,
+        );
+      } else if (patch.audio_minutes !== undefined) {
+        announceActionSuccess(
+          persistedAudioMinutes !== null
+            ? `Updated audio duration for ${item.title} to ${formatAudioDuration(persistedAudioMinutes)}.`
+            : `Cleared audio duration for ${item.title}.`,
+        );
+      } else if (patch.recommended_by !== undefined) {
+        announceActionSuccess(
+          persistedRecommendedBy
+            ? `Updated recommender for ${item.title}.`
+            : `Cleared recommender for ${item.title}.`,
+        );
+      } else if (patch.moods !== undefined || patch.pace !== undefined) {
+        announceActionSuccess(
+          persistedMoods.length > 0 || persistedPace !== null
+            ? "Saved mood and pace tags for " + item.title + "."
+            : "Cleared mood and pace tags for " + item.title + ".",
         );
       }
       return true;
@@ -3189,6 +3364,7 @@
   let goalFormOpen = $state(false);
   let goalBooksDraft = $state("");
   let goalPagesDraft = $state("");
+  let goalHoursDraft = $state("");
   let goalFormError = $state("");
   let goalToggleButtonEl = $state<HTMLButtonElement | null>(null);
   let goalBooksInputEl = $state<HTMLInputElement | null>(null);
@@ -3202,6 +3378,10 @@
     goalPagesDraft =
       activeYearGoal?.pages_target != null
         ? String(activeYearGoal.pages_target)
+        : "";
+    goalHoursDraft =
+      activeYearGoal?.hours_target != null
+        ? String(activeYearGoal.hours_target)
         : "";
     goalFormError = "";
   }
@@ -3250,6 +3430,7 @@
       year: activeGoalYear,
       booksTarget: goalBooksDraft,
       pagesTarget: goalPagesDraft,
+      hoursTarget: goalHoursDraft,
       clear: isClear,
     });
     if (!check.ok) {
@@ -3271,6 +3452,7 @@
         if (isClear) {
           goalBooksDraft = "";
           goalPagesDraft = "";
+          goalHoursDraft = "";
         }
         void tick().then(() => goalToggleButtonEl?.focus());
       } else if (result.result.type === "failure") {
@@ -3390,6 +3572,11 @@
       synchronizedReadingHistory.map((item) => item.acquisition_source),
     ),
   );
+  const readingHistoryRecommenders = $derived(
+    collectDistinctMetadataValues(
+      synchronizedReadingHistory.map((item) => item.recommended_by),
+    ),
+  );
 
   const matchingReadingHistory = $derived.by(() => {
     return synchronizedReadingHistory.filter((item) => {
@@ -3415,7 +3602,16 @@
           item.acquisition_source,
           readingHistoryAcquisitionSourceFilter,
         ) &&
+        matchesMetadataFilter(
+          item.recommended_by,
+          readingHistoryRecommendedByFilter,
+        ) &&
         (!readingHistoryOnLoanOnly || Boolean(item.active_loan)) &&
+        matchesMoodsAndPaceFilter(
+          item,
+          readingHistoryMoodFilters,
+          readingHistoryPaceFilter,
+        ) &&
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter) &&
         (activeReadingHistoryTagFilter === "all" ||
@@ -3905,7 +4101,10 @@
           Boolean(readingHistoryFormatFilter) ||
           Boolean(readingHistoryShelfFilter.trim()) ||
           Boolean(readingHistoryAcquisitionSourceFilter.trim()) ||
+          Boolean(readingHistoryRecommendedByFilter.trim()) ||
           readingHistoryOnLoanOnly ||
+          Boolean(readingHistoryPaceFilter) ||
+          readingHistoryMoodFilters.length > 0 ||
           activeReadingHistorySourceFilter !== "all" ||
           activeReadingHistoryTagFilter !== "all",
       ),
@@ -4499,7 +4698,10 @@
       readingHistoryFormatFilter = "";
       readingHistoryShelfFilter = "";
       readingHistoryAcquisitionSourceFilter = "";
+      readingHistoryRecommendedByFilter = "";
       readingHistoryOnLoanOnly = false;
+      readingHistoryPaceFilter = "";
+      readingHistoryMoodFilters = [];
       pendingReadMetadataIds = new Set();
       readMetadataErrors = {};
       openBookQuotesIds = new Set();
@@ -4527,6 +4729,13 @@
       quotesImportError = "";
       quotesImportPreview = null;
       quotesImportResult = null;
+
+      resurfacedQuoteAbortController?.abort();
+      resurfacedQuoteAbortController = null;
+      resurfacedQuote = null;
+      resurfacedQuoteTotal = 0;
+      resurfacedQuoteState = "idle";
+      resurfacedQuoteError = "";
       pendingReadLoanIds = new Set();
       readLoanErrors = {};
       expandedReadingDetails = [];
@@ -4679,8 +4888,12 @@
           >
             <div class="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
               {#if goalProgress.hasGoal}
+                {@const activeGoalCount =
+                  (goalProgress.booksTarget !== null ? 1 : 0) +
+                  (goalProgress.pagesTarget !== null ? 1 : 0) +
+                  (goalProgress.hoursTarget !== null ? 1 : 0)}
                 <div
-                  class={`grid min-w-0 flex-1 grid-cols-1 gap-4 ${goalProgress.booksTarget !== null && goalProgress.pagesTarget !== null ? "md:grid-cols-2" : ""}`}
+                  class={`grid min-w-0 flex-1 grid-cols-1 gap-4 ${activeGoalCount >= 3 ? "md:grid-cols-3" : activeGoalCount === 2 ? "md:grid-cols-2" : ""}`}
                 >
                   {#if goalProgress.booksTarget !== null && goalProgress.booksPercent !== null}
                     <div class="min-w-0 space-y-1.5" data-reading-goal-books>
@@ -4738,6 +4951,36 @@
                         <div
                           class="h-full rounded-full bg-primary-500 transition-[width] motion-reduce:transition-none"
                           style={`width: ${goalProgress.pagesPercent.toFixed(1)}%`}
+                        ></div>
+                      </div>
+                    </div>
+                  {/if}
+                  {#if goalProgress.hoursTarget !== null && goalProgress.hoursPercent !== null}
+                    <div class="min-w-0 space-y-1.5" data-reading-goal-hours>
+                      <div class="flex flex-wrap items-baseline justify-between gap-2">
+                        <span class="text-xs font-medium text-surface-950-50">
+                          {readingHistoryYearFilter === activeGoalYear
+                            ? "Listening hours"
+                            : `${activeGoalYear} listening hours`}
+                        </span>
+                        <span
+                          class="text-reflow text-xs text-surface-700-300 tabular-nums"
+                          data-reading-goal-hours-label
+                        >
+                          {formatListeningHours(goalProgress.listeningMinutes)} / {goalProgress.hoursTarget.toLocaleString("en-US")} hrs{#if goalProgress.booksWithAudioMinutes > 0}{" "}({goalProgress.booksWithAudioMinutes} {goalProgress.booksWithAudioMinutes === 1 ? "audiobook" : "audiobooks"}){/if}
+                        </span>
+                      </div>
+                      <div
+                        role="progressbar"
+                        aria-label={`${activeGoalYear} listening hours reading goal`}
+                        aria-valuenow={Math.round(goalProgress.listeningHours * 10) / 10}
+                        aria-valuemin={0}
+                        aria-valuemax={goalProgress.hoursTarget}
+                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                      >
+                        <div
+                          class="h-full rounded-full bg-primary-500 transition-[width] motion-reduce:transition-none"
+                          style={`width: ${goalProgress.hoursPercent.toFixed(1)}%`}
                         ></div>
                       </div>
                     </div>
@@ -4812,6 +5055,33 @@
                         class="input focus-ring min-h-10 w-28 bg-surface-50-950 px-2.5 text-sm tabular-nums"
                       />
                     </div>
+                    <div class="flex flex-col gap-1">
+                      <label
+                        for="reading-goal-hours-input"
+                        class="text-xs font-medium text-surface-700-300"
+                      >
+                        Listening hours
+                      </label>
+                      <input
+                        id="reading-goal-hours-input"
+                        name="hours_target"
+                        type="number"
+                        inputmode="numeric"
+                        min={READING_GOAL_MIN_HOURS}
+                        max={READING_GOAL_MAX_HOURS}
+                        step={1}
+                        placeholder="e.g. 100"
+                        aria-invalid={goalFormError ? "true" : undefined}
+                        data-reading-goal-hours-input
+                        bind:value={goalHoursDraft}
+                        onfocus={() => onRefreshToday?.()}
+                        onkeydown={handleGoalFormKeydown}
+                        oninput={() => {
+                          if (goalFormError) goalFormError = "";
+                        }}
+                        class="input focus-ring min-h-10 w-24 bg-surface-50-950 px-2.5 text-sm tabular-nums"
+                      />
+                    </div>
                     <button
                       type="submit"
                       data-reading-goal-save
@@ -4866,7 +5136,7 @@
         {#if tasteSummaryOpen}
           <div
             id="reading-history-taste-summary-body"
-            class="mt-4 grid grid-cols-1 gap-5 border-t border-surface-300-700/40 pt-4 md:grid-cols-2 xl:grid-cols-5"
+            class="mt-4 grid grid-cols-1 gap-5 border-t border-surface-300-700/40 pt-4 md:grid-cols-2 xl:grid-cols-3"
           >
             <div class="min-w-0" role="group" aria-labelledby="taste-rating-distribution-label">
               <p id="taste-rating-distribution-label" class="mb-2 flex min-h-10 items-center text-sm font-semibold text-surface-950-50">
@@ -5063,6 +5333,52 @@
                 </div>
               {:else}
                 <p class="text-xs text-surface-700-300">No author data yet.</p>
+              {/if}
+            </div>
+            <div class="min-w-0" role="group" aria-labelledby="taste-top-recommenders-label" data-taste-top-recommenders>
+              <p id="taste-top-recommenders-label" class="mb-2 flex min-h-10 items-center text-sm font-semibold text-surface-950-50">
+                Top recommenders
+              </p>
+              {#if tasteSummary.topRecommenders.length > 0}
+                <div class="space-y-1">
+                  {#each tasteSummary.topRecommenders as recommender (recommender.key)}
+                    {@const active =
+                      readingHistoryRecommendedByFilter.trim().toLowerCase() ===
+                      recommender.key}
+                    <button
+                      type="button"
+                      aria-pressed={active}
+                      data-taste-recommender={recommender.key}
+                      class={`flex min-h-10 w-full flex-col justify-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                      onclick={() => {
+                        readingHistoryRecommendedByFilter = active
+                          ? ""
+                          : recommender.name;
+                        immediate = false;
+                      }}
+                    >
+                      <span class="flex w-full items-center justify-between gap-2 tabular-nums">
+                        <span class="min-w-0 truncate">{recommender.name}</span>
+                        <span class="shrink-0 text-surface-700-300">
+                          {recommender.meanRating !== null && recommender.hitRate !== null
+                            ? `${recommender.bookCount} · ${recommender.meanRating.toFixed(1)}★ · ${Math.round(recommender.hitRate * 100)}% hits`
+                            : `${recommender.bookCount} · Unrated`}
+                        </span>
+                      </span>
+                      <span
+                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                        aria-hidden="true"
+                      >
+                        <span
+                          class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-primary-500/75"}`}
+                          style={`width: ${recommender.percentage.toFixed(1)}%`}
+                        ></span>
+                      </span>
+                    </button>
+                  {/each}
+                </div>
+              {:else}
+                <p class="text-xs text-surface-700-300">No recommenders recorded yet.</p>
               {/if}
             </div>
             <div class="min-w-0" role="group" aria-labelledby="taste-books-by-year-label">
@@ -5539,6 +5855,20 @@
             : "preset-tonal-surface"
         }`}
       />
+      <input
+        type="search"
+        data-reading-history-recommended-by-filter
+        list="reading-history-recommenders"
+        aria-label="Filter read books by recommender"
+        placeholder="Recommended by…"
+        bind:value={readingHistoryRecommendedByFilter}
+        oninput={() => (immediate = false)}
+        class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+          readingHistoryRecommendedByFilter.trim()
+            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+            : "preset-tonal-surface"
+        }`}
+      />
       <datalist id="reading-history-shelf-locations">
         {#each readingHistoryShelfLocations as location (location)}
           <option value={location}></option>
@@ -5549,7 +5879,12 @@
           <option value={source}></option>
         {/each}
       </datalist>
-      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim()}
+      <datalist id="reading-history-recommenders">
+        {#each readingHistoryRecommenders as recommender (recommender)}
+          <option value={recommender}></option>
+        {/each}
+      </datalist>
+      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0}
         <button
           type="button"
           data-clear-reading-history-owned-format
@@ -5559,13 +5894,74 @@
             readingHistoryFormatFilter = "";
             readingHistoryShelfFilter = "";
             readingHistoryAcquisitionSourceFilter = "";
+            readingHistoryRecommendedByFilter = "";
             readingHistoryOnLoanOnly = false;
+            readingHistoryPaceFilter = "";
+            readingHistoryMoodFilters = [];
             immediate = false;
           }}
         >
           Clear library filters
         </button>
       {/if}
+      <div class="flex w-full flex-wrap items-center gap-2 pt-1">
+        <div
+          role="group"
+          aria-label="Filter read books by pace"
+          data-reading-history-pace-filters
+          class="flex flex-wrap items-center gap-1.5"
+        >
+          <span class="text-xs font-medium text-surface-700-300">Pace:</span>
+          {#each PACE_OPTIONS as opt (opt.value)}
+            <button
+              type="button"
+              data-reading-history-pace-pill={opt.value}
+              aria-pressed={readingHistoryPaceFilter === opt.value}
+              class={`btn btn-xs btn-reflow min-h-9 border ${
+                readingHistoryPaceFilter === opt.value
+                  ? "border-primary-500/70 preset-filled-primary-500"
+                  : "border-surface-400-600/40 preset-tonal-surface"
+              }`}
+              onclick={() => {
+                readingHistoryPaceFilter =
+                  readingHistoryPaceFilter === opt.value ? "" : opt.value;
+                immediate = false;
+              }}
+            >
+              {opt.label}
+            </button>
+          {/each}
+        </div>
+        <div
+          role="group"
+          aria-label="Filter read books by mood"
+          data-reading-history-mood-filters
+          class="flex flex-wrap items-center gap-1.5"
+        >
+          <span class="text-xs font-medium text-surface-700-300">Moods:</span>
+          {#each MOOD_OPTIONS as opt (opt.value)}
+            {@const active = readingHistoryMoodFilters.includes(opt.value)}
+            <button
+              type="button"
+              data-reading-history-mood-pill={opt.value}
+              aria-pressed={active}
+              class={`btn btn-xs btn-reflow min-h-9 border ${
+                active
+                  ? "border-primary-500/70 preset-filled-primary-500"
+                  : "border-surface-400-600/40 preset-tonal-surface"
+              }`}
+              onclick={() => {
+                readingHistoryMoodFilters = active
+                  ? readingHistoryMoodFilters.filter((entry) => entry !== opt.value)
+                  : normalizeMoods([...readingHistoryMoodFilters, opt.value]);
+                immediate = false;
+              }}
+            >
+              {opt.label}
+            </button>
+          {/each}
+        </div>
+      </div>
     </div>
     {#if quotesSearchOpen}
       <section
@@ -5574,6 +5970,85 @@
         aria-label="Search saved quotes across your library"
         class="card mb-5 min-w-0 preset-tonal-surface p-4"
       >
+        {#if resurfacedQuote && resurfacedQuoteTotal > 0}
+          {@const rediscoverLocBadge = formatQuoteLocationBadge(
+            resurfacedQuote.location_type,
+            resurfacedQuote.location_value,
+          )}
+          <article
+            data-rediscover-quote-card={resurfacedQuote.id}
+            aria-labelledby="rediscover-quote-heading"
+            class="mb-4 rounded-xl border border-primary-500/30 bg-surface-50-950/80 p-3.5"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3
+                id="rediscover-quote-heading"
+                class="text-xs font-semibold uppercase tracking-wide text-primary-700-300"
+              >
+                Rediscover a quote
+              </h3>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  data-rediscover-quote-open={resurfacedQuote.read_id}
+                  class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                  onclick={() => {
+                    if (resurfacedQuote) {
+                      void jumpToQuoteBook(resurfacedQuote.read_id);
+                    }
+                  }}
+                >
+                  Open in book
+                </button>
+                <button
+                  type="button"
+                  data-rediscover-quote-next
+                  disabled={resurfacedQuoteTotal <= 1 || resurfacedQuoteState === "loading"}
+                  aria-busy={resurfacedQuoteState === "loading"}
+                  class="btn btn-xs btn-reflow min-h-8 preset-tonal-primary"
+                  onclick={() => {
+                    if (resurfacedQuote && resurfacedQuoteTotal > 1) {
+                      void loadResurfacedQuote({
+                        excludeId: resurfacedQuote.id,
+                        markSurfaced: true,
+                      });
+                    }
+                  }}
+                >
+                  <RefreshCw
+                    size={12}
+                    aria-hidden="true"
+                    class={resurfacedQuoteState === "loading" ? "animate-spin" : ""}
+                  />
+                  Show another
+                </button>
+              </div>
+            </div>
+            <blockquote class="text-reflow mt-2 border-l-2 border-primary-500/60 pl-2.5 text-sm leading-5 text-surface-950-50">
+              “{resurfacedQuote.quote_text}”
+            </blockquote>
+            {#if resurfacedQuote.note}
+              <p class="text-reflow mt-1.5 text-xs leading-4 text-surface-700-300">
+                {resurfacedQuote.note}
+              </p>
+            {/if}
+            <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400">
+              <span class="font-semibold text-surface-900-100">{resurfacedQuote.book_title}</span>
+              {#if resurfacedQuote.book_author}
+                <span aria-hidden="true">·</span>
+                <span>{resurfacedQuote.book_author}</span>
+              {/if}
+              {#if rediscoverLocBadge}
+                <span class="badge badge-sm rounded-full preset-tonal-secondary tabular-nums">
+                  {rediscoverLocBadge}
+                </span>
+              {/if}
+            </div>
+            {#if resurfacedQuoteState === "error" && resurfacedQuoteError}
+              <InlineAlert size="sm" message={resurfacedQuoteError} class="mt-2" />
+            {/if}
+          </article>
+        {/if}
         <form
           class="flex flex-wrap items-center gap-2"
           onsubmit={(event) => {
@@ -6455,8 +6930,20 @@
                 onSave={(input: ShelfAcquisitionMetadata) =>
                   persistReadOwnedAndFormat(item, input)}
               />
+              <BookMoodPaceControls
+                itemId={item.id}
+                scope="history"
+                bookTitle={item.title}
+                moods={item.moods ?? []}
+                pace={item.pace ?? null}
+                pending={readMetaPending}
+                onSave={(input: BookMoodPaceMetadata) =>
+                  persistReadOwnedAndFormat(item, input)}
+              />
             </div>
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div
+              class={`grid grid-cols-1 gap-2 ${readFormat === "audiobook" || item.audio_minutes != null ? "sm:grid-cols-4" : "sm:grid-cols-3"}`}
+            >
               <input
                 type="text"
                 data-read-narrator-input={item.id}
@@ -6494,6 +6981,72 @@
                   );
                   if (nextVal === normalizeContributorCredit(item.translator)) return;
                   void persistReadOwnedAndFormat(item, { translator: nextVal });
+                }}
+                onkeydown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    (event.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+                class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+              />
+              {#if readFormat === "audiobook" || item.audio_minutes != null}
+                <input
+                  type="text"
+                  data-read-audio-minutes-input={item.id}
+                  aria-label={`Audio duration for ${item.title}`}
+                  placeholder="Duration (e.g. 12h 30m)…"
+                  maxlength={32}
+                  disabled={readMetaPending}
+                  value={formatAudioDuration(item.audio_minutes)}
+                  onchange={(event) => {
+                    const inputEl = event.currentTarget as HTMLInputElement;
+                    const parsed = parseAudioDurationInput(inputEl.value);
+                    if (!parsed.ok) {
+                      readMetadataErrors = {
+                        ...readMetadataErrors,
+                        [item.id]: parsed.message,
+                      };
+                      return;
+                    }
+                    if (item.id in readMetadataErrors) {
+                      const nextErrors = { ...readMetadataErrors };
+                      delete nextErrors[item.id];
+                      readMetadataErrors = nextErrors;
+                    }
+                    if (parsed.value === normalizeAudioMinutes(item.audio_minutes)) {
+                      inputEl.value = formatAudioDuration(parsed.value);
+                      return;
+                    }
+                    inputEl.value = formatAudioDuration(parsed.value);
+                    void persistReadOwnedAndFormat(item, {
+                      audio_minutes: parsed.value,
+                    });
+                  }}
+                  onkeydown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      (event.currentTarget as HTMLInputElement).blur();
+                    }
+                  }}
+                  class="input focus-ring min-h-9 rounded-lg px-2.5 py-1 text-xs tabular-nums preset-tonal-surface"
+                />
+              {/if}
+              <input
+                type="text"
+                list="reading-history-recommenders"
+                data-read-recommended-by-input={item.id}
+                aria-label={`Recommended by for ${item.title}`}
+                placeholder="Recommended by…"
+                maxlength={MAX_RECOMMENDED_BY_LENGTH}
+                disabled={readMetaPending}
+                value={item.recommended_by ?? ""}
+                onchange={(event) => {
+                  const nextVal = normalizeRecommendedBy(
+                    (event.currentTarget as HTMLInputElement).value,
+                  );
+                  if (nextVal === normalizeRecommendedBy(item.recommended_by)) return;
+                  void persistReadOwnedAndFormat(item, { recommended_by: nextVal });
                 }}
                 onkeydown={(event) => {
                   if (event.key === "Enter") {
@@ -7677,8 +8230,8 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, format, shelf, acquisition, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, format, shelf, acquisition, recommender, mood, pace, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
         {#if hasActiveTasteFilters}
           <button
             type="button"

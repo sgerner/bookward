@@ -70,6 +70,11 @@
   import ToggleButtonGroup from "#lib/components/ToggleButtonGroup.svelte";
   import type { ApiTokenCopyStatus } from "#lib/api-token-clipboard.js";
   import {
+    formatAudioDuration,
+    normalizeAudioMinutes,
+    parseAudioDurationInput,
+  } from "#lib/audio-duration.js";
+  import {
     BOOK_FORMAT_OPTIONS,
     normalizeBookFormat,
     normalizeBookFormatFilter,
@@ -87,12 +92,27 @@
   } from "#lib/book-loans.js";
   import BookLoanControls from "#lib/components/reader/BookLoanControls.svelte";
   import BookShelfAcquisitionControls from "#lib/components/reader/BookShelfAcquisitionControls.svelte";
+  import BookMoodPaceControls from "#lib/components/reader/BookMoodPaceControls.svelte";
   import {
+    MOOD_OPTIONS,
+    PACE_OPTIONS,
+    matchesMoodsAndPaceFilter,
+    normalizeMoods,
+    normalizePace,
+    normalizePaceFilter,
+    type BookMood,
+    type BookMoodPaceMetadata,
+    type BookPace,
+    type BookPaceFilter,
+  } from "#lib/mood-pace.js";
+  import {
+    MAX_RECOMMENDED_BY_LENGTH,
     collectDistinctMetadataValues,
     matchesMetadataFilter,
     normalizeAcquiredAt,
     normalizeAcquisitionSource,
     normalizePurchasePrice,
+    normalizeRecommendedBy,
     normalizeShelfLocation,
     type ShelfAcquisitionMetadata,
   } from "#lib/shelf-acquisition.js";
@@ -941,8 +961,23 @@
         : false,
     ),
   );
+  let savedMoods = $state<BookMood[]>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizeMoods(initialUrlState.moods ?? initialUrlState.savedMoods)
+        : [],
+    ),
+  );
+  let savedPace = $state<BookPaceFilter>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizePaceFilter(initialUrlState.pace ?? initialUrlState.savedPace)
+        : "",
+    ),
+  );
   let savedShelfLocationFilter = $state("");
   let savedAcquisitionSourceFilter = $state("");
+  let savedRecommendedByFilter = $state("");
   let savedLength = $state<BookLengthBucket>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -1645,9 +1680,13 @@
   let bookFormatOverrides = $state<Record<number, BookFormat | null>>({});
   let bookNarratorOverrides = $state<Record<number, string | null>>({});
   let bookTranslatorOverrides = $state<Record<number, string | null>>({});
+  let bookAudioMinutesOverrides = $state<Record<number, number | null>>({});
+  let bookRecommendedByOverrides = $state<Record<number, string | null>>({});
   let bookShelfAcquisitionOverrides = $state<
     Record<number, Partial<ShelfAcquisitionMetadata>>
   >({});
+  let bookMoodsOverrides = $state<Record<number, BookMood[]>>({});
+  let bookPaceOverrides = $state<Record<number, BookPace | null>>({});
   let bookDnfOverrides = $state<
     Record<number, { dnf_reason: DnfReason | null; affects_taste: boolean | null }>
   >({});
@@ -1963,6 +2002,8 @@
       ownedOnly?: boolean;
       bookFormat?: BookFormatFilter;
       onLoanOnly?: boolean;
+      moods?: readonly BookMood[];
+      pace?: BookPaceFilter;
     },
   ) {
     if (typeof window === "undefined") return;
@@ -2067,6 +2108,18 @@
         : targetView === "saved"
           ? savedOnLoanOnly
           : false;
+    const nextMoods =
+      overrides && "moods" in overrides && overrides.moods !== undefined
+        ? normalizeMoods(overrides.moods)
+        : targetView === "saved"
+          ? savedMoods
+          : [];
+    const nextPace =
+      overrides && "pace" in overrides && overrides.pace !== undefined
+        ? normalizePaceFilter(overrides.pace)
+        : targetView === "saved"
+          ? savedPace
+          : "";
     const currentLocation = new URL(window.location.href);
     const nextUrl = buildViewUrl(currentLocation, {
       view: targetView,
@@ -2091,6 +2144,8 @@
       ownedOnly: targetView === "saved" ? nextOwnedOnly : false,
       bookFormat: targetView === "saved" ? nextBookFormat : "",
       onLoanOnly: targetView === "saved" ? nextOnLoanOnly : false,
+      moods: targetView === "saved" ? nextMoods : [],
+      pace: targetView === "saved" ? nextPace : "",
       clearDigestPeriod: !digestMode,
     });
     if (nextUrl.href !== currentLocation.href) {
@@ -2270,6 +2325,21 @@
   function setSavedOnLoanOnly(value: boolean) {
     savedOnLoanOnly = value;
     syncViewFilterUrl("saved", { onLoanOnly: value });
+  }
+  function setSavedPace(value: BookPaceFilter) {
+    const normalized = normalizePaceFilter(value);
+    savedPace = normalized;
+    syncViewFilterUrl("saved", { pace: normalized });
+  }
+  function toggleSavedPace(pace: BookPace) {
+    setSavedPace(savedPace === pace ? "" : pace);
+  }
+  function toggleSavedMood(mood: BookMood) {
+    const nextMoods = savedMoods.includes(mood)
+      ? savedMoods.filter((entry) => entry !== mood)
+      : normalizeMoods([...savedMoods, mood]);
+    savedMoods = nextMoods;
+    syncViewFilterUrl("saved", { moods: nextMoods });
   }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
@@ -2455,7 +2525,7 @@
       matchesSeriesMode &&
       matchesAuthorFamiliarity &&
       (!query ||
-        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
+        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.recommended_by ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
@@ -2494,10 +2564,22 @@
       book.id in bookTranslatorOverrides
         ? bookTranslatorOverrides[book.id]
         : undefined;
+    const audioMinutesOverride =
+      book.id in bookAudioMinutesOverrides
+        ? bookAudioMinutesOverrides[book.id]
+        : undefined;
+    const recommendedByOverride =
+      book.id in bookRecommendedByOverrides
+        ? bookRecommendedByOverrides[book.id]
+        : undefined;
     const shelfAcquisitionOverride =
       book.id in bookShelfAcquisitionOverrides
         ? bookShelfAcquisitionOverrides[book.id]
         : undefined;
+    const moodsOverride =
+      book.id in bookMoodsOverrides ? bookMoodsOverrides[book.id] : undefined;
+    const paceOverride =
+      book.id in bookPaceOverrides ? bookPaceOverrides[book.id] : undefined;
     const dnfOverride =
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
     const loanOverride =
@@ -2516,7 +2598,11 @@
       formatOverride === undefined &&
       narratorOverride === undefined &&
       translatorOverride === undefined &&
+      audioMinutesOverride === undefined &&
+      recommendedByOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
+      moodsOverride === undefined &&
+      paceOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
       contentWarningsOverride === undefined
@@ -2540,9 +2626,17 @@
             ...(translatorOverride !== undefined
               ? { translator: translatorOverride }
               : {}),
+            ...(audioMinutesOverride !== undefined
+              ? { audio_minutes: audioMinutesOverride }
+              : {}),
+            ...(recommendedByOverride !== undefined
+              ? { recommended_by: recommendedByOverride }
+              : {}),
             ...(shelfAcquisitionOverride !== undefined
               ? shelfAcquisitionOverride
               : {}),
+            ...(moodsOverride !== undefined ? { moods: moodsOverride } : {}),
+            ...(paceOverride !== undefined ? { pace: paceOverride } : {}),
             ...(dnfOverride !== undefined
               ? {
                   dnf_reason: dnfOverride.dnf_reason,
@@ -2578,10 +2672,22 @@
       book.id in bookTranslatorOverrides
         ? bookTranslatorOverrides[book.id]
         : undefined;
+    const audioMinutesOverride =
+      book.id in bookAudioMinutesOverrides
+        ? bookAudioMinutesOverrides[book.id]
+        : undefined;
+    const recommendedByOverride =
+      book.id in bookRecommendedByOverrides
+        ? bookRecommendedByOverrides[book.id]
+        : undefined;
     const shelfAcquisitionOverride =
       book.id in bookShelfAcquisitionOverrides
         ? bookShelfAcquisitionOverrides[book.id]
         : undefined;
+    const moodsOverride =
+      book.id in bookMoodsOverrides ? bookMoodsOverrides[book.id] : undefined;
+    const paceOverride =
+      book.id in bookPaceOverrides ? bookPaceOverrides[book.id] : undefined;
     const dnfOverride =
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
     const loanOverride =
@@ -2600,7 +2706,11 @@
       formatOverride === undefined &&
       narratorOverride === undefined &&
       translatorOverride === undefined &&
+      audioMinutesOverride === undefined &&
+      recommendedByOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
+      moodsOverride === undefined &&
+      paceOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
       contentWarningsOverride === undefined
@@ -2624,9 +2734,17 @@
             ...(translatorOverride !== undefined
               ? { translator: translatorOverride }
               : {}),
+            ...(audioMinutesOverride !== undefined
+              ? { audio_minutes: audioMinutesOverride }
+              : {}),
+            ...(recommendedByOverride !== undefined
+              ? { recommended_by: recommendedByOverride }
+              : {}),
             ...(shelfAcquisitionOverride !== undefined
               ? shelfAcquisitionOverride
               : {}),
+            ...(moodsOverride !== undefined ? { moods: moodsOverride } : {}),
+            ...(paceOverride !== undefined ? { pace: paceOverride } : {}),
             ...(dnfOverride !== undefined
               ? {
                   dnf_reason: dnfOverride.dnf_reason,
@@ -2704,7 +2822,11 @@
     bookFormatOverrides = {};
     bookNarratorOverrides = {};
     bookTranslatorOverrides = {};
+    bookAudioMinutesOverrides = {};
+    bookRecommendedByOverrides = {};
     bookShelfAcquisitionOverrides = {};
+    bookMoodsOverrides = {};
+    bookPaceOverrides = {};
     bookDnfOverrides = {};
     openDnfSelectorBookId = null;
     dnfDraftReason = null;
@@ -4014,6 +4136,11 @@
       savedBooks.map((book) => book.acquisition_source),
     ),
   );
+  const shortlistRecommenders = $derived(
+    collectDistinctMetadataValues(
+      savedBooks.map((book) => book.recommended_by),
+    ),
+  );
   const shortlistBooks = $derived.by(() => {
     if (activeSavedSemanticKey !== "") {
       if (savedSemanticLoadedKey !== activeSavedSemanticKey) {
@@ -4039,6 +4166,10 @@
             book.acquisition_source,
             savedAcquisitionSourceFilter,
           ),
+        )
+        .filter((book) =>
+          matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
+          matchesMoodsAndPaceFilter(book, savedMoods, savedPace),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return reconciled;
@@ -4069,7 +4200,9 @@
           matchesMetadataFilter(
             book.acquisition_source,
             savedAcquisitionSourceFilter,
-          ),
+          ) &&
+          matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
+          matchesMoodsAndPaceFilter(book, savedMoods, savedPace),
       ),
       shortlistSort,
     );
@@ -4085,10 +4218,14 @@
       book_format?: BookFormat | null;
       narrator?: string | null;
       translator?: string | null;
+      audio_minutes?: number | null;
+      recommended_by?: string | null;
       shelf_location?: string | null;
       acquisition_source?: string | null;
       acquired_at?: string | null;
       purchase_price?: string | null;
+      moods?: BookMood[];
+      pace?: BookPace | null;
     },
   ): Promise<boolean> {
     if (pendingBookMetadataIds.has(book.id)) return false;
@@ -4105,8 +4242,16 @@
     const prevNarratorOverride = bookNarratorOverrides[book.id];
     const hadTranslatorOverride = book.id in bookTranslatorOverrides;
     const prevTranslatorOverride = bookTranslatorOverrides[book.id];
+    const hadAudioMinutesOverride = book.id in bookAudioMinutesOverrides;
+    const prevAudioMinutesOverride = bookAudioMinutesOverrides[book.id];
+    const hadRecommendedByOverride = book.id in bookRecommendedByOverrides;
+    const prevRecommendedByOverride = bookRecommendedByOverrides[book.id];
     const hadShelfAcquisitionOverride = book.id in bookShelfAcquisitionOverrides;
     const prevShelfAcquisitionOverride = bookShelfAcquisitionOverrides[book.id];
+    const hadMoodsOverride = book.id in bookMoodsOverrides;
+    const prevMoodsOverride = bookMoodsOverrides[book.id];
+    const hadPaceOverride = book.id in bookPaceOverrides;
+    const prevPaceOverride = bookPaceOverrides[book.id];
     const hasShelfAcquisitionPatch =
       patch.shelf_location !== undefined ||
       patch.acquisition_source !== undefined ||
@@ -4142,6 +4287,18 @@
         [book.id]: patch.translator,
       };
     }
+    if (patch.audio_minutes !== undefined) {
+      bookAudioMinutesOverrides = {
+        ...bookAudioMinutesOverrides,
+        [book.id]: patch.audio_minutes,
+      };
+    }
+    if (patch.recommended_by !== undefined) {
+      bookRecommendedByOverrides = {
+        ...bookRecommendedByOverrides,
+        [book.id]: patch.recommended_by,
+      };
+    }
     if (hasShelfAcquisitionPatch) {
       bookShelfAcquisitionOverrides = {
         ...bookShelfAcquisitionOverrides,
@@ -4162,6 +4319,18 @@
         },
       };
     }
+    if (patch.moods !== undefined) {
+      bookMoodsOverrides = {
+        ...bookMoodsOverrides,
+        [book.id]: normalizeMoods(patch.moods),
+      };
+    }
+    if (patch.pace !== undefined) {
+      bookPaceOverrides = {
+        ...bookPaceOverrides,
+        [book.id]: normalizePace(patch.pace),
+      };
+    }
 
     try {
       const response = await fetch(`/api/recommendations/${book.id}/metadata`, {
@@ -4177,10 +4346,14 @@
         book_format?: BookFormat | null;
         narrator?: string | null;
         translator?: string | null;
+        audio_minutes?: number | null;
+        recommended_by?: string | null;
         shelf_location?: string | null;
         acquisition_source?: string | null;
         acquired_at?: string | null;
         purchase_price?: string | null;
+        moods?: BookMood[];
+        pace?: BookPace | null;
         message?: string;
         detail?: string;
       };
@@ -4217,6 +4390,18 @@
           [book.id]: normalizeContributorCredit(payload.translator),
         };
       }
+      if ("audio_minutes" in payload) {
+        bookAudioMinutesOverrides = {
+          ...bookAudioMinutesOverrides,
+          [book.id]: normalizeAudioMinutes(payload.audio_minutes),
+        };
+      }
+      if ("recommended_by" in payload) {
+        bookRecommendedByOverrides = {
+          ...bookRecommendedByOverrides,
+          [book.id]: normalizeRecommendedBy(payload.recommended_by),
+        };
+      }
       if (
         hasShelfAcquisitionPatch ||
         "shelf_location" in payload ||
@@ -4247,6 +4432,18 @@
           },
         };
       }
+      if ("moods" in payload) {
+        bookMoodsOverrides = {
+          ...bookMoodsOverrides,
+          [book.id]: normalizeMoods(payload.moods),
+        };
+      }
+      if ("pace" in payload) {
+        bookPaceOverrides = {
+          ...bookPaceOverrides,
+          [book.id]: normalizePace(payload.pace),
+        };
+      }
       return true;
     } catch (error) {
       if (isStale()) return false;
@@ -4274,6 +4471,24 @@
         else delete rolledBack[book.id];
         bookTranslatorOverrides = rolledBack;
       }
+      if (patch.audio_minutes !== undefined) {
+        const rolledBack = { ...bookAudioMinutesOverrides };
+        if (hadAudioMinutesOverride) {
+          rolledBack[book.id] = prevAudioMinutesOverride;
+        } else {
+          delete rolledBack[book.id];
+        }
+        bookAudioMinutesOverrides = rolledBack;
+      }
+      if (patch.recommended_by !== undefined) {
+        const rolledBack = { ...bookRecommendedByOverrides };
+        if (hadRecommendedByOverride) {
+          rolledBack[book.id] = prevRecommendedByOverride;
+        } else {
+          delete rolledBack[book.id];
+        }
+        bookRecommendedByOverrides = rolledBack;
+      }
       if (hasShelfAcquisitionPatch) {
         const rolledBack = { ...bookShelfAcquisitionOverrides };
         if (hadShelfAcquisitionOverride) {
@@ -4282,6 +4497,18 @@
           delete rolledBack[book.id];
         }
         bookShelfAcquisitionOverrides = rolledBack;
+      }
+      if (patch.moods !== undefined) {
+        const rolledBack = { ...bookMoodsOverrides };
+        if (hadMoodsOverride) rolledBack[book.id] = prevMoodsOverride;
+        else delete rolledBack[book.id];
+        bookMoodsOverrides = rolledBack;
+      }
+      if (patch.pace !== undefined) {
+        const rolledBack = { ...bookPaceOverrides };
+        if (hadPaceOverride) rolledBack[book.id] = prevPaceOverride;
+        else delete rolledBack[book.id];
+        bookPaceOverrides = rolledBack;
       }
       const message = clientFetchErrorMessage(
         error,
@@ -5106,6 +5333,8 @@
         savedOwnedOnly ||
         savedBookFormat !== "" ||
         savedOnLoanOnly ||
+        savedMoods.length > 0 ||
+        savedPace !== "" ||
         savedLength !== "";
       savedSearch = "";
       savedGenre = "";
@@ -5120,8 +5349,11 @@
       savedOwnedOnly = false;
       savedBookFormat = "";
       savedOnLoanOnly = false;
+      savedMoods = [];
+      savedPace = "";
       savedShelfLocationFilter = "";
       savedAcquisitionSourceFilter = "";
+      savedRecommendedByFilter = "";
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -5137,6 +5369,8 @@
           ownedOnly: false,
           bookFormat: "",
           onLoanOnly: false,
+          moods: [],
+          pace: "",
         });
       }
       return;
@@ -5550,6 +5784,8 @@
       ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
       bookFormat: activeView === "saved" ? savedBookFormat : "",
       onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
+      moods: activeView === "saved" ? savedMoods : [],
+      pace: activeView === "saved" ? savedPace : "",
       preserveDigestPeriod,
     });
     if (
@@ -5964,6 +6200,10 @@
         bookFormat: activeView === "saved" ? savedBookFormat : "",
         savedOnLoanOnly,
         onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
+        savedMoods,
+        moods: activeView === "saved" ? savedMoods : [],
+        savedPace,
+        pace: activeView === "saved" ? savedPace : "",
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -6017,6 +6257,16 @@
         savedOnLoanOnly = Boolean(patch.savedOnLoanOnly);
       } else if (patch.onLoanOnly !== undefined) {
         savedOnLoanOnly = Boolean(patch.onLoanOnly);
+      }
+      if (patch.savedMoods !== undefined) {
+        savedMoods = normalizeMoods(patch.savedMoods);
+      } else if (patch.moods !== undefined) {
+        savedMoods = normalizeMoods(patch.moods);
+      }
+      if (patch.savedPace !== undefined) {
+        savedPace = normalizePaceFilter(patch.savedPace);
+      } else if (patch.pace !== undefined) {
+        savedPace = normalizePaceFilter(patch.pace);
       }
       if (patch.discoverSort !== undefined) {
         discoverSort = normalizeDiscoverSort(patch.discoverSort);
@@ -12916,8 +13166,11 @@
             savedOwnedOnly ||
             savedBookFormat !== "" ||
             savedOnLoanOnly ||
+            savedMoods.length > 0 ||
+            savedPace !== "" ||
             savedShelfLocationFilter.trim() ||
-            savedAcquisitionSourceFilter.trim())) ||
+            savedAcquisitionSourceFilter.trim() ||
+            savedRecommendedByFilter.trim())) ||
         (view === "decisions" &&
           decisionFilter === "dnf" &&
           dnfRevisitLaterOnly) ||
@@ -13972,6 +14225,19 @@
                       : "preset-tonal-surface"
                   }`}
                 />
+                <input
+                  type="search"
+                  data-shortlist-recommended-by-filter
+                  list="shortlist-recommenders"
+                  aria-label="Filter shortlist by recommender"
+                  placeholder="Recommended by…"
+                  bind:value={savedRecommendedByFilter}
+                  class={`input min-h-11 w-40 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
+                    savedRecommendedByFilter.trim()
+                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                      : "preset-tonal-surface"
+                  }`}
+                />
                 <datalist id="shortlist-shelf-locations">
                   {#each shortlistShelfLocations as location (location)}
                     <option value={location}></option>
@@ -13980,6 +14246,11 @@
                 <datalist id="shortlist-acquisition-sources">
                   {#each shortlistAcquisitionSources as source (source)}
                     <option value={source}></option>
+                  {/each}
+                </datalist>
+                <datalist id="shortlist-recommenders">
+                  {#each shortlistRecommenders as recommender (recommender)}
+                    <option value={recommender}></option>
                   {/each}
                 </datalist>
                 <LabeledSelect
@@ -14001,6 +14272,55 @@
                   <option value="shortest">Shortest first</option>
                   <option value="longest">Longest first</option>
                 </LabeledSelect>
+                <div class="flex w-full flex-wrap items-center gap-2 pt-1">
+                  <div
+                    role="group"
+                    aria-label="Filter shortlist by pace"
+                    data-shortlist-pace-filters
+                    class="flex flex-wrap items-center gap-1.5"
+                  >
+                    <span class="text-xs font-medium text-surface-700-300">Pace:</span>
+                    {#each PACE_OPTIONS as opt (opt.value)}
+                      <button
+                        type="button"
+                        data-shortlist-pace-pill={opt.value}
+                        aria-pressed={savedPace === opt.value}
+                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                          savedPace === opt.value
+                            ? "border-primary-500/70 preset-filled-primary-500"
+                            : "border-surface-400-600/40 preset-tonal-surface"
+                        }`}
+                        onclick={() => toggleSavedPace(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    {/each}
+                  </div>
+                  <div
+                    role="group"
+                    aria-label="Filter shortlist by mood"
+                    data-shortlist-mood-filters
+                    class="flex flex-wrap items-center gap-1.5"
+                  >
+                    <span class="text-xs font-medium text-surface-700-300">Moods:</span>
+                    {#each MOOD_OPTIONS as opt (opt.value)}
+                      {@const active = savedMoods.includes(opt.value)}
+                      <button
+                        type="button"
+                        data-shortlist-mood-pill={opt.value}
+                        aria-pressed={active}
+                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                          active
+                            ? "border-primary-500/70 preset-filled-primary-500"
+                            : "border-surface-400-600/40 preset-tonal-surface"
+                        }`}
+                        onclick={() => toggleSavedMood(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    {/each}
+                  </div>
+                </div>
                 <button
                   bind:this={pickOneButtonEl}
                   type="button"
@@ -15308,8 +15628,23 @@
                       onSave={(input: ShelfAcquisitionMetadata) =>
                         updateBookOwnedAndFormat(book, input)}
                     />
+                    <BookMoodPaceControls
+                      itemId={book.id}
+                      scope="shortlist"
+                      bookTitle={book.title}
+                      moods={book.moods ?? []}
+                      pace={book.pace ?? null}
+                      pending={bookMetaPending}
+                      onSave={(input: BookMoodPaceMetadata) =>
+                        updateBookOwnedAndFormat(book, input)}
+                    />
                   </div>
-                  <div class="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2" data-book-contributor-controls={book.id}>
+                  {@const showBookAudioDuration =
+                    bookFormat === "audiobook" || book.audio_minutes != null}
+                  <div
+                    class={`grid grid-cols-1 gap-2 pt-1 ${showBookAudioDuration ? "sm:grid-cols-4" : "sm:grid-cols-3"}`}
+                    data-book-contributor-controls={book.id}
+                  >
                     <input
                       type="text"
                       data-book-narrator-input={book.id}
@@ -15356,6 +15691,72 @@
                       }}
                       class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
                     />
+                    {#if showBookAudioDuration}
+                      <input
+                        type="text"
+                        data-book-audio-minutes-input={book.id}
+                        aria-label={`Audio duration for ${book.title}`}
+                        placeholder="Duration (e.g. 12h 30m)…"
+                        maxlength={32}
+                        disabled={bookMetaPending}
+                        value={formatAudioDuration(book.audio_minutes)}
+                        onchange={(event) => {
+                          const inputEl = event.currentTarget as HTMLInputElement;
+                          const parsed = parseAudioDurationInput(inputEl.value);
+                          if (!parsed.ok) {
+                            bookMetadataErrors = {
+                              ...bookMetadataErrors,
+                              [book.id]: parsed.message,
+                            };
+                            return;
+                          }
+                          if (book.id in bookMetadataErrors) {
+                            const nextErrors = { ...bookMetadataErrors };
+                            delete nextErrors[book.id];
+                            bookMetadataErrors = nextErrors;
+                          }
+                          if (parsed.value === normalizeAudioMinutes(book.audio_minutes)) {
+                            inputEl.value = formatAudioDuration(parsed.value);
+                            return;
+                          }
+                          inputEl.value = formatAudioDuration(parsed.value);
+                          void updateBookOwnedAndFormat(book, {
+                            audio_minutes: parsed.value,
+                          });
+                        }}
+                        onkeydown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            (event.currentTarget as HTMLInputElement).blur();
+                          }
+                        }}
+                        class="input focus-ring min-h-9 rounded-lg px-2.5 py-1 text-xs tabular-nums preset-tonal-surface"
+                      />
+                    {/if}
+                    <input
+                      type="text"
+                      list="shortlist-recommenders"
+                      data-book-recommended-by-input={book.id}
+                      aria-label={`Recommended by for ${book.title}`}
+                      placeholder="Recommended by…"
+                      maxlength={MAX_RECOMMENDED_BY_LENGTH}
+                      disabled={bookMetaPending}
+                      value={book.recommended_by ?? ""}
+                      onchange={(event) => {
+                        const nextVal = normalizeRecommendedBy(
+                          (event.currentTarget as HTMLInputElement).value,
+                        );
+                        if (nextVal === normalizeRecommendedBy(book.recommended_by)) return;
+                        void updateBookOwnedAndFormat(book, { recommended_by: nextVal });
+                      }}
+                      onkeydown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          (event.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                      class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                    />
                   </div>
                   {#if bookMetaError}
                     <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{bookMetaError}</p>
@@ -15392,7 +15793,7 @@
                             {...field}
                             rows="3"
                             maxlength={MAX_CANDIDATE_NOTE_LENGTH}
-                            placeholder="Add a private note (who recommended it, mood, book club)…"
+                            placeholder="Add a private note (mood, book club, why it caught your eye)…"
                             value={noteDraft}
                             readonly={notePending}
                             aria-busy={notePending}

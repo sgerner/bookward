@@ -301,6 +301,7 @@ type DigestSettings = {
   minimum_score: number;
   maximum_books: number;
   only_new: boolean;
+  include_quote_resurface?: boolean;
   filter_preset_id?: string;
   filter_preset_name?: string | null;
   filter_preset_missing?: boolean;
@@ -798,6 +799,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         minimum_score: 70,
         maximum_books: 5,
         only_new: true,
+        include_quote_resurface: false,
         app_url: url.origin,
         discord_webhook_set: false,
         email_to: "",
@@ -5226,6 +5228,7 @@ export const actions: Actions = {
     const rawYear = String(data.get("year") ?? "").trim();
     const rawBooks = String(data.get("books_target") ?? "").trim();
     const rawPages = String(data.get("pages_target") ?? "").trim();
+    const rawHours = String(data.get("hours_target") ?? "").trim();
     const clearValue = String(data.get("clear") ?? "").trim().toLowerCase();
     const clear = clearValue === "1" || clearValue === "true";
 
@@ -5233,6 +5236,7 @@ export const actions: Actions = {
       year: rawYear,
       booksTarget: rawBooks,
       pagesTarget: rawPages,
+      hoursTarget: rawHours,
       clear,
     });
     if (!check.ok) {
@@ -5252,6 +5256,7 @@ export const actions: Actions = {
           year: check.year,
           books_target: check.books_target,
           pages_target: check.pages_target,
+          hours_target: check.hours_target ?? null,
           clear: check.clear,
         }),
       });
@@ -6317,6 +6322,7 @@ export const actions: Actions = {
       minimum_score: minimumScore.data,
       maximum_books: maximumBooks.data,
       only_new: data.get("onlyNew") === "on",
+      include_quote_resurface: data.get("includeQuoteResurface") === "on",
       filter_preset_id: filterPresetId.data,
       app_url: appUrl.data,
       email_to: emailTo,

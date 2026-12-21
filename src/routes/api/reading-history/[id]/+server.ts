@@ -14,6 +14,7 @@ import {
   parseReadAtUpdatePayload,
 } from "#lib/reading-history-dates.js";
 import { parseReadReviewPayload } from "#lib/reading-history-reviews.js";
+import { parseAudioMinutesPayload } from "#lib/audio-duration.js";
 import {
   parseBookFormatPayload,
   type BookFormat,
@@ -22,10 +23,17 @@ import {
   parseAcquiredAtPayload,
   parseAcquisitionSourcePayload,
   parsePurchasePricePayload,
+  parseRecommendedByPayload,
   parseShelfLocationPayload,
 } from "#lib/shelf-acquisition.js";
 import { parseContentWarningsPayload } from "#lib/content-warnings.js";
 import { parseContributorCreditPayload } from "#lib/reading-history-metadata.js";
+import {
+  parseMoodsPayload,
+  parsePacePayload,
+  type BookMood,
+  type BookPace,
+} from "#lib/mood-pace.js";
 import { parsePersonalTagsPayload } from "#lib/personal-tags.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 import type { ReadCompletion } from "#lib/components/reader/types.js";
@@ -47,10 +55,14 @@ type ReadingHistoryRatingResponse = {
   book_format?: BookFormat | null;
   narrator?: string | null;
   translator?: string | null;
+  audio_minutes?: number | null;
   shelf_location?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  recommended_by?: string | null;
+  moods?: BookMood[];
+  pace?: BookPace | null;
   content_warnings?: string | null;
   completions?: ReadCompletion[];
   job_id: string | null;
@@ -119,6 +131,10 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "purchase_price",
   );
+  const hasRecommendedBy = Object.prototype.hasOwnProperty.call(
+    record,
+    "recommended_by",
+  );
   const hasContentWarnings = Object.prototype.hasOwnProperty.call(
     record,
     "content_warnings",
@@ -128,6 +144,12 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "translator",
   );
+  const hasAudioMinutes = Object.prototype.hasOwnProperty.call(
+    record,
+    "audio_minutes",
+  );
+  const hasMoods = Object.prototype.hasOwnProperty.call(record, "moods");
+  const hasPace = Object.prototype.hasOwnProperty.call(record, "pace");
   if (
     !hasRating &&
     !hasReadAt &&
@@ -140,9 +162,13 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasAcquisitionSource &&
     !hasAcquiredAt &&
     !hasPurchasePrice &&
+    !hasRecommendedBy &&
     !hasContentWarnings &&
     !hasNarrator &&
-    !hasTranslator
+    !hasTranslator &&
+    !hasAudioMinutes &&
+    !hasMoods &&
+    !hasPace
   ) {
     return Response.json({ message: RATING_VALIDATION_MESSAGE }, { status: 400 });
   }
@@ -159,9 +185,13 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     acquisition_source?: string | null;
     acquired_at?: string | null;
     purchase_price?: string | null;
+    recommended_by?: string | null;
     content_warnings?: string | null;
     narrator?: string | null;
     translator?: string | null;
+    audio_minutes?: number | null;
+    moods?: BookMood[];
+    pace?: BookPace | null;
     timezone?: string;
   } = {};
   if (hasRating) {
@@ -250,6 +280,18 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     }
     payload.purchase_price = parsedPrice.value;
   }
+  if (hasRecommendedBy) {
+    const parsedRecommendedBy = parseRecommendedByPayload(
+      record.recommended_by,
+    );
+    if (!parsedRecommendedBy.ok) {
+      return Response.json(
+        { message: parsedRecommendedBy.message },
+        { status: 400 },
+      );
+    }
+    payload.recommended_by = parsedRecommendedBy.value;
+  }
   if (hasContentWarnings) {
     const parsedWarnings = parseContentWarningsPayload(record.content_warnings);
     if (!parsedWarnings.ok) {
@@ -279,6 +321,30 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       );
     }
     payload.translator = parsedTranslator.value;
+  }
+  if (hasAudioMinutes) {
+    const parsedAudioMinutes = parseAudioMinutesPayload(record.audio_minutes);
+    if (!parsedAudioMinutes.ok) {
+      return Response.json(
+        { message: parsedAudioMinutes.message },
+        { status: 400 },
+      );
+    }
+    payload.audio_minutes = parsedAudioMinutes.value;
+  }
+  if (hasMoods) {
+    const parsedMoods = parseMoodsPayload(record.moods);
+    if (!parsedMoods.ok) {
+      return Response.json({ message: parsedMoods.message }, { status: 400 });
+    }
+    payload.moods = parsedMoods.value;
+  }
+  if (hasPace) {
+    const parsedPace = parsePacePayload(record.pace);
+    if (!parsedPace.ok) {
+      return Response.json({ message: parsedPace.message }, { status: 400 });
+    }
+    payload.pace = parsedPace.value;
   }
   if (timezone) payload.timezone = timezone;
 

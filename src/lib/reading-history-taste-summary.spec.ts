@@ -68,6 +68,7 @@ describe("reading-history-taste-summary", () => {
     expect(summary.positiveCount).toBe(0);
     expect(summary.positiveShare).toBeNull();
     expect(summary.topAuthors).toEqual([]);
+    expect(summary.topRecommenders).toEqual([]);
     expect(summary.years).toEqual([]);
     expect(summary.undatedCount).toBe(0);
     expect(summary.undatedPercentage).toBe(0);
@@ -531,11 +532,145 @@ describe("reading-history-taste-summary", () => {
       booksRead: 2,
       pagesRead: 750,
       booksWithPageCount: 2,
+      listeningMinutes: 0,
+      listeningHours: 0,
+      booksWithAudioMinutes: 0,
       booksTarget: null,
       pagesTarget: null,
+      hoursTarget: null,
       booksPercent: null,
       pagesPercent: null,
+      hoursPercent: null,
       hasGoal: false,
     });
   });
+
+  it("computes yearly listening hours progress across audiobooks and hours-only goals", () => {
+    const items = [
+      {
+        id: 1,
+        title: "Audio One",
+        author: "Narrated Author",
+        rating: 5,
+        status: "read",
+        book_format: "audiobook",
+        audio_minutes: 750,
+        read_at: "2026-02-10",
+      },
+      {
+        id: 2,
+        title: "Audio Two",
+        author: "Narrated Author",
+        rating: 4,
+        status: "read",
+        book_format: "audiobook",
+        audio_minutes: 450,
+        read_at: "2026-04-12",
+      },
+      {
+        id: 3,
+        title: "Audio Missing Duration",
+        author: "Narrated Author",
+        rating: null,
+        status: "read",
+        book_format: "audiobook",
+        audio_minutes: null,
+        read_at: "2026-05-01",
+      },
+      {
+        id: 4,
+        title: "Print Book",
+        author: "Print Author",
+        rating: 4,
+        status: "read",
+        book_format: "print",
+        page_count: 300,
+        read_at: "2026-06-01",
+      },
+      {
+        id: 5,
+        title: "Last Year Audio",
+        author: "Narrated Author",
+        rating: 5,
+        status: "read",
+        book_format: "audiobook",
+        audio_minutes: 600,
+        read_at: "2025-11-10",
+      },
+    ];
+
+    const progress = computeYearlyReadingGoalProgress(items, "2026", {
+      books_target: null,
+      pages_target: null,
+      hours_target: 40,
+    });
+    expect(progress.listeningMinutes).toBe(1200);
+    expect(progress.listeningHours).toBe(20);
+    expect(progress.booksWithAudioMinutes).toBe(2);
+    expect(progress.hoursTarget).toBe(40);
+    expect(progress.hoursPercent).toBeCloseTo(50, 5);
+    expect(progress.booksPercent).toBeNull();
+    expect(progress.pagesPercent).toBeNull();
+    expect(progress.hasGoal).toBe(true);
+  });
+
+  it("computes topRecommenders with case-insensitive grouping, mean rating, hit rate, and unrated handling", () => {
+    const items: TasteSummarySourceItem[] = [
+      { author: "Author 1", rating: 5, read_at: null, recommended_by: "Alice" },
+      { author: "Author 2", rating: 4, read_at: null, recommended_by: " alice " },
+      { author: "Author 3", rating: 2.5, read_at: null, recommended_by: "ALICE" },
+      { author: "Author 4", rating: null, read_at: null, recommended_by: "Alice" },
+      { author: "Author 5", rating: 4.5, read_at: null, recommended_by: "Book Club" },
+      { author: "Author 6", rating: 3.5, read_at: null, recommended_by: "Book Club" },
+      { author: "Author 7", rating: null, read_at: null, recommended_by: "Unrated Friend" },
+      { author: "Author 8", rating: null, read_at: null, recommended_by: "unrated friend" },
+      { author: "Author 9", rating: 5, read_at: null, recommended_by: "Carol" },
+      { author: "Author 10", rating: 3, read_at: null, recommended_by: "Dave" },
+      { author: "Author 11", rating: 4, read_at: null, recommended_by: "Eve" },
+      { author: "Author 12", rating: 5, read_at: null, recommended_by: "   " },
+      { author: "Author 13", rating: 5, read_at: null, recommended_by: null },
+    ];
+
+    const summary = computeReadingHistoryTasteSummary(items);
+    expect(summary.topRecommenders).toHaveLength(5);
+
+    expect(summary.topRecommenders[0]).toMatchObject({
+      key: "alice",
+      name: "Alice",
+      bookCount: 4,
+      ratedCount: 3,
+      positiveCount: 2,
+      percentage: 100,
+    });
+    expect(summary.topRecommenders[0].meanRating).toBeCloseTo((5 + 4 + 2.5) / 3, 5);
+    expect(summary.topRecommenders[0].hitRate).toBeCloseTo(2 / 3, 5);
+
+    expect(summary.topRecommenders[1]).toMatchObject({
+      key: "book club",
+      name: "Book Club",
+      bookCount: 2,
+      ratedCount: 2,
+      positiveCount: 2,
+      meanRating: 4,
+      hitRate: 1,
+      percentage: 50,
+    });
+
+    // Unrated recommender has 2 books, null meanRating and null hitRate
+    expect(summary.topRecommenders[2]).toMatchObject({
+      key: "unrated friend",
+      name: "Unrated Friend",
+      bookCount: 2,
+      ratedCount: 0,
+      positiveCount: 0,
+      meanRating: null,
+      hitRate: null,
+      percentage: 50,
+    });
+
+    // Remaining single-book recommenders sorted by meanRating desc
+    expect(summary.topRecommenders[3].name).toBe("Carol");
+    expect(summary.topRecommenders[4].name).toBe("Eve");
+  });
+
 });

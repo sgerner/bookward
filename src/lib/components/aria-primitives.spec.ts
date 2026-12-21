@@ -2196,7 +2196,7 @@ describe('ThemePicker and +page.svelte ARIA wiring', () => {
 		expect(pageSource).toContain('<ChipToggle');
 		expect(pageSource).toContain('id="mark-read-rating-label"');
 		expect(pageSource).toContain('labelledBy="mark-read-rating-label"');
-		expect(pageSource.match(/<SwitchControl\b/g)).toHaveLength(7);
+		expect(pageSource.match(/<SwitchControl\b/g)).toHaveLength(8);
 		expect(pageSource).not.toContain('SwitchField');
 		expect(pageSource).not.toMatch(/<input[^>]*role="switch"/);
 
@@ -2219,7 +2219,7 @@ describe('ThemePicker and +page.svelte ARIA wiring', () => {
 		const switchControls = pageElements.filter(
 			(el) => el.type === 'Component' && el.name === 'SwitchControl',
 		);
-		expect(switchControls).toHaveLength(7);
+		expect(switchControls).toHaveLength(8);
 
 		const digestSwitches = switchControls.filter((sw) =>
 			(getStaticAttr(sw, 'id') ?? '').startsWith('digest-'),
@@ -2227,6 +2227,7 @@ describe('ThemePicker and +page.svelte ARIA wiring', () => {
 		expect(digestSwitches.map((sw) => getStaticAttr(sw, 'id'))).toEqual([
 			'digest-enabled',
 			'digest-only-new',
+			'digest-include-quote-resurface',
 			'digest-discord',
 			'digest-email',
 			'digest-webhook',

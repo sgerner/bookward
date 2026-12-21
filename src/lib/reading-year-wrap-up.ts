@@ -1,4 +1,9 @@
 import {
+  formatAudioDuration,
+  formatListeningHours,
+  normalizeAudioMinutes,
+} from "./audio-duration.js";
+import {
   BOOK_FORMAT_OPTIONS,
   normalizeBookFormat,
   type BookFormat,
@@ -105,6 +110,7 @@ export type YearlyBookHighlight = {
   author: string;
   rating: number | null;
   pageCount: number | null;
+  audioMinutes?: number | null;
 };
 
 export type BusiestMonthHighlight = {
@@ -121,6 +127,11 @@ export type ReadingYearWrapUp = {
   totalPages: number;
   completionsWithPageCount: number;
   averagePages: number | null;
+  totalListeningMinutes: number;
+  totalListeningHours: number;
+  formattedListeningHours: string;
+  completionsWithAudioMinutes: number;
+  averageListeningMinutes: number | null;
   ratedCount: number;
   unratedCount: number;
   meanRating: number | null;
@@ -133,6 +144,8 @@ export type ReadingYearWrapUp = {
   highestRatedBooks: YearlyBookHighlight[];
   longestBook: YearlyBookHighlight | null;
   shortestBook: YearlyBookHighlight | null;
+  longestAudiobook: YearlyBookHighlight | null;
+  shortestAudiobook: YearlyBookHighlight | null;
   busiestMonth: BusiestMonthHighlight | null;
   topGenres: TopGenreSummary[];
   topAuthors: TopAuthorSummary[];
@@ -383,6 +396,8 @@ export function computeReadingYearWrapUp(
   let rereadCompletions = 0;
   let totalPages = 0;
   let completionsWithPageCount = 0;
+  let totalListeningMinutes = 0;
+  let completionsWithAudioMinutes = 0;
   let ratedCount = 0;
   let ratingSum = 0;
 
@@ -425,6 +440,7 @@ export function computeReadingYearWrapUp(
 
     uniqueBooksFinished += 1;
     const validPages = parseValidPageCount(item.page_count);
+    const validAudioMinutes = normalizeAudioMinutes(item.audio_minutes);
     let bestBookRating: number | null = null;
 
     for (const completion of matchedInYear) {
@@ -442,6 +458,11 @@ export function computeReadingYearWrapUp(
       if (validPages !== null) {
         totalPages += validPages;
         completionsWithPageCount += 1;
+      }
+
+      if (validAudioMinutes !== null) {
+        totalListeningMinutes += validAudioMinutes;
+        completionsWithAudioMinutes += 1;
       }
 
       if (completion.rating !== null) {
@@ -510,6 +531,7 @@ export function computeReadingYearWrapUp(
       author: item.author,
       rating: bestBookRating,
       pageCount: validPages,
+      audioMinutes: validAudioMinutes,
     });
   }
 
@@ -594,6 +616,24 @@ export function computeReadingYearWrapUp(
         })[0]
       : null;
 
+  const booksWithAudio = finishedBooks.filter(
+    (book) => book.audioMinutes !== null && book.audioMinutes !== undefined,
+  );
+  const longestAudiobook =
+    booksWithAudio.length > 0
+      ? [...booksWithAudio].sort((left, right) => {
+          const diff = (right.audioMinutes ?? 0) - (left.audioMinutes ?? 0);
+          return diff !== 0 ? diff : left.title.localeCompare(right.title);
+        })[0]
+      : null;
+  const shortestAudiobook =
+    booksWithAudio.length > 0
+      ? [...booksWithAudio].sort((left, right) => {
+          const diff = (left.audioMinutes ?? 0) - (right.audioMinutes ?? 0);
+          return diff !== 0 ? diff : left.title.localeCompare(right.title);
+        })[0]
+      : null;
+
   const topGenres: TopGenreSummary[] = Array.from(genreMap.entries())
     .map(([key, bucket]) => ({
       key,
@@ -646,6 +686,12 @@ export function computeReadingYearWrapUp(
   const meanRating = ratedCount > 0 ? ratingSum / ratedCount : null;
   const averagePages =
     completionsWithPageCount > 0 ? totalPages / completionsWithPageCount : null;
+  const totalListeningHours = totalListeningMinutes / 60;
+  const formattedListeningHours = formatListeningHours(totalListeningMinutes);
+  const averageListeningMinutes =
+    completionsWithAudioMinutes > 0
+      ? totalListeningMinutes / completionsWithAudioMinutes
+      : null;
 
   const goalProgress = computeYearlyReadingGoalProgress(
     items,
@@ -665,6 +711,11 @@ export function computeReadingYearWrapUp(
     totalPages,
     completionsWithPageCount,
     averagePages,
+    totalListeningMinutes,
+    totalListeningHours,
+    formattedListeningHours,
+    completionsWithAudioMinutes,
+    averageListeningMinutes,
     ratedCount,
     unratedCount,
     meanRating,
@@ -677,6 +728,8 @@ export function computeReadingYearWrapUp(
     highestRatedBooks,
     longestBook,
     shortestBook,
+    longestAudiobook,
+    shortestAudiobook,
     busiestMonth,
     topGenres,
     topAuthors,
@@ -719,6 +772,11 @@ export function formatReadingYearWrapUpMarkdown(
   } else {
     lines.push("- **Total pages:** Not recorded");
   }
+  if (wrapUp.completionsWithAudioMinutes > 0) {
+    lines.push(
+      `- **Listening time:** ${wrapUp.formattedListeningHours} hours (${formatAudioDuration(wrapUp.totalListeningMinutes)} across ${formatNumber(wrapUp.completionsWithAudioMinutes)} ${wrapUp.completionsWithAudioMinutes === 1 ? "audiobook" : "audiobooks"} with duration)`,
+    );
+  }
   if (wrapUp.meanRating !== null) {
     lines.push(
       `- **Average rating:** ${wrapUp.meanRating.toFixed(2)} / 5 (${formatNumber(wrapUp.ratedCount)} rated, ${formatNumber(wrapUp.unratedCount)} unrated)`,
@@ -737,6 +795,11 @@ export function formatReadingYearWrapUpMarkdown(
     if (wrapUp.goalProgress.pagesTarget !== null) {
       goalParts.push(
         `${formatNumber(wrapUp.goalProgress.pagesRead)} / ${formatNumber(wrapUp.goalProgress.pagesTarget)} pages (${formatPercent(wrapUp.goalProgress.pagesPercent ?? 0)})`,
+      );
+    }
+    if (wrapUp.goalProgress.hoursTarget !== null) {
+      goalParts.push(
+        `${formatListeningHours(wrapUp.goalProgress.listeningMinutes)} / ${formatNumber(wrapUp.goalProgress.hoursTarget)} listening hours (${formatPercent(wrapUp.goalProgress.hoursPercent ?? 0)})`,
       );
     }
     lines.push(`- **Yearly goal:** ${goalParts.join(" · ")}`);
@@ -797,6 +860,22 @@ export function formatReadingYearWrapUpMarkdown(
   ) {
     lines.push(
       `- **Shortest book:** ${wrapUp.shortestBook.title} by ${wrapUp.shortestBook.author} (${formatNumber(wrapUp.shortestBook.pageCount)} pages)`,
+    );
+  }
+  if (wrapUp.longestAudiobook && wrapUp.longestAudiobook.audioMinutes != null) {
+    lines.push(
+      `- **Longest audiobook:** ${wrapUp.longestAudiobook.title} by ${wrapUp.longestAudiobook.author} (${formatAudioDuration(wrapUp.longestAudiobook.audioMinutes)})`,
+    );
+  }
+  if (
+    wrapUp.shortestAudiobook &&
+    wrapUp.shortestAudiobook.audioMinutes != null &&
+    (wrapUp.longestAudiobook === null ||
+      wrapUp.shortestAudiobook.title !== wrapUp.longestAudiobook.title ||
+      wrapUp.shortestAudiobook.author !== wrapUp.longestAudiobook.author)
+  ) {
+    lines.push(
+      `- **Shortest audiobook:** ${wrapUp.shortestAudiobook.title} by ${wrapUp.shortestAudiobook.author} (${formatAudioDuration(wrapUp.shortestAudiobook.audioMinutes)})`,
     );
   }
   if (wrapUp.highestRatedBooks.length > 0) {

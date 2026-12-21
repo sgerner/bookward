@@ -33,6 +33,7 @@ export type SavedDigestSettings = {
   minimum_score: number;
   maximum_books: number;
   only_new: boolean;
+  include_quote_resurface?: boolean;
   filter_preset_id?: string | null;
   filter_preset_name?: string | null;
   filter_preset_missing?: boolean;
@@ -68,6 +69,7 @@ export type DigestFormDraft = {
   minimumScore: string;
   maximumBooks: string;
   onlyNew: boolean;
+  includeQuoteResurface?: boolean;
   filterPresetId?: string;
   appUrl: string;
   discordWebhook: string;
@@ -138,6 +140,12 @@ export function hasUnsavedDigestChanges(
 ): boolean {
   if (draft.enabled !== Boolean(saved.enabled)) return true;
   if (draft.onlyNew !== Boolean(saved.only_new)) return true;
+  if (
+    draft.includeQuoteResurface !== undefined &&
+    Boolean(draft.includeQuoteResurface) !== Boolean(saved.include_quote_resurface)
+  ) {
+    return true;
+  }
   const savedChannels = Array.isArray(saved.channels) ? saved.channels : [];
   const savedDiscord = savedChannels.includes("discord");
   const savedEmail = savedChannels.includes("email");

@@ -1,6 +1,7 @@
 export type ReadingGoal = {
   books_target: number | null;
   pages_target: number | null;
+  hours_target?: number | null;
 };
 
 export type ReadingGoalsMap = Record<string, ReadingGoal>;
@@ -11,6 +12,7 @@ export type ReadingGoalValidationResult =
       year: string;
       books_target: number | null;
       pages_target: number | null;
+      hours_target?: number | null;
       clear: boolean;
     }
   | {
@@ -24,6 +26,8 @@ export const READING_GOAL_MIN_BOOKS = 1;
 export const READING_GOAL_MAX_BOOKS = 5000;
 export const READING_GOAL_MIN_PAGES = 1;
 export const READING_GOAL_MAX_PAGES = 1_000_000;
+export const READING_GOAL_MIN_HOURS = 1;
+export const READING_GOAL_MAX_HOURS = 10_000;
 export const MAX_READING_GOAL_YEARS = 100;
 
 const READING_GOAL_YEAR_RE = /^[1-9][0-9]{3}$/;
@@ -133,15 +137,22 @@ export function normalizeReadingGoals(raw: unknown): ReadingGoalsMap {
       READING_GOAL_MIN_PAGES,
       READING_GOAL_MAX_PAGES,
     );
-    if (!books.ok || !pages.ok) continue;
-    if (books.value === null && pages.value === null) continue;
-    entries.push([
-      year,
-      {
-        books_target: books.value,
-        pages_target: pages.value,
-      },
-    ]);
+    const hours = parseReadingGoalTarget(
+      candidate.hours_target,
+      "Listening hours target",
+      READING_GOAL_MIN_HOURS,
+      READING_GOAL_MAX_HOURS,
+    );
+    if (!books.ok || !pages.ok || !hours.ok) continue;
+    if (books.value === null && pages.value === null && hours.value === null) continue;
+    const normalizedGoal: ReadingGoal = {
+      books_target: books.value,
+      pages_target: pages.value,
+    };
+    if (hours.value !== null) {
+      normalizedGoal.hours_target = hours.value;
+    }
+    entries.push([year, normalizedGoal]);
   }
   entries.sort((left, right) => right[0].localeCompare(left[0]));
   return Object.fromEntries(entries);
@@ -151,6 +162,7 @@ export function validateReadingGoalInput(params: {
   year: unknown;
   booksTarget: unknown;
   pagesTarget: unknown;
+  hoursTarget?: unknown;
   clear?: boolean;
 }): ReadingGoalValidationResult {
   const year = normalizeReadingGoalYear(params.year);
@@ -187,17 +199,30 @@ export function validateReadingGoalInput(params: {
   if (!pages.ok) {
     return { ok: false, error: pages.error };
   }
-  if (books.value === null && pages.value === null) {
+  const hours = parseReadingGoalTarget(
+    params.hoursTarget,
+    "Listening hours target",
+    READING_GOAL_MIN_HOURS,
+    READING_GOAL_MAX_HOURS,
+  );
+  if (!hours.ok) {
+    return { ok: false, error: hours.error };
+  }
+  if (books.value === null && pages.value === null && hours.value === null) {
     return {
       ok: false,
-      error: "Enter a books target, a pages target, or both.",
+      error: "Enter at least one target: books, pages, or listening hours.",
     };
   }
-  return {
+  const result: ReadingGoalValidationResult = {
     ok: true,
     year,
     books_target: books.value,
     pages_target: pages.value,
     clear: false,
   };
+  if (hours.value !== null) {
+    result.hours_target = hours.value;
+  }
+  return result;
 }

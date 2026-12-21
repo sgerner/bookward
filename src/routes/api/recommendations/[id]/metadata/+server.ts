@@ -1,5 +1,9 @@
 import type { RequestHandler } from "./$types";
 import {
+  normalizeAudioMinutes,
+  parseAudioMinutesPayload,
+} from "#lib/audio-duration.js";
+import {
   normalizeBookFormat,
   parseBookFormatPayload,
   type BookFormat,
@@ -8,16 +12,26 @@ import {
   normalizeAcquiredAt,
   normalizeAcquisitionSource,
   normalizePurchasePrice,
+  normalizeRecommendedBy,
   normalizeShelfLocation,
   parseAcquiredAtPayload,
   parseAcquisitionSourcePayload,
   parsePurchasePricePayload,
+  parseRecommendedByPayload,
   parseShelfLocationPayload,
 } from "#lib/shelf-acquisition.js";
 import {
   normalizeContributorCredit,
   parseContributorCreditPayload,
 } from "#lib/reading-history-metadata.js";
+import {
+  normalizeMoods,
+  normalizePace,
+  parseMoodsPayload,
+  parsePacePayload,
+  type BookMood,
+  type BookPace,
+} from "#lib/mood-pace.js";
 import { parseCandidateId } from "#lib/reading-history-reviews.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 
@@ -27,16 +41,20 @@ type CandidateMetadataResponse = {
   book_format: BookFormat | null;
   narrator?: string | null;
   translator?: string | null;
+  audio_minutes?: number | null;
   shelf_location?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  recommended_by?: string | null;
+  moods?: BookMood[];
+  pace?: BookPace | null;
   status: string;
   job_id: string | null;
 };
 
 const METADATA_VALIDATION_MESSAGE =
-  "Provide at least one metadata field (owned, book_format, narrator, translator, shelf_location, acquisition_source, acquired_at, or purchase_price).";
+  "Provide at least one metadata field (owned, book_format, moods, pace, narrator, translator, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, or recommended_by).";
 
 const updateErrorMessage = (error: unknown) =>
   error instanceof Error
@@ -76,6 +94,10 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "translator",
   );
+  const hasAudioMinutes = Object.prototype.hasOwnProperty.call(
+    record,
+    "audio_minutes",
+  );
   const hasShelfLocation = Object.prototype.hasOwnProperty.call(
     record,
     "shelf_location",
@@ -92,15 +114,25 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "purchase_price",
   );
+  const hasRecommendedBy = Object.prototype.hasOwnProperty.call(
+    record,
+    "recommended_by",
+  );
+  const hasMoods = Object.prototype.hasOwnProperty.call(record, "moods");
+  const hasPace = Object.prototype.hasOwnProperty.call(record, "pace");
   if (
     !hasOwned &&
     !hasBookFormat &&
     !hasNarrator &&
     !hasTranslator &&
+    !hasAudioMinutes &&
     !hasShelfLocation &&
     !hasAcquisitionSource &&
     !hasAcquiredAt &&
-    !hasPurchasePrice
+    !hasPurchasePrice &&
+    !hasRecommendedBy &&
+    !hasMoods &&
+    !hasPace
   ) {
     return Response.json(
       { message: METADATA_VALIDATION_MESSAGE },
@@ -113,10 +145,14 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     book_format?: BookFormat | null;
     narrator?: string | null;
     translator?: string | null;
+    audio_minutes?: number | null;
     shelf_location?: string | null;
     acquisition_source?: string | null;
     acquired_at?: string | null;
     purchase_price?: string | null;
+    recommended_by?: string | null;
+    moods?: BookMood[];
+    pace?: BookPace | null;
   } = {};
 
   if (hasOwned) {
@@ -162,6 +198,17 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     payload.translator = parsedTranslator.value;
   }
 
+  if (hasAudioMinutes) {
+    const parsedAudioMinutes = parseAudioMinutesPayload(record.audio_minutes);
+    if (!parsedAudioMinutes.ok) {
+      return Response.json(
+        { message: parsedAudioMinutes.message },
+        { status: 400 },
+      );
+    }
+    payload.audio_minutes = parsedAudioMinutes.value;
+  }
+
   if (hasShelfLocation) {
     const parsedShelf = parseShelfLocationPayload(record.shelf_location);
     if (!parsedShelf.ok) {
@@ -199,6 +246,32 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     payload.purchase_price = parsedPrice.value;
   }
 
+  if (hasRecommendedBy) {
+    const parsedRecommendedBy = parseRecommendedByPayload(record.recommended_by);
+    if (!parsedRecommendedBy.ok) {
+      return Response.json(
+        { message: parsedRecommendedBy.message },
+        { status: 400 },
+      );
+    }
+    payload.recommended_by = parsedRecommendedBy.value;
+  }
+  if (hasMoods) {
+    const parsedMoods = parseMoodsPayload(record.moods);
+    if (!parsedMoods.ok) {
+      return Response.json({ message: parsedMoods.message }, { status: 400 });
+    }
+    payload.moods = parsedMoods.value;
+  }
+
+  if (hasPace) {
+    const parsedPace = parsePacePayload(record.pace);
+    if (!parsedPace.ok) {
+      return Response.json({ message: parsedPace.message }, { status: 400 });
+    }
+    payload.pace = parsedPace.value;
+  }
+
   try {
     const updated = await engine<CandidateMetadataResponse>(
       `/api/recommendations/${parsedId.value}/metadata`,
@@ -213,10 +286,14 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       book_format: normalizeBookFormat(updated.book_format),
       narrator: normalizeContributorCredit(updated.narrator),
       translator: normalizeContributorCredit(updated.translator),
+      audio_minutes: normalizeAudioMinutes(updated.audio_minutes),
       shelf_location: normalizeShelfLocation(updated.shelf_location),
       acquisition_source: normalizeAcquisitionSource(updated.acquisition_source),
       acquired_at: normalizeAcquiredAt(updated.acquired_at),
       purchase_price: normalizePurchasePrice(updated.purchase_price),
+      recommended_by: normalizeRecommendedBy(updated.recommended_by),
+      moods: normalizeMoods(updated.moods),
+      pace: normalizePace(updated.pace),
       status: updated.status,
       job_id: updated.job_id ?? null,
     });

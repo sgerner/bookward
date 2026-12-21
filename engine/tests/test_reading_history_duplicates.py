@@ -1335,6 +1335,61 @@ def test_delete_reading_history_entry_prunes_dismissed_duplicate_pairs(database)
     assert del_recycled.status_code == 200
 
 
+def test_merge_preserves_recommended_by_and_rejects_conflicting_recommenders(database):
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+    with transaction() as con:
+        keeper_a = _insert_read(con, title="Dune", author="Frank Herbert", rating=5)
+        absorbed_a = _insert_read(
+            con, title="Dune: Deluxe Edition", author="Frank Herbert", rating=4.5
+        )
+        con.execute(
+            "UPDATE reads SET recommended_by='Alice' WHERE id=?",
+            (absorbed_a,),
+        )
+
+        keeper_b = _insert_read(con, title="Piranesi", author="Susanna Clarke", rating=5)
+        absorbed_b = _insert_read(
+            con, title="Piranesi (Hardcover)", author="Susanna Clarke", rating=5
+        )
+        con.execute(
+            "UPDATE reads SET recommended_by='Alice' WHERE id=?",
+            (keeper_b,),
+        )
+        con.execute(
+            "UPDATE reads SET recommended_by='Bob' WHERE id=?",
+            (absorbed_b,),
+        )
+
+    # Absorbed recommender is preserved when keeper has none
+    ok_resp = client.post(
+        "/api/reading-history/merge",
+        json={"keeper_id": keeper_a, "absorbed_ids": [absorbed_a]},
+    )
+    assert ok_resp.status_code == 200, ok_resp.text
+    with connect() as con:
+        row = con.execute(
+            "SELECT recommended_by FROM reads WHERE id=?", (keeper_a,)
+        ).fetchone()
+        assert row is not None
+        assert row["recommended_by"] == "Alice"
+
+    # Differing non-empty recommenders return 409 and leave both rows intact
+    conflict_resp = client.post(
+        "/api/reading-history/merge",
+        json={"keeper_id": keeper_b, "absorbed_ids": [absorbed_b]},
+    )
+    assert conflict_resp.status_code == 409
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM reads WHERE id IN (?,?)",
+                (keeper_b, absorbed_b),
+            ).fetchone()[0]
+            == 2
+        )
+
+
 def test_merge_recomputes_identity_hash_for_absorbed_metadata_and_inherited_fields(database):
     headers = authenticated_headers()
     client = TestClient(app, headers=headers)
@@ -1517,5 +1572,3 @@ def test_merge_explicit_identity_override_clears_read_metadata(database, overrid
         assert meta_row is None
         projected = read_identity_rows_with_current_verified_work_ids([keeper_row], [])
         assert "read_metadata_work_id" not in projected[0]
-
-

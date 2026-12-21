@@ -20,6 +20,7 @@ const ALLOWED_OVERRIDE_KEYS = new Set([
   "content_warnings",
   "narrator",
   "translator",
+  "audio_minutes",
 ]);
 
 export const POST: RequestHandler = async ({ request }) => {

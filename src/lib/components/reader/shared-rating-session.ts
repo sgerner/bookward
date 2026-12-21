@@ -18,6 +18,7 @@ import {
 } from "#lib/reading-history-ratings.js";
 import type { BookFormat } from "#lib/book-format.js";
 import type { BookLoan } from "#lib/book-loans.js";
+import { normalizeMoods, normalizePace, type BookMood, type BookPace } from "#lib/mood-pace.js";
 import type { ReadingHistoryItem } from "./types.js";
 
 export type CommittedReadingHistoryPatch = Partial<
@@ -356,10 +357,14 @@ export function markCachedReadingHistoryMetadata(
     book_format?: BookFormat | null;
     narrator?: string | null;
     translator?: string | null;
+    audio_minutes?: number | null;
     shelf_location?: string | null;
     acquisition_source?: string | null;
     acquired_at?: string | null;
     purchase_price?: string | null;
+    recommended_by?: string | null;
+    moods?: BookMood[];
+    pace?: BookPace | null;
     active_loan?: BookLoan | null;
     content_warnings?: string | null;
   },
@@ -382,6 +387,10 @@ export function markCachedReadingHistoryMetadata(
       patch.translator !== undefined
         ? patch.translator
         : (item.translator ?? null);
+    const nextAudioMinutes =
+      patch.audio_minutes !== undefined
+        ? patch.audio_minutes
+        : (item.audio_minutes ?? null);
     const nextShelfLocation =
       patch.shelf_location !== undefined
         ? patch.shelf_location
@@ -398,6 +407,19 @@ export function markCachedReadingHistoryMetadata(
       patch.purchase_price !== undefined
         ? patch.purchase_price
         : (item.purchase_price ?? null);
+    const nextRecommendedBy =
+      patch.recommended_by !== undefined
+        ? patch.recommended_by
+        : (item.recommended_by ?? null);
+    const existingMoods = normalizeMoods(item.moods);
+    const nextMoods =
+      patch.moods !== undefined ? normalizeMoods(patch.moods) : existingMoods;
+    const existingPace = normalizePace(item.pace);
+    const nextPace =
+      patch.pace !== undefined ? normalizePace(patch.pace) : existingPace;
+    const moodsUnchanged =
+      existingMoods.length === nextMoods.length &&
+      existingMoods.every((mood, index) => mood === nextMoods[index]);
     const nextActiveLoan =
       patch.active_loan !== undefined
         ? patch.active_loan
@@ -411,10 +433,14 @@ export function markCachedReadingHistoryMetadata(
       (item.book_format ?? null) === nextFormat &&
       (item.narrator ?? null) === nextNarrator &&
       (item.translator ?? null) === nextTranslator &&
+      (item.audio_minutes ?? null) === nextAudioMinutes &&
       (item.shelf_location ?? null) === nextShelfLocation &&
       (item.acquisition_source ?? null) === nextAcquisitionSource &&
       (item.acquired_at ?? null) === nextAcquiredAt &&
       (item.purchase_price ?? null) === nextPurchasePrice &&
+      (item.recommended_by ?? null) === nextRecommendedBy &&
+      moodsUnchanged &&
+      existingPace === nextPace &&
       (item.active_loan ?? null) === nextActiveLoan &&
       (item.content_warnings ?? null) === nextContentWarnings
     ) {
@@ -429,10 +455,14 @@ export function markCachedReadingHistoryMetadata(
       book_format: nextFormat,
       narrator: nextNarrator,
       translator: nextTranslator,
+      audio_minutes: nextAudioMinutes,
       shelf_location: nextShelfLocation,
       acquisition_source: nextAcquisitionSource,
       acquired_at: nextAcquiredAt,
       purchase_price: nextPurchasePrice,
+      recommended_by: nextRecommendedBy,
+      moods: nextMoods,
+      pace: nextPace,
       active_loan: nextActiveLoan,
       content_warnings: nextContentWarnings,
     };

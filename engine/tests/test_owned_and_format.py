@@ -884,3 +884,171 @@ def test_shelf_and_acquisition_metadata_endpoints_validate_persist_and_preserve(
     assert read_item["acquisition_source"] == "Independent Bookshop"
     assert read_item["acquired_at"] == "2025"
     assert read_item["purchase_price"] == "12 EUR"
+
+
+def test_migrations_66_and_67_and_recommended_by_metadata_and_mark_read_carryover(
+    tmp_path: Path, monkeypatch
+):
+    from afterword_engine.database import (
+        AUDIO_MINUTES_MIGRATION_VERSION,
+        RECOMMENDED_BY_MIGRATION_VERSION,
+        SHELF_ACQUISITION_MIGRATION_VERSION,
+    )
+
+    assert AUDIO_MINUTES_MIGRATION_VERSION == 66
+    assert RECOMMENDED_BY_MIGRATION_VERSION == 67
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade65_to_67.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    full_migrations = list(MIGRATIONS)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [
+            entry
+            for entry in full_migrations
+            if entry[0] <= SHELF_ACQUISITION_MIGRATION_VERSION
+        ],
+    )
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        read_cols_before = {
+            str(col[1]) for col in con.execute("PRAGMA table_info(reads)").fetchall()
+        }
+        cand_cols_before = {
+            str(col[1])
+            for col in con.execute("PRAGMA table_info(candidates)").fetchall()
+        }
+        assert "recommended_by" not in read_cols_before
+        assert "recommended_by" not in cand_cols_before
+        assert "audio_minutes" not in read_cols_before
+        assert "audio_minutes" not in cand_cols_before
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        read_cols_after = {
+            str(col[1]) for col in con.execute("PRAGMA table_info(reads)").fetchall()
+        }
+        cand_cols_after = {
+            str(col[1])
+            for col in con.execute("PRAGMA table_info(candidates)").fetchall()
+        }
+        assert "recommended_by" in read_cols_after
+        assert "recommended_by" in cand_cols_after
+        assert "audio_minutes" in read_cols_after
+        assert "audio_minutes" in cand_cols_after
+        cand_id = _seed_candidate(
+            con,
+            title="Piranesi",
+            author="Susanna Clarke",
+            status="saved",
+        )
+        existing_cand_id = _seed_candidate(
+            con,
+            title="Dune",
+            author="Frank Herbert",
+            status="saved",
+        )
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source,recommended_by) "
+            "VALUES('Dune','Frank Herbert',5,'2025-01-01','manual','Original Recommender')"
+        )
+        read_id = int(
+            con.execute(
+                "SELECT id FROM reads WHERE title='Dune'"
+            ).fetchone()["id"]
+        )
+        con.commit()
+
+    enqueued_jobs: list[str] = []
+    monkeypatch.setattr(
+        main_module,
+        "enqueue_followup_job",
+        lambda kind, *args, **kwargs: enqueued_jobs.append(str(kind)) or "job-1",
+    )
+
+    client = TestClient(app)
+    headers = authenticated_headers()
+
+    # Set recommended_by on candidate (trims & collapses newlines) without taste recalculation
+    cand_res = client.put(
+        f"/api/recommendations/{cand_id}/metadata",
+        json={"recommended_by": "  Alice\n  Smith  "},
+        headers=headers,
+    )
+    assert cand_res.status_code == 200
+    assert cand_res.json()["recommended_by"] == "Alice Smith"
+    assert cand_res.json()["job_id"] is None
+    assert enqueued_jobs == []
+
+    # Reject > 120 chars and non-string
+    assert (
+        client.put(
+            f"/api/recommendations/{cand_id}/metadata",
+            json={"recommended_by": "x" * 121},
+            headers=headers,
+        ).status_code
+        == 400
+    )
+    assert (
+        client.put(
+            f"/api/recommendations/{cand_id}/metadata",
+            json={"recommended_by": 42},
+            headers=headers,
+        ).status_code
+        == 400
+    )
+
+    # Mark Read carries recommended_by over from candidate to new read
+    mark_res = client.post(
+        f"/api/recommendations/{cand_id}/read",
+        json={"rating": 5},
+        headers=headers,
+    )
+    assert mark_res.status_code == 200
+    with connect() as con:
+        new_read = con.execute(
+            "SELECT recommended_by FROM reads WHERE title='Piranesi'"
+        ).fetchone()
+        assert new_read is not None
+        assert new_read["recommended_by"] == "Alice Smith"
+
+    # Mark Read on a candidate whose read already has a non-empty recommender preserves existing
+    client.put(
+        f"/api/recommendations/{existing_cand_id}/metadata",
+        json={"recommended_by": "New Recommender"},
+        headers=headers,
+    )
+    mark_existing = client.post(
+        f"/api/recommendations/{existing_cand_id}/read",
+        json={"rating": 4.5},
+        headers=headers,
+    )
+    assert mark_existing.status_code == 200
+    with connect() as con:
+        existing_read = con.execute(
+            "SELECT recommended_by FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        assert existing_read["recommended_by"] == "Original Recommender"
+
+    # Reading history PUT updates and clears recommended_by
+    rh_res = client.put(
+        f"/api/reading-history/{read_id}",
+        json={"recommended_by": "  Book\tClub  "},
+        headers=headers,
+    )
+    assert rh_res.status_code == 200
+    assert rh_res.json()["recommended_by"] == "Book Club"
+
+    rh_clear = client.put(
+        f"/api/reading-history/{read_id}",
+        json={"recommended_by": "   "},
+        headers=headers,
+    )
+    assert rh_clear.status_code == 200
+    assert rh_clear.json()["recommended_by"] is None

@@ -1,3 +1,4 @@
+import { normalizeAudioMinutes } from "./audio-duration.js";
 import { matchesBookLength } from "./page-state.js";
 import type { ReadingGoal } from "./reading-goals.js";
 import {
@@ -59,7 +60,9 @@ export type TasteSummarySourceItem = {
   read_at: string | null;
   completions?: readonly TasteSummaryCompletionLike[];
   page_count?: number | null;
+  audio_minutes?: number | null;
   genres?: readonly string[] | null;
+  recommended_by?: string | null;
 };
 
 export type RatingBandSummary = {
@@ -92,6 +95,17 @@ export type TopAuthorSummary = {
   percentage: number;
 };
 
+export type TopRecommenderSummary = {
+  key: string;
+  name: string;
+  bookCount: number;
+  ratedCount: number;
+  positiveCount: number;
+  meanRating: number | null;
+  hitRate: number | null;
+  percentage: number;
+};
+
 export type ReadingYearSummary = {
   year: string;
   count: number;
@@ -112,6 +126,7 @@ export type ReadingHistoryTasteSummary = {
   lengthBuckets: LengthBucketSummary[];
   topGenres: TopGenreSummary[];
   topAuthors: TopAuthorSummary[];
+  topRecommenders: TopRecommenderSummary[];
   years: ReadingYearSummary[];
   undatedCount: number;
   undatedPercentage: number;
@@ -298,6 +313,16 @@ export function computeReadingHistoryTasteSummary(
     string,
     { name: string; bookCount: number; ratedCount: number; ratingSum: number }
   >();
+  const recommenderMap = new Map<
+    string,
+    {
+      name: string;
+      bookCount: number;
+      ratedCount: number;
+      positiveCount: number;
+      ratingSum: number;
+    }
+  >();
   const yearCounts = new Map<string, number>();
 
   for (const item of items) {
@@ -359,6 +384,35 @@ export function computeReadingHistoryTasteSummary(
       if (validRating !== null) {
         bucket.ratedCount += 1;
         bucket.ratingSum += validRating;
+      }
+    }
+
+    if (typeof item.recommended_by === "string") {
+      const cleanedRecommender = item.recommended_by
+        .replace(/[\r\n]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (cleanedRecommender) {
+        const recommenderKey = cleanedRecommender.toLowerCase();
+        let recBucket = recommenderMap.get(recommenderKey);
+        if (!recBucket) {
+          recBucket = {
+            name: cleanedRecommender,
+            bookCount: 0,
+            ratedCount: 0,
+            positiveCount: 0,
+            ratingSum: 0,
+          };
+          recommenderMap.set(recommenderKey, recBucket);
+        }
+        recBucket.bookCount += 1;
+        if (validRating !== null) {
+          recBucket.ratedCount += 1;
+          recBucket.ratingSum += validRating;
+          if (validRating >= POSITIVE_RATING_MIN) {
+            recBucket.positiveCount += 1;
+          }
+        }
       }
     }
 
@@ -448,6 +502,45 @@ export function computeReadingHistoryTasteSummary(
         : 0,
   }));
 
+  const sortedRecommenders = Array.from(recommenderMap.entries())
+    .map(([key, bucket]) => ({
+      key,
+      name: bucket.name,
+      bookCount: bucket.bookCount,
+      ratedCount: bucket.ratedCount,
+      positiveCount: bucket.positiveCount,
+      meanRating:
+        bucket.ratedCount > 0 ? bucket.ratingSum / bucket.ratedCount : null,
+      hitRate:
+        bucket.ratedCount > 0 ? bucket.positiveCount / bucket.ratedCount : null,
+    }))
+    .sort((left, right) => {
+      if (right.bookCount !== left.bookCount) {
+        return right.bookCount - left.bookCount;
+      }
+      const leftMean = left.meanRating ?? -1;
+      const rightMean = right.meanRating ?? -1;
+      if (rightMean !== leftMean) {
+        return rightMean - leftMean;
+      }
+      return left.name.localeCompare(right.name);
+    })
+    .slice(0, 5);
+
+  const maxRecommenderBookCount = Math.max(
+    ...sortedRecommenders.map((recommender) => recommender.bookCount),
+    0,
+  );
+  const topRecommenders: TopRecommenderSummary[] = sortedRecommenders.map(
+    (recommender) => ({
+      ...recommender,
+      percentage:
+        maxRecommenderBookCount > 0
+          ? (recommender.bookCount / maxRecommenderBookCount) * 100
+          : 0,
+    }),
+  );
+
   const sortedYearEntries = Array.from(yearCounts.entries()).sort(
     ([leftYear], [rightYear]) => Number(rightYear) - Number(leftYear),
   );
@@ -480,6 +573,7 @@ export function computeReadingHistoryTasteSummary(
     lengthBuckets,
     topGenres,
     topAuthors,
+    topRecommenders,
     years,
     undatedCount,
     undatedPercentage,
@@ -491,10 +585,15 @@ export type YearlyReadingGoalProgress = {
   booksRead: number;
   pagesRead: number;
   booksWithPageCount: number;
+  listeningMinutes: number;
+  listeningHours: number;
+  booksWithAudioMinutes: number;
   booksTarget: number | null;
   pagesTarget: number | null;
+  hoursTarget: number | null;
   booksPercent: number | null;
   pagesPercent: number | null;
+  hoursPercent: number | null;
   hasGoal: boolean;
 };
 
@@ -506,6 +605,8 @@ export function computeYearlyReadingGoalProgress(
   let booksRead = 0;
   let pagesRead = 0;
   let booksWithPageCount = 0;
+  let listeningMinutes = 0;
+  let booksWithAudioMinutes = 0;
 
   for (const item of items) {
     const completionsInYear = extractItemCompletionYears(item).filter(
@@ -518,8 +619,14 @@ export function computeYearlyReadingGoalProgress(
       pagesRead += validPages * completionsInYear;
       booksWithPageCount += completionsInYear;
     }
+    const validAudio = normalizeAudioMinutes(item.audio_minutes);
+    if (validAudio !== null) {
+      listeningMinutes += validAudio * completionsInYear;
+      booksWithAudioMinutes += completionsInYear;
+    }
   }
 
+  const listeningHours = listeningMinutes / 60;
   const booksTarget =
     typeof goal?.books_target === "number" && goal.books_target > 0
       ? goal.books_target
@@ -528,14 +635,22 @@ export function computeYearlyReadingGoalProgress(
     typeof goal?.pages_target === "number" && goal.pages_target > 0
       ? goal.pages_target
       : null;
+  const hoursTarget =
+    typeof goal?.hours_target === "number" && goal.hours_target > 0
+      ? goal.hours_target
+      : null;
 
   return {
     year,
     booksRead,
     pagesRead,
     booksWithPageCount,
+    listeningMinutes,
+    listeningHours,
+    booksWithAudioMinutes,
     booksTarget,
     pagesTarget,
+    hoursTarget,
     booksPercent:
       booksTarget !== null
         ? Math.min(100, (booksRead / booksTarget) * 100)
@@ -544,6 +659,10 @@ export function computeYearlyReadingGoalProgress(
       pagesTarget !== null
         ? Math.min(100, (pagesRead / pagesTarget) * 100)
         : null,
-    hasGoal: booksTarget !== null || pagesTarget !== null,
+    hoursPercent:
+      hoursTarget !== null
+        ? Math.min(100, (listeningHours / hoursTarget) * 100)
+        : null,
+    hasGoal: booksTarget !== null || pagesTarget !== null || hoursTarget !== null,
   };
 }

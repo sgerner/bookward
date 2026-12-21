@@ -16,6 +16,7 @@ from .custom_lists import (
 )
 from .database import (
     MAX_CONTRIBUTOR_CREDIT_LENGTH,
+    normalize_audio_minutes,
     normalize_contributor_credit,
     fetch_read_completions_map,
     private_setting,
@@ -33,6 +34,13 @@ from .identity import (
     read_metadata_identity_hash,
 )
 from .ingestion import read_identity_rows_with_current_verified_work_ids
+from .mood_pace import (
+    merge_moods,
+    normalize_pace,
+    serialize_moods_for_storage,
+    validate_moods_input,
+    validate_pace_input,
+)
 from .personal_tags import normalize_personal_tags, parse_stored_personal_tags
 from .read_profile import _duplicate_read_sort_key
 
@@ -217,7 +225,7 @@ def _load_reads_with_metadata(con: sqlite3.Connection) -> tuple[list[dict[str, A
     has_meta = _table_exists(con, "read_metadata")
     reads_columns = _table_columns(con, "reads")
     optional_credit_cols = [
-        col for col in ("narrator", "translator") if col in reads_columns
+        col for col in ("narrator", "translator", "audio_minutes") if col in reads_columns
     ]
     if has_meta:
         optional_select = "".join(f"r.{col}, " for col in optional_credit_cols)
@@ -373,6 +381,7 @@ def _serialize_candidate_read(
         "created_at": row.get("created_at"),
         "review": str(row.get("review") or ""),
         "page_count": row.get("page_count"),
+        "audio_minutes": normalize_audio_minutes(row.get("audio_minutes")),
         "tags": parse_stored_personal_tags(row.get("tags")),
         "owned": bool(row.get("owned")),
         "book_format": normalize_book_format(row.get("book_format")),
@@ -803,7 +812,13 @@ def merge_reading_history_entries(
     absorbed_rows = [rows_by_id[rid] for rid in clean_absorbed]
     all_rows = [keeper_row, *absorbed_rows]
     metadata: dict[str, str | None] = {}
-    for field in ("shelf_location", "acquisition_source", "acquired_at", "purchase_price"):
+    for field in (
+        "shelf_location",
+        "acquisition_source",
+        "acquired_at",
+        "purchase_price",
+        "recommended_by",
+    ):
         values = {row[field] for row in all_rows if row[field] not in (None, "")}
         if len(values) > 1:
             raise DuplicateMergeError(
@@ -819,6 +834,25 @@ def merge_reading_history_entries(
             if field in overrides
             else _merge_contributor_credits([row[field] for row in all_rows])
         )
+
+    has_audio_minutes_col = "audio_minutes" in keeper_row
+    if "audio_minutes" in overrides:
+        next_audio_minutes = normalize_audio_minutes(overrides["audio_minutes"])
+    elif has_audio_minutes_col:
+        audio_values = {
+            val
+            for row in all_rows
+            if (val := normalize_audio_minutes(row.get("audio_minutes"))) is not None
+        }
+        if len(audio_values) > 1:
+            raise DuplicateMergeError(
+                "These books have different audio duration values. "
+                "Edit them to agree or choose a duration override before merging.",
+                status_code=409,
+            )
+        next_audio_minutes = audio_values.pop() if audio_values else None
+    else:
+        next_audio_minutes = None
 
     # Pre-validate scalar overrides and conflict-prone note merges before any DB mutation.
     next_title = (
@@ -852,6 +886,30 @@ def merge_reading_history_entries(
         next_content_warnings = _merge_content_warnings(
             [row.get("content_warnings") for row in all_rows]
         )
+
+    if "pace" in overrides:
+        try:
+            next_pace = validate_pace_input(overrides["pace"])
+        except ValueError as exc:
+            raise DuplicateMergeError(str(exc)) from exc
+    else:
+        next_pace = next(
+            (
+                normalize_pace(row.get("pace"))
+                for row in all_rows
+                if normalize_pace(row.get("pace")) is not None
+            ),
+            None,
+        )
+
+    if "moods" in overrides:
+        try:
+            next_moods = validate_moods_input(overrides["moods"])
+        except ValueError as exc:
+            raise DuplicateMergeError(str(exc)) from exc
+    else:
+        next_moods = merge_moods(*(row.get("moods") for row in all_rows))
+    next_moods_json = serialize_moods_for_storage(next_moods)
 
     # 1. Check active loan conflicts before any mutation (protects idx_book_loans_active_read).
     if _table_exists(con, "book_loans"):
@@ -1258,6 +1316,8 @@ def merge_reading_history_entries(
         "tags=?",
         "owned=?",
         "book_format=?",
+        "moods=?",
+        "pace=?",
         "content_warnings=?",
         "exclude_from_recommendations=?",
         "source=?",
@@ -1271,6 +1331,8 @@ def merge_reading_history_entries(
         next_tags_json,
         next_owned,
         next_book_format,
+        next_moods_json,
+        next_pace,
         next_content_warnings,
         next_exclude,
         next_source,
@@ -1278,6 +1340,9 @@ def merge_reading_history_entries(
     for field, value in metadata.items():
         update_assignments.append(f"{field}=?")
         update_params.append(value)
+    if has_audio_minutes_col:
+        update_assignments.append("audio_minutes=?")
+        update_params.append(next_audio_minutes)
     update_params.append(keeper_id)
 
     keeper_isbn_before = str(keeper_row.get("isbn") or "").strip() or None

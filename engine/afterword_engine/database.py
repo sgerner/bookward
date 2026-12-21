@@ -174,8 +174,42 @@ BOOK_LOANS_MIGRATION_VERSION = 62
 CONTENT_WARNINGS_MIGRATION_VERSION = 63
 NARRATOR_TRANSLATOR_MIGRATION_VERSION = 64
 SHELF_ACQUISITION_MIGRATION_VERSION = 65
+AUDIO_MINUTES_MIGRATION_VERSION = 66
+RECOMMENDED_BY_MIGRATION_VERSION = 67
+MOOD_PACE_MIGRATION_VERSION = 68
+BOOK_QUOTES_RESURFACE_MIGRATION_VERSION = 69
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
+MIN_AUDIO_MINUTES = 1
+MAX_AUDIO_MINUTES = 60_000
+
+
+def normalize_audio_minutes(value: object) -> int | None:
+    """Return a positive audio duration in minutes within safe bounds, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        parsed = value
+    else:
+        return None
+    if parsed < MIN_AUDIO_MINUTES or parsed > MAX_AUDIO_MINUTES:
+        return None
+    return parsed
+
+
+def validate_audio_minutes_input(value: object) -> int | None:
+    """Validate an API audio_minutes input, allowing None or a bounded positive int."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"audio_minutes must be a whole number between {MIN_AUDIO_MINUTES} and {MAX_AUDIO_MINUTES:,}, or null."
+        )
+    if value < MIN_AUDIO_MINUTES or value > MAX_AUDIO_MINUTES:
+        raise ValueError(
+            f"audio_minutes must be a whole number between {MIN_AUDIO_MINUTES} and {MAX_AUDIO_MINUTES:,}, or null."
+        )
+    return value
 
 
 def normalize_contributor_credit(
@@ -2709,6 +2743,41 @@ MIGRATIONS = [
         ALTER TABLE candidates ADD COLUMN purchase_price TEXT;
         """,
     ),
+    (
+        AUDIO_MINUTES_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN audio_minutes INTEGER;
+        ALTER TABLE candidates ADD COLUMN audio_minutes INTEGER;
+        """,
+    ),
+    (
+        RECOMMENDED_BY_MIGRATION_VERSION,
+        # Preview branches used version 66 for different fields. The migration
+        # runner tolerates duplicate ADD COLUMN statements on standard upgrades.
+        """
+        ALTER TABLE reads ADD COLUMN audio_minutes INTEGER;
+        ALTER TABLE candidates ADD COLUMN audio_minutes INTEGER;
+        ALTER TABLE reads ADD COLUMN recommended_by TEXT;
+        ALTER TABLE candidates ADD COLUMN recommended_by TEXT;
+        """,
+    ),
+    (
+        MOOD_PACE_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN pace TEXT;
+        ALTER TABLE reads ADD COLUMN moods TEXT;
+        ALTER TABLE candidates ADD COLUMN pace TEXT;
+        ALTER TABLE candidates ADD COLUMN moods TEXT;
+        """,
+    ),
+    (
+        BOOK_QUOTES_RESURFACE_MIGRATION_VERSION,
+        """
+        ALTER TABLE book_quotes ADD COLUMN last_surfaced_at TEXT;
+        CREATE INDEX IF NOT EXISTS idx_book_quotes_resurface
+            ON book_quotes(last_surfaced_at IS NOT NULL, last_surfaced_at ASC, id ASC);
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -2729,6 +2798,7 @@ DIGEST_SETTING_DEFAULTS = {
     "digest_minimum_score": "80",
     "digest_maximum_books": "5",
     "digest_only_new": "1",
+    "digest_include_quote_resurface": "0",
     "digest_app_url": "http://localhost:5173",
     "digest_discord_webhook_url": "",
     "digest_email_to": "",
@@ -8057,6 +8127,8 @@ READING_GOAL_MIN_BOOKS = 1
 READING_GOAL_MAX_BOOKS = 5000
 READING_GOAL_MIN_PAGES = 1
 READING_GOAL_MAX_PAGES = 1_000_000
+READING_GOAL_MIN_HOURS = 1
+READING_GOAL_MAX_HOURS = 10_000
 MAX_READING_GOAL_YEARS = 100
 
 _READING_GOAL_YEAR_RE = re.compile(r"^[1-9][0-9]{3}$")
@@ -8152,14 +8224,23 @@ def parse_reading_goals(raw: object) -> dict[str, dict[str, int | None]]:
                 min_value=READING_GOAL_MIN_PAGES,
                 max_value=READING_GOAL_MAX_PAGES,
             )
+            hours_target = validate_reading_goal_target(
+                raw_entry.get("hours_target"),
+                label="Listening hours target",
+                min_value=READING_GOAL_MIN_HOURS,
+                max_value=READING_GOAL_MAX_HOURS,
+            )
         except ValueError:
             continue
-        if books_target is None and pages_target is None:
+        if books_target is None and pages_target is None and hours_target is None:
             continue
-        result[year_key] = {
+        entry: dict[str, int | None] = {
             "books_target": books_target,
             "pages_target": pages_target,
         }
+        if hours_target is not None:
+            entry["hours_target"] = hours_target
+        result[year_key] = entry
     return dict(sorted(result.items(), key=lambda item: item[0], reverse=True))
 
 
@@ -8199,6 +8280,7 @@ def mutate_reading_goal(
     *,
     books_target: object = None,
     pages_target: object = None,
+    hours_target: object = None,
     clear: bool = False,
     connection=None,
 ) -> tuple[dict[str, int | None] | None, dict[str, dict[str, int | None]], bool]:
@@ -8220,12 +8302,22 @@ def mutate_reading_goal(
             min_value=READING_GOAL_MIN_PAGES,
             max_value=READING_GOAL_MAX_PAGES,
         )
-        if parsed_books is None and parsed_pages is None:
-            raise ValueError("Enter a books target, a pages target, or both.")
+        parsed_hours = validate_reading_goal_target(
+            hours_target,
+            label="Listening hours target",
+            min_value=READING_GOAL_MIN_HOURS,
+            max_value=READING_GOAL_MAX_HOURS,
+        )
+        if parsed_books is None and parsed_pages is None and parsed_hours is None:
+            raise ValueError(
+                "Enter at least one target: books, pages, or listening hours."
+            )
         next_goal = {
             "books_target": parsed_books,
             "pages_target": parsed_pages,
         }
+        if parsed_hours is not None:
+            next_goal["hours_target"] = parsed_hours
 
     def _apply(
         con,
@@ -9002,6 +9094,12 @@ def serialize_book_quote(row: Mapping[str, Any]) -> dict[str, Any]:
     loc_type = str(raw_loc_type).strip() or None if raw_loc_type is not None else None
     raw_loc_value = row.get("location_value")
     loc_value = str(raw_loc_value).strip() or None if raw_loc_value is not None else None
+    raw_last_surfaced = row.get("last_surfaced_at")
+    last_surfaced_at = (
+        str(raw_last_surfaced).strip() or None
+        if raw_last_surfaced is not None
+        else None
+    )
     serialized: dict[str, Any] = {
         "id": int(row["id"]),
         "read_id": int(row["read_id"]),
@@ -9011,6 +9109,7 @@ def serialize_book_quote(row: Mapping[str, Any]) -> dict[str, Any]:
         "note": str(row.get("note") or ""),
         "created_at": str(row.get("created_at") or ""),
         "updated_at": str(row.get("updated_at") or ""),
+        "last_surfaced_at": last_surfaced_at,
     }
     if "book_title" in row:
         serialized["book_title"] = str(row.get("book_title") or "")
@@ -9043,7 +9142,7 @@ def fetch_book_quotes_map(
             fetched.extend(
                 con.execute(
                     "SELECT id, read_id, quote_text, location_type, location_value, "
-                    "note, created_at, updated_at "
+                    "note, created_at, updated_at, last_surfaced_at "
                     f"FROM book_quotes WHERE read_id IN ({placeholders})",
                     chunk,
                 ).fetchall()
@@ -9051,7 +9150,7 @@ def fetch_book_quotes_map(
     else:
         fetched = con.execute(
             "SELECT id, read_id, quote_text, location_type, location_value, "
-            "note, created_at, updated_at "
+            "note, created_at, updated_at, last_surfaced_at "
             "FROM book_quotes"
         ).fetchall()
 
@@ -9062,6 +9161,120 @@ def fetch_book_quotes_map(
     for quotes in grouped.values():
         quotes.sort(key=book_quote_recency_key, reverse=True)
     return grouped
+
+
+def select_resurfaced_quote(
+    con: sqlite3.Connection,
+    *,
+    exclude_id: int | None = None,
+) -> tuple[dict[str, Any] | None, int]:
+    """Select the next least-recently-surfaced quote in round-robin order.
+
+    Returns ``(serialized_quote_or_none, total_quotes)``. Never mutates the
+    database. If ``exclude_id`` matches the only saved quote, falls back to
+    returning that quote so single-quote libraries still have a result.
+    """
+    if not _table_exists(con, "book_quotes"):
+        return None, 0
+    total_row = con.execute(
+        "SELECT COUNT(*) AS total "
+        "FROM book_quotes q "
+        "JOIN reads r ON r.id = q.read_id"
+    ).fetchone()
+    total = int(total_row["total"]) if total_row else 0
+    if total <= 0:
+        return None, 0
+
+    base_select = (
+        "SELECT q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
+        "q.note, q.created_at, q.updated_at, q.last_surfaced_at, "
+        "r.title AS book_title, r.author AS book_author "
+        "FROM book_quotes q "
+        "JOIN reads r ON r.id = q.read_id "
+    )
+    order_clause = (
+        "ORDER BY q.last_surfaced_at IS NOT NULL, q.last_surfaced_at ASC, q.id ASC "
+        "LIMIT 1"
+    )
+    selected = None
+    if exclude_id is not None and exclude_id > 0:
+        selected = con.execute(
+            f"{base_select}WHERE q.id != ? {order_clause}",
+            (exclude_id,),
+        ).fetchone()
+    if selected is None:
+        selected = con.execute(f"{base_select}{order_clause}").fetchone()
+    if selected is None:
+        return None, total
+    return serialize_book_quote(dict(selected)), total
+
+
+def _quote_resurface_now() -> datetime:
+    """Return the current UTC time for quote resurfacing timestamps."""
+    return datetime.now(UTC)
+
+
+def _parse_quote_surfaced_at(raw_value: str) -> datetime | None:
+    text = raw_value.strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=UTC)
+        except ValueError:
+            continue
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _next_quote_surfaced_at(con: sqlite3.Connection) -> str:
+    """Return a strictly monotonic UTC timestamp string for ``last_surfaced_at``.
+
+    Uses microsecond precision and bumps 1 microsecond past the current maximum
+    ``last_surfaced_at`` in ``book_quotes`` when rapid clicks or a stationary
+    clock would otherwise produce a tie.
+    """
+    now_dt = _quote_resurface_now()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=UTC)
+    else:
+        now_dt = now_dt.astimezone(UTC)
+    candidate = now_dt.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+    row = con.execute(
+        "SELECT MAX(last_surfaced_at) AS max_ts "
+        "FROM book_quotes "
+        "WHERE last_surfaced_at IS NOT NULL"
+    ).fetchone()
+    max_raw = row["max_ts"] if row is not None else None
+    if isinstance(max_raw, str) and max_raw.strip():
+        max_ts = max_raw.strip()
+        if candidate <= max_ts:
+            parsed_max = _parse_quote_surfaced_at(max_ts)
+            if parsed_max is not None:
+                bumped = (parsed_max + timedelta(microseconds=1)).strftime(
+                    "%Y-%m-%d %H:%M:%S.%f"
+                )
+                if bumped > max_ts:
+                    return bumped
+    return candidate
+
+
+def mark_quote_surfaced(con: sqlite3.Connection, quote_id: int) -> bool:
+    """Stamp ``last_surfaced_at`` with a strictly monotonic UTC timestamp."""
+    if quote_id <= 0 or not _table_exists(con, "book_quotes"):
+        return False
+    surfaced_at = _next_quote_surfaced_at(con)
+    cursor = con.execute(
+        "UPDATE book_quotes SET last_surfaced_at = ? WHERE id = ?",
+        (surfaced_at, quote_id),
+    )
+    return (cursor.rowcount or 0) > 0
 
 
 def earliest_completion_read_at_map(
