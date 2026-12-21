@@ -23,6 +23,7 @@ import {
   parseAcquiredAtPayload,
   parseAcquisitionSourcePayload,
   parsePurchasePricePayload,
+  parseRecommendedByPayload,
   parseShelfLocationPayload,
 } from "#lib/shelf-acquisition.js";
 import { parseContentWarningsPayload } from "#lib/content-warnings.js";
@@ -53,6 +54,7 @@ type ReadingHistoryRatingResponse = {
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  recommended_by?: string | null;
   content_warnings?: string | null;
   completions?: ReadCompletion[];
   job_id: string | null;
@@ -121,6 +123,10 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "purchase_price",
   );
+  const hasRecommendedBy = Object.prototype.hasOwnProperty.call(
+    record,
+    "recommended_by",
+  );
   const hasContentWarnings = Object.prototype.hasOwnProperty.call(
     record,
     "content_warnings",
@@ -146,6 +152,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasAcquisitionSource &&
     !hasAcquiredAt &&
     !hasPurchasePrice &&
+    !hasRecommendedBy &&
     !hasContentWarnings &&
     !hasNarrator &&
     !hasTranslator &&
@@ -166,6 +173,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     acquisition_source?: string | null;
     acquired_at?: string | null;
     purchase_price?: string | null;
+    recommended_by?: string | null;
     content_warnings?: string | null;
     narrator?: string | null;
     translator?: string | null;
@@ -257,6 +265,18 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       return Response.json({ message: parsedPrice.message }, { status: 400 });
     }
     payload.purchase_price = parsedPrice.value;
+  }
+  if (hasRecommendedBy) {
+    const parsedRecommendedBy = parseRecommendedByPayload(
+      record.recommended_by,
+    );
+    if (!parsedRecommendedBy.ok) {
+      return Response.json(
+        { message: parsedRecommendedBy.message },
+        { status: 400 },
+      );
+    }
+    payload.recommended_by = parsedRecommendedBy.value;
   }
   if (hasContentWarnings) {
     const parsedWarnings = parseContentWarningsPayload(record.content_warnings);

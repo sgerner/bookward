@@ -12,10 +12,12 @@ import {
   normalizeAcquiredAt,
   normalizeAcquisitionSource,
   normalizePurchasePrice,
+  normalizeRecommendedBy,
   normalizeShelfLocation,
   parseAcquiredAtPayload,
   parseAcquisitionSourcePayload,
   parsePurchasePricePayload,
+  parseRecommendedByPayload,
   parseShelfLocationPayload,
 } from "#lib/shelf-acquisition.js";
 import {
@@ -36,12 +38,13 @@ type CandidateMetadataResponse = {
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  recommended_by?: string | null;
   status: string;
   job_id: string | null;
 };
 
 const METADATA_VALIDATION_MESSAGE =
-  "Provide at least one metadata field (owned, book_format, narrator, translator, audio_minutes, shelf_location, acquisition_source, acquired_at, or purchase_price).";
+  "Provide at least one metadata field (owned, book_format, narrator, translator, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, or recommended_by).";
 
 const updateErrorMessage = (error: unknown) =>
   error instanceof Error
@@ -101,6 +104,10 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "purchase_price",
   );
+  const hasRecommendedBy = Object.prototype.hasOwnProperty.call(
+    record,
+    "recommended_by",
+  );
   if (
     !hasOwned &&
     !hasBookFormat &&
@@ -110,7 +117,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasShelfLocation &&
     !hasAcquisitionSource &&
     !hasAcquiredAt &&
-    !hasPurchasePrice
+    !hasPurchasePrice &&
+    !hasRecommendedBy
   ) {
     return Response.json(
       { message: METADATA_VALIDATION_MESSAGE },
@@ -128,6 +136,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     acquisition_source?: string | null;
     acquired_at?: string | null;
     purchase_price?: string | null;
+    recommended_by?: string | null;
   } = {};
 
   if (hasOwned) {
@@ -221,6 +230,19 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     payload.purchase_price = parsedPrice.value;
   }
 
+  if (hasRecommendedBy) {
+    const parsedRecommendedBy = parseRecommendedByPayload(
+      record.recommended_by,
+    );
+    if (!parsedRecommendedBy.ok) {
+      return Response.json(
+        { message: parsedRecommendedBy.message },
+        { status: 400 },
+      );
+    }
+    payload.recommended_by = parsedRecommendedBy.value;
+  }
+
   try {
     const updated = await engine<CandidateMetadataResponse>(
       `/api/recommendations/${parsedId.value}/metadata`,
@@ -240,6 +262,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       acquisition_source: normalizeAcquisitionSource(updated.acquisition_source),
       acquired_at: normalizeAcquiredAt(updated.acquired_at),
       purchase_price: normalizePurchasePrice(updated.purchase_price),
+      recommended_by: normalizeRecommendedBy(updated.recommended_by),
       status: updated.status,
       job_id: updated.job_id ?? null,
     });

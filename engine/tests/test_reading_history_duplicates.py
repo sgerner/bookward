@@ -1325,3 +1325,57 @@ def test_delete_reading_history_entry_prunes_dismissed_duplicate_pairs(database)
     del_recycled = client.delete(f"/api/reading-history/{recycled_b}")
     assert del_recycled.status_code == 200
 
+
+def test_merge_preserves_recommended_by_and_rejects_conflicting_recommenders(database):
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+    with transaction() as con:
+        keeper_a = _insert_read(con, title="Dune", author="Frank Herbert", rating=5)
+        absorbed_a = _insert_read(
+            con, title="Dune: Deluxe Edition", author="Frank Herbert", rating=4.5
+        )
+        con.execute(
+            "UPDATE reads SET recommended_by='Alice' WHERE id=?",
+            (absorbed_a,),
+        )
+
+        keeper_b = _insert_read(con, title="Piranesi", author="Susanna Clarke", rating=5)
+        absorbed_b = _insert_read(
+            con, title="Piranesi (Hardcover)", author="Susanna Clarke", rating=5
+        )
+        con.execute(
+            "UPDATE reads SET recommended_by='Alice' WHERE id=?",
+            (keeper_b,),
+        )
+        con.execute(
+            "UPDATE reads SET recommended_by='Bob' WHERE id=?",
+            (absorbed_b,),
+        )
+
+    # Absorbed recommender is preserved when keeper has none
+    ok_resp = client.post(
+        "/api/reading-history/merge",
+        json={"keeper_id": keeper_a, "absorbed_ids": [absorbed_a]},
+    )
+    assert ok_resp.status_code == 200, ok_resp.text
+    with connect() as con:
+        row = con.execute(
+            "SELECT recommended_by FROM reads WHERE id=?", (keeper_a,)
+        ).fetchone()
+        assert row is not None
+        assert row["recommended_by"] == "Alice"
+
+    # Differing non-empty recommenders return 409 and leave both rows intact
+    conflict_resp = client.post(
+        "/api/reading-history/merge",
+        json={"keeper_id": keeper_b, "absorbed_ids": [absorbed_b]},
+    )
+    assert conflict_resp.status_code == 409
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM reads WHERE id IN (?,?)",
+                (keeper_b, absorbed_b),
+            ).fetchone()[0]
+            == 2
+        )

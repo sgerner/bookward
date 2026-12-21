@@ -5,6 +5,7 @@ import {
   normalizeAcquiredAt,
   normalizeAcquisitionSource,
   normalizePurchasePrice,
+  normalizeRecommendedBy,
   normalizeShelfLocation,
 } from "#lib/shelf-acquisition.js";
 import {
@@ -61,6 +62,7 @@ export type Recommendation = {
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  recommended_by?: string | null;
   active_loan?: BookLoan | null;
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
@@ -112,6 +114,7 @@ export type PageBook = {
   acquisition_source: string | null;
   acquired_at: string | null;
   purchase_price: string | null;
+  recommended_by: string | null;
   active_loan: BookLoan | null;
   saved_at?: string | null;
   shortlist_position?: number | null;
@@ -566,6 +569,7 @@ export function toPageBook(book: Recommendation): PageBook {
     acquisition_source: normalizeAcquisitionSource(book.acquisition_source),
     acquired_at: normalizeAcquiredAt(book.acquired_at),
     purchase_price: normalizePurchasePrice(book.purchase_price),
+    recommended_by: normalizeRecommendedBy(book.recommended_by),
     active_loan: normalizeBookLoan(book.active_loan),
     ...(book.shortlist_position !== undefined
       ? { shortlist_position: normalizeShortlistPosition(book.shortlist_position) }

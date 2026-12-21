@@ -118,10 +118,12 @@ from .shelf_acquisition import (
     normalize_acquired_at,
     normalize_acquisition_source,
     normalize_purchase_price,
+    normalize_recommended_by,
     normalize_shelf_location,
     validate_acquired_at_input,
     validate_acquisition_source_input,
     validate_purchase_price_input,
+    validate_recommended_by_input,
     validate_shelf_location_input,
 )
 from .database import (
@@ -4660,6 +4662,13 @@ def _validate_purchase_price_http(value: Any) -> str | None:
         raise HTTPException(400, str(exc)) from exc
 
 
+def _validate_recommended_by_http(value: Any) -> str | None:
+    try:
+        return validate_recommended_by_input(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 def _validate_contributor_credit_input(value: Any, field_name: str) -> str | None:
     if value is None:
         return None
@@ -4681,6 +4690,7 @@ class CandidateMetadataIn(BaseModel):
     acquisition_source: str | None = None
     acquired_at: str | None = None
     purchase_price: str | None = None
+    recommended_by: str | None = None
 
     @field_validator("owned", mode="before")
     @classmethod
@@ -4729,6 +4739,11 @@ class CandidateMetadataIn(BaseModel):
     def validate_purchase_price(cls, value: Any) -> str | None:
         return _validate_purchase_price_http(value)
 
+    @field_validator("recommended_by", mode="before")
+    @classmethod
+    def validate_recommended_by(cls, value: Any) -> str | None:
+        return _validate_recommended_by_http(value)
+
     @model_validator(mode="after")
     def require_metadata_field(self) -> "CandidateMetadataIn":
         if not (
@@ -4742,12 +4757,13 @@ class CandidateMetadataIn(BaseModel):
                 "acquisition_source",
                 "acquired_at",
                 "purchase_price",
+                "recommended_by",
             }
             & self.model_fields_set
         ):
             raise HTTPException(
                 400,
-                "Provide owned, book_format, narrator, translator, audio_minutes, shelf_location, acquisition_source, acquired_at, or purchase_price to update",
+                "Provide owned, book_format, narrator, translator, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, or recommended_by to update",
             )
         return self
 
@@ -5079,6 +5095,7 @@ class ReadingHistoryRatingIn(BaseModel):
     acquisition_source: str | None = None
     acquired_at: str | None = None
     purchase_price: str | None = None
+    recommended_by: str | None = None
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -5168,6 +5185,11 @@ class ReadingHistoryRatingIn(BaseModel):
     def validate_purchase_price(cls, value: Any) -> str | None:
         return _validate_purchase_price_http(value)
 
+    @field_validator("recommended_by", mode="before")
+    @classmethod
+    def validate_recommended_by(cls, value: Any) -> str | None:
+        return _validate_recommended_by_http(value)
+
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadingHistoryRatingIn":
         if not (
@@ -5187,11 +5209,12 @@ class ReadingHistoryRatingIn(BaseModel):
                 "acquisition_source",
                 "acquired_at",
                 "purchase_price",
+                "recommended_by",
             }
             & self.model_fields_set
         ):
             raise ValueError(
-                "Provide rating, read_at, review, exclude_from_recommendations, tags, owned, book_format, narrator, translator, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, or purchase_price to update"
+                "Provide rating, read_at, review, exclude_from_recommendations, tags, owned, book_format, narrator, translator, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, purchase_price, or recommended_by to update"
             )
         return self
 
@@ -6227,6 +6250,9 @@ def _format_recommendation_item(
     formatted["acquired_at"] = normalize_acquired_at(formatted.get("acquired_at"))
     formatted["purchase_price"] = normalize_purchase_price(
         formatted.get("purchase_price")
+    )
+    formatted["recommended_by"] = normalize_recommended_by(
+        formatted.get("recommended_by")
     )
     formatted["dnf_reason"] = (
         normalize_dnf_reason(formatted.get("dnf_reason"))
@@ -9564,7 +9590,7 @@ def reading_history():
                     "r.additional_authors,r.review,"
                     "r.exclude_from_recommendations,r.tags,r.page_count,r.audio_minutes,"
                     "r.owned,r.book_format,r.narrator,r.translator,r.content_warnings,"
-                    "r.shelf_location,r.acquisition_source,r.acquired_at,r.purchase_price,"
+                    "r.shelf_location,r.acquisition_source,r.acquired_at,r.purchase_price,r.recommended_by,"
                     "m.read_id AS rm_read_id,"
                     "m.verified_work_id AS rm_verified_work_id,"
                     "m.identity_provider AS rm_identity_provider,"
@@ -9585,7 +9611,7 @@ def reading_history():
                     "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
                     "openlibrary_work_id,additional_authors,review,"
                     "exclude_from_recommendations,tags,page_count,audio_minutes,owned,book_format,narrator,translator,content_warnings,"
-                    "shelf_location,acquisition_source,acquired_at,purchase_price FROM reads "
+                    "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by FROM reads "
                     f"ORDER BY {READS_RECENT_ORDER_SQL}"
                 ).fetchall()
             ]
@@ -9745,6 +9771,9 @@ def reading_history():
                     "acquired_at": normalize_acquired_at(raw.get("acquired_at")),
                     "purchase_price": normalize_purchase_price(
                         raw.get("purchase_price")
+                    ),
+                    "recommended_by": normalize_recommended_by(
+                        raw.get("recommended_by")
                     ),
                     "active_loan": active_loans_by_read_id.get(read_id),
                     "content_warnings": _normalize_content_warnings_note(
@@ -10296,6 +10325,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     acquisition_source_updated = "acquisition_source" in payload.model_fields_set
     acquired_at_updated = "acquired_at" in payload.model_fields_set
     purchase_price_updated = "purchase_price" in payload.model_fields_set
+    recommended_by_updated = "recommended_by" in payload.model_fields_set
     affects_scoring = rating_updated or read_at_updated or exclude_updated
     normalized_read_at = (
         _normalize_read_at_input(payload.read_at, payload.timezone)
@@ -10376,6 +10406,11 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             if purchase_price_updated
             else normalize_purchase_price(existing["purchase_price"])
         )
+        new_recommended_by = (
+            payload.recommended_by
+            if recommended_by_updated
+            else normalize_recommended_by(existing["recommended_by"])
+        )
         new_source = str(existing["source"] or "manual")
         if new_source == "demo":
             new_source = "manual_history"
@@ -10385,7 +10420,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             "UPDATE reads SET rating=?, read_at=?, source=?, review=?, "
             "exclude_from_recommendations=?, tags=?, owned=?, book_format=?, "
             "narrator=?, translator=?, audio_minutes=?, content_warnings=?, shelf_location=?, acquisition_source=?, "
-            "acquired_at=?, purchase_price=? WHERE id=?",
+            "acquired_at=?, purchase_price=?, recommended_by=? WHERE id=?",
             (
                 new_rating,
                 new_read_at,
@@ -10403,6 +10438,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 new_acquisition_source,
                 new_acquired_at,
                 new_purchase_price,
+                new_recommended_by,
                 read_id,
             ),
         )
@@ -10737,6 +10773,7 @@ def _serialize_reading_history_read_row(
         ),
         "acquired_at": normalize_acquired_at(updated.get("acquired_at")),
         "purchase_price": normalize_purchase_price(updated.get("purchase_price")),
+        "recommended_by": normalize_recommended_by(updated.get("recommended_by")),
         "content_warnings": _normalize_content_warnings_note(
             updated.get("content_warnings")
         ),
@@ -15081,6 +15118,7 @@ def recommendation_list(
         )
         item["acquired_at"] = normalize_acquired_at(item.get("acquired_at"))
         item["purchase_price"] = normalize_purchase_price(item.get("purchase_price"))
+        item["recommended_by"] = normalize_recommended_by(item.get("recommended_by"))
         item.setdefault("active_loan", None)
         item["explanation"] = normalize_explanation_items(
             _parse_json_list(item.get("explanation")),
@@ -15315,6 +15353,9 @@ def _mark_candidate_read_in_connection(
     candidate_purchase_price = normalize_purchase_price(
         candidate_dict.get("purchase_price")
     )
+    candidate_recommended_by = normalize_recommended_by(
+        candidate_dict.get("recommended_by")
+    )
     if not existing_is_real:
         target_source = "manual_history" if historical else "manual"
         target_rating = rating
@@ -15351,7 +15392,7 @@ def _mark_candidate_read_in_connection(
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
             "openlibrary_work_id,openlibrary_lookup_attempted_at,review,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
-            "shelf_location,acquisition_source,acquired_at,purchase_price) "
+            "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by) "
             "VALUES(?,?,?,?,?,?,?,"
             "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
@@ -15375,6 +15416,7 @@ def _mark_candidate_read_in_connection(
                 candidate_acquisition_source,
                 candidate_acquired_at,
                 candidate_purchase_price,
+                candidate_recommended_by,
             ),
         )
         read_row_id = int(cursor.lastrowid)
@@ -15472,9 +15514,13 @@ def _mark_candidate_read_in_connection(
             normalize_purchase_price(existing.get("purchase_price"))
             or candidate_purchase_price
         )
+        target_recommended_by = (
+            normalize_recommended_by(existing.get("recommended_by"))
+            or candidate_recommended_by
+        )
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, audio_minutes=?, content_warnings=?, "
-            "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=? WHERE id=?",
+            "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=? WHERE id=?",
             (
                 target_rating,
                 target_read_at,
@@ -15492,6 +15538,7 @@ def _mark_candidate_read_in_connection(
                 target_acquisition_source,
                 target_acquired_at,
                 target_purchase_price,
+                target_recommended_by,
                 read_row_id,
             ),
         )
@@ -15514,7 +15561,7 @@ def _mark_candidate_read_in_connection(
         transfer_summary_out.update(transfer_summary)
     read = con.execute(
         "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
-        "shelf_location,acquisition_source,acquired_at,purchase_price "
+        "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by "
         "FROM reads WHERE id=?",
         (read_row_id,),
     ).fetchone()
@@ -15527,7 +15574,7 @@ def _mark_candidate_read_in_connection(
         )
         read = con.execute(
             "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
-            "shelf_location,acquisition_source,acquired_at,purchase_price "
+            "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by "
             "FROM reads WHERE id=?",
             (read["id"],),
         ).fetchone()
@@ -16234,10 +16281,11 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     acquisition_source_updated = "acquisition_source" in payload.model_fields_set
     acquired_at_updated = "acquired_at" in payload.model_fields_set
     purchase_price_updated = "purchase_price" in payload.model_fields_set
+    recommended_by_updated = "recommended_by" in payload.model_fields_set
     with transaction() as con:
         existing = con.execute(
             "SELECT id, status, owned, book_format, narrator, translator, audio_minutes, "
-            "shelf_location, acquisition_source, acquired_at, purchase_price "
+            "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by "
             "FROM candidates WHERE id=?",
             (candidate_id,),
         ).fetchone()
@@ -16288,9 +16336,14 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
             if purchase_price_updated
             else normalize_purchase_price(existing["purchase_price"])
         )
+        next_recommended_by = (
+            payload.recommended_by
+            if recommended_by_updated
+            else normalize_recommended_by(existing["recommended_by"])
+        )
         con.execute(
             "UPDATE candidates SET owned=?, book_format=?, narrator=?, translator=?, audio_minutes=?, "
-            "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, "
+            "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, "
             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (
                 next_owned,
@@ -16302,6 +16355,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
                 next_acquisition_source,
                 next_acquired_at,
                 next_purchase_price,
+                next_recommended_by,
                 candidate_id,
             ),
         )
@@ -16317,6 +16371,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         "acquisition_source": next_acquisition_source,
         "acquired_at": next_acquired_at,
         "purchase_price": next_purchase_price,
+        "recommended_by": next_recommended_by,
         "status": status,
         "job_id": None,
     }
@@ -17075,7 +17130,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         )
         candidate = con.execute(
             f"SELECT c.id,c.status,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.audio_minutes,c.content_warnings,"
-            f"c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,{quality_projection} "
+            f"c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,c.recommended_by,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
             (candidate_id,),
@@ -17184,7 +17239,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                 promoted_prompt_count += sibling_summary.get("reading_challenge_prompts", 0)
             refreshed_meta_row = con.execute(
                 "SELECT tags, owned, book_format, narrator, translator, audio_minutes, content_warnings, "
-                "shelf_location, acquisition_source, acquired_at, purchase_price "
+                "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by "
                 "FROM reads WHERE id=?",
                 (read_id,),
             ).fetchone()
@@ -17202,6 +17257,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     "acquisition_source": refreshed_meta_row["acquisition_source"],
                     "acquired_at": refreshed_meta_row["acquired_at"],
                     "purchase_price": refreshed_meta_row["purchase_price"],
+                    "recommended_by": refreshed_meta_row["recommended_by"],
                 }
         _compact_shortlist_positions_in_connection(con)
         reconcile_hidden_candidates(
@@ -17247,6 +17303,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "acquisition_source": normalize_acquisition_source(read["acquisition_source"]),
         "acquired_at": normalize_acquired_at(read["acquired_at"]),
         "purchase_price": normalize_purchase_price(read["purchase_price"]),
+        "recommended_by": normalize_recommended_by(read["recommended_by"]),
         "content_warnings": _normalize_content_warnings_note(read["content_warnings"]),
         "job_id": job_id,
         "read_work_identities_job_id": read_work_identities_job_id,

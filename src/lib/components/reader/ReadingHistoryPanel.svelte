@@ -271,11 +271,13 @@
   import BookShelfAcquisitionControls from "./BookShelfAcquisitionControls.svelte";
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
+    MAX_RECOMMENDED_BY_LENGTH,
     collectDistinctMetadataValues,
     matchesMetadataFilter,
     normalizeAcquiredAt,
     normalizeAcquisitionSource,
     normalizePurchasePrice,
+    normalizeRecommendedBy,
     normalizeShelfLocation,
     type ShelfAcquisitionMetadata,
   } from "#lib/shelf-acquisition.js";
@@ -639,6 +641,7 @@
   let readingHistoryFormatFilter = $state<BookFormatFilter>("");
   let readingHistoryShelfFilter = $state("");
   let readingHistoryAcquisitionSourceFilter = $state("");
+  let readingHistoryRecommendedByFilter = $state("");
   let readingHistoryOnLoanOnly = $state(false);
   let pendingReadMetadataIds = $state<Set<number>>(new Set());
   let readMetadataErrors = $state<Record<number, string>>({});
@@ -1280,6 +1283,7 @@
       readingHistoryFormatFilter = "";
       readingHistoryShelfFilter = "";
       readingHistoryAcquisitionSourceFilter = "";
+      readingHistoryRecommendedByFilter = "";
     }
     ensureReadHistoryItemVisible(readId);
     await tick();
@@ -2159,6 +2163,7 @@
       narrator?: string | null;
       translator?: string | null;
       audio_minutes?: number | null;
+      recommended_by?: string | null;
       shelf_location?: string | null;
       acquisition_source?: string | null;
       acquired_at?: string | null;
@@ -2195,6 +2200,7 @@
           narrator?: string | null;
           translator?: string | null;
           audio_minutes?: number | null;
+          recommended_by?: string | null;
           shelf_location?: string | null;
           acquisition_source?: string | null;
           acquired_at?: string | null;
@@ -2242,6 +2248,12 @@
           : patch.audio_minutes !== undefined
             ? normalizeAudioMinutes(patch.audio_minutes)
             : normalizeAudioMinutes(item.audio_minutes);
+      const persistedRecommendedBy =
+        payload.item && "recommended_by" in payload.item
+          ? normalizeRecommendedBy(payload.item.recommended_by)
+          : patch.recommended_by !== undefined
+            ? normalizeRecommendedBy(patch.recommended_by)
+            : normalizeRecommendedBy(item.recommended_by);
       const persistedShelfLocation =
         payload.item && "shelf_location" in payload.item
           ? normalizeShelfLocation(payload.item.shelf_location)
@@ -2272,6 +2284,7 @@
         narrator: persistedNarrator,
         translator: persistedTranslator,
         audio_minutes: persistedAudioMinutes,
+        recommended_by: persistedRecommendedBy,
         shelf_location: persistedShelfLocation,
         acquisition_source: persistedAcquisitionSource,
         acquired_at: persistedAcquiredAt,
@@ -2320,6 +2333,12 @@
           persistedAudioMinutes !== null
             ? `Updated audio duration for ${item.title} to ${formatAudioDuration(persistedAudioMinutes)}.`
             : `Cleared audio duration for ${item.title}.`,
+        );
+      } else if (patch.recommended_by !== undefined) {
+        announceActionSuccess(
+          persistedRecommendedBy
+            ? `Updated recommender for ${item.title}.`
+            : `Cleared recommender for ${item.title}.`,
         );
       }
       return true;
@@ -3169,6 +3188,11 @@
       synchronizedReadingHistory.map((item) => item.acquisition_source),
     ),
   );
+  const readingHistoryRecommenders = $derived(
+    collectDistinctMetadataValues(
+      synchronizedReadingHistory.map((item) => item.recommended_by),
+    ),
+  );
 
   const matchingReadingHistory = $derived.by(() => {
     return synchronizedReadingHistory.filter((item) => {
@@ -3193,6 +3217,10 @@
         matchesMetadataFilter(
           item.acquisition_source,
           readingHistoryAcquisitionSourceFilter,
+        ) &&
+        matchesMetadataFilter(
+          item.recommended_by,
+          readingHistoryRecommendedByFilter,
         ) &&
         (!readingHistoryOnLoanOnly || Boolean(item.active_loan)) &&
         (activeReadingHistorySourceFilter === "all" ||
@@ -3684,6 +3712,7 @@
           Boolean(readingHistoryFormatFilter) ||
           Boolean(readingHistoryShelfFilter.trim()) ||
           Boolean(readingHistoryAcquisitionSourceFilter.trim()) ||
+          Boolean(readingHistoryRecommendedByFilter.trim()) ||
           readingHistoryOnLoanOnly ||
           activeReadingHistorySourceFilter !== "all" ||
           activeReadingHistoryTagFilter !== "all",
@@ -4278,6 +4307,7 @@
       readingHistoryFormatFilter = "";
       readingHistoryShelfFilter = "";
       readingHistoryAcquisitionSourceFilter = "";
+      readingHistoryRecommendedByFilter = "";
       readingHistoryOnLoanOnly = false;
       pendingReadMetadataIds = new Set();
       readMetadataErrors = {};
@@ -4697,7 +4727,7 @@
         {#if tasteSummaryOpen}
           <div
             id="reading-history-taste-summary-body"
-            class="mt-4 grid grid-cols-1 gap-5 border-t border-surface-300-700/40 pt-4 md:grid-cols-2 xl:grid-cols-5"
+            class="mt-4 grid grid-cols-1 gap-5 border-t border-surface-300-700/40 pt-4 md:grid-cols-2 xl:grid-cols-3"
           >
             <div class="min-w-0" role="group" aria-labelledby="taste-rating-distribution-label">
               <p id="taste-rating-distribution-label" class="mb-2 flex min-h-10 items-center text-sm font-semibold text-surface-950-50">
@@ -4894,6 +4924,52 @@
                 </div>
               {:else}
                 <p class="text-xs text-surface-700-300">No author data yet.</p>
+              {/if}
+            </div>
+            <div class="min-w-0" role="group" aria-labelledby="taste-top-recommenders-label" data-taste-top-recommenders>
+              <p id="taste-top-recommenders-label" class="mb-2 flex min-h-10 items-center text-sm font-semibold text-surface-950-50">
+                Top recommenders
+              </p>
+              {#if tasteSummary.topRecommenders.length > 0}
+                <div class="space-y-1">
+                  {#each tasteSummary.topRecommenders as recommender (recommender.key)}
+                    {@const active =
+                      readingHistoryRecommendedByFilter.trim().toLowerCase() ===
+                      recommender.key}
+                    <button
+                      type="button"
+                      aria-pressed={active}
+                      data-taste-recommender={recommender.key}
+                      class={`flex min-h-10 w-full flex-col justify-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                      onclick={() => {
+                        readingHistoryRecommendedByFilter = active
+                          ? ""
+                          : recommender.name;
+                        immediate = false;
+                      }}
+                    >
+                      <span class="flex w-full items-center justify-between gap-2 tabular-nums">
+                        <span class="min-w-0 truncate">{recommender.name}</span>
+                        <span class="shrink-0 text-surface-700-300">
+                          {recommender.meanRating !== null && recommender.hitRate !== null
+                            ? `${recommender.bookCount} · ${recommender.meanRating.toFixed(1)}★ · ${Math.round(recommender.hitRate * 100)}% hits`
+                            : `${recommender.bookCount} · Unrated`}
+                        </span>
+                      </span>
+                      <span
+                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                        aria-hidden="true"
+                      >
+                        <span
+                          class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-primary-500/75"}`}
+                          style={`width: ${recommender.percentage.toFixed(1)}%`}
+                        ></span>
+                      </span>
+                    </button>
+                  {/each}
+                </div>
+              {:else}
+                <p class="text-xs text-surface-700-300">No recommenders recorded yet.</p>
               {/if}
             </div>
             <div class="min-w-0" role="group" aria-labelledby="taste-books-by-year-label">
@@ -5355,6 +5431,20 @@
             : "preset-tonal-surface"
         }`}
       />
+      <input
+        type="search"
+        data-reading-history-recommended-by-filter
+        list="reading-history-recommenders"
+        aria-label="Filter read books by recommender"
+        placeholder="Recommended by…"
+        bind:value={readingHistoryRecommendedByFilter}
+        oninput={() => (immediate = false)}
+        class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+          readingHistoryRecommendedByFilter.trim()
+            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+            : "preset-tonal-surface"
+        }`}
+      />
       <datalist id="reading-history-shelf-locations">
         {#each readingHistoryShelfLocations as location (location)}
           <option value={location}></option>
@@ -5365,7 +5455,12 @@
           <option value={source}></option>
         {/each}
       </datalist>
-      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim()}
+      <datalist id="reading-history-recommenders">
+        {#each readingHistoryRecommenders as recommender (recommender)}
+          <option value={recommender}></option>
+        {/each}
+      </datalist>
+      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim()}
         <button
           type="button"
           data-clear-reading-history-owned-format
@@ -5375,6 +5470,7 @@
             readingHistoryFormatFilter = "";
             readingHistoryShelfFilter = "";
             readingHistoryAcquisitionSourceFilter = "";
+            readingHistoryRecommendedByFilter = "";
             readingHistoryOnLoanOnly = false;
             immediate = false;
           }}
@@ -6043,7 +6139,7 @@
               />
             </div>
             <div
-              class={`grid grid-cols-1 gap-2 ${readFormat === "audiobook" || item.audio_minutes != null ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}
+              class={`grid grid-cols-1 gap-2 ${readFormat === "audiobook" || item.audio_minutes != null ? "sm:grid-cols-4" : "sm:grid-cols-3"}`}
             >
               <input
                 type="text"
@@ -6133,6 +6229,30 @@
                   class="input focus-ring min-h-9 rounded-lg px-2.5 py-1 text-xs tabular-nums preset-tonal-surface"
                 />
               {/if}
+              <input
+                type="text"
+                list="reading-history-recommenders"
+                data-read-recommended-by-input={item.id}
+                aria-label={`Recommended by for ${item.title}`}
+                placeholder="Recommended by…"
+                maxlength={MAX_RECOMMENDED_BY_LENGTH}
+                disabled={readMetaPending}
+                value={item.recommended_by ?? ""}
+                onchange={(event) => {
+                  const nextVal = normalizeRecommendedBy(
+                    (event.currentTarget as HTMLInputElement).value,
+                  );
+                  if (nextVal === normalizeRecommendedBy(item.recommended_by)) return;
+                  void persistReadOwnedAndFormat(item, { recommended_by: nextVal });
+                }}
+                onkeydown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    (event.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+                class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+              />
             </div>
             {#if readMetaError}
               <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{readMetaError}</p>
@@ -7307,8 +7427,8 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, format, shelf, acquisition, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, format, shelf, acquisition, recommender, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
         {#if hasActiveTasteFilters}
           <button
             type="button"

@@ -250,6 +250,7 @@ export function matchesReadingHistorySearch(
     tags?: readonly string[] | null;
     shelf_location?: string | null;
     acquisition_source?: string | null;
+    recommended_by?: string | null;
   },
   rawQuery: string,
 ): boolean {
@@ -267,7 +268,7 @@ export function matchesReadingHistorySearch(
     : "";
   const tagsText = (item.tags ?? []).join(" ");
   const haystack = normalizeTextKey(
-    `${item.title} ${contributors} ${item.additional_authors ?? ""} ${item.narrator ?? ""} ${item.translator ?? ""} ${item.source} ${sourceLabel} ${sourceProvider} ${item.isbn ?? ""} ${tagsText} ${item.shelf_location ?? ""} ${item.acquisition_source ?? ""}`,
+    `${item.title} ${contributors} ${item.additional_authors ?? ""} ${item.narrator ?? ""} ${item.translator ?? ""} ${item.source} ${sourceLabel} ${sourceProvider} ${item.isbn ?? ""} ${tagsText} ${item.shelf_location ?? ""} ${item.acquisition_source ?? ""} ${item.recommended_by ?? ""}`,
   );
   if (haystack.includes(normalizedQuery)) {
     return true;

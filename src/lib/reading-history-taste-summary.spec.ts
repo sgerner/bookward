@@ -68,6 +68,7 @@ describe("reading-history-taste-summary", () => {
     expect(summary.positiveCount).toBe(0);
     expect(summary.positiveShare).toBeNull();
     expect(summary.topAuthors).toEqual([]);
+    expect(summary.topRecommenders).toEqual([]);
     expect(summary.years).toEqual([]);
     expect(summary.undatedCount).toBe(0);
     expect(summary.undatedPercentage).toBe(0);
@@ -612,4 +613,64 @@ describe("reading-history-taste-summary", () => {
     expect(progress.pagesPercent).toBeNull();
     expect(progress.hasGoal).toBe(true);
   });
+
+  it("computes topRecommenders with case-insensitive grouping, mean rating, hit rate, and unrated handling", () => {
+    const items: TasteSummarySourceItem[] = [
+      { author: "Author 1", rating: 5, read_at: null, recommended_by: "Alice" },
+      { author: "Author 2", rating: 4, read_at: null, recommended_by: " alice " },
+      { author: "Author 3", rating: 2.5, read_at: null, recommended_by: "ALICE" },
+      { author: "Author 4", rating: null, read_at: null, recommended_by: "Alice" },
+      { author: "Author 5", rating: 4.5, read_at: null, recommended_by: "Book Club" },
+      { author: "Author 6", rating: 3.5, read_at: null, recommended_by: "Book Club" },
+      { author: "Author 7", rating: null, read_at: null, recommended_by: "Unrated Friend" },
+      { author: "Author 8", rating: null, read_at: null, recommended_by: "unrated friend" },
+      { author: "Author 9", rating: 5, read_at: null, recommended_by: "Carol" },
+      { author: "Author 10", rating: 3, read_at: null, recommended_by: "Dave" },
+      { author: "Author 11", rating: 4, read_at: null, recommended_by: "Eve" },
+      { author: "Author 12", rating: 5, read_at: null, recommended_by: "   " },
+      { author: "Author 13", rating: 5, read_at: null, recommended_by: null },
+    ];
+
+    const summary = computeReadingHistoryTasteSummary(items);
+    expect(summary.topRecommenders).toHaveLength(5);
+
+    expect(summary.topRecommenders[0]).toMatchObject({
+      key: "alice",
+      name: "Alice",
+      bookCount: 4,
+      ratedCount: 3,
+      positiveCount: 2,
+      percentage: 100,
+    });
+    expect(summary.topRecommenders[0].meanRating).toBeCloseTo((5 + 4 + 2.5) / 3, 5);
+    expect(summary.topRecommenders[0].hitRate).toBeCloseTo(2 / 3, 5);
+
+    expect(summary.topRecommenders[1]).toMatchObject({
+      key: "book club",
+      name: "Book Club",
+      bookCount: 2,
+      ratedCount: 2,
+      positiveCount: 2,
+      meanRating: 4,
+      hitRate: 1,
+      percentage: 50,
+    });
+
+    // Unrated recommender has 2 books, null meanRating and null hitRate
+    expect(summary.topRecommenders[2]).toMatchObject({
+      key: "unrated friend",
+      name: "Unrated Friend",
+      bookCount: 2,
+      ratedCount: 0,
+      positiveCount: 0,
+      meanRating: null,
+      hitRate: null,
+      percentage: 50,
+    });
+
+    // Remaining single-book recommenders sorted by meanRating desc
+    expect(summary.topRecommenders[3].name).toBe("Carol");
+    expect(summary.topRecommenders[4].name).toBe("Eve");
+  });
+
 });

@@ -134,6 +134,57 @@ describe("PUT /api/reading-history/[id] proxy tags", () => {
     expect(
       (await PUT(makeEvent("7", { purchase_price: "9".repeat(41) }))).status,
     ).toBe(400);
+    expect(
+      (await PUT(makeEvent("7", { recommended_by: "r".repeat(121) }))).status,
+    ).toBe(400);
+    expect((await PUT(makeEvent("7", { recommended_by: 42 }))).status).toBe(
+      400,
+    );
     expect(mockedEngine).not.toHaveBeenCalled();
+  });
+
+  it("normalizes and forwards recommended_by updates and clears blanks to null", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 7,
+      title: "Dune",
+      author: "Frank Herbert",
+      rating: 5,
+      read_at: "2026-01-02",
+      source: "manual",
+      created_at: "2026-01-02T00:00:00Z",
+      recommended_by: "Book Club",
+      job_id: null,
+    });
+
+    const response = await PUT(
+      makeEvent("7", { recommended_by: "  Book\tClub  " }),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngine).toHaveBeenCalledWith("/api/reading-history/7", {
+      method: "PUT",
+      body: JSON.stringify({ recommended_by: "Book Club" }),
+    });
+    const body = await response.json();
+    expect(body.job_id).toBeNull();
+    expect(body.item.recommended_by).toBe("Book Club");
+
+    mockedEngine.mockResolvedValueOnce({
+      id: 7,
+      title: "Dune",
+      author: "Frank Herbert",
+      rating: 5,
+      read_at: "2026-01-02",
+      source: "manual",
+      created_at: "2026-01-02T00:00:00Z",
+      recommended_by: null,
+      job_id: null,
+    });
+    const clearResp = await PUT(makeEvent("7", { recommended_by: "  " }));
+    expect(clearResp.status).toBe(200);
+    expect(mockedEngine).toHaveBeenLastCalledWith("/api/reading-history/7", {
+      method: "PUT",
+      body: JSON.stringify({ recommended_by: null }),
+    });
   });
 });

@@ -4460,6 +4460,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
         READING_CHALLENGES_MIGRATION_VERSION,
         READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION,
         READS_REVIEW_MIGRATION_VERSION,
+        RECOMMENDED_BY_MIGRATION_VERSION,
         SHELF_ACQUISITION_MIGRATION_VERSION,
         SHORTLIST_POSITION_MIGRATION_VERSION,
     )
@@ -4489,7 +4490,8 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     assert CONTENT_WARNINGS_MIGRATION_VERSION < MIGRATIONS[-1][0]
     assert NARRATOR_TRANSLATOR_MIGRATION_VERSION < MIGRATIONS[-1][0]
     assert SHELF_ACQUISITION_MIGRATION_VERSION < MIGRATIONS[-1][0]
-    assert AUDIO_MINUTES_MIGRATION_VERSION == MIGRATIONS[-1][0]
+    assert RECOMMENDED_BY_MIGRATION_VERSION == MIGRATIONS[-1][0]
+    assert AUDIO_MINUTES_MIGRATION_VERSION < RECOMMENDED_BY_MIGRATION_VERSION
     db_module._validate_migrations()
 
     for invalid_migrations in (

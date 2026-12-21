@@ -57,6 +57,7 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       acquisition_source: null,
       acquired_at: null,
       purchase_price: null,
+      recommended_by: null,
       status: "saved",
       job_id: null,
     });
@@ -100,6 +101,7 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       acquisition_source: null,
       acquired_at: null,
       purchase_price: null,
+      recommended_by: null,
       status: "saved",
       job_id: null,
     });
@@ -151,6 +153,7 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       acquisition_source: "Powell's",
       acquired_at: "2025-11",
       purchase_price: "$18.50",
+      recommended_by: null,
       status: "saved",
       job_id: null,
     });
@@ -226,6 +229,12 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
     expect((await PUT(makeEvent("14", { audio_minutes: 12.5 }))).status).toBe(400);
     expect((await PUT(makeEvent("14", { audio_minutes: "120" }))).status).toBe(400);
     expect((await PUT(makeEvent("14", { audio_minutes: 60001 }))).status).toBe(400);
+    expect(
+      (await PUT(makeEvent("14", { recommended_by: "r".repeat(121) }))).status,
+    ).toBe(400);
+    expect((await PUT(makeEvent("14", { recommended_by: 99 }))).status).toBe(
+      400,
+    );
     expect(mockedEngine).not.toHaveBeenCalled();
   });
 
@@ -275,6 +284,51 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       id: 14,
       audio_minutes: null,
     });
+  });
+
+  it("normalizes and forwards recommended_by updates and clears blanks to null", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 14,
+      owned: false,
+      book_format: null,
+      recommended_by: "Alice Smith",
+      status: "saved",
+      job_id: null,
+    });
+
+    const response = await PUT(
+      makeEvent("14", { recommended_by: "  Alice\n  Smith  " }),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngine).toHaveBeenCalledWith(
+      "/api/recommendations/14/metadata",
+      {
+        method: "PUT",
+        body: JSON.stringify({ recommended_by: "Alice Smith" }),
+      },
+    );
+    const body = await response.json();
+    expect(body.recommended_by).toBe("Alice Smith");
+
+    mockedEngine.mockResolvedValueOnce({
+      id: 14,
+      owned: false,
+      book_format: null,
+      recommended_by: null,
+      status: "saved",
+      job_id: null,
+    });
+    const clearResp = await PUT(makeEvent("14", { recommended_by: "   " }));
+    expect(clearResp.status).toBe(200);
+    expect(mockedEngine).toHaveBeenLastCalledWith(
+      "/api/recommendations/14/metadata",
+      {
+        method: "PUT",
+        body: JSON.stringify({ recommended_by: null }),
+      },
+    );
+    expect(await clearResp.json()).toMatchObject({ id: 14, recommended_by: null });
   });
 
   it("forwards upstream engine errors with mapped status code", async () => {
