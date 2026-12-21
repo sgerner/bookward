@@ -1422,4 +1422,11 @@ def merge_reading_history_entries(
         "completions": completions,
         "absorbed_ids": clean_absorbed,
         "summary": summary,
+        "pre_merge_reads": [
+            {
+                "title": row.get("title"),
+                "author": row.get("author"),
+            }
+            for row in all_rows
+        ],
     }
