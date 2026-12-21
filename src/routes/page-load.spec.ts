@@ -3660,4 +3660,97 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       dialogTitle: "Remove from read",
     });
   });
+
+  it("preloads SourcesView for check_q/check_isbn without view=sources and SSR-renders prefilled Check a book results and errors", async () => {
+    const deepLinkUrl = new URL("http://bookward.test/?check_q=Dune");
+    mockPage.url = deepLinkUrl;
+    mockPage.shallow = null;
+
+    const resolvedWithResults = await runLoad(deepLinkUrl.href, {
+      initialBookCheckSearch: {
+        query: "Dune",
+        results: [
+          {
+            title: "Dune",
+            author: "Frank Herbert",
+            description: "Desert planet classic.",
+            cover_url: "",
+            genres: ["Science Fiction"],
+            release_date: "1965-08-01",
+            publish_year: 1965,
+            isbn13: "9780441172719",
+            isbn10: "0441172717",
+            provider: "openlibrary",
+            provider_id: "OL893415W",
+            library_status: null,
+            library_rating: null,
+            candidate_id: null,
+          },
+        ],
+        attempted: true,
+        error: null,
+      },
+    });
+    expect(resolvedWithResults.initialSourcesView).toBe(SourcesView);
+    expect(resolvedWithResults.initialSettingsView).toBeNull();
+
+    const { body: resultsBody } = render(Page, {
+      props: {
+        data: resolvedWithResults as never,
+        form: null,
+      },
+    });
+    expect(resultsBody).toContain('id="sources-check-book-heading"');
+    expect(resultsBody).toContain('value="Dune"');
+    expect(resultsBody).toContain("Catalog matches (1)");
+    expect(resultsBody).toContain("Frank Herbert");
+
+    const invalidUrl = new URL("http://bookward.test/?check_isbn=9780441172710");
+    mockPage.url = invalidUrl;
+    const resolvedWithError = await runLoad(invalidUrl.href, {
+      initialBookCheckSearch: {
+        query: "9780441172710",
+        results: [],
+        attempted: false,
+        error: "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
+      },
+    });
+    expect(resolvedWithError.initialSourcesView).toBe(SourcesView);
+
+    const { body: errorBody } = render(Page, {
+      props: {
+        data: resolvedWithError as never,
+        form: null,
+      },
+    });
+    expect(errorBody).toContain('id="check-book-validation-guidance"');
+    expect(errorBody).toContain(
+      "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
+    );
+    expect(errorBody).toContain('value="9780441172710"');
+    expect(errorBody).not.toContain("No catalog matches found.");
+  });
+
+  it("SSR-renders the Quick-check bookmarklet card in SettingsView with a draggable javascript: link and copy button", async () => {
+    const settingsUrl = new URL("https://bookward.example/?view=settings");
+    mockPage.url = settingsUrl;
+    mockPage.shallow = null;
+
+    const resolved = await runLoad(settingsUrl.href);
+    expect(resolved.initialSettingsView).toBe(SettingsView);
+
+    const { body } = render(Page, {
+      props: {
+        data: resolved as never,
+        form: null,
+      },
+    });
+    expect(body).toContain('id="settings-bookmarklet"');
+    expect(body).toContain("Quick-check bookmarklet");
+    expect(body).toContain("Check in Bookward");
+    expect(body).toContain("Copy bookmarklet URL");
+    expect(body).toContain('draggable="true"');
+    expect(body).toContain('href="javascript:(function(){');
+    expect(body).toContain("https://bookward.example/?view=sources");
+  });
 });

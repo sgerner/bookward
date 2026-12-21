@@ -4,6 +4,8 @@ import csv
 import io
 import json
 import re
+import zipfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -18,6 +20,7 @@ from afterword_engine.library_export import (
     LIBRARY_CSV_HEADERS,
     LIBRARY_EXPORT_SCHEMA_VERSION,
     export_library_csv,
+    export_library_markdown_zip,
     neutralize_csv_cell,
 )
 from afterword_engine.main import app
@@ -1520,3 +1523,313 @@ def test_export_library_includes_recommended_by_with_csv_neutralization_and_roun
         assert row is not None
         assert row["recommended_by"] == "Book Club"
 
+
+def _parse_frontmatter(markdown: str) -> tuple[dict[str, object], str]:
+    """Parse strict double-quoted YAML frontmatter emitted by export_library_markdown_zip."""
+    assert markdown.startswith("---\n"), f"Missing frontmatter start: {markdown[:60]!r}"
+    end_idx = markdown.index("\n---\n", 4)
+    fm_lines = markdown[4:end_idx].splitlines()
+    body = markdown[end_idx + 5 :]
+
+    parsed: dict[str, object] = {}
+    current_list_key: str | None = None
+    for line in fm_lines:
+        if line.startswith("  - "):
+            assert current_list_key is not None, f"Unexpected list item: {line!r}"
+            existing = parsed[current_list_key]
+            assert isinstance(existing, list)
+            existing.append(json.loads(line[4:]))
+            continue
+
+        current_list_key = None
+        key, sep, raw_val = line.partition(":")
+        assert sep == ":", f"Invalid frontmatter line: {line!r}"
+        key = key.strip()
+        raw_val = raw_val.strip()
+        if raw_val == "":
+            parsed[key] = []
+            current_list_key = key
+        elif raw_val == "true":
+            parsed[key] = True
+        elif raw_val == "false":
+            parsed[key] = False
+        elif raw_val.startswith('"'):
+            parsed[key] = json.loads(raw_val)
+        elif re.fullmatch(r"-?\d+", raw_val):
+            parsed[key] = int(raw_val)
+        else:
+            parsed[key] = float(raw_val)
+
+    return parsed, body
+
+
+def test_export_library_markdown_zip_endpoint_and_folders(database) -> None:
+    headers = authenticated_headers()
+    _seed_sample_library()
+
+    with TestClient(app) as client:
+        res = client.get("/api/export/library?format=markdown_zip", headers=headers)
+        assert res.status_code == 200
+        assert res.headers["content-type"] == "application/zip"
+        assert res.headers["cache-control"] == "private, no-store"
+        assert re.match(
+            r'^attachment; filename="bookward-library-\d{4}-\d{2}-\d{2}\.zip"$',
+            res.headers["content-disposition"],
+        )
+
+        with zipfile.ZipFile(io.BytesIO(res.content), "r") as zf:
+            assert zf.testzip() is None
+            names = zf.namelist()
+            assert names == [
+                "reads/The Left Hand of Darkness.md",
+                "reads/A Technical Manual.md",
+                "shortlist/The Dispossessed.md",
+                "shortlist/Piranesi.md",
+                "decisions/Endless Tome.md",
+                "decisions/Not My Genre.md",
+                "decisions/Someday Novel.md",
+            ]
+
+            lh_text = zf.read("reads/The Left Hand of Darkness.md").decode("utf-8")
+            fm, body = _parse_frontmatter(lh_text)
+            assert fm["title"] == "The Left Hand of Darkness"
+            assert fm["author"] == "Ursula K. Le Guin"
+            assert fm["status"] == "read"
+            assert fm["rating"] == 5
+            assert fm["read_at"] == "2025-01-15"
+            assert fm["isbn"] == "9780441478125"
+            assert fm["tags"] == ["sci-fi-classics", "winter"]
+            assert fm["page_count"] == 304
+            assert fm["owned"] is True
+            assert fm["book_format"] == "print"
+            assert "# The Left Hand of Darkness" in body
+            assert "*by Ursula K. Le Guin*" in body
+            assert "## Review\n\nStill unmatched." in body
+            assert "## Reading History" in body
+            assert "- **2025-01-15** — Rating: 5/5" in body
+            assert "Second readthrough was even richer." in body
+            assert "- **2020-02-01** — Rating: 4.5/5" in body
+
+            piranesi_text = zf.read("shortlist/Piranesi.md").decode("utf-8")
+            piranesi_fm, piranesi_body = _parse_frontmatter(piranesi_text)
+            assert piranesi_fm["status"] == "saved"
+            assert piranesi_fm["shortlist_position"] == 2
+            assert piranesi_fm["book_format"] == "audiobook"
+            assert "## Notes\n\nRead in autumn" in piranesi_body
+
+            dnf_text = zf.read("decisions/Endless Tome.md").decode("utf-8")
+            dnf_fm, dnf_body = _parse_frontmatter(dnf_text)
+            assert dnf_fm["status"] == "dnf"
+            assert "## Notes\n\nLost steam halfway" in dnf_body
+
+
+def test_export_library_markdown_zip_yaml_escaping_metadata_and_quotes() -> None:
+    fixed_now = datetime(2026, 5, 10, 14, 30, 0, tzinfo=UTC)
+    payload = {
+        "schema_version": 1,
+        "exported_at": "2026-05-10T14:30:00Z",
+        "reads": [
+            {
+                "title": 'Café: "Quotes" & Backslash\\Line\nBreak — 日本語',
+                "author": 'O\'Connor: "Jr."',
+                "narrator": "Narrator: One",
+                "translator": "Translator: Two",
+                "recommended_by": "Alice: Book Club",
+                "rating": 4.5,
+                "read_at": "2026-05-01",
+                "isbn": "9780143127741",
+                "review": "Line one.\r\nLine two with: colons & #hashes.",
+                "content_warnings": "Violence: mild",
+                "tags": ["sci-fi: classic", 'has "quotes"'],
+                "page_count": 320,
+                "source": "manual",
+                "exclude_from_recommendations": True,
+                "owned": True,
+                "book_format": "print",
+                "shelf_location": "Study · Shelf #2",
+                "acquisition_source": "Local Shop",
+                "acquired_at": "2026-04-12",
+                "purchase_price": "$18.50",
+                "completions": [],
+                "lists": [
+                    {"list": "Favorites: 2026", "position": 1, "note": "Top pick"},
+                ],
+                "active_loan": {
+                    "direction": "lent",
+                    "counterparty": "Alex",
+                    "loaned_at": "2026-05-02",
+                    "due_at": "2026-05-20",
+                    "note": "Signed copy",
+                },
+                "quotes": [
+                    {
+                        "quote_text": "First line of quote.\n\nSecond paragraph of quote.",
+                        "location_type": "page",
+                        "location_value": "42-43",
+                        "note": "Key theme here.",
+                    },
+                    {
+                        "quote_text": "Another memorable passage.",
+                        "location_type": "percent",
+                        "location_value": "75",
+                        "note": "",
+                    },
+                ],
+            }
+        ],
+        "shortlist": [],
+        "decisions": [
+            {
+                "title": "DNF Book",
+                "author": "Some Author",
+                "status": "dnf",
+                "note": "Too slow",
+                "tags": [],
+                "owned": False,
+                "decision_at": "2026-05-03 10:00:00",
+                "dnf_reason": "pacing",
+                "affects_taste": True,
+            }
+        ],
+    }
+
+    zip_a = export_library_markdown_zip(payload, now=fixed_now)
+    zip_b = export_library_markdown_zip(payload, now=fixed_now)
+    assert zip_a == zip_b
+
+    with zipfile.ZipFile(io.BytesIO(zip_a), "r") as zf:
+        assert zf.testzip() is None
+        infos = zf.infolist()
+        assert len(infos) == 2
+        for info in infos:
+            assert info.date_time == (2026, 5, 10, 14, 30, 0)
+
+        read_entry = infos[0].filename
+        assert read_entry.startswith("reads/")
+        assert read_entry.endswith(".md")
+        md_text = zf.read(read_entry).decode("utf-8")
+        fm, body = _parse_frontmatter(md_text)
+
+        assert fm["title"] == 'Café: "Quotes" & Backslash\\Line\nBreak — 日本語'
+        assert fm["author"] == 'O\'Connor: "Jr."'
+        assert fm["narrator"] == "Narrator: One"
+        assert fm["translator"] == "Translator: Two"
+        assert fm["recommended_by"] == "Alice: Book Club"
+        assert fm["rating"] == 4.5
+        assert fm["content_warnings"] == "Violence: mild"
+        assert fm["tags"] == ["sci-fi: classic", 'has "quotes"']
+        assert fm["lists"] == ["Favorites: 2026"]
+        assert fm["shelf_location"] == "Study · Shelf #2"
+        assert fm["loan_direction"] == "lent"
+        assert fm["loan_counterparty"] == "Alex"
+        assert fm["loaned_at"] == "2026-05-02"
+        assert fm["loan_due_at"] == "2026-05-20"
+        assert fm["loan_note"] == "Signed copy"
+        assert fm["exclude_from_recommendations"] is True
+
+        assert "## List Notes\n\n- **Favorites: 2026**: Top pick" in body
+        assert "## Saved Quotes" in body
+        assert "> First line of quote.\n>\n> Second paragraph of quote." in body
+        assert "— *pp. 42-43*" in body
+        assert "Note: Key theme here." in body
+        assert "> Another memorable passage." in body
+        assert "— *75%*" in body
+
+        dnf_fm, _ = _parse_frontmatter(zf.read("decisions/DNF Book.md").decode("utf-8"))
+        assert dnf_fm["dnf_reason"] == "pacing"
+        assert dnf_fm["affects_taste"] is True
+
+
+def test_export_library_markdown_zip_sanitizes_filenames_and_disambiguates_collisions() -> None:
+    payload = {
+        "exported_at": "2026-05-10T14:30:00Z",
+        "reads": [
+            {"title": "../../etc/passwd", "author": "A"},
+            {"title": "CON", "author": "B"},
+            {"title": "nul.txt", "author": "C"},
+            {"title": "Dune", "author": "Frank Herbert"},
+            {"title": "dune", "author": "Another Edition"},
+            {"title": "Dune", "author": "Third Copy"},
+            {"title": "   \x00\x07///...   ", "author": "Empty Sanitized"},
+        ],
+        "shortlist": [
+            {"title": "Dune", "author": "Frank Herbert", "status": "saved"},
+        ],
+        "decisions": [],
+    }
+
+    raw_zip = export_library_markdown_zip(payload)
+    with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+        names = zf.namelist()
+        assert len(names) == 8
+        assert len({n.casefold() for n in names}) == 8
+
+        for name in names:
+            assert not name.startswith("/")
+            assert ".." not in name
+            assert "\\" not in name
+            folder, _, filename = name.partition("/")
+            assert folder in {"reads", "shortlist", "decisions"}
+            assert "/" not in filename
+            stem = filename.removesuffix(".md")
+            assert stem.split(".", 1)[0].upper() not in {"CON", "NUL", "PRN", "AUX"}
+
+        assert "reads/book-CON.md" in names
+        assert "reads/book-nul.txt.md" in names
+        assert "reads/Dune.md" in names
+        assert "reads/dune-2.md" in names
+        assert "reads/Dune-3.md" in names
+        assert "reads/untitled.md" in names
+        assert "shortlist/Dune.md" in names
+
+
+def test_export_library_markdown_zip_empty_profile_invalid_format_and_tenancy(
+    database,
+) -> None:
+    admin_headers = authenticated_headers()
+
+    other_account = profiles.create_account("reader-md-b", "Another-Valid-Pass-99!")
+    profiles.update_password(other_account["id"], "Another-Valid-Pass-99!")
+    with profile_scope(other_account["profile_id"]):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads (title, author, rating, source) VALUES (?, ?, ?, ?)",
+                ("Profile B Exclusive", "Author B", 5.0, "manual"),
+            )
+
+    other_session_id, _ = profiles.create_session(other_account["id"])
+    other_headers = {"x-bookward-session": other_session_id}
+
+    with TestClient(app) as client:
+        with transaction() as con:
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM candidates")
+
+        empty_res = client.get(
+            "/api/export/library?format=markdown_zip", headers=admin_headers
+        )
+        assert empty_res.status_code == 200
+        assert empty_res.headers["content-type"] == "application/zip"
+        with zipfile.ZipFile(io.BytesIO(empty_res.content), "r") as zf:
+            assert zf.namelist() == []
+
+        bad_res = client.get("/api/export/library?format=xml", headers=admin_headers)
+        assert bad_res.status_code == 400
+        detail = bad_res.json()["detail"]
+        assert "csv" in detail
+        assert "json" in detail
+        assert "markdown_zip" in detail
+
+        res_a = client.get(
+            "/api/export/library?format=markdown_zip", headers=admin_headers
+        )
+        res_b = client.get(
+            "/api/export/library?format=markdown_zip", headers=other_headers
+        )
+        assert res_a.status_code == 200
+        assert res_b.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(res_a.content), "r") as zf_a:
+            assert zf_a.namelist() == []
+        with zipfile.ZipFile(io.BytesIO(res_b.content), "r") as zf_b:
+            assert zf_b.namelist() == ["reads/Profile B Exclusive.md"]

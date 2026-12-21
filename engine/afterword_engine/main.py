@@ -83,6 +83,7 @@ from .calendar_export import (
 from .library_export import (
     export_library_csv,
     export_library_json,
+    export_library_markdown_zip,
     library_export_filename,
 )
 from .personal_tags import (
@@ -210,6 +211,10 @@ from .book_quotes import (
     validate_quote_location,
     validate_quote_note,
     validate_quote_text,
+)
+from .quote_import import (
+    commit_quote_import,
+    preview_quote_import,
 )
 from .backups import (
     BackupError,
@@ -10683,6 +10688,25 @@ def merge_reading_history(payload: ReadingHistoryMergeIn):
                 absorbed_ids=payload.absorbed_ids,
                 overrides=overrides,
             )
+            active_reads = [
+                dict(row)
+                for row in con.execute(
+                    "SELECT title, author, rating, exclude_from_recommendations "
+                    "FROM reads WHERE COALESCE(exclude_from_recommendations, 0) = 0"
+                ).fetchall()
+            ]
+            seen_scrub_targets: set[tuple[str, str]] = set()
+            for scrub_read in (*result["pre_merge_reads"], result["keeper_row"]):
+                target_key = (
+                    str(scrub_read.get("title") or ""),
+                    str(scrub_read.get("author") or ""),
+                )
+                if target_key in seen_scrub_targets:
+                    continue
+                seen_scrub_targets.add(target_key)
+                _scrub_deleted_read_explanations_in_connection(
+                    con, scrub_read, active_reads
+                )
     except DuplicateMergeError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc
 
@@ -18519,6 +18543,7 @@ def _import_csv_and_enqueue_jobs(
 @app.get("/api/export/library")
 def export_library(format: Annotated[str, Query()] = "csv") -> Response:
     normalized = (format or "").strip().lower()
+    payload: str | bytes
     if normalized == "csv":
         payload = export_library_csv()
         media_type = "text/csv; charset=utf-8"
@@ -18527,9 +18552,13 @@ def export_library(format: Annotated[str, Query()] = "csv") -> Response:
         payload = export_library_json()
         media_type = "application/json; charset=utf-8"
         filename = library_export_filename("json")
+    elif normalized == "markdown_zip":
+        payload = export_library_markdown_zip()
+        media_type = "application/zip"
+        filename = library_export_filename("zip")
     else:
         raise HTTPException(
-            400, "Unsupported export format. Use 'csv' or 'json'."
+            400, "Unsupported export format. Use 'csv', 'json', or 'markdown_zip'."
         )
     return Response(
         content=payload,
@@ -18632,6 +18661,45 @@ def export_upcoming_releases_ics(
             "Cache-Control": "private, no-store",
         },
     )
+
+
+@fenced_async
+async def _preview_quotes_upload(file: UploadFile, request: Request | None = None):
+    payload = await _read_csv_upload_bytes(file, request)
+    if isinstance(payload, JSONResponse):
+        return payload
+
+    async def _run_preview() -> dict[str, Any]:
+        return await ingestion.run_in_import_worker(preview_quote_import, payload)
+
+    return await _run_cancellable_import_task(_run_preview, request)
+
+
+@fenced_async
+async def _import_quotes_upload(file: UploadFile, request: Request | None = None):
+    payload = await _read_csv_upload_bytes(file, request)
+    if isinstance(payload, JSONResponse):
+        return payload
+
+    async def _run_serialized_import() -> dict[str, Any]:
+        async with ingestion.serialize_profile_import():
+            return await ingestion.run_in_import_worker(commit_quote_import, payload)
+
+    return await _run_cancellable_import_task(_run_serialized_import, request)
+
+
+@app.post("/api/quotes/import/preview")
+async def preview_quotes_import_route(
+    request: Request, file: Annotated[UploadFile, File()]
+):
+    return await _preview_quotes_upload(file, request)
+
+
+@app.post("/api/quotes/import")
+async def commit_quotes_import_route(
+    request: Request, file: Annotated[UploadFile, File()]
+):
+    return await _import_quotes_upload(file, request)
 
 
 @app.post("/api/import/csv/preview")

@@ -1445,3 +1445,350 @@ def test_delete_with_excluded_sibling_scrubs_stale_explanations(tmp_path, monkey
 
         explanations = _recommendation_explanations_by_id(client)
         assert explanations[cand["id"]] == ["From Test Feed"]
+
+
+def _candidate_explanation(con, candidate_id: int) -> list[str]:
+    return json.loads(
+        con.execute(
+            "SELECT explanation FROM candidates WHERE id=?", (candidate_id,)
+        ).fetchone()[0]
+    )
+
+
+def test_duplicate_merge_scrubs_absorbed_excluded_downgraded_and_overridden_explanations(
+    tmp_path, monkeypatch
+):
+    from auth_helpers import authenticated_headers
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "merge_scrub.db"))
+    initialize(seed_demo=False)
+    headers = authenticated_headers()
+
+    with transaction() as con:
+        # 1. Absorbed edition title disappears while keeper title & author stay backed.
+        keep_ed = _seed_read_with_exclusion(
+            con, title="Dune", author="Frank Herbert", rating=5.0
+        )
+        absorb_ed = _seed_read_with_exclusion(
+            con,
+            title="Dune (Deluxe Collector Edition)",
+            author="Frank Herbert",
+            rating=5.0,
+        )
+        cand_absorbed_rec = _seed_source_and_candidate(
+            con,
+            title="Desert Orbit",
+            author="Frank Herbert",
+            explanation=[
+                format_positive_read_explanation("Dune (Deluxe Collector Edition)"),
+                format_positive_read_explanation("Dune"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="desert-orbit|frank-herbert",
+        )
+        cand_absorbed_saved = _seed_source_and_candidate(
+            con,
+            title="Saved Dune Companion",
+            author="Frank Herbert",
+            explanation=[
+                format_positive_read_explanation("Dune (Deluxe Collector Edition)"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="saved-dune-companion|frank-herbert",
+        )
+        con.execute(
+            "UPDATE candidates SET status='saved' WHERE id=?",
+            (cand_absorbed_saved["id"],),
+        )
+
+        # 2. Merge with exclude_from_recommendations=True scrubs both title and author.
+        keep_excl = _seed_read_with_exclusion(
+            con, title="Glass Tower", author="Excl Merge Author", rating=5.0
+        )
+        absorb_excl = _seed_read_with_exclusion(
+            con, title="Glass Tower (Audio)", author="Excl Merge Author", rating=4.0
+        )
+        cand_excl_rec = _seed_source_and_candidate(
+            con,
+            title="Glass Sequel",
+            author="Excl Merge Author",
+            explanation=[
+                format_positive_read_explanation("Glass Tower"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="glass-sequel|excl-merge-author",
+        )
+        cand_excl_saved = _seed_source_and_candidate(
+            con,
+            title="Saved Glass Sequel",
+            author="Excl Merge Author",
+            explanation=[
+                format_positive_read_explanation("Glass Tower (Audio)"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="saved-glass-sequel|excl-merge-author",
+        )
+        con.execute(
+            "UPDATE candidates SET status='saved' WHERE id=?",
+            (cand_excl_saved["id"],),
+        )
+
+        # 3. Merge with explicit rating downgrade from 5 to 2 scrubs positive & author reasons.
+        keep_down = _seed_read_with_exclusion(
+            con, title="Storm Keep", author="Downgrade Author", rating=5.0
+        )
+        absorb_down = _seed_read_with_exclusion(
+            con, title="Storm Keep (Paperback)", author="Downgrade Author", rating=4.0
+        )
+        cand_down = _seed_source_and_candidate(
+            con,
+            title="Storm Next",
+            author="Downgrade Author",
+            explanation=[
+                format_positive_read_explanation("Storm Keep"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="storm-next|downgrade-author",
+        )
+
+        # 4. Merge with title + author overrides scrubs pre-merge title/author reasons
+        #    and scrubs unbacked reasons on the overridden target author.
+        keep_ovr = _seed_read_with_exclusion(
+            con, title="Old Title", author="Old Author", rating=5.0
+        )
+        absorb_ovr = _seed_read_with_exclusion(
+            con, title="Old Title Alt", author="Old Author", rating=4.0
+        )
+        _seed_read_with_exclusion(
+            con, title="Target Existing", author="Target Author", rating=5.0
+        )
+        cand_old_author = _seed_source_and_candidate(
+            con,
+            title="Old Author Rec",
+            author="Old Author",
+            explanation=[
+                format_positive_read_explanation("Old Title"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="old-author-rec|old-author",
+        )
+        cand_target_author = _seed_source_and_candidate(
+            con,
+            title="Target Author Rec",
+            author="Target Author",
+            explanation=[
+                "You rated a book by this author highly",
+                "This author has mixed ratings in your reading history",
+                "From Test Feed",
+            ],
+            normalized_key="target-author-rec|target-author",
+        )
+
+        # 5. Merge where another active read still backs the author & title preserves reasons.
+        keep_preserved = _seed_read_with_exclusion(
+            con, title="Shared Horizon", author="Preserved Author", rating=5.0
+        )
+        absorb_preserved = _seed_read_with_exclusion(
+            con,
+            title="Shared Horizon (HC)",
+            author="Preserved Author",
+            rating=5.0,
+        )
+        _seed_read_with_exclusion(
+            con,
+            title="Shared Horizon",
+            author="Preserved Author (Edition)",
+            rating=5.0,
+        )
+        _seed_read_with_exclusion(
+            con,
+            title="Shared Horizon Sequel",
+            author="Preserved Author",
+            rating=4.5,
+        )
+        cand_preserved = _seed_source_and_candidate(
+            con,
+            title="Preserved Rec",
+            author="Preserved Author",
+            explanation=[
+                format_positive_read_explanation("Shared Horizon"),
+                format_positive_read_explanation("Shared Horizon (HC)"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="preserved-rec|preserved-author",
+        )
+
+    with TestClient(app, headers=headers) as client:
+        r1 = client.post(
+            "/api/reading-history/merge",
+            json={"keeper_id": keep_ed, "absorbed_ids": [absorb_ed]},
+        )
+        assert r1.status_code == 200
+        assert r1.json()["job_id"] is not None
+
+        r2 = client.post(
+            "/api/reading-history/merge",
+            json={
+                "keeper_id": keep_excl,
+                "absorbed_ids": [absorb_excl],
+                "exclude_from_recommendations": True,
+            },
+        )
+        assert r2.status_code == 200
+        assert r2.json()["job_id"] is not None
+
+        r3 = client.post(
+            "/api/reading-history/merge",
+            json={
+                "keeper_id": keep_down,
+                "absorbed_ids": [absorb_down],
+                "rating": 2,
+            },
+        )
+        assert r3.status_code == 200
+
+        r4 = client.post(
+            "/api/reading-history/merge",
+            json={
+                "keeper_id": keep_ovr,
+                "absorbed_ids": [absorb_ovr],
+                "title": "New Canonical Title",
+                "author": "Target Author",
+                "rating": 1,
+            },
+        )
+        assert r4.status_code == 200
+
+        r5 = client.post(
+            "/api/reading-history/merge",
+            json={
+                "keeper_id": keep_preserved,
+                "absorbed_ids": [absorb_preserved],
+                "exclude_from_recommendations": True,
+            },
+        )
+        assert r5.status_code == 200
+
+        explanations = _recommendation_explanations_by_id(client)
+        assert explanations[cand_absorbed_rec["id"]] == [
+            format_positive_read_explanation("Dune"),
+            "You rated a book by this author highly",
+            "From Test Feed",
+        ]
+        assert explanations[cand_excl_rec["id"]] == ["From Test Feed"]
+        assert explanations[cand_down["id"]] == ["From Test Feed"]
+        assert explanations[cand_old_author["id"]] == ["From Test Feed"]
+        assert explanations[cand_target_author["id"]] == [
+            "From Test Feed",
+            "This author has mixed ratings in your reading history",
+        ]
+        assert explanations[cand_preserved["id"]] == [
+            format_positive_read_explanation("Shared Horizon"),
+            "You rated a book by this author highly",
+            "From Test Feed",
+        ]
+
+    with connect() as con:
+        assert _candidate_explanation(con, cand_absorbed_saved["id"]) == [
+            "You rated a book by this author highly",
+            "From Test Feed",
+        ]
+        assert _candidate_explanation(con, cand_excl_saved["id"]) == ["From Test Feed"]
+
+
+def test_duplicate_merge_completion_sync_rating_change_and_conflict_rollback(
+    tmp_path, monkeypatch
+):
+    from auth_helpers import authenticated_headers
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "merge_sync_conflict.db"))
+    initialize(seed_demo=False)
+    headers = authenticated_headers()
+
+    with transaction() as con:
+        # 1. Implicit rating downgrade via completion sync (no explicit rating override):
+        #    keeper has an older 5★ read_at, absorbed has a newer 2★ read_at.
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Echoes', 'Sync Author', 5.0, '2023-01-10', 'manual')"
+        )
+        keep_sync = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+        con.execute(
+            "INSERT INTO read_completions(read_id, read_at, rating, source) "
+            "VALUES(?, '2023-01-10', 5.0, 'manual')",
+            (keep_sync,),
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Echoes (Re-read)', 'Sync Author', 2.0, '2025-06-15', 'manual')"
+        )
+        absorb_sync = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+        con.execute(
+            "INSERT INTO read_completions(read_id, read_at, rating, source) "
+            "VALUES(?, '2025-06-15', 2.0, 'manual')",
+            (absorb_sync,),
+        )
+        cand_sync = _seed_source_and_candidate(
+            con,
+            title="Echoes Followup",
+            author="Sync Author",
+            explanation=[
+                format_positive_read_explanation("Echoes"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="echoes-followup|sync-author",
+        )
+
+        # 2. Merge conflict (differing shelf_location) rolls back and leaves explanations untouched.
+        con.execute(
+            "INSERT INTO reads(title, author, rating, shelf_location, source) "
+            "VALUES('Conflict Book', 'Conflict Author', 5.0, 'Shelf A', 'manual')"
+        )
+        keep_conflict = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+        con.execute(
+            "INSERT INTO reads(title, author, rating, shelf_location, source) "
+            "VALUES('Conflict Book (2nd)', 'Conflict Author', 5.0, 'Shelf B', 'manual')"
+        )
+        absorb_conflict = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+        cand_conflict = _seed_source_and_candidate(
+            con,
+            title="Conflict Rec",
+            author="Conflict Author",
+            explanation=[
+                format_positive_read_explanation("Conflict Book (2nd)"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ],
+            normalized_key="conflict-rec|conflict-author",
+        )
+
+    with TestClient(app, headers=headers) as client:
+        r_sync = client.post(
+            "/api/reading-history/merge",
+            json={"keeper_id": keep_sync, "absorbed_ids": [absorb_sync]},
+        )
+        assert r_sync.status_code == 200
+        assert r_sync.json()["merged"]["rating"] == 2
+
+        r_conflict = client.post(
+            "/api/reading-history/merge",
+            json={"keeper_id": keep_conflict, "absorbed_ids": [absorb_conflict]},
+        )
+        assert r_conflict.status_code == 409
+
+        explanations = _recommendation_explanations_by_id(client)
+        assert explanations[cand_sync["id"]] == ["From Test Feed"]
+        assert explanations[cand_conflict["id"]] == [
+            format_positive_read_explanation("Conflict Book (2nd)"),
+            "You rated a book by this author highly",
+            "From Test Feed",
+        ]
+

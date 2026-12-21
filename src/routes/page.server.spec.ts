@@ -13519,4 +13519,203 @@ describe("page actions", () => {
       vi.useRealTimers();
     }
   });
+
+  it("loads initialBookCheckSearch for check_q and check_isbn deep links, handling precedence, validation, empty values, and engine errors", async () => {
+    const minimalOverview = {
+      recommendations: [],
+      decisions: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    const sampleMatch = {
+      title: "Dune",
+      author: "Frank Herbert",
+      description: "A desert planet epic.",
+      cover_url: "https://covers.example/dune.jpg",
+      genres: ["Science Fiction"],
+      release_date: "1965-08-01",
+      publish_year: 1965,
+      isbn13: "9780441172719",
+      isbn10: "0441172717",
+      provider: "openlibrary",
+      provider_id: "OL893415W",
+      library_status: null,
+      library_rating: null,
+      candidate_id: null,
+    };
+
+    // 1. Valid check_q without explicit view=sources opens sources and runs search
+    const fetchCheckQ = vi.fn().mockImplementation((input: string | URL) => {
+      const target = String(input);
+      if (target.includes("/api/check-book/search")) {
+        return new Response(
+          JSON.stringify({ query: "Dune", results: [sampleMatch] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify(minimalOverview), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchCheckQ);
+
+    const checkQResult = (await load({
+      url: new URL("http://afterword.test/?check_q=Dune"),
+      locals: { user: null },
+    } as never)) as {
+      initialBookCheckSearch: {
+        query: string;
+        results: Array<{ title: string }>;
+        attempted: boolean;
+        error: string | null;
+      } | null;
+    };
+    expect(checkQResult.initialBookCheckSearch).toEqual({
+      query: "Dune",
+      results: [sampleMatch],
+      attempted: true,
+      error: null,
+    });
+    expect(
+      fetchCheckQ.mock.calls.some(([u]) =>
+        String(u).includes("/api/check-book/search?q=Dune&limit=5"),
+      ),
+    ).toBe(true);
+    // Because check_q resolves explicitView to "sources", overview uses view=sources
+    expect(
+      fetchCheckQ.mock.calls.some(([u]) => {
+        const parsed = new URL(String(u));
+        return (
+          parsed.pathname.endsWith("/api/overview") &&
+          parsed.searchParams.get("view") === "sources"
+        );
+      }),
+    ).toBe(true);
+
+    // 2. Valid check_isbn takes precedence over check_q and normalizes ISBN-10 to ISBN-13
+    const fetchCheckIsbn = vi.fn().mockImplementation((input: string | URL) => {
+      const target = String(input);
+      if (target.includes("/api/check-book/search")) {
+        return new Response(
+          JSON.stringify({ query: "9780441172719", results: [sampleMatch] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify(minimalOverview), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchCheckIsbn);
+
+    const checkIsbnResult = (await load({
+      url: new URL(
+        "http://afterword.test/?view=sources&check_isbn=0441172717&check_q=Ignored+Title",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      initialBookCheckSearch: {
+        query: string;
+        results: Array<{ title: string }>;
+        attempted: boolean;
+        error: string | null;
+      } | null;
+    };
+    expect(checkIsbnResult.initialBookCheckSearch).toEqual({
+      query: "9780441172719",
+      results: [sampleMatch],
+      attempted: true,
+      error: null,
+    });
+    expect(
+      fetchCheckIsbn.mock.calls.some(([u]) =>
+        String(u).includes("/api/check-book/search?q=9780441172719&limit=5"),
+      ),
+    ).toBe(true);
+
+    // 3. Invalid ISBN checksum returns inline validation error without calling search endpoint
+    const fetchInvalidIsbn = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(minimalOverview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchInvalidIsbn);
+
+    const invalidIsbnResult = (await load({
+      url: new URL("http://afterword.test/?check_isbn=9780441172710"),
+      locals: { user: null },
+    } as never)) as {
+      initialBookCheckSearch: {
+        query: string;
+        results: unknown[];
+        attempted: boolean;
+        error: string | null;
+      } | null;
+    };
+    expect(invalidIsbnResult.initialBookCheckSearch).toEqual({
+      query: "9780441172710",
+      results: [],
+      attempted: false,
+      error: "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
+    });
+    expect(
+      fetchInvalidIsbn.mock.calls.some(([u]) =>
+        String(u).includes("/api/check-book/search"),
+      ),
+    ).toBe(false);
+
+    // 4. Empty values do not trigger search or error
+    const emptyResult = (await load({
+      url: new URL("http://afterword.test/?view=sources&check_q=%20%20&check_isbn="),
+      locals: { user: null },
+    } as never)) as { initialBookCheckSearch: unknown };
+    expect(emptyResult.initialBookCheckSearch).toBeNull();
+
+    // 5. Upstream engine search failure returns inline error instead of failing route load
+    const fetchEngineError = vi.fn().mockImplementation((input: string | URL) => {
+      const target = String(input);
+      if (target.includes("/api/check-book/search")) {
+        return new Response(
+          JSON.stringify({ detail: "Catalog search provider temporarily unavailable." }),
+          { status: 502, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify(minimalOverview), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchEngineError);
+
+    const errorResult = (await load({
+      url: new URL("http://afterword.test/?view=sources&check_q=Piranesi"),
+      locals: { user: null },
+    } as never)) as {
+      initialBookCheckSearch: {
+        query: string;
+        results: unknown[];
+        attempted: boolean;
+        error: string | null;
+      } | null;
+    };
+    expect(errorResult.initialBookCheckSearch).toEqual({
+      query: "Piranesi",
+      results: [],
+      attempted: false,
+      error: "Bookward's recommendation engine is unavailable.",
+    });
+  });
 });
