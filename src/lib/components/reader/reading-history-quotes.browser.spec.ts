@@ -244,6 +244,71 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
               });
             }
 
+            if (url === '/api/quotes/import/preview' && method === 'POST') {
+              return jsonResponse({
+                source: 'kindle_clippings',
+                total_entries: 4,
+                matched_books: 1,
+                ready_to_import: 1,
+                duplicates: 1,
+                notes_merged: 0,
+                skipped_bookmarks: 1,
+                skipped_invalid: 0,
+                unmatched_quotes: 1,
+                unmatched_books: [
+                  { title: 'Unmatched Novel', author: 'Unknown Author', quote_count: 1 },
+                ],
+                truncated_unmatched_books: 0,
+                items: [
+                  {
+                    read_id: 2,
+                    book_title: 'The Left Hand of Darkness',
+                    book_author: 'Ursula K. Le Guin',
+                    quote_text: 'It is good to have an end to journey toward; but it is the journey that matters, in the end.',
+                    location_type: null,
+                    location_value: null,
+                    note: 'Kindle loc. 512-516',
+                    action: 'import',
+                  },
+                ],
+                truncated_items: 0,
+              });
+            }
+
+            if (url === '/api/quotes/import' && method === 'POST') {
+              const target = items.find((row) => row.id === 2);
+              if (target) {
+                const importedQuote: QuoteRow = {
+                  id: ++nextQuoteId,
+                  read_id: 2,
+                  quote_text: 'It is good to have an end to journey toward; but it is the journey that matters, in the end.',
+                  location_type: null,
+                  location_value: null,
+                  note: 'Kindle loc. 512-516',
+                  created_at: '2026-04-12 10:00:00',
+                  updated_at: '2026-04-12 10:00:00',
+                };
+                target.quotes = [importedQuote, ...target.quotes];
+                target.quote_count = target.quotes.length;
+              }
+              return jsonResponse({
+                source: 'kindle_clippings',
+                total_entries: 4,
+                matched_books: 1,
+                imported: 1,
+                notes_merged: 0,
+                duplicates: 1,
+                skipped_bookmarks: 1,
+                skipped_invalid: 0,
+                unmatched_quotes: 1,
+                unmatched_books: [
+                  { title: 'Unmatched Novel', author: 'Unknown Author', quote_count: 1 },
+                ],
+                truncated_unmatched_books: 0,
+                updated_read_ids: [2],
+              });
+            }
+
             if (url.startsWith('/api/quotes') && method === 'GET') {
               const parsedUrl = new URL(url, 'http://bookward.test');
               const term = (parsedUrl.searchParams.get('q') ?? '').trim().toLowerCase();
@@ -469,5 +534,56 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
     }))()`);
     expect(afterDelete.activeAttr).toBe("2");
     expect(afterDelete.toggleText).toContain("Quotes (0)");
+
+    // Open Import highlights panel, upload a Kindle file, inspect preview, and confirm import
+    await session.evaluate(
+      `document.querySelector("[data-reading-history-quotes-import-toggle]").click()`,
+    );
+    await waitForExpr(`Boolean(document.querySelector("[data-quotes-import-panel]"))`);
+
+    await session.evaluate(`(() => {
+      const input = document.querySelector("[data-quotes-import-file]");
+      const dt = new DataTransfer();
+      dt.items.add(new File(
+        ["The Left Hand of Darkness (Ursula K. Le Guin)\\n- Your Highlight on Location 512-516\\n\\nIt is good to have an end to journey toward; but it is the journey that matters, in the end.\\n=========="],
+        "My Clippings.txt",
+        { type: "text/plain" },
+      ));
+      input.files = dt.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+
+    await waitForExpr(`Boolean(document.querySelector("[data-quotes-import-preview]"))`);
+
+    const previewText = await session.evaluate<{
+      source: string | undefined;
+      counts: string | undefined;
+      unmatched: string | undefined;
+    }>(`(() => ({
+      source: document.querySelector("[data-quotes-import-source]")?.textContent?.trim(),
+      counts: document.querySelector("[data-quotes-import-counts]")?.textContent?.trim(),
+      unmatched: document.querySelector("[data-quotes-import-unmatched]")?.textContent?.trim(),
+    }))()`);
+    expect(previewText.source).toBe("Kindle My Clippings.txt");
+    expect(previewText.counts).toContain("1 ready to import");
+    expect(previewText.counts).toContain("1 bookmark skipped");
+    expect(previewText.unmatched).toContain("Unmatched Novel");
+
+    // Confirm import and verify quote count, Quotes drawer, and search results refresh
+    await session.evaluate(
+      `document.querySelector("[data-quotes-import-confirm]").click()`,
+    );
+    await waitForExpr(`Boolean(document.querySelector("[data-quotes-import-success]"))`);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-book-quotes-toggle="2"]')?.textContent?.includes("Quotes (1)"))`,
+    );
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-book-quotes-section="2"]')?.textContent?.includes("journey that matters"))`,
+    );
+
+    // Search quotes panel was still open with query "Le Guin" and should refresh to show the imported quote
+    await waitForExpr(
+      `Boolean(document.querySelector("[data-quotes-search-panel]")?.textContent?.includes("journey that matters"))`,
+    );
   }, 60_000);
 });
