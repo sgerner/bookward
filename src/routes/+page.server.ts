@@ -77,6 +77,7 @@ import {
   normalizeBookLength,
   normalizePublicationYearBounds,
   readAuthorFamiliarity,
+  readBookCheckQuery,
   readDecisionFilter,
   readDiscoverSort,
   readDiscoverSourceId,
@@ -361,6 +362,7 @@ async function resolveExplicitLoadView(
 ): Promise<string | null> {
   const explicitView = url.searchParams.get("view")?.trim() || null;
   if (explicitView) return explicitView;
+  if (readBookCheckQuery(url.searchParams)) return "sources";
   if (request?.method === "POST") {
     const contentType = request.headers?.get("content-type") || "";
     const isFormBody =
@@ -453,6 +455,101 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         `/api/recommendations?status=${initialDecisionStatus}&limit=24&offset=0`,
       ).catch(() => null)
     : Promise.resolve(null);
+  const isInitialGetLoad =
+    !request?.method || request.method === "GET" || request.method === "HEAD";
+  const requestedBookCheck =
+    activeView === "sources" && isInitialGetLoad
+      ? readBookCheckQuery(url.searchParams)
+      : null;
+  type CheckBookSearchMatch = {
+    title: string;
+    author: string;
+    description: string;
+    cover_url: string;
+    genres: string[];
+    release_date: string | null;
+    date_kind?: string;
+    publish_year: number | null;
+    isbn13: string;
+    isbn10: string;
+    provider: string;
+    provider_id: string;
+    openlibrary_work_id?: string;
+    library_status?:
+      | "read"
+      | "currently-reading"
+      | "did-not-finish"
+      | "to-read"
+      | "saved"
+      | "imported"
+      | "maybe_later"
+      | "rejected"
+      | null;
+    library_rating?: number | null;
+    candidate_id?: number | null;
+  };
+  type InitialBookCheckSearchPayload = {
+    query: string;
+    results: CheckBookSearchMatch[];
+    attempted: boolean;
+    error: string | null;
+  };
+  const initialBookCheckSearchRequest: Promise<InitialBookCheckSearchPayload | null> =
+    (() => {
+      if (!requestedBookCheck) return Promise.resolve(null);
+      if (requestedBookCheck.kind === "isbn") {
+        const normalizedIsbn = canonicalIsbn(requestedBookCheck.value);
+        if (!normalizedIsbn) {
+          return Promise.resolve({
+            query: requestedBookCheck.value,
+            results: [],
+            attempted: false,
+            error: "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
+          });
+        }
+        return engine<{ query: string; results: CheckBookSearchMatch[] }>(
+          `/api/check-book/search?q=${encodeURIComponent(normalizedIsbn)}&limit=5`,
+        )
+          .then((result) => ({
+            query: result.query || normalizedIsbn,
+            results: Array.isArray(result.results) ? result.results : [],
+            attempted: true,
+            error: null,
+          }))
+          .catch((error) => ({
+            query: normalizedIsbn,
+            results: [],
+            attempted: false,
+            error: message(error),
+          }));
+      }
+      if (
+        looksLikeIsbnQuery(requestedBookCheck.value) &&
+        !canonicalIsbn(requestedBookCheck.value)
+      ) {
+        return Promise.resolve({
+          query: requestedBookCheck.value,
+          results: [],
+          attempted: false,
+          error: "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
+        });
+      }
+      return engine<{ query: string; results: CheckBookSearchMatch[] }>(
+        `/api/check-book/search?q=${encodeURIComponent(requestedBookCheck.value)}&limit=5`,
+      )
+        .then((result) => ({
+          query: result.query || requestedBookCheck.value,
+          results: Array.isArray(result.results) ? result.results : [],
+          attempted: true,
+          error: null,
+        }))
+        .catch((error) => ({
+          query: requestedBookCheck.value,
+          results: [],
+          attempted: false,
+          error: message(error),
+        }));
+    })();
   const fetchBackupStatus = () =>
     engine<BackupStatus>("/api/backups")
       .then((status) => ({
@@ -734,6 +831,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         discover_similar_slice: null,
         discover_filtered_slice: null,
         discover_exclude_slice: null,
+        initialBookCheckSearch: null as InitialBookCheckSearchPayload | null,
         history: [],
         readCount: 0,
         shortlistCount: 0,
@@ -807,6 +905,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     rawDigestPreview,
     rawDecisionSlice,
     rawDiscoverFilteredSlice,
+    initialBookCheckSearch,
   ] = await Promise.all([
     backupStatusRequest,
     catalogQualityRequest,
@@ -814,6 +913,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     digestPreviewRequest,
     decisionSliceRequest,
     discoverFilteredSliceRequest,
+    initialBookCheckSearchRequest,
   ]);
   const readingChallenges: ReadingChallenge[] = [];
   const challengeShortlistBooks: ChallengeShortlistOption[] = [];
@@ -1128,6 +1228,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     discover_similar_slice: discoverSimilarSlice,
     discover_filtered_slice: discoverFilteredSlice,
     discover_exclude_slice: discoverExcludeSlice,
+    initialBookCheckSearch,
     history: mappedOverview.history,
     readCount: mappedOverview.readCount,
     shortlistCount: mappedOverview.shortlistCount,
