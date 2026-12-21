@@ -3287,6 +3287,19 @@ Embedding centering, component removal, whitening, rating-drift correction, desc
 
 Those archived records are not yet enough. Only 56 decisions have one, and 8 of the 13 saved books were already marked saved when captured, leaving 5 usable saves. Subject deltas showed no benefit there, but the sample cannot support a conclusion either way. Future studies must also require `status = 'recommended'` in the archived record.
 
+**Follow-up: blind LLM rating prediction.** Three Claude agents each read the full rated history before a cutoff (titles, authors, stars) and predicted hidden ratings: 359 later reads plus 25 imported after the study snapshot. No agent saw a target rating. Balanced AUC is averaged within the three blocks; intervals resample 30-day blocks.
+
+| Scorer | Balanced AUC | Change (95% interval) | 25 newest reads |
+| --- | ---: | ---: | ---: |
+| Current | 0.549 | — | 0.570 |
+| LLM alone | 0.670 | +0.121 (+0.043, +0.195) | 0.793 |
+| 50/50 blend | 0.653 | (+0.054, +0.150) | 0.785 |
+| Current plus LLM capped at ±1.2 | 0.567 | (+0.007, +0.028) | 0.584 |
+
+This is the largest gain recorded for this reader, but it is not evidence for the deployed reranker, which uses a different model, a short history excerpt, and only the top 24 candidates. It covers books the reader chose to read, not unread candidates. The model may also know public opinion of these books.
+
+**Serving regression.** LLM reranking was applied in every run that recorded a result through November 30 and in none of the 12 from December 3 to 20 (`cache_miss`). Results are computed after the page is served and kept in memory for 15 minutes, so a reader who returns days later never sees them.
+
 **Next evidence needed:** more decisions with archived snapshots, and fresh ratings. Imports had stopped on October 28, when Goodreads retired its shelf RSS feeds.
 
 <a id="ranking-typed-retrieval-2026-10-02"></a>
