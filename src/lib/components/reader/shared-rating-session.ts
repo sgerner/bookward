@@ -18,6 +18,7 @@ import {
 } from "#lib/reading-history-ratings.js";
 import type { BookFormat } from "#lib/book-format.js";
 import type { BookLoan } from "#lib/book-loans.js";
+import { normalizeMoods, normalizePace, type BookMood, type BookPace } from "#lib/mood-pace.js";
 import type { ReadingHistoryItem } from "./types.js";
 
 export type CommittedReadingHistoryPatch = Partial<
@@ -362,6 +363,8 @@ export function markCachedReadingHistoryMetadata(
     acquired_at?: string | null;
     purchase_price?: string | null;
     recommended_by?: string | null;
+    moods?: BookMood[];
+    pace?: BookPace | null;
     active_loan?: BookLoan | null;
     content_warnings?: string | null;
   },
@@ -408,6 +411,15 @@ export function markCachedReadingHistoryMetadata(
       patch.recommended_by !== undefined
         ? patch.recommended_by
         : (item.recommended_by ?? null);
+    const existingMoods = normalizeMoods(item.moods);
+    const nextMoods =
+      patch.moods !== undefined ? normalizeMoods(patch.moods) : existingMoods;
+    const existingPace = normalizePace(item.pace);
+    const nextPace =
+      patch.pace !== undefined ? normalizePace(patch.pace) : existingPace;
+    const moodsUnchanged =
+      existingMoods.length === nextMoods.length &&
+      existingMoods.every((mood, index) => mood === nextMoods[index]);
     const nextActiveLoan =
       patch.active_loan !== undefined
         ? patch.active_loan
@@ -427,6 +439,8 @@ export function markCachedReadingHistoryMetadata(
       (item.acquired_at ?? null) === nextAcquiredAt &&
       (item.purchase_price ?? null) === nextPurchasePrice &&
       (item.recommended_by ?? null) === nextRecommendedBy &&
+      moodsUnchanged &&
+      existingPace === nextPace &&
       (item.active_loan ?? null) === nextActiveLoan &&
       (item.content_warnings ?? null) === nextContentWarnings
     ) {
@@ -447,6 +461,8 @@ export function markCachedReadingHistoryMetadata(
       acquired_at: nextAcquiredAt,
       purchase_price: nextPurchasePrice,
       recommended_by: nextRecommendedBy,
+      moods: nextMoods,
+      pace: nextPace,
       active_loan: nextActiveLoan,
       content_warnings: nextContentWarnings,
     };

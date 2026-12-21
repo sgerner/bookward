@@ -269,6 +269,18 @@
   import ExternalLookupControl from "./ExternalLookupControl.svelte";
   import BookLoanControls from "./BookLoanControls.svelte";
   import BookShelfAcquisitionControls from "./BookShelfAcquisitionControls.svelte";
+  import BookMoodPaceControls from "./BookMoodPaceControls.svelte";
+  import {
+    MOOD_OPTIONS,
+    PACE_OPTIONS,
+    matchesMoodsAndPaceFilter,
+    normalizeMoods,
+    normalizePace,
+    type BookMood,
+    type BookMoodPaceMetadata,
+    type BookPace,
+    type BookPaceFilter,
+  } from "#lib/mood-pace.js";
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
     MAX_RECOMMENDED_BY_LENGTH,
@@ -643,6 +655,8 @@
   let readingHistoryAcquisitionSourceFilter = $state("");
   let readingHistoryRecommendedByFilter = $state("");
   let readingHistoryOnLoanOnly = $state(false);
+  let readingHistoryPaceFilter = $state<BookPaceFilter>("");
+  let readingHistoryMoodFilters = $state<BookMood[]>([]);
   let pendingReadMetadataIds = $state<Set<number>>(new Set());
   let readMetadataErrors = $state<Record<number, string>>({});
   let pendingReadLoanIds = $state<Set<number>>(new Set());
@@ -1284,6 +1298,8 @@
       readingHistoryShelfFilter = "";
       readingHistoryAcquisitionSourceFilter = "";
       readingHistoryRecommendedByFilter = "";
+      readingHistoryPaceFilter = "";
+      readingHistoryMoodFilters = [];
     }
     ensureReadHistoryItemVisible(readId);
     await tick();
@@ -2168,6 +2184,8 @@
       acquisition_source?: string | null;
       acquired_at?: string | null;
       purchase_price?: string | null;
+      moods?: BookMood[];
+      pace?: BookPace | null;
     },
   ): Promise<boolean> {
     if (pendingReadMetadataIds.has(item.id)) return false;
@@ -2205,6 +2223,8 @@
           acquisition_source?: string | null;
           acquired_at?: string | null;
           purchase_price?: string | null;
+          moods?: BookMood[];
+          pace?: BookPace | null;
         };
         message?: string;
         detail?: string;
@@ -2278,6 +2298,18 @@
           : patch.purchase_price !== undefined
             ? patch.purchase_price
             : normalizePurchasePrice(item.purchase_price);
+      const persistedMoods =
+        payload.item && "moods" in payload.item
+          ? normalizeMoods(payload.item.moods)
+          : patch.moods !== undefined
+            ? normalizeMoods(patch.moods)
+            : normalizeMoods(item.moods);
+      const persistedPace =
+        payload.item && "pace" in payload.item
+          ? normalizePace(payload.item.pace)
+          : patch.pace !== undefined
+            ? normalizePace(patch.pace)
+            : normalizePace(item.pace);
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         owned: persistedOwned,
         book_format: persistedFormat,
@@ -2289,6 +2321,8 @@
         acquisition_source: persistedAcquisitionSource,
         acquired_at: persistedAcquiredAt,
         purchase_price: persistedPurchasePrice,
+        moods: persistedMoods,
+        pace: persistedPace,
       });
       if (patch.owned !== undefined) {
         announceActionSuccess(
@@ -2339,6 +2373,12 @@
           persistedRecommendedBy
             ? `Updated recommender for ${item.title}.`
             : `Cleared recommender for ${item.title}.`,
+        );
+      } else if (patch.moods !== undefined || patch.pace !== undefined) {
+        announceActionSuccess(
+          persistedMoods.length > 0 || persistedPace !== null
+            ? "Saved mood and pace tags for " + item.title + "."
+            : "Cleared mood and pace tags for " + item.title + ".",
         );
       }
       return true;
@@ -3223,6 +3263,11 @@
           readingHistoryRecommendedByFilter,
         ) &&
         (!readingHistoryOnLoanOnly || Boolean(item.active_loan)) &&
+        matchesMoodsAndPaceFilter(
+          item,
+          readingHistoryMoodFilters,
+          readingHistoryPaceFilter,
+        ) &&
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter) &&
         (activeReadingHistoryTagFilter === "all" ||
@@ -3714,6 +3759,8 @@
           Boolean(readingHistoryAcquisitionSourceFilter.trim()) ||
           Boolean(readingHistoryRecommendedByFilter.trim()) ||
           readingHistoryOnLoanOnly ||
+          Boolean(readingHistoryPaceFilter) ||
+          readingHistoryMoodFilters.length > 0 ||
           activeReadingHistorySourceFilter !== "all" ||
           activeReadingHistoryTagFilter !== "all",
       ),
@@ -4309,6 +4356,8 @@
       readingHistoryAcquisitionSourceFilter = "";
       readingHistoryRecommendedByFilter = "";
       readingHistoryOnLoanOnly = false;
+      readingHistoryPaceFilter = "";
+      readingHistoryMoodFilters = [];
       pendingReadMetadataIds = new Set();
       readMetadataErrors = {};
       openBookQuotesIds = new Set();
@@ -5460,7 +5509,7 @@
           <option value={recommender}></option>
         {/each}
       </datalist>
-      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim()}
+      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0}
         <button
           type="button"
           data-clear-reading-history-owned-format
@@ -5472,12 +5521,72 @@
             readingHistoryAcquisitionSourceFilter = "";
             readingHistoryRecommendedByFilter = "";
             readingHistoryOnLoanOnly = false;
+            readingHistoryPaceFilter = "";
+            readingHistoryMoodFilters = [];
             immediate = false;
           }}
         >
           Clear library filters
         </button>
       {/if}
+      <div class="flex w-full flex-wrap items-center gap-2 pt-1">
+        <div
+          role="group"
+          aria-label="Filter read books by pace"
+          data-reading-history-pace-filters
+          class="flex flex-wrap items-center gap-1.5"
+        >
+          <span class="text-xs font-medium text-surface-700-300">Pace:</span>
+          {#each PACE_OPTIONS as opt (opt.value)}
+            <button
+              type="button"
+              data-reading-history-pace-pill={opt.value}
+              aria-pressed={readingHistoryPaceFilter === opt.value}
+              class={`btn btn-xs btn-reflow min-h-9 border ${
+                readingHistoryPaceFilter === opt.value
+                  ? "border-primary-500/70 preset-filled-primary-500"
+                  : "border-surface-400-600/40 preset-tonal-surface"
+              }`}
+              onclick={() => {
+                readingHistoryPaceFilter =
+                  readingHistoryPaceFilter === opt.value ? "" : opt.value;
+                immediate = false;
+              }}
+            >
+              {opt.label}
+            </button>
+          {/each}
+        </div>
+        <div
+          role="group"
+          aria-label="Filter read books by mood"
+          data-reading-history-mood-filters
+          class="flex flex-wrap items-center gap-1.5"
+        >
+          <span class="text-xs font-medium text-surface-700-300">Moods:</span>
+          {#each MOOD_OPTIONS as opt (opt.value)}
+            {@const active = readingHistoryMoodFilters.includes(opt.value)}
+            <button
+              type="button"
+              data-reading-history-mood-pill={opt.value}
+              aria-pressed={active}
+              class={`btn btn-xs btn-reflow min-h-9 border ${
+                active
+                  ? "border-primary-500/70 preset-filled-primary-500"
+                  : "border-surface-400-600/40 preset-tonal-surface"
+              }`}
+              onclick={() => {
+                readingHistoryMoodFilters = active
+                  ? readingHistoryMoodFilters.filter((entry) => entry !== opt.value)
+                  : normalizeMoods([...readingHistoryMoodFilters, opt.value]);
+                immediate = false;
+              }}
+            >
+              {opt.label}
+            </button>
+          {/each}
+        </div>
+      </div>
     </div>
     {#if quotesSearchOpen}
       <section
@@ -6135,6 +6244,16 @@
                 sourceDatalistId="reading-history-acquisition-sources"
                 pending={readMetaPending}
                 onSave={(input: ShelfAcquisitionMetadata) =>
+                  persistReadOwnedAndFormat(item, input)}
+              />
+              <BookMoodPaceControls
+                itemId={item.id}
+                scope="history"
+                bookTitle={item.title}
+                moods={item.moods ?? []}
+                pace={item.pace ?? null}
+                pending={readMetaPending}
+                onSave={(input: BookMoodPaceMetadata) =>
                   persistReadOwnedAndFormat(item, input)}
               />
             </div>
@@ -7427,8 +7546,8 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, format, shelf, acquisition, recommender, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, format, shelf, acquisition, recommender, mood, pace, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
         {#if hasActiveTasteFilters}
           <button
             type="button"

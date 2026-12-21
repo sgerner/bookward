@@ -14,6 +14,12 @@ import {
   type DnfReason,
 } from "#lib/dnf-reasons.js";
 import { normalizeBookLoan, type BookLoan } from "#lib/book-loans.js";
+import {
+  normalizeMoods,
+  normalizePace,
+  type BookMood,
+  type BookPace,
+} from "#lib/mood-pace.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
 import { normalizeShortlistPosition } from "#lib/shortlist-picker.js";
 
@@ -63,6 +69,8 @@ export type Recommendation = {
   acquired_at?: string | null;
   purchase_price?: string | null;
   recommended_by?: string | null;
+  moods?: BookMood[];
+  pace?: BookPace | null;
   active_loan?: BookLoan | null;
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
@@ -115,6 +123,8 @@ export type PageBook = {
   acquired_at: string | null;
   purchase_price: string | null;
   recommended_by: string | null;
+  moods: BookMood[];
+  pace: BookPace | null;
   active_loan: BookLoan | null;
   saved_at?: string | null;
   shortlist_position?: number | null;
@@ -570,6 +580,8 @@ export function toPageBook(book: Recommendation): PageBook {
     acquired_at: normalizeAcquiredAt(book.acquired_at),
     purchase_price: normalizePurchasePrice(book.purchase_price),
     recommended_by: normalizeRecommendedBy(book.recommended_by),
+    moods: normalizeMoods(book.moods),
+    pace: normalizePace(book.pace),
     active_loan: normalizeBookLoan(book.active_loan),
     ...(book.shortlist_position !== undefined
       ? { shortlist_position: normalizeShortlistPosition(book.shortlist_position) }

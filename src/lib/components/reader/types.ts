@@ -2,6 +2,7 @@ import type { SubmitFunction } from "$app/forms";
 import type { BackupStatus } from "#lib/backup-status.js";
 import type { BookFormat } from "#lib/book-format.js";
 import type { BookLoan } from "#lib/book-loans.js";
+import type { BookMood, BookPace } from "#lib/mood-pace.js";
 import type { ExternalLinkTemplate } from "#lib/external-links.js";
 import type { SavedFilterPreset } from "#lib/filter-presets.js";
 import type { ReadingGoalsMap } from "#lib/reading-goals.js";
@@ -251,6 +252,8 @@ export type FormState =
           readAt?: string | null;
           isbn?: string;
           tags?: string[];
+          moods?: BookMood[];
+          pace?: BookPace | null;
         }>;
         truncatedItems?: boolean;
         skipReasons: Array<{
@@ -415,6 +418,8 @@ export type ReadingHistoryItem = {
   acquired_at?: string | null;
   purchase_price?: string | null;
   recommended_by?: string | null;
+  moods?: BookMood[];
+  pace?: BookPace | null;
   active_loan?: BookLoan | null;
   content_warnings?: string | null;
   page_count: number | null;

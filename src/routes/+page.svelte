@@ -92,6 +92,19 @@
   } from "#lib/book-loans.js";
   import BookLoanControls from "#lib/components/reader/BookLoanControls.svelte";
   import BookShelfAcquisitionControls from "#lib/components/reader/BookShelfAcquisitionControls.svelte";
+  import BookMoodPaceControls from "#lib/components/reader/BookMoodPaceControls.svelte";
+  import {
+    MOOD_OPTIONS,
+    PACE_OPTIONS,
+    matchesMoodsAndPaceFilter,
+    normalizeMoods,
+    normalizePace,
+    normalizePaceFilter,
+    type BookMood,
+    type BookMoodPaceMetadata,
+    type BookPace,
+    type BookPaceFilter,
+  } from "#lib/mood-pace.js";
   import {
     MAX_RECOMMENDED_BY_LENGTH,
     collectDistinctMetadataValues,
@@ -948,6 +961,20 @@
         : false,
     ),
   );
+  let savedMoods = $state<BookMood[]>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizeMoods(initialUrlState.moods ?? initialUrlState.savedMoods)
+        : [],
+    ),
+  );
+  let savedPace = $state<BookPaceFilter>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizePaceFilter(initialUrlState.pace ?? initialUrlState.savedPace)
+        : "",
+    ),
+  );
   let savedShelfLocationFilter = $state("");
   let savedAcquisitionSourceFilter = $state("");
   let savedRecommendedByFilter = $state("");
@@ -1658,6 +1685,8 @@
   let bookShelfAcquisitionOverrides = $state<
     Record<number, Partial<ShelfAcquisitionMetadata>>
   >({});
+  let bookMoodsOverrides = $state<Record<number, BookMood[]>>({});
+  let bookPaceOverrides = $state<Record<number, BookPace | null>>({});
   let bookDnfOverrides = $state<
     Record<number, { dnf_reason: DnfReason | null; affects_taste: boolean | null }>
   >({});
@@ -1973,6 +2002,8 @@
       ownedOnly?: boolean;
       bookFormat?: BookFormatFilter;
       onLoanOnly?: boolean;
+      moods?: readonly BookMood[];
+      pace?: BookPaceFilter;
     },
   ) {
     if (typeof window === "undefined") return;
@@ -2077,6 +2108,18 @@
         : targetView === "saved"
           ? savedOnLoanOnly
           : false;
+    const nextMoods =
+      overrides && "moods" in overrides && overrides.moods !== undefined
+        ? normalizeMoods(overrides.moods)
+        : targetView === "saved"
+          ? savedMoods
+          : [];
+    const nextPace =
+      overrides && "pace" in overrides && overrides.pace !== undefined
+        ? normalizePaceFilter(overrides.pace)
+        : targetView === "saved"
+          ? savedPace
+          : "";
     const currentLocation = new URL(window.location.href);
     const nextUrl = buildViewUrl(currentLocation, {
       view: targetView,
@@ -2101,6 +2144,8 @@
       ownedOnly: targetView === "saved" ? nextOwnedOnly : false,
       bookFormat: targetView === "saved" ? nextBookFormat : "",
       onLoanOnly: targetView === "saved" ? nextOnLoanOnly : false,
+      moods: targetView === "saved" ? nextMoods : [],
+      pace: targetView === "saved" ? nextPace : "",
       clearDigestPeriod: !digestMode,
     });
     if (nextUrl.href !== currentLocation.href) {
@@ -2280,6 +2325,21 @@
   function setSavedOnLoanOnly(value: boolean) {
     savedOnLoanOnly = value;
     syncViewFilterUrl("saved", { onLoanOnly: value });
+  }
+  function setSavedPace(value: BookPaceFilter) {
+    const normalized = normalizePaceFilter(value);
+    savedPace = normalized;
+    syncViewFilterUrl("saved", { pace: normalized });
+  }
+  function toggleSavedPace(pace: BookPace) {
+    setSavedPace(savedPace === pace ? "" : pace);
+  }
+  function toggleSavedMood(mood: BookMood) {
+    const nextMoods = savedMoods.includes(mood)
+      ? savedMoods.filter((entry) => entry !== mood)
+      : normalizeMoods([...savedMoods, mood]);
+    savedMoods = nextMoods;
+    syncViewFilterUrl("saved", { moods: nextMoods });
   }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
@@ -2515,6 +2575,10 @@
       book.id in bookShelfAcquisitionOverrides
         ? bookShelfAcquisitionOverrides[book.id]
         : undefined;
+    const moodsOverride =
+      book.id in bookMoodsOverrides ? bookMoodsOverrides[book.id] : undefined;
+    const paceOverride =
+      book.id in bookPaceOverrides ? bookPaceOverrides[book.id] : undefined;
     const dnfOverride =
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
     const loanOverride =
@@ -2536,6 +2600,8 @@
       audioMinutesOverride === undefined &&
       recommendedByOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
+      moodsOverride === undefined &&
+      paceOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
       contentWarningsOverride === undefined
@@ -2567,6 +2633,8 @@
             ...(shelfAcquisitionOverride !== undefined
               ? shelfAcquisitionOverride
               : {}),
+            ...(moodsOverride !== undefined ? { moods: moodsOverride } : {}),
+            ...(paceOverride !== undefined ? { pace: paceOverride } : {}),
             ...(dnfOverride !== undefined
               ? {
                   dnf_reason: dnfOverride.dnf_reason,
@@ -2613,6 +2681,10 @@
       book.id in bookShelfAcquisitionOverrides
         ? bookShelfAcquisitionOverrides[book.id]
         : undefined;
+    const moodsOverride =
+      book.id in bookMoodsOverrides ? bookMoodsOverrides[book.id] : undefined;
+    const paceOverride =
+      book.id in bookPaceOverrides ? bookPaceOverrides[book.id] : undefined;
     const dnfOverride =
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
     const loanOverride =
@@ -2634,6 +2706,8 @@
       audioMinutesOverride === undefined &&
       recommendedByOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
+      moodsOverride === undefined &&
+      paceOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
       contentWarningsOverride === undefined
@@ -2665,6 +2739,8 @@
             ...(shelfAcquisitionOverride !== undefined
               ? shelfAcquisitionOverride
               : {}),
+            ...(moodsOverride !== undefined ? { moods: moodsOverride } : {}),
+            ...(paceOverride !== undefined ? { pace: paceOverride } : {}),
             ...(dnfOverride !== undefined
               ? {
                   dnf_reason: dnfOverride.dnf_reason,
@@ -2745,6 +2821,8 @@
     bookAudioMinutesOverrides = {};
     bookRecommendedByOverrides = {};
     bookShelfAcquisitionOverrides = {};
+    bookMoodsOverrides = {};
+    bookPaceOverrides = {};
     bookDnfOverrides = {};
     openDnfSelectorBookId = null;
     dnfDraftReason = null;
@@ -4086,7 +4164,8 @@
           ),
         )
         .filter((book) =>
-          matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter),
+          matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
+          matchesMoodsAndPaceFilter(book, savedMoods, savedPace),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return reconciled;
@@ -4118,7 +4197,8 @@
             book.acquisition_source,
             savedAcquisitionSourceFilter,
           ) &&
-          matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter),
+          matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
+          matchesMoodsAndPaceFilter(book, savedMoods, savedPace),
       ),
       shortlistSort,
     );
@@ -4140,6 +4220,8 @@
       acquisition_source?: string | null;
       acquired_at?: string | null;
       purchase_price?: string | null;
+      moods?: BookMood[];
+      pace?: BookPace | null;
     },
   ): Promise<boolean> {
     if (pendingBookMetadataIds.has(book.id)) return false;
@@ -4162,6 +4244,10 @@
     const prevRecommendedByOverride = bookRecommendedByOverrides[book.id];
     const hadShelfAcquisitionOverride = book.id in bookShelfAcquisitionOverrides;
     const prevShelfAcquisitionOverride = bookShelfAcquisitionOverrides[book.id];
+    const hadMoodsOverride = book.id in bookMoodsOverrides;
+    const prevMoodsOverride = bookMoodsOverrides[book.id];
+    const hadPaceOverride = book.id in bookPaceOverrides;
+    const prevPaceOverride = bookPaceOverrides[book.id];
     const hasShelfAcquisitionPatch =
       patch.shelf_location !== undefined ||
       patch.acquisition_source !== undefined ||
@@ -4227,6 +4313,18 @@
         },
       };
     }
+    if (patch.moods !== undefined) {
+      bookMoodsOverrides = {
+        ...bookMoodsOverrides,
+        [book.id]: normalizeMoods(patch.moods),
+      };
+    }
+    if (patch.pace !== undefined) {
+      bookPaceOverrides = {
+        ...bookPaceOverrides,
+        [book.id]: normalizePace(patch.pace),
+      };
+    }
 
     try {
       const response = await fetch(`/api/recommendations/${book.id}/metadata`, {
@@ -4248,6 +4346,8 @@
         acquisition_source?: string | null;
         acquired_at?: string | null;
         purchase_price?: string | null;
+        moods?: BookMood[];
+        pace?: BookPace | null;
         message?: string;
         detail?: string;
       };
@@ -4324,6 +4424,18 @@
           },
         };
       }
+      if ("moods" in payload) {
+        bookMoodsOverrides = {
+          ...bookMoodsOverrides,
+          [book.id]: normalizeMoods(payload.moods),
+        };
+      }
+      if ("pace" in payload) {
+        bookPaceOverrides = {
+          ...bookPaceOverrides,
+          [book.id]: normalizePace(payload.pace),
+        };
+      }
       return true;
     } catch (error) {
       if (isStale()) return false;
@@ -4377,6 +4489,18 @@
           delete rolledBack[book.id];
         }
         bookShelfAcquisitionOverrides = rolledBack;
+      }
+      if (patch.moods !== undefined) {
+        const rolledBack = { ...bookMoodsOverrides };
+        if (hadMoodsOverride) rolledBack[book.id] = prevMoodsOverride;
+        else delete rolledBack[book.id];
+        bookMoodsOverrides = rolledBack;
+      }
+      if (patch.pace !== undefined) {
+        const rolledBack = { ...bookPaceOverrides };
+        if (hadPaceOverride) rolledBack[book.id] = prevPaceOverride;
+        else delete rolledBack[book.id];
+        bookPaceOverrides = rolledBack;
       }
       const message = clientFetchErrorMessage(
         error,
@@ -5201,6 +5325,8 @@
         savedOwnedOnly ||
         savedBookFormat !== "" ||
         savedOnLoanOnly ||
+        savedMoods.length > 0 ||
+        savedPace !== "" ||
         savedLength !== "";
       savedSearch = "";
       savedGenre = "";
@@ -5215,6 +5341,8 @@
       savedOwnedOnly = false;
       savedBookFormat = "";
       savedOnLoanOnly = false;
+      savedMoods = [];
+      savedPace = "";
       savedShelfLocationFilter = "";
       savedAcquisitionSourceFilter = "";
       savedRecommendedByFilter = "";
@@ -5233,6 +5361,8 @@
           ownedOnly: false,
           bookFormat: "",
           onLoanOnly: false,
+          moods: [],
+          pace: "",
         });
       }
       return;
@@ -5646,6 +5776,8 @@
       ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
       bookFormat: activeView === "saved" ? savedBookFormat : "",
       onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
+      moods: activeView === "saved" ? savedMoods : [],
+      pace: activeView === "saved" ? savedPace : "",
       preserveDigestPeriod,
     });
     if (
@@ -6060,6 +6192,10 @@
         bookFormat: activeView === "saved" ? savedBookFormat : "",
         savedOnLoanOnly,
         onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
+        savedMoods,
+        moods: activeView === "saved" ? savedMoods : [],
+        savedPace,
+        pace: activeView === "saved" ? savedPace : "",
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -6113,6 +6249,16 @@
         savedOnLoanOnly = Boolean(patch.savedOnLoanOnly);
       } else if (patch.onLoanOnly !== undefined) {
         savedOnLoanOnly = Boolean(patch.onLoanOnly);
+      }
+      if (patch.savedMoods !== undefined) {
+        savedMoods = normalizeMoods(patch.savedMoods);
+      } else if (patch.moods !== undefined) {
+        savedMoods = normalizeMoods(patch.moods);
+      }
+      if (patch.savedPace !== undefined) {
+        savedPace = normalizePaceFilter(patch.savedPace);
+      } else if (patch.pace !== undefined) {
+        savedPace = normalizePaceFilter(patch.pace);
       }
       if (patch.discoverSort !== undefined) {
         discoverSort = normalizeDiscoverSort(patch.discoverSort);
@@ -13012,6 +13158,8 @@
             savedOwnedOnly ||
             savedBookFormat !== "" ||
             savedOnLoanOnly ||
+            savedMoods.length > 0 ||
+            savedPace !== "" ||
             savedShelfLocationFilter.trim() ||
             savedAcquisitionSourceFilter.trim() ||
             savedRecommendedByFilter.trim())) ||
@@ -14116,6 +14264,55 @@
                   <option value="shortest">Shortest first</option>
                   <option value="longest">Longest first</option>
                 </LabeledSelect>
+                <div class="flex w-full flex-wrap items-center gap-2 pt-1">
+                  <div
+                    role="group"
+                    aria-label="Filter shortlist by pace"
+                    data-shortlist-pace-filters
+                    class="flex flex-wrap items-center gap-1.5"
+                  >
+                    <span class="text-xs font-medium text-surface-700-300">Pace:</span>
+                    {#each PACE_OPTIONS as opt (opt.value)}
+                      <button
+                        type="button"
+                        data-shortlist-pace-pill={opt.value}
+                        aria-pressed={savedPace === opt.value}
+                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                          savedPace === opt.value
+                            ? "border-primary-500/70 preset-filled-primary-500"
+                            : "border-surface-400-600/40 preset-tonal-surface"
+                        }`}
+                        onclick={() => toggleSavedPace(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    {/each}
+                  </div>
+                  <div
+                    role="group"
+                    aria-label="Filter shortlist by mood"
+                    data-shortlist-mood-filters
+                    class="flex flex-wrap items-center gap-1.5"
+                  >
+                    <span class="text-xs font-medium text-surface-700-300">Moods:</span>
+                    {#each MOOD_OPTIONS as opt (opt.value)}
+                      {@const active = savedMoods.includes(opt.value)}
+                      <button
+                        type="button"
+                        data-shortlist-mood-pill={opt.value}
+                        aria-pressed={active}
+                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                          active
+                            ? "border-primary-500/70 preset-filled-primary-500"
+                            : "border-surface-400-600/40 preset-tonal-surface"
+                        }`}
+                        onclick={() => toggleSavedMood(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    {/each}
+                  </div>
+                </div>
                 <button
                   bind:this={pickOneButtonEl}
                   type="button"
@@ -15421,6 +15618,16 @@
                       sourceDatalistId="shortlist-acquisition-sources"
                       pending={bookMetaPending}
                       onSave={(input: ShelfAcquisitionMetadata) =>
+                        updateBookOwnedAndFormat(book, input)}
+                    />
+                    <BookMoodPaceControls
+                      itemId={book.id}
+                      scope="shortlist"
+                      bookTitle={book.title}
+                      moods={book.moods ?? []}
+                      pace={book.pace ?? null}
+                      pending={bookMetaPending}
+                      onSave={(input: BookMoodPaceMetadata) =>
                         updateBookOwnedAndFormat(book, input)}
                     />
                   </div>

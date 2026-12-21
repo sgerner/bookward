@@ -28,6 +28,12 @@ import {
 } from "#lib/shelf-acquisition.js";
 import { parseContentWarningsPayload } from "#lib/content-warnings.js";
 import { parseContributorCreditPayload } from "#lib/reading-history-metadata.js";
+import {
+  parseMoodsPayload,
+  parsePacePayload,
+  type BookMood,
+  type BookPace,
+} from "#lib/mood-pace.js";
 import { parsePersonalTagsPayload } from "#lib/personal-tags.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 import type { ReadCompletion } from "#lib/components/reader/types.js";
@@ -55,6 +61,8 @@ type ReadingHistoryRatingResponse = {
   acquired_at?: string | null;
   purchase_price?: string | null;
   recommended_by?: string | null;
+  moods?: BookMood[];
+  pace?: BookPace | null;
   content_warnings?: string | null;
   completions?: ReadCompletion[];
   job_id: string | null;
@@ -140,6 +148,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "audio_minutes",
   );
+  const hasMoods = Object.prototype.hasOwnProperty.call(record, "moods");
+  const hasPace = Object.prototype.hasOwnProperty.call(record, "pace");
   if (
     !hasRating &&
     !hasReadAt &&
@@ -156,7 +166,9 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasContentWarnings &&
     !hasNarrator &&
     !hasTranslator &&
-    !hasAudioMinutes
+    !hasAudioMinutes &&
+    !hasMoods &&
+    !hasPace
   ) {
     return Response.json({ message: RATING_VALIDATION_MESSAGE }, { status: 400 });
   }
@@ -178,6 +190,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     narrator?: string | null;
     translator?: string | null;
     audio_minutes?: number | null;
+    moods?: BookMood[];
+    pace?: BookPace | null;
     timezone?: string;
   } = {};
   if (hasRating) {
@@ -317,6 +331,20 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       );
     }
     payload.audio_minutes = parsedAudioMinutes.value;
+  }
+  if (hasMoods) {
+    const parsedMoods = parseMoodsPayload(record.moods);
+    if (!parsedMoods.ok) {
+      return Response.json({ message: parsedMoods.message }, { status: 400 });
+    }
+    payload.moods = parsedMoods.value;
+  }
+  if (hasPace) {
+    const parsedPace = parsePacePayload(record.pace);
+    if (!parsedPace.ok) {
+      return Response.json({ message: parsedPace.message }, { status: 400 });
+    }
+    payload.pace = parsedPace.value;
   }
   if (timezone) payload.timezone = timezone;
 

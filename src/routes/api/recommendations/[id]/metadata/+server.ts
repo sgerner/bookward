@@ -24,6 +24,14 @@ import {
   normalizeContributorCredit,
   parseContributorCreditPayload,
 } from "#lib/reading-history-metadata.js";
+import {
+  normalizeMoods,
+  normalizePace,
+  parseMoodsPayload,
+  parsePacePayload,
+  type BookMood,
+  type BookPace,
+} from "#lib/mood-pace.js";
 import { parseCandidateId } from "#lib/reading-history-reviews.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 
@@ -39,12 +47,14 @@ type CandidateMetadataResponse = {
   acquired_at?: string | null;
   purchase_price?: string | null;
   recommended_by?: string | null;
+  moods?: BookMood[];
+  pace?: BookPace | null;
   status: string;
   job_id: string | null;
 };
 
 const METADATA_VALIDATION_MESSAGE =
-  "Provide at least one metadata field (owned, book_format, narrator, translator, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, or recommended_by).";
+  "Provide at least one metadata field (owned, book_format, moods, pace, narrator, translator, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, or recommended_by).";
 
 const updateErrorMessage = (error: unknown) =>
   error instanceof Error
@@ -108,6 +118,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "recommended_by",
   );
+  const hasMoods = Object.prototype.hasOwnProperty.call(record, "moods");
+  const hasPace = Object.prototype.hasOwnProperty.call(record, "pace");
   if (
     !hasOwned &&
     !hasBookFormat &&
@@ -118,7 +130,9 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasAcquisitionSource &&
     !hasAcquiredAt &&
     !hasPurchasePrice &&
-    !hasRecommendedBy
+    !hasRecommendedBy &&
+    !hasMoods &&
+    !hasPace
   ) {
     return Response.json(
       { message: METADATA_VALIDATION_MESSAGE },
@@ -137,6 +151,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     acquired_at?: string | null;
     purchase_price?: string | null;
     recommended_by?: string | null;
+    moods?: BookMood[];
+    pace?: BookPace | null;
   } = {};
 
   if (hasOwned) {
@@ -231,9 +247,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
   }
 
   if (hasRecommendedBy) {
-    const parsedRecommendedBy = parseRecommendedByPayload(
-      record.recommended_by,
-    );
+    const parsedRecommendedBy = parseRecommendedByPayload(record.recommended_by);
     if (!parsedRecommendedBy.ok) {
       return Response.json(
         { message: parsedRecommendedBy.message },
@@ -241,6 +255,21 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       );
     }
     payload.recommended_by = parsedRecommendedBy.value;
+  }
+  if (hasMoods) {
+    const parsedMoods = parseMoodsPayload(record.moods);
+    if (!parsedMoods.ok) {
+      return Response.json({ message: parsedMoods.message }, { status: 400 });
+    }
+    payload.moods = parsedMoods.value;
+  }
+
+  if (hasPace) {
+    const parsedPace = parsePacePayload(record.pace);
+    if (!parsedPace.ok) {
+      return Response.json({ message: parsedPace.message }, { status: 400 });
+    }
+    payload.pace = parsedPace.value;
   }
 
   try {
@@ -263,6 +292,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       acquired_at: normalizeAcquiredAt(updated.acquired_at),
       purchase_price: normalizePurchasePrice(updated.purchase_price),
       recommended_by: normalizeRecommendedBy(updated.recommended_by),
+      moods: normalizeMoods(updated.moods),
+      pace: normalizePace(updated.pace),
       status: updated.status,
       job_id: updated.job_id ?? null,
     });

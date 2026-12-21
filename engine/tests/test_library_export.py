@@ -728,7 +728,8 @@ def test_export_library_combined_owned_format_and_dnf_alignment_csv_and_json(dat
 
         raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
         assert tuple(raw_rows[0]) == LIBRARY_CSV_HEADERS
-        assert LIBRARY_CSV_HEADERS[-18:-12] == (
+        owned_header_index = LIBRARY_CSV_HEADERS.index("Owned")
+        assert LIBRARY_CSV_HEADERS[owned_header_index : owned_header_index + 6] == (
             "Owned",
             "Format",
             "Quote Count",
@@ -923,7 +924,11 @@ def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignme
 
         raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
         assert tuple(raw_rows[0]) == LIBRARY_CSV_HEADERS
-        assert LIBRARY_CSV_HEADERS[-18:-14] + LIBRARY_CSV_HEADERS[-10:-5] == (
+        owned_header_index = LIBRARY_CSV_HEADERS.index("Owned")
+        loan_header_index = LIBRARY_CSV_HEADERS.index("Loan Direction")
+        assert LIBRARY_CSV_HEADERS[owned_header_index : owned_header_index + 4] + LIBRARY_CSV_HEADERS[
+            loan_header_index : loan_header_index + 5
+        ] == (
             "Owned",
             "Format",
             "Quote Count",
@@ -1112,7 +1117,9 @@ def test_export_library_includes_shelf_location_and_acquisition_metadata_with_fo
         csv_res = client.get("/api/export/library?format=csv", headers=headers)
         assert csv_res.status_code == 200
         raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
-        assert raw_rows[0][-5:] == [
+        shelf_header_index = LIBRARY_CSV_HEADERS.index("Shelf Location")
+        recommender_header_index = LIBRARY_CSV_HEADERS.index("Recommended By")
+        assert raw_rows[0][shelf_header_index : recommender_header_index + 1] == [
             "Shelf Location",
             "Acquisition Source",
             "Acquired At",

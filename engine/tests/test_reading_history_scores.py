@@ -691,6 +691,8 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
         "acquired_at",
         "purchase_price",
         "recommended_by",
+        "moods",
+        "pace",
         "active_loan",
         "content_warnings",
         "page_count",
