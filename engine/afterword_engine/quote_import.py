@@ -464,28 +464,33 @@ def parse_quote_import_bytes(content: bytes) -> ParsedImportFile:
 def _match_read_for_book(
     title: str,
     author: str,
-    exact_by_identity: dict[str, dict[str, Any]],
+    exact_by_identity: dict[str, list[dict[str, Any]]],
     match_index: Any,
     row_lookup: AsymmetricIdentityLookup,
 ) -> dict[str, Any] | None:
     ident = book_identity(title, author)
-    exact_match = exact_by_identity.get(ident)
-    if exact_match is not None:
-        return exact_match
+    exact_matches = exact_by_identity.get(ident)
+    if exact_matches:
+        return exact_matches[0] if len(exact_matches) == 1 else None
 
     probe = {"title": title, "author": author}
     if not match_index.matches(probe):
         return None
-    matches = row_lookup.matching_rows(probe)
+    matches = [row for row in row_lookup.matching_rows(probe) if isinstance(row, dict)]
     if not matches:
         return None
-    for row in matches:
-        if isinstance(row, dict) and book_identity_matches(
+    identity_matches = [
+        row
+        for row in matches
+        if book_identity_matches(
             title, author, row.get("title", ""), row.get("author", "")
-        ):
-            return row
-    first = matches[0]
-    return first if isinstance(first, dict) else None
+        )
+    ]
+    if len(identity_matches) == 1:
+        return identity_matches[0]
+    if len(identity_matches) > 1:
+        return None
+    return matches[0] if len(matches) == 1 else None
 
 
 def _plan_quote_import(
@@ -498,10 +503,10 @@ def _plan_quote_import(
             "SELECT id, title, author, additional_authors FROM reads ORDER BY id ASC"
         ).fetchall()
     ]
-    exact_by_identity: dict[str, dict[str, Any]] = {}
+    exact_by_identity: dict[str, list[dict[str, Any]]] = {}
     for row in read_rows:
         ident = book_identity(row.get("title", ""), row.get("author", ""))
-        exact_by_identity.setdefault(ident, row)
+        exact_by_identity.setdefault(ident, []).append(row)
     match_index = book_identity_match_index(read_rows)
     row_lookup = AsymmetricIdentityLookup.from_rows(read_rows)
 

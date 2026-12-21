@@ -32,12 +32,17 @@ def database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return settings.db
 
 
-def _insert_read(title: str, author: str, rating: float | None = 5.0) -> int:
+def _insert_read(
+    title: str,
+    author: str,
+    rating: float | None = 5.0,
+    additional_authors: str = "",
+) -> int:
     with transaction() as con:
         cur = con.execute(
-            "INSERT INTO reads (title, author, rating, read_at, source) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (title, author, rating, "2025-05-01", "manual"),
+            "INSERT INTO reads (title, author, additional_authors, rating, read_at, source) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (title, author, additional_authors, rating, "2025-05-01", "manual"),
         )
         return int(cur.lastrowid)
 
@@ -285,3 +290,107 @@ def test_quotes_import_endpoints_and_search_integration(database) -> None:
             },
         )
         assert oversized_res.status_code == 413
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_ambiguous_additional_author_tie_is_unmatched_in_both_orders(
+    database,
+    reverse_order: bool,
+) -> None:
+    reads_to_insert = [
+        ("Shared Title", "Alice Alpha", "Shared Contributor"),
+        ("Shared Title", "Bob Beta", "Shared Contributor"),
+    ]
+    if reverse_order:
+        reads_to_insert.reverse()
+
+    read_ids = [
+        _insert_read(title, author, additional_authors=extra)
+        for title, author, extra in reads_to_insert
+    ]
+
+    clippings = (
+        "Shared Title (Shared Contributor)\r\n"
+        "- Your Highlight on page 42 | Location 510-515 | Added on Friday, January 15, 2026 8:30:12 PM\r\n"
+        "\r\n"
+        "A quote that must not be attached to an arbitrary read.\r\n"
+        "==========\r\n"
+    ).encode("utf-8")
+
+    preview = preview_quote_import(clippings)
+    assert preview["matched_books"] == 0
+    assert preview["ready_to_import"] == 0
+    assert preview["unmatched_quotes"] == 1
+    assert preview["unmatched_books"] == [
+        {"title": "Shared Title", "author": "Shared Contributor", "quote_count": 1}
+    ]
+    assert preview["items"] == []
+
+    committed = commit_quote_import(clippings)
+    assert committed["matched_books"] == 0
+    assert committed["imported"] == 0
+    assert committed["unmatched_quotes"] == 1
+    assert committed["unmatched_books"] == [
+        {"title": "Shared Title", "author": "Shared Contributor", "quote_count": 1}
+    ]
+    assert committed["updated_read_ids"] == []
+
+    with connect() as con:
+        quotes_map = fetch_book_quotes_map(con, read_ids)
+        for rid in read_ids:
+            assert quotes_map.get(rid, []) == []
+
+
+def test_unambiguous_matches_succeed_while_identity_ties_are_unmatched(database) -> None:
+    good_omens_id = _insert_read(
+        "Good Omens",
+        "Terry Pratchett",
+        additional_authors="Neil Gaiman",
+    )
+    dune_id = _insert_read("Dune: A Novel", "Frank Herbert")
+    tied_exact_a = _insert_read("Neuromancer", "William Gibson")
+    tied_exact_b = _insert_read("Neuromancer (Unabridged)", "William Gibson")
+    tied_variant_a = _insert_read("Foundation: First Story", "Isaac Asimov")
+    tied_variant_b = _insert_read("Foundation: Second Story", "Isaac Asimov")
+
+    csv_payload = (
+        "Highlight,Book Title,Book Author,Note,Location Type,Location\n"
+        '"Unambiguous co-author quote.","Good Omens","Neil Gaiman","","page","12"\n'
+        '"Unambiguous subtitle variant quote.","Dune","Frank Herbert","","page","34"\n'
+        '"Tied exact identity quote.","Neuromancer","William Gibson","","page","56"\n'
+        '"Tied variant identity quote.","Foundation","Isaac Asimov","","page","78"\n'
+    ).encode("utf-8")
+
+    preview = preview_quote_import(csv_payload)
+    assert preview["matched_books"] == 2
+    assert preview["ready_to_import"] == 2
+    assert preview["unmatched_quotes"] == 2
+    assert preview["unmatched_books"] == [
+        {"title": "Foundation", "author": "Isaac Asimov", "quote_count": 1},
+        {"title": "Neuromancer", "author": "William Gibson", "quote_count": 1},
+    ]
+
+    committed = commit_quote_import(csv_payload)
+    assert committed["matched_books"] == 2
+    assert committed["imported"] == 2
+    assert committed["unmatched_quotes"] == 2
+    assert committed["updated_read_ids"] == sorted([good_omens_id, dune_id])
+
+    with connect() as con:
+        quotes_map = fetch_book_quotes_map(
+            con,
+            [
+                good_omens_id,
+                dune_id,
+                tied_exact_a,
+                tied_exact_b,
+                tied_variant_a,
+                tied_variant_b,
+            ],
+        )
+        assert len(quotes_map.get(good_omens_id, [])) == 1
+        assert len(quotes_map.get(dune_id, [])) == 1
+        assert quotes_map.get(tied_exact_a, []) == []
+        assert quotes_map.get(tied_exact_b, []) == []
+        assert quotes_map.get(tied_variant_a, []) == []
+        assert quotes_map.get(tied_variant_b, []) == []
