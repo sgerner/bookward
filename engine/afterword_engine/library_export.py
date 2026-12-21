@@ -23,6 +23,7 @@ from .book_loans import (
     fetch_active_loans_by_read_ids,
 )
 from .event_reversals import active_rejected_candidate_sql, feedback_active_sql
+from .mood_pace import normalize_pace, parse_stored_moods
 from .personal_tags import parse_stored_personal_tags
 from .reading_challenges import build_challenges_export_payload
 from .shelf_acquisition import (
@@ -70,6 +71,8 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Acquisition Source",
     "Acquired At",
     "Purchase Price",
+    "Moods",
+    "Pace",
 )
 
 _FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
@@ -166,7 +169,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             "SELECT id, title, author, rating, read_at, isbn, review, tags, "
             "content_warnings, page_count, source, exclude_from_recommendations, created_at, "
             "owned, book_format, narrator, translator, "
-            "shelf_location, acquisition_source, acquired_at, purchase_price "
+            "shelf_location, acquisition_source, acquired_at, purchase_price, moods, pace "
             "FROM reads "
             "ORDER BY "
             "CASE WHEN read_at IS NULL OR TRIM(read_at) = '' THEN 1 ELSE 0 END ASC, "
@@ -317,6 +320,8 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     ),
                     "owned": bool(item["owned"]),
                     "book_format": normalize_book_format(item["book_format"]),
+                    "moods": parse_stored_moods(item["moods"]),
+                    "pace": normalize_pace(item["pace"]),
                     "shelf_location": normalize_shelf_location(item["shelf_location"]),
                     "acquisition_source": normalize_acquisition_source(
                         item["acquisition_source"]
@@ -337,7 +342,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             "SELECT id, title, author, status, note, content_warnings, tags, page_count, release_date, "
             "source_url, shortlist_position, isbn10, isbn13, updated_at, "
             "owned, book_format, narrator, translator, "
-            "shelf_location, acquisition_source, acquired_at, purchase_price "
+            "shelf_location, acquisition_source, acquired_at, purchase_price, moods, pace "
             "FROM candidates "
             "WHERE status IN ('saved', 'imported') "
             "ORDER BY "
@@ -373,6 +378,8 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 "isbn": _preferred_isbn(item["isbn13"], item["isbn10"]),
                 "owned": bool(item["owned"]),
                 "book_format": normalize_book_format(item["book_format"]),
+                "moods": parse_stored_moods(item["moods"]),
+                "pace": normalize_pace(item["pace"]),
                 "shelf_location": normalize_shelf_location(item["shelf_location"]),
                 "acquisition_source": normalize_acquisition_source(
                     item["acquisition_source"]
@@ -392,6 +399,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             "SELECT c.id, c.title, c.author, c.status, c.note, c.content_warnings, c.tags, c.page_count, "
             "c.isbn10, c.isbn13, c.owned, c.book_format, c.narrator, c.translator, "
             "c.shelf_location, c.acquisition_source, c.acquired_at, c.purchase_price, "
+            "c.moods, c.pace, "
             "c.dnf_reason, c.affects_taste, "
             "COALESCE("
             "  (SELECT f.created_at FROM feedback f "
@@ -439,6 +447,8 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "isbn": _preferred_isbn(item["isbn13"], item["isbn10"]),
                     "owned": bool(item["owned"]),
                     "book_format": normalize_book_format(item["book_format"]),
+                    "moods": parse_stored_moods(item["moods"]),
+                    "pace": normalize_pace(item["pace"]),
                     "shelf_location": normalize_shelf_location(item["shelf_location"]),
                     "acquisition_source": normalize_acquisition_source(
                         item["acquisition_source"]
@@ -539,6 +549,8 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("acquisition_source") or "")),
                 neutralize_csv_cell(str(item.get("acquired_at") or "")),
                 neutralize_csv_cell(str(item.get("purchase_price") or "")),
+                neutralize_csv_cell(", ".join(item.get("moods") or ())),
+                neutralize_csv_cell(str(item.get("pace") or "")),
             )
         )
 
@@ -577,6 +589,8 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("acquisition_source") or "")),
                 neutralize_csv_cell(str(item.get("acquired_at") or "")),
                 neutralize_csv_cell(str(item.get("purchase_price") or "")),
+                neutralize_csv_cell(", ".join(item.get("moods") or ())),
+                neutralize_csv_cell(str(item.get("pace") or "")),
             )
         )
 
@@ -620,6 +634,8 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("acquisition_source") or "")),
                 neutralize_csv_cell(str(item.get("acquired_at") or "")),
                 neutralize_csv_cell(str(item.get("purchase_price") or "")),
+                neutralize_csv_cell(", ".join(item.get("moods") or ())),
+                neutralize_csv_cell(str(item.get("pace") or "")),
             )
         )
 

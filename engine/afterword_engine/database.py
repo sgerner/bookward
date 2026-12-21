@@ -174,6 +174,7 @@ BOOK_LOANS_MIGRATION_VERSION = 62
 CONTENT_WARNINGS_MIGRATION_VERSION = 63
 NARRATOR_TRANSLATOR_MIGRATION_VERSION = 64
 SHELF_ACQUISITION_MIGRATION_VERSION = 65
+MOOD_PACE_MIGRATION_VERSION = 66
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 
@@ -2707,6 +2708,15 @@ MIGRATIONS = [
         ALTER TABLE candidates ADD COLUMN acquisition_source TEXT;
         ALTER TABLE candidates ADD COLUMN acquired_at TEXT;
         ALTER TABLE candidates ADD COLUMN purchase_price TEXT;
+        """,
+    ),
+    (
+        MOOD_PACE_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN pace TEXT;
+        ALTER TABLE reads ADD COLUMN moods TEXT;
+        ALTER TABLE candidates ADD COLUMN pace TEXT;
+        ALTER TABLE candidates ADD COLUMN moods TEXT;
         """,
     ),
 ]

@@ -197,6 +197,52 @@ describe("URL view state helpers", () => {
     });
   });
 
+  it("round-trips shortlist mood and pace filters in URLs and strips them outside saved view", () => {
+    const shortlistUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      moods: ["mysterious", "dark", "mysterious"],
+      pace: "slow",
+    });
+    expect(shortlistUrl.pathname + shortlistUrl.search).toBe(
+      "/?view=saved&mood=dark&mood=mysterious&pace=slow",
+    );
+    expect(readUrlViewState(shortlistUrl)).toEqual({
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      moods: ["dark", "mysterious"],
+      pace: "slow",
+    });
+
+    const clearedUrl = buildViewUrl(shortlistUrl, {
+      view: "saved",
+      moods: [],
+      pace: "",
+    });
+    expect(clearedUrl.pathname + clearedUrl.search).toBe("/?view=saved");
+
+    const switchedViewUrl = buildViewUrl(shortlistUrl, {
+      view: "discover",
+    });
+    expect(switchedViewUrl.pathname + switchedViewUrl.search).toBe("/");
+
+    const invalidParamsUrl = new URL(
+      "http://bookward.test/?view=saved&mood=bogus&mood=Tense&pace=turbo",
+    );
+    expect(readUrlViewState(invalidParamsUrl)).toEqual({
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      moods: ["tense"],
+    });
+  });
+
   it("detects identical navigation URLs so active tabs do not push duplicate history entries", () => {
     const current = new URL("http://bookward.test/?view=saved");
     const duplicate = buildViewUrl(current, { view: "saved" });

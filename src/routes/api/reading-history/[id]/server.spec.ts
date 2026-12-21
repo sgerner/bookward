@@ -136,4 +136,50 @@ describe("PUT /api/reading-history/[id] proxy tags", () => {
     ).toBe(400);
     expect(mockedEngine).not.toHaveBeenCalled();
   });
+
+  it("normalizes and forwards moods and pace updates with job_id null", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 7,
+      title: "Dune",
+      author: "Frank Herbert",
+      rating: 5,
+      read_at: "2026-01-02",
+      source: "manual",
+      created_at: "2026-01-02T00:00:00Z",
+      moods: ["adventurous", "dark"],
+      pace: "medium",
+      job_id: null,
+    });
+
+    const response = await PUT(
+      makeEvent("7", {
+        moods: [" Dark ", "adventurous", "dark"],
+        pace: " Medium ",
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngine).toHaveBeenCalledWith("/api/reading-history/7", {
+      method: "PUT",
+      body: JSON.stringify({
+        moods: ["adventurous", "dark"],
+        pace: "medium",
+      }),
+    });
+    const body = await response.json();
+    expect(body.job_id).toBeNull();
+    expect(body.item.moods).toEqual(["adventurous", "dark"]);
+    expect(body.item.pace).toBe("medium");
+  });
+
+  it("rejects invalid moods and pace payloads with HTTP 400", async () => {
+    mockedEngine.mockReset();
+
+    expect((await PUT(makeEvent("7", { moods: "dark" }))).status).toBe(400);
+    expect((await PUT(makeEvent("7", { moods: ["unknown-mood"] }))).status).toBe(
+      400,
+    );
+    expect((await PUT(makeEvent("7", { pace: "turbo" }))).status).toBe(400);
+    expect(mockedEngine).not.toHaveBeenCalled();
+  });
 });

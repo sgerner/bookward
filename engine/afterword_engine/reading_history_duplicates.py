@@ -32,6 +32,13 @@ from .identity import (
     book_row_exact_and_prefix_match_keys,
 )
 from .ingestion import read_identity_rows_with_current_verified_work_ids
+from .mood_pace import (
+    merge_moods,
+    normalize_pace,
+    serialize_moods_for_storage,
+    validate_moods_input,
+    validate_pace_input,
+)
 from .personal_tags import normalize_personal_tags, parse_stored_personal_tags
 from .read_profile import _duplicate_read_sort_key
 
@@ -852,6 +859,30 @@ def merge_reading_history_entries(
             [row.get("content_warnings") for row in all_rows]
         )
 
+    if "pace" in overrides:
+        try:
+            next_pace = validate_pace_input(overrides["pace"])
+        except ValueError as exc:
+            raise DuplicateMergeError(str(exc)) from exc
+    else:
+        next_pace = next(
+            (
+                normalize_pace(row.get("pace"))
+                for row in all_rows
+                if normalize_pace(row.get("pace")) is not None
+            ),
+            None,
+        )
+
+    if "moods" in overrides:
+        try:
+            next_moods = validate_moods_input(overrides["moods"])
+        except ValueError as exc:
+            raise DuplicateMergeError(str(exc)) from exc
+    else:
+        next_moods = merge_moods(*(row.get("moods") for row in all_rows))
+    next_moods_json = serialize_moods_for_storage(next_moods)
+
     # 1. Check active loan conflicts before any mutation (protects idx_book_loans_active_read).
     if _table_exists(con, "book_loans"):
         active_loans = con.execute(
@@ -1257,6 +1288,8 @@ def merge_reading_history_entries(
         "tags=?",
         "owned=?",
         "book_format=?",
+        "moods=?",
+        "pace=?",
         "content_warnings=?",
         "exclude_from_recommendations=?",
         "source=?",
@@ -1270,6 +1303,8 @@ def merge_reading_history_entries(
         next_tags_json,
         next_owned,
         next_book_format,
+        next_moods_json,
+        next_pace,
         next_content_warnings,
         next_exclude,
         next_source,

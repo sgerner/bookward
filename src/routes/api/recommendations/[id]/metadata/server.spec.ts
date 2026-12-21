@@ -56,6 +56,8 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       acquisition_source: null,
       acquired_at: null,
       purchase_price: null,
+      moods: [],
+      pace: null,
       status: "saved",
       job_id: null,
     });
@@ -98,6 +100,8 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       acquisition_source: null,
       acquired_at: null,
       purchase_price: null,
+      moods: [],
+      pace: null,
       status: "saved",
       job_id: null,
     });
@@ -148,6 +152,8 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       acquisition_source: "Powell's",
       acquired_at: "2025-11",
       purchase_price: "$18.50",
+      moods: [],
+      pace: null,
       status: "saved",
       job_id: null,
     });
@@ -217,7 +223,49 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
     ).toBe(400);
     expect((await PUT(makeEvent("14", { narrator: 123 }))).status).toBe(400);
     expect((await PUT(makeEvent("14", { translator: true }))).status).toBe(400);
+    expect((await PUT(makeEvent("14", { pace: "warp" }))).status).toBe(400);
+    expect((await PUT(makeEvent("14", { moods: ["dark", "invalid"] }))).status).toBe(
+      400,
+    );
+    expect((await PUT(makeEvent("14", { moods: "dark" }))).status).toBe(400);
     expect(mockedEngine).not.toHaveBeenCalled();
+  });
+
+  it("forwards normalized moods and pace updates to the engine", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 14,
+      owned: false,
+      book_format: null,
+      moods: ["dark", "mysterious"],
+      pace: "slow",
+      status: "saved",
+      job_id: null,
+    });
+
+    const response = await PUT(
+      makeEvent("14", {
+        moods: ["Mysterious", "dark", "mysterious"],
+        pace: "Slow",
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngine).toHaveBeenCalledWith(
+      "/api/recommendations/14/metadata",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          moods: ["dark", "mysterious"],
+          pace: "slow",
+        }),
+      },
+    );
+    expect(await response.json()).toMatchObject({
+      id: 14,
+      moods: ["dark", "mysterious"],
+      pace: "slow",
+      job_id: null,
+    });
   });
 
   it("forwards upstream engine errors with mapped status code", async () => {
