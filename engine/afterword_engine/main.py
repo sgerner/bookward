@@ -209,6 +209,10 @@ from .book_quotes import (
     validate_quote_note,
     validate_quote_text,
 )
+from .quote_import import (
+    commit_quote_import,
+    preview_quote_import,
+)
 from .backups import (
     BackupError,
     RESTORE_FENCE_DETAIL,
@@ -18575,6 +18579,45 @@ def export_upcoming_releases_ics(
             "Cache-Control": "private, no-store",
         },
     )
+
+
+@fenced_async
+async def _preview_quotes_upload(file: UploadFile, request: Request | None = None):
+    payload = await _read_csv_upload_bytes(file, request)
+    if isinstance(payload, JSONResponse):
+        return payload
+
+    async def _run_preview() -> dict[str, Any]:
+        return await ingestion.run_in_import_worker(preview_quote_import, payload)
+
+    return await _run_cancellable_import_task(_run_preview, request)
+
+
+@fenced_async
+async def _import_quotes_upload(file: UploadFile, request: Request | None = None):
+    payload = await _read_csv_upload_bytes(file, request)
+    if isinstance(payload, JSONResponse):
+        return payload
+
+    async def _run_serialized_import() -> dict[str, Any]:
+        async with ingestion.serialize_profile_import():
+            return await ingestion.run_in_import_worker(commit_quote_import, payload)
+
+    return await _run_cancellable_import_task(_run_serialized_import, request)
+
+
+@app.post("/api/quotes/import/preview")
+async def preview_quotes_import_route(
+    request: Request, file: Annotated[UploadFile, File()]
+):
+    return await _preview_quotes_upload(file, request)
+
+
+@app.post("/api/quotes/import")
+async def commit_quotes_import_route(
+    request: Request, file: Annotated[UploadFile, File()]
+):
+    return await _import_quotes_upload(file, request)
 
 
 @app.post("/api/import/csv/preview")
