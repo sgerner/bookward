@@ -100,6 +100,7 @@ describe('private engine client', () => {
 		const serviceSecret = ['svc', 'fixture', 'redacted'].join('-');
 		const signingSecret = ['app', 'fixture', 'redacted'].join('-');
 		const apiToken = ['bkw', 'fixture', 'tok99'].join('_');
+		const feedToken = ['bkf', 'fixture', 'tok99'].join('_');
 		const bearerHeader = ['Bearer', 'fixture-opaque-value'].join(' ');
 		const credUrl = ['https://reader', 'fixture-cred@goodreads.example/feed'].join(':');
 
@@ -112,6 +113,9 @@ describe('private engine client', () => {
 		expect(
 			sanitizeEngineMessage(`Token ${apiToken} or ${bearerHeader} failed on ${credUrl}`, 400)
 		).toBe('Token [redacted] or Bearer [redacted] failed on https://[redacted]@goodreads.example/feed');
+		expect(
+			sanitizeEngineMessage(`Feed token ${feedToken} rejected`, 401)
+		).toBe('Feed token [redacted] rejected');
 		expect(
 			sanitizeEngineMessage('sqlite3.OperationalError: unable to open /var/lib/bookward/engine.db-wal', 500)
 		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
@@ -148,6 +152,15 @@ describe('private engine client', () => {
 		expect(
 			sanitizeEngineMessage('API token verification is busy. Try again shortly.', 503)
 		).toBe('API token verification is busy. Try again shortly.');
+		expect(
+			sanitizeEngineMessage('Feed token verification is busy. Try again shortly.', 503)
+		).toBe('Feed token verification is busy. Try again shortly.');
+		expect(
+			sanitizeEngineMessage(
+				'Feed token verification is busy. Try again shortly. /data/afterword.db',
+				503
+			)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
 		expect(sanitizeEngineMessage(IMPORT_QUEUE_FULL_MESSAGE, 503)).toBe(
 			IMPORT_QUEUE_FULL_MESSAGE
 		);

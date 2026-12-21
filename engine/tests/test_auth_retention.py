@@ -294,7 +294,7 @@ def test_prune_auth_registry_preserves_active_sessions_and_unexpired_auth_state(
             ],
         )
 
-    # 4) Seed active, <=30d revoked, and >30d revoked API tokens, and warm the active token digest cache.
+    # 4) Seed active, <=30d revoked, and >30d revoked API and feed tokens, and warm active caches.
     active_token = profiles.create_profile_api_token(reader["profile_id"], "Active token")
     recent_revoked_token = profiles.create_profile_api_token(
         reader["profile_id"], "Recent revoked"
@@ -302,8 +302,19 @@ def test_prune_auth_registry_preserves_active_sessions_and_unexpired_auth_state(
     old_revoked_token = profiles.create_profile_api_token(
         reader["profile_id"], "Old revoked"
     )
+    active_feed_token = profiles.create_profile_feed_token(
+        reader["profile_id"], "Active feed token"
+    )
+    recent_revoked_feed_token = profiles.create_profile_feed_token(
+        reader["profile_id"], "Recent revoked feed"
+    )
+    old_revoked_feed_token = profiles.create_profile_feed_token(
+        reader["profile_id"], "Old revoked feed"
+    )
     assert profiles.authenticate_api_token(active_token["token"]) is not None
     assert profiles.has_cached_api_token(active_token["token"]) is True
+    assert profiles.authenticate_feed_token(active_feed_token["token"]) is not None
+    assert profiles.has_cached_feed_token(active_feed_token["token"]) is True
 
     with profiles.auth_connect() as con:
         con.execute(
@@ -314,6 +325,14 @@ def test_prune_auth_registry_preserves_active_sessions_and_unexpired_auth_state(
             "UPDATE api_tokens SET revoked_at=? WHERE id=?",
             (profiles.iso(now_dt - timedelta(days=31)), old_revoked_token["id"]),
         )
+        con.execute(
+            "UPDATE feed_tokens SET revoked_at=? WHERE id=?",
+            (profiles.iso(now_dt - timedelta(days=5)), recent_revoked_feed_token["id"]),
+        )
+        con.execute(
+            "UPDATE feed_tokens SET revoked_at=? WHERE id=?",
+            (profiles.iso(now_dt - timedelta(days=31)), old_revoked_feed_token["id"]),
+        )
 
     # Take pre-prune snapshot for disaster-recovery verification, then run scheduled prune.
     pre_prune_snapshot = backups.create_auth_backup()
@@ -321,6 +340,7 @@ def test_prune_auth_registry_preserves_active_sessions_and_unexpired_auth_state(
 
     assert summary["pruned_sessions"] == 2
     assert summary["pruned_api_tokens"] == 1
+    assert summary["pruned_feed_tokens"] == 1
     assert summary["pruned_transactions"] == 1
     assert summary["pruned_lockout_notices"] == 1
     assert (profiles.auth_path().stat().st_mode & 0o777) == 0o600
@@ -352,6 +372,9 @@ def test_prune_auth_registry_preserves_active_sessions_and_unexpired_auth_state(
         }
         remaining_token_ids = {
             row["id"] for row in con.execute("SELECT id FROM api_tokens").fetchall()
+        }
+        remaining_feed_token_ids = {
+            row["id"] for row in con.execute("SELECT id FROM feed_tokens").fetchall()
         }
         oidc_count = con.execute(
             "SELECT COUNT(*) FROM oidc_identities WHERE account_id=?",
@@ -393,22 +416,32 @@ def test_prune_auth_registry_preserves_active_sessions_and_unexpired_auth_state(
     assert erasure_meta_key in remaining_meta
     assert oidc_count == 1
 
-    # Active API token and its in-memory digest cache remain intact, and <=30d revoked token stays visible.
+    # Active API and feed tokens and their digest caches remain intact, and <=30d revoked tokens stay visible.
     assert active_token["id"] in remaining_token_ids
     assert recent_revoked_token["id"] in remaining_token_ids
     assert old_revoked_token["id"] not in remaining_token_ids
     assert profiles.has_cached_api_token(active_token["token"]) is True
     assert profiles.authenticate_api_token(active_token["token"]) is not None
+    assert active_feed_token["id"] in remaining_feed_token_ids
+    assert recent_revoked_feed_token["id"] in remaining_feed_token_ids
+    assert old_revoked_feed_token["id"] not in remaining_feed_token_ids
+    assert profiles.has_cached_feed_token(active_feed_token["token"]) is True
+    assert profiles.authenticate_feed_token(active_feed_token["token"]) is not None
 
-    # 5) Disaster-recovery restore purges all sessions, flushes token digest cache, revokes active tokens,
+    # 5) Disaster-recovery restore purges all sessions, flushes token digest caches, revokes active tokens,
     # preserves <=30d revoked tokens, and prunes >30d revoked tokens.
     backups.restore_auth_backup(pre_prune_snapshot["id"])
     assert profiles.has_cached_api_token(active_token["token"]) is False
+    assert profiles.has_cached_feed_token(active_feed_token["token"]) is False
     with profiles.auth_connect() as con:
         restored_sessions = con.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0]
         restored_tokens = {
             row["id"]: row["revoked_at"]
             for row in con.execute("SELECT id, revoked_at FROM api_tokens").fetchall()
+        }
+        restored_feed_tokens = {
+            row["id"]: row["revoked_at"]
+            for row in con.execute("SELECT id, revoked_at FROM feed_tokens").fetchall()
         }
     assert restored_sessions == 0
     assert active_token["id"] in restored_tokens
@@ -416,6 +449,11 @@ def test_prune_auth_registry_preserves_active_sessions_and_unexpired_auth_state(
     assert recent_revoked_token["id"] in restored_tokens
     assert restored_tokens[recent_revoked_token["id"]] is not None
     assert old_revoked_token["id"] not in restored_tokens
+    assert active_feed_token["id"] in restored_feed_tokens
+    assert restored_feed_tokens[active_feed_token["id"]] is not None
+    assert recent_revoked_feed_token["id"] in restored_feed_tokens
+    assert restored_feed_tokens[recent_revoked_feed_token["id"]] is not None
+    assert old_revoked_feed_token["id"] not in restored_feed_tokens
 
 
 def test_prune_auth_registry_deletes_expired_api_tokens_after_30_days(
@@ -476,6 +514,81 @@ def test_prune_auth_registry_deletes_expired_api_tokens_after_30_days(
     assert recent_expired["id"] in remaining_ids
     assert old_expired_iso["id"] not in remaining_ids
     assert old_expired_space["id"] not in remaining_ids
+
+
+def test_prune_auth_registry_deletes_expired_feed_tokens_after_30_days_and_tolerates_missing_table(
+    identity_store, monkeypatch, tmp_path: Path
+):
+    import shutil
+    import sqlite3
+
+    now_dt = datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(profiles, "utc_now", lambda: now_dt)
+
+    reader = profiles.create_account("feed-expiry-reader", _synthetic_input("feed-expiry"))
+    never_token = profiles.create_profile_feed_token(
+        reader["profile_id"], "Never expires", expiration="never"
+    )
+    future_token = profiles.create_profile_feed_token(
+        reader["profile_id"], "Future expiry", expiration="30d"
+    )
+    recent_expired = profiles.create_profile_feed_token(
+        reader["profile_id"], "Recently expired", expiration="7d"
+    )
+    old_expired_iso = profiles.create_profile_feed_token(
+        reader["profile_id"], "Old expired ISO", expiration="7d"
+    )
+    old_expired_space = profiles.create_profile_feed_token(
+        reader["profile_id"], "Old expired SQLite", expiration="7d"
+    )
+
+    assert profiles.authenticate_feed_token(never_token["token"]) is not None
+    assert profiles.authenticate_feed_token(old_expired_iso["token"]) is not None
+    assert profiles.has_cached_feed_token(old_expired_iso["token"]) is True
+
+    with profiles.auth_connect() as con:
+        con.execute(
+            "UPDATE feed_tokens SET expires_at=? WHERE id=?",
+            (profiles.iso(now_dt - timedelta(days=10)), recent_expired["id"]),
+        )
+        con.execute(
+            "UPDATE feed_tokens SET expires_at=? WHERE id=?",
+            (profiles.iso(now_dt - timedelta(days=31)), old_expired_iso["id"]),
+        )
+        con.execute(
+            "UPDATE feed_tokens SET expires_at=? WHERE id=?",
+            (
+                (now_dt - timedelta(days=32)).strftime("%Y-%m-%d %H:%M:%S"),
+                old_expired_space["id"],
+            ),
+        )
+
+    summary = auth_retention.prune_auth_registry(now=now_dt)
+    assert summary["pruned_feed_tokens"] == 2
+    assert profiles.has_cached_feed_token(old_expired_iso["token"]) is False
+    assert profiles.has_cached_feed_token(never_token["token"]) is True
+
+    with profiles.auth_connect() as con:
+        remaining_ids = {
+            row["id"] for row in con.execute("SELECT id FROM feed_tokens").fetchall()
+        }
+    assert never_token["id"] in remaining_ids
+    assert future_token["id"] in remaining_ids
+    assert recent_expired["id"] in remaining_ids
+    assert old_expired_iso["id"] not in remaining_ids
+    assert old_expired_space["id"] not in remaining_ids
+
+    # Pre-62835283 snapshots without a feed_tokens table prune cleanly.
+    legacy_auth_copy = tmp_path / "legacy-auth-copy.sqlite3"
+    shutil.copyfile(profiles.auth_path(), legacy_auth_copy)
+    legacy_auth_copy.chmod(0o600)
+    with sqlite3.connect(legacy_auth_copy) as con:
+        con.execute("DROP TABLE feed_tokens")
+        con.commit()
+    legacy_summary = auth_retention.prune_auth_registry(
+        now=now_dt, db_path=legacy_auth_copy
+    )
+    assert legacy_summary["pruned_feed_tokens"] == 0
 
 
 @pytest.mark.parametrize(

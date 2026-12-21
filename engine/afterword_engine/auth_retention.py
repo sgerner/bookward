@@ -118,13 +118,13 @@ def prune_auth_registry(
     db_path: Path | None = None,
     purge_all_sessions: bool = False,
 ) -> dict:
-    """Prune aged login attempts, expired auth state, aged sessions, and >30d expired/revoked API tokens.
+    """Prune aged login attempts, expired auth state, aged sessions, and >30d expired/revoked API and feed tokens.
 
     Preserves all active sessions (unless ``purge_all_sessions=True`` for disaster
     recovery), recently revoked/expired sessions within 7 days, unexpired OIDC
     transactions, unexpired lockout notices, operational ``auth_meta`` entries,
-    active API tokens (and their in-memory digest cache), and recently expired or
-    revoked API tokens within 30 days.
+    active API and feed tokens (and their in-memory digest caches), and recently
+    expired or revoked API and feed tokens within 30 days.
     """
     from . import profiles
     from .backups import _AUTH_BACKUP_LOCK
@@ -135,6 +135,7 @@ def prune_auth_registry(
     token_cutoff = _iso_utc(now_dt - profiles.REVOKED_API_TOKEN_RETENTION)
     target = db_path if db_path is not None else profiles.auth_path()
     pruned_token_ids: list[int] = []
+    pruned_feed_token_ids: list[int] = []
 
     with _AUTH_BACKUP_LOCK:
         if not target.is_file():
@@ -142,6 +143,7 @@ def prune_auth_registry(
                 "pruned_login_attempts": 0,
                 "pruned_sessions": 0,
                 "pruned_api_tokens": 0,
+                "pruned_feed_tokens": 0,
                 "pruned_transactions": 0,
                 "pruned_lockout_notices": 0,
             }
@@ -217,6 +219,48 @@ def prune_auth_registry(
                             (token_cutoff,),
                         ).rowcount
                     )
+                feed_token_columns = {
+                    row[1] for row in con.execute("PRAGMA table_info(feed_tokens)")
+                }
+                if feed_token_columns:
+                    if "expires_at" in feed_token_columns:
+                        pruned_feed_token_ids = [
+                            int(row[0])
+                            for row in con.execute(
+                                "SELECT id FROM feed_tokens "
+                                "WHERE (revoked_at IS NOT NULL AND COALESCE(julianday(revoked_at) < julianday(?), 0)) "
+                                "OR (expires_at IS NOT NULL AND COALESCE(julianday(expires_at) < julianday(?), 0))",
+                                (token_cutoff, token_cutoff),
+                            ).fetchall()
+                        ]
+                        pruned_feed_tokens = int(
+                            con.execute(
+                                "DELETE FROM feed_tokens "
+                                "WHERE (revoked_at IS NOT NULL AND COALESCE(julianday(revoked_at) < julianday(?), 0)) "
+                                "OR (expires_at IS NOT NULL AND COALESCE(julianday(expires_at) < julianday(?), 0))",
+                                (token_cutoff, token_cutoff),
+                            ).rowcount
+                        )
+                    else:
+                        pruned_feed_token_ids = [
+                            int(row[0])
+                            for row in con.execute(
+                                "SELECT id FROM feed_tokens "
+                                "WHERE revoked_at IS NOT NULL "
+                                "AND COALESCE(julianday(revoked_at) < julianday(?), 0)",
+                                (token_cutoff,),
+                            ).fetchall()
+                        ]
+                        pruned_feed_tokens = int(
+                            con.execute(
+                                "DELETE FROM feed_tokens "
+                                "WHERE revoked_at IS NOT NULL "
+                                "AND COALESCE(julianday(revoked_at) < julianday(?), 0)",
+                                (token_cutoff,),
+                            ).rowcount
+                        )
+                else:
+                    pruned_feed_tokens = 0
                 con.commit()
             except Exception:
                 if con.in_transaction:
@@ -231,10 +275,13 @@ def prune_auth_registry(
             else:
                 for pruned_id in pruned_token_ids:
                     profiles.invalidate_auth_caches(token_id=pruned_id)
+                for pruned_id in pruned_feed_token_ids:
+                    profiles.invalidate_auth_caches(feed_token_id=pruned_id)
         return {
             "pruned_login_attempts": pruned_attempts,
             "pruned_sessions": pruned_sessions,
             "pruned_api_tokens": pruned_tokens,
+            "pruned_feed_tokens": pruned_feed_tokens,
             "pruned_transactions": pruned_transactions,
             "pruned_lockout_notices": pruned_notices,
         }

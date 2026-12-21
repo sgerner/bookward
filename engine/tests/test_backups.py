@@ -6594,6 +6594,7 @@ def test_restore_auth_backup_tolerates_corrupt_truncated_and_missing_live_db(
         "restored": True,
         "sessions_revoked": True,
         "api_tokens_revoked": True,
+        "feed_tokens_revoked": True,
     }
     assert profiles.account_by_id(admin["id"]) is not None
     assert profiles.account_by_id(later["id"]) is None
@@ -7037,4 +7038,32 @@ def test_restore_backup_preserves_symlink_protection_for_zero_byte_target(
 
     with pytest.raises(backups.BackupError):
         backups.restore_backup(selected["id"])
+
+
+def test_restore_auth_backup_handles_pre_feed_tokens_snapshot(database):
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("legacy-snap-admin", f"cred-{uuid.uuid4().hex}")
+    api_token = profiles.create_profile_api_token(admin["profile_id"], "Pre-feed API token")[
+        "token"
+    ]
+    session_token, _ = profiles.create_session(admin["id"])
+    snapshot = backups.create_auth_backup()
+
+    snapshot_path = backups.auth_backup_directory() / f"{snapshot['id']}.sqlite3"
+    with sqlite3.connect(snapshot_path) as con:
+        con.execute("DROP TABLE feed_tokens")
+        con.commit()
+
+    result = backups.restore_auth_backup(snapshot["id"])
+
+    assert result == {
+        "restored": True,
+        "sessions_revoked": True,
+        "api_tokens_revoked": True,
+        "feed_tokens_revoked": True,
+    }
+    assert profiles.account_by_id(admin["id"]) is not None
+    assert profiles.resolve_session(session_token) is None
+    assert profiles.authenticate_api_token(api_token) is None
+
 
