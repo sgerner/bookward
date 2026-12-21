@@ -5761,7 +5761,6 @@
         {:else if quotesImportState === "done" && quotesImportResult}
           <div
             data-quotes-import-success
-            role="status"
             class="mt-3 rounded-xl border border-success-500/40 bg-success-500/10 p-3 text-xs text-surface-950-50"
           >
             <div class="flex flex-wrap items-center gap-2">
