@@ -3285,7 +3285,7 @@ Embedding centering, component removal, whitening, rating-drift correction, desc
 
 **The save/reject benchmark is contaminated.** Metadata was verified after the decision for 89% of saved books but 14% of rejected ones, so scoring old decisions with current text, subjects, or confidence partly encodes the outcome. Treat earlier decision-based gains computed that way, including E11–E20, as unconfirmed. Future decision studies should use `recommendation_evidence_exposures.candidate_snapshot_json`, which stores each book as it was shown.
 
-Using those archived records leaves 56 decisions (13 saves). The served score has within-day AUC 0.786; adding subject deltas gives 0.589 (change interval −0.347 to +0.083), and subject deltas alone 0.518. This is too small to prove harm but offers no support for adoption.
+Those archived records are not yet enough. Only 56 decisions have one, and 8 of the 13 saved books were already marked saved when captured, leaving 5 usable saves. Subject deltas showed no benefit there, but the sample cannot support a conclusion either way. Future studies must also require `status = 'recommended'` in the archived record.
 
 **Next evidence needed:** more decisions with archived snapshots, and fresh ratings. Imports had stopped on October 28, when Goodreads retired its shelf RSS feeds.
 
