@@ -621,6 +621,33 @@ export function matchesBookReleaseStatus(
   );
 }
 
+export const MAX_BOOK_CHECK_QUERY_LENGTH = 300;
+
+export type BookCheckQueryParam = {
+  kind: "isbn" | "q";
+  value: string;
+};
+
+export function readBookCheckQuery(
+  searchParams: { get(name: string): string | null },
+): BookCheckQueryParam | null {
+  const rawIsbn = searchParams.get("check_isbn")?.trim() ?? "";
+  if (rawIsbn) {
+    return {
+      kind: "isbn",
+      value: rawIsbn.slice(0, MAX_BOOK_CHECK_QUERY_LENGTH),
+    };
+  }
+  const rawQuery = searchParams.get("check_q")?.trim() ?? "";
+  if (rawQuery) {
+    return {
+      kind: "q",
+      value: rawQuery.slice(0, MAX_BOOK_CHECK_QUERY_LENGTH),
+    };
+  }
+  return null;
+}
+
 export function readView(value: string | null): View {
   return value && VALID_VIEWS.has(value as View) ? (value as View) : "discover";
 }
@@ -814,7 +841,12 @@ export function readUrlViewState(
   authorFamiliarity?: AuthorFamiliarity;
   length?: BookLengthBucket;
 } {
-  const view = readView(url.searchParams.get("view"));
+  const explicitView = url.searchParams.get("view")?.trim() || null;
+  const view = explicitView
+    ? readView(explicitView)
+    : readBookCheckQuery(url.searchParams)
+      ? "sources"
+      : readView(null);
   const decisionFilter =
     view === "decisions"
       ? readDecisionFilter(url.searchParams.get("filter"))
