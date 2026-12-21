@@ -827,17 +827,14 @@
     {
       value: "permanent" as const,
       label: "Permanent",
-      count: permanentSources.length + 1,
     },
     {
       value: "one_time" as const,
       label: "One-time",
-      count: oneTimeSources.length,
     },
     {
       value: "pasted" as const,
       label: "Pasted lists",
-      count: pastedSources.length,
     },
   ]);
 
@@ -1761,7 +1758,7 @@
       Choose your sources.
     </h1>
     <div class="flex min-w-0 flex-wrap items-center gap-2">
-      <span class="badge preset-tonal-surface text-xs font-medium">
+      <span class="badge min-h-10 rounded-full preset-tonal-surface px-3 text-xs font-medium">
         {activeSourceCount} active
       </span>
       <form
@@ -1773,7 +1770,7 @@
         <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <button
           type="submit"
-          class="btn btn-sm btn-reflow min-h-10 preset-tonal-primary"
+          class="btn btn-sm btn-reflow min-h-10 rounded-full preset-tonal-primary"
           disabled={restoreFenced || activeSourceCount === 0}
           aria-disabled={restoreFenced || activeSourceCount === 0 || isPending("sync")}
           aria-busy={isPending("sync")}
@@ -1821,9 +1818,9 @@
   ariaLabel="Sources sections"
   idPrefix="sources-panel-tab"
   panelId="sources-active-panel"
-  activeClass="preset-filled-primary-500 shadow-sm"
-  inactiveClass="preset-tonal-surface text-surface-700-300 hover:preset-tonal-primary"
-  class="mb-5 flex min-w-0 w-full flex-wrap items-center gap-1.5 card preset-tonal-surface p-1.5"
+  activeClass="preset-filled-primary-500"
+  inactiveClass="bg-surface-500/10 text-surface-800-200 hover:bg-surface-500/20 hover:text-surface-950-50"
+  class="mb-5 grid min-w-0 grid-cols-2 gap-2 sm:flex sm:flex-wrap"
 />
 
 <div
@@ -1833,7 +1830,7 @@
   tabindex="0"
   class="min-w-0"
 >
-  <div class="card min-w-0 preset-tonal-surface p-4 sm:p-6">
+  <div class="min-w-0 rounded-2xl border border-surface-200-800 bg-surface-50-950/40 p-4 backdrop-blur-sm sm:p-6">
     {#if activePanel !== "import"}
       <div
         role="group"
@@ -1876,12 +1873,12 @@
           {#each statusChips as chip (chip.value)}
             <button
               type="button"
-              class={`btn btn-sm btn-reflow min-h-9 ${statusFilter === chip.value ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+              class={`btn btn-sm btn-reflow min-h-9 rounded-full ${statusFilter === chip.value ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
               aria-pressed={statusFilter === chip.value}
               onclick={() => selectStatusFilter(chip.value)}
             >
               <span>{chip.label}</span>
-              <span class="text-xs opacity-80">{chip.count}</span>
+              <span class="rounded-full bg-current/15 px-1.5 py-0.5 text-xs leading-none tabular-nums">{chip.count}</span>
             </button>
           {/each}
         </div>
@@ -1903,9 +1900,10 @@
             ariaLabel="Import method"
             idPrefix="import-mode-tab"
             panelId="import-mode-panel"
-            activeClass="preset-filled-secondary-500"
-            inactiveClass="preset-tonal-surface text-surface-700-300 hover:preset-tonal-secondary"
-            class="mb-6 flex min-w-0 w-full flex-wrap items-center gap-1 rounded-container preset-tonal-surface p-1"
+            variant="underline"
+            activeClass="text-primary-700-300"
+            inactiveClass="text-surface-700-300 hover:text-surface-950-50"
+            class="mb-6 flex min-w-0 flex-wrap gap-x-1 border-b border-surface-200-800"
           />
 
           <div

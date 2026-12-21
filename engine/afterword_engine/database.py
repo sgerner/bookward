@@ -8731,6 +8731,7 @@ def reset_profile_history(
         intrinsic_local_rejection_flags,
         reconcile_hidden_candidates,
     )
+    from .reading_history_duplicates import DISMISSED_DUPLICATE_PAIRS_SETTING_KEY
 
     selected = profile_id if profile_id is not None else (current_profile_id() or "legacy")
     score_job_id: str | None = None
@@ -8781,8 +8782,9 @@ def reset_profile_history(
                 con.execute("DELETE FROM notification_deliveries")
                 con.execute(
                     "DELETE FROM settings "
-                    "WHERE key IN ('digest_last_period','goodreads_rss_url') "
-                    "OR key GLOB 'goodreads_rss_last_*'"
+                    "WHERE key IN ('digest_last_period','goodreads_rss_url',?) "
+                    "OR key GLOB 'goodreads_rss_last_*'",
+                    (DISMISSED_DUPLICATE_PAIRS_SETTING_KEY,),
                 )
                 con.execute(
                     "DELETE FROM jobs WHERE kind='goodreads_rss' "
