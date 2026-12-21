@@ -395,6 +395,56 @@ export type BookQuoteSearchResult = BookQuote & {
   book_author: string;
 };
 
+export type QuoteImportSource = "kindle_clippings" | "readwise_csv";
+
+export type QuoteImportUnmatchedBook = {
+  title: string;
+  author: string;
+  quote_count: number;
+};
+
+export type QuoteImportPreviewItem = {
+  read_id: number;
+  book_title: string;
+  book_author: string;
+  quote_text: string;
+  location_type: BookQuoteLocationType | null;
+  location_value: string | null;
+  note: string;
+  action: "import" | "merge_note" | "duplicate";
+};
+
+export type QuoteImportPreviewResponse = {
+  source: QuoteImportSource;
+  total_entries: number;
+  matched_books: number;
+  ready_to_import: number;
+  duplicates: number;
+  notes_merged: number;
+  skipped_bookmarks: number;
+  skipped_invalid: number;
+  unmatched_quotes: number;
+  unmatched_books: QuoteImportUnmatchedBook[];
+  truncated_unmatched_books: number;
+  items: QuoteImportPreviewItem[];
+  truncated_items: number;
+};
+
+export type QuoteImportCommitResponse = {
+  source: QuoteImportSource;
+  total_entries: number;
+  matched_books: number;
+  imported: number;
+  notes_merged: number;
+  duplicates: number;
+  skipped_bookmarks: number;
+  skipped_invalid: number;
+  unmatched_quotes: number;
+  unmatched_books: QuoteImportUnmatchedBook[];
+  truncated_unmatched_books: number;
+  updated_read_ids: number[];
+};
+
 export type ReadingHistoryItem = {
   id: number;
   title: string;

@@ -122,7 +122,7 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import { onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, BookOpen, Check, ChevronDown, ChevronUp, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, Sparkles, Star, Tag, Trash, TriangleAlert, UserCheck, UserPlus, VolumeX, X } from "@lucide/svelte";
+  import { ArrowRight, BookOpen, Check, ChevronDown, ChevronUp, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, X } from "@lucide/svelte";
   import {
     CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
     MAX_CONTENT_WARNINGS_NOTE_LENGTH,
@@ -331,6 +331,9 @@
     BookQuoteLocationType,
     BookQuoteSearchResult,
     OptimisticFactory,
+    QuoteImportCommitResponse,
+    QuoteImportPreviewResponse,
+    QuoteImportSource,
     ReadCompletion,
     RemoveReadBookItem,
     SetPendingFn,
@@ -723,6 +726,20 @@
   let quotesSearchError = $state("");
   let quotesSearchRequestSeq = 0;
   let quotesSearchAbortController: AbortController | null = null;
+
+  const MAX_QUOTE_IMPORT_BYTES = 10_000_000;
+  let quotesImportOpen = $state(false);
+  let quotesImportFile = $state<File | null>(null);
+  let quotesImportFileName = $state("");
+  let quotesImportState = $state<
+    "idle" | "previewing" | "ready" | "committing" | "done" | "error"
+  >("idle");
+  let quotesImportError = $state("");
+  let quotesImportPreview = $state<QuoteImportPreviewResponse | null>(null);
+  let quotesImportResult = $state<QuoteImportCommitResponse | null>(null);
+  let quotesImportRequestSeq = 0;
+  let quotesImportAbortController: AbortController | null = null;
+  let quotesImportInputEl = $state<HTMLInputElement | null>(null);
 
   function getItemQuotes(item: ReadingHistoryItem): BookQuote[] {
     return Array.isArray(item.quotes) ? item.quotes : [];
@@ -1275,6 +1292,240 @@
     void runQuotesSearch("");
     if (typeof document !== "undefined") {
       document.getElementById("reading-history-quotes-search")?.focus();
+    }
+  }
+
+  function formatQuoteImportSource(source: QuoteImportSource): string {
+    return source === "readwise_csv"
+      ? "Readwise CSV"
+      : "Kindle My Clippings.txt";
+  }
+
+  function clearQuotesImport() {
+    quotesImportAbortController?.abort();
+    quotesImportAbortController = null;
+    quotesImportRequestSeq += 1;
+    quotesImportFile = null;
+    quotesImportFileName = "";
+    quotesImportState = "idle";
+    quotesImportError = "";
+    quotesImportPreview = null;
+    quotesImportResult = null;
+    if (quotesImportInputEl) {
+      quotesImportInputEl.value = "";
+    }
+  }
+
+  async function toggleQuotesImportPanel() {
+    quotesImportOpen = !quotesImportOpen;
+    if (quotesImportOpen) {
+      await tick();
+      quotesImportInputEl?.focus();
+    } else {
+      quotesImportAbortController?.abort();
+      await tick();
+      if (typeof document !== "undefined") {
+        (
+          document.querySelector(
+            "[data-reading-history-quotes-import-toggle]",
+          ) as HTMLElement | null
+        )?.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  async function refreshReadingHistoryAfterQuoteImport() {
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    try {
+      const response = await fetch("/api/reading-history", {
+        headers: { ...profileHeaders },
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        items?: ReadingHistoryItem[];
+      };
+      if (
+        !response.ok ||
+        !Array.isArray(payload.items) ||
+        generation !== readingHistoryGeneration ||
+        requestCacheKey !== activeCacheKey
+      ) {
+        return;
+      }
+      const quotesById = new Map(
+        payload.items.map((item) => [
+          item.id,
+          {
+            quotes: Array.isArray(item.quotes) ? item.quotes : [],
+            quote_count:
+              typeof item.quote_count === "number"
+                ? item.quote_count
+                : Array.isArray(item.quotes)
+                  ? item.quotes.length
+                  : 0,
+          },
+        ]),
+      );
+      readingHistory = readingHistory.map((row) => {
+        const updated = quotesById.get(row.id);
+        return updated
+          ? { ...row, quotes: updated.quotes, quote_count: updated.quote_count }
+          : row;
+      });
+      syncCacheSnapshot();
+      notifyCachedReadingHistoryItems(requestCacheKey);
+    } catch {
+      // Non-fatal: quotes were committed; user can still reload if refresh failed.
+    }
+  }
+
+  async function previewQuotesImport(file: File) {
+    const seq = ++quotesImportRequestSeq;
+    quotesImportAbortController?.abort();
+    const controller = new AbortController();
+    quotesImportAbortController = controller;
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      seq !== quotesImportRequestSeq ||
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    quotesImportFile = file;
+    quotesImportFileName = file.name;
+    quotesImportState = "previewing";
+    quotesImportError = "";
+    quotesImportPreview = null;
+    quotesImportResult = null;
+
+    if (file.size === 0) {
+      quotesImportError = "The selected file is empty.";
+      quotesImportState = "error";
+      return;
+    }
+    if (file.size > MAX_QUOTE_IMPORT_BYTES) {
+      quotesImportError = "Highlights file is larger than 10 MB.";
+      quotesImportState = "error";
+      return;
+    }
+
+    const body = new FormData();
+    body.set("file", file, file.name);
+
+    try {
+      const response = await fetch("/api/quotes/import/preview", {
+        method: "POST",
+        headers: { ...profileHeaders },
+        body,
+        signal: controller.signal,
+      });
+      const payload = (await response.json().catch(() => ({}))) as
+        | QuoteImportPreviewResponse
+        | { message?: string; detail?: string };
+      if (!response.ok || !("source" in payload)) {
+        throw new Error(
+          payloadErrorMessage(
+            payload as { message?: string; detail?: string },
+            "Highlights file could not be previewed.",
+          ),
+        );
+      }
+      if (isStale()) return;
+      quotesImportPreview = payload;
+      quotesImportState = "ready";
+    } catch (error) {
+      if (controller.signal.aborted || isStale()) return;
+      quotesImportError = clientFetchErrorMessage(
+        error,
+        "Highlights file could not be previewed.",
+      );
+      quotesImportState = "error";
+    }
+  }
+
+  function handleQuotesImportFileChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0] ?? null;
+    if (!file) {
+      clearQuotesImport();
+      return;
+    }
+    void previewQuotesImport(file);
+  }
+
+  async function confirmQuotesImport() {
+    const file = quotesImportFile;
+    if (!file || quotesImportState === "committing") return;
+    const seq = ++quotesImportRequestSeq;
+    quotesImportAbortController?.abort();
+    const controller = new AbortController();
+    quotesImportAbortController = controller;
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      seq !== quotesImportRequestSeq ||
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    quotesImportState = "committing";
+    quotesImportError = "";
+
+    const body = new FormData();
+    body.set("file", file, file.name);
+
+    try {
+      const response = await fetch("/api/quotes/import", {
+        method: "POST",
+        headers: { ...profileHeaders },
+        body,
+        signal: controller.signal,
+      });
+      const payload = (await response.json().catch(() => ({}))) as
+        | QuoteImportCommitResponse
+        | { message?: string; detail?: string };
+      if (!response.ok || !("imported" in payload)) {
+        throw new Error(
+          payloadErrorMessage(
+            payload as { message?: string; detail?: string },
+            "Highlights could not be imported.",
+          ),
+        );
+      }
+      if (isStale()) return;
+      quotesImportResult = payload;
+      quotesImportPreview = null;
+      quotesImportState = "done";
+
+      await refreshReadingHistoryAfterQuoteImport();
+      if (quotesSearchOpen || quotesSearchState === "ready") {
+        void runQuotesSearch(quotesSearchQuery);
+      }
+
+      const summaryParts: string[] = [];
+      if (payload.imported > 0) {
+        summaryParts.push(
+          `Imported ${payload.imported} ${payload.imported === 1 ? "quote" : "quotes"}`,
+        );
+      }
+      if (payload.notes_merged > 0) {
+        summaryParts.push(
+          `merged ${payload.notes_merged} ${payload.notes_merged === 1 ? "note" : "notes"}`,
+        );
+      }
+      announceActionSuccess(
+        summaryParts.length > 0
+          ? `${summaryParts.join(" and ")}.`
+          : "No new quotes needed importing.",
+      );
+    } catch (error) {
+      if (controller.signal.aborted || isStale()) return;
+      const message = clientFetchErrorMessage(
+        error,
+        "Highlights could not be imported.",
+      );
+      quotesImportError = message;
+      quotesImportState = "error";
+      announceActionError(message);
     }
   }
 
@@ -4376,6 +4627,15 @@
       quotesSearchResults = [];
       quotesSearchTotal = 0;
       quotesSearchError = "";
+      quotesImportAbortController?.abort();
+      quotesImportAbortController = null;
+      quotesImportOpen = false;
+      quotesImportFile = null;
+      quotesImportFileName = "";
+      quotesImportState = "idle";
+      quotesImportError = "";
+      quotesImportPreview = null;
+      quotesImportResult = null;
       pendingReadLoanIds = new Set();
       readLoanErrors = {};
       expandedReadingDetails = [];
@@ -5406,6 +5666,21 @@
       </button>
       <button
         type="button"
+        data-reading-history-quotes-import-toggle
+        aria-expanded={quotesImportOpen}
+        aria-controls="reading-history-quotes-import-panel"
+        class={`btn btn-sm btn-reflow min-h-10 border ${
+          quotesImportOpen
+            ? "border-primary-500/60 preset-tonal-primary"
+            : "border-surface-400-600/40 preset-tonal-surface"
+        }`}
+        onclick={() => void toggleQuotesImportPanel()}
+      >
+        <Upload size={14} aria-hidden="true" />
+        <span>Import highlights</span>
+      </button>
+      <button
+        type="button"
         data-reading-history-lists-toggle
         aria-pressed={historyListsPanelOpen}
         class={`btn btn-sm btn-reflow min-h-10 border ${
@@ -5706,6 +5981,236 @@
             {/if}
           {/if}
         </div>
+      </section>
+    {/if}
+    {#if quotesImportOpen}
+      <section
+        id="reading-history-quotes-import-panel"
+        data-quotes-import-panel
+        aria-label="Import Kindle clippings or Readwise CSV highlights"
+        class="card mb-5 min-w-0 preset-tonal-surface p-4"
+      >
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-semibold text-surface-950-50">
+              Import highlights
+            </h3>
+            <p class="mt-0.5 text-xs text-surface-700-300">
+              Upload a Kindle <code class="font-mono">My Clippings.txt</code> file or a Readwise CSV export (up to 10 MB) to preview and attach highlights to books already in your reading history.
+            </p>
+          </div>
+          <button
+            type="button"
+            data-quotes-import-close
+            aria-label="Close import highlights panel"
+            class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+            onclick={() => void toggleQuotesImportPanel()}
+          >
+            <X size={14} aria-hidden="true" />
+            <span>Close</span>
+          </button>
+        </div>
+
+        <div class="mt-3 flex flex-wrap items-center gap-2">
+          <label
+            for="reading-history-quotes-import-file"
+            class="sr-only"
+          >
+            Choose Kindle My Clippings.txt or Readwise CSV file
+          </label>
+          <input
+            bind:this={quotesImportInputEl}
+            id="reading-history-quotes-import-file"
+            data-quotes-import-file
+            type="file"
+            accept=".txt,.csv,text/plain,text/csv"
+            disabled={quotesImportState === "previewing" || quotesImportState === "committing"}
+            onchange={handleQuotesImportFileChange}
+            class="input min-h-10 max-w-full flex-1 rounded-xl px-3 py-1.5 text-xs preset-tonal-surface file:mr-3 file:rounded-lg file:border-0 file:bg-primary-500/15 file:px-2.5 file:py-1 file:text-xs file:font-semibold file:text-primary-700-300"
+          />
+          {#if quotesImportFileName || quotesImportPreview || quotesImportResult || quotesImportError}
+            <button
+              type="button"
+              data-quotes-import-clear
+              disabled={quotesImportState === "previewing" || quotesImportState === "committing"}
+              class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+              onclick={clearQuotesImport}
+            >
+              Clear
+            </button>
+          {/if}
+        </div>
+
+        {#if quotesImportState === "previewing"}
+          <p
+            data-quotes-import-loading
+            class="mt-3 flex items-center gap-2 text-xs text-surface-700-300"
+            aria-busy="true"
+          >
+            <RefreshCw size={13} class="animate-spin" aria-hidden="true" />
+            Analyzing {quotesImportFileName}…
+          </p>
+        {:else if quotesImportState === "error"}
+          <div class="mt-3">
+            <InlineAlert size="sm" message={quotesImportError} />
+          </div>
+        {:else if quotesImportState === "done" && quotesImportResult}
+          <div
+            data-quotes-import-success
+            class="mt-3 rounded-xl border border-success-500/40 bg-success-500/10 p-3 text-xs text-surface-950-50"
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="badge badge-sm rounded-full preset-tonal-success font-semibold">
+                {formatQuoteImportSource(quotesImportResult.source)}
+              </span>
+              <span class="font-semibold tabular-nums">
+                Imported {quotesImportResult.imported} {quotesImportResult.imported === 1 ? "quote" : "quotes"}
+                {#if quotesImportResult.notes_merged > 0}
+                  · Merged {quotesImportResult.notes_merged} {quotesImportResult.notes_merged === 1 ? "note" : "notes"}
+                {/if}
+                {#if quotesImportResult.duplicates > 0}
+                  · {quotesImportResult.duplicates} {quotesImportResult.duplicates === 1 ? "duplicate" : "duplicates"} skipped
+                {/if}
+              </span>
+            </div>
+            {#if quotesImportResult.unmatched_books.length > 0}
+              <p class="mt-1.5 text-surface-700-300">
+                {quotesImportResult.unmatched_books.length} unmatched {quotesImportResult.unmatched_books.length === 1 ? "book was" : "books were"} skipped. Add missing books to Reading History and re-import to include them.
+              </p>
+            {/if}
+          </div>
+        {:else if (quotesImportState === "ready" || quotesImportState === "committing") && quotesImportPreview}
+          {@const preview = quotesImportPreview}
+          {@const canCommit = preview.ready_to_import > 0 || preview.notes_merged > 0}
+          <div
+            data-quotes-import-preview
+            class="mt-3 space-y-3 rounded-xl border border-surface-300-700/60 bg-surface-50-950/70 p-3"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                <span
+                  data-quotes-import-source
+                  class="badge badge-sm rounded-full preset-tonal-secondary font-semibold"
+                >
+                  {formatQuoteImportSource(preview.source)}
+                </span>
+                <span data-quotes-import-counts class="text-surface-800-200 tabular-nums">
+                  {preview.ready_to_import} ready to import
+                  · {preview.matched_books} {preview.matched_books === 1 ? "matched book" : "matched books"}
+                  {#if preview.notes_merged > 0}
+                    · {preview.notes_merged} {preview.notes_merged === 1 ? "note merge" : "note merges"}
+                  {/if}
+                  {#if preview.duplicates > 0}
+                    · {preview.duplicates} {preview.duplicates === 1 ? "duplicate" : "duplicates"}
+                  {/if}
+                  {#if preview.skipped_bookmarks > 0}
+                    · {preview.skipped_bookmarks} {preview.skipped_bookmarks === 1 ? "bookmark" : "bookmarks"} skipped
+                  {/if}
+                  {#if preview.skipped_invalid > 0}
+                    · {preview.skipped_invalid} invalid skipped
+                  {/if}
+                </span>
+              </div>
+              <button
+                type="button"
+                data-quotes-import-confirm
+                disabled={!canCommit || quotesImportState === "committing"}
+                class="btn btn-sm btn-reflow min-h-9 preset-filled-primary-500 disabled:opacity-50"
+                onclick={() => void confirmQuotesImport()}
+              >
+                {#if quotesImportState === "committing"}
+                  <RefreshCw size={13} class="animate-spin" aria-hidden="true" />
+                  <span>Importing…</span>
+                {:else}
+                  <span>Confirm import</span>
+                {/if}
+              </button>
+            </div>
+
+            {#if preview.items.length > 0}
+              <div
+                data-quotes-import-sample
+                class="max-h-56 divide-y divide-surface-300-700/50 overflow-y-auto rounded-lg border border-surface-300-700/50 bg-surface-50-950/80"
+              >
+                {#each preview.items as item, index (`${item.read_id}-${index}`)}
+                  {@const locBadge = formatQuoteLocationBadge(item.location_type, item.location_value)}
+                  <div class="space-y-1 px-3 py-2 text-xs">
+                    <div class="flex flex-wrap items-center justify-between gap-1.5">
+                      <span class="font-semibold text-surface-900-100">
+                        {item.book_title}{#if item.book_author}<span class="mx-1 font-normal text-surface-600-400" aria-hidden="true">·</span>{item.book_author}{/if}
+                      </span>
+                      <div class="flex flex-wrap items-center gap-1">
+                        {#if locBadge}
+                          <span class="badge badge-sm rounded-full preset-tonal-secondary tabular-nums">
+                            {locBadge}
+                          </span>
+                        {/if}
+                        <span
+                          class={`badge badge-sm rounded-full ${
+                            item.action === "import"
+                              ? "preset-tonal-primary"
+                              : item.action === "merge_note"
+                                ? "preset-tonal-warning"
+                                : "preset-tonal-surface"
+                          }`}
+                        >
+                          {item.action === "import"
+                            ? "New"
+                            : item.action === "merge_note"
+                              ? "Merge note"
+                              : "Duplicate"}
+                        </span>
+                      </div>
+                    </div>
+                    <p class="line-clamp-2 text-surface-800-200">
+                      “{item.quote_text}”
+                    </p>
+                    {#if item.note}
+                      <p class="line-clamp-1 text-[11px] text-surface-600-400">
+                        Note: {item.note}
+                      </p>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+              {#if preview.truncated_items > 0}
+                <p class="text-[11px] text-surface-600-400 tabular-nums">
+                  Showing first {preview.items.length} matched quotes ({preview.truncated_items} more in file).
+                </p>
+              {/if}
+            {:else if preview.unmatched_books.length === 0}
+              <p class="text-xs text-surface-600-400">
+                No importable highlights were found in this file.
+              </p>
+            {/if}
+
+            {#if preview.unmatched_books.length > 0}
+              <div
+                data-quotes-import-unmatched
+                class="rounded-lg border border-warning-500/40 bg-warning-500/10 p-2.5 text-xs"
+              >
+                <p class="font-semibold text-surface-950-50 tabular-nums">
+                  Unmatched books ({preview.unmatched_books.length + preview.truncated_unmatched_books}, {preview.unmatched_quotes} {preview.unmatched_quotes === 1 ? "highlight" : "highlights"} skipped)
+                </p>
+                <p class="mt-0.5 text-[11px] text-surface-700-300">
+                  Add these books to Reading History and re-import to save their highlights:
+                </p>
+                <ul class="mt-1.5 list-disc space-y-0.5 pl-4 text-[11px] text-surface-800-200">
+                  {#each preview.unmatched_books as book (`${book.title}::${book.author}`)}
+                    <li>
+                      <span class="font-medium">{book.title}</span>{#if book.author}<span class="mx-1" aria-hidden="true">—</span>{book.author}{/if} ({book.quote_count})
+                    </li>
+                  {/each}
+                </ul>
+                {#if preview.truncated_unmatched_books > 0}
+                  <p class="mt-1 text-[11px] text-surface-600-400 tabular-nums">
+                    …and {preview.truncated_unmatched_books} more unmatched {preview.truncated_unmatched_books === 1 ? "book" : "books"}.
+                  </p>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/if}
       </section>
     {/if}
     {#if historyListsPanelOpen}

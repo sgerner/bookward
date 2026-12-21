@@ -18,6 +18,7 @@ from afterword_engine.database import (
     upsert_setting,
 )
 from afterword_engine.identity import read_metadata_identity_hash
+from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
 from afterword_engine.library_export import build_library_export_payload
 from afterword_engine.main import app
 from afterword_engine import reading_history_duplicates
@@ -741,7 +742,12 @@ def test_merge_preserves_absorbed_openlibrary_work_id_without_read_metadata(data
             openlibrary_work_id="OL893420W",
         )
         id_hash = read_metadata_identity_hash(
-            {"title": "Children of Dune", "author": "Frank Herbert", "isbn": None}
+            {
+                "title": "Children of Dune: Anniversary Edition",
+                "author": "Frank Herbert",
+                "isbn": None,
+                "openlibrary_work_id": "OL893420W",
+            }
         )
         con.execute(
             "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
@@ -777,17 +783,20 @@ def test_merge_preserves_absorbed_openlibrary_work_id_without_read_metadata(data
         )
 
         k2 = con.execute(
-            "SELECT openlibrary_work_id FROM reads WHERE id=?",
+            "SELECT * FROM reads WHERE id=?",
             (keeper2_id,),
         ).fetchone()
         assert k2["openlibrary_work_id"] == "OL893420W"
         meta2 = con.execute(
-            "SELECT verified_work_id, description FROM read_metadata WHERE read_id=?",
+            "SELECT * FROM read_metadata WHERE read_id=?",
             (keeper2_id,),
         ).fetchone()
         assert meta2 is not None
         assert meta2["verified_work_id"] == "OL893420W"
         assert meta2["description"] == "Book 3"
+        assert meta2["identity_hash"] == read_metadata_identity_hash(dict(k2))
+        projected = read_identity_rows_with_current_verified_work_ids([k2], [meta2])
+        assert projected[0]["read_metadata_work_id"] == "/works/OL893420W"
 
 
 def test_merge_enforces_custom_list_note_limit_and_compacts_affected_lists(database):
@@ -1379,3 +1388,187 @@ def test_merge_preserves_recommended_by_and_rejects_conflicting_recommenders(dat
             ).fetchone()[0]
             == 2
         )
+
+
+def test_merge_recomputes_identity_hash_for_absorbed_metadata_and_inherited_fields(database):
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    with transaction() as con:
+        # Scenario 1: Absorbed subtitled edition with alternate ISBN transfers read_metadata
+        # to a keeper that has its own ISBN and no read_metadata.
+        keeper_transfer_id = _insert_read(
+            con,
+            title="The Left Hand of Darkness",
+            author="Ursula K. Le Guin",
+            rating=5,
+            isbn="9780441478125",
+            openlibrary_work_id="",
+        )
+        absorbed_transfer_id = _insert_read(
+            con,
+            title="The Left Hand of Darkness: 50th Anniversary Edition",
+            author="Ursula K. Le Guin",
+            rating=4.5,
+            isbn="9780441007318",
+            openlibrary_work_id="/works/OL59863W",
+        )
+        absorbed_transfer_row = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (absorbed_transfer_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+            "identity_provider_id, identity_hash, description) "
+            "VALUES(?, '/works/OL59863W', 'openlibrary', '/works/OL59863W', ?, 'Hainish Cycle')",
+            (absorbed_transfer_id, read_metadata_identity_hash(absorbed_transfer_row)),
+        )
+
+        # Scenario 2: Verified keeper without ISBN inherits ISBN from absorbed duplicate,
+        # which fires read_metadata_clear_on_source_identity_change before step 4b restores it.
+        keeper_isbn_id = _insert_read(
+            con,
+            title="A Wizard of Earthsea",
+            author="Ursula K. Le Guin",
+            rating=5,
+            isbn=None,
+            openlibrary_work_id="/works/OL59852W",
+        )
+        keeper_isbn_before = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (keeper_isbn_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+            "identity_provider_id, identity_hash, description) "
+            "VALUES(?, '/works/OL59852W', 'openlibrary', '/works/OL59852W', ?, 'Earthsea 1')",
+            (keeper_isbn_id, read_metadata_identity_hash(keeper_isbn_before)),
+        )
+        absorbed_isbn_id = _insert_read(
+            con,
+            title="A Wizard of Earthsea: Illustrated Edition",
+            author="Ursula K. Le Guin",
+            rating=4,
+            isbn="9780547773742",
+            openlibrary_work_id="",
+        )
+
+        # Scenario 3: Verified keeper without openlibrary_work_id on reads inherits
+        # openlibrary_work_id from absorbed duplicate, firing read_metadata_clear_on_work_identity_change.
+        keeper_work_id = _insert_read(
+            con,
+            title="The Dispossessed",
+            author="Ursula K. Le Guin",
+            rating=5,
+            isbn="9780061054884",
+            openlibrary_work_id="",
+        )
+        keeper_work_before = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (keeper_work_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+            "identity_provider_id, identity_hash, description) "
+            "VALUES(?, '/works/OL59861W', 'openlibrary', '/works/OL59861W', ?, 'An Ambiguous Utopia')",
+            (keeper_work_id, read_metadata_identity_hash(keeper_work_before)),
+        )
+        absorbed_work_id = _insert_read(
+            con,
+            title="The Dispossessed: An Ambiguous Utopia",
+            author="Ursula K. Le Guin",
+            rating=4.5,
+            isbn=None,
+            openlibrary_work_id="/works/OL59861W",
+        )
+
+    for keeper_id, absorbed_id in (
+        (keeper_transfer_id, absorbed_transfer_id),
+        (keeper_isbn_id, absorbed_isbn_id),
+        (keeper_work_id, absorbed_work_id),
+    ):
+        resp = client.post(
+            "/api/reading-history/merge",
+            json={"keeper_id": keeper_id, "absorbed_ids": [absorbed_id]},
+        )
+        assert resp.status_code == 200, resp.text
+
+    with connect() as con:
+        for keeper_id, expected_work_id, expected_isbn, expected_desc in (
+            (keeper_transfer_id, "/works/OL59863W", "9780441478125", "Hainish Cycle"),
+            (keeper_isbn_id, "/works/OL59852W", "9780547773742", "Earthsea 1"),
+            (keeper_work_id, "/works/OL59861W", "9780061054884", "An Ambiguous Utopia"),
+        ):
+            keeper_row = con.execute("SELECT * FROM reads WHERE id=?", (keeper_id,)).fetchone()
+            meta_row = con.execute(
+                "SELECT * FROM read_metadata WHERE read_id=?", (keeper_id,)
+            ).fetchone()
+            assert keeper_row is not None
+            assert meta_row is not None
+            assert keeper_row["isbn"] == expected_isbn
+            assert keeper_row["openlibrary_work_id"] == expected_work_id
+            assert meta_row["verified_work_id"] == expected_work_id
+            assert meta_row["description"] == expected_desc
+            assert meta_row["identity_hash"] == read_metadata_identity_hash(dict(keeper_row))
+
+            projected = read_identity_rows_with_current_verified_work_ids([keeper_row], [meta_row])
+            assert projected[0]["read_metadata_work_id"] == expected_work_id
+            assert projected[0]["quality_work_id"] == expected_work_id
+
+
+@pytest.mark.parametrize(
+    "override_payload",
+    [
+        {"title": "Hyperion Cantos"},
+        {"author": "D. Simmons"},
+        {"isbn": "9780553283686"},
+    ],
+)
+def test_merge_explicit_identity_override_clears_read_metadata(database, override_payload):
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    with transaction() as con:
+        keeper_id = _insert_read(
+            con,
+            title="Hyperion",
+            author="Dan Simmons",
+            rating=5,
+            isbn="9780385249492",
+            openlibrary_work_id="/works/OL1963268W",
+        )
+        keeper_before = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (keeper_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+            "identity_provider_id, identity_hash, description) "
+            "VALUES(?, '/works/OL1963268W', 'openlibrary', '/works/OL1963268W', ?, 'Book 1')",
+            (keeper_id, read_metadata_identity_hash(keeper_before)),
+        )
+        absorbed_id = _insert_read(
+            con,
+            title="Hyperion: Deluxe",
+            author="Dan Simmons",
+            rating=4,
+            isbn="9780385249492",
+            openlibrary_work_id="/works/OL1963268W",
+        )
+
+    resp = client.post(
+        "/api/reading-history/merge",
+        json={
+            "keeper_id": keeper_id,
+            "absorbed_ids": [absorbed_id],
+            **override_payload,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+
+    with connect() as con:
+        keeper_row = con.execute("SELECT * FROM reads WHERE id=?", (keeper_id,)).fetchone()
+        meta_row = con.execute(
+            "SELECT * FROM read_metadata WHERE read_id=?", (keeper_id,)
+        ).fetchone()
+        assert keeper_row is not None
+        assert keeper_row["openlibrary_work_id"] == ""
+        assert meta_row is None
+        projected = read_identity_rows_with_current_verified_work_ids([keeper_row], [])
+    assert "read_metadata_work_id" not in projected[0]
