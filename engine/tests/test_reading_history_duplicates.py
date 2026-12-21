@@ -1571,4 +1571,4 @@ def test_merge_explicit_identity_override_clears_read_metadata(database, overrid
         assert keeper_row["openlibrary_work_id"] == ""
         assert meta_row is None
         projected = read_identity_rows_with_current_verified_work_ids([keeper_row], [])
-    assert "read_metadata_work_id" not in projected[0]
+        assert "read_metadata_work_id" not in projected[0]
