@@ -754,11 +754,11 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
                            e.occurred_at
                        ) AS occurred_at
                 FROM recommendation_events e
-                WHERE e.event_type IN ('save','reject','restore','read','librarr_import')
+                WHERE e.event_type IN ('save','reject','dnf','restore','read','librarr_import')
                   AND {event_active_embedding_signal_sql('e', 'uf', 'en', 'ufn')}
                 UNION ALL
                 SELECT f.candidate_id,f.created_at AS occurred_at FROM feedback f
-                WHERE f.action IN ('save','reject','restore')
+                WHERE f.action IN ('save','reject','dnf','restore')
                   AND {feedback_active_sql('f')}
                   AND NOT EXISTS (
                     SELECT 1 FROM recommendation_events e
