@@ -1105,8 +1105,63 @@ def test_llm_reranker_slices_connect_timeout_for_ipv6_blackhole_and_preserves_re
     assert clock["now"] - start == pytest.approx(6.0)
     assert seen_timeouts == [
         (IPV6_UNREACHABLE, {"connect": 6.0, "read": 12.0, "write": 12.0, "pool": 12.0}),
-        (IPV4_REACHABLE, {"connect": 6.0, "read": 12.0, "write": 12.0, "pool": 12.0}),
+        (IPV4_REACHABLE, {"connect": 6.0, "read": 6.0, "write": 6.0, "pool": 6.0}),
     ]
+
+
+def test_llm_reranker_rejects_response_body_completed_after_deadline(monkeypatch) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        _dual_stack_getaddrinfo([IPV6_UNREACHABLE], [IPV4_REACHABLE]),
+    )
+
+    clock = {"now": 4000.0}
+    monkeypatch.setattr(llm_reranker.time, "monotonic", lambda: clock["now"])
+    seen: list[tuple[str, dict[str, float | None]]] = []
+    real_client = httpx.Client
+
+    class LateBody(httpx.SyncByteStream):
+        def __iter__(self):
+            clock["now"] += 0.6
+            yield b'{"ok": true}'
+
+        def close(self) -> None:
+            pass
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.host, dict(request.extensions.get("timeout", {}))))
+        connect_timeout = request.extensions["timeout"]["connect"]
+        assert connect_timeout is not None
+        if request.url.host == IPV6_UNREACHABLE:
+            clock["now"] += connect_timeout
+            raise httpx.ConnectTimeout("simulated connect timeout", request=request)
+        return httpx.Response(200, stream=LateBody(), request=request)
+
+    monkeypatch.setattr(
+        llm_reranker.httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(
+            *args,
+            transport=httpx.MockTransport(handler),
+            **kwargs,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="timed out"):
+        llm_reranker.send_pinned_llm_json_request(
+            method="POST",
+            api_url="https://llm.example.test/v1/chat/completions",
+            api_key="sk-secret-key-1234567890",
+            json_body={"model": "gpt-4o-mini"},
+            timeout_seconds=1.0,
+            mode="cloud",
+            endpoint="chat",
+        )
+
+    assert [host for host, _timeout in seen] == [IPV6_UNREACHABLE, IPV4_REACHABLE]
+    assert seen[1][1]["read"] == pytest.approx(0.5)
+    assert clock["now"] > 4001.0
 
 
 def test_digest_smtp_slices_connect_timeout_and_restores_20s_socket_timeout(

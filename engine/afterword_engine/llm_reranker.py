@@ -2876,6 +2876,11 @@ def send_pinned_llm_json_request(
             trust_env=False,
         ) as client:
             deadline = time.monotonic() + float(timeout)
+
+            def ensure_deadline() -> None:
+                if time.monotonic() >= deadline:
+                    raise httpx.TimeoutException("LLM request timed out")
+
             for active_body, can_fallback in bodies:
                 target_urls = initial_target_urls
                 host_headers = initial_host_headers
@@ -2910,7 +2915,7 @@ def send_pinned_llm_json_request(
                         pinned_ip = (
                             (urlparse(target_url).hostname or "") if host_headers else ""
                         )
-                        attempt_timeout: float | httpx.Timeout = hop_remaining
+                        attempt_timeout: float | httpx.Timeout = remaining
                         if host_headers:
                             connect_slice = pinned_attempt_connect_timeout(
                                 connect_deadline,
@@ -2923,7 +2928,7 @@ def send_pinned_llm_json_request(
                                 raise httpx.TimeoutException("LLM request timed out")
                             elif connect_slice is not None:
                                 patched_timeout = with_connect_timeout(
-                                    hop_remaining,
+                                    remaining,
                                     connect_slice,
                                 )
                                 if patched_timeout is not None:
@@ -2963,6 +2968,7 @@ def send_pinned_llm_json_request(
                             raise
                     assert response is not None
                     try:
+                        ensure_deadline()
                         status_code = int(getattr(response, "status_code", 200))
                         if 300 <= status_code < 400 or getattr(
                             response, "is_redirect", False
@@ -3002,12 +3008,15 @@ def send_pinned_llm_json_request(
                             schema_rejected = True
                             break
                         if response_parser is not None:
-                            return response_parser(response)
-                        return _read_llm_json_response(
-                            response,
-                            max_bytes=max_bytes,
-                            size_error=size_error,
-                        )
+                            parsed_response = response_parser(response)
+                        else:
+                            parsed_response = _read_llm_json_response(
+                                response,
+                                max_bytes=max_bytes,
+                                size_error=size_error,
+                            )
+                        ensure_deadline()
+                        return parsed_response
                     finally:
                         response.close()
                 if schema_rejected:
