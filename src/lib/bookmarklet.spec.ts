@@ -19,11 +19,12 @@ type RunBookmarkletOptions = {
 };
 
 function runBookmarklet(bookmarklet: string, options: RunBookmarkletOptions = {}) {
-  expect(bookmarklet.startsWith("javascript:")).toBe(true);
+  const bookmarkletPrefix = "javascript:";
+  expect(bookmarklet.slice(0, bookmarkletPrefix.length)).toBe(bookmarkletPrefix);
   // Ensure percent-decoding by a browser never mutates the script body.
   expect(bookmarklet).not.toContain("%");
 
-  const code = bookmarklet.slice("javascript:".length);
+  const code = bookmarklet.slice(bookmarkletPrefix.length);
   const openSpy = vi.fn();
   const metaEls: MockElement[] = (options.metaIsbns ?? []).map((content) => ({
     getAttribute: (name: string) => (name === "content" ? content : null),
