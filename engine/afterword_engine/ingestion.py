@@ -13968,6 +13968,17 @@ def parse_pasted_book_list_detailed(
             index += 1
             continue
 
+        # Copied review pages include image alt text and prose with apparent
+        # author separators ("by" or an em dash). Keep the actual heading/byline.
+        if re.match(r'^the (?:book )?cover of [“"].+[”"],? by ', line, re.IGNORECASE):
+            record_skip(line_no, raw_line, "Book cover caption")
+            index += 1
+            continue
+        if len(line) > 180 and line.lower().endswith("read our review."):
+            record_skip(line_no, raw_line, "Book review paragraph")
+            index += 1
+            continue
+
         # Two-line format: "Title" followed by "By Author"
         if index + 1 < len(numbered_lines):
             _next_line_no, next_raw = numbered_lines[index + 1]
