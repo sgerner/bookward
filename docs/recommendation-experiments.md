@@ -3298,6 +3298,18 @@ Those archived records are not yet enough. Only 56 decisions have one, and 8 of 
 
 This is the largest gain recorded for this reader, but it is not evidence for the deployed reranker, which uses a different model, a short history excerpt, and only the top 24 candidates. It covers books the reader chose to read, not unread candidates. The model may also know public opinion of these books.
 
+**Gemini comparison.** The same three prompts, one call per block, on the same 384 hidden ratings:
+
+| Scorer | Balanced AUC | Change interval (95%) | Mean stars, top 12 per block |
+| --- | ---: | ---: | ---: |
+| Current | 0.549 | — | 3.89 |
+| `gemini-4-hydrogen` alone | 0.607 | (-0.036, +0.153) | 3.78 |
+| `gemini-4-hydrogen` 50/50 blend | 0.612 | (+0.007, +0.118) | 3.94 |
+| `gemini-4-helium` alone | 0.615 | (-0.022, +0.151) | 3.72 |
+| `gemini-4-helium` 50/50 blend | 0.616 | (+0.016, +0.118) | 3.92 |
+
+Helium minus hydrogen is +0.008 (-0.017, +0.041), so this test does not separate the two. Only the blends beat the current ranker with an interval above zero, and their top picks are barely better. Any persisted LLM score should therefore be blended, not used alone.
+
 **Serving regression.** LLM reranking was applied in every run that recorded a result through November 30 and in none of the 12 from December 3 to 20 (`cache_miss`). Results are computed after the page is served and kept in memory for 15 minutes, so a reader who returns days later never sees them.
 
 **Next evidence needed:** more decisions with archived snapshots, and fresh ratings. Imports had stopped on October 28, when Goodreads retired its shelf RSS feeds.
