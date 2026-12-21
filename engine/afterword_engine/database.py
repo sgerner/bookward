@@ -2752,7 +2752,11 @@ MIGRATIONS = [
     ),
     (
         RECOMMENDED_BY_MIGRATION_VERSION,
+        # Preview branches used version 66 for different fields. The migration
+        # runner tolerates duplicate ADD COLUMN statements on standard upgrades.
         """
+        ALTER TABLE reads ADD COLUMN audio_minutes INTEGER;
+        ALTER TABLE candidates ADD COLUMN audio_minutes INTEGER;
         ALTER TABLE reads ADD COLUMN recommended_by TEXT;
         ALTER TABLE candidates ADD COLUMN recommended_by TEXT;
         """,

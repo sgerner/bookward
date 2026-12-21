@@ -73,6 +73,37 @@ def _insert_candidate(
     return candidate_id
 
 
+def test_upgrade_from_preview_with_recommended_by_at_version_66(tmp_path, monkeypatch):
+    db_path = tmp_path / "preview.db"
+    monkeypatch.setenv("AFTERWORD_DB", str(db_path))
+    monkeypatch.setattr(database.settings, "db", str(db_path))
+    migrations = database.MIGRATIONS
+    preview = [m for m in migrations if m[0] < 66]
+    preview.append((66, """
+        ALTER TABLE reads ADD COLUMN recommended_by TEXT;
+        ALTER TABLE candidates ADD COLUMN recommended_by TEXT;
+    """))
+    monkeypatch.setattr(database, "MIGRATIONS", preview)
+    initialize(seed_demo=False)
+    with connect() as con:
+        con.execute(
+            "INSERT INTO reads(title, author, source, recommended_by) "
+            "VALUES ('Preview', 'Author', 'manual', 'Friend')"
+        )
+        con.commit()
+
+    monkeypatch.setattr(database, "MIGRATIONS", migrations)
+    initialize(seed_demo=False)
+    with connect() as con:
+        row = con.execute(
+            "SELECT recommended_by, audio_minutes FROM reads WHERE title='Preview'"
+        ).fetchone()
+        assert tuple(row) == ("Friend", None)
+        assert "audio_minutes" in {
+            col["name"] for col in con.execute("PRAGMA table_info(candidates)")
+        }
+
+
 def test_migration_66_adds_nullable_audio_minutes_on_fresh_and_upgraded_dbs(
     tmp_path, monkeypatch
 ):
