@@ -17099,6 +17099,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     },
                     {**shortlist_read, "read_id": read_id},
                 ],
+                transfer_links=False,
             )
             if cid != candidate_id
         ]
