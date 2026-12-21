@@ -166,7 +166,7 @@ def event_active_embedding_signal_sql(
         f"AND NOT ("
         f"COALESCE({ev}.event_key, '') GLOB 'undo-feedback:*' "
         f"AND ("
-        f"{ev}.event_type IN ('restore', 'maybe_later', 'dnf') "
+        f"{ev}.event_type IN ('restore', 'maybe_later') "
         f"OR EXISTS ("
         f"SELECT 1 FROM recommendation_events {nw} "
         f"WHERE {nw}.candidate_id = {ev}.candidate_id "
@@ -503,7 +503,7 @@ def filter_active_embedding_signal_events(
     for idx, ev in enumerate(active_events):
         if is_undo_compensation_event(ev):
             ev_type = str(ev.get("event_type") or ev.get("action") or "").strip().casefold()
-            if ev_type in {"restore", "maybe_later", "dnf"}:
+            if ev_type in {"restore", "maybe_later"}:
                 continue
             raw_cid = ev.get("candidate_id")
             cid = 0

@@ -10650,6 +10650,25 @@ def merge_reading_history(payload: ReadingHistoryMergeIn):
                 absorbed_ids=payload.absorbed_ids,
                 overrides=overrides,
             )
+            active_reads = [
+                dict(row)
+                for row in con.execute(
+                    "SELECT title, author, rating, exclude_from_recommendations "
+                    "FROM reads WHERE COALESCE(exclude_from_recommendations, 0) = 0"
+                ).fetchall()
+            ]
+            seen_scrub_targets: set[tuple[str, str]] = set()
+            for scrub_read in (*result["pre_merge_reads"], result["keeper_row"]):
+                target_key = (
+                    str(scrub_read.get("title") or ""),
+                    str(scrub_read.get("author") or ""),
+                )
+                if target_key in seen_scrub_targets:
+                    continue
+                seen_scrub_targets.add(target_key)
+                _scrub_deleted_read_explanations_in_connection(
+                    con, scrub_read, active_reads
+                )
     except DuplicateMergeError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc
 
