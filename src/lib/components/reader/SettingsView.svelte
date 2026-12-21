@@ -383,10 +383,10 @@
     return `${parts[0]}, ${parts[1]}, and ${parts[2]}`;
   }
 
-  let libraryExportFormat = $state<"csv" | "json" | "ics" | null>(null);
+  let libraryExportFormat = $state<"csv" | "json" | "markdown_zip" | "ics" | null>(null);
   let libraryExportError = $state("");
 
-  async function downloadLibraryExport(format: "csv" | "json" | "ics") {
+  async function downloadLibraryExport(format: "csv" | "json" | "markdown_zip" | "ics") {
     if (typeof window === "undefined" || libraryExportFormat !== null) return;
     libraryExportFormat = format;
     libraryExportError = "";
@@ -397,7 +397,9 @@
     const fallbackErrorMessage =
       format === "ics"
         ? "Could not export upcoming releases as an iCalendar (.ics) file. Please try again in a moment."
-        : `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`;
+        : format === "markdown_zip"
+          ? "Could not export your library as a Markdown vault (.zip). Please try again in a moment."
+          : `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`;
     try {
       const response = await fetch(endpoint, {
         headers: { ...profileHeaders },
@@ -416,7 +418,9 @@
       const fallbackFilename =
         format === "ics"
           ? `bookward-upcoming-releases-${fallbackDate}.ics`
-          : `bookward-library-${fallbackDate}.${format}`;
+          : format === "markdown_zip"
+            ? `bookward-library-${fallbackDate}.zip`
+            : `bookward-library-${fallbackDate}.${format}`;
       const filename = filenameMatch?.[1]?.trim() || fallbackFilename;
       if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
         const objectUrl = URL.createObjectURL(blob);
@@ -2892,10 +2896,10 @@
             >
               Export your library
             </h2>
-            <span class="badge preset-tonal-surface">CSV, JSON &amp; ICS</span>
+            <span class="badge preset-tonal-surface">CSV, JSON, Markdown &amp; ICS</span>
           </div>
           <p class="mt-1 text-sm leading-6 text-surface-700-300">
-            Download your active profile&rsquo;s reading history, shortlist, and past decisions in open formats. CSV opens in spreadsheets. Bookward can re-import reading history from CSV, but skips shortlist and decision rows. JSON preserves full reread history, shortlist positions, tags, and notes. Export upcoming releases as an iCalendar (.ics) file to import release dates into Google Calendar, Apple Calendar, or any calendar app.
+            Download your active profile&rsquo;s reading history, shortlist, and past decisions in open formats. CSV opens in spreadsheets. Bookward can re-import reading history from CSV, but skips shortlist and decision rows. JSON preserves full reread history, shortlist positions, tags, and notes. Download a Markdown vault (.zip) for one YAML-frontmatter note per book in Obsidian or plain-text folders. Export upcoming releases as an iCalendar (.ics) file to import release dates into Google Calendar, Apple Calendar, or any calendar app.
           </p>
         </div>
       </div>
@@ -2924,6 +2928,20 @@
             <RefreshCw size={16} class="animate-spin" /> Exporting JSON…
           {:else}
             <Download size={16} /> Download JSON
+          {/if}
+        </button>
+        <button
+          class="btn btn-reflow min-h-11 border border-surface-300-700 preset-tonal-surface"
+          type="button"
+          data-settings-export-markdown-zip
+          onclick={() => downloadLibraryExport("markdown_zip")}
+          disabled={libraryExportFormat !== null}
+          aria-busy={libraryExportFormat === "markdown_zip"}
+        >
+          {#if libraryExportFormat === "markdown_zip"}
+            <RefreshCw size={16} class="animate-spin" /> Exporting Markdown…
+          {:else}
+            <Download size={16} /> Download Markdown vault (.zip)
           {/if}
         </button>
         <button

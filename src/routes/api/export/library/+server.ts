@@ -11,7 +11,12 @@ export const GET: RequestHandler = async ({ url }) => {
   const rawFormat = url?.searchParams?.get("format") ?? "csv";
   const normalized = rawFormat.trim().toLowerCase();
   const isJson = normalized === "json";
-  const accept = isJson ? "application/json" : "text/csv";
+  const isMarkdownZip = normalized === "markdown_zip";
+  const accept = isJson
+    ? "application/json"
+    : isMarkdownZip
+      ? "application/zip"
+      : "text/csv";
   const query = `?format=${encodeURIComponent(rawFormat)}`;
 
   let upstream: Response;
@@ -34,13 +39,17 @@ export const GET: RequestHandler = async ({ url }) => {
     );
   }
 
-  const body = await upstream.text();
+  const body = isMarkdownZip ? await upstream.arrayBuffer() : await upstream.text();
   const contentType =
     upstream.headers.get("content-type") ||
-    (isJson ? "application/json; charset=utf-8" : "text/csv; charset=utf-8");
+    (isJson
+      ? "application/json; charset=utf-8"
+      : isMarkdownZip
+        ? "application/zip"
+        : "text/csv; charset=utf-8");
   const disposition =
     upstream.headers.get("content-disposition") ||
-    `attachment; filename="bookward-library.${isJson ? "json" : "csv"}"`;
+    `attachment; filename="bookward-library.${isJson ? "json" : isMarkdownZip ? "zip" : "csv"}"`;
 
   return new Response(body, {
     status: 200,
