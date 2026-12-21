@@ -1,16 +1,19 @@
-"""Stdlib CSV and JSON library export for the active Bookward profile."""
+"""Stdlib CSV, JSON, and Markdown ZIP library export for the active Bookward profile."""
 
 from __future__ import annotations
 
 import csv
 import io
 import json
+import re
+import unicodedata
+import zipfile
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
 from .book_format import normalize_book_format
-from .book_quotes import format_quotes_for_csv
+from .book_quotes import format_quote_location, format_quotes_for_csv
 from .database import (
     connect,
     fetch_book_quotes_map,
@@ -661,3 +664,352 @@ def export_library_json(payload: Mapping[str, Any] | None = None) -> str:
     """Render the active profile library as formatted UTF-8 JSON."""
     data = payload if payload is not None else build_library_export_payload()
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+
+_UNSAFE_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_MULTI_DOT_RE = re.compile(r"\.{2,}")
+_WHITESPACE_RE = re.compile(r"\s+")
+_WINDOWS_RESERVED_FILENAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_MAX_FILENAME_UTF8_BYTES = 100
+_DEFAULT_ZIP_TIMESTAMP: tuple[int, int, int, int, int, int] = (1980, 1, 1, 0, 0, 0)
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    truncated = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return truncated.rstrip(" .")
+
+
+def _sanitize_markdown_filename(title: Any) -> str:
+    """Convert a book title into a safe, cross-platform filename stem."""
+    raw = unicodedata.normalize("NFC", str(title or ""))
+    cleaned = _UNSAFE_FILENAME_CHARS_RE.sub(" ", raw)
+    cleaned = _MULTI_DOT_RE.sub(".", cleaned)
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip(" .")
+    cleaned = _truncate_utf8(cleaned, _MAX_FILENAME_UTF8_BYTES).strip(" .")
+    if not cleaned:
+        return "untitled"
+    first_segment = cleaned.split(".", 1)[0].upper()
+    if first_segment in _WINDOWS_RESERVED_FILENAMES:
+        cleaned = _truncate_utf8(f"book-{cleaned}", _MAX_FILENAME_UTF8_BYTES).strip(" .")
+    return cleaned or "untitled"
+
+
+def _resolve_zip_timestamp(
+    data: Mapping[str, Any],
+    now: datetime | None = None,
+) -> tuple[int, int, int, int, int, int]:
+    raw_exported = data.get("exported_at")
+    dt: datetime | None = None
+    if isinstance(raw_exported, str) and raw_exported.strip():
+        try:
+            dt = datetime.fromisoformat(
+                raw_exported.strip().replace("Z", "+00:00")
+            ).astimezone(UTC)
+        except ValueError:
+            dt = None
+    if dt is None and now is not None:
+        dt = now.astimezone(UTC)
+    if dt is None or dt.year < 1980:
+        return _DEFAULT_ZIP_TIMESTAMP
+    return (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+
+
+def _yaml_quote(value: str) -> str:
+    """Serialize a string as a safe YAML 1.2 double-quoted scalar via json.dumps."""
+    return (
+        json.dumps(value, ensure_ascii=False)
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _append_yaml_scalar(lines: list[str], key: str, value: Any) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool):
+        lines.append(f"{key}: {'true' if value else 'false'}")
+        return
+    if isinstance(value, (int, float)):
+        if value != value:  # NaN guard
+            return
+        lines.append(f"{key}: {value}")
+        return
+    text = str(value)
+    lines.append(f"{key}: {_yaml_quote(text)}")
+
+
+def _append_yaml_string_list(lines: list[str], key: str, values: list[str]) -> None:
+    if not values:
+        return
+    lines.append(f"{key}:")
+    for entry in values:
+        lines.append(f"  - {_yaml_quote(entry)}")
+
+
+def _normalize_multiline(text: Any) -> str:
+    return str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _format_blockquote(text: str) -> str:
+    quoted_lines: list[str] = []
+    for line in text.split("\n"):
+        quoted_lines.append(f"> {line}" if line else ">")
+    return "\n".join(quoted_lines)
+
+
+def _extract_list_names_and_notes(
+    memberships: Any,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    if not isinstance(memberships, (list, tuple)):
+        return [], []
+    names: list[str] = []
+    notes: list[tuple[str, str]] = []
+    for entry in memberships:
+        if not isinstance(entry, Mapping):
+            continue
+        name = str(entry.get("list") or "").strip()
+        if not name:
+            continue
+        names.append(name)
+        note = _normalize_multiline(entry.get("note"))
+        if note:
+            notes.append((name, note))
+    return names, notes
+
+
+def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
+    title = str(item.get("title") or "").strip()
+    author = str(item.get("author") or "").strip()
+    status = "read" if section == "reads" else str(item.get("status") or "").strip()
+
+    frontmatter: list[str] = ["---"]
+    _append_yaml_scalar(frontmatter, "title", title)
+    if author:
+        _append_yaml_scalar(frontmatter, "author", author)
+    if status:
+        _append_yaml_scalar(frontmatter, "status", status)
+
+    if section == "reads":
+        rating = _normalize_rating(item.get("rating"))
+        if rating is not None:
+            _append_yaml_scalar(frontmatter, "rating", rating)
+        read_at = _clean_optional_str(item.get("read_at"))
+        if read_at:
+            _append_yaml_scalar(frontmatter, "read_at", read_at)
+
+    isbn = _clean_optional_str(item.get("isbn"))
+    if isbn:
+        _append_yaml_scalar(frontmatter, "isbn", isbn)
+
+    raw_tags = item.get("tags")
+    tags = [
+        str(tag).strip()
+        for tag in (raw_tags if isinstance(raw_tags, (list, tuple)) else ())
+        if str(tag).strip()
+    ]
+    _append_yaml_string_list(frontmatter, "tags", tags)
+
+    page_count = _normalize_positive_int(item.get("page_count"))
+    if page_count is not None:
+        _append_yaml_scalar(frontmatter, "page_count", page_count)
+    audio_minutes = _normalize_positive_int(item.get("audio_minutes"))
+    if audio_minutes is not None:
+        _append_yaml_scalar(frontmatter, "audio_minutes", audio_minutes)
+    _append_yaml_string_list(frontmatter, "moods", list(item.get("moods") or ()))
+
+    _append_yaml_scalar(frontmatter, "owned", bool(item.get("owned")))
+
+    book_format = _clean_optional_str(item.get("book_format"))
+    if book_format:
+        _append_yaml_scalar(frontmatter, "book_format", book_format)
+
+    list_names, list_notes = _extract_list_names_and_notes(item.get("lists"))
+    _append_yaml_string_list(frontmatter, "lists", list_names)
+
+    for optional_key in (
+        "recommended_by",
+        "pace",
+        "narrator",
+        "translator",
+        "content_warnings",
+        "shelf_location",
+        "acquisition_source",
+        "acquired_at",
+        "purchase_price",
+    ):
+        val = _clean_optional_str(item.get(optional_key))
+        if val:
+            _append_yaml_scalar(frontmatter, optional_key, val)
+
+    if section == "reads":
+        if item.get("exclude_from_recommendations"):
+            _append_yaml_scalar(frontmatter, "exclude_from_recommendations", True)
+        source = _clean_optional_str(item.get("source"))
+        if source:
+            _append_yaml_scalar(frontmatter, "source", source)
+    elif section == "shortlist":
+        shortlist_position = _normalize_positive_int(item.get("shortlist_position"))
+        if shortlist_position is not None:
+            _append_yaml_scalar(frontmatter, "shortlist_position", shortlist_position)
+        release_date = _clean_optional_str(item.get("release_date"))
+        if release_date:
+            _append_yaml_scalar(frontmatter, "release_date", release_date)
+        source_url = _clean_optional_str(item.get("source_url"))
+        if source_url:
+            _append_yaml_scalar(frontmatter, "source_url", source_url)
+    elif section == "decisions":
+        decision_at = _clean_optional_str(item.get("decision_at"))
+        if decision_at:
+            _append_yaml_scalar(frontmatter, "decision_at", decision_at)
+        if status == "dnf":
+            dnf_reason = _clean_optional_str(item.get("dnf_reason"))
+            if dnf_reason:
+                _append_yaml_scalar(frontmatter, "dnf_reason", dnf_reason)
+            affects_taste = item.get("affects_taste")
+            if isinstance(affects_taste, bool):
+                _append_yaml_scalar(frontmatter, "affects_taste", affects_taste)
+
+    active_loan = item.get("active_loan")
+    if isinstance(active_loan, Mapping):
+        loan_direction = _clean_optional_str(active_loan.get("direction"))
+        loan_counterparty = _clean_optional_str(active_loan.get("counterparty"))
+        loaned_at = _clean_optional_str(active_loan.get("loaned_at"))
+        loan_due_at = _clean_optional_str(active_loan.get("due_at"))
+        loan_note = _clean_optional_str(active_loan.get("note"))
+        if loan_direction:
+            _append_yaml_scalar(frontmatter, "loan_direction", loan_direction)
+        if loan_counterparty:
+            _append_yaml_scalar(frontmatter, "loan_counterparty", loan_counterparty)
+        if loaned_at:
+            _append_yaml_scalar(frontmatter, "loaned_at", loaned_at)
+        if loan_due_at:
+            _append_yaml_scalar(frontmatter, "loan_due_at", loan_due_at)
+        if loan_note:
+            _append_yaml_scalar(frontmatter, "loan_note", loan_note)
+
+    frontmatter.append("---")
+
+    heading_title = _WHITESPACE_RE.sub(" ", title).strip() or "Untitled"
+    body_sections: list[str] = [f"# {heading_title}"]
+    if author:
+        clean_author = _WHITESPACE_RE.sub(" ", author).strip()
+        if clean_author:
+            body_sections.append(f"*by {clean_author}*")
+
+    if section == "reads":
+        review = _normalize_multiline(item.get("review"))
+        if review:
+            body_sections.append(f"## Review\n\n{review}")
+    else:
+        note = _normalize_multiline(item.get("note"))
+        if note:
+            body_sections.append(f"## Notes\n\n{note}")
+
+    if section == "reads":
+        raw_completions = item.get("completions")
+        completions = (
+            raw_completions if isinstance(raw_completions, (list, tuple)) else ()
+        )
+        completion_lines: list[str] = []
+        for comp in completions:
+            if not isinstance(comp, Mapping):
+                continue
+            comp_date = _clean_optional_str(comp.get("read_at")) or "Undated"
+            comp_rating = _normalize_rating(comp.get("rating"))
+            comp_review = _normalize_multiline(comp.get("review"))
+            header = f"- **{comp_date}**"
+            if comp_rating is not None:
+                header += f" — Rating: {comp_rating}/5"
+            if comp_review:
+                indented_review = comp_review.replace("\n", "\n  ")
+                completion_lines.append(f"{header}\n  {indented_review}")
+            else:
+                completion_lines.append(header)
+        if completion_lines:
+            body_sections.append(
+                "## Reading History\n\n" + "\n".join(completion_lines)
+            )
+
+    if list_notes:
+        list_note_lines = [
+            f"- **{name}**: {note_text.replace(chr(10), ' ')}"
+            for name, note_text in list_notes
+        ]
+        body_sections.append("## List Notes\n\n" + "\n".join(list_note_lines))
+
+    if section == "reads":
+        raw_quotes = item.get("quotes")
+        quotes = raw_quotes if isinstance(raw_quotes, (list, tuple)) else ()
+        quote_blocks: list[str] = []
+        for quote in quotes:
+            if not isinstance(quote, Mapping):
+                continue
+            quote_text = _normalize_multiline(quote.get("quote_text"))
+            if not quote_text:
+                continue
+            parts = [_format_blockquote(quote_text)]
+            location = format_quote_location(
+                _clean_optional_str(quote.get("location_type")),
+                _clean_optional_str(quote.get("location_value")),
+            )
+            if location:
+                parts.append(f"— *{location}*")
+            quote_note = _normalize_multiline(quote.get("note"))
+            if quote_note:
+                parts.append(f"Note: {quote_note}")
+            quote_blocks.append("\n\n".join(parts))
+        if quote_blocks:
+            body_sections.append(
+                "## Saved Quotes\n\n" + "\n\n---\n\n".join(quote_blocks)
+            )
+
+    return "\n".join(frontmatter) + "\n\n" + "\n\n".join(body_sections) + "\n"
+
+
+def export_library_markdown_zip(
+    payload: Mapping[str, Any] | None = None,
+    *,
+    now: datetime | None = None,
+) -> bytes:
+    """Render the active profile library as a deterministic ZIP of per-book Markdown notes."""
+    data = payload if payload is not None else build_library_export_payload(now=now)
+    zip_timestamp = _resolve_zip_timestamp(data, now=now)
+    buffer = io.BytesIO()
+
+    with zipfile.ZipFile(buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for folder in ("reads", "shortlist", "decisions"):
+            raw_items = data.get(folder)
+            if not isinstance(raw_items, (list, tuple)):
+                continue
+            seen_names: set[str] = set()
+            for item in raw_items:
+                if not isinstance(item, Mapping):
+                    continue
+                base_stem = _sanitize_markdown_filename(item.get("title"))
+                stem = base_stem
+                suffix = 2
+                while stem.casefold() in seen_names:
+                    stem = f"{base_stem}-{suffix}"
+                    suffix += 1
+                seen_names.add(stem.casefold())
+
+                entry_path = f"{folder}/{stem}.md"
+                markdown = _render_book_markdown(item, section=folder)
+                info = zipfile.ZipInfo(filename=entry_path, date_time=zip_timestamp)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o644 << 16
+                zf.writestr(info, markdown.encode("utf-8"))
+
+    return buffer.getvalue()

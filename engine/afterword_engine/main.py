@@ -83,6 +83,7 @@ from .calendar_export import (
 from .library_export import (
     export_library_csv,
     export_library_json,
+    export_library_markdown_zip,
     library_export_filename,
 )
 from .personal_tags import (
@@ -18787,6 +18788,7 @@ def _import_csv_and_enqueue_jobs(
 @app.get("/api/export/library")
 def export_library(format: Annotated[str, Query()] = "csv") -> Response:
     normalized = (format or "").strip().lower()
+    payload: str | bytes
     if normalized == "csv":
         payload = export_library_csv()
         media_type = "text/csv; charset=utf-8"
@@ -18795,9 +18797,13 @@ def export_library(format: Annotated[str, Query()] = "csv") -> Response:
         payload = export_library_json()
         media_type = "application/json; charset=utf-8"
         filename = library_export_filename("json")
+    elif normalized == "markdown_zip":
+        payload = export_library_markdown_zip()
+        media_type = "application/zip"
+        filename = library_export_filename("zip")
     else:
         raise HTTPException(
-            400, "Unsupported export format. Use 'csv' or 'json'."
+            400, "Unsupported export format. Use 'csv', 'json', or 'markdown_zip'."
         )
     return Response(
         content=payload,

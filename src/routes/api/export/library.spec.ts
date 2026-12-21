@@ -97,11 +97,69 @@ describe("browser library export endpoint", () => {
     expect(new Headers(init.headers).get("accept")).toBe("application/json");
   });
 
+  it("forwards format=markdown_zip with Accept: application/zip and preserves exact binary ZIP bytes", async () => {
+    const rawZipBytes = new Uint8Array([
+      0x50, 0x4b, 0x03, 0x04, 0xff, 0xfe, 0x80, 0x00, 0xde, 0xad, 0xbe, 0xef,
+    ]);
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(rawZipBytes, {
+        status: 200,
+        headers: {
+          "content-type": "application/zip",
+          "content-disposition":
+            'attachment; filename="bookward-library-2026-05-10.zip"',
+        },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await GET({
+      url: new URL("http://localhost/api/export/library?format=markdown_zip"),
+    } as never);
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/zip");
+    expect(response.headers.get("content-disposition")).toBe(
+      'attachment; filename="bookward-library-2026-05-10.zip"',
+    );
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(rawZipBytes);
+
+    const [target, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(target).toBe(
+      "http://127.0.0.1:8000/api/export/library?format=markdown_zip",
+    );
+    expect(new Headers(init.headers).get("accept")).toBe("application/zip");
+  });
+
+  it("uses application/zip and .zip fallback headers when upstream omits them for markdown_zip", async () => {
+    const rawZipBytes = new Uint8Array([0x50, 0x4b, 0x05, 0x06, 0x00, 0x00]);
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(rawZipBytes, {
+        status: 200,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await GET({
+      url: new URL("http://localhost/api/export/library?format=markdown_zip"),
+    } as never);
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/zip");
+    expect(response.headers.get("content-disposition")).toBe(
+      'attachment; filename="bookward-library.zip"',
+    );
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(rawZipBytes);
+  });
+
   it("forwards upstream 400 validation errors with private no-store caching", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
         JSON.stringify({
-          detail: "Unsupported export format. Use 'csv' or 'json'.",
+          detail:
+            "Unsupported export format. Use 'csv', 'json', or 'markdown_zip'.",
         }),
         {
           status: 400,
@@ -118,8 +176,10 @@ describe("browser library export endpoint", () => {
     expect(response.status).toBe(400);
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     await expect(response.json()).resolves.toEqual({
-      detail: "Unsupported export format. Use 'csv' or 'json'.",
-      message: "Unsupported export format. Use 'csv' or 'json'.",
+      detail:
+        "Unsupported export format. Use 'csv', 'json', or 'markdown_zip'.",
+      message:
+        "Unsupported export format. Use 'csv', 'json', or 'markdown_zip'.",
     });
   });
 
