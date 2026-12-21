@@ -9127,13 +9127,70 @@ def select_resurfaced_quote(
     return serialize_book_quote(dict(selected)), total
 
 
+def _quote_resurface_now() -> datetime:
+    """Return the current UTC time for quote resurfacing timestamps."""
+    return datetime.now(UTC)
+
+
+def _parse_quote_surfaced_at(raw_value: str) -> datetime | None:
+    text = raw_value.strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=UTC)
+        except ValueError:
+            continue
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _next_quote_surfaced_at(con: sqlite3.Connection) -> str:
+    """Return a strictly monotonic UTC timestamp string for ``last_surfaced_at``.
+
+    Uses microsecond precision and bumps 1 microsecond past the current maximum
+    ``last_surfaced_at`` in ``book_quotes`` when rapid clicks or a stationary
+    clock would otherwise produce a tie.
+    """
+    now_dt = _quote_resurface_now()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=UTC)
+    else:
+        now_dt = now_dt.astimezone(UTC)
+    candidate = now_dt.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+    row = con.execute(
+        "SELECT MAX(last_surfaced_at) AS max_ts "
+        "FROM book_quotes "
+        "WHERE last_surfaced_at IS NOT NULL"
+    ).fetchone()
+    max_raw = row["max_ts"] if row is not None else None
+    if isinstance(max_raw, str) and max_raw.strip():
+        max_ts = max_raw.strip()
+        if candidate <= max_ts:
+            parsed_max = _parse_quote_surfaced_at(max_ts)
+            if parsed_max is not None:
+                bumped = (parsed_max + timedelta(microseconds=1)).strftime(
+                    "%Y-%m-%d %H:%M:%S.%f"
+                )
+                if bumped > max_ts:
+                    return bumped
+    return candidate
+
+
 def mark_quote_surfaced(con: sqlite3.Connection, quote_id: int) -> bool:
-    """Stamp ``last_surfaced_at`` with ``CURRENT_TIMESTAMP`` for a surfaced quote."""
+    """Stamp ``last_surfaced_at`` with a strictly monotonic UTC timestamp."""
     if quote_id <= 0 or not _table_exists(con, "book_quotes"):
         return False
+    surfaced_at = _next_quote_surfaced_at(con)
     cursor = con.execute(
-        "UPDATE book_quotes SET last_surfaced_at = CURRENT_TIMESTAMP WHERE id = ?",
-        (quote_id,),
+        "UPDATE book_quotes SET last_surfaced_at = ? WHERE id = ?",
+        (surfaced_at, quote_id),
     )
     return (cursor.rowcount or 0) > 0
 

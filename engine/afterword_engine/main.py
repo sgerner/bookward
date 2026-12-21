@@ -11252,34 +11252,58 @@ def search_book_quotes(
     }
 
 
+class QuoteResurfaceAdvanceIn(BaseModel):
+    exclude_id: int | None = None
+
+
 @app.get("/api/quotes/resurface")
 def resurface_book_quote(
     exclude_id: int | None = None,
-    mark_surfaced: bool = False,
 ):
-    """Select the next least-recently-surfaced saved quote in round-robin order."""
+    """Preview the next least-recently-surfaced saved quote without mutating state."""
     if exclude_id is not None and exclude_id <= 0:
         raise HTTPException(400, "exclude_id must be a positive integer.")
 
-    if mark_surfaced:
-        with transaction() as con:
-            selected, total = select_resurfaced_quote(con, exclude_id=exclude_id)
-            if selected is not None:
-                mark_quote_surfaced(con, int(selected["id"]))
-                refreshed = con.execute(
-                    "SELECT q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
-                    "q.note, q.created_at, q.updated_at, q.last_surfaced_at, "
-                    "r.title AS book_title, r.author AS book_author "
-                    "FROM book_quotes q "
-                    "JOIN reads r ON r.id = q.read_id "
-                    "WHERE q.id = ?",
-                    (int(selected["id"]),),
-                ).fetchone()
-                if refreshed is not None:
-                    selected = serialize_book_quote(dict(refreshed))
-    else:
-        with connect() as con:
-            selected, total = select_resurfaced_quote(con, exclude_id=exclude_id)
+    with connect() as con:
+        selected, total = select_resurfaced_quote(con, exclude_id=exclude_id)
+
+    return {
+        "quote": selected,
+        "total": total,
+    }
+
+
+@app.post("/api/quotes/resurface")
+def advance_resurfaced_book_quote(
+    payload: QuoteResurfaceAdvanceIn | None = Body(default=None),
+    exclude_id: int | None = None,
+):
+    """Select the next saved quote in round-robin order and stamp it as surfaced."""
+    effective_exclude_id = (
+        payload.exclude_id
+        if payload is not None and payload.exclude_id is not None
+        else exclude_id
+    )
+    if effective_exclude_id is not None and effective_exclude_id <= 0:
+        raise HTTPException(400, "exclude_id must be a positive integer.")
+
+    with transaction() as con:
+        selected, total = select_resurfaced_quote(
+            con, exclude_id=effective_exclude_id
+        )
+        if selected is not None:
+            mark_quote_surfaced(con, int(selected["id"]))
+            refreshed = con.execute(
+                "SELECT q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
+                "q.note, q.created_at, q.updated_at, q.last_surfaced_at, "
+                "r.title AS book_title, r.author AS book_author "
+                "FROM book_quotes q "
+                "JOIN reads r ON r.id = q.read_id "
+                "WHERE q.id = ?",
+                (int(selected["id"]),),
+            ).fetchone()
+            if refreshed is not None:
+                selected = serialize_book_quote(dict(refreshed))
 
     return {
         "quote": selected,

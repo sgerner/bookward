@@ -25,21 +25,6 @@ export const GET: RequestHandler = async ({ url }) => {
     params.set("exclude_id", trimmed);
   }
 
-  const markSurfacedParam = url.searchParams.get("mark_surfaced");
-  if (markSurfacedParam !== null && markSurfacedParam.trim() !== "") {
-    const normalized = markSurfacedParam.trim().toLowerCase();
-    if (normalized === "1" || normalized === "true") {
-      params.set("mark_surfaced", "true");
-    } else if (normalized === "0" || normalized === "false") {
-      params.set("mark_surfaced", "false");
-    } else {
-      return Response.json(
-        { message: "mark_surfaced must be a boolean." },
-        { status: 400 },
-      );
-    }
-  }
-
   const queryString = params.toString();
   const path = queryString
     ? `/api/quotes/resurface?${queryString}`
@@ -47,6 +32,58 @@ export const GET: RequestHandler = async ({ url }) => {
 
   try {
     const result = await engine<QuoteResurfaceResponse>(path);
+    return Response.json({
+      quote: result.quote ?? null,
+      total: typeof result.total === "number" ? result.total : result.quote ? 1 : 0,
+    });
+  } catch (error) {
+    return Response.json(
+      { message: resurfaceErrorMessage(error) },
+      { status: engineStatus(error) },
+    );
+  }
+};
+
+export const POST: RequestHandler = async ({ request }) => {
+  let excludeId: number | null = null;
+  const rawBody = (await request.text()).trim();
+  if (rawBody !== "") {
+    let body: unknown;
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      return Response.json(
+        { message: "Send a valid JSON request body." },
+        { status: 400 },
+      );
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return Response.json(
+        { message: "Send a valid JSON request body." },
+        { status: 400 },
+      );
+    }
+    const rawExcludeId = (body as Record<string, unknown>).exclude_id;
+    if (rawExcludeId !== undefined && rawExcludeId !== null) {
+      if (
+        typeof rawExcludeId !== "number" ||
+        !Number.isInteger(rawExcludeId) ||
+        rawExcludeId <= 0
+      ) {
+        return Response.json(
+          { message: "exclude_id must be a positive integer." },
+          { status: 400 },
+        );
+      }
+      excludeId = rawExcludeId;
+    }
+  }
+
+  try {
+    const result = await engine<QuoteResurfaceResponse>("/api/quotes/resurface", {
+      method: "POST",
+      body: JSON.stringify(excludeId !== null ? { exclude_id: excludeId } : {}),
+    });
     return Response.json({
       quote: result.quote ?? null,
       total: typeof result.total === "number" ? result.total : result.quote ? 1 : 0,

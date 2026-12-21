@@ -216,9 +216,15 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
               });
             }
 
-            if (url.startsWith('/api/quotes/resurface') && method === 'GET') {
+            if (
+              url.startsWith('/api/quotes/resurface') &&
+              (method === 'GET' || method === 'POST')
+            ) {
               const parsedUrl = new URL(url, 'http://bookward.test');
-              const excludeIdRaw = parsedUrl.searchParams.get('exclude_id');
+              const excludeIdRaw =
+                method === 'POST'
+                  ? parsedBody?.exclude_id
+                  : parsedUrl.searchParams.get('exclude_id');
               const excludeId = excludeIdRaw ? Number(excludeIdRaw) : null;
               const all = items.flatMap((book) =>
                 book.quotes.map((q) => ({
@@ -409,17 +415,30 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
     expect(initialCard.text).toContain("p. 19");
     expect(initialCard.nextDisabled).toBe(false);
 
-    // Click "Show another" -> calls /api/quotes/resurface with exclude_id=201 and rotates to quote 301
+    // Click "Show another" -> sends POST /api/quotes/resurface with { exclude_id: 201 } and rotates to quote 301
     await session.evaluate(
       `document.querySelector('[data-rediscover-quote-next]').click()`,
     );
     await waitForExpr(`Boolean(document.querySelector('[data-rediscover-quote-card="301"]'))`);
-    const resurfaceRequests = await session.evaluate<string[]>(
-      `(window.__quotesRequests || []).filter((r) => r.url.startsWith('/api/quotes/resurface')).map((r) => r.url)`,
+    const resurfaceRequests = await session.evaluate<
+      Array<{ method: string; url: string; body: { exclude_id?: number } | null }>
+    >(
+      `(window.__quotesRequests || []).filter((r) => r.url.startsWith('/api/quotes/resurface'))`,
     );
     expect(
       resurfaceRequests.some(
-        (u) => u.includes("exclude_id=201") && u.includes("mark_surfaced=true"),
+        (r) =>
+          r.method === "GET" &&
+          r.url === "/api/quotes/resurface" &&
+          !r.url.includes("mark_surfaced"),
+      ),
+    ).toBe(true);
+    expect(
+      resurfaceRequests.some(
+        (r) =>
+          r.method === "POST" &&
+          r.url === "/api/quotes/resurface" &&
+          r.body?.exclude_id === 201,
       ),
     ).toBe(true);
 

@@ -1250,21 +1250,36 @@
     resurfacedQuoteState = "loading";
     resurfacedQuoteError = "";
 
-    const params = new URLSearchParams();
-    if (options?.excludeId && options.excludeId > 0) {
-      params.set("exclude_id", String(options.excludeId));
-    }
-    if (options?.markSurfaced) {
-      params.set("mark_surfaced", "true");
-    }
-    const qs = params.toString();
-    const url = qs ? `/api/quotes/resurface?${qs}` : "/api/quotes/resurface";
+    const excludeId =
+      options?.excludeId && options.excludeId > 0 ? options.excludeId : null;
+    const isAdvance = Boolean(options?.markSurfaced);
 
     try {
-      const response = await fetch(url, {
-        headers: { ...profileHeaders },
-        signal: controller.signal,
-      });
+      let response: Response;
+      if (isAdvance) {
+        response = await fetch("/api/quotes/resurface", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify(
+            excludeId !== null ? { exclude_id: excludeId } : {},
+          ),
+          signal: controller.signal,
+        });
+      } else {
+        const params = new URLSearchParams();
+        if (excludeId !== null) {
+          params.set("exclude_id", String(excludeId));
+        }
+        const qs = params.toString();
+        const url = qs ? `/api/quotes/resurface?${qs}` : "/api/quotes/resurface";
+        response = await fetch(url, {
+          headers: { ...profileHeaders },
+          signal: controller.signal,
+        });
+      }
       const payload = (await response.json().catch(() => ({}))) as {
         quote?: BookQuoteSearchResult | null;
         total?: number;

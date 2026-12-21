@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+from datetime import UTC, datetime
 import io
 import json
 from pathlib import Path
@@ -508,17 +509,21 @@ def test_resurface_quote_round_robin_exclude_id_and_empty_library(database) -> N
             json={"quote_text": "Third passage"},
         ).json()["quote"]
 
-        # Default (mark_surfaced=false) is non-mutating and picks lowest NULL id first
+        # GET is strictly read-only even if a legacy mark_surfaced query param is supplied
         preview_1 = client.get("/api/quotes/resurface", headers=headers).json()
-        preview_2 = client.get("/api/quotes/resurface", headers=headers).json()
+        preview_2 = client.get(
+            "/api/quotes/resurface?mark_surfaced=true",
+            headers=headers,
+        ).json()
         assert preview_1["total"] == 3
         assert preview_1["quote"]["id"] == q1["id"]
         assert preview_2["quote"]["id"] == q1["id"]
         assert preview_1["quote"]["last_surfaced_at"] is None
+        assert preview_2["quote"]["last_surfaced_at"] is None
         assert preview_1["quote"]["book_title"] == "The Dispossessed"
         assert preview_1["quote"]["book_author"] == "Ursula K. Le Guin"
 
-        # exclude_id skips q1 and picks q2 without mutating when mark_surfaced=false
+        # exclude_id skips q1 and picks q2 without mutating on GET
         skipped = client.get(
             f"/api/quotes/resurface?exclude_id={q1['id']}",
             headers=headers,
@@ -526,24 +531,36 @@ def test_resurface_quote_round_robin_exclude_id_and_empty_library(database) -> N
         assert skipped["quote"]["id"] == q2["id"]
         assert skipped["quote"]["last_surfaced_at"] is None
 
-        # mark_surfaced=true stamps last_surfaced_at and advances round-robin order
-        surfaced_1 = client.get(
-            "/api/quotes/resurface?mark_surfaced=true",
+        # POST validates exclude_id
+        assert (
+            client.post(
+                "/api/quotes/resurface",
+                headers=headers,
+                json={"exclude_id": 0},
+            ).status_code
+            == 400
+        )
+
+        # POST stamps last_surfaced_at and advances round-robin order
+        surfaced_1 = client.post(
+            "/api/quotes/resurface",
             headers=headers,
         ).json()
         assert surfaced_1["quote"]["id"] == q1["id"]
         assert surfaced_1["quote"]["last_surfaced_at"] is not None
 
-        surfaced_2 = client.get(
-            "/api/quotes/resurface?mark_surfaced=true",
+        surfaced_2 = client.post(
+            "/api/quotes/resurface",
             headers=headers,
+            json={"exclude_id": q1["id"]},
         ).json()
         assert surfaced_2["quote"]["id"] == q2["id"]
         assert surfaced_2["quote"]["last_surfaced_at"] is not None
 
-        surfaced_3 = client.get(
-            "/api/quotes/resurface?mark_surfaced=true",
+        surfaced_3 = client.post(
+            "/api/quotes/resurface",
             headers=headers,
+            json={"exclude_id": q2["id"]},
         ).json()
         assert surfaced_3["quote"]["id"] == q3["id"]
         assert surfaced_3["quote"]["last_surfaced_at"] is not None
@@ -568,4 +585,91 @@ def test_resurface_quote_round_robin_exclude_id_and_empty_library(database) -> N
             assert mark_quote_surfaced(con, q2["id"]) is True
             picked_next, _ = select_resurfaced_quote(con)
             assert picked_next is not None and picked_next["id"] == q3["id"]
+
+
+def test_resurface_quote_fixed_clock_two_full_cycles_and_read_only_get(
+    database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rapid POST rotations under a frozen clock visit all quotes across two full cycles,
+    and preview GET never mutates any row's last_surfaced_at timestamp."""
+    fixed_now = datetime(2026, 4, 2, 9, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(db_module, "_quote_resurface_now", lambda: fixed_now)
+
+    headers = authenticated_headers()
+    read_id = _insert_read("A Wizard of Earthsea", "Ursula K. Le Guin")
+
+    def _snapshot_timestamps() -> dict[int, str | None]:
+        with connect() as con:
+            rows = con.execute(
+                "SELECT id, last_surfaced_at FROM book_quotes ORDER BY id ASC"
+            ).fetchall()
+        return {int(row["id"]): row["last_surfaced_at"] for row in rows}
+
+    with TestClient(app) as client:
+        q1 = client.post(
+            f"/api/reading-history/{read_id}/quotes",
+            headers=headers,
+            json={"quote_text": "Quote one"},
+        ).json()["quote"]
+        q2 = client.post(
+            f"/api/reading-history/{read_id}/quotes",
+            headers=headers,
+            json={"quote_text": "Quote two"},
+        ).json()["quote"]
+        q3 = client.post(
+            f"/api/reading-history/{read_id}/quotes",
+            headers=headers,
+            json={"quote_text": "Quote three"},
+        ).json()["quote"]
+        expected_ids = [q1["id"], q2["id"], q3["id"]]
+
+        # Preview GET (including with legacy mark_surfaced query param) leaves every timestamp NULL
+        before_get = _snapshot_timestamps()
+        assert before_get == {qid: None for qid in expected_ids}
+
+        preview_res = client.get("/api/quotes/resurface", headers=headers)
+        assert preview_res.status_code == 200
+        assert preview_res.json()["quote"]["id"] == q1["id"]
+
+        preview_with_flag = client.get(
+            f"/api/quotes/resurface?exclude_id={q1['id']}&mark_surfaced=true",
+            headers=headers,
+        )
+        assert preview_with_flag.status_code == 200
+        assert preview_with_flag.json()["quote"]["id"] == q2["id"]
+        assert _snapshot_timestamps() == before_get
+
+        # Two full cycles of rapid POST advances under a frozen clock
+        visited_ids: list[int] = []
+        timestamps: list[str] = []
+        last_id: int | None = None
+        for step in range(6):
+            body = {"exclude_id": last_id} if last_id is not None else {}
+            res = client.post(
+                "/api/quotes/resurface",
+                headers=headers,
+                json=body,
+            )
+            assert res.status_code == 200
+            payload = res.json()
+            assert payload["total"] == 3
+            quote = payload["quote"]
+            assert quote is not None
+            visited_ids.append(int(quote["id"]))
+            assert isinstance(quote["last_surfaced_at"], str)
+            timestamps.append(quote["last_surfaced_at"])
+            last_id = int(quote["id"])
+
+            # Preview GET after each cycle leaves every timestamp unchanged
+            if step in (2, 5):
+                snap_before = _snapshot_timestamps()
+                get_res = client.get("/api/quotes/resurface", headers=headers)
+                assert get_res.status_code == 200
+                assert get_res.json()["quote"]["id"] == q1["id"]
+                assert _snapshot_timestamps() == snap_before
+
+        assert visited_ids == expected_ids + expected_ids
+        assert timestamps == sorted(timestamps)
+        assert len(set(timestamps)) == 6
 
