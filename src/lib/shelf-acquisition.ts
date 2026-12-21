@@ -1,6 +1,7 @@
 export const MAX_SHELF_LOCATION_LENGTH = 120;
 export const MAX_ACQUISITION_SOURCE_LENGTH = 120;
 export const MAX_PURCHASE_PRICE_LENGTH = 40;
+export const MAX_RECOMMENDED_BY_LENGTH = 120;
 
 export const ACQUIRED_AT_VALIDATION_MESSAGE =
   "acquired_at must be a valid YYYY, YYYY-MM, or YYYY-MM-DD date, or null.";
@@ -71,8 +72,21 @@ export function normalizeAcquisitionSource(value: unknown): string | null {
   return normalizeOptionalText(value, MAX_ACQUISITION_SOURCE_LENGTH);
 }
 
+function cleanSingleLine(value: string): string {
+  return value.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
 export function normalizePurchasePrice(value: unknown): string | null {
   return normalizeOptionalText(value, MAX_PURCHASE_PRICE_LENGTH);
+}
+
+export function normalizeRecommendedBy(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = cleanSingleLine(value);
+  if (!cleaned) return null;
+  return cleaned.length <= MAX_RECOMMENDED_BY_LENGTH
+    ? cleaned
+    : cleaned.slice(0, MAX_RECOMMENDED_BY_LENGTH);
 }
 
 export function normalizeAcquiredAt(value: unknown): string | null {
@@ -105,6 +119,26 @@ export function parsePurchasePricePayload(value: unknown): ParseResult {
     "purchase_price",
     MAX_PURCHASE_PRICE_LENGTH,
   );
+}
+
+export function parseRecommendedByPayload(value: unknown): ParseResult {
+  if (value === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof value !== "string") {
+    return { ok: false, message: "recommended_by must be a string or null." };
+  }
+  const cleaned = cleanSingleLine(value);
+  if (!cleaned) {
+    return { ok: true, value: null };
+  }
+  if (cleaned.length > MAX_RECOMMENDED_BY_LENGTH) {
+    return {
+      ok: false,
+      message: `recommended_by must be ${MAX_RECOMMENDED_BY_LENGTH} characters or fewer.`,
+    };
+  }
+  return { ok: true, value: cleaned };
 }
 
 export function parseAcquiredAtPayload(value: unknown): ParseResult {

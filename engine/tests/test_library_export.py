@@ -728,7 +728,7 @@ def test_export_library_combined_owned_format_and_dnf_alignment_csv_and_json(dat
 
         raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
         assert tuple(raw_rows[0]) == LIBRARY_CSV_HEADERS
-        assert LIBRARY_CSV_HEADERS[-17:-11] == (
+        assert LIBRARY_CSV_HEADERS[-18:-12] == (
             "Owned",
             "Format",
             "Quote Count",
@@ -923,7 +923,7 @@ def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignme
 
         raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
         assert tuple(raw_rows[0]) == LIBRARY_CSV_HEADERS
-        assert LIBRARY_CSV_HEADERS[-17:-13] + LIBRARY_CSV_HEADERS[-9:-4] == (
+        assert LIBRARY_CSV_HEADERS[-18:-14] + LIBRARY_CSV_HEADERS[-10:-5] == (
             "Owned",
             "Format",
             "Quote Count",
@@ -1112,11 +1112,12 @@ def test_export_library_includes_shelf_location_and_acquisition_metadata_with_fo
         csv_res = client.get("/api/export/library?format=csv", headers=headers)
         assert csv_res.status_code == 200
         raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
-        assert raw_rows[0][-4:] == [
+        assert raw_rows[0][-5:] == [
             "Shelf Location",
             "Acquisition Source",
             "Acquired At",
             "Purchase Price",
+            "Recommended By",
         ]
         for row in raw_rows[1:]:
             assert len(row) == len(LIBRARY_CSV_HEADERS)
@@ -1417,3 +1418,105 @@ def test_combined_contributor_and_shelf_acquisition_round_trip(
         assert reimported_read["acquisition_source"] == "Powell's Books"
         assert reimported_read["acquired_at"] == "2025-11-05"
         assert reimported_read["purchase_price"] == "$19.00"
+
+
+def test_export_library_includes_recommended_by_with_csv_neutralization_and_roundtrip(
+    database, tmp_path, monkeypatch
+) -> None:
+    headers = authenticated_headers()
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads "
+            "(title, author, rating, read_at, source, recommended_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Dune",
+                "Frank Herbert",
+                5.0,
+                "2026-01-12",
+                "manual",
+                "=Alice",
+                "2026-01-12 09:00:00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO reads "
+            "(title, author, rating, read_at, source, recommended_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Piranesi",
+                "Susanna Clarke",
+                4.5,
+                "2026-01-15",
+                "manual",
+                "Book Club",
+                "2026-01-15 09:00:00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, recommended_by, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "Hyperion",
+                "Dan Simmons",
+                "saved",
+                "+Bob",
+                "hyperion::dan simmons",
+                "2026-02-01 12:00:00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, recommended_by, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "Paused Volume",
+                "A. Writer",
+                "dnf",
+                "@Carol",
+                "paused volume::a writer",
+                "2026-02-02 12:00:00",
+            ),
+        )
+
+    with TestClient(app) as client:
+        csv_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert csv_res.status_code == 200
+        assert "Recommended By" in LIBRARY_CSV_HEADERS
+        by_title = {
+            row["Title"]: row for row in csv.DictReader(io.StringIO(csv_res.text))
+        }
+        assert by_title["Dune"]["Recommended By"] == "'=Alice"
+        assert by_title["Piranesi"]["Recommended By"] == "Book Club"
+        assert by_title["Hyperion"]["Recommended By"] == "'+Bob"
+        assert by_title["Paused Volume"]["Recommended By"] == "'@Carol"
+
+        json_res = client.get("/api/export/library?format=json", headers=headers)
+        assert json_res.status_code == 200
+        payload = json_res.json()
+        reads_by_title = {item["title"]: item for item in payload["reads"]}
+        assert reads_by_title["Dune"]["recommended_by"] == "=Alice"
+        assert reads_by_title["Piranesi"]["recommended_by"] == "Book Club"
+        shortlist_by_title = {item["title"]: item for item in payload["shortlist"]}
+        assert shortlist_by_title["Hyperion"]["recommended_by"] == "+Bob"
+        decisions_by_title = {item["title"]: item for item in payload["decisions"]}
+        assert decisions_by_title["Paused Volume"]["recommended_by"] == "@Carol"
+
+    # Re-import the exported CSV into a fresh database and verify Recommended By survives.
+    from afterword_engine.ingestion import import_csv
+
+    fresh_db = tmp_path / "recommended-by-roundtrip.db"
+    monkeypatch.setattr(settings, "db", str(fresh_db))
+    monkeypatch.setenv("AFTERWORD_DB", str(fresh_db))
+    initialize(seed_demo=False)
+
+    reimport_result = import_csv(csv_res.content, include_shelves=True)
+    assert reimport_result["imported"] == 2
+    with connect() as con:
+        row = con.execute(
+            "SELECT recommended_by FROM reads WHERE title = 'Piranesi'"
+        ).fetchone()
+        assert row is not None
+        assert row["recommended_by"] == "Book Club"
+

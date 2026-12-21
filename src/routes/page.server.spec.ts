@@ -214,6 +214,7 @@ describe("page actions", () => {
       "quality_status",
       "reason",
       "recommendation_run_id",
+      "recommended_by",
       "score",
       "series_context",
       "series_continuation",
@@ -365,6 +366,7 @@ describe("page actions", () => {
         acquisition_source: null,
         acquired_at: null,
         purchase_price: null,
+        recommended_by: null,
         active_loan: null,
       },
     ]);
@@ -413,6 +415,7 @@ describe("page actions", () => {
         acquisition_source: null,
         acquired_at: null,
         purchase_price: null,
+        recommended_by: null,
         active_loan: null,
       },
     ]);

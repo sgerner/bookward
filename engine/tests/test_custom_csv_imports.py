@@ -723,3 +723,33 @@ def test_candidate_to_read_sync_copies_shelf_and_acquisition_metadata(database):
         }
     ]
 
+
+def test_goodreads_csv_import_reads_recommended_by_and_shortlist_sync_carries_it_over(
+    database,
+):
+    with connect() as con:
+        con.execute(
+            "INSERT INTO candidates("
+            "title,author,description,source_url,status,recommended_by,normalized_key"
+            ") VALUES("
+            "'Solaris','Stanislaw Lem','Ocean','https://example.test/solaris','saved','Alex','solaris::stanislaw lem'"
+            ")"
+        )
+        con.commit()
+
+    gr_csv = (
+        "Book Id,Title,Author,My Rating,Date Read,Exclusive Shelf,Recommended By\n"
+        "101,The Dispossessed,Ursula K. Le Guin,5,2026/01/10,read,  Maya  \n"
+        "102,Solaris,Stanislaw Lem,4,2026/02/01,read,\n"
+    ).encode("utf-8")
+    result = import_csv(gr_csv, include_shelves=True)
+    assert result["imported"] == 2
+
+    stored = {
+        row["title"]: row["recommended_by"]
+        for row in rows("SELECT title, recommended_by FROM reads")
+    }
+    assert stored["The Dispossessed"] == "Maya"
+    assert stored["Solaris"] == "Alex"
+
+

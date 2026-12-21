@@ -60,6 +60,7 @@ export type TasteSummarySourceItem = {
   completions?: readonly TasteSummaryCompletionLike[];
   page_count?: number | null;
   genres?: readonly string[] | null;
+  recommended_by?: string | null;
 };
 
 export type RatingBandSummary = {
@@ -92,6 +93,17 @@ export type TopAuthorSummary = {
   percentage: number;
 };
 
+export type TopRecommenderSummary = {
+  key: string;
+  name: string;
+  bookCount: number;
+  ratedCount: number;
+  positiveCount: number;
+  meanRating: number | null;
+  hitRate: number | null;
+  percentage: number;
+};
+
 export type ReadingYearSummary = {
   year: string;
   count: number;
@@ -112,6 +124,7 @@ export type ReadingHistoryTasteSummary = {
   lengthBuckets: LengthBucketSummary[];
   topGenres: TopGenreSummary[];
   topAuthors: TopAuthorSummary[];
+  topRecommenders: TopRecommenderSummary[];
   years: ReadingYearSummary[];
   undatedCount: number;
   undatedPercentage: number;
@@ -298,6 +311,16 @@ export function computeReadingHistoryTasteSummary(
     string,
     { name: string; bookCount: number; ratedCount: number; ratingSum: number }
   >();
+  const recommenderMap = new Map<
+    string,
+    {
+      name: string;
+      bookCount: number;
+      ratedCount: number;
+      positiveCount: number;
+      ratingSum: number;
+    }
+  >();
   const yearCounts = new Map<string, number>();
 
   for (const item of items) {
@@ -359,6 +382,35 @@ export function computeReadingHistoryTasteSummary(
       if (validRating !== null) {
         bucket.ratedCount += 1;
         bucket.ratingSum += validRating;
+      }
+    }
+
+    if (typeof item.recommended_by === "string") {
+      const cleanedRecommender = item.recommended_by
+        .replace(/[\r\n]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (cleanedRecommender) {
+        const recommenderKey = cleanedRecommender.toLowerCase();
+        let recBucket = recommenderMap.get(recommenderKey);
+        if (!recBucket) {
+          recBucket = {
+            name: cleanedRecommender,
+            bookCount: 0,
+            ratedCount: 0,
+            positiveCount: 0,
+            ratingSum: 0,
+          };
+          recommenderMap.set(recommenderKey, recBucket);
+        }
+        recBucket.bookCount += 1;
+        if (validRating !== null) {
+          recBucket.ratedCount += 1;
+          recBucket.ratingSum += validRating;
+          if (validRating >= POSITIVE_RATING_MIN) {
+            recBucket.positiveCount += 1;
+          }
+        }
       }
     }
 
@@ -448,6 +500,45 @@ export function computeReadingHistoryTasteSummary(
         : 0,
   }));
 
+  const sortedRecommenders = Array.from(recommenderMap.entries())
+    .map(([key, bucket]) => ({
+      key,
+      name: bucket.name,
+      bookCount: bucket.bookCount,
+      ratedCount: bucket.ratedCount,
+      positiveCount: bucket.positiveCount,
+      meanRating:
+        bucket.ratedCount > 0 ? bucket.ratingSum / bucket.ratedCount : null,
+      hitRate:
+        bucket.ratedCount > 0 ? bucket.positiveCount / bucket.ratedCount : null,
+    }))
+    .sort((left, right) => {
+      if (right.bookCount !== left.bookCount) {
+        return right.bookCount - left.bookCount;
+      }
+      const leftMean = left.meanRating ?? -1;
+      const rightMean = right.meanRating ?? -1;
+      if (rightMean !== leftMean) {
+        return rightMean - leftMean;
+      }
+      return left.name.localeCompare(right.name);
+    })
+    .slice(0, 5);
+
+  const maxRecommenderBookCount = Math.max(
+    ...sortedRecommenders.map((recommender) => recommender.bookCount),
+    0,
+  );
+  const topRecommenders: TopRecommenderSummary[] = sortedRecommenders.map(
+    (recommender) => ({
+      ...recommender,
+      percentage:
+        maxRecommenderBookCount > 0
+          ? (recommender.bookCount / maxRecommenderBookCount) * 100
+          : 0,
+    }),
+  );
+
   const sortedYearEntries = Array.from(yearCounts.entries()).sort(
     ([leftYear], [rightYear]) => Number(rightYear) - Number(leftYear),
   );
@@ -480,6 +571,7 @@ export function computeReadingHistoryTasteSummary(
     lengthBuckets,
     topGenres,
     topAuthors,
+    topRecommenders,
     years,
     undatedCount,
     undatedPercentage,

@@ -55,6 +55,7 @@ const PAGE_BOOK_KEYS = [
   "quality_status",
   "reason",
   "recommendation_run_id",
+  "recommended_by",
   "score",
   "series_context",
   "series_continuation",
@@ -172,6 +173,7 @@ describe("recommendations endpoint", () => {
           acquisition_source: null,
           acquired_at: null,
           purchase_price: null,
+          recommended_by: null,
           active_loan: null,
         },
       ],
@@ -255,6 +257,7 @@ describe("recommendations endpoint", () => {
       acquisition_source: null,
       acquired_at: null,
       purchase_price: null,
+      recommended_by: null,
       active_loan: null,
     });
   });

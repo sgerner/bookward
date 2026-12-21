@@ -360,6 +360,7 @@ export function markCachedReadingHistoryMetadata(
     acquisition_source?: string | null;
     acquired_at?: string | null;
     purchase_price?: string | null;
+    recommended_by?: string | null;
     active_loan?: BookLoan | null;
     content_warnings?: string | null;
   },
@@ -398,6 +399,10 @@ export function markCachedReadingHistoryMetadata(
       patch.purchase_price !== undefined
         ? patch.purchase_price
         : (item.purchase_price ?? null);
+    const nextRecommendedBy =
+      patch.recommended_by !== undefined
+        ? patch.recommended_by
+        : (item.recommended_by ?? null);
     const nextActiveLoan =
       patch.active_loan !== undefined
         ? patch.active_loan
@@ -415,6 +420,7 @@ export function markCachedReadingHistoryMetadata(
       (item.acquisition_source ?? null) === nextAcquisitionSource &&
       (item.acquired_at ?? null) === nextAcquiredAt &&
       (item.purchase_price ?? null) === nextPurchasePrice &&
+      (item.recommended_by ?? null) === nextRecommendedBy &&
       (item.active_loan ?? null) === nextActiveLoan &&
       (item.content_warnings ?? null) === nextContentWarnings
     ) {
@@ -433,6 +439,7 @@ export function markCachedReadingHistoryMetadata(
       acquisition_source: nextAcquisitionSource,
       acquired_at: nextAcquiredAt,
       purchase_price: nextPurchasePrice,
+      recommended_by: nextRecommendedBy,
       active_loan: nextActiveLoan,
       content_warnings: nextContentWarnings,
     };

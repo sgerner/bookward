@@ -88,11 +88,13 @@
   import BookLoanControls from "#lib/components/reader/BookLoanControls.svelte";
   import BookShelfAcquisitionControls from "#lib/components/reader/BookShelfAcquisitionControls.svelte";
   import {
+    MAX_RECOMMENDED_BY_LENGTH,
     collectDistinctMetadataValues,
     matchesMetadataFilter,
     normalizeAcquiredAt,
     normalizeAcquisitionSource,
     normalizePurchasePrice,
+    normalizeRecommendedBy,
     normalizeShelfLocation,
     type ShelfAcquisitionMetadata,
   } from "#lib/shelf-acquisition.js";
@@ -943,6 +945,7 @@
   );
   let savedShelfLocationFilter = $state("");
   let savedAcquisitionSourceFilter = $state("");
+  let savedRecommendedByFilter = $state("");
   let savedLength = $state<BookLengthBucket>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -1645,6 +1648,7 @@
   let bookFormatOverrides = $state<Record<number, BookFormat | null>>({});
   let bookNarratorOverrides = $state<Record<number, string | null>>({});
   let bookTranslatorOverrides = $state<Record<number, string | null>>({});
+  let bookRecommendedByOverrides = $state<Record<number, string | null>>({});
   let bookShelfAcquisitionOverrides = $state<
     Record<number, Partial<ShelfAcquisitionMetadata>>
   >({});
@@ -2455,7 +2459,7 @@
       matchesSeriesMode &&
       matchesAuthorFamiliarity &&
       (!query ||
-        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
+        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.recommended_by ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
@@ -2494,6 +2498,10 @@
       book.id in bookTranslatorOverrides
         ? bookTranslatorOverrides[book.id]
         : undefined;
+    const recommendedByOverride =
+      book.id in bookRecommendedByOverrides
+        ? bookRecommendedByOverrides[book.id]
+        : undefined;
     const shelfAcquisitionOverride =
       book.id in bookShelfAcquisitionOverrides
         ? bookShelfAcquisitionOverrides[book.id]
@@ -2516,6 +2524,7 @@
       formatOverride === undefined &&
       narratorOverride === undefined &&
       translatorOverride === undefined &&
+      recommendedByOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
@@ -2539,6 +2548,9 @@
               : {}),
             ...(translatorOverride !== undefined
               ? { translator: translatorOverride }
+              : {}),
+            ...(recommendedByOverride !== undefined
+              ? { recommended_by: recommendedByOverride }
               : {}),
             ...(shelfAcquisitionOverride !== undefined
               ? shelfAcquisitionOverride
@@ -2578,6 +2590,10 @@
       book.id in bookTranslatorOverrides
         ? bookTranslatorOverrides[book.id]
         : undefined;
+    const recommendedByOverride =
+      book.id in bookRecommendedByOverrides
+        ? bookRecommendedByOverrides[book.id]
+        : undefined;
     const shelfAcquisitionOverride =
       book.id in bookShelfAcquisitionOverrides
         ? bookShelfAcquisitionOverrides[book.id]
@@ -2600,6 +2616,7 @@
       formatOverride === undefined &&
       narratorOverride === undefined &&
       translatorOverride === undefined &&
+      recommendedByOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
@@ -2623,6 +2640,9 @@
               : {}),
             ...(translatorOverride !== undefined
               ? { translator: translatorOverride }
+              : {}),
+            ...(recommendedByOverride !== undefined
+              ? { recommended_by: recommendedByOverride }
               : {}),
             ...(shelfAcquisitionOverride !== undefined
               ? shelfAcquisitionOverride
@@ -2704,6 +2724,7 @@
     bookFormatOverrides = {};
     bookNarratorOverrides = {};
     bookTranslatorOverrides = {};
+    bookRecommendedByOverrides = {};
     bookShelfAcquisitionOverrides = {};
     bookDnfOverrides = {};
     openDnfSelectorBookId = null;
@@ -4014,6 +4035,11 @@
       savedBooks.map((book) => book.acquisition_source),
     ),
   );
+  const shortlistRecommenders = $derived(
+    collectDistinctMetadataValues(
+      savedBooks.map((book) => book.recommended_by),
+    ),
+  );
   const shortlistBooks = $derived.by(() => {
     if (activeSavedSemanticKey !== "") {
       if (savedSemanticLoadedKey !== activeSavedSemanticKey) {
@@ -4039,6 +4065,9 @@
             book.acquisition_source,
             savedAcquisitionSourceFilter,
           ),
+        )
+        .filter((book) =>
+          matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return reconciled;
@@ -4069,7 +4098,8 @@
           matchesMetadataFilter(
             book.acquisition_source,
             savedAcquisitionSourceFilter,
-          ),
+          ) &&
+          matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter),
       ),
       shortlistSort,
     );
@@ -4085,6 +4115,7 @@
       book_format?: BookFormat | null;
       narrator?: string | null;
       translator?: string | null;
+      recommended_by?: string | null;
       shelf_location?: string | null;
       acquisition_source?: string | null;
       acquired_at?: string | null;
@@ -4105,6 +4136,8 @@
     const prevNarratorOverride = bookNarratorOverrides[book.id];
     const hadTranslatorOverride = book.id in bookTranslatorOverrides;
     const prevTranslatorOverride = bookTranslatorOverrides[book.id];
+    const hadRecommendedByOverride = book.id in bookRecommendedByOverrides;
+    const prevRecommendedByOverride = bookRecommendedByOverrides[book.id];
     const hadShelfAcquisitionOverride = book.id in bookShelfAcquisitionOverrides;
     const prevShelfAcquisitionOverride = bookShelfAcquisitionOverrides[book.id];
     const hasShelfAcquisitionPatch =
@@ -4142,6 +4175,12 @@
         [book.id]: patch.translator,
       };
     }
+    if (patch.recommended_by !== undefined) {
+      bookRecommendedByOverrides = {
+        ...bookRecommendedByOverrides,
+        [book.id]: patch.recommended_by,
+      };
+    }
     if (hasShelfAcquisitionPatch) {
       bookShelfAcquisitionOverrides = {
         ...bookShelfAcquisitionOverrides,
@@ -4177,6 +4216,7 @@
         book_format?: BookFormat | null;
         narrator?: string | null;
         translator?: string | null;
+        recommended_by?: string | null;
         shelf_location?: string | null;
         acquisition_source?: string | null;
         acquired_at?: string | null;
@@ -4215,6 +4255,12 @@
         bookTranslatorOverrides = {
           ...bookTranslatorOverrides,
           [book.id]: normalizeContributorCredit(payload.translator),
+        };
+      }
+      if ("recommended_by" in payload) {
+        bookRecommendedByOverrides = {
+          ...bookRecommendedByOverrides,
+          [book.id]: normalizeRecommendedBy(payload.recommended_by),
         };
       }
       if (
@@ -4273,6 +4319,15 @@
         if (hadTranslatorOverride) rolledBack[book.id] = prevTranslatorOverride;
         else delete rolledBack[book.id];
         bookTranslatorOverrides = rolledBack;
+      }
+      if (patch.recommended_by !== undefined) {
+        const rolledBack = { ...bookRecommendedByOverrides };
+        if (hadRecommendedByOverride) {
+          rolledBack[book.id] = prevRecommendedByOverride;
+        } else {
+          delete rolledBack[book.id];
+        }
+        bookRecommendedByOverrides = rolledBack;
       }
       if (hasShelfAcquisitionPatch) {
         const rolledBack = { ...bookShelfAcquisitionOverrides };
@@ -5122,6 +5177,7 @@
       savedOnLoanOnly = false;
       savedShelfLocationFilter = "";
       savedAcquisitionSourceFilter = "";
+      savedRecommendedByFilter = "";
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -12917,7 +12973,8 @@
             savedBookFormat !== "" ||
             savedOnLoanOnly ||
             savedShelfLocationFilter.trim() ||
-            savedAcquisitionSourceFilter.trim())) ||
+            savedAcquisitionSourceFilter.trim() ||
+            savedRecommendedByFilter.trim())) ||
         (view === "decisions" &&
           decisionFilter === "dnf" &&
           dnfRevisitLaterOnly) ||
@@ -13972,6 +14029,19 @@
                       : "preset-tonal-surface"
                   }`}
                 />
+                <input
+                  type="search"
+                  data-shortlist-recommended-by-filter
+                  list="shortlist-recommenders"
+                  aria-label="Filter shortlist by recommender"
+                  placeholder="Recommended by…"
+                  bind:value={savedRecommendedByFilter}
+                  class={`input min-h-11 w-40 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
+                    savedRecommendedByFilter.trim()
+                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                      : "preset-tonal-surface"
+                  }`}
+                />
                 <datalist id="shortlist-shelf-locations">
                   {#each shortlistShelfLocations as location (location)}
                     <option value={location}></option>
@@ -13980,6 +14050,11 @@
                 <datalist id="shortlist-acquisition-sources">
                   {#each shortlistAcquisitionSources as source (source)}
                     <option value={source}></option>
+                  {/each}
+                </datalist>
+                <datalist id="shortlist-recommenders">
+                  {#each shortlistRecommenders as recommender (recommender)}
+                    <option value={recommender}></option>
                   {/each}
                 </datalist>
                 <LabeledSelect
@@ -15309,7 +15384,7 @@
                         updateBookOwnedAndFormat(book, input)}
                     />
                   </div>
-                  <div class="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2" data-book-contributor-controls={book.id}>
+                  <div class="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-3" data-book-contributor-controls={book.id}>
                     <input
                       type="text"
                       data-book-narrator-input={book.id}
@@ -15356,6 +15431,30 @@
                       }}
                       class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
                     />
+                    <input
+                      type="text"
+                      list="shortlist-recommenders"
+                      data-book-recommended-by-input={book.id}
+                      aria-label={`Recommended by for ${book.title}`}
+                      placeholder="Recommended by…"
+                      maxlength={MAX_RECOMMENDED_BY_LENGTH}
+                      disabled={bookMetaPending}
+                      value={book.recommended_by ?? ""}
+                      onchange={(event) => {
+                        const nextVal = normalizeRecommendedBy(
+                          (event.currentTarget as HTMLInputElement).value,
+                        );
+                        if (nextVal === normalizeRecommendedBy(book.recommended_by)) return;
+                        void updateBookOwnedAndFormat(book, { recommended_by: nextVal });
+                      }}
+                      onkeydown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          (event.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                      class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                    />
                   </div>
                   {#if bookMetaError}
                     <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{bookMetaError}</p>
@@ -15392,7 +15491,7 @@
                             {...field}
                             rows="3"
                             maxlength={MAX_CANDIDATE_NOTE_LENGTH}
-                            placeholder="Add a private note (who recommended it, mood, book club)…"
+                            placeholder="Add a private note (mood, book club, why it caught your eye)…"
                             value={noteDraft}
                             readonly={notePending}
                             aria-busy={notePending}

@@ -10,6 +10,7 @@ from typing import Any
 MAX_SHELF_LOCATION_LENGTH = 120
 MAX_ACQUISITION_SOURCE_LENGTH = 120
 MAX_PURCHASE_PRICE_LENGTH = 40
+MAX_RECOMMENDED_BY_LENGTH = 120
 
 SHELF_LOCATION_TYPE_ERROR = "shelf_location must be a string or null."
 SHELF_LOCATION_LENGTH_ERROR = (
@@ -28,6 +29,10 @@ ACQUIRED_AT_FORMAT_ERROR = (
 PURCHASE_PRICE_TYPE_ERROR = "purchase_price must be a string or null."
 PURCHASE_PRICE_LENGTH_ERROR = (
     f"purchase_price must be {MAX_PURCHASE_PRICE_LENGTH} characters or fewer."
+)
+RECOMMENDED_BY_TYPE_ERROR = "recommended_by must be a string or null."
+RECOMMENDED_BY_LENGTH_ERROR = (
+    f"recommended_by must be {MAX_RECOMMENDED_BY_LENGTH} characters or fewer."
 )
 
 _ACQUIRED_AT_RE = re.compile(r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$")
@@ -81,6 +86,11 @@ PURCHASE_PRICE_CSV_HEADERS: tuple[str, ...] = (
     "price_paid",
     "price",
     "cost",
+)
+
+RECOMMENDED_BY_CSV_HEADERS: tuple[str, ...] = (
+    "recommended by",
+    "recommended_by",
 )
 
 
@@ -171,6 +181,16 @@ def normalize_purchase_price(value: Any) -> str | None:
     return cleaned[:MAX_PURCHASE_PRICE_LENGTH]
 
 
+def normalize_recommended_by(value: Any) -> str | None:
+    """Normalize a stored or imported recommender name into a trimmed single-line string or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    cleaned = _clean_single_line(str(value))
+    if not cleaned:
+        return None
+    return cleaned[:MAX_RECOMMENDED_BY_LENGTH]
+
+
 def validate_shelf_location_input(value: Any) -> str | None:
     """Strictly validate API input for shelf_location (blank or null clears)."""
     if value is None:
@@ -234,6 +254,20 @@ def validate_purchase_price_input(value: Any) -> str | None:
     return cleaned
 
 
+def validate_recommended_by_input(value: Any) -> str | None:
+    """Strictly validate API input for recommended_by (blank or null clears)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(RECOMMENDED_BY_TYPE_ERROR)
+    cleaned = _clean_single_line(value)
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_RECOMMENDED_BY_LENGTH:
+        raise ValueError(RECOMMENDED_BY_LENGTH_ERROR)
+    return cleaned
+
+
 def _lookup_csv_header(
     row_map: Mapping[str, str], headers: tuple[str, ...]
 ) -> str | None:
@@ -268,4 +302,11 @@ def parse_csv_purchase_price(row_map: Mapping[str, str]) -> str | None:
     """Extract purchase price text from a CSV row map."""
     return normalize_purchase_price(
         _lookup_csv_header(row_map, PURCHASE_PRICE_CSV_HEADERS)
+    )
+
+
+def parse_csv_recommended_by(row_map: Mapping[str, str]) -> str | None:
+    """Extract recommender name from a CSV row map."""
+    return normalize_recommended_by(
+        _lookup_csv_header(row_map, RECOMMENDED_BY_CSV_HEADERS)
     )

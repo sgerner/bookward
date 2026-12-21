@@ -802,7 +802,13 @@ def merge_reading_history_entries(
     absorbed_rows = [rows_by_id[rid] for rid in clean_absorbed]
     all_rows = [keeper_row, *absorbed_rows]
     metadata: dict[str, str | None] = {}
-    for field in ("shelf_location", "acquisition_source", "acquired_at", "purchase_price"):
+    for field in (
+        "shelf_location",
+        "acquisition_source",
+        "acquired_at",
+        "purchase_price",
+        "recommended_by",
+    ):
         values = {row[field] for row in all_rows if row[field] not in (None, "")}
         if len(values) > 1:
             raise DuplicateMergeError(
