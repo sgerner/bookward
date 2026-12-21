@@ -1102,3 +1102,246 @@ def test_evaluation_replay_cutoff_preserves_dnf_before_later_restore() -> None:
     assert _outcome_pairs(by_cid_after[cid]["observed_outcomes"]) == []
 
 
+def test_score_all_embeds_disabled_source_dnf_candidates_for_semantic_personalization() -> None:
+    from afterword_engine.embeddings import resolve_embedding_target
+    from afterword_engine.interaction_personalization import (
+        load_cached_candidate_vectors,
+        load_interaction_events,
+        personalize_recommendations,
+    )
+
+    initialize(seed_demo=False)
+    enabled_source_name = "Enabled Discovery Feed"
+    disabled_source_name = "Disabled Manual Check"
+
+    with connect() as con:
+        enabled_source_id = int(
+            con.execute(
+                "INSERT INTO sources(name, url, kind, enabled) VALUES(?, ?, 'rss', 1)",
+                (enabled_source_name, "https://example.test/enabled.xml"),
+            ).lastrowid
+            or 0
+        )
+        disabled_source_id = int(
+            con.execute(
+                "INSERT INTO sources(name, url, kind, enabled) VALUES(?, ?, 'manual', 0)",
+                (disabled_source_name, "https://example.test/disabled-manual"),
+            ).lastrowid
+            or 0
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, 5.0, 'manual')",
+            ("Anchor Favorite Read", "Anchor Author"),
+        )
+
+        def _insert_candidate(
+            title: str,
+            author: str,
+            source_id: int,
+            status: str,
+            genre: str,
+        ) -> int:
+            cid = int(
+                con.execute(
+                    "INSERT INTO candidates("
+                    "title, author, normalized_key, source_id, source_url, genres, status, score"
+                    ") VALUES(?, ?, ?, ?, ?, ?, ?, 0.0)",
+                    (
+                        title,
+                        author,
+                        normalize_key(title, author),
+                        source_id,
+                        f"https://example.test/books/{title.lower().replace(' ', '-')}",
+                        json.dumps([genre]),
+                        status,
+                    ),
+                ).lastrowid
+                or 0
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality("
+                "candidate_id, quality_status, quality_score, flags_json"
+                ") VALUES(?, 'accepted', 0.95, '[]')",
+                (cid,),
+            )
+            return cid
+
+        similar_cid = _insert_candidate(
+            "DNF Cluster Similar Unread",
+            "Unread Author One",
+            enabled_source_id,
+            "new",
+            "Dark Fantasy",
+        )
+        situational_cluster_cid = _insert_candidate(
+            "Situational Cluster Unread",
+            "Unread Author Two",
+            enabled_source_id,
+            "new",
+            "Cozy Mystery",
+        )
+
+        saved_cids = [
+            _insert_candidate(
+                f"Saved Positive Book {idx}",
+                f"Saved Author {idx}",
+                enabled_source_id,
+                "saved",
+                "Solarpunk",
+            )
+            for idx in range(1, 8)
+        ]
+        for idx, cid in enumerate(saved_cids, start=1):
+            fb_id = int(
+                con.execute(
+                    "INSERT INTO feedback(candidate_id, action, previous_status, created_at) "
+                    "VALUES(?, 'save', 'recommended', ?)",
+                    (cid, f"2026-11-0{idx}T10:00:00+00:00"),
+                ).lastrowid
+                or 0
+            )
+            con.execute(
+                "INSERT INTO recommendation_events("
+                "event_key, candidate_id, event_type, source, occurred_at"
+                ") VALUES(?, ?, 'save', 'ui', ?)",
+                (f"feedback:{fb_id}", cid, f"2026-11-0{idx}T10:00:00+00:00"),
+            )
+
+        taste_dnf_cids = [
+            _insert_candidate(
+                f"Taste DNF Book {idx}",
+                f"Taste DNF Author {idx}",
+                disabled_source_id,
+                "dnf",
+                "Grimdark",
+            )
+            for idx in range(1, 4)
+        ]
+        # Two taste-affecting DNFs backed by recommendation_events, one legacy feedback-only DNF.
+        for idx, cid in enumerate(taste_dnf_cids[:2], start=1):
+            fb_id = int(
+                con.execute(
+                    "INSERT INTO feedback(candidate_id, action, previous_status, created_at) "
+                    "VALUES(?, 'dnf', 'recommended', ?)",
+                    (cid, f"2026-11-1{idx}T10:00:00+00:00"),
+                ).lastrowid
+                or 0
+            )
+            con.execute(
+                "INSERT INTO recommendation_events("
+                "event_key, candidate_id, event_type, source, occurred_at, metadata"
+                ") VALUES(?, ?, 'dnf', 'ui', ?, ?)",
+                (
+                    f"feedback:{fb_id}",
+                    cid,
+                    f"2026-11-1{idx}T10:00:00+00:00",
+                    json.dumps({"dnf_reason": "not_for_me", "affects_taste": True}),
+                ),
+            )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, created_at) "
+            "VALUES(?, 'dnf', 'recommended', '2026-11-13T10:00:00+00:00')",
+            (taste_dnf_cids[2],),
+        )
+
+        situational_dnf_cids = [
+            _insert_candidate(
+                f"Situational DNF Book {idx}",
+                f"Situational DNF Author {idx}",
+                disabled_source_id,
+                "dnf",
+                "Historical",
+            )
+            for idx in range(1, 4)
+        ]
+        for idx, (cid, reason) in enumerate(
+            zip(situational_dnf_cids, ("wrong_mood", "loan_expired", "wrong_mood")),
+            start=1,
+        ):
+            fb_id = int(
+                con.execute(
+                    "INSERT INTO feedback(candidate_id, action, previous_status, created_at) "
+                    "VALUES(?, 'dnf', 'recommended', ?)",
+                    (cid, f"2026-11-2{idx}T10:00:00+00:00"),
+                ).lastrowid
+                or 0
+            )
+            con.execute(
+                "INSERT INTO recommendation_events("
+                "event_key, candidate_id, event_type, source, occurred_at, metadata"
+                ") VALUES(?, ?, 'dnf', 'ui', ?, ?)",
+                (
+                    f"feedback:{fb_id}",
+                    cid,
+                    f"2026-11-2{idx}T10:00:00+00:00",
+                    json.dumps({"dnf_reason": reason, "affects_taste": False}),
+                ),
+            )
+        con.commit()
+
+    target_backend, target_model = resolve_embedding_target(
+        settings.embedding_backend,
+        settings.embedding_model,
+    )
+
+    class _ClusterEmbedder:
+        name = target_backend
+        model = target_model
+
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            vectors: list[list[float]] = []
+            for text in texts:
+                if "Anchor Favorite Read" in text:
+                    vectors.append([1.0, 0.0, 0.0, 0.0])
+                elif "Taste DNF Book" in text or "DNF Cluster Similar Unread" in text:
+                    vectors.append([0.0, 1.0, 0.0, 0.0])
+                elif "Situational DNF Book" in text or "Situational Cluster Unread" in text:
+                    vectors.append([0.0, 0.0, 1.0, 0.0])
+                else:
+                    vectors.append([0.0, 0.0, 0.0, 1.0])
+            return vectors
+
+    asyncio.run(score_all(embedder=_ClusterEmbedder()))
+
+    with connect() as con:
+        all_rows = [
+            dict(r)
+            for r in con.execute(
+                "SELECT id, title, author, genres, description, status, score FROM candidates"
+            ).fetchall()
+        ]
+        by_id = {int(r["id"]): r for r in all_rows}
+
+    # Disabled-source DNF books must never be re-exposed as discoverable recommendations.
+    for cid in (*taste_dnf_cids, *situational_dnf_cids):
+        assert by_id[cid]["status"] == "dnf"
+    assert by_id[similar_cid]["status"] == "recommended"
+    assert by_id[situational_cluster_cid]["status"] == "recommended"
+
+    cached_vectors = load_cached_candidate_vectors(all_rows)
+    for cid in taste_dnf_cids:
+        assert cid in cached_vectors
+
+    events = load_interaction_events()
+    recs = [
+        {**by_id[similar_cid], "score": 80.0, "metadata_confidence": 1.0, "explanation": []},
+        {
+            **by_id[situational_cluster_cid],
+            "score": 80.0,
+            "metadata_confidence": 1.0,
+            "explanation": [],
+        },
+    ]
+    personalized, diagnostics = personalize_recommendations(
+        recs,
+        events,
+        interaction_vectors=cached_vectors,
+        candidate_vectors=cached_vectors,
+    )
+    scores_by_id = {int(item["id"]): float(item["score"]) for item in personalized}
+    assert diagnostics["semantic_evidence_books"] == 10
+    assert scores_by_id[similar_cid] < 80.0
+    assert scores_by_id[situational_cluster_cid] == pytest.approx(80.0)
+
+
+
