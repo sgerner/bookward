@@ -385,6 +385,7 @@ export type BookQuote = {
   note: string;
   created_at: string;
   updated_at: string;
+  last_surfaced_at?: string | null;
 };
 
 export type BookQuoteSearchResult = BookQuote & {

@@ -54,6 +54,8 @@ describe("GET /api/digest/preview", () => {
       filter_preset_id: "",
       filter_preset_name: null,
       filter_preset_missing: false,
+      include_quote_resurface: false,
+      resurfaced_quote: null,
       items: [
         {
           id: 42,
@@ -72,6 +74,45 @@ describe("GET /api/digest/preview", () => {
     });
     expect(JSON.stringify(body)).not.toContain("webhooks/secret");
     expect(JSON.stringify(body)).not.toContain("normalized_key");
+  });
+
+  it("projects resurfaced_quote when include_quote_resurface is enabled", async () => {
+    engineMock.mockResolvedValue({
+      period: "2026-W48",
+      count: 0,
+      channels: ["email"],
+      minimum_score: 80,
+      maximum_books: 5,
+      include_quote_resurface: true,
+      resurfaced_quote: {
+        id: 7,
+        read_id: 3,
+        quote_text: "The Beauty of the House is immeasurable.",
+        book_title: "Piranesi",
+        book_author: "Susanna Clarke",
+        location_type: "page",
+        location_value: "19",
+        note: "Opening mood",
+        internal_secret: "should-not-leak",
+      },
+      items: [],
+    });
+
+    const res = await GET({} as never);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.include_quote_resurface).toBe(true);
+    expect(body.resurfaced_quote).toEqual({
+      id: 7,
+      read_id: 3,
+      quote_text: "The Beauty of the House is immeasurable.",
+      book_title: "Piranesi",
+      book_author: "Susanna Clarke",
+      location_type: "page",
+      location_value: "19",
+      note: "Opening mood",
+    });
+    expect(JSON.stringify(body)).not.toContain("should-not-leak");
   });
 
   it("forwards saved Discover view metadata and missing-preset fallback flags", async () => {

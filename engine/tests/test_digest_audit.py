@@ -2148,3 +2148,168 @@ def test_discord_and_webhook_preserve_sanitized_failure_causes(monkeypatch):
     assert formatted.split(" on ", 1)[0] == (
         "Webhook request failed: failed hooks.example.com and hooks.example.com"
     )
+
+
+def test_digest_quote_resurface_toggle_preview_formatting_and_atomic_stamping(
+    tmp_path, monkeypatch
+):
+    from afterword_engine.main import _save_digest_settings
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "digest-quotes.db"))
+    initialize()
+
+    # Default is opted-out
+    assert digest.digest_config({})["include_quote_resurface"] is False
+    assert digest.safe_digest_settings({})["include_quote_resurface"] is False
+
+    # Empty library: even when enabled, preview returns resurfaced_quote=None and text omits section
+    preview_empty = digest.digest_preview(
+        {"digest_include_quote_resurface": "1", "digest_minimum_score": "0"}
+    )
+    assert preview_empty["include_quote_resurface"] is True
+    assert preview_empty["resurfaced_quote"] is None
+
+    # Insert a read and two saved quotes
+    with transaction() as con:
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, source) "
+                "VALUES ('The Dispossessed', 'Ursula K. Le Guin', 5.0, '2026-01-01', 'manual')"
+            ).lastrowid
+        )
+        q1_id = int(
+            con.execute(
+                "INSERT INTO book_quotes (read_id, quote_text, location_type, location_value, note) "
+                "VALUES (?, ?, 'page', '19', 'Opening mood')",
+                (read_id, "You cannot buy the revolution."),
+            ).lastrowid
+        )
+        q2_id = int(
+            con.execute(
+                "INSERT INTO book_quotes (read_id, quote_text) VALUES (?, ?)",
+                (read_id, "True journey is return."),
+            ).lastrowid
+        )
+
+    # Preview returns q1 without mutating last_surfaced_at
+    preview_on = digest.digest_preview(
+        {"digest_include_quote_resurface": "1", "digest_minimum_score": "0"}
+    )
+    assert preview_on["include_quote_resurface"] is True
+    assert preview_on["resurfaced_quote"] is not None
+    assert preview_on["resurfaced_quote"]["id"] == q1_id
+    assert row("SELECT last_surfaced_at FROM book_quotes WHERE id=?", (q1_id,))[
+        "last_surfaced_at"
+    ] is None
+
+    # Plain-text email formatting includes "From your saved quotes" section
+    sample_items = [{"id": 1, "title": "The Spear Cuts Through Water", "author": "Simon Jimenez", "score": 92}]
+    text_body = digest._lines(
+        sample_items,
+        {"app_url": "https://bookward.example"},
+        "2026-W50",
+        resurfaced_quote=preview_on["resurfaced_quote"],
+    )
+    assert "From your saved quotes" in text_body
+    assert "You cannot buy the revolution." in text_body
+    assert "The Dispossessed — Ursula K. Le Guin (p. 19)" in text_body
+    assert "Note: Opening mood" in text_body
+
+    # Discord payload caps length at 1,990 chars and disables mentions even for long quotes with mentions
+    long_quote = {
+        "id": q1_id,
+        "read_id": read_id,
+        "quote_text": "@everyone <@123456> " + ("word " * 600),
+        "book_title": "The Dispossessed",
+        "book_author": "Ursula K. Le Guin",
+        "location_type": "page",
+        "location_value": "19",
+        "note": "",
+    }
+    discord_payload = digest._discord_payload(
+        sample_items,
+        {"app_url": "https://bookward.example"},
+        "2026-W50",
+        resurfaced_quote=long_quote,
+    )
+    assert len(discord_payload["content"]) <= 1990
+    assert discord_payload["allowed_mentions"] == {"parse": []}
+    assert "From your saved quotes" in discord_payload["content"]
+
+    # Webhook JSON payload includes structured resurfaced_quote when provided, omits when None
+    webhook_with_quote = digest._webhook_payload(
+        sample_items,
+        {"app_url": "https://bookward.example", "webhook_format": "json"},
+        "2026-W50",
+        resurfaced_quote=preview_on["resurfaced_quote"],
+    )
+    assert webhook_with_quote["body"]["resurfaced_quote"]["id"] == q1_id
+    assert webhook_with_quote["body"]["resurfaced_quote"]["book_title"] == "The Dispossessed"
+
+    webhook_without_quote = digest._webhook_payload(
+        sample_items,
+        {"app_url": "https://bookward.example", "webhook_format": "json"},
+        "2026-W50",
+        resurfaced_quote=None,
+    )
+    assert "resurfaced_quote" not in webhook_without_quote["body"]
+
+    # Persist toggle via _save_digest_settings
+    saved = _save_digest_settings({"include_quote_resurface": True})
+    assert saved["include_quote_resurface"] is True
+
+    # Test channel send NEVER stamps last_surfaced_at
+    sent_emails: list[tuple[str, str]] = []
+    sent_discords: list[dict] = []
+
+    async def fake_discord(_config, payload):
+        sent_discords.append(payload)
+
+    fail_email = {"should_fail": True}
+
+    async def fake_email(_config, subject, body):
+        if fail_email["should_fail"]:
+            raise RuntimeError("smtp temporary failure")
+        sent_emails.append((subject, body))
+
+    monkeypatch.setattr(digest, "_send_discord", fake_discord)
+    monkeypatch.setattr(digest, "_send_email", fake_email)
+
+    values = {
+        "digest_channels": "discord,email",
+        "digest_minimum_score": "0",
+        "digest_include_quote_resurface": "1",
+    }
+    test_res = asyncio.run(digest.send_digest(values, test_channel="discord"))
+    assert test_res["status"] == "sent"
+    assert row("SELECT last_surfaced_at FROM book_quotes WHERE id=?", (q1_id,))[
+        "last_surfaced_at"
+    ] is None
+
+    # Partial multi-channel failure does NOT stamp last_surfaced_at
+    partial = asyncio.run(digest.send_digest(values))
+    assert partial["status"] == "failed"
+    assert len(sent_discords) == 2  # 1 test + 1 partial digest
+    assert "From your saved quotes" in sent_discords[-1]["content"]
+    assert row("SELECT last_surfaced_at FROM book_quotes WHERE id=?", (q1_id,))[
+        "last_surfaced_at"
+    ] is None
+
+    # Once the remaining channel succeeds, _mark_period_sent stamps q1 atomically
+    fail_email["should_fail"] = False
+    completed = asyncio.run(digest.send_digest(values))
+    assert completed["status"] == "sent"
+    assert len(sent_emails) == 1
+    assert "From your saved quotes" in sent_emails[0][1]
+    assert row("SELECT last_surfaced_at FROM book_quotes WHERE id=?", (q1_id,))[
+        "last_surfaced_at"
+    ] is not None
+    assert row("SELECT last_surfaced_at FROM book_quotes WHERE id=?", (q2_id,))[
+        "last_surfaced_at"
+    ] is None
+
+    # Next preview rotates to q2
+    next_preview = digest.digest_preview(values)
+    assert next_preview["resurfaced_quote"] is not None
+    assert next_preview["resurfaced_quote"]["id"] == q2_id
+

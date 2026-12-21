@@ -179,6 +179,7 @@ from .database import (
     fetch_book_quotes_map,
     fetch_earliest_read_at_map,
     fetch_read_completions_map,
+    mark_quote_surfaced,
     resolve_earliest_read_at,
     mutate_external_link_templates,
     save_external_link_templates,
@@ -189,6 +190,7 @@ from .database import (
     reading_goals_map,
     rename_personal_tag,
     saved_filter_presets_list,
+    select_resurfaced_quote,
     validate_reading_goal_year,
     summarize_personal_tags,
     serialize_book_quote,
@@ -4349,6 +4351,7 @@ class DigestSettingsIn(BaseModel):
     minimum_score: float = Field(default=80, ge=0, le=100)
     maximum_books: int = Field(default=5, ge=1, le=20)
     only_new: bool = True
+    include_quote_resurface: bool = False
     filter_preset_id: str | None = Field(default=None, max_length=MAX_FILTER_PRESET_ID_LENGTH)
     app_url: str | None = None
     # Optional secrets preserve the existing value when omitted and clear it
@@ -11018,7 +11021,7 @@ def create_reading_history_quote(read_id: int, payload: BookQuoteCreateIn):
         created_row = dict(
             con.execute(
                 "SELECT id, read_id, quote_text, location_type, location_value, "
-                "note, created_at, updated_at "
+                "note, created_at, updated_at, last_surfaced_at "
                 "FROM book_quotes WHERE id=?",
                 (quote_id,),
             ).fetchone()
@@ -11128,7 +11131,7 @@ def update_reading_history_quote(
         updated_row = dict(
             con.execute(
                 "SELECT id, read_id, quote_text, location_type, location_value, "
-                "note, created_at, updated_at "
+                "note, created_at, updated_at, last_surfaced_at "
                 "FROM book_quotes WHERE id=?",
                 (quote_id,),
             ).fetchone()
@@ -11214,7 +11217,7 @@ def search_book_quotes(
         total = int(total_row["total"]) if total_row else 0
         matched_rows = con.execute(
             "SELECT q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
-            "q.note, q.created_at, q.updated_at, "
+            "q.note, q.created_at, q.updated_at, q.last_surfaced_at, "
             "r.title AS book_title, r.author AS book_author "
             "FROM book_quotes q "
             "JOIN reads r ON r.id = q.read_id "
@@ -11226,6 +11229,41 @@ def search_book_quotes(
 
     return {
         "quotes": [serialize_book_quote(dict(row_item)) for row_item in matched_rows],
+        "total": total,
+    }
+
+
+@app.get("/api/quotes/resurface")
+def resurface_book_quote(
+    exclude_id: int | None = None,
+    mark_surfaced: bool = False,
+):
+    """Select the next least-recently-surfaced saved quote in round-robin order."""
+    if exclude_id is not None and exclude_id <= 0:
+        raise HTTPException(400, "exclude_id must be a positive integer.")
+
+    if mark_surfaced:
+        with transaction() as con:
+            selected, total = select_resurfaced_quote(con, exclude_id=exclude_id)
+            if selected is not None:
+                mark_quote_surfaced(con, int(selected["id"]))
+                refreshed = con.execute(
+                    "SELECT q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
+                    "q.note, q.created_at, q.updated_at, q.last_surfaced_at, "
+                    "r.title AS book_title, r.author AS book_author "
+                    "FROM book_quotes q "
+                    "JOIN reads r ON r.id = q.read_id "
+                    "WHERE q.id = ?",
+                    (int(selected["id"]),),
+                ).fetchone()
+                if refreshed is not None:
+                    selected = serialize_book_quote(dict(refreshed))
+    else:
+        with connect() as con:
+            selected, total = select_resurfaced_quote(con, exclude_id=exclude_id)
+
+    return {
+        "quote": selected,
         "total": total,
     }
 
@@ -21195,6 +21233,9 @@ def _save_digest_settings(updates: dict):
         "digest_minimum_score": str(merged["minimum_score"]),
         "digest_maximum_books": str(merged["maximum_books"]),
         "digest_only_new": "1" if merged["only_new"] else "0",
+        "digest_include_quote_resurface": (
+            "1" if merged.get("include_quote_resurface") else "0"
+        ),
         "digest_filter_preset_id": str(merged.get("filter_preset_id") or "").strip(),
         "digest_app_url": next_app_url,
         "digest_app_url_custom": "1" if app_url_custom else "0",

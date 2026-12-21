@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
+from .book_quotes import format_quote_location
 from .config import settings
 from .database import (
     SAVED_FILTER_PRESETS_SETTING_KEY,
@@ -39,6 +40,7 @@ from .database import (
     is_book_author_muted,
     is_book_genre_muted,
     is_book_series_muted,
+    mark_quote_surfaced,
     matched_content_warnings,
     muted_author_keys,
     muted_genre_keys,
@@ -46,6 +48,7 @@ from .database import (
     row,
     rows,
     saved_filter_presets_list,
+    select_resurfaced_quote,
     transaction,
     upsert_setting,
 )
@@ -171,6 +174,9 @@ def digest_config(values: dict | None = None) -> dict:
         "minimum_score": _float(values.get("digest_minimum_score"), 80, 0, 100),
         "maximum_books": _int(values.get("digest_maximum_books"), 5, 1, 20),
         "only_new": _bool(values.get("digest_only_new"), True),
+        "include_quote_resurface": _bool(
+            values.get("digest_include_quote_resurface"), False
+        ),
         "filter_preset_id": str(values.get("digest_filter_preset_id") or "").strip(),
         "app_url": str(
             values.get("digest_app_url") or settings.public_url or "http://localhost:5173"
@@ -965,10 +971,19 @@ def _candidate_rows(
     return result
 
 
+def _preview_resurfaced_quote(config: dict) -> dict | None:
+    if not config.get("include_quote_resurface"):
+        return None
+    with connect() as con:
+        selected, _ = select_resurfaced_quote(con)
+    return selected
+
+
 def digest_preview(values: dict | None = None) -> dict:
     config = digest_config(values)
     preset, preset_missing = resolve_digest_filter_preset(config, values=values)
     items = _candidate_rows(config, preset=preset)
+    resurfaced_quote = _preview_resurfaced_quote(config)
     return {
         "period": period_key(timezone_name=config["timezone"]),
         "items": items,
@@ -979,6 +994,8 @@ def digest_preview(values: dict | None = None) -> dict:
         "filter_preset_id": config["filter_preset_id"],
         "filter_preset_name": str(preset["name"]) if preset else None,
         "filter_preset_missing": preset_missing,
+        "include_quote_resurface": config["include_quote_resurface"],
+        "resurfaced_quote": resurfaced_quote,
     }
 
 
@@ -1025,6 +1042,37 @@ def _normalized_matched_warnings(item: dict) -> list[str]:
     return [text for value in raw_warnings if (text := str(value).strip())]
 
 
+def _format_resurfaced_quote_lines(
+    resurfaced_quote: Mapping[str, object] | None,
+) -> list[str]:
+    if not isinstance(resurfaced_quote, Mapping):
+        return []
+    quote_text = str(resurfaced_quote.get("quote_text") or "").strip()
+    if not quote_text:
+        return []
+    book_title = str(resurfaced_quote.get("book_title") or "").strip()
+    book_author = str(resurfaced_quote.get("book_author") or "").strip()
+    raw_loc_type = resurfaced_quote.get("location_type")
+    raw_loc_value = resurfaced_quote.get("location_value")
+    location_label = format_quote_location(
+        str(raw_loc_type) if raw_loc_type is not None else None,
+        str(raw_loc_value) if raw_loc_value is not None else None,
+    )
+    note = str(resurfaced_quote.get("note") or "").strip()
+
+    attribution_parts = [part for part in (book_title, book_author) if part]
+    attribution = " — ".join(attribution_parts)
+    if location_label:
+        attribution = f"{attribution} ({location_label})" if attribution else location_label
+
+    quote_lines = ["", "From your saved quotes", f"“{quote_text}”"]
+    if attribution:
+        quote_lines.append(f"— {attribution}")
+    if note:
+        quote_lines.append(f"Note: {note}")
+    return quote_lines
+
+
 def _lines(
     items: list[dict],
     config: dict,
@@ -1032,6 +1080,7 @@ def _lines(
     test: bool = False,
     *,
     preset_name: str | None = None,
+    resurfaced_quote: Mapping[str, object] | None = None,
 ) -> str:
     if test:
         return (
@@ -1055,6 +1104,8 @@ def _lines(
         lines.append(
             f"• {item['title']} — {item['author']} (ranking score {float(item['score']):.0f}){reason}{warning_label}"
         )
+    if resurfaced_quote:
+        lines.extend(_format_resurfaced_quote_lines(resurfaced_quote))
     lines += ["", f"Review and shortlist these books in Bookward: {_link(config, key)}"]
     return "\n".join(lines)
 
@@ -1066,8 +1117,16 @@ def _discord_payload(
     test=False,
     *,
     preset_name: str | None = None,
+    resurfaced_quote: Mapping[str, object] | None = None,
 ) -> dict:
-    content = _lines(items, config, key, test, preset_name=preset_name)
+    content = _lines(
+        items,
+        config,
+        key,
+        test,
+        preset_name=preset_name,
+        resurfaced_quote=resurfaced_quote,
+    )
     # Discord rejects content over 2,000 characters. The selection limit keeps
     # this uncommon, but truncate as a final guard for long titles/reasons.
     return {"username": "Bookward", "content": content[:1990], "allowed_mentions": {"parse": []}}
@@ -1194,6 +1253,7 @@ def _webhook_payload(
     test: bool = False,
     *,
     preset_name: str | None = None,
+    resurfaced_quote: Mapping[str, object] | None = None,
 ) -> dict:
     fmt = str(config.get("webhook_format") or "json").strip().lower()
     if fmt not in WEBHOOK_FORMATS:
@@ -1203,7 +1263,14 @@ def _webhook_payload(
         return {
             "format": "text",
             "title": title,
-            "body": _lines(items, config, key, test, preset_name=preset_name),
+            "body": _lines(
+                items,
+                config,
+                key,
+                test,
+                preset_name=preset_name,
+                resurfaced_quote=resurfaced_quote,
+            ),
         }
     body: dict = {
         "event": "digest.test" if test else "digest.weekly",
@@ -1230,6 +1297,19 @@ def _webhook_payload(
     if not test and preset_name:
         body["filter_preset_id"] = config.get("filter_preset_id") or ""
         body["filter_preset_name"] = preset_name
+    if not test and isinstance(resurfaced_quote, Mapping):
+        quote_text = str(resurfaced_quote.get("quote_text") or "").strip()
+        if quote_text:
+            body["resurfaced_quote"] = {
+                "id": int(resurfaced_quote["id"]),
+                "read_id": int(resurfaced_quote["read_id"]),
+                "quote_text": quote_text,
+                "book_title": str(resurfaced_quote.get("book_title") or ""),
+                "book_author": str(resurfaced_quote.get("book_author") or ""),
+                "location_type": resurfaced_quote.get("location_type"),
+                "location_value": resurfaced_quote.get("location_value"),
+                "note": str(resurfaced_quote.get("note") or ""),
+            }
     if test:
         body["message"] = _lines([], config, key, True)
     return {
@@ -1437,8 +1517,12 @@ def _delivery_result(delivery_id: str, success: bool, error: str | None = None) 
             )
 
 
-def _mark_period_sent(key: str, candidate_ids: list[int]) -> None:
-    """Atomically mark a fully delivered period and its candidates as seen."""
+def _mark_period_sent(
+    key: str,
+    candidate_ids: list[int],
+    resurfaced_quote_id: int | None = None,
+) -> None:
+    """Atomically mark a fully delivered period, its candidates, and any resurfaced quote."""
 
     with transaction() as con:
         for candidate_id in candidate_ids:
@@ -1446,6 +1530,8 @@ def _mark_period_sent(key: str, candidate_ids: list[int]) -> None:
                 "INSERT OR IGNORE INTO digest_items(candidate_id,first_period) VALUES(?,?)",
                 (candidate_id, key),
             )
+        if resurfaced_quote_id is not None and resurfaced_quote_id > 0:
+            mark_quote_surfaced(con, resurfaced_quote_id)
         upsert_setting("digest_last_period", key, connection=con)
 
 
@@ -1597,7 +1683,18 @@ async def send_digest(
             return {"status": "failed", "reason": "retry_limit_reached", "period": key, "items": len(items), "deliveries": []}
         return {"status": "skipped", "reason": "no_channels", "period": key, "items": len(items), "deliveries": []}
     candidate_ids = [int(item["id"]) for item in items]
-    body = _lines(items, config, key, test, preset_name=preset_name)
+    resurfaced_quote = _preview_resurfaced_quote(config) if not test else None
+    resurfaced_quote_id = (
+        int(resurfaced_quote["id"]) if resurfaced_quote is not None else None
+    )
+    body = _lines(
+        items,
+        config,
+        key,
+        test,
+        preset_name=preset_name,
+        resurfaced_quote=resurfaced_quote,
+    )
     if test:
         subject = "Bookward weekly digest test"
     elif preset_name:
@@ -1610,10 +1707,24 @@ async def send_digest(
     pending = []
     for channel in channels:
         if channel == "discord":
-            payload = _discord_payload(items, config, key, test, preset_name=preset_name)
+            payload = _discord_payload(
+                items,
+                config,
+                key,
+                test,
+                preset_name=preset_name,
+                resurfaced_quote=resurfaced_quote,
+            )
             recipient = "Discord webhook"
         elif channel == "webhook":
-            payload = _webhook_payload(items, config, key, test, preset_name=preset_name)
+            payload = _webhook_payload(
+                items,
+                config,
+                key,
+                test,
+                preset_name=preset_name,
+                resurfaced_quote=resurfaced_quote,
+            )
             recipient = "Webhook"
         else:
             payload = {"subject": subject, "body": body}
@@ -1656,7 +1767,7 @@ async def send_digest(
     # received the message. Failed channels remain retryable independently.
     fully_delivered = bool(configured_channels) and set(configured_channels).issubset(successful)
     if not test and fully_delivered:
-        _mark_period_sent(key, candidate_ids)
+        _mark_period_sent(key, candidate_ids, resurfaced_quote_id=resurfaced_quote_id)
     return {
         "status": "sent" if (test and successful) or (not test and fully_delivered) else "failed",
         "period": key,
@@ -1704,7 +1815,15 @@ async def retry_delivery(delivery_id: str, values: dict | None = None) -> dict:
                 ]
             except (TypeError, ValueError, json.JSONDecodeError):
                 candidate_ids = []
-            _mark_period_sent(delivery["period_key"], candidate_ids)
+            retry_quote = _preview_resurfaced_quote(config)
+            retry_quote_id = (
+                int(retry_quote["id"]) if retry_quote is not None else None
+            )
+            _mark_period_sent(
+                delivery["period_key"],
+                candidate_ids,
+                resurfaced_quote_id=retry_quote_id,
+            )
         return {"id": delivery_id, "status": "sent"}
     except RestoreEpochError:
         raise
@@ -1752,6 +1871,7 @@ def safe_digest_settings(values: dict | None = None, connection=None) -> dict:
         "minimum_score": config["minimum_score"],
         "maximum_books": config["maximum_books"],
         "only_new": config["only_new"],
+        "include_quote_resurface": config["include_quote_resurface"],
         "filter_preset_id": config["filter_preset_id"],
         "filter_preset_name": str(preset["name"]) if preset else None,
         "filter_preset_missing": preset_missing,

@@ -216,6 +216,28 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
               });
             }
 
+            if (url.startsWith('/api/quotes/resurface') && method === 'GET') {
+              const parsedUrl = new URL(url, 'http://bookward.test');
+              const excludeIdRaw = parsedUrl.searchParams.get('exclude_id');
+              const excludeId = excludeIdRaw ? Number(excludeIdRaw) : null;
+              const all = items.flatMap((book) =>
+                book.quotes.map((q) => ({
+                  ...q,
+                  book_title: book.title,
+                  book_author: book.author,
+                })),
+              );
+              all.sort((a, b) => a.id - b.id);
+              const candidate =
+                (excludeId ? all.find((q) => q.id !== excludeId) : null) ??
+                all[0] ??
+                null;
+              return jsonResponse({
+                quote: candidate ? structuredClone(candidate) : null,
+                total: all.length,
+              });
+            }
+
             if (url.startsWith('/api/quotes') && method === 'GET') {
               const parsedUrl = new URL(url, 'http://bookward.test');
               const term = (parsedUrl.searchParams.get('q') ?? '').trim().toLowerCase();
@@ -366,12 +388,40 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
     );
     expect(focusAfterEdit).toBe("301");
 
-    // Open cross-library Search quotes panel and search by author
+    // Open cross-library Search quotes panel and verify Rediscover a quote card + rotation
     await session.evaluate(
       `document.querySelector("[data-reading-history-quotes-search-toggle]").click()`,
     );
     await waitForExpr(`Boolean(document.querySelector("[data-quotes-search-panel]"))`);
     await waitForExpr(`document.querySelectorAll("[data-quote-search-result]").length === 2`);
+    await waitForExpr(`Boolean(document.querySelector('[data-rediscover-quote-card="201"]'))`);
+
+    const initialCard = await session.evaluate<{
+      text: string | undefined;
+      nextDisabled: boolean | undefined;
+    }>(`(() => ({
+      text: document.querySelector('[data-rediscover-quote-card="201"]')?.textContent?.trim(),
+      nextDisabled: document.querySelector('[data-rediscover-quote-next]')?.hasAttribute('disabled'),
+    }))()`);
+    expect(initialCard.text).toContain("Rediscover a quote");
+    expect(initialCard.text).toContain("The Beauty of the House is immeasurable");
+    expect(initialCard.text).toContain("Piranesi");
+    expect(initialCard.text).toContain("p. 19");
+    expect(initialCard.nextDisabled).toBe(false);
+
+    // Click "Show another" -> calls /api/quotes/resurface with exclude_id=201 and rotates to quote 301
+    await session.evaluate(
+      `document.querySelector('[data-rediscover-quote-next]').click()`,
+    );
+    await waitForExpr(`Boolean(document.querySelector('[data-rediscover-quote-card="301"]'))`);
+    const resurfaceRequests = await session.evaluate<string[]>(
+      `(window.__quotesRequests || []).filter((r) => r.url.startsWith('/api/quotes/resurface')).map((r) => r.url)`,
+    );
+    expect(
+      resurfaceRequests.some(
+        (u) => u.includes("exclude_id=201") && u.includes("mark_surfaced=true"),
+      ),
+    ).toBe(true);
 
     // Search for "Le Guin" -> matches quote 301 only
     await session.evaluate(`(() => {
@@ -383,11 +433,14 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
       `document.querySelectorAll("[data-quote-search-result]").length === 1 && Boolean(document.querySelector('[data-quote-search-result="301"]'))`,
     );
 
-    // Delete quote 301 from book 2 -> count returns to 0 and focus restores cleanly
+    // Delete quote 301 from book 2 -> count returns to 0, focus restores cleanly, and single-quote disables "Show another"
     await session.evaluate(
       `document.querySelector('[data-delete-book-quote="301"]').click()`,
     );
     await waitForExpr(`!document.querySelector('[data-book-quote-entry="301"]')`);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-rediscover-quote-card="201"]')) && Boolean(document.querySelector('[data-rediscover-quote-next]')?.hasAttribute('disabled'))`,
+    );
     const afterDelete = await session.evaluate<{
       activeAttr: string | null | undefined;
       toggleText: string | undefined;

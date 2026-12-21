@@ -79,6 +79,18 @@ describe("digest settings dirty guard and action controls", () => {
     expect(canRunDigestNow(saved, draft)).toBe(false);
   });
 
+  it("tracks includeQuoteResurface toggle in hasUnsavedDigestChanges", () => {
+    const saved = baseSaved();
+    const draft = { ...draftFromSaved(saved), includeQuoteResurface: false };
+    expect(hasUnsavedDigestChanges(saved, draft)).toBe(false);
+
+    draft.includeQuoteResurface = true;
+    expect(hasUnsavedDigestChanges(saved, draft)).toBe(true);
+
+    const savedEnabled = { ...saved, include_quote_resurface: true };
+    expect(hasUnsavedDigestChanges(savedEnabled, draft)).toBe(false);
+  });
+
   it("enables channel test and manual run once channel is saved even when schedule stays off", () => {
     const saved: SavedDigestSettings = {
       ...baseSaved(),

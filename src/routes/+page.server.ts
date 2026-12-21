@@ -300,6 +300,7 @@ type DigestSettings = {
   minimum_score: number;
   maximum_books: number;
   only_new: boolean;
+  include_quote_resurface?: boolean;
   filter_preset_id?: string;
   filter_preset_name?: string | null;
   filter_preset_missing?: boolean;
@@ -701,6 +702,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         minimum_score: 70,
         maximum_books: 5,
         only_new: true,
+        include_quote_resurface: false,
         app_url: url.origin,
         discord_webhook_set: false,
         email_to: "",
@@ -6216,6 +6218,7 @@ export const actions: Actions = {
       minimum_score: minimumScore.data,
       maximum_books: maximumBooks.data,
       only_new: data.get("onlyNew") === "on",
+      include_quote_resurface: data.get("includeQuoteResurface") === "on",
       filter_preset_id: filterPresetId.data,
       app_url: appUrl.data,
       email_to: emailTo,

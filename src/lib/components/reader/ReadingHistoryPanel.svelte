@@ -699,6 +699,13 @@
   let quotesSearchRequestSeq = 0;
   let quotesSearchAbortController: AbortController | null = null;
 
+  let resurfacedQuote = $state<BookQuoteSearchResult | null>(null);
+  let resurfacedQuoteTotal = $state(0);
+  let resurfacedQuoteState = $state<"idle" | "loading" | "ready" | "error">("idle");
+  let resurfacedQuoteError = $state("");
+  let resurfacedQuoteRequestSeq = 0;
+  let resurfacedQuoteAbortController: AbortController | null = null;
+
   function getItemQuotes(item: ReadingHistoryItem): BookQuote[] {
     return Array.isArray(item.quotes) ? item.quotes : [];
   }
@@ -949,6 +956,7 @@
         await closeNewQuoteForm(item.id, true);
         if (quotesSearchOpen) {
           void runQuotesSearch(quotesSearchQuery);
+          void loadResurfacedQuote({ markSurfaced: false });
         }
       }
       announceActionSuccess(`Saved quote for ${item.title}.`);
@@ -1064,6 +1072,7 @@
         await closeEditQuoteForm(item.id, draft.id);
         if (quotesSearchOpen) {
           void runQuotesSearch(quotesSearchQuery);
+          void loadResurfacedQuote({ markSurfaced: false });
         }
       }
       announceActionSuccess(`Updated quote for ${item.title}.`);
@@ -1146,6 +1155,7 @@
         }
         if (quotesSearchOpen) {
           void runQuotesSearch(quotesSearchQuery);
+          void loadResurfacedQuote({ markSurfaced: false });
         }
       }
       announceActionSuccess(`Removed quote from ${item.title}.`);
@@ -1222,11 +1232,78 @@
     }
   }
 
+  async function loadResurfacedQuote(options?: {
+    excludeId?: number | null;
+    markSurfaced?: boolean;
+  }) {
+    const seq = ++resurfacedQuoteRequestSeq;
+    resurfacedQuoteAbortController?.abort();
+    const controller = new AbortController();
+    resurfacedQuoteAbortController = controller;
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      seq !== resurfacedQuoteRequestSeq ||
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    resurfacedQuoteState = "loading";
+    resurfacedQuoteError = "";
+
+    const params = new URLSearchParams();
+    if (options?.excludeId && options.excludeId > 0) {
+      params.set("exclude_id", String(options.excludeId));
+    }
+    if (options?.markSurfaced) {
+      params.set("mark_surfaced", "true");
+    }
+    const qs = params.toString();
+    const url = qs ? `/api/quotes/resurface?${qs}` : "/api/quotes/resurface";
+
+    try {
+      const response = await fetch(url, {
+        headers: { ...profileHeaders },
+        signal: controller.signal,
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        quote?: BookQuoteSearchResult | null;
+        total?: number;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Could not load a saved quote."),
+        );
+      }
+      if (isStale()) return;
+      resurfacedQuote =
+        payload.quote && typeof payload.quote === "object" ? payload.quote : null;
+      resurfacedQuoteTotal =
+        typeof payload.total === "number"
+          ? payload.total
+          : resurfacedQuote
+            ? 1
+            : 0;
+      resurfacedQuoteState = "ready";
+    } catch (error) {
+      if (controller.signal.aborted || isStale()) return;
+      resurfacedQuoteError = clientFetchErrorMessage(
+        error,
+        "Could not load a saved quote.",
+      );
+      resurfacedQuoteState = "error";
+    }
+  }
+
   async function toggleQuotesSearchPanel() {
     quotesSearchOpen = !quotesSearchOpen;
     if (quotesSearchOpen) {
       if (quotesSearchState === "idle") {
         void runQuotesSearch(quotesSearchQuery);
+      }
+      if (resurfacedQuoteState === "idle") {
+        void loadResurfacedQuote({ markSurfaced: false });
       }
       await tick();
       if (typeof document !== "undefined") {
@@ -1234,6 +1311,7 @@
       }
     } else {
       quotesSearchAbortController?.abort();
+      resurfacedQuoteAbortController?.abort();
       await tick();
       if (typeof document !== "undefined") {
         (
@@ -4267,6 +4345,12 @@
       quotesSearchResults = [];
       quotesSearchTotal = 0;
       quotesSearchError = "";
+      resurfacedQuoteAbortController?.abort();
+      resurfacedQuoteAbortController = null;
+      resurfacedQuote = null;
+      resurfacedQuoteTotal = 0;
+      resurfacedQuoteState = "idle";
+      resurfacedQuoteError = "";
       pendingReadLoanIds = new Set();
       readLoanErrors = {};
       expandedReadingDetails = [];
@@ -5299,6 +5383,85 @@
         aria-label="Search saved quotes across your library"
         class="card mb-5 min-w-0 preset-tonal-surface p-4"
       >
+        {#if resurfacedQuote && resurfacedQuoteTotal > 0}
+          {@const rediscoverLocBadge = formatQuoteLocationBadge(
+            resurfacedQuote.location_type,
+            resurfacedQuote.location_value,
+          )}
+          <article
+            data-rediscover-quote-card={resurfacedQuote.id}
+            aria-labelledby="rediscover-quote-heading"
+            class="mb-4 rounded-xl border border-primary-500/30 bg-surface-50-950/80 p-3.5"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3
+                id="rediscover-quote-heading"
+                class="text-xs font-semibold uppercase tracking-wide text-primary-700-300"
+              >
+                Rediscover a quote
+              </h3>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  data-rediscover-quote-open={resurfacedQuote.read_id}
+                  class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                  onclick={() => {
+                    if (resurfacedQuote) {
+                      void jumpToQuoteBook(resurfacedQuote.read_id);
+                    }
+                  }}
+                >
+                  Open in book
+                </button>
+                <button
+                  type="button"
+                  data-rediscover-quote-next
+                  disabled={resurfacedQuoteTotal <= 1 || resurfacedQuoteState === "loading"}
+                  aria-busy={resurfacedQuoteState === "loading"}
+                  class="btn btn-xs btn-reflow min-h-8 preset-tonal-primary"
+                  onclick={() => {
+                    if (resurfacedQuote && resurfacedQuoteTotal > 1) {
+                      void loadResurfacedQuote({
+                        excludeId: resurfacedQuote.id,
+                        markSurfaced: true,
+                      });
+                    }
+                  }}
+                >
+                  <RefreshCw
+                    size={12}
+                    aria-hidden="true"
+                    class={resurfacedQuoteState === "loading" ? "animate-spin" : ""}
+                  />
+                  Show another
+                </button>
+              </div>
+            </div>
+            <blockquote class="text-reflow mt-2 border-l-2 border-primary-500/60 pl-2.5 text-sm leading-5 text-surface-950-50">
+              “{resurfacedQuote.quote_text}”
+            </blockquote>
+            {#if resurfacedQuote.note}
+              <p class="text-reflow mt-1.5 text-xs leading-4 text-surface-700-300">
+                {resurfacedQuote.note}
+              </p>
+            {/if}
+            <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400">
+              <span class="font-semibold text-surface-900-100">{resurfacedQuote.book_title}</span>
+              {#if resurfacedQuote.book_author}
+                <span aria-hidden="true">·</span>
+                <span>{resurfacedQuote.book_author}</span>
+              {/if}
+              {#if rediscoverLocBadge}
+                <span class="badge badge-sm rounded-full preset-tonal-secondary tabular-nums">
+                  {rediscoverLocBadge}
+                </span>
+              {/if}
+            </div>
+            {#if resurfacedQuoteState === "error" && resurfacedQuoteError}
+              <InlineAlert size="sm" message={resurfacedQuoteError} class="mt-2" />
+            {/if}
+          </article>
+        {/if}
         <form
           class="flex flex-wrap items-center gap-2"
           onsubmit={(event) => {
