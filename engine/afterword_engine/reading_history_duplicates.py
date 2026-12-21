@@ -30,6 +30,7 @@ from .identity import (
     book_canonical_author_key,
     book_catalog_title_identity_key,
     book_row_exact_and_prefix_match_keys,
+    read_metadata_identity_hash,
 )
 from .ingestion import read_identity_rows_with_current_verified_work_ids
 from .personal_tags import normalize_personal_tags, parse_stored_personal_tags
@@ -1336,6 +1337,15 @@ def merge_reading_history_entries(
                 or ol_updated
                 or existing_meta_now is None
             ):
+                updated_keeper_row = con.execute(
+                    "SELECT * FROM reads WHERE id=?",
+                    (keeper_id,),
+                ).fetchone()
+                recomputed_identity_hash = (
+                    read_metadata_identity_hash(dict(updated_keeper_row))
+                    if updated_keeper_row is not None
+                    else target_meta["identity_hash"]
+                )
                 con.execute(
                     "INSERT OR REPLACE INTO read_metadata "
                     "(read_id, verified_work_id, identity_provider, identity_provider_id, "
@@ -1349,7 +1359,7 @@ def merge_reading_history_entries(
                         target_meta["identity_provider_id"],
                         target_meta["identity_evidence"],
                         target_meta["metadata_provenance"],
-                        target_meta["identity_hash"],
+                        recomputed_identity_hash,
                         target_meta["description"],
                         target_meta["description_kind"],
                         target_meta["genres"],
