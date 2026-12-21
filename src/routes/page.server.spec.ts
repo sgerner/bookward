@@ -13334,4 +13334,186 @@ describe("page actions", () => {
       { key: "bob jones", name: "Bob Jones" },
     ]);
   });
+
+  it("gives configureLlmRerank and testLlmRerank a 60-second proxy budget and forwards request.signal", async () => {
+    vi.useFakeTimers();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const fetchMock = vi
+        .fn()
+        .mockImplementationOnce(
+          (_url: string, init?: RequestInit) =>
+            new Promise<Response>((resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+                once: true,
+              });
+              setTimeout(() => {
+                resolve(
+                  new Response(
+                    JSON.stringify({
+                      saved: true,
+                      checked: true,
+                      llm_rerank: {
+                        enabled: true,
+                        mode: "openai-compatible",
+                        provider: "openai-compatible",
+                        api_url: "http://llamacpp:8080/v1",
+                        model: "llama3.2",
+                        api_key_set: false,
+                        last_status: "succeeded",
+                      },
+                    }),
+                    {
+                      status: 200,
+                      headers: { "content-type": "application/json" },
+                    },
+                  ),
+                );
+              }, 35_000);
+            }),
+        )
+        .mockImplementationOnce(
+          (_url: string, init?: RequestInit) =>
+            new Promise<Response>((resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+                once: true,
+              });
+              setTimeout(() => {
+                resolve(
+                  new Response(
+                    JSON.stringify({
+                      ok: true,
+                      model: "llama3.2",
+                    }),
+                    {
+                      status: 200,
+                      headers: { "content-type": "application/json" },
+                    },
+                  ),
+                );
+              }, 35_000);
+            }),
+        )
+        .mockImplementationOnce(
+          (_url: string, init?: RequestInit) =>
+            new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+                once: true,
+              });
+            }),
+        )
+        .mockImplementationOnce(
+          (_url: string, init?: RequestInit) =>
+            new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+                once: true,
+              });
+            }),
+        );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const configureForm = new FormData();
+      configureForm.set("enabled", "on");
+      configureForm.set("mode", "openai-compatible");
+      configureForm.set("apiUrl", "http://llamacpp:8080/v1");
+      configureForm.set("model", "llama3.2");
+
+      const pendingConfigure = actions.configureLlmRerank!({
+        request: new Request("http://afterword.test/?/configureLlmRerank", {
+          method: "POST",
+          body: configureForm,
+        }),
+      } as never);
+      await vi.advanceTimersByTimeAsync(35_000);
+      const configureResult = (await pendingConfigure) as { message: string };
+      expect(configureResult.message).toBe("LLM reranker settings saved and verified.");
+      expect(timeoutSpy).toHaveBeenNthCalledWith(1, 60_000);
+
+      const testForm = new FormData();
+      testForm.set("mode", "openai-compatible");
+      testForm.set("apiUrl", "http://llamacpp:8080/v1");
+      testForm.set("model", "llama3.2");
+
+      const pendingTest = actions.testLlmRerank!({
+        request: new Request("http://afterword.test/?/testLlmRerank", {
+          method: "POST",
+          body: testForm,
+        }),
+      } as never);
+      await vi.advanceTimersByTimeAsync(35_000);
+      const testResult = (await pendingTest) as { message: string };
+      expect(testResult.message).toBe("LLM connection verified (llama3.2).");
+      expect(timeoutSpy).toHaveBeenNthCalledWith(2, 60_000);
+
+      // Forwarded request.signal aborts outbound fetch immediately without marking the engine unavailable.
+      const { currentEngineVerification, withRequestContext } = await import(
+        "#lib/server/request-context.js"
+      );
+
+      await withRequestContext({}, async () => {
+        const configureAbort = new AbortController();
+        const configureAbortForm = new FormData();
+        configureAbortForm.set("enabled", "on");
+        configureAbortForm.set("mode", "openai-compatible");
+        configureAbortForm.set("apiUrl", "http://llamacpp:8080/v1");
+        configureAbortForm.set("model", "llama3.2");
+        const configureAbortRequest = new Request(
+          "http://afterword.test/?/configureLlmRerank",
+          {
+            method: "POST",
+            body: configureAbortForm,
+            signal: configureAbort.signal,
+          },
+        );
+        const pendingAbortedConfigure = actions.configureLlmRerank!({
+          request: configureAbortRequest,
+        } as never);
+        await vi.advanceTimersByTimeAsync(1_000);
+        configureAbort.abort(new DOMException("Client disconnected", "AbortError"));
+        const abortedConfigure = (await pendingAbortedConfigure) as {
+          status: number;
+          data: { message: string };
+        };
+        expect(currentEngineVerification()).not.toBe("unavailable");
+        expect(abortedConfigure.data.message).not.toBe(
+          "Bookward's recommendation engine is unavailable.",
+        );
+        expect(
+          (fetchMock.mock.calls[2]?.[1] as RequestInit | undefined)?.signal?.aborted,
+        ).toBe(true);
+      });
+
+      await withRequestContext({}, async () => {
+        const testAbort = new AbortController();
+        const testAbortForm = new FormData();
+        testAbortForm.set("mode", "openai-compatible");
+        testAbortForm.set("apiUrl", "http://llamacpp:8080/v1");
+        testAbortForm.set("model", "llama3.2");
+        const testAbortRequest = new Request("http://afterword.test/?/testLlmRerank", {
+          method: "POST",
+          body: testAbortForm,
+          signal: testAbort.signal,
+        });
+        const pendingAbortedTest = actions.testLlmRerank!({
+          request: testAbortRequest,
+        } as never);
+        await vi.advanceTimersByTimeAsync(1_000);
+        testAbort.abort(new DOMException("Client disconnected", "AbortError"));
+        const abortedTest = (await pendingAbortedTest) as {
+          status: number;
+          data: { message: string };
+        };
+        expect(currentEngineVerification()).not.toBe("unavailable");
+        expect(abortedTest.data.message).not.toBe(
+          "Bookward's recommendation engine is unavailable.",
+        );
+        expect(
+          (fetchMock.mock.calls[3]?.[1] as RequestInit | undefined)?.signal?.aborted,
+        ).toBe(true);
+      });
+    } finally {
+      timeoutSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });

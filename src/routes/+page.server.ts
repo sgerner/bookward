@@ -5891,18 +5891,23 @@ export const actions: Actions = {
         saved?: boolean;
         checked?: boolean;
         llm_rerank?: Overview["settings"]["llm_rerank"];
-      }>("/api/settings/llm-rerank", {
-        method: "PUT",
-        body: JSON.stringify({
-          enabled,
-          ...(rawMode !== null ? { mode: parsedMode ?? "" } : {}),
-          provider,
-          api_url: apiUrl,
-          model,
-          api_key: apiKey || null,
-          clear_api_key: clearApiKey,
-        }),
-      });
+      }>(
+        "/api/settings/llm-rerank",
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled,
+            ...(rawMode !== null ? { mode: parsedMode ?? "" } : {}),
+            provider,
+            api_url: apiUrl,
+            model,
+            api_key: apiKey || null,
+            clear_api_key: clearApiKey,
+          }),
+          ...(request.signal ? { signal: request.signal } : {}),
+        },
+        60_000,
+      );
       const fallbackProvider =
         provider ||
         (parsedMode === "ollama" || parsedMode === "openai-compatible"
@@ -5957,17 +5962,22 @@ export const actions: Actions = {
         ok: boolean;
         model?: string;
         llm_rerank?: Overview["settings"]["llm_rerank"];
-      }>("/api/settings/llm-rerank/test", {
-        method: "POST",
-        body: JSON.stringify({
-          ...(rawMode !== null ? { mode: parsedMode ?? "" } : {}),
-          provider,
-          api_url: apiUrl,
-          model,
-          api_key: apiKey || null,
-          clear_api_key: clearApiKey,
-        }),
-      });
+      }>(
+        "/api/settings/llm-rerank/test",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            ...(rawMode !== null ? { mode: parsedMode ?? "" } : {}),
+            provider,
+            api_url: apiUrl,
+            model,
+            api_key: apiKey || null,
+            clear_api_key: clearApiKey,
+          }),
+          ...(request.signal ? { signal: request.signal } : {}),
+        },
+        60_000,
+      );
       return {
         message: `LLM connection verified (${result.model || model}).`,
         ...(result.llm_rerank
