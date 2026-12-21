@@ -104,9 +104,16 @@ jobs:
       - name: Engine tests
         run: |
           # Keep the event-loop latency probes isolated from competing pytest workers.
-          timing_tests=engine/tests/test_source_parse_worker_offload.py
-          uv run --project engine pytest -q "$timing_tests"
-          uv run --project engine pytest -q -n auto --dist worksteal engine/tests --ignore="$timing_tests"
+          timing_tests=(
+            engine/tests/test_source_parse_worker_offload.py
+            engine/tests/test_quality_worker_offload.py
+          )
+          uv run --project engine pytest -q "${timing_tests[@]}"
+          ignore_args=()
+          for timing_test in "${timing_tests[@]}"; do
+            ignore_args+=(--ignore="$timing_test")
+          done
+          uv run --project engine pytest -q -n auto --dist worksteal engine/tests "${ignore_args[@]}"
 
       - name: Python compilation
         run: uv run --project engine python -m compileall -q engine/afterword_engine engine/scripts engine/tests scripts
