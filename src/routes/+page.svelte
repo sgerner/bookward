@@ -2567,6 +2567,7 @@
     const audioMinutesOverride =
       book.id in bookAudioMinutesOverrides
         ? bookAudioMinutesOverrides[book.id]
+        : undefined;
     const recommendedByOverride =
       book.id in bookRecommendedByOverrides
         ? bookRecommendedByOverrides[book.id]
@@ -2627,6 +2628,7 @@
               : {}),
             ...(audioMinutesOverride !== undefined
               ? { audio_minutes: audioMinutesOverride }
+              : {}),
             ...(recommendedByOverride !== undefined
               ? { recommended_by: recommendedByOverride }
               : {}),
@@ -2673,6 +2675,7 @@
     const audioMinutesOverride =
       book.id in bookAudioMinutesOverrides
         ? bookAudioMinutesOverrides[book.id]
+        : undefined;
     const recommendedByOverride =
       book.id in bookRecommendedByOverrides
         ? bookRecommendedByOverrides[book.id]
@@ -2733,6 +2736,7 @@
               : {}),
             ...(audioMinutesOverride !== undefined
               ? { audio_minutes: audioMinutesOverride }
+              : {}),
             ...(recommendedByOverride !== undefined
               ? { recommended_by: recommendedByOverride }
               : {}),
@@ -4287,6 +4291,8 @@
       bookAudioMinutesOverrides = {
         ...bookAudioMinutesOverrides,
         [book.id]: patch.audio_minutes,
+      };
+    }
     if (patch.recommended_by !== undefined) {
       bookRecommendedByOverrides = {
         ...bookRecommendedByOverrides,
@@ -4388,6 +4394,8 @@
         bookAudioMinutesOverrides = {
           ...bookAudioMinutesOverrides,
           [book.id]: normalizeAudioMinutes(payload.audio_minutes),
+        };
+      }
       if ("recommended_by" in payload) {
         bookRecommendedByOverrides = {
           ...bookRecommendedByOverrides,
