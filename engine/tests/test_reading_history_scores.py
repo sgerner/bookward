@@ -693,6 +693,7 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
         "active_loan",
         "content_warnings",
         "page_count",
+        "audio_minutes",
         "genres",
         "series_label",
         "series_name",
