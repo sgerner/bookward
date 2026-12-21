@@ -126,12 +126,19 @@
 
   const formState = $derived(formStateProp);
 
+  const initialBookCheck = untrack(() =>
+    !formStateProp?.bookSearch && !formStateProp?.bookCheck
+      ? (data.initialBookCheckSearch ?? null)
+      : null,
+  );
+
   let activePanel = $state<SourcesPanel>(
     untrack(() =>
       formStateProp?.opmlImport ||
       formStateProp?.sourceZeroMatchConfirm ||
       formStateProp?.bookSearch ||
       formStateProp?.bookCheck ||
+      initialBookCheck ||
       formStateProp?.pastedSourceImport ||
       (formStateProp?.pastedSourcePreview &&
         formStateProp.pastedSourcePreview.sourceId == null)
@@ -148,7 +155,9 @@
         ? "opml"
         : formStateProp?.sourceZeroMatchConfirm
           ? "url"
-          : formStateProp?.bookSearch || formStateProp?.bookCheck
+          : formStateProp?.bookSearch ||
+              formStateProp?.bookCheck ||
+              initialBookCheck
             ? "check"
             : "paste",
     ),
@@ -156,8 +165,14 @@
   let pasteName = $state("");
   let pasteText = $state("");
   let pasteTextareaEl = $state<HTMLTextAreaElement | null>(null);
-  let bookSearchQuery = $state(untrack(() => formStateProp?.bookSearch?.query ?? ""));
-  let bookSearchValidationError = $state("");
+  let bookSearchQuery = $state(
+    untrack(() => formStateProp?.bookSearch?.query ?? initialBookCheck?.query ?? ""),
+  );
+  let bookSearchValidationError = $state(
+    untrack(() =>
+      formStateProp?.bookSearch ? "" : (initialBookCheck?.error ?? ""),
+    ),
+  );
   let bookSearchResults = $state<CatalogSearchResult[]>(
     untrack(() =>
       formStateProp?.bookSearch?.results
@@ -166,10 +181,16 @@
             formStateProp.bookCheck,
             "",
           )
-        : [],
+        : (initialBookCheck?.results ?? []),
     ),
   );
-  let bookSearchAttempted = $state(untrack(() => Boolean(formStateProp?.bookSearch)));
+  let bookSearchAttempted = $state(
+    untrack(
+      () =>
+        Boolean(formStateProp?.bookSearch) ||
+        Boolean(initialBookCheck?.attempted),
+    ),
+  );
   let activeBookCheck = $state<BookCheckResult | null>(
     untrack(() => formStateProp?.bookCheck ?? null),
   );
@@ -887,6 +908,7 @@
       bookSearchQuery = formState.bookSearch.query;
       bookSearchResults = formState.bookSearch.results;
       bookSearchAttempted = true;
+      bookSearchValidationError = "";
     } else if (formState?.bookCheck) {
       activePanel = "import";
       importMode = "check";

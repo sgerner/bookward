@@ -7,6 +7,7 @@
   import {
     ArrowRight,
     Bell,
+    Bookmark,
     BookOpen,
     Check,
     Clock,
@@ -57,6 +58,10 @@
     fallbackBackupStatus,
     type BackupStatus,
   } from "#lib/backup-status.js";
+  import {
+    buildCheckBookBookmarklet,
+    normalizeBookmarkletOrigin,
+  } from "#lib/bookmarklet.js";
   import {
     createCatalogQualityPoller,
     EMPTY_CATALOG_QUALITY,
@@ -2360,6 +2365,20 @@
     feedTokenCopyStatus = result.error
       ? result
       : { error: false, message: `${label} copied to clipboard.` };
+  }
+
+  let bookmarkletCopyStatus = $state<ApiTokenCopyStatus | null>(null);
+  const bookmarkletOrigin = $derived(normalizeBookmarkletOrigin(page.url.origin));
+  const bookmarkletHref = $derived(buildCheckBookBookmarklet(page.url.origin));
+
+  async function copyBookmarkletUrl() {
+    if (!bookmarkletHref) return;
+    bookmarkletCopyStatus = null;
+    await tick();
+    const result = await copyApiTokenText(bookmarkletHref, navigator.clipboard);
+    bookmarkletCopyStatus = result.error
+      ? result
+      : { error: false, message: "Bookmarklet URL copied to clipboard." };
   }
 
   const backupDisplayTime = new Intl.DateTimeFormat("en", {
@@ -5033,6 +5052,75 @@
           {/each}
         </ul>
       </div>
+    {/if}
+  </section>
+  <section
+    id="settings-bookmarklet"
+    aria-labelledby="settings-bookmarklet-heading"
+    in:fly={{
+      y: 12,
+      duration: motionDuration(300),
+      delay: motionDelay(4),
+    }}
+    class="card preset-tonal-surface p-5 sm:p-6"
+  >
+    <div class="mb-5 flex items-start gap-3">
+      <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"
+        ><Bookmark size={19} /></span
+      >
+      <div class="min-w-0 flex-1">
+        <h2 id="settings-bookmarklet-heading" class="text-reflow text-lg font-semibold text-surface-950-50">Quick-check bookmarklet</h2>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">
+          Check any book from a bookstore, publisher page, or blog in one click—no browser extension needed. Drag the button below to your bookmarks bar, or copy the bookmarklet URL to add it manually.
+        </p>
+      </div>
+    </div>
+
+    {#if bookmarkletHref && bookmarkletOrigin}
+      <div class="flex flex-wrap items-center gap-3">
+        <a
+          href={bookmarkletHref}
+          draggable="true"
+          class="btn btn-reflow min-h-11 preset-filled-primary-500"
+          aria-describedby="settings-bookmarklet-hint"
+          onclick={(event) => {
+            event.preventDefault();
+            bookmarkletCopyStatus = {
+              error: false,
+              message:
+                "Drag Check in Bookward to your bookmarks bar, or copy the bookmarklet URL to save it as a bookmark.",
+            };
+          }}
+        >
+          <Bookmark size={16} aria-hidden="true" />
+          Check in Bookward
+        </a>
+        <button
+          class="btn btn-reflow min-h-11 preset-tonal-surface"
+          type="button"
+          onclick={() => void copyBookmarkletUrl()}
+        >
+          <Copy size={16} aria-hidden="true" />
+          Copy bookmarklet URL
+        </button>
+      </div>
+      <p id="settings-bookmarklet-hint" class="mt-3 text-xs leading-5 text-surface-700-300">
+        When clicked on another site, it sends your highlighted text, the page's ISBN, or the page title to <code class="code-reflow wrap-anywhere">{bookmarkletOrigin}/?view=sources</code> and opens Check a book in a new tab.
+      </p>
+    {:else}
+      <p class="text-sm text-surface-700-300">
+        Open Bookward over <code class="code-reflow">http://</code> or <code class="code-reflow">https://</code> to generate a bookmarklet for this instance.
+      </p>
+    {/if}
+
+    <StatusRegion
+      message={bookmarkletCopyStatus && !bookmarkletCopyStatus.error ? bookmarkletCopyStatus.message : ""}
+      immediate
+      paused={activeView !== "settings"}
+      class={bookmarkletCopyStatus && !bookmarkletCopyStatus.error ? "mt-3 text-xs text-surface-700-300" : "sr-only"}
+    />
+    {#if bookmarkletCopyStatus?.error}
+      <InlineAlert message={bookmarkletCopyStatus.message} size="sm" class="mt-3" />
     {/if}
   </section>
   <section

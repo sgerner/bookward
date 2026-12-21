@@ -1,8 +1,13 @@
-import { readView } from "#lib/page-state.js";
+import { readBookCheckQuery, readView } from "#lib/page-state.js";
 import type { PageLoad } from "./$types";
 
 export const load: PageLoad = async ({ url, data }) => {
-  const view = readView(url.searchParams.get("view"));
+  const explicitView = url.searchParams.get("view")?.trim() || null;
+  const view = explicitView
+    ? readView(explicitView)
+    : readBookCheckQuery(url.searchParams)
+      ? "sources"
+      : readView(null);
   if (Boolean(data.restoreFenced) || view === "settings") {
     const mod = await import("#lib/components/reader/SettingsView.svelte");
     return {
