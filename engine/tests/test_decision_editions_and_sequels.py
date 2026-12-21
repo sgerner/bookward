@@ -1204,6 +1204,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
     from afterword_engine.database import (
         AUDIO_MINUTES_MIGRATION_VERSION,
         BOOK_QUOTES_MIGRATION_VERSION,
+        BOOK_QUOTES_RESURFACE_MIGRATION_VERSION,
         BOOK_LOANS_MIGRATION_VERSION,
         CANDIDATES_NOTE_MIGRATION_VERSION,
         CONTENT_WARNINGS_MIGRATION_VERSION,
@@ -1258,6 +1259,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         < AUDIO_MINUTES_MIGRATION_VERSION
         < RECOMMENDED_BY_MIGRATION_VERSION
         < MOOD_PACE_MIGRATION_VERSION
+        < BOOK_QUOTES_RESURFACE_MIGRATION_VERSION
         == MIGRATIONS[-1][0]
         == len(MIGRATIONS)
     )

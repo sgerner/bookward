@@ -41,6 +41,10 @@
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import SwitchControl from "#lib/components/SwitchControl.svelte";
   import {
+    formatQuoteLocationBadge,
+  } from "#lib/reading-history-quotes.js";
+  import type { BookQuoteLocationType } from "./types.js";
+  import {
     copyApiTokenText,
     type ApiTokenCopyStatus,
   } from "#lib/api-token-clipboard.js";
@@ -1800,6 +1804,7 @@
 
   let digestEnabledOverride = $state<boolean | null>(null);
   let digestOnlyNewOverride = $state<boolean | null>(null);
+  let digestIncludeQuoteResurfaceOverride = $state<boolean | null>(null);
   let digestDiscordOverride = $state<boolean | null>(null);
   let digestEmailOverride = $state<boolean | null>(null);
   let digestDayOverride = $state<number | null>(null);
@@ -1836,6 +1841,16 @@
     score: number;
     source_name?: string | null;
   };
+  type DigestPreviewResurfacedQuote = {
+    id: number;
+    read_id: number;
+    quote_text: string;
+    book_title: string;
+    book_author: string;
+    location_type: BookQuoteLocationType | null;
+    location_value: string | null;
+    note: string;
+  };
   type DigestPreviewData = {
     period: string;
     items: DigestPreviewBook[];
@@ -1845,6 +1860,8 @@
     filter_preset_id: string;
     filter_preset_name: string | null;
     filter_preset_missing: boolean;
+    include_quote_resurface: boolean;
+    resurfaced_quote: DigestPreviewResurfacedQuote | null;
   };
   let digestDiscordExpanded = $state(false);
   let digestEmailExpanded = $state(false);
@@ -1994,6 +2011,10 @@
   const digestOnlyNew = $derived(
     digestOnlyNewOverride ?? digestSettings.only_new,
   );
+  const digestIncludeQuoteResurface = $derived(
+    digestIncludeQuoteResurfaceOverride ??
+      Boolean(digestSettings.include_quote_resurface),
+  );
   const digestDiscord = $derived(
     digestDiscordOverride ?? digestSettings.channels.includes("discord"),
   );
@@ -2044,6 +2065,7 @@
     minimumScore: digestMinimumScore,
     maximumBooks: digestMaximumBooks,
     onlyNew: digestOnlyNew,
+    includeQuoteResurface: digestIncludeQuoteResurface,
     filterPresetId: digestFilterPresetId,
     appUrl: digestAppUrl,
     discordWebhook: digestDiscordWebhook,
@@ -2149,6 +2171,32 @@
             ? body.filter_preset_name.trim()
             : null,
         filter_preset_missing: Boolean(body?.filter_preset_missing),
+        include_quote_resurface: Boolean(body?.include_quote_resurface),
+        resurfaced_quote:
+          body?.resurfaced_quote &&
+          typeof body.resurfaced_quote === "object" &&
+          typeof body.resurfaced_quote.quote_text === "string" &&
+          body.resurfaced_quote.quote_text.trim()
+            ? {
+                id: Number(body.resurfaced_quote.id ?? 0),
+                read_id: Number(body.resurfaced_quote.read_id ?? 0),
+                quote_text: body.resurfaced_quote.quote_text.trim(),
+                book_title: String(body.resurfaced_quote.book_title ?? ""),
+                book_author: String(body.resurfaced_quote.book_author ?? ""),
+                location_type:
+                  body.resurfaced_quote.location_type === "page" ||
+                  body.resurfaced_quote.location_type === "chapter" ||
+                  body.resurfaced_quote.location_type === "percent"
+                    ? body.resurfaced_quote.location_type
+                    : null,
+                location_value:
+                  typeof body.resurfaced_quote.location_value === "string" &&
+                  body.resurfaced_quote.location_value.trim()
+                    ? body.resurfaced_quote.location_value.trim()
+                    : null,
+                note: String(body.resurfaced_quote.note ?? ""),
+              }
+            : null,
       };
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -2257,6 +2305,7 @@
     const previousOverrides = {
       enabled: digestEnabledOverride,
       onlyNew: digestOnlyNewOverride,
+      includeQuoteResurface: digestIncludeQuoteResurfaceOverride,
       discord: digestDiscordOverride,
       email: digestEmailOverride,
       webhook: digestWebhookOverride,
@@ -2276,6 +2325,8 @@
     };
     const nextEnabled = formData.get("enabled") === "on";
     const nextOnlyNew = formData.get("onlyNew") === "on";
+    const nextIncludeQuoteResurface =
+      formData.get("includeQuoteResurface") === "on";
     const nextFilterPresetId = String(formData.get("filterPresetId") ?? "").trim();
     const channels = formData.getAll("channels");
     const nextDiscord = channels.includes("discord");
@@ -2283,6 +2334,7 @@
     const nextWebhook = channels.includes("webhook");
     digestEnabledOverride = nextEnabled;
     digestOnlyNewOverride = nextOnlyNew;
+    digestIncludeQuoteResurfaceOverride = nextIncludeQuoteResurface;
     digestFilterPresetIdOverride = nextFilterPresetId;
     digestDiscordOverride = nextDiscord;
     digestEmailOverride = nextEmail;
@@ -2291,6 +2343,7 @@
       commit: () => {
         digestEnabledOverride = null;
         digestOnlyNewOverride = null;
+        digestIncludeQuoteResurfaceOverride = null;
         digestDiscordOverride = null;
         digestEmailOverride = null;
         digestWebhookOverride = null;
@@ -2324,6 +2377,8 @@
       rollback: () => {
         digestEnabledOverride = previousOverrides.enabled;
         digestOnlyNewOverride = previousOverrides.onlyNew;
+        digestIncludeQuoteResurfaceOverride =
+          previousOverrides.includeQuoteResurface;
         digestDiscordOverride = previousOverrides.discord;
         digestEmailOverride = previousOverrides.email;
         digestWebhookOverride = previousOverrides.webhook;
@@ -5160,6 +5215,23 @@
                 bind:checked={() => digestOnlyNew, (next) => (digestOnlyNewOverride = next)}
               />
             </div>
+            <div class="relative mt-4 flex min-w-0 items-center justify-between gap-4 border-t border-surface-300-700/40 pt-4 text-sm font-medium text-surface-800-200">
+              <div class="min-w-0 flex-1">
+                <label id="digest-include-quote-resurface-label" for="digest-include-quote-resurface" class="block cursor-pointer text-surface-950-50 after:absolute after:inset-0 after:z-10 after:content-['']">Include a saved quote</label>
+                <p id="digest-include-quote-resurface-description" class="mt-1 text-xs font-normal text-surface-700-300">Resurface one passage from your saved reading history quotes in each weekly digest, rotating through your library.</p>
+              </div>
+              <SwitchControl
+                id="digest-include-quote-resurface"
+                name="includeQuoteResurface"
+                ariaLabelledBy="digest-include-quote-resurface-label"
+                ariaDescribedBy="digest-include-quote-resurface-description"
+                class="z-20"
+                bind:checked={
+                  () => digestIncludeQuoteResurface,
+                  (next) => (digestIncludeQuoteResurfaceOverride = next)
+                }
+              />
+            </div>
           </section>
 
           <section aria-labelledby="settings-digest-delivery-heading" class="min-w-0 preset-tonal-surface p-4 sm:p-5">
@@ -5389,6 +5461,47 @@
               No unread recommendations currently clear your saved minimum score.
             {/if}
           </p>
+        {/if}
+        {#if digestPreview.include_quote_resurface}
+          <div
+            data-digest-preview-quote
+            class="border-t border-surface-300-700/40 pt-3"
+          >
+            <p class="text-xs font-medium text-surface-700-300">
+              From your saved quotes
+            </p>
+            {#if digestPreview.resurfaced_quote}
+              {@const previewQuote = digestPreview.resurfaced_quote}
+              {@const previewQuoteLocation = formatQuoteLocationBadge(
+                previewQuote.location_type,
+                previewQuote.location_value,
+              )}
+              <blockquote class="mt-1.5 border-l-2 border-primary-500/60 pl-2.5 text-sm leading-5 text-surface-950-50 break-words">
+                “{previewQuote.quote_text}”
+              </blockquote>
+              <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
+                <span class="font-medium text-surface-900-100">{previewQuote.book_title}</span>
+                {#if previewQuote.book_author}
+                  <span aria-hidden="true">·</span>
+                  <span>{previewQuote.book_author}</span>
+                {/if}
+                {#if previewQuoteLocation}
+                  <span class="badge badge-sm rounded-full preset-tonal-secondary tabular-nums">
+                    {previewQuoteLocation}
+                  </span>
+                {/if}
+              </div>
+              {#if previewQuote.note}
+                <p class="mt-1 text-xs text-surface-600-400 break-words">
+                  {previewQuote.note}
+                </p>
+              {/if}
+            {:else}
+              <p class="mt-1 text-xs text-surface-600-400">
+                No saved quotes yet. Add quotes in Reading History to include one in your weekly digest.
+              </p>
+            {/if}
+          </div>
         {/if}
       </div>
     {/if}
