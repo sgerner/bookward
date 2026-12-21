@@ -343,6 +343,13 @@ export type CatalogSearchResult = {
   candidate_id?: number | null;
 };
 
+export type InitialBookCheckSearch = {
+  query: string;
+  results: CatalogSearchResult[];
+  attempted: boolean;
+  error: string | null;
+};
+
 export type BookCheckResult = {
   candidate_id: number;
   matched_candidate_id?: number | null;
