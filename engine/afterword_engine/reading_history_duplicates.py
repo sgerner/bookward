@@ -16,6 +16,7 @@ from .custom_lists import (
 )
 from .database import (
     MAX_CONTRIBUTOR_CREDIT_LENGTH,
+    normalize_audio_minutes,
     normalize_contributor_credit,
     fetch_read_completions_map,
     private_setting,
@@ -216,7 +217,7 @@ def _load_reads_with_metadata(con: sqlite3.Connection) -> tuple[list[dict[str, A
     has_meta = _table_exists(con, "read_metadata")
     reads_columns = _table_columns(con, "reads")
     optional_credit_cols = [
-        col for col in ("narrator", "translator") if col in reads_columns
+        col for col in ("narrator", "translator", "audio_minutes") if col in reads_columns
     ]
     if has_meta:
         optional_select = "".join(f"r.{col}, " for col in optional_credit_cols)
@@ -372,6 +373,7 @@ def _serialize_candidate_read(
         "created_at": row.get("created_at"),
         "review": str(row.get("review") or ""),
         "page_count": row.get("page_count"),
+        "audio_minutes": normalize_audio_minutes(row.get("audio_minutes")),
         "tags": parse_stored_personal_tags(row.get("tags")),
         "owned": bool(row.get("owned")),
         "book_format": normalize_book_format(row.get("book_format")),
@@ -818,6 +820,25 @@ def merge_reading_history_entries(
             if field in overrides
             else _merge_contributor_credits([row[field] for row in all_rows])
         )
+
+    has_audio_minutes_col = "audio_minutes" in keeper_row
+    if "audio_minutes" in overrides:
+        next_audio_minutes = normalize_audio_minutes(overrides["audio_minutes"])
+    elif has_audio_minutes_col:
+        audio_values = {
+            val
+            for row in all_rows
+            if (val := normalize_audio_minutes(row.get("audio_minutes"))) is not None
+        }
+        if len(audio_values) > 1:
+            raise DuplicateMergeError(
+                "These books have different audio duration values. "
+                "Edit them to agree or choose a duration override before merging.",
+                status_code=409,
+            )
+        next_audio_minutes = audio_values.pop() if audio_values else None
+    else:
+        next_audio_minutes = None
 
     # Pre-validate scalar overrides and conflict-prone note merges before any DB mutation.
     next_title = (
@@ -1277,6 +1298,9 @@ def merge_reading_history_entries(
     for field, value in metadata.items():
         update_assignments.append(f"{field}=?")
         update_params.append(value)
+    if has_audio_minutes_col:
+        update_assignments.append("audio_minutes=?")
+        update_params.append(next_audio_minutes)
     update_params.append(keeper_id)
 
     keeper_isbn_before = str(keeper_row.get("isbn") or "").strip() or None

@@ -14,6 +14,7 @@ import {
   parseReadAtUpdatePayload,
 } from "#lib/reading-history-dates.js";
 import { parseReadReviewPayload } from "#lib/reading-history-reviews.js";
+import { parseAudioMinutesPayload } from "#lib/audio-duration.js";
 import {
   parseBookFormatPayload,
   type BookFormat,
@@ -47,6 +48,7 @@ type ReadingHistoryRatingResponse = {
   book_format?: BookFormat | null;
   narrator?: string | null;
   translator?: string | null;
+  audio_minutes?: number | null;
   shelf_location?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
@@ -128,6 +130,10 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "translator",
   );
+  const hasAudioMinutes = Object.prototype.hasOwnProperty.call(
+    record,
+    "audio_minutes",
+  );
   if (
     !hasRating &&
     !hasReadAt &&
@@ -142,7 +148,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasPurchasePrice &&
     !hasContentWarnings &&
     !hasNarrator &&
-    !hasTranslator
+    !hasTranslator &&
+    !hasAudioMinutes
   ) {
     return Response.json({ message: RATING_VALIDATION_MESSAGE }, { status: 400 });
   }
@@ -162,6 +169,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     content_warnings?: string | null;
     narrator?: string | null;
     translator?: string | null;
+    audio_minutes?: number | null;
     timezone?: string;
   } = {};
   if (hasRating) {
@@ -279,6 +287,16 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       );
     }
     payload.translator = parsedTranslator.value;
+  }
+  if (hasAudioMinutes) {
+    const parsedAudioMinutes = parseAudioMinutesPayload(record.audio_minutes);
+    if (!parsedAudioMinutes.ok) {
+      return Response.json(
+        { message: parsedAudioMinutes.message },
+        { status: 400 },
+      );
+    }
+    payload.audio_minutes = parsedAudioMinutes.value;
   }
   if (timezone) payload.timezone = timezone;
 

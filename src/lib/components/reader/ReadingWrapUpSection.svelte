@@ -5,6 +5,10 @@
     Download,
     Printer,
   } from "@lucide/svelte";
+  import {
+    formatAudioDuration,
+    formatListeningHours,
+  } from "#lib/audio-duration.js";
   import type { ReadingGoalsMap } from "#lib/reading-goals.js";
   import {
     buildWrapUpMarkdownFilename,
@@ -278,9 +282,32 @@
               {/if}
             </p>
           </div>
+          {#if wrapUp.completionsWithAudioMinutes > 0}
+            <div
+              class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+              data-wrap-up-stat="listening"
+            >
+              <p class="text-xs font-medium text-surface-700-300">
+                Listening time
+              </p>
+              <p class="mt-1 text-2xl font-semibold text-surface-950-50 tabular-nums">
+                {wrapUp.formattedListeningHours} hrs
+              </p>
+              <p class="mt-0.5 text-xs text-surface-700-300 tabular-nums">
+                {formatAudioDuration(wrapUp.totalListeningMinutes)} ({wrapUp.completionsWithAudioMinutes.toLocaleString("en-US")}
+                {wrapUp.completionsWithAudioMinutes === 1
+                  ? " audiobook"
+                  : " audiobooks"})
+              </p>
+            </div>
+          {/if}
         </div>
 
         {#if wrapUp.goalProgress.hasGoal}
+          {@const activeWrapUpGoalCount =
+            (wrapUp.goalProgress.booksTarget !== null ? 1 : 0) +
+            (wrapUp.goalProgress.pagesTarget !== null ? 1 : 0) +
+            (wrapUp.goalProgress.hoursTarget !== null ? 1 : 0)}
           <div
             data-wrap-up-goal
             class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
@@ -289,7 +316,7 @@
               {wrapUp.year} goal progress
             </p>
             <div
-              class={`grid grid-cols-1 gap-3 ${wrapUp.goalProgress.booksTarget !== null && wrapUp.goalProgress.pagesTarget !== null ? "md:grid-cols-2" : ""}`}
+              class={`grid grid-cols-1 gap-3 ${activeWrapUpGoalCount >= 3 ? "md:grid-cols-3" : activeWrapUpGoalCount === 2 ? "md:grid-cols-2" : ""}`}
             >
               {#if wrapUp.goalProgress.booksTarget !== null && wrapUp.goalProgress.booksPercent !== null}
                 <div class="space-y-1">
@@ -337,6 +364,33 @@
                     <div
                       class="h-full rounded-full bg-primary-500 transition-[width] motion-reduce:transition-none"
                       style={`width: ${wrapUp.goalProgress.pagesPercent.toFixed(1)}%`}
+                    ></div>
+                  </div>
+                </div>
+              {/if}
+              {#if wrapUp.goalProgress.hoursTarget !== null && wrapUp.goalProgress.hoursPercent !== null}
+                <div class="space-y-1" data-wrap-up-goal-hours>
+                  <div class="flex items-baseline justify-between gap-2 text-xs tabular-nums">
+                    <span class="font-medium text-surface-950-50">
+                      Listening hours
+                    </span>
+                    <span class="text-surface-700-300">
+                      {formatListeningHours(wrapUp.goalProgress.listeningMinutes)} /
+                      {wrapUp.goalProgress.hoursTarget.toLocaleString("en-US")} hrs
+                      ({Math.round(wrapUp.goalProgress.hoursPercent)}%)
+                    </span>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-label={`${wrapUp.year} wrap-up listening hours goal`}
+                    aria-valuenow={Math.round(wrapUp.goalProgress.listeningHours * 10) / 10}
+                    aria-valuemin={0}
+                    aria-valuemax={wrapUp.goalProgress.hoursTarget}
+                    class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                  >
+                    <div
+                      class="h-full rounded-full bg-primary-500 transition-[width] motion-reduce:transition-none"
+                      style={`width: ${wrapUp.goalProgress.hoursPercent.toFixed(1)}%`}
                     ></div>
                   </div>
                 </div>
@@ -542,6 +596,41 @@
                     </p>
                     <p class="text-surface-700-300 tabular-nums">
                       {wrapUp.shortestBook.pageCount.toLocaleString("en-US")} pages
+                    </p>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
+            {#if wrapUp.longestAudiobook && wrapUp.longestAudiobook.audioMinutes != null}
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div
+                  data-wrap-up-longest-audiobook
+                  class="rounded-lg bg-surface-200-800/50 p-2 text-xs"
+                >
+                  <p class="text-[11px] font-medium text-surface-700-300">
+                    Longest audiobook
+                  </p>
+                  <p class="text-reflow mt-0.5 font-medium text-surface-950-50">
+                    {wrapUp.longestAudiobook.title}
+                  </p>
+                  <p class="text-surface-700-300 tabular-nums">
+                    {formatAudioDuration(wrapUp.longestAudiobook.audioMinutes)}
+                  </p>
+                </div>
+                {#if wrapUp.shortestAudiobook && wrapUp.shortestAudiobook.audioMinutes != null}
+                  <div
+                    data-wrap-up-shortest-audiobook
+                    class="rounded-lg bg-surface-200-800/50 p-2 text-xs"
+                  >
+                    <p class="text-[11px] font-medium text-surface-700-300">
+                      Shortest audiobook
+                    </p>
+                    <p class="text-reflow mt-0.5 font-medium text-surface-950-50">
+                      {wrapUp.shortestAudiobook.title}
+                    </p>
+                    <p class="text-surface-700-300 tabular-nums">
+                      {formatAudioDuration(wrapUp.shortestAudiobook.audioMinutes)}
                     </p>
                   </div>
                 {/if}

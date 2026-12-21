@@ -355,4 +355,77 @@ describe("reading-year-wrap-up", () => {
     expect(markdown).toContain("1 situational / revisit later, 1 taste-affecting");
     expect(markdown).toContain("Additional decisions have not been loaded yet");
   });
+
+  it("computes listening minutes, formatted hours, and longest/shortest audiobook highlights", () => {
+    const items: WrapUpSourceItem[] = [
+      {
+        id: 1,
+        title: "Project Hail Mary",
+        author: "Andy Weir",
+        rating: 5,
+        read_at: "2026-02-15",
+        book_format: "audiobook",
+        audio_minutes: 970,
+        owned: true,
+      },
+      {
+        id: 2,
+        title: "All Systems Red",
+        author: "Martha Wells",
+        rating: 4.5,
+        read_at: "2026-03-04",
+        book_format: "audiobook",
+        audio_minutes: 197,
+        owned: false,
+      },
+      {
+        id: 3,
+        title: "Print Novel",
+        author: "Print Author",
+        rating: 4,
+        read_at: "2026-04-01",
+        book_format: "print",
+        page_count: 320,
+        owned: true,
+      },
+    ];
+
+    const wrapUp = computeReadingYearWrapUp(items, "2026", {
+      goal: { books_target: 10, pages_target: null, hours_target: 40 },
+    });
+
+    expect(wrapUp.totalListeningMinutes).toBe(1167);
+    expect(wrapUp.formattedListeningHours).toBe("19.5");
+    expect(wrapUp.completionsWithAudioMinutes).toBe(2);
+    expect(wrapUp.longestAudiobook).toEqual({
+      id: 1,
+      title: "Project Hail Mary",
+      author: "Andy Weir",
+      rating: 5,
+      pageCount: null,
+      audioMinutes: 970,
+    });
+    expect(wrapUp.shortestAudiobook).toEqual({
+      id: 2,
+      title: "All Systems Red",
+      author: "Martha Wells",
+      rating: 4.5,
+      pageCount: null,
+      audioMinutes: 197,
+    });
+
+    const markdown = formatReadingYearWrapUpMarkdown(wrapUp);
+    expect(markdown).toContain("**Listening time:** 19.5 hours (19h 27m across 2 audiobooks with duration)");
+    expect(markdown).toContain("19.5 / 40 listening hours (49%)");
+    expect(markdown).toContain("**Longest audiobook:** Project Hail Mary by Andy Weir (16h 10m)");
+    expect(markdown).toContain("**Shortest audiobook:** All Systems Red by Martha Wells (3h 17m)");
+
+    // Zero-audiobook year degrades gracefully with no NaN
+    const printOnly = computeReadingYearWrapUp([items[2]], "2026");
+    expect(printOnly.totalListeningMinutes).toBe(0);
+    expect(printOnly.formattedListeningHours).toBe("0");
+    expect(printOnly.completionsWithAudioMinutes).toBe(0);
+    expect(printOnly.longestAudiobook).toBeNull();
+    expect(printOnly.shortestAudiobook).toBeNull();
+  });
 });

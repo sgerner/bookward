@@ -50,6 +50,7 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       id: 14,
       owned: true,
       book_format: "print",
+      audio_minutes: null,
       narrator: null,
       translator: null,
       shelf_location: null,
@@ -92,6 +93,7 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       id: 14,
       owned: true,
       book_format: null,
+      audio_minutes: null,
       narrator: "Moira Quirk",
       translator: "Ken Liu",
       shelf_location: null,
@@ -142,6 +144,7 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       id: 14,
       owned: true,
       book_format: "print",
+      audio_minutes: null,
       narrator: null,
       translator: null,
       shelf_location: "Living Room – Shelf B",
@@ -217,7 +220,61 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
     ).toBe(400);
     expect((await PUT(makeEvent("14", { narrator: 123 }))).status).toBe(400);
     expect((await PUT(makeEvent("14", { translator: true }))).status).toBe(400);
+    expect((await PUT(makeEvent("14", { audio_minutes: 0 }))).status).toBe(400);
+    expect((await PUT(makeEvent("14", { audio_minutes: -15 }))).status).toBe(400);
+    expect((await PUT(makeEvent("14", { audio_minutes: true }))).status).toBe(400);
+    expect((await PUT(makeEvent("14", { audio_minutes: 12.5 }))).status).toBe(400);
+    expect((await PUT(makeEvent("14", { audio_minutes: "120" }))).status).toBe(400);
+    expect((await PUT(makeEvent("14", { audio_minutes: 60001 }))).status).toBe(400);
     expect(mockedEngine).not.toHaveBeenCalled();
+  });
+
+  it("forwards valid audio_minutes updates and null clears to the engine", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 14,
+      owned: true,
+      book_format: "audiobook",
+      audio_minutes: 750,
+      status: "saved",
+      job_id: null,
+    });
+
+    const response = await PUT(
+      makeEvent("14", { book_format: "audiobook", audio_minutes: 750 }),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngine).toHaveBeenCalledWith("/api/recommendations/14/metadata", {
+      method: "PUT",
+      body: JSON.stringify({ book_format: "audiobook", audio_minutes: 750 }),
+    });
+    expect(await response.json()).toMatchObject({
+      id: 14,
+      book_format: "audiobook",
+      audio_minutes: 750,
+    });
+
+    mockedEngine.mockResolvedValueOnce({
+      id: 14,
+      owned: true,
+      book_format: "audiobook",
+      audio_minutes: null,
+      status: "saved",
+      job_id: null,
+    });
+    const clearResp = await PUT(makeEvent("14", { audio_minutes: null }));
+    expect(clearResp.status).toBe(200);
+    expect(mockedEngine).toHaveBeenLastCalledWith(
+      "/api/recommendations/14/metadata",
+      {
+        method: "PUT",
+        body: JSON.stringify({ audio_minutes: null }),
+      },
+    );
+    expect(await clearResp.json()).toMatchObject({
+      id: 14,
+      audio_minutes: null,
+    });
   });
 
   it("forwards upstream engine errors with mapped status code", async () => {

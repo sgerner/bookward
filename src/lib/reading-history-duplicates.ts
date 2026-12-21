@@ -69,6 +69,7 @@ export type MergeReadOverrides = {
   content_warnings?: string | null;
   narrator?: string | null;
   translator?: string | null;
+  audio_minutes?: number | null;
 };
 
 export type MergeReadRequest = MergeReadOverrides & {
@@ -107,6 +108,7 @@ export type MergeReadResponse = {
     book_format: BookFormat | null;
     narrator?: string | null;
     translator?: string | null;
+    audio_minutes?: number | null;
     content_warnings: string | null;
     completions: ReadCompletion[];
   };

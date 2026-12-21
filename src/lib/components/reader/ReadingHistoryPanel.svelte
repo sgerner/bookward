@@ -242,11 +242,19 @@
     type ReadingHistoryYearFilter,
   } from "#lib/reading-history-taste-summary.js";
   import {
+    formatAudioDuration,
+    formatListeningHours,
+    normalizeAudioMinutes,
+    parseAudioDurationInput,
+  } from "#lib/audio-duration.js";
+  import {
     isValidReadingGoalYear,
     normalizeReadingGoals,
     READING_GOAL_MAX_BOOKS,
+    READING_GOAL_MAX_HOURS,
     READING_GOAL_MAX_PAGES,
     READING_GOAL_MIN_BOOKS,
+    READING_GOAL_MIN_HOURS,
     READING_GOAL_MIN_PAGES,
     validateReadingGoalInput,
     type ReadingGoalsMap,
@@ -2150,6 +2158,7 @@
       book_format?: BookFormat | null;
       narrator?: string | null;
       translator?: string | null;
+      audio_minutes?: number | null;
       shelf_location?: string | null;
       acquisition_source?: string | null;
       acquired_at?: string | null;
@@ -2185,6 +2194,7 @@
           book_format?: BookFormat | null;
           narrator?: string | null;
           translator?: string | null;
+          audio_minutes?: number | null;
           shelf_location?: string | null;
           acquisition_source?: string | null;
           acquired_at?: string | null;
@@ -2226,6 +2236,12 @@
           : patch.translator !== undefined
             ? normalizeContributorCredit(patch.translator)
             : normalizeContributorCredit(item.translator);
+      const persistedAudioMinutes =
+        payload.item && "audio_minutes" in payload.item
+          ? normalizeAudioMinutes(payload.item.audio_minutes)
+          : patch.audio_minutes !== undefined
+            ? normalizeAudioMinutes(patch.audio_minutes)
+            : normalizeAudioMinutes(item.audio_minutes);
       const persistedShelfLocation =
         payload.item && "shelf_location" in payload.item
           ? normalizeShelfLocation(payload.item.shelf_location)
@@ -2255,6 +2271,7 @@
         book_format: persistedFormat,
         narrator: persistedNarrator,
         translator: persistedTranslator,
+        audio_minutes: persistedAudioMinutes,
         shelf_location: persistedShelfLocation,
         acquisition_source: persistedAcquisitionSource,
         acquired_at: persistedAcquiredAt,
@@ -2297,6 +2314,12 @@
           persistedTranslator
             ? `Updated translator for ${item.title}.`
             : `Cleared translator for ${item.title}.`,
+        );
+      } else if (patch.audio_minutes !== undefined) {
+        announceActionSuccess(
+          persistedAudioMinutes !== null
+            ? `Updated audio duration for ${item.title} to ${formatAudioDuration(persistedAudioMinutes)}.`
+            : `Cleared audio duration for ${item.title}.`,
         );
       }
       return true;
@@ -2938,6 +2961,7 @@
   let goalFormOpen = $state(false);
   let goalBooksDraft = $state("");
   let goalPagesDraft = $state("");
+  let goalHoursDraft = $state("");
   let goalFormError = $state("");
   let goalToggleButtonEl = $state<HTMLButtonElement | null>(null);
   let goalBooksInputEl = $state<HTMLInputElement | null>(null);
@@ -2951,6 +2975,10 @@
     goalPagesDraft =
       activeYearGoal?.pages_target != null
         ? String(activeYearGoal.pages_target)
+        : "";
+    goalHoursDraft =
+      activeYearGoal?.hours_target != null
+        ? String(activeYearGoal.hours_target)
         : "";
     goalFormError = "";
   }
@@ -2999,6 +3027,7 @@
       year: activeGoalYear,
       booksTarget: goalBooksDraft,
       pagesTarget: goalPagesDraft,
+      hoursTarget: goalHoursDraft,
       clear: isClear,
     });
     if (!check.ok) {
@@ -3020,6 +3049,7 @@
         if (isClear) {
           goalBooksDraft = "";
           goalPagesDraft = "";
+          goalHoursDraft = "";
         }
         void tick().then(() => goalToggleButtonEl?.focus());
       } else if (result.result.type === "failure") {
@@ -4419,8 +4449,12 @@
           >
             <div class="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
               {#if goalProgress.hasGoal}
+                {@const activeGoalCount =
+                  (goalProgress.booksTarget !== null ? 1 : 0) +
+                  (goalProgress.pagesTarget !== null ? 1 : 0) +
+                  (goalProgress.hoursTarget !== null ? 1 : 0)}
                 <div
-                  class={`grid min-w-0 flex-1 grid-cols-1 gap-4 ${goalProgress.booksTarget !== null && goalProgress.pagesTarget !== null ? "md:grid-cols-2" : ""}`}
+                  class={`grid min-w-0 flex-1 grid-cols-1 gap-4 ${activeGoalCount >= 3 ? "md:grid-cols-3" : activeGoalCount === 2 ? "md:grid-cols-2" : ""}`}
                 >
                   {#if goalProgress.booksTarget !== null && goalProgress.booksPercent !== null}
                     <div class="min-w-0 space-y-1.5" data-reading-goal-books>
@@ -4478,6 +4512,36 @@
                         <div
                           class="h-full rounded-full bg-primary-500 transition-[width] motion-reduce:transition-none"
                           style={`width: ${goalProgress.pagesPercent.toFixed(1)}%`}
+                        ></div>
+                      </div>
+                    </div>
+                  {/if}
+                  {#if goalProgress.hoursTarget !== null && goalProgress.hoursPercent !== null}
+                    <div class="min-w-0 space-y-1.5" data-reading-goal-hours>
+                      <div class="flex flex-wrap items-baseline justify-between gap-2">
+                        <span class="text-xs font-medium text-surface-950-50">
+                          {readingHistoryYearFilter === activeGoalYear
+                            ? "Listening hours"
+                            : `${activeGoalYear} listening hours`}
+                        </span>
+                        <span
+                          class="text-reflow text-xs text-surface-700-300 tabular-nums"
+                          data-reading-goal-hours-label
+                        >
+                          {formatListeningHours(goalProgress.listeningMinutes)} / {goalProgress.hoursTarget.toLocaleString("en-US")} hrs{#if goalProgress.booksWithAudioMinutes > 0}{" "}({goalProgress.booksWithAudioMinutes} {goalProgress.booksWithAudioMinutes === 1 ? "audiobook" : "audiobooks"}){/if}
+                        </span>
+                      </div>
+                      <div
+                        role="progressbar"
+                        aria-label={`${activeGoalYear} listening hours reading goal`}
+                        aria-valuenow={Math.round(goalProgress.listeningHours * 10) / 10}
+                        aria-valuemin={0}
+                        aria-valuemax={goalProgress.hoursTarget}
+                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                      >
+                        <div
+                          class="h-full rounded-full bg-primary-500 transition-[width] motion-reduce:transition-none"
+                          style={`width: ${goalProgress.hoursPercent.toFixed(1)}%`}
                         ></div>
                       </div>
                     </div>
@@ -4550,6 +4614,33 @@
                           if (goalFormError) goalFormError = "";
                         }}
                         class="input focus-ring min-h-10 w-28 bg-surface-50-950 px-2.5 text-sm tabular-nums"
+                      />
+                    </div>
+                    <div class="flex flex-col gap-1">
+                      <label
+                        for="reading-goal-hours-input"
+                        class="text-xs font-medium text-surface-700-300"
+                      >
+                        Listening hours
+                      </label>
+                      <input
+                        id="reading-goal-hours-input"
+                        name="hours_target"
+                        type="number"
+                        inputmode="numeric"
+                        min={READING_GOAL_MIN_HOURS}
+                        max={READING_GOAL_MAX_HOURS}
+                        step={1}
+                        placeholder="e.g. 100"
+                        aria-invalid={goalFormError ? "true" : undefined}
+                        data-reading-goal-hours-input
+                        bind:value={goalHoursDraft}
+                        onfocus={() => onRefreshToday?.()}
+                        onkeydown={handleGoalFormKeydown}
+                        oninput={() => {
+                          if (goalFormError) goalFormError = "";
+                        }}
+                        class="input focus-ring min-h-10 w-24 bg-surface-50-950 px-2.5 text-sm tabular-nums"
                       />
                     </div>
                     <button
@@ -5951,7 +6042,9 @@
                   persistReadOwnedAndFormat(item, input)}
               />
             </div>
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div
+              class={`grid grid-cols-1 gap-2 ${readFormat === "audiobook" || item.audio_minutes != null ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}
+            >
               <input
                 type="text"
                 data-read-narrator-input={item.id}
@@ -5998,6 +6091,48 @@
                 }}
                 class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
               />
+              {#if readFormat === "audiobook" || item.audio_minutes != null}
+                <input
+                  type="text"
+                  data-read-audio-minutes-input={item.id}
+                  aria-label={`Audio duration for ${item.title}`}
+                  placeholder="Duration (e.g. 12h 30m)…"
+                  maxlength={32}
+                  disabled={readMetaPending}
+                  value={formatAudioDuration(item.audio_minutes)}
+                  onchange={(event) => {
+                    const inputEl = event.currentTarget as HTMLInputElement;
+                    const parsed = parseAudioDurationInput(inputEl.value);
+                    if (!parsed.ok) {
+                      readMetadataErrors = {
+                        ...readMetadataErrors,
+                        [item.id]: parsed.message,
+                      };
+                      return;
+                    }
+                    if (item.id in readMetadataErrors) {
+                      const nextErrors = { ...readMetadataErrors };
+                      delete nextErrors[item.id];
+                      readMetadataErrors = nextErrors;
+                    }
+                    if (parsed.value === normalizeAudioMinutes(item.audio_minutes)) {
+                      inputEl.value = formatAudioDuration(parsed.value);
+                      return;
+                    }
+                    inputEl.value = formatAudioDuration(parsed.value);
+                    void persistReadOwnedAndFormat(item, {
+                      audio_minutes: parsed.value,
+                    });
+                  }}
+                  onkeydown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      (event.currentTarget as HTMLInputElement).blur();
+                    }
+                  }}
+                  class="input focus-ring min-h-9 rounded-lg px-2.5 py-1 text-xs tabular-nums preset-tonal-surface"
+                />
+              {/if}
             </div>
             {#if readMetaError}
               <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{readMetaError}</p>
