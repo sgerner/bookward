@@ -6115,7 +6115,6 @@ class ExistingReadReconciler:
                 "narrator=?,translator=?,shelf_location=?,acquisition_source=?,acquired_at=?,purchase_price=?,"
                 "recommended_by=?,moods=?,pace=? "
                 "WHERE id=?",
-                "WHERE id=?",
                 (
                     target_additional,
                     target_rating,
