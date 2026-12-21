@@ -3084,8 +3084,9 @@
       >
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Pull recent reads from a public read-shelf feed. The saved
-      link syncs automatically each night at 02:00 UTC.
+      Pull your 100 most recent reads from a public read shelf each
+      night at 02:00 UTC. Goodreads no longer shares read dates this
+      way; import a CSV export to add them.
     </p>
     {#if profile.goodreads_rss_last_sync_at}
       <p class="mt-2 text-xs text-surface-600-400">

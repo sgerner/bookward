@@ -9528,11 +9528,85 @@ def _parse_rss_star_rating(raw_rating: object) -> float | None:
     return rating
 
 
+_GOODREADS_WIDGET_RATINGS = {
+    "it was amazing": 5,
+    "really liked it": 4,
+    "liked it": 3,
+    "it was ok": 2,
+    "did not like it": 1,
+}
+
+
+def goodreads_widget_url(read_rss_url: str) -> str:
+    """Derive the public read-shelf widget URL, newest reads first."""
+    path = httpx.URL(validate_goodreads_rss_url(read_rss_url)).path
+    match = re.match(r"/review/list_rss/(\d+)", path)
+    if match is None:
+        raise ValueError("Use a Goodreads read-shelf RSS URL")
+    return (
+        f"https://www.goodreads.com/review/custom_widget/{match.group(1)}.Books"
+        "?shelf=read&sort=date_read&order=d&num_books=100"
+        "&show_rating=1&show_author=1&show_title=1"
+    )
+
+
+def _parse_goodreads_widget(content: bytes) -> list[dict[str, object]]:
+    """Read titles, authors, and star ratings; the widget has no dates or ISBNs."""
+    script = content.decode("utf-8", errors="replace")
+    match = re.search(r"var widget_code = '((?:[^'\\]|\\.)*)'", script, re.S)
+    markup = (
+        re.sub(
+            r"\\(.)",
+            lambda escape: "\n" if escape.group(1) == "n" else escape.group(1),
+            match.group(1),
+            flags=re.S,
+        )
+        if match
+        else ""
+    )
+    entries: list[dict[str, object]] = []
+    for book in BeautifulSoup(markup, "html.parser").select(
+        "[class^=gr_custom_each_container]"
+    ):
+        title = book.select_one("[class^=gr_custom_title] a")
+        author = book.select_one("[class^=gr_custom_author] a")
+        stars = book.select_one("[class^=gr_custom_rating] [title]")
+        if title is None or author is None:
+            continue
+        entries.append(
+            {
+                "title": title.get_text(" ", strip=True),
+                "author_name": author.get_text(" ", strip=True),
+                "user_rating": _GOODREADS_WIDGET_RATINGS.get(
+                    str(stars["title"]).strip().casefold() if stars else ""
+                ),
+            }
+        )
+    if not entries:
+        raise ValueError(
+            "Goodreads returned no books. Check that your profile and read shelf are public."
+        )
+    return entries
+
+
+def _apply_goodreads_read_widget(content: bytes, *, connection=None) -> int:
+    return _apply_goodreads_read_entries(
+        _parse_goodreads_widget(content), connection=connection
+    )
+
+
 def _apply_goodreads_read_rss(content: bytes, *, connection=None) -> int:
-    feed = feedparser.parse(content)
+    return _apply_goodreads_read_entries(
+        feedparser.parse(content).entries[:500], connection=connection
+    )
+
+
+def _apply_goodreads_read_entries(
+    entries: Sequence[Mapping[str, Any]], *, connection=None
+) -> int:
     parsed_reads: dict[tuple[str, ...], dict] = {}
     raw_read_keys: list[tuple[str, str]] = []
-    for idx, entry in enumerate(feed.entries[:500], start=1):
+    for idx, entry in enumerate(entries, start=1):
         if idx % 25 == 0:
             _import_worker_batch_yield()
         title = str(entry.get("title", "")).strip()[:500]
@@ -9579,7 +9653,14 @@ async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None
         _check_fenced_restore_state(Path(profile_database_path()))
         url = validate_goodreads_rss_url(url)
         async with serialize_profile_import():
-            content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
+            try:
+                content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in {404, 410}:
+                    raise
+                # Goodreads retired its shelf RSS feeds in October 2026.
+                content, _ = await fetch_bytes(goodreads_widget_url(url), client=client)
+                return await run_in_import_worker(_apply_goodreads_read_widget, content)
             return await run_in_import_worker(_apply_goodreads_read_rss, content)
 
 

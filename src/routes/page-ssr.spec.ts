@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import {
   CdpBrowserSession,
@@ -122,6 +122,13 @@ const createPageData = () => ({
 });
 
 describe("+page.svelte URL state & Read history initial render", () => {
+  // This file runs first, so it pays for loading Chrome from a cold disk on a fresh CI
+  // runner. Do that here so the cost does not count against the first browser test.
+  beforeAll(async () => {
+    const session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+    await session.close();
+  }, 90_000);
+
   it("renders a status-filtered Past decisions SSR slice before client pagination starts", async () => {
     mockPage.url = new URL("http://bookward.test/?view=decisions&filter=maybe_later");
     mockPage.shallow = null;

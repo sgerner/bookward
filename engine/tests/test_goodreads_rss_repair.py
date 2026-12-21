@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
+import pytest
 
 from afterword_engine import ingestion, main
 from afterword_engine.config import settings
@@ -522,3 +523,82 @@ def test_goodreads_rss_sync_handles_redirects_and_worker_thread_execution(
         ("Project Hail Mary (Hail Mary, #1)", "Andy Weir", 5.0, "2026/03/02", "9780593135204")
     ]
     assert shelves == [("to-read", "Artemis", None)]
+
+
+def _widget_book(title: str, author: str, stars: str | None) -> str:
+    rating = f'<span class=\\"staticStars\\" title=\\"{stars}\\"><\\/span>' if stars else ""
+    return (
+        '<div class=\\"gr_custom_each_container_\\">\\n'
+        f'<div class=\\"gr_custom_rating_\\">{rating}<\\/div>'
+        f'<div class=\\"gr_custom_title_\\"><a href=\\"#\\">{title}<\\/a><\\/div>'
+        f'<div class=\\"gr_custom_author_\\">by <a href=\\"#\\">{author}<\\/a><\\/div>'
+        "<\\/div>\\n"
+    )
+
+
+def test_retired_goodreads_rss_falls_back_to_public_widget(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(settings, "db", str(tmp_path / "goodreads_widget.db"))
+    initialize(seed_demo=False)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('Kept Date','A. Writer',3,'2026/01/02','goodreads_csv')"
+        )
+    books = (
+        _widget_book("Kept Date", "A. Writer", None)
+        + _widget_book("A Family\\'s Search &amp; Truth", "B. Writer", "it was amazing")
+        + _widget_book("Not Yet Rated", "C. Writer", None)
+    )
+    widget = f"var widget_code = '{books}'\nvar widget_div = document.getElementById('x')"
+    requested: list[httpx.URL] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url)
+        if request.url.path.startswith("/review/custom_widget/"):
+            return httpx.Response(
+                200, text=widget, headers={"content-type": "text/javascript"}
+            )
+        return httpx.Response(404, text="Page not found")
+
+    monkeypatch.setattr(
+        ingestion,
+        "_source_client",
+        lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), follow_redirects=False, trust_env=False
+        ),
+    )
+    url = "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read"
+    # A nightly repeat must not duplicate rows.
+    for _ in range(2):
+        assert asyncio.run(main._sync_goodreads_rss(url))["imported"] == 3
+    widget_requests = [u for u in requested if "custom_widget" in u.path]
+    assert widget_requests and all("key" not in u.params for u in widget_requests)
+    with connect() as con:
+        reads = [
+            tuple(row)
+            for row in con.execute("SELECT title,rating,read_at FROM reads ORDER BY id")
+        ]
+    assert reads == [
+        ("Kept Date", 3, "2026/01/02"),
+        ("A Family's Search & Truth", 5, None),
+        ("Not Yet Rated", None, None),
+    ]
+
+    # Changed markup or a private shelf is a failure, not an empty success.
+    widget = "var widget_code = '<div>Sign in<\\/div>'"
+    with pytest.raises(ValueError, match="no books"):
+        asyncio.run(main._sync_goodreads_rss(url))
+    with connect() as con:
+        status = con.execute(
+            "SELECT value FROM settings WHERE key='goodreads_rss_last_status'"
+        ).fetchone()[0]
+    assert status == "failed"

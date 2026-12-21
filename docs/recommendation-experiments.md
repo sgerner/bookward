@@ -19,6 +19,7 @@ Last reviewed: November 15, 2026. Current implementation baseline: main `69a754b
 | Kernel uncertainty | Shipped ESS/(ESS+5) shrinkage. Small balanced AUC gains came with a high-rating tradeoff and intervals including zero; no live benefit established. |
 | Read enrichment and 75/25 fusion | Not adopted. The full-corpus, corrected-capture comparison supersedes the promising subset result: every tested fusion had lower validation balanced AUC than corrected capture. Rich read metadata remains separate from scoring text. |
 | Ordinal learning, interests, text views, metric/facets, pairwise and combinations | Closed without a serving-policy change. Positive development point estimates were inconsistent or uncertain; strict-v2 provenance reruns supersede initial metadata results. |
+| Four hypotheses with a sealed holdout (December 21, 2026) | No ranking change shipped. Subject-taste deltas improved later ratings (balanced AUC `0.5788` to `0.6059`) but not save/reject decisions. The save/reject benchmark leaks outcomes through metadata refreshed after decisions; see the [study](#sealed-holdout-2026-12-21). |
 | Reading-experience cues | Not adopted: source coverage failed the frozen gate. Missing cues remain unknown. |
 | Fresh interest correction | Closed without adoption. Both fresh top-eight slates had three interested, three rejected, two already-read responses; the changed slot replaced one rejection with another. Four recovered-synopsis follow-ups were all negative and kept separate from fitting. |
 | Publication era | Ungated historical era models not adopted. A separately implemented per-profile confidence gate can apply at most ±2 points only after all three held-out periods improve; the captured production history abstained. See the operational guide for the implemented policy. |
@@ -63,6 +64,7 @@ The original audit below predates delivery. PR #136 preserved valid ISBNs; #141 
 - [Ranking synergy follow-up — October 1, 2026](#ranking-synergy-2026-10-01)
 - [Tail-head and pairwise ranking tests: October 2, 2026](#ranking-tail-pairwise-2026-10-02)
 - [Ranking combinations: strict-v2 verified results, October 3, 2026](#ranking-track-combinations-2026-10-02)
+- [Sealed-holdout ranking study: December 21, 2026](#sealed-holdout-2026-12-21)
 - [Typed retrieval probe: October 2, 2026](#ranking-typed-retrieval-2026-10-02)
 - [Reading-experience source pilot — October 2, 2026](#reading-experience-source-pilot-2026-10-02)
 - [Next recommendation tests](#recommendation-next-test-plan-2026-10-02)
@@ -3264,6 +3266,53 @@ No row IDs, titles, ratings, vectors, or candidate-level scores are published he
 | First-eight score artifact | `first-eight/scores-aligned-private.npz` | `2e39141f3b714b190057fb5f451183dcbc6ceffaaa17e8fe6637e5e1154693c0` |
 
 These experiments did not adopt or deploy a scoring-policy change.
+
+<a id="sealed-holdout-2026-12-21"></a>
+
+## Sealed-holdout ranking study: December 21, 2026
+
+**Decision: no ranking change.** One production reader, 1,792 distinct dated rated reads and 191 save/reject decisions, from a read-only snapshot. Four proposals were tuned separately on 975 development targets (decisions: the first 124), frozen, then scored once on 717 later ratings and all decisions. Every score uses only strictly earlier days. The later ratings were sealed for this study but had been examined by earlier ones. Balanced AUC averages 4–5-star versus rest and reversed 1–2-star versus rest. Intervals resample 30-day blocks.
+
+| Proposal | Development change | Sealed change (95% interval) | Outcome |
+| --- | ---: | ---: | --- |
+| Stronger author weight | null | not frozen | Embedding similarity already carries it |
+| Series-tag penalty, found during that search | +0.0089 | +0.0147 (+0.0013, +0.0281) | Not adopted: about 5% of candidates carry a tag, and the cause may be title formatting |
+| Ridge/GP on full embeddings, blended | +0.0257 | +0.0091 (−0.0139, +0.0312) | Failed; also lowered within-day decision AUC 0.834 to 0.662 |
+| Shrunk subject deltas, up to ±10 points | +0.0246 | +0.0272 (+0.0076, +0.0472) | Predicts ratings, not decisions |
+| Decision learner without metadata-confidence scaling | +0.009 pooled | +0.008 pooled (0.000, +0.015), all decisions | Too small to adopt |
+
+Embedding centering, component removal, whitening, rating-drift correction, description-embedding kernels, and logistic decision models also gave no stable gain. The sealed baseline was 0.5788.
+
+**The save/reject benchmark is contaminated.** Metadata was verified after the decision for 89% of saved books but 14% of rejected ones, so scoring old decisions with current text, subjects, or confidence partly encodes the outcome. Treat earlier decision-based gains computed that way, including E11–E20, as unconfirmed. Future decision studies should use `recommendation_evidence_exposures.candidate_snapshot_json`, which stores each book as it was shown.
+
+Those archived records are not yet enough. Only 56 decisions have one, and 8 of the 13 saved books were already marked saved when captured, leaving 5 usable saves. Subject deltas showed no benefit there, but the sample cannot support a conclusion either way. Future studies must also require `status = 'recommended'` in the archived record.
+
+**Follow-up: blind LLM rating prediction.** Three Claude agents each read the full rated history before a cutoff (titles, authors, stars) and predicted hidden ratings: 359 later reads plus 25 imported after the study snapshot. No agent saw a target rating. Balanced AUC is averaged within the three blocks; intervals resample 30-day blocks.
+
+| Scorer | Balanced AUC | Change (95% interval) | 25 newest reads |
+| --- | ---: | ---: | ---: |
+| Current | 0.549 | — | 0.570 |
+| LLM alone | 0.670 | +0.121 (+0.043, +0.195) | 0.793 |
+| 50/50 blend | 0.653 | (+0.054, +0.150) | 0.785 |
+| Current plus LLM capped at ±1.2 | 0.567 | (+0.007, +0.028) | 0.584 |
+
+This is the largest gain recorded for this reader, but it is not evidence for the deployed reranker, which uses a different model, a short history excerpt, and only the top 24 candidates. It covers books the reader chose to read, not unread candidates. The model may also know public opinion of these books.
+
+**Gemini comparison.** The same three prompts, one call per block, on the same 384 hidden ratings:
+
+| Scorer | Balanced AUC | Change interval (95%) | Mean stars, top 12 per block |
+| --- | ---: | ---: | ---: |
+| Current | 0.549 | — | 3.89 |
+| `gemini-4-hydrogen` alone | 0.607 | (-0.036, +0.153) | 3.78 |
+| `gemini-4-hydrogen` 50/50 blend | 0.612 | (+0.007, +0.118) | 3.94 |
+| `gemini-4-helium` alone | 0.615 | (-0.022, +0.151) | 3.72 |
+| `gemini-4-helium` 50/50 blend | 0.616 | (+0.016, +0.118) | 3.92 |
+
+Helium minus hydrogen is +0.008 (-0.017, +0.041), so this test does not separate the two. Only the blends beat the current ranker with an interval above zero, and their top picks are barely better. Any persisted LLM score should therefore be blended, not used alone.
+
+**Serving regression.** LLM reranking was applied in every run that recorded a result through November 30 and in none of the 12 from December 3 to 20 (`cache_miss`). Results are computed after the page is served and kept in memory for 15 minutes, so a reader who returns days later never sees them.
+
+**Next evidence needed:** more decisions with archived snapshots, and fresh ratings. Imports had stopped on October 28, when Goodreads retired its shelf RSS feeds.
 
 <a id="ranking-typed-retrieval-2026-10-02"></a>
 

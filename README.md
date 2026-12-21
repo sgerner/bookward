@@ -51,7 +51,7 @@ Choose the feeds that shape your recommendations. A permanent source can refresh
 ### For readers
 
 - Import a complete CSV or TSV export (up to 10 MB or 20,000 books) from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing, including fractional ratings, read dates, and unread shelves.
-- Refresh recent Goodreads reads through a public read-shelf RSS feed.
+- Refresh your 100 most recent Goodreads reads from a public read shelf. Goodreads retired its RSS feeds in October 2026, so Bookward uses the public shelf widget, which has ratings but no read dates; import a CSV export to add dates.
 - Combine reading history with author, subject, and text-similarity signals.
 - Review recommendations in Discover, then shortlist, pass, or set one aside for later. Undo a recent choice, or revisit passed and deferred books from Past decisions. Mark a shortlisted book Read to add it to your history, with an optional rating.
 - Search Librarr from a recommendation and add a matching ebook or audiobook directly.
