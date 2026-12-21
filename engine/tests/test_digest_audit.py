@@ -2313,3 +2313,171 @@ def test_digest_quote_resurface_toggle_preview_formatting_and_atomic_stamping(
     assert next_preview["resurfaced_quote"] is not None
     assert next_preview["resurfaced_quote"]["id"] == q2_id
 
+
+def test_retry_delivery_stamps_only_persisted_original_quote_id(
+    tmp_path, monkeypatch
+):
+    from afterword_engine.database import mark_quote_surfaced
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "digest-retry-quotes.db"))
+    initialize()
+
+    with transaction() as con:
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, source) "
+                "VALUES ('The Left Hand of Darkness', 'Ursula K. Le Guin', 5.0, '2026-01-01', 'manual')"
+            ).lastrowid
+        )
+        q1_id = int(
+            con.execute(
+                "INSERT INTO book_quotes (read_id, quote_text) VALUES (?, ?)",
+                (read_id, "Light is the left hand of darkness."),
+            ).lastrowid
+        )
+        q2_id = int(
+            con.execute(
+                "INSERT INTO book_quotes (read_id, quote_text) VALUES (?, ?)",
+                (read_id, "To learn which questions are unanswerable."),
+            ).lastrowid
+        )
+
+    sent_discords: list[dict] = []
+    sent_emails: list[tuple[str, str]] = []
+    fail_discord = {"should_fail": True}
+
+    async def fake_discord(_config, payload):
+        if fail_discord["should_fail"]:
+            raise RuntimeError("discord temporary outage")
+        sent_discords.append(payload)
+
+    async def fake_email(_config, subject, body):
+        sent_emails.append((subject, body))
+
+    monkeypatch.setattr(digest, "_send_discord", fake_discord)
+    monkeypatch.setattr(digest, "_send_email", fake_email)
+
+    values = {
+        "digest_channels": "discord,email",
+        "digest_minimum_score": "0",
+        "digest_include_quote_resurface": "1",
+    }
+
+    # Case 1: Failed send -> manual resurfacing -> retry_delivery stamps only q1 (never q2)
+    initial = asyncio.run(digest.send_digest(values))
+    assert initial["status"] == "failed"
+    assert len(sent_emails) == 1
+    assert "Light is the left hand of darkness." in sent_emails[0][1]
+    assert row("SELECT last_surfaced_at FROM book_quotes WHERE id=?", (q1_id,))[
+        "last_surfaced_at"
+    ] is None
+    assert row("SELECT last_surfaced_at FROM book_quotes WHERE id=?", (q2_id,))[
+        "last_surfaced_at"
+    ] is None
+
+    failed_discord = next(
+        d for d in initial["deliveries"] if d["channel"] == "discord"
+    )
+    stored_row = row(
+        "SELECT payload FROM notification_deliveries WHERE id=?",
+        (failed_discord["id"],),
+    )
+    stored_payload = json.loads(stored_row["payload"])
+    assert stored_payload["_resurfaced_quote_id"] == q1_id
+
+    # Simulate manual resurfacing of q1 before retry_delivery runs so preview now points to q2
+    with transaction() as con:
+        assert mark_quote_surfaced(con, q1_id) is True
+        con.execute(
+            "UPDATE book_quotes SET last_surfaced_at = '2026-01-01 00:00:00' WHERE id = ?",
+            (q1_id,),
+        )
+    preview_before_retry = digest.digest_preview(values)
+    assert preview_before_retry["resurfaced_quote"] is not None
+    assert preview_before_retry["resurfaced_quote"]["id"] == q2_id
+
+    # Retry succeeds: sends stored payload (q1) without leaking internal key and stamps only q1
+    fail_discord["should_fail"] = False
+    retried = asyncio.run(digest.retry_delivery(failed_discord["id"], values))
+    assert retried["status"] == "sent"
+    assert len(sent_discords) == 1
+    assert "_resurfaced_quote_id" not in sent_discords[0]
+    assert "Light is the left hand of darkness." in sent_discords[0]["content"]
+    assert "To learn which questions are unanswerable." not in sent_discords[0]["content"]
+    q1_after_retry = row(
+        "SELECT last_surfaced_at FROM book_quotes WHERE id=?", (q1_id,)
+    )["last_surfaced_at"]
+    assert q1_after_retry is not None
+    assert q1_after_retry != "2026-01-01 00:00:00"
+    assert row("SELECT last_surfaced_at FROM book_quotes WHERE id=?", (q2_id,))[
+        "last_surfaced_at"
+    ] is None
+
+    # Preview still rotates to q2 since q2 was never sent or stamped
+    preview_after_retry = digest.digest_preview(values)
+    assert preview_after_retry["resurfaced_quote"] is not None
+    assert preview_after_retry["resurfaced_quote"]["id"] == q2_id
+
+    # Case 2: Failed send -> manual resurfacing + deleted original quote -> retry_delivery
+    monkeypatch.setattr(settings, "db", str(tmp_path / "digest-retry-deleted-quote.db"))
+    initialize()
+
+    with transaction() as con:
+        read_id_2 = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, source) "
+                "VALUES ('Earthsea', 'Ursula K. Le Guin', 5.0, '2026-01-02', 'manual')"
+            ).lastrowid
+        )
+        del_q1_id = int(
+            con.execute(
+                "INSERT INTO book_quotes (read_id, quote_text) VALUES (?, ?)",
+                (read_id_2, "Only in silence the word."),
+            ).lastrowid
+        )
+        del_q2_id = int(
+            con.execute(
+                "INSERT INTO book_quotes (read_id, quote_text) VALUES (?, ?)",
+                (read_id_2, "Only in dark the light."),
+            ).lastrowid
+        )
+
+    sent_emails_2: list[tuple[str, str]] = []
+    fail_email_2 = {"should_fail": True}
+
+    async def fake_email_2(_config, subject, body):
+        if fail_email_2["should_fail"]:
+            raise RuntimeError("smtp temporary outage")
+        sent_emails_2.append((subject, body))
+
+    monkeypatch.setattr(digest, "_send_email", fake_email_2)
+    email_values = {
+        "digest_channels": "email",
+        "digest_minimum_score": "0",
+        "digest_include_quote_resurface": "1",
+    }
+
+    failed_run = asyncio.run(digest.send_digest(email_values))
+    assert failed_run["status"] == "failed"
+    failed_email_id = failed_run["deliveries"][0]["id"]
+
+    # Manually resurface and then delete the original quote before retry
+    with transaction() as con:
+        assert mark_quote_surfaced(con, del_q1_id) is True
+        con.execute("DELETE FROM book_quotes WHERE id = ?", (del_q1_id,))
+
+    preview_deleted = digest.digest_preview(email_values)
+    assert preview_deleted["resurfaced_quote"] is not None
+    assert preview_deleted["resurfaced_quote"]["id"] == del_q2_id
+
+    fail_email_2["should_fail"] = False
+    retried_deleted = asyncio.run(digest.retry_delivery(failed_email_id, email_values))
+    assert retried_deleted["status"] == "sent"
+    assert len(sent_emails_2) == 1
+    assert "Only in silence the word." in sent_emails_2[0][1]
+    assert "Only in dark the light." not in sent_emails_2[0][1]
+    assert row("SELECT last_surfaced_at FROM book_quotes WHERE id=?", (del_q2_id,))[
+        "last_surfaced_at"
+    ] is None
+
+

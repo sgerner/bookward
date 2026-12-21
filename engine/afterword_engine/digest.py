@@ -1488,6 +1488,35 @@ async def _send_email(config: dict, subject: str, body: str) -> str:
     return await asyncio.to_thread(_smtp_send, config, subject, body)
 
 
+_DELIVERY_PAYLOAD_RESURFACED_QUOTE_ID_KEY = "_resurfaced_quote_id"
+
+
+def _stored_delivery_payload(
+    payload: dict,
+    resurfaced_quote_id: int | None,
+) -> dict:
+    stored = dict(payload)
+    if (
+        resurfaced_quote_id is not None
+        and not isinstance(resurfaced_quote_id, bool)
+        and resurfaced_quote_id > 0
+    ):
+        stored[_DELIVERY_PAYLOAD_RESURFACED_QUOTE_ID_KEY] = int(resurfaced_quote_id)
+    return stored
+
+
+def _extract_delivery_payload(stored: dict) -> tuple[dict, int | None]:
+    payload = dict(stored)
+    raw_quote_id = payload.pop(_DELIVERY_PAYLOAD_RESURFACED_QUOTE_ID_KEY, None)
+    if isinstance(raw_quote_id, bool) or raw_quote_id is None:
+        return payload, None
+    try:
+        parsed_quote_id = int(raw_quote_id)
+    except (TypeError, ValueError):
+        return payload, None
+    return payload, (parsed_quote_id if parsed_quote_id > 0 else None)
+
+
 def _insert_delivery(key: str, channel: str, recipient: str, payload: dict, candidate_ids: list[int]) -> str:
     delivery_id = str(uuid.uuid4())
     with transaction() as con:
@@ -1729,7 +1758,8 @@ async def send_digest(
         else:
             payload = {"subject": subject, "body": body}
             recipient = config["email_to"]
-        delivery_id = _insert_delivery(key, channel, recipient, payload, candidate_ids)
+        stored_payload = _stored_delivery_payload(payload, resurfaced_quote_id)
+        delivery_id = _insert_delivery(key, channel, recipient, stored_payload, candidate_ids)
 
         pending.append((channel, payload, delivery_id))
 
@@ -1786,11 +1816,16 @@ async def retry_delivery(delivery_id: str, values: dict | None = None) -> dict:
     config = digest_config(values)
     channel = delivery["channel"]
     try:
-        payload = json.loads(delivery["payload"] or "{}")
+        raw_payload = json.loads(delivery["payload"] or "{}")
     except (TypeError, json.JSONDecodeError):
         error = "Stored delivery payload is invalid"
         _delivery_result(delivery_id, False, error)
         return {"id": delivery_id, "status": "failed", "error": error}
+    if not isinstance(raw_payload, dict):
+        error = "Stored delivery payload is invalid"
+        _delivery_result(delivery_id, False, error)
+        return {"id": delivery_id, "status": "failed", "error": error}
+    payload, retry_quote_id = _extract_delivery_payload(raw_payload)
     try:
         if channel == "discord":
             await _send_discord(config, payload)
@@ -1815,10 +1850,6 @@ async def retry_delivery(delivery_id: str, values: dict | None = None) -> dict:
                 ]
             except (TypeError, ValueError, json.JSONDecodeError):
                 candidate_ids = []
-            retry_quote = _preview_resurfaced_quote(config)
-            retry_quote_id = (
-                int(retry_quote["id"]) if retry_quote is not None else None
-            )
             _mark_period_sent(
                 delivery["period_key"],
                 candidate_ids,
