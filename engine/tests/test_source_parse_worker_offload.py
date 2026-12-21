@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import html
 import json
 import re
-import sys
 import threading
 import time
 import uuid
@@ -83,11 +83,10 @@ def _build_rss_feed(count: int, *, prefix: str = "RSS") -> bytes:
 
 
 async def _run_with_ticker(coro):
-    # Parser threads can hold the GIL for a full switch interval each time the loop
-    # needs it, which adds up on slow runners. Hand it over sooner so the measured
-    # stall reflects work done on the loop itself.
-    switch_interval = sys.getswitchinterval()
-    sys.setswitchinterval(0.0005)
+    # A full collection scans every imported module and pauses all threads for about
+    # 100 ms on CI. Freeze that existing heap so stalls reflect the work under test.
+    gc.collect()
+    gc.freeze()
     task = asyncio.create_task(coro)
     ticks = 0
     max_stall_ms = 0.0
@@ -106,7 +105,7 @@ async def _run_with_ticker(coro):
         result = await task
     finally:
         await ticker_task
-        sys.setswitchinterval(switch_interval)
+        gc.unfreeze()
     return result, ticks, max_stall_ms
 
 
