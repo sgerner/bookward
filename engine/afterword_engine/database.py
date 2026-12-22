@@ -2863,6 +2863,8 @@ DEFAULT_SOURCES = (
     ("Goodreads · Literary fiction", "https://www.goodreads.com/genres/literary-fiction", 1),
     ("Publishers Weekly · Starred reviews this week", "https://www.publishersweekly.com/pw/reviews/starred.html", 1),
     ("Penguin Random House · New releases", "https://www.penguinrandomhouse.com/books/new-releases/", 1),
+    # Handled in author_releases.py, which reads the URL as a marker.
+    ("Open Library · New books by authors you've read", "https://openlibrary.org/authors?new=from-your-reading", 1),
     ("Open Library · Mystery & detective", "https://openlibrary.org/subjects/mystery_and_detective_stories.json?limit=50", 0),
     ("Open Library · Literary fiction", "https://openlibrary.org/subjects/literary_fiction.json?limit=50", 0),
     ("NYT Books overview · API key required", "https://api.nytimes.com/svc/books/v3/lists/overview.json", 0),

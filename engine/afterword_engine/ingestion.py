@@ -36,6 +36,12 @@ from bs4 import (
     ProcessingInstruction,
     Tag,
 )
+from .author_releases import (
+    AUTHOR_RELEASES_NAME,
+    AUTHOR_RELEASES_URL,
+    load_rated_works,
+    collect_author_releases,
+)
 from .book_format import (
     normalize_book_format,
     parse_csv_book_format,
@@ -7735,6 +7741,17 @@ async def _fetch_and_parse_source(
     lifecycle: str = "permanent",
 ):
     effective_lifecycle = "one_time" if lifecycle == "one_time" else "permanent"
+    if url == AUTHOR_RELEASES_URL:
+        works = await asyncio.to_thread(load_rated_works)
+        async with _shared_or_owned_source_client() as client:
+            documents = await collect_author_releases(
+                lambda path: _request_openlibrary_json(client, path), works
+            )
+        _LAST_SOURCE_PARSE_URL.set(url)
+        _LAST_SOURCE_PARSE_TITLE.set(AUTHOR_RELEASES_NAME)
+        items = _clean_parsed_subjects(_parse_open_library({"works": documents}, url))
+        result = ("application/json", items)
+        return (*result, url) if include_resolved_url else result
     request_url = _nyt_request_url(_apple_artwork_request_url(url))
     if _is_goodreads_blog_source(url):
         async with _source_client() as client:
