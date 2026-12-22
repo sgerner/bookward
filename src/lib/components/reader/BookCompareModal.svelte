@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import {
     ArrowUpToLine,
     BookOpen,
@@ -50,6 +51,15 @@
     })),
   );
 
+  let closeButton = $state<HTMLButtonElement | null>(null);
+
+  async function removeBook(bookId: number) {
+    onRemoveBook?.(bookId);
+    await tick();
+    // The focused Remove button is gone; keep keyboard focus in the dialog.
+    if (open) closeButton?.focus();
+  }
+
   const columnCount = $derived(Math.max(2, Math.min(4, entries.length)));
 </script>
 
@@ -85,6 +95,7 @@
       </div>
       <button
         type="button"
+        bind:this={closeButton}
         data-book-compare-close
         class="btn-icon btn-icon-sm min-h-10 min-w-10 shrink-0 preset-tonal-surface"
         aria-label="Close book comparison"
@@ -128,7 +139,7 @@
                   data-compare-remove={formatted.id}
                   class="btn btn-sm min-h-9 shrink-0 preset-tonal-surface px-2.5 text-xs"
                   aria-label={`Remove ${formatted.title} from comparison`}
-                  onclick={() => onRemoveBook(formatted.id)}
+                  onclick={() => removeBook(formatted.id)}
                 >
                   <X size={14} aria-hidden="true" />
                   <span>Remove</span>

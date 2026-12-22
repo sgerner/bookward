@@ -1774,7 +1774,7 @@ def test_reading_history_returns_verified_cover_url_and_omits_unverified_or_inva
             (
                 empty_cover_id,
                 "/works/OL22222W",
-                "   ",
+                "http://[bad",
                 False,
             ),
             (

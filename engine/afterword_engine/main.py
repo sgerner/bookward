@@ -13277,9 +13277,12 @@ def _verified_read_metadata_for_scoring(
     raw_cover_url = str(read.get("rm_cover_url") or "").strip()
     verified_cover_url: str | None = None
     if raw_cover_url:
-        parsed_cover = urlparse(raw_cover_url)
-        if parsed_cover.scheme.lower() in {"http", "https"} and parsed_cover.hostname:
-            verified_cover_url = raw_cover_url
+        try:
+            parsed_cover = urlparse(raw_cover_url)
+            if parsed_cover.scheme.lower() in {"http", "https"} and parsed_cover.hostname:
+                verified_cover_url = raw_cover_url
+        except ValueError:
+            pass  # A malformed stored URL must not break the whole history.
     return {
         "description": str(read.get("rm_description") or ""),
         "genres": read.get("rm_genres") or "[]",

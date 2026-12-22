@@ -358,6 +358,7 @@ describe("BookCompareModal in Chromium", () => {
       focusedIdAfterAutoClose: string | null;
       markReadCalls: number[];
       openAfterMarkRead: boolean;
+      closeFocusedAfterRemove: boolean;
     }>(`
       (async () => {
         window.__resetCompareHostCalls();
@@ -372,6 +373,7 @@ describe("BookCompareModal in Chromium", () => {
         document.querySelector('[data-compare-remove="103"]').click();
         await new Promise((r) => setTimeout(r, 40));
         const afterFirstRemoveColumns = document.querySelectorAll('[data-compare-book-column]').length;
+        const closeFocusedAfterRemove = document.activeElement?.hasAttribute('data-book-compare-close') ?? false;
 
         document.querySelector('[data-compare-remove="101"]').click();
         await new Promise((r) => setTimeout(r, 40));
@@ -387,6 +389,7 @@ describe("BookCompareModal in Chromium", () => {
         return {
           initialColumns,
           afterFirstRemoveColumns,
+          closeFocusedAfterRemove,
           moveToTopCalls: afterSecondRemoveState.moveToTopCalls,
           openAfterSecondRemove: afterSecondRemoveState.open,
           focusedIdAfterAutoClose,
@@ -398,6 +401,7 @@ describe("BookCompareModal in Chromium", () => {
 
     expect(result.initialColumns).toBe(3);
     expect(result.afterFirstRemoveColumns).toBe(2);
+    expect(result.closeFocusedAfterRemove).toBe(true);
     expect(result.moveToTopCalls).toEqual([103]);
     expect(result.openAfterSecondRemove).toBe(false);
     expect(result.focusedIdAfterAutoClose).toBe("bulk-fallback");
