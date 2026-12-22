@@ -100,6 +100,56 @@ describe("GET /api/recommendations proxy", () => {
     expect(body.similar_anchor).toEqual(anchor);
   });
 
+  it("forwards similar_to_list to engine and returns parsed list similar_anchor metadata", async () => {
+    mockedEngineWithHeaders.mockReset();
+    const anchor = {
+      entity_type: "list",
+      entity_id: 7,
+      title: "Cozy Space Opera",
+      author: "",
+      cache_status: "cached",
+      seed_count: 2,
+      total_seed_count: 3,
+    };
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [],
+      headers: new Headers({
+        "X-Bookward-Has-More": "false",
+        "X-Bookward-Similar-Anchor": JSON.stringify(anchor),
+      }),
+    });
+
+    const response = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&similar_to_list=7",
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngineWithHeaders).toHaveBeenCalledTimes(1);
+    const [path] = mockedEngineWithHeaders.mock.calls[0];
+    expect(path).toContain("similar_to_list=7");
+    expect(response.headers.get("X-Bookward-Similar-Anchor")).toBe(
+      JSON.stringify(anchor),
+    );
+    const body = await response.json();
+    expect(body.similar_anchor).toEqual(anchor);
+  });
+
+  it("rejects similar_to_list combined with other similarity anchors or invalid IDs with HTTP 400", async () => {
+    mockedEngineWithHeaders.mockReset();
+    for (const query of [
+      "status=recommended&similar_to_list=7&similar_to_read=1",
+      "status=recommended&similar_to_list=7&similar_to_candidate=2",
+      "status=recommended&similar_to_list=0",
+    ]) {
+      const response = await GET(
+        makeEvent(`http://bookward.test/api/recommendations?${query}`),
+      );
+      expect(response.status).toBe(400);
+    }
+    expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
+  });
+
   it("forwards multiple exclude_genre values while trimming empties and deduplicating", async () => {
     mockedEngineWithHeaders.mockReset();
     mockedEngineWithHeaders.mockResolvedValueOnce({
@@ -323,6 +373,7 @@ describe("GET /api/recommendations proxy", () => {
     for (const query of [
       "status=recommended&search=space&search_mode=semantic&similar_to_read=42",
       "status=recommended&search=space&search_mode=semantic&similar_to_candidate=9",
+      "status=recommended&search=space&search_mode=semantic&similar_to_list=7",
       "status=recommended&search=space&search_mode=fuzzy",
     ]) {
       const response = await GET(

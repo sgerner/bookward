@@ -360,6 +360,7 @@
     onHistoryItemDateChanged,
     onRequestRemoveRead,
     onFindSimilar,
+    onFindSimilarList = undefined,
     onOpenSeriesInView,
     onOpenAuthorModal = undefined,
     mutedSeries = [],
@@ -411,6 +412,11 @@
       modalComponent: typeof RemoveReadModal;
     }) => void;
     onFindSimilar?: (book: { id: number; title: string; author: string }) => void;
+    onFindSimilarList?: (list: {
+      id: number;
+      name: string;
+      itemCount: number;
+    }) => void;
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
     onOpenAuthorModal?: (
       author: string,
@@ -6400,6 +6406,7 @@
         {profileHeaders}
         onSelectList={(id) => (selectedHistoryListId = id)}
         onListsChanged={refreshHistoryCustomLists}
+        {onFindSimilarList}
         onClose={() => (historyListsPanelOpen = false)}
       />
     {/if}

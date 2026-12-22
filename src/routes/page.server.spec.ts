@@ -12882,10 +12882,35 @@ describe("page actions", () => {
     expect(similarSlice.discover_similar_slice).toMatchObject({
       source_id: 14,
       similar_to_read: 10,
+      similar_to_candidate: null,
+      similar_to_list: null,
       q: "starlight",
       genre: "Fantasy",
       author_familiarity: "new_authors",
       release_status: "upcoming",
+    });
+
+    // 3b. similar_to_list -> discover_similar_slice forwards similar_to_list to engine
+    requestedPaths.length = 0;
+    const similarListSlice = (await load({
+      url: new URL("http://afterword.test/?similar_to_list=7&genre=Fantasy"),
+      locals: { user: null },
+    } as never)) as {
+      discover_similar_slice: Record<string, unknown> | null;
+      discover_source_slice: unknown;
+      discover_filtered_slice: unknown;
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
+      "/api/recommendations?status=recommended&limit=24&offset=0&genre=Fantasy&similar_to_list=7",
+    ]);
+    expect(similarListSlice.discover_source_slice).toBeNull();
+    expect(similarListSlice.discover_filtered_slice).toBeNull();
+    expect(similarListSlice.discover_similar_slice).toMatchObject({
+      similar_to_read: null,
+      similar_to_candidate: null,
+      similar_to_list: 7,
+      genre: "Fantasy",
     });
 
     // 4. Paused source + genre still populates recommendation_genres

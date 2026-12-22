@@ -7098,6 +7098,7 @@ def _prepare_tracked_recommendations(
     author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -7123,13 +7124,15 @@ def _prepare_tracked_recommendations(
     session_id: str = "",
     seed_run_id: str | None = None,
 ) -> dict[str, Any]:
-    if similar_to_read is not None and similar_to_candidate is not None:
-        raise HTTPException(
-            status_code=400,
-            detail="Choose either similar_to_read or similar_to_candidate, not both.",
-        )
+    _validate_similarity_anchor_params(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+    )
     has_similarity_anchor = (
-        similar_to_read is not None or similar_to_candidate is not None
+        similar_to_read is not None
+        or similar_to_candidate is not None
+        or similar_to_list is not None
     )
     has_active_semantic_search = (
         str(search_mode or "literal").strip().casefold() == "semantic"
@@ -7595,6 +7598,7 @@ def _prepare_tracked_recommendations(
             author_familiarity=clean_author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             published_after=clean_published_after,
             published_before=clean_published_before,
             release_status=clean_release_status,
@@ -8681,6 +8685,7 @@ def tracked_recommendations_page(
     author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -8721,6 +8726,7 @@ def tracked_recommendations_page(
         author_familiarity=author_familiarity,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,
@@ -8766,6 +8772,7 @@ def tracked_recommendations(
     author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -8809,6 +8816,7 @@ def tracked_recommendations(
             author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -8858,6 +8866,7 @@ def tracked_recommendations(
             author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -13896,97 +13905,315 @@ def _load_similarity_anchor_row(
     return dict(fetched) if fetched is not None else None
 
 
+def _validate_similarity_anchor_params(
+    *,
+    similar_to_read: int | None = None,
+    similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
+) -> None:
+    provided = sum(
+        param is not None
+        for param in (similar_to_read, similar_to_candidate, similar_to_list)
+    )
+    if provided > 1:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Choose only one of similar_to_read, similar_to_candidate, "
+                "or similar_to_list."
+            ),
+        )
+
+
 def _apply_similarity_filter_in_connection(
     con,
     items: list[dict[str, Any]],
     *,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
     candidate_match_keys: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
     | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    entity_type: Literal["read", "candidate"] = (
-        "read" if similar_to_read is not None else "candidate"
-    )
-    entity_id = int(
-        similar_to_read if similar_to_read is not None else similar_to_candidate or 0
-    )
-    anchor_row = _load_similarity_anchor_row(
-        con,
-        entity_type=entity_type,
-        entity_id=entity_id,
-    )
-    if anchor_row is None:
-        return [], {
-            "entity_type": entity_type,
-            "entity_id": entity_id,
-            "title": "",
-            "author": "",
-            "cache_status": "not_found",
-        }
-    anchor_title = str(anchor_row.get("title") or "").strip()
-    anchor_author = str(anchor_row.get("author") or "").strip()
     target_fence = read_embedding_target_fence(con)
     backend_name = target_fence.backend
     model_name = target_fence.model
-    anchor_emb_row = con.execute(
-        "SELECT vector, dimensions FROM embeddings "
-        "WHERE entity_type=? AND entity_id=? AND backend=? AND model=?",
-        (entity_type, entity_id, backend_name, model_name),
-    ).fetchone()
-    anchor_vec = (
-        _cached_vector_values(dict(anchor_emb_row), as_numpy=True)
-        if anchor_emb_row is not None
-        else None
-    )
-    if anchor_vec is None or len(anchor_vec) == 0:
-        return [], {
-            "entity_type": entity_type,
-            "entity_id": entity_id,
-            "title": anchor_title,
-            "author": anchor_author,
-            "cache_status": "uncached",
-        }
-    try:
-        anchor_matrix = normalized_vector_matrix([anchor_vec])
-    except ValueError:
-        return [], {
-            "entity_type": entity_type,
-            "entity_id": entity_id,
-            "title": anchor_title,
-            "author": anchor_author,
-            "cache_status": "uncached",
-        }
-    if anchor_matrix.shape[0] != 1 or not np.any(anchor_matrix[0]):
-        return [], {
-            "entity_type": entity_type,
-            "entity_id": entity_id,
-            "title": anchor_title,
-            "author": anchor_author,
-            "cache_status": "uncached",
-        }
-    anchor_unit = anchor_matrix[0]
-    anchor_dims = int(anchor_matrix.shape[1])
-    anchor_meta = {
-        "entity_type": entity_type,
-        "entity_id": entity_id,
-        "title": anchor_title,
-        "author": anchor_author,
-        "cache_status": "cached",
-    }
-
-    projected_anchor = (
-        _projected_verified_identity_row(anchor_row)
-        if entity_type == "candidate"
-        else anchor_row
-    )
-    anchor_exact_keys, anchor_prefix_keys = book_row_exact_and_prefix_match_keys(
-        projected_anchor
-    )
+    excluded_candidate_ids: set[int] = set()
     anchor_identity_index = WorkIdentityIndex()
-    anchor_identity_index.add_keys(anchor_exact_keys, anchor_prefix_keys)
+
+    if similar_to_list is not None:
+        list_id = int(similar_to_list)
+        try:
+            list_detail = get_custom_list_detail_in_connection(con, list_id)
+        except CustomListNotFoundError:
+            return [], {
+                "entity_type": "list",
+                "entity_id": list_id,
+                "title": "",
+                "author": "",
+                "cache_status": "not_found",
+                "seed_count": 0,
+                "total_seed_count": 0,
+            }
+        list_name = str(list_detail.get("name") or "").strip()
+        list_items = list_detail.get("items") or []
+        total_seed_count = len(list_items)
+        if total_seed_count == 0:
+            return [], {
+                "entity_type": "list",
+                "entity_id": list_id,
+                "title": list_name,
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": 0,
+            }
+
+        list_read_ids: list[int] = []
+        list_candidate_ids: list[int] = []
+        seen_read_ids: set[int] = set()
+        seen_candidate_ids: set[int] = set()
+        for entry in list_items:
+            raw_read_id = entry.get("read_id")
+            if raw_read_id is not None:
+                rid = int(raw_read_id)
+                if rid not in seen_read_ids:
+                    seen_read_ids.add(rid)
+                    list_read_ids.append(rid)
+            raw_cand_id = entry.get("candidate_id")
+            if raw_cand_id is not None:
+                cid = int(raw_cand_id)
+                if cid not in seen_candidate_ids:
+                    seen_candidate_ids.add(cid)
+                    list_candidate_ids.append(cid)
+
+        seed_vectors_by_key: dict[tuple[str, int], np.ndarray] = {}
+        for entity_kind, ids in (
+            ("read", list_read_ids),
+            ("candidate", list_candidate_ids),
+        ):
+            for start in range(0, len(ids), 500):
+                batch_ids = ids[start : start + 500]
+                placeholders = ",".join("?" for _ in batch_ids)
+                fetched_rows = con.execute(
+                    "SELECT entity_id, vector, dimensions FROM embeddings "
+                    f"WHERE entity_type=? AND backend=? AND model=? AND entity_id IN ({placeholders})",
+                    (entity_kind, backend_name, model_name, *batch_ids),
+                ).fetchall()
+                for emb_row in fetched_rows:
+                    vec = _cached_vector_values(dict(emb_row), as_numpy=True)
+                    if vec is not None and len(vec) > 0:
+                        seed_vectors_by_key[(entity_kind, int(emb_row["entity_id"]))] = vec
+
+        raw_seed_vectors: list[np.ndarray] = []
+        expected_dims: int | None = None
+        for entry in list_items:
+            key: tuple[str, int] | None = None
+            if entry.get("read_id") is not None:
+                key = ("read", int(entry["read_id"]))
+            elif entry.get("candidate_id") is not None:
+                key = ("candidate", int(entry["candidate_id"]))
+            if key is None:
+                continue
+            vec = seed_vectors_by_key.get(key)
+            if vec is None:
+                continue
+            if expected_dims is None:
+                expected_dims = int(len(vec))
+            elif int(len(vec)) != expected_dims:
+                continue
+            raw_seed_vectors.append(vec)
+
+        if not raw_seed_vectors or expected_dims is None:
+            return [], {
+                "entity_type": "list",
+                "entity_id": list_id,
+                "title": list_name,
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+
+        try:
+            seed_matrix = normalized_vector_matrix(
+                [vec.tolist() for vec in raw_seed_vectors],
+                dimensions=expected_dims,
+            )
+        except ValueError:
+            return [], {
+                "entity_type": "list",
+                "entity_id": list_id,
+                "title": list_name,
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+        non_zero_mask = np.any(seed_matrix, axis=1)
+        valid_seed_matrix = seed_matrix[non_zero_mask]
+        seed_count = int(valid_seed_matrix.shape[0])
+        if seed_count == 0:
+            return [], {
+                "entity_type": "list",
+                "entity_id": list_id,
+                "title": list_name,
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+
+        centroid = np.mean(valid_seed_matrix.astype(np.float64), axis=0)
+        try:
+            centroid_matrix = normalized_vector_matrix(
+                [centroid.tolist()], dimensions=expected_dims
+            )
+        except ValueError:
+            return [], {
+                "entity_type": "list",
+                "entity_id": list_id,
+                "title": list_name,
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+        if centroid_matrix.shape[0] != 1 or not np.any(centroid_matrix[0]):
+            return [], {
+                "entity_type": "list",
+                "entity_id": list_id,
+                "title": list_name,
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+
+        anchor_unit = centroid_matrix[0]
+        anchor_dims = int(centroid_matrix.shape[1])
+        anchor_meta: dict[str, Any] = {
+            "entity_type": "list",
+            "entity_id": list_id,
+            "title": list_name,
+            "author": "",
+            "cache_status": "cached",
+            "seed_count": seed_count,
+            "total_seed_count": total_seed_count,
+        }
+
+        excluded_candidate_ids.update(list_candidate_ids)
+        for start in range(0, len(list_read_ids), 500):
+            batch_ids = list_read_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in batch_ids)
+            read_rows = con.execute(
+                f"SELECT * FROM reads WHERE id IN ({placeholders})",
+                tuple(batch_ids),
+            ).fetchall()
+            for read_row in read_rows:
+                exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(
+                    dict(read_row)
+                )
+                anchor_identity_index.add_keys(exact_keys, prefix_keys)
+        if list_candidate_ids:
+            projection = _candidate_quality_identity_projection(con)
+            for start in range(0, len(list_candidate_ids), 500):
+                batch_ids = list_candidate_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in batch_ids)
+                cand_rows = con.execute(
+                    f"SELECT c.*, {projection} "
+                    "FROM candidates c "
+                    "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+                    f"WHERE c.id IN ({placeholders})",
+                    tuple(batch_ids),
+                ).fetchall()
+                for cand_row in cand_rows:
+                    projected = _projected_verified_identity_row(dict(cand_row))
+                    exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(
+                        projected
+                    )
+                    anchor_identity_index.add_keys(exact_keys, prefix_keys)
+    else:
+        entity_type: Literal["read", "candidate"] = (
+            "read" if similar_to_read is not None else "candidate"
+        )
+        entity_id = int(
+            similar_to_read if similar_to_read is not None else similar_to_candidate or 0
+        )
+        anchor_row = _load_similarity_anchor_row(
+            con,
+            entity_type=entity_type,
+            entity_id=entity_id,
+        )
+        if anchor_row is None:
+            return [], {
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "title": "",
+                "author": "",
+                "cache_status": "not_found",
+            }
+        anchor_title = str(anchor_row.get("title") or "").strip()
+        anchor_author = str(anchor_row.get("author") or "").strip()
+        anchor_emb_row = con.execute(
+            "SELECT vector, dimensions FROM embeddings "
+            "WHERE entity_type=? AND entity_id=? AND backend=? AND model=?",
+            (entity_type, entity_id, backend_name, model_name),
+        ).fetchone()
+        anchor_vec = (
+            _cached_vector_values(dict(anchor_emb_row), as_numpy=True)
+            if anchor_emb_row is not None
+            else None
+        )
+        if anchor_vec is None or len(anchor_vec) == 0:
+            return [], {
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "title": anchor_title,
+                "author": anchor_author,
+                "cache_status": "uncached",
+            }
+        try:
+            anchor_matrix = normalized_vector_matrix([anchor_vec])
+        except ValueError:
+            return [], {
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "title": anchor_title,
+                "author": anchor_author,
+                "cache_status": "uncached",
+            }
+        if anchor_matrix.shape[0] != 1 or not np.any(anchor_matrix[0]):
+            return [], {
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "title": anchor_title,
+                "author": anchor_author,
+                "cache_status": "uncached",
+            }
+        anchor_unit = anchor_matrix[0]
+        anchor_dims = int(anchor_matrix.shape[1])
+        anchor_meta = {
+            "entity_type": entity_type,
+            "entity_id": entity_id,
+            "title": anchor_title,
+            "author": anchor_author,
+            "cache_status": "cached",
+        }
+        if entity_type == "candidate":
+            excluded_candidate_ids.add(entity_id)
+
+        projected_anchor = (
+            _projected_verified_identity_row(anchor_row)
+            if entity_type == "candidate"
+            else anchor_row
+        )
+        anchor_exact_keys, anchor_prefix_keys = book_row_exact_and_prefix_match_keys(
+            projected_anchor
+        )
+        anchor_identity_index.add_keys(anchor_exact_keys, anchor_prefix_keys)
 
     eligible_items: list[dict[str, Any]] = []
     for item in items:
@@ -13994,7 +14221,7 @@ def _apply_similarity_filter_in_connection(
         if raw_id is None:
             continue
         cid = int(raw_id)
-        if entity_type == "candidate" and cid == entity_id:
+        if cid in excluded_candidate_ids:
             continue
         if candidate_match_keys is not None and cid in candidate_match_keys:
             cand_exact, cand_prefix = candidate_match_keys[cid]
@@ -14055,6 +14282,7 @@ def _apply_similarity_filter(
     *,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
     candidate_match_keys: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
@@ -14066,6 +14294,7 @@ def _apply_similarity_filter(
             items,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             candidate_match_keys=candidate_match_keys,
         )
     with connect() as read_con:
@@ -14074,6 +14303,7 @@ def _apply_similarity_filter(
             items,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             candidate_match_keys=candidate_match_keys,
         )
 
@@ -14508,6 +14738,7 @@ def _recommendation_rows(
     author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -14531,11 +14762,11 @@ def _recommendation_rows(
     include_content_warnings: bool = True,
     private: dict[str, str] | None = None,
 ):
-    if similar_to_read is not None and similar_to_candidate is not None:
-        raise HTTPException(
-            status_code=400,
-            detail="Choose either similar_to_read or similar_to_candidate, not both.",
-        )
+    _validate_similarity_anchor_params(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+    )
     if candidate_ids is not None:
         clean_candidate_ids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
         if not clean_candidate_ids:
@@ -14920,12 +15151,17 @@ def _recommendation_rows(
                 on_loan_only=clean_on_loan_only,
             )
         ]
-    if similar_to_read is not None or similar_to_candidate is not None:
+    if (
+        similar_to_read is not None
+        or similar_to_candidate is not None
+        or similar_to_list is not None
+    ):
         visible, anchor_meta = _apply_similarity_filter(
             connection,
             visible,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             candidate_match_keys=candidate_match_keys,
         )
         if page_summary is not None:
@@ -15127,6 +15363,7 @@ def recommendation_list(
     author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -15177,6 +15414,7 @@ def recommendation_list(
             author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -15251,6 +15489,7 @@ def recommendation_list(
             author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -15331,6 +15570,7 @@ def recommendations(
     author_familiarity: Annotated[Literal["all", "read_authors", "new_authors", "followed_authors"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
+    similar_to_list: Annotated[int | None, Query(ge=1)] = None,
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
@@ -15349,13 +15589,15 @@ def recommendations(
         ),
     ] = None,
 ):
-    if similar_to_read is not None and similar_to_candidate is not None:
-        raise HTTPException(
-            status_code=400,
-            detail="Choose either similar_to_read or similar_to_candidate, not both.",
-        )
+    _validate_similarity_anchor_params(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+    )
     if search_mode == "semantic" and (
-        similar_to_read is not None or similar_to_candidate is not None
+        similar_to_read is not None
+        or similar_to_candidate is not None
+        or similar_to_list is not None
     ):
         raise HTTPException(
             status_code=400,
@@ -15398,6 +15640,7 @@ def recommendations(
         author_familiarity=author_familiarity,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
         published_after=clean_published_after,
         published_before=clean_published_before,
         release_status=clean_release_status,
@@ -23316,6 +23559,7 @@ def api_recommendations(
     author_familiarity: Annotated[Literal["all", "read_authors", "new_authors", "followed_authors"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
+    similar_to_list: Annotated[int | None, Query(ge=1)] = None,
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
@@ -23349,6 +23593,7 @@ def api_recommendations(
         author_familiarity=author_familiarity,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,

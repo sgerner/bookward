@@ -954,6 +954,7 @@ export type DiscoverSessionContext = {
   authorFamiliarity?: AuthorFamiliarity;
   similarToRead?: number | null;
   similarToCandidate?: number | null;
+  similarToList?: number | null;
   publishedAfter?: number | null;
   publishedBefore?: number | null;
   releaseStatus?: ReleaseStatus;
@@ -1059,6 +1060,7 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedSourceId?: number | null,
     selectedSimilarToRead?: number | null,
     selectedSimilarToCandidate?: number | null,
+    selectedSimilarToList?: number | null,
     selectedExcludeGenres?: readonly string[],
     selectedPublishedAfter?: number | null,
     selectedPublishedBefore?: number | null,
@@ -1669,6 +1671,7 @@ export function createDiscoverSessionController<
     selectedSourceId: number | null = null,
     selectedSimilarToRead: number | null = null,
     selectedSimilarToCandidate: number | null = null,
+    selectedSimilarToList: number | null = null,
     selectedExcludeGenres: readonly string[] = [],
     selectedPublishedAfter: number | null = null,
     selectedPublishedBefore: number | null = null,
@@ -1703,8 +1706,18 @@ export function createDiscoverSessionController<
       selectedSimilarToCandidate > 0
         ? selectedSimilarToCandidate
         : null;
+    const normalizedSimilarToList =
+      normalizedSimilarToRead === null &&
+      normalizedSimilarToCandidate === null &&
+      typeof selectedSimilarToList === "number" &&
+      Number.isSafeInteger(selectedSimilarToList) &&
+      selectedSimilarToList > 0
+        ? selectedSimilarToList
+        : null;
     const hasSimilarityFilter =
-      normalizedSimilarToRead !== null || normalizedSimilarToCandidate !== null;
+      normalizedSimilarToRead !== null ||
+      normalizedSimilarToCandidate !== null ||
+      normalizedSimilarToList !== null;
     const isSemanticSearch =
       selectedSearchMode === "semantic" &&
       Boolean(searchQuery.trim()) &&
@@ -1747,6 +1760,9 @@ export function createDiscoverSessionController<
             : {}),
           ...(normalizedSimilarToCandidate !== null
             ? { similarToCandidate: normalizedSimilarToCandidate }
+            : {}),
+          ...(normalizedSimilarToList !== null
+            ? { similarToList: normalizedSimilarToList }
             : {}),
           ...(selectedPublishedAfter !== null
             ? { publishedAfter: selectedPublishedAfter }
@@ -1915,6 +1931,7 @@ export function createDiscoverSessionController<
       ctx.sourceId ?? null,
       ctx.similarToRead ?? null,
       ctx.similarToCandidate ?? null,
+      ctx.similarToList ?? null,
       ctx.excludeGenres ?? [],
       ctx.publishedAfter ?? null,
       ctx.publishedBefore ?? null,
@@ -1992,8 +2009,18 @@ export function createDiscoverSessionController<
       ctx.similarToCandidate > 0
         ? ctx.similarToCandidate
         : null;
+    const normalizedSimilarToList =
+      normalizedSimilarToRead === null &&
+      normalizedSimilarToCandidate === null &&
+      typeof ctx.similarToList === "number" &&
+      Number.isSafeInteger(ctx.similarToList) &&
+      ctx.similarToList > 0
+        ? ctx.similarToList
+        : null;
     const hasSimilarityFilter =
-      normalizedSimilarToRead !== null || normalizedSimilarToCandidate !== null;
+      normalizedSimilarToRead !== null ||
+      normalizedSimilarToCandidate !== null ||
+      normalizedSimilarToList !== null;
     const isSemanticSearch =
       ctx.searchMode === "semantic" &&
       Boolean(ctx.search.trim()) &&
@@ -2040,6 +2067,9 @@ export function createDiscoverSessionController<
                 : {}),
               ...(normalizedSimilarToCandidate !== null
                 ? { similarToCandidate: normalizedSimilarToCandidate }
+                : {}),
+              ...(normalizedSimilarToList !== null
+                ? { similarToList: normalizedSimilarToList }
                 : {}),
               ...(ctx.publishedAfter !== undefined && ctx.publishedAfter !== null
                 ? { publishedAfter: ctx.publishedAfter }

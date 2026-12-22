@@ -96,6 +96,7 @@ const querySchema = z
       .optional(),
     similar_to_read: positiveIdSchema.optional(),
     similar_to_candidate: positiveIdSchema.optional(),
+    similar_to_list: positiveIdSchema.optional(),
     published_after: publicationYearSchema.optional(),
     published_before: publicationYearSchema.optional(),
     release_status: z.preprocess(
@@ -169,13 +170,16 @@ const querySchema = z
     ),
   })
   .refine(
-    (data) =>
-      !(
-        data.similar_to_read !== undefined &&
-        data.similar_to_candidate !== undefined
-      ),
+    (data) => {
+      const provided =
+        Number(data.similar_to_read !== undefined) +
+        Number(data.similar_to_candidate !== undefined) +
+        Number(data.similar_to_list !== undefined);
+      return provided <= 1;
+    },
     {
-      message: "Choose either similar_to_read or similar_to_candidate, not both.",
+      message:
+        "Choose only one of similar_to_read, similar_to_candidate, or similar_to_list.",
     },
   )
   .refine(
@@ -183,7 +187,8 @@ const querySchema = z
       !(
         data.search_mode === "semantic" &&
         (data.similar_to_read !== undefined ||
-          data.similar_to_candidate !== undefined)
+          data.similar_to_candidate !== undefined ||
+          data.similar_to_list !== undefined)
       ),
     {
       message:
@@ -261,6 +266,9 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.similar_to_candidate !== undefined) {
     params.set("similar_to_candidate", String(parsed.data.similar_to_candidate));
+  }
+  if (parsed.data.similar_to_list !== undefined) {
+    params.set("similar_to_list", String(parsed.data.similar_to_list));
   }
   if (parsed.data.published_after !== undefined) {
     params.set("published_after", String(parsed.data.published_after));

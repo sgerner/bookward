@@ -519,3 +519,235 @@ def test_score_all_caches_embeddings_when_all_reads_are_unrated():
         assert res_zero.status_code == 200
         assert json.loads(res_zero.headers["X-Bookward-Similar-Anchor"])["cache_status"] == "cached"
         assert [item["id"] for item in res_zero.json()] == [cand_clockwork_id, cand_glacier_id]
+
+
+def test_similar_to_list_centroid_ranks_candidates_excludes_members_and_paginates(
+    monkeypatch,
+):
+    initialize(seed_demo=False)
+    monkeypatch.setattr(
+        embeddings,
+        "get_embedder",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("embedder must not be called")),
+    )
+
+    with transaction() as con:
+        _set_embedding_target(con, backend="local", model="hashing-768")
+        source_a = _insert_source(con, "Feed A", "https://example.com/a.xml")
+        source_b = _insert_source(con, "Feed B", "https://example.com/b.xml")
+
+        # List members: one read along +X and one candidate along +Y -> unit centroid along (1, 1, 0, 0) / sqrt(2)
+        list_read_id = _insert_read(con, title="Wayfarers", author="Becky Chambers")
+        list_cand_id = _insert_candidate(
+            con,
+            title="Station Eternity",
+            author="Mur Lafferty",
+            source_id=source_a,
+            score=92.0,
+            status="saved",
+            genres=["Science Fiction"],
+        )
+        # Duplicate edition of list candidate (recommended) must be excluded via WorkIdentityIndex
+        dup_cand_id = _insert_candidate(
+            con,
+            title="Station Eternity: A Novel",
+            author="Mur Lafferty",
+            source_id=source_b,
+            score=95.0,
+            status="recommended",
+            genres=["Science Fiction"],
+        )
+        # Duplicate edition of list read must also be excluded via WorkIdentityIndex
+        dup_read_cand_id = _insert_candidate(
+            con,
+            title="Wayfarers: Deluxe Edition",
+            author="Becky Chambers",
+            source_id=source_b,
+            score=96.0,
+            status="recommended",
+            genres=["Science Fiction"],
+        )
+        # Uncached list item to test partial seed_count < total_seed_count
+        uncached_list_read_id = _insert_read(con, title="Uncached Cozy", author="A. Writer")
+
+        # Candidates to rank:
+        # centroid_best along (1, 1, 0, 0) -> cosine 1.0
+        # tie_high and tie_low along (1, 0, 0, 0) -> cosine 0.707, broken by score (85 > 45)
+        # far along (0, 0, 1, 0) -> cosine 0.0
+        centroid_best_id = _insert_candidate(
+            con,
+            title="Cozy Orbital Tea",
+            author="Nora Bright",
+            source_id=source_a,
+            score=40.0,
+            genres=["Science Fiction"],
+        )
+        tie_low_id = _insert_candidate(
+            con,
+            title="Quiet Nebula",
+            author="Liam Frost",
+            source_id=source_a,
+            score=45.0,
+            genres=["Science Fiction"],
+        )
+        tie_high_id = _insert_candidate(
+            con,
+            title="Starlight Diner",
+            author="Maya Chen",
+            source_id=source_b,
+            score=85.0,
+            genres=["Science Fiction"],
+        )
+        far_id = _insert_candidate(
+            con,
+            title="Tax Accounting Manual",
+            author="R. Ledger",
+            source_id=source_a,
+            score=99.0,
+            genres=["Business"],
+        )
+
+        # Non-unit raw magnitudes to verify row-normalization before pooling
+        _insert_embedding(con, entity_type="read", entity_id=list_read_id, vector=[10.0, 0.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=list_cand_id, vector=[0.0, 2.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=dup_cand_id, vector=[1.0, 1.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=dup_read_cand_id, vector=[1.0, 1.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=centroid_best_id, vector=[1.0, 1.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=tie_low_id, vector=[1.0, 0.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=tie_high_id, vector=[1.0, 0.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=far_id, vector=[0.0, 0.0, 1.0, 0.0])
+
+        cur = con.execute(
+            "INSERT INTO custom_lists(name, description) VALUES (?, ?)",
+            ("Cozy Space Opera", "Found family in space"),
+        )
+        list_id = int(cur.lastrowid)
+        con.execute(
+            "INSERT INTO custom_list_items(list_id, read_id, position) VALUES (?, ?, 1)",
+            (list_id, list_read_id),
+        )
+        con.execute(
+            "INSERT INTO custom_list_items(list_id, candidate_id, position) VALUES (?, ?, 2)",
+            (list_id, list_cand_id),
+        )
+        con.execute(
+            "INSERT INTO custom_list_items(list_id, read_id, position) VALUES (?, ?, 3)",
+            (list_id, uncached_list_read_id),
+        )
+
+        # Also create an empty list and an uncached list
+        empty_list_id = int(
+            con.execute(
+                "INSERT INTO custom_lists(name, description) VALUES (?, ?)",
+                ("Empty Shelf", ""),
+            ).lastrowid
+        )
+        uncached_list_id = int(
+            con.execute(
+                "INSERT INTO custom_lists(name, description) VALUES (?, ?)",
+                ("Fresh Uncached List", ""),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO custom_list_items(list_id, read_id, position) VALUES (?, ?, 1)",
+            (uncached_list_id, uncached_list_read_id),
+        )
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        res = client.get(
+            f"/api/recommendations?status=recommended&similar_to_list={list_id}&limit=10",
+            headers=headers,
+        )
+        assert res.status_code == 200
+        assert res.headers["X-Bookward-Has-More"] == "false"
+        anchor = json.loads(res.headers["X-Bookward-Similar-Anchor"])
+        assert anchor == {
+            "entity_type": "list",
+            "entity_id": list_id,
+            "title": "Cozy Space Opera",
+            "author": "",
+            "cache_status": "cached",
+            "seed_count": 2,
+            "total_seed_count": 3,
+        }
+        ids = [item["id"] for item in res.json()]
+        assert dup_cand_id not in ids
+        assert dup_read_cand_id not in ids
+        assert list_cand_id not in ids
+        assert ids == [centroid_best_id, tie_high_id, tie_low_id, far_id]
+
+        # Pagination stability
+        page1 = client.get(
+            f"/api/recommendations?status=recommended&similar_to_list={list_id}&limit=2&offset=0",
+            headers=headers,
+        )
+        page2 = client.get(
+            f"/api/recommendations?status=recommended&similar_to_list={list_id}&limit=2&offset=2",
+            headers=headers,
+        )
+        assert page1.status_code == 200 and page1.headers["X-Bookward-Has-More"] == "true"
+        assert page2.status_code == 200 and page2.headers["X-Bookward-Has-More"] == "false"
+        assert [item["id"] for item in page1.json()] == [centroid_best_id, tie_high_id]
+        assert [item["id"] for item in page2.json()] == [tie_low_id, far_id]
+
+        # Empty list returns uncached with 0/0 counts
+        empty_res = client.get(
+            f"/api/recommendations?status=recommended&similar_to_list={empty_list_id}",
+            headers=headers,
+        )
+        assert empty_res.status_code == 200
+        assert empty_res.json() == []
+        assert json.loads(empty_res.headers["X-Bookward-Similar-Anchor"]) == {
+            "entity_type": "list",
+            "entity_id": empty_list_id,
+            "title": "Empty Shelf",
+            "author": "",
+            "cache_status": "uncached",
+            "seed_count": 0,
+            "total_seed_count": 0,
+        }
+
+        # Uncached list returns uncached with 0/1 counts
+        uncached_res = client.get(
+            f"/api/recommendations?status=recommended&similar_to_list={uncached_list_id}",
+            headers=headers,
+        )
+        assert uncached_res.status_code == 200
+        assert uncached_res.json() == []
+        assert json.loads(uncached_res.headers["X-Bookward-Similar-Anchor"]) == {
+            "entity_type": "list",
+            "entity_id": uncached_list_id,
+            "title": "Fresh Uncached List",
+            "author": "",
+            "cache_status": "uncached",
+            "seed_count": 0,
+            "total_seed_count": 1,
+        }
+
+        # Missing list returns not_found
+        missing_res = client.get(
+            "/api/recommendations?status=recommended&similar_to_list=999999",
+            headers=headers,
+        )
+        assert missing_res.status_code == 200
+        assert missing_res.json() == []
+        assert json.loads(missing_res.headers["X-Bookward-Similar-Anchor"]) == {
+            "entity_type": "list",
+            "entity_id": 999999,
+            "title": "",
+            "author": "",
+            "cache_status": "not_found",
+            "seed_count": 0,
+            "total_seed_count": 0,
+        }
+
+        # Mutual exclusion returns HTTP 400
+        for bad_query in (
+            f"status=recommended&similar_to_list={list_id}&similar_to_read={list_read_id}",
+            f"status=recommended&similar_to_list={list_id}&similar_to_candidate={list_cand_id}",
+            f"status=recommended&similar_to_list={list_id}&search=cozy&search_mode=semantic",
+        ):
+            bad_res = client.get(f"/api/recommendations?{bad_query}", headers=headers)
+            assert bad_res.status_code == 400
+
