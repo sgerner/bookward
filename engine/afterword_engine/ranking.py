@@ -1184,17 +1184,14 @@ def rank_candidates_with_profile(
                             f"Reduced: predicted {predicted} from your reading history"
                         )
             if candidate.get("llm_save_chance") is not None:
+                # The delta is relative to the average; the wording is absolute.
                 save_delta = float(candidate.get("llm_save_adjustment") or 0.0)
-                if abs(save_delta) >= 1e-6:
-                    save_pct = round(float(candidate["llm_save_chance"]))
-                    if save_delta > 0:
-                        positive_reasons.append(
-                            f"Likely to save ({save_pct}% chance from past decisions)"
-                        )
-                    else:
-                        caveat_reasons.append(
-                            f"Reduced: unlikely to save ({save_pct}% chance from past decisions)"
-                        )
+                chance = float(candidate["llm_save_chance"])
+                detail = f"({round(chance)}% chance from past decisions)"
+                if save_delta >= 1e-6 and chance >= 50:
+                    positive_reasons.append(f"Likely to save {detail}")
+                elif save_delta <= -1e-6 and chance < 50:
+                    caveat_reasons.append(f"Reduced: unlikely to save {detail}")
             if candidate.get("source_name"):
                 source_reasons.append(f"From {candidate['source_name']}")
             if metadata_confidence < 0.65:

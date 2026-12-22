@@ -885,6 +885,15 @@ def test_rank_candidates_legacy_fallback_and_near_zero_deltas():
             "llm_adjustment": 0.0,
         },
     ]
+    # Above or below average, but the wording would contradict the chance itself.
+    for number, title, chance, delta in (
+        (6, "Above Average Unlikely", 30.0, 6.0),
+        (7, "Below Average Likely", 70.0, -6.0),
+    ):
+        candidates.append(
+            {**candidates[3], "id": number, "title": title,
+             "llm_save_chance": chance, "llm_save_adjustment": delta}
+        )
     read_vectors = [np.ones(4, dtype=np.float32)]
     candidate_vectors = [np.ones(4, dtype=np.float32) for _ in candidates]
     ranked = {
@@ -902,3 +911,6 @@ def test_rank_candidates_legacy_fallback_and_near_zero_deltas():
 
     assert not any("predicted" in item.casefold() for item in ranked["Near Zero Components"])
     assert not any("to save" in item.casefold() for item in ranked["Near Zero Components"])
+
+    for title in ("Above Average Unlikely", "Below Average Likely"):
+        assert not any("to save" in item.casefold() for item in ranked[title])
