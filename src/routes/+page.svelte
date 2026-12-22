@@ -16804,6 +16804,9 @@
             onRefreshCustomLists={() => loadCustomLists(true)}
             dnfDecisions={wrapUpDnfDecisions}
             decisionsHasMore={unfilteredDecisionsHasMore}
+            shortlistBooks={workspaceShortlistBooks}
+            shortlistCount={workspaceShortlistCount}
+            shortlistLoaded={hydratedSlices.saved}
             duplicateReviewOpenRequestVersion={readingHistoryDuplicateOpenVersion}
           />
         {:else}
