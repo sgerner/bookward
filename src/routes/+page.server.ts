@@ -607,15 +607,29 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedDiscoverSourceId = isDiscoverFilterEligible
     ? readDiscoverSourceId(url.searchParams.get("source"))
     : null;
-  const requestedSimilarToRead = isDiscoverFilterEligible
+  const parsedSimilarToRead = isDiscoverFilterEligible
     ? readDiscoverSourceId(url.searchParams.get("similar_to_read"))
     : null;
+  const parsedSimilarToCandidate = isDiscoverFilterEligible
+    ? readDiscoverSourceId(url.searchParams.get("similar_to_candidate"))
+    : null;
+  const parsedSimilarToList = isDiscoverFilterEligible
+    ? readDiscoverSourceId(url.searchParams.get("similar_to_list"))
+    : null;
+  const requestedSimilarParamCount =
+    Number(parsedSimilarToRead !== null) +
+    Number(parsedSimilarToCandidate !== null) +
+    Number(parsedSimilarToList !== null);
+  const requestedSimilarToRead =
+    requestedSimilarParamCount > 1 ? null : parsedSimilarToRead;
   const requestedSimilarToCandidate =
-    isDiscoverFilterEligible && requestedSimilarToRead === null
-      ? readDiscoverSourceId(url.searchParams.get("similar_to_candidate"))
-      : null;
+    requestedSimilarParamCount > 1 ? null : parsedSimilarToCandidate;
+  const requestedSimilarToList =
+    requestedSimilarParamCount > 1 ? null : parsedSimilarToList;
   const hasRequestedSimilarFilter =
-    requestedSimilarToRead !== null || requestedSimilarToCandidate !== null;
+    requestedSimilarToRead !== null ||
+    requestedSimilarToCandidate !== null ||
+    requestedSimilarToList !== null;
   const requestedDiscoverExcludeGenres = isDiscoverFilterEligible
     ? readExcludeGenres(url.searchParams)
     : [];
@@ -691,6 +705,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           params.set("similar_to_read", String(requestedSimilarToRead));
         } else if (requestedSimilarToCandidate !== null) {
           params.set("similar_to_candidate", String(requestedSimilarToCandidate));
+        } else if (requestedSimilarToList !== null) {
+          params.set("similar_to_list", String(requestedSimilarToList));
         }
         for (const genre of requestedDiscoverExcludeGenres) {
           params.append("exclude_genre", genre);
@@ -1057,6 +1073,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   let discoverSimilarSlice: {
     similar_to_read: number | null;
     similar_to_candidate: number | null;
+    similar_to_list: number | null;
     source_id: number | null;
     q: string;
     genre: string;
@@ -1081,6 +1098,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     discoverSimilarSlice = {
       similar_to_read: requestedSimilarToRead,
       similar_to_candidate: requestedSimilarToCandidate,
+      similar_to_list: requestedSimilarToList,
       source_id: discoverSourceNotice ? null : requestedDiscoverSourceId,
       q: requestedDiscoverSearch,
       genre: requestedDiscoverGenre,

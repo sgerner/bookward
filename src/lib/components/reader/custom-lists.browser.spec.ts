@@ -20,6 +20,7 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
             let lists = $state<CustomListSummary[]>([]);
             let selectedListId = $state<number | null>(null);
             let panelRef = $state<{ reloadDetail: (id?: number | null) => Promise<void> } | null>(null);
+            const findSimilarCalls: Array<{ id: number; name: string; itemCount: number }> = [];
 
             async function refreshLists() {
               const res = await fetch('/api/lists');
@@ -33,6 +34,7 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
             (window as unknown as Record<string, unknown>).__listsHost = {
               refreshLists,
               getListsCount: () => lists.length,
+              getFindSimilarCalls: () => [...findSimilarCalls],
             };
 
             $effect(() => {
@@ -68,6 +70,7 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
               profileHeaders={{}}
               onSelectList={(id) => (selectedListId = id)}
               onListsChanged={refreshLists}
+              onFindSimilarList={(list) => findSimilarCalls.push(list)}
             />
           </main>
         `,
@@ -518,6 +521,46 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
         .map((el) => el.textContent?.trim() ?? '')
     `);
     expect(tabNames.some((t) => t.includes("Winter Favorites"))).toBe(true);
+
+    // 5b. Verify Find similar button is enabled on non-empty list and invokes callback,
+    // and disabled on an empty list.
+    const findSimilarEnabled = await session.evaluate<{
+      exists: boolean;
+      disabled: boolean;
+    }>(`(() => {
+      const btn = document.querySelector('[data-custom-list-find-similar-button]');
+      return {
+        exists: Boolean(btn),
+        disabled: Boolean(btn?.hasAttribute('disabled')),
+      };
+    })()`);
+    expect(findSimilarEnabled).toEqual({ exists: true, disabled: false });
+
+    await session.evaluate(`
+      document.querySelector('[data-custom-list-find-similar-button]').click()
+    `);
+    const findSimilarCalls = await session.evaluate<
+      Array<{ id: number; name: string; itemCount: number }>
+    >(`window.__listsHost.getFindSimilarCalls()`);
+    expect(findSimilarCalls).toEqual([
+      { id: 1, name: "2026 Sci-Fi Classics", itemCount: 2 },
+    ]);
+
+    // Switch to Winter Favorites, remove its single item so it is empty, and verify Find similar is disabled
+    await session.evaluate(`(() => {
+      const tabs = Array.from(document.querySelectorAll('[data-custom-list-tab]'));
+      const winterTab = tabs.find((el) => el.textContent?.includes('Winter Favorites'));
+      winterTab?.click();
+    })()`);
+    await waitForExpr(
+      `document.querySelectorAll('[data-custom-list-item]').length === 1`,
+    );
+    await session.evaluate(`
+      document.querySelector('[data-custom-list-item] [data-list-item-remove]').click()
+    `);
+    await waitForExpr(
+      `document.querySelectorAll('[data-custom-list-item]').length === 0 && document.querySelector('[data-custom-list-find-similar-button]')?.hasAttribute('disabled') === true`,
+    );
 
     // 6. Delete remaining lists until none remain and verify detail clears cleanly
     await session.evaluate(`
