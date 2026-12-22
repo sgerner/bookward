@@ -1,6 +1,8 @@
 const env = process.env;
 import type { RequestEvent } from "@sveltejs/kit";
 import {
+  LIBRARR_REQUEST_TIMEOUT_MS,
+  LIBRARR_STREAM_TIMEOUT_MS,
   SERVICE_AUTH_MISMATCH_CODE,
   isServiceAuthMismatchResponse,
   recordServiceAuthMismatchWarning,
@@ -19,6 +21,16 @@ const forwardedHeaders = [
 ];
 const nestedApiMethods = "GET, POST, PUT, DELETE, OPTIONS";
 const rootApiMethods = "GET, OPTIONS";
+const DEFAULT_API_TIMEOUT_MS = 30_000;
+
+function proxyTimeoutMs(encodedPath: string): number {
+  const normalized = encodedPath.replace(/\/+$/, "");
+  if (normalized === "librarr/search/stream") return LIBRARR_STREAM_TIMEOUT_MS;
+  if (normalized === "librarr/search" || normalized === "librarr/download") {
+    return LIBRARR_REQUEST_TIMEOUT_MS;
+  }
+  return DEFAULT_API_TIMEOUT_MS;
+}
 
 function corsHeaders(request: Request, methods = nestedApiMethods) {
   const origin = request.headers.get("origin");
@@ -73,6 +85,11 @@ export async function proxyApi(event: RequestEvent) {
   const clientIp = currentClientIp() ?? resolveClientAddress(event);
   if (clientIp) headers.set("x-bookward-client-ip", clientIp);
 
+  const timeoutSignal = AbortSignal.timeout(proxyTimeoutMs(encodedPath));
+  const signal = event.request.signal
+    ? AbortSignal.any([event.request.signal, timeoutSignal])
+    : timeoutSignal;
+
   let upstream: Response;
   try {
     upstream = await fetch(target, {
@@ -81,7 +98,7 @@ export async function proxyApi(event: RequestEvent) {
       body: ["GET", "HEAD"].includes(event.request.method)
         ? undefined
         : await event.request.arrayBuffer(),
-      signal: AbortSignal.timeout(30_000),
+      signal,
     });
   } catch {
     return new Response(JSON.stringify({ detail: "Bookward API is unavailable" }), {

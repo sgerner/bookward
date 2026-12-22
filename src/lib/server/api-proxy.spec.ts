@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { proxyApi } from "./api-proxy";
 import {
   ENGINE_UNAVAILABLE_MESSAGE,
+  LIBRARR_REQUEST_TIMEOUT_MS,
+  LIBRARR_STREAM_TIMEOUT_MS,
   SERVICE_AUTH_MISMATCH_CODE,
   resetServiceAuthWarningState,
 } from "./engine";
@@ -474,5 +476,99 @@ describe("public API proxy", () => {
       expect(headResponse.status).toBe(200);
       expect(headResponse.headers.get("content-type")).toBe(entry.contentType);
     }
+  });
+
+  it("applies route-aware timeout headroom for Librarr routes and keeps 30s default for standard routes", async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes("/api/v1/librarr/search/stream")) {
+        return new Response("event: complete\ndata: {}\n\n", {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await proxyApi(
+      eventFor(
+        new Request("http://bookward.test/api/v1/librarr/search/stream?q=dune&media_type=ebook"),
+        "librarr/search/stream",
+      ),
+    );
+    await proxyApi(
+      eventFor(
+        new Request("http://bookward.test/api/v1/librarr/search?q=dune&media_type=ebook"),
+        "librarr/search",
+      ),
+    );
+    await proxyApi(
+      eventFor(
+        new Request("http://bookward.test/api/v1/librarr/download", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ media_type: "ebook", result: { id: "1" } }),
+        }),
+        "librarr/download",
+      ),
+    );
+    await proxyApi(
+      eventFor(new Request("http://bookward.test/api/v1/recommendations"), "recommendations"),
+    );
+
+    expect(timeoutSpy).toHaveBeenNthCalledWith(1, LIBRARR_STREAM_TIMEOUT_MS);
+    expect(timeoutSpy).toHaveBeenNthCalledWith(2, LIBRARR_REQUEST_TIMEOUT_MS);
+    expect(timeoutSpy).toHaveBeenNthCalledWith(3, LIBRARR_REQUEST_TIMEOUT_MS);
+    expect(timeoutSpy).toHaveBeenNthCalledWith(4, 30_000);
+  });
+
+  it("propagates client disconnects via AbortSignal.any and passes through HTTP 502 Librarr errors", async () => {
+    let capturedSignal: AbortSignal | null | undefined;
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(async (_url: string, init?: RequestInit) => {
+        capturedSignal = init?.signal;
+        return new Response("event: started\ndata: {}\n\n", {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      })
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Librarr search failed: timed out" }), {
+          status: 502,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const controller = new AbortController();
+    const streamResponse = await proxyApi(
+      eventFor(
+        new Request("http://bookward.test/api/v1/librarr/search/stream?q=dune&media_type=ebook", {
+          signal: controller.signal,
+        }),
+        "librarr/search/stream",
+      ),
+    );
+    expect(streamResponse.status).toBe(200);
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+    controller.abort(new Error("client disconnected"));
+    expect(capturedSignal?.aborted).toBe(true);
+
+    const errResponse = await proxyApi(
+      eventFor(
+        new Request("http://bookward.test/api/v1/librarr/search?q=dune&media_type=ebook"),
+        "librarr/search",
+      ),
+    );
+    expect(errResponse.status).toBe(502);
+    await expect(errResponse.json()).resolves.toEqual({
+      detail: "Librarr search failed: timed out",
+    });
   });
 });
