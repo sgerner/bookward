@@ -19,7 +19,7 @@ Last reviewed: November 15, 2026. Current implementation baseline: main `69a754b
 | Kernel uncertainty | Shipped ESS/(ESS+5) shrinkage. Small balanced AUC gains came with a high-rating tradeoff and intervals including zero; no live benefit established. |
 | Read enrichment and 75/25 fusion | Not adopted. The full-corpus, corrected-capture comparison supersedes the promising subset result: every tested fusion had lower validation balanced AUC than corrected capture. Rich read metadata remains separate from scoring text. |
 | Ordinal learning, interests, text views, metric/facets, pairwise and combinations | Closed without a serving-policy change. Positive development point estimates were inconsistent or uncertain; strict-v2 provenance reruns supersede initial metadata results. |
-| Four hypotheses with a sealed holdout (December 21, 2026) | No ranking change shipped. Subject-taste deltas improved later ratings (balanced AUC `0.5788` to `0.6059`) but not save/reject decisions. The save/reject benchmark leaks outcomes through metadata refreshed after decisions; see the [study](#sealed-holdout-2026-12-21). |
+| Four hypotheses with a sealed holdout (December 21, 2026) | None of the four shipped; the follow-up Claude rating predictions did, as an opt-in. Subject-taste deltas improved later ratings (balanced AUC `0.5788` to `0.6059`) but not save/reject decisions. The save/reject benchmark leaks outcomes through metadata refreshed after decisions; see the [study](#sealed-holdout-2026-12-21). |
 | Reading-experience cues | Not adopted: source coverage failed the frozen gate. Missing cues remain unknown. |
 | Fresh interest correction | Closed without adoption. Both fresh top-eight slates had three interested, three rejected, two already-read responses; the changed slot replaced one rejection with another. Four recovered-synopsis follow-ups were all negative and kept separate from fitting. |
 | Publication era | Ungated historical era models not adopted. A separately implemented per-profile confidence gate can apply at most ±2 points only after all three held-out periods improve; the captured production history abstained. See the operational guide for the implemented policy. |
@@ -3271,7 +3271,7 @@ These experiments did not adopt or deploy a scoring-policy change.
 
 ## Sealed-holdout ranking study: December 21, 2026
 
-**Decision: no ranking change.** One production reader, 1,792 distinct dated rated reads and 191 save/reject decisions, from a read-only snapshot. Four proposals were tuned separately on 975 development targets (decisions: the first 124), frozen, then scored once on 717 later ratings and all decisions. Every score uses only strictly earlier days. The later ratings were sealed for this study but had been examined by earlier ones. Balanced AUC averages 4–5-star versus rest and reversed 1–2-star versus rest. Intervals resample 30-day blocks.
+**Decision: none of the four proposals shipped.** Saved Claude predictions, tested in the follow-up below, shipped as an opt-in. One production reader, 1,792 distinct dated rated reads and 191 save/reject decisions, from a read-only snapshot. Four proposals were tuned separately on 975 development targets (decisions: the first 124), frozen, then scored once on 717 later ratings and all decisions. Every score uses only strictly earlier days. The later ratings were sealed for this study but had been examined by earlier ones. Balanced AUC averages 4–5-star versus rest and reversed 1–2-star versus rest. Intervals resample 30-day blocks.
 
 | Proposal | Development change | Sealed change (95% interval) | Outcome |
 | --- | ---: | ---: | --- |
@@ -3309,6 +3309,54 @@ This is the largest gain recorded for this reader, but it is not evidence for th
 | `gemini-4-helium` 50/50 blend | 0.616 | (+0.016, +0.118) | 3.92 |
 
 Helium minus hydrogen is +0.008 (-0.017, +0.041), so this test does not separate the two. Only the blends beat the current ranker with an interval above zero, and their top picks are barely better. Any persisted LLM score should therefore be blended, not used alone.
+
+**Claude model comparison.** Same prompts and hidden ratings, one agent call per block:
+
+| Scorer | Balanced AUC | Change interval (95%) | Mean stars, top 12 per block |
+| --- | ---: | ---: | ---: |
+| `claude-sonnet-5-6` alone | 0.650 | (+0.012, +0.183) | 3.89 |
+| `claude-haiku-5-5` alone | 0.586 | (-0.056, +0.116) | 3.58 |
+| Current plus 20 points per predicted star (Sonnet) | 0.641 | (+0.033, +0.148) | 3.92 |
+
+Sonnet minus Haiku is +0.064 (+0.005, +0.115), so Haiku's lower price is not worth its loss. Weights from 15 to 30 points per star gave 0.631 to 0.648.
+
+Sonnet also predicted ratings for all 191 save/reject decisions from titles and authors only, using the 1,728 ratings before the first decision. Plain AUC was 0.630 for the current score, 0.687 for Sonnet (change -0.058 to +0.170), and 0.713 for a 50/50 blend (+0.018 to +0.151). The two scores correlate at 0.05. The current score has the advantage of the contaminated metadata described above.
+
+**Shipped as opt-in: saved Claude predictions lead the score.** `llm_scoring.py` saves one prediction per recommended book and adds `20 * (prediction - mean prediction)`, plus the save term described below, capped at 30 points in total, before shelf and interaction adjustments. The production score has a standard deviation of 3.8, so predictions carry roughly twice its weight. The weight was chosen after seeing these results, and session agents made the predictions, not the API at `effort: low`. Repeat the blind test through the API before enabling it.
+
+**Search for a 0.75 score.** Each approach below was new to this reader's data. Star ratings are balanced AUC on the 384 ratings above unless noted.
+
+| Approach | Star ratings |
+| --- | ---: |
+| Open Library community averages | 0.482 |
+| Taste model: 31 Claude-written traits per book, made without seeing any reader ratings, plus author and series history | 0.633 (0.635 on 975 earlier ratings) |
+| Opus with public averages and the taste model's estimates | 0.664 |
+| Best blend of Claude, Sonnet, Opus and taste model | 0.669 |
+
+Independent methods converge near 0.67. The previous volume's own rating predicts the next volume in a series at only 0.679 (257 pairs), so 0.75 is not a realistic target for star ratings.
+
+The 358 later ratings that no LLM test had used were then scored once: current 0.551, Sonnet 0.630, taste model 0.646, current plus Sonnet as shipped 0.629 (change +0.023 to +0.131). The taste model was not shipped because it adds only about 0.01 to Sonnet and needs its own annotation pipeline.
+
+**Save/reject decisions passed 0.75.** Claude read the ratings before the first decision plus all earlier decisions, then predicted the next 50 or 51, for three consecutive groups covering decisions 41 to 191 (51 saves, 100 rejections):
+
+| Scorer | AUC (95% interval) | Saves in top 20 |
+| --- | ---: | ---: |
+| Current | 0.647 (0.549, 0.735) | 10 |
+| Newest publication year first | 0.714 (0.630, 0.788) | — |
+| Sonnet save chance, exploratory prompt | 0.785 (0.702, 0.855) | — |
+| Opus save chance, exploratory prompt | 0.800 (0.724, 0.864) | — |
+| **Shipped formula, shipped wording, Sonnet** | **0.789 (0.704, 0.867)** | **16** |
+
+The shipped formula adds `0.3 * (save chance - mean)` to the rating term. Save weights from 0.1 to 0.4 gave 0.770 to 0.791. The gain over current is +0.027 to +0.260. In the exploratory run the advantage held within the same month and among books of similar age. Caveats: one reader, 151 decisions, the exact prompt was tested on the same decisions as the exploratory one, and listed years are missing more often for rejected books.
+
+**Repeated through the API.** The table's predictions came from session agents. The same blind inputs were then sent to Sonnet 5.6 through the production API with this code's `build_request` and `parse_predictions`:
+
+| Shipped formula | Current | Agents | API |
+| --- | ---: | ---: | ---: |
+| Save/reject AUC, 151 decisions | 0.647 | 0.789 | 0.780 (0.692, 0.857) |
+| Star ratings, 358 later ratings | 0.551 | 0.629 | 0.636 |
+
+The API gains over current were +0.013 to +0.252 and +0.038 to +0.135. This repeats the same test rather than adding new evidence about the reader. All 509 predictions were usable. The nine requests cost $0.84; a batch of 19 or 20 books that reused the cached history cost about $0.013.
 
 **Serving regression.** LLM reranking was applied in every run that recorded a result through November 30 and in none of the 12 from December 3 to 20 (`cache_miss`). Results are computed after the page is served and kept in memory for 15 minutes, so a reader who returns days later never sees them.
 

@@ -178,7 +178,8 @@ AUDIO_MINUTES_MIGRATION_VERSION = 66
 RECOMMENDED_BY_MIGRATION_VERSION = 67
 MOOD_PACE_MIGRATION_VERSION = 68
 BOOK_QUOTES_RESURFACE_MIGRATION_VERSION = 69
-REVIEW_DIMENSIONS_MIGRATION_VERSION = 70
+PREDICTED_RATINGS_MIGRATION_VERSION = 70
+REVIEW_DIMENSIONS_MIGRATION_VERSION = 71
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -2777,6 +2778,19 @@ MIGRATIONS = [
         ALTER TABLE book_quotes ADD COLUMN last_surfaced_at TEXT;
         CREATE INDEX IF NOT EXISTS idx_book_quotes_resurface
             ON book_quotes(last_surfaced_at IS NOT NULL, last_surfaced_at ASC, id ASC);
+        """,
+    ),
+    (
+        PREDICTED_RATINGS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS predicted_ratings (
+            candidate_id INTEGER PRIMARY KEY REFERENCES candidates(id) ON DELETE CASCADE,
+            predicted_rating REAL,
+            save_chance REAL,
+            model TEXT NOT NULL,
+            history_size INTEGER NOT NULL,
+            scored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
         """,
     ),
     (
@@ -8688,6 +8702,7 @@ _LEGACY_PERSONAL_TABLES = (
     "reading_challenges",
     "book_loans",
     "book_quotes",
+    "predicted_ratings",
     "read_completions",
     "reads",
     "candidate_sources",

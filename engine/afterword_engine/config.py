@@ -137,6 +137,11 @@ class Settings(BaseSettings):
     llm_rerank_top_k: int = 24
     llm_rerank_timeout_seconds: float = 25.0
     llm_rerank_max_delta: float = 1.2
+    # Saved full-history Claude predictions. Off until both are set.
+    anthropic_api_key: str = ""
+    llm_scoring_model: str = ""
+    # Hard monthly limit shared by every profile.
+    llm_scoring_monthly_budget_usd: float = 10.0
     # A shared secret between the SvelteKit server and engine. Leave blank only
     # when both containers communicate on a private network.
     service_secret: str = ""

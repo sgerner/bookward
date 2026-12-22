@@ -13,8 +13,8 @@ from afterword_engine import database as db_module
 from afterword_engine import profiles
 from afterword_engine.config import settings
 from afterword_engine.database import (
-    BOOK_QUOTES_RESURFACE_MIGRATION_VERSION,
     MIGRATIONS,
+    PREDICTED_RATINGS_MIGRATION_VERSION,
     REVIEW_DIMENSIONS_MIGRATION_VERSION,
     connect,
     initialize,
@@ -132,15 +132,15 @@ def test_review_dimensions_normalization_validation_and_merge() -> None:
     }
 
 
-def test_migration_70_adds_review_dimensions_column_from_v69(
+def test_migration_71_adds_review_dimensions_column_from_v70(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert BOOK_QUOTES_RESURFACE_MIGRATION_VERSION == 69
-    assert REVIEW_DIMENSIONS_MIGRATION_VERSION == 70
+    assert PREDICTED_RATINGS_MIGRATION_VERSION == 70
+    assert REVIEW_DIMENSIONS_MIGRATION_VERSION == 71
     assert REVIEW_DIMENSIONS_MIGRATION_VERSION <= MIGRATIONS[-1][0]
 
-    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade69_to_70.db"))
+    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade70_to_71.db"))
     monkeypatch.setattr(settings, "backup_dir", "")
     full_migrations = list(MIGRATIONS)
     monkeypatch.setattr(
@@ -149,7 +149,7 @@ def test_migration_70_adds_review_dimensions_column_from_v69(
         [
             entry
             for entry in full_migrations
-            if entry[0] <= BOOK_QUOTES_RESURFACE_MIGRATION_VERSION
+            if entry[0] <= PREDICTED_RATINGS_MIGRATION_VERSION
         ],
     )
     initialize(seed_demo=False)
