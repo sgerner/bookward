@@ -415,7 +415,12 @@ def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
     has no prediction yet stays neutral instead of sinking or leading. The save
     chance is ignored for books already saved.
     """
-    if not scoring_enabled():
+    if not scoring_enabled() or not candidates:
+        return
+    if not rows(
+        "SELECT 1 FROM reads WHERE rating > 0 AND rating <= 5 "
+        "AND COALESCE(exclude_from_recommendations, 0) = 0 LIMIT 1"
+    ):
         return
     saved = {
         int(row["candidate_id"]): (float(row["predicted_rating"]), row["save_chance"])
