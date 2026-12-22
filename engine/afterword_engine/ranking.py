@@ -1170,14 +1170,31 @@ def rank_candidates_with_profile(
 
             if candidate.get("llm_predicted_rating") is not None:
                 predicted = f"{float(candidate['llm_predicted_rating']):.1f} of 5"
-                if float(candidate.get("llm_adjustment") or 0.0) > 0:
-                    positive_reasons.append(
-                        f"Predicted {predicted} from your reading history"
-                    )
-                else:
-                    caveat_reasons.append(
-                        f"Reduced: predicted {predicted} from your reading history"
-                    )
+                raw_rating_delta = candidate.get("llm_rating_adjustment")
+                if raw_rating_delta is None:
+                    raw_rating_delta = candidate.get("llm_adjustment")
+                rating_delta = float(raw_rating_delta or 0.0)
+                if abs(rating_delta) >= 1e-6:
+                    if rating_delta > 0:
+                        positive_reasons.append(
+                            f"Predicted {predicted} from your reading history"
+                        )
+                    else:
+                        caveat_reasons.append(
+                            f"Reduced: predicted {predicted} from your reading history"
+                        )
+            if candidate.get("llm_save_chance") is not None:
+                save_delta = float(candidate.get("llm_save_adjustment") or 0.0)
+                if abs(save_delta) >= 1e-6:
+                    save_pct = round(float(candidate["llm_save_chance"]))
+                    if save_delta > 0:
+                        positive_reasons.append(
+                            f"Likely to save ({save_pct}% chance from past decisions)"
+                        )
+                    else:
+                        caveat_reasons.append(
+                            f"Reduced: unlikely to save ({save_pct}% chance from past decisions)"
+                        )
             if candidate.get("source_name"):
                 source_reasons.append(f"From {candidate['source_name']}")
             if metadata_confidence < 0.65:

@@ -437,12 +437,22 @@ def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
         if int(candidate["id"]) not in saved:
             continue
         rating, chance = saved[int(candidate["id"])]
-        adjustment = (rating - rating_center) * (
+        rating_adjustment = (rating - rating_center) * (
             POINTS_PER_STAR if chance is None else POINTS_PER_STAR_WITH_SAVE
         )
-        if chance is not None:
-            adjustment += (chance - chance_center) * POINTS_PER_SAVE_PERCENT
+        save_adjustment = (
+            (chance - chance_center) * POINTS_PER_SAVE_PERCENT
+            if chance is not None
+            else None
+        )
+        adjustment = rating_adjustment
+        if save_adjustment is not None:
+            adjustment += save_adjustment
         candidate["llm_predicted_rating"] = rating
+        candidate["llm_rating_adjustment"] = round(rating_adjustment, 2)
+        if chance is not None and save_adjustment is not None:
+            candidate["llm_save_chance"] = float(chance)
+            candidate["llm_save_adjustment"] = round(save_adjustment, 2)
         candidate["llm_adjustment"] = round(
             max(-MAX_ADJUSTMENT, min(MAX_ADJUSTMENT, adjustment)), 2
         )

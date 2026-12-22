@@ -11,6 +11,7 @@ from afterword_engine.config import settings
 from afterword_engine.database import connect, initialize, rows, transaction
 from afterword_engine.main import handle_job
 from afterword_engine.profiles import auth_connect, initialize_auth
+from afterword_engine.ranking import is_caveat_explanation, rank_candidates
 from afterword_engine.scoring import score_all
 from afterword_engine.scoring_evidence import (
     load_scoring_batch,
@@ -371,3 +372,190 @@ def test_upgrading_rescores_old_predictions_but_keeps_using_them(library):
     with transaction() as con:
         con.execute("UPDATE predicted_ratings SET scored_at='2020-01-01'")
     assert len(llm_scoring._load_work(MODEL)[2]) == 3
+
+
+def test_attach_llm_scores_attaches_component_deltas_and_omits_save_for_saved_books(library):
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE title='Gamma'")
+        con.executemany(
+            "INSERT INTO predicted_ratings"
+            "(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,25)",
+            [
+                (library["Alpha"], 4.7, 15, MODEL),
+                (library["Beta"], 2.5, 85, MODEL),
+                (library["Gamma"], 3.6, 99, MODEL),
+            ],
+        )
+    candidates = [{"id": library[name]} for name in ("Alpha", "Beta", "Gamma")]
+    llm_scoring.attach_llm_scores(candidates)
+    alpha, beta, gamma = candidates
+
+    assert alpha["llm_predicted_rating"] == pytest.approx(4.7)
+    assert alpha["llm_rating_adjustment"] == 11.0
+    assert alpha["llm_save_chance"] == 15.0
+    assert alpha["llm_save_adjustment"] == -21.0
+    assert alpha["llm_adjustment"] == -10.0
+
+    assert beta["llm_predicted_rating"] == pytest.approx(2.5)
+    assert beta["llm_rating_adjustment"] == -11.0
+    assert beta["llm_save_chance"] == 85.0
+    assert beta["llm_save_adjustment"] == 21.0
+    assert beta["llm_adjustment"] == 10.0
+
+    assert gamma["llm_predicted_rating"] == pytest.approx(3.6)
+    assert gamma["llm_rating_adjustment"] == 0.0
+    assert gamma["llm_adjustment"] == 0.0
+    assert "llm_save_chance" not in gamma
+    assert "llm_save_adjustment" not in gamma
+
+
+def test_opposing_rating_and_save_chance_explanations_and_replay_parity(library):
+    asyncio.run(score_all(embedder=FlatEmbedder()))
+    before_rows = {r["title"]: r for r in rows("SELECT title,score,explanation FROM candidates")}
+    before = {title: r["score"] for title, r in before_rows.items()}
+    before_exp = {title: json.loads(r["explanation"]) for title, r in before_rows.items()}
+    with transaction() as con:
+        con.executemany(
+            "INSERT INTO predicted_ratings"
+            "(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,25)",
+            [
+                (library["Alpha"], 4.7, 15, MODEL),
+                (library["Beta"], 2.5, 85, MODEL),
+                (library["Gamma"], 3.6, 50, MODEL),
+            ],
+        )
+    asyncio.run(score_all(embedder=FlatEmbedder()))
+    after = {r["title"]: r for r in rows("SELECT * FROM candidates")}
+
+    assert after["Alpha"]["score"] == pytest.approx(before["Alpha"] - 10.0, abs=0.11)
+    assert after["Beta"]["score"] == pytest.approx(before["Beta"] + 10.0, abs=0.11)
+    assert after["Gamma"]["score"] == pytest.approx(before["Gamma"], abs=0.11)
+
+    alpha_exp = json.loads(after["Alpha"]["explanation"])
+    assert "Predicted 4.7 of 5 from your reading history" in alpha_exp
+    assert "Reduced: unlikely to save (15% chance from past decisions)" in alpha_exp
+    assert is_caveat_explanation("Reduced: unlikely to save (15% chance from past decisions)")
+    assert "Reduced: predicted 4.7 of 5 from your reading history" not in alpha_exp
+    assert alpha_exp.index("Predicted 4.7 of 5 from your reading history") < alpha_exp.index(
+        "Reduced: unlikely to save (15% chance from past decisions)"
+    )
+
+    beta_exp = json.loads(after["Beta"]["explanation"])
+    assert "Likely to save (85% chance from past decisions)" in beta_exp
+    assert not is_caveat_explanation("Likely to save (85% chance from past decisions)")
+    assert "Reduced: predicted 2.5 of 5 from your reading history" in beta_exp
+    assert "Predicted 2.5 of 5 from your reading history" not in beta_exp
+    assert beta_exp.index("Likely to save (85% chance from past decisions)") < beta_exp.index(
+        "Reduced: predicted 2.5 of 5 from your reading history"
+    )
+
+    gamma_exp = json.loads(after["Gamma"]["explanation"])
+    assert not any("predicted" in item.casefold() for item in gamma_exp)
+    assert not any("to save" in item.casefold() for item in gamma_exp)
+    assert gamma_exp == before_exp["Gamma"]
+
+    with connect() as con:
+        batch = load_scoring_batch(con, after["Alpha"]["score_batch_id"])
+    assert verify_scoring_batch_replay(batch)["matches_archived"] is True
+
+
+def test_saved_and_imported_books_omit_save_chance_explanation(library):
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE title='Alpha'")
+        con.execute("UPDATE candidates SET status='imported' WHERE title='Beta'")
+        con.executemany(
+            "INSERT INTO predicted_ratings"
+            "(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,25)",
+            [
+                (library["Alpha"], 4.6, 10, MODEL),
+                (library["Beta"], 2.6, 90, MODEL),
+                (library["Gamma"], 3.6, 50, MODEL),
+            ],
+        )
+    asyncio.run(score_all(embedder=FlatEmbedder()))
+    after = {r["title"]: json.loads(r["explanation"]) for r in rows("SELECT title,explanation FROM candidates")}
+
+    assert "Predicted 4.6 of 5 from your reading history" in after["Alpha"]
+    assert not any("to save" in item.casefold() for item in after["Alpha"])
+
+    assert "Reduced: predicted 2.6 of 5 from your reading history" in after["Beta"]
+    assert not any("to save" in item.casefold() for item in after["Beta"])
+
+    assert not any("predicted" in item.casefold() for item in after["Gamma"])
+    assert not any("to save" in item.casefold() for item in after["Gamma"])
+
+
+def test_rank_candidates_legacy_fallback_and_near_zero_deltas():
+    reads = [
+        {"title": "Read A", "author": "Author A", "rating": 4, "genres": '["Fiction"]'},
+    ]
+    candidates = [
+        {
+            "id": 1,
+            "title": "Legacy Positive",
+            "author": "Writer 1",
+            "genres": '["Fiction"]',
+            "description": "A complete catalog description for testing.",
+            "llm_predicted_rating": 4.2,
+            "llm_adjustment": 8.0,
+        },
+        {
+            "id": 2,
+            "title": "Legacy Negative",
+            "author": "Writer 2",
+            "genres": '["Fiction"]',
+            "description": "A complete catalog description for testing.",
+            "llm_predicted_rating": 2.4,
+            "llm_adjustment": -8.0,
+        },
+        {
+            "id": 3,
+            "title": "Legacy Neutral",
+            "author": "Writer 3",
+            "genres": '["Fiction"]',
+            "description": "A complete catalog description for testing.",
+            "llm_predicted_rating": 3.5,
+            "llm_adjustment": 0.0,
+        },
+        {
+            "id": 4,
+            "title": "Zero Rating Positive Save",
+            "author": "Writer 4",
+            "genres": '["Fiction"]',
+            "description": "A complete catalog description for testing.",
+            "llm_predicted_rating": 3.5,
+            "llm_rating_adjustment": 0.0,
+            "llm_save_chance": 75.0,
+            "llm_save_adjustment": 12.0,
+            "llm_adjustment": 12.0,
+        },
+        {
+            "id": 5,
+            "title": "Near Zero Components",
+            "author": "Writer 5",
+            "genres": '["Fiction"]',
+            "description": "A complete catalog description for testing.",
+            "llm_predicted_rating": 3.5,
+            "llm_rating_adjustment": 5e-7,
+            "llm_save_chance": 50.0,
+            "llm_save_adjustment": -5e-7,
+            "llm_adjustment": 0.0,
+        },
+    ]
+    read_vectors = [np.ones(4, dtype=np.float32)]
+    candidate_vectors = [np.ones(4, dtype=np.float32) for _ in candidates]
+    ranked = {
+        item["title"]: item["explanation"]
+        for item in rank_candidates(reads, read_vectors, candidates, candidate_vectors)
+    }
+
+    assert "Predicted 4.2 of 5 from your reading history" in ranked["Legacy Positive"]
+    assert "Reduced: predicted 2.4 of 5 from your reading history" in ranked["Legacy Negative"]
+    assert not any("predicted" in item.casefold() for item in ranked["Legacy Neutral"])
+    assert not any("reduced: predicted" in item.casefold() for item in ranked["Legacy Neutral"])
+
+    assert "Likely to save (75% chance from past decisions)" in ranked["Zero Rating Positive Save"]
+    assert not any("predicted" in item.casefold() for item in ranked["Zero Rating Positive Save"])
+
+    assert not any("predicted" in item.casefold() for item in ranked["Near Zero Components"])
+    assert not any("to save" in item.casefold() for item in ranked["Near Zero Components"])
