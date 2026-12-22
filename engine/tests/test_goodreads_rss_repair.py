@@ -698,6 +698,8 @@ def test_retired_goodreads_rss_preserves_shelves_hidden_candidates_and_records_w
     assert "to-read" in warning
     assert "currently-reading" in warning
     assert "csv" in warning.casefold()
+    # CSV imports keep RSS rows, so the advice must name the action that clears them.
+    assert "Remove saved feed" in warning
 
 
 @pytest.mark.parametrize("status_code", [401, 403])

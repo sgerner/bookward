@@ -19601,8 +19601,9 @@ def _complete_goodreads_rss_sync(
     if unavailable_shelves:
         shelf_list = " and ".join(unavailable_shelves)
         warning = (
-            f"Goodreads retired shelf RSS feeds; preserved existing {shelf_list} "
-            "shelf items. Import a Goodreads CSV export to refresh them."
+            f"Goodreads retired shelf RSS feeds; kept your existing {shelf_list} "
+            "shelf items, and a CSV import will not remove them. To clear them, "
+            "choose Remove saved feed, then import a Goodreads CSV export."
         )
     upsert_settings(
         {
