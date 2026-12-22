@@ -272,6 +272,7 @@
   import BookLoanControls from "./BookLoanControls.svelte";
   import BookShelfAcquisitionControls from "./BookShelfAcquisitionControls.svelte";
   import BookMoodPaceControls from "./BookMoodPaceControls.svelte";
+  import BookReviewDimensionsControls from "./BookReviewDimensionsControls.svelte";
   import {
     MOOD_OPTIONS,
     PACE_OPTIONS,
@@ -283,6 +284,11 @@
     type BookPace,
     type BookPaceFilter,
   } from "#lib/mood-pace.js";
+  import {
+    hasReviewDimensions,
+    normalizeReviewDimensions,
+    type ReviewDimensions,
+  } from "#lib/review-dimensions.js";
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
     MAX_RECOMMENDED_BY_LENGTH,
@@ -2544,6 +2550,7 @@
       purchase_price?: string | null;
       moods?: BookMood[];
       pace?: BookPace | null;
+      review_dimensions?: ReviewDimensions;
     },
   ): Promise<boolean> {
     if (pendingReadMetadataIds.has(item.id)) return false;
@@ -2583,6 +2590,7 @@
           purchase_price?: string | null;
           moods?: BookMood[];
           pace?: BookPace | null;
+          review_dimensions?: ReviewDimensions;
         };
         message?: string;
         detail?: string;
@@ -2668,6 +2676,12 @@
           : patch.pace !== undefined
             ? normalizePace(patch.pace)
             : normalizePace(item.pace);
+      const persistedReviewDimensions =
+        payload.item && "review_dimensions" in payload.item
+          ? normalizeReviewDimensions(payload.item.review_dimensions)
+          : patch.review_dimensions !== undefined
+            ? normalizeReviewDimensions(patch.review_dimensions)
+            : normalizeReviewDimensions(item.review_dimensions);
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         owned: persistedOwned,
         book_format: persistedFormat,
@@ -2681,6 +2695,7 @@
         purchase_price: persistedPurchasePrice,
         moods: persistedMoods,
         pace: persistedPace,
+        review_dimensions: persistedReviewDimensions,
       });
       if (patch.owned !== undefined) {
         announceActionSuccess(
@@ -2737,6 +2752,12 @@
           persistedMoods.length > 0 || persistedPace !== null
             ? "Saved mood and pace tags for " + item.title + "."
             : "Cleared mood and pace tags for " + item.title + ".",
+        );
+      } else if (patch.review_dimensions !== undefined) {
+        announceActionSuccess(
+          hasReviewDimensions(persistedReviewDimensions)
+            ? `Saved review breakdown for ${item.title}.`
+            : `Cleared review breakdown for ${item.title}.`,
         );
       }
       return true;
@@ -6982,6 +7003,13 @@
               groupKey={`history-${item.id}`}
               onchange={(nextRating, trigger, clearedViaButton) =>
                 void ratingSession.controller.update(item, nextRating, "history", trigger, clearedViaButton)}
+            />
+            <BookReviewDimensionsControls
+              itemId={item.id}
+              bookTitle={item.title}
+              reviewDimensions={item.review_dimensions ?? {}}
+              pending={readMetaPending}
+              onSave={(input) => persistReadOwnedAndFormat(item, input)}
             />
             <CustomListPicker
               target={{ kind: "read", id: item.id, title: item.title }}

@@ -41,6 +41,11 @@ from .mood_pace import (
     validate_moods_input,
     validate_pace_input,
 )
+from .review_dimensions import (
+    merge_review_dimensions,
+    serialize_review_dimensions_for_storage,
+    validate_review_dimensions_input,
+)
 from .personal_tags import normalize_personal_tags, parse_stored_personal_tags
 from .read_profile import _duplicate_read_sort_key
 
@@ -911,6 +916,21 @@ def merge_reading_history_entries(
         next_moods = merge_moods(*(row.get("moods") for row in all_rows))
     next_moods_json = serialize_moods_for_storage(next_moods)
 
+    if "review_dimensions" in overrides:
+        try:
+            next_review_dimensions = validate_review_dimensions_input(
+                overrides["review_dimensions"]
+            )
+        except ValueError as exc:
+            raise DuplicateMergeError(str(exc)) from exc
+    else:
+        next_review_dimensions = merge_review_dimensions(
+            *(row.get("review_dimensions") for row in all_rows)
+        )
+    next_review_dimensions_json = serialize_review_dimensions_for_storage(
+        next_review_dimensions
+    )
+
     # 1. Check active loan conflicts before any mutation (protects idx_book_loans_active_read).
     if _table_exists(con, "book_loans"):
         active_loans = con.execute(
@@ -1318,6 +1338,7 @@ def merge_reading_history_entries(
         "book_format=?",
         "moods=?",
         "pace=?",
+        "review_dimensions=?",
         "content_warnings=?",
         "exclude_from_recommendations=?",
         "source=?",
@@ -1333,6 +1354,7 @@ def merge_reading_history_entries(
         next_book_format,
         next_moods_json,
         next_pace,
+        next_review_dimensions_json,
         next_content_warnings,
         next_exclude,
         next_source,

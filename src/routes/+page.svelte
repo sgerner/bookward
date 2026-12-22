@@ -8899,7 +8899,6 @@
           },
         );
         if (!reloadedWorkspace) {
-<<<<<<< HEAD
           const unknownBookIds = applyActionDelta(
             responseData?.delta,
             options?.fallbackSnapshots,
@@ -8921,11 +8920,9 @@
                 baselineShortlistIds = collectCommittedShortlistIds();
               }
             }
-=======
-          applyActionDelta(responseData?.delta, options?.fallbackSnapshots);
+          }
           if (responseData?.delta?.books?.length) {
             void hydrateReadingChallengesIfNeeded({ force: true });
->>>>>>> refs/sweep/923
           }
           clearResolvedUnreadableSecrets(actionKey, formData, responseData);
           if (

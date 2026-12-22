@@ -4442,6 +4442,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     from afterword_engine.database import (
         BOOK_QUOTES_MIGRATION_VERSION,
         BOOK_QUOTES_RESURFACE_MIGRATION_VERSION,
+        REVIEW_DIMENSIONS_MIGRATION_VERSION,
         BOOK_LOANS_MIGRATION_VERSION,
         AUDIO_MINUTES_MIGRATION_VERSION,
         CANDIDATES_NOTE_MIGRATION_VERSION,

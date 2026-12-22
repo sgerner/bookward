@@ -28,6 +28,11 @@ from .book_loans import (
 from .event_reversals import active_rejected_candidate_sql, feedback_active_sql
 from .mood_pace import normalize_pace, parse_stored_moods
 from .personal_tags import parse_stored_personal_tags
+from .review_dimensions import (
+    REVIEW_DIMENSION_LABELS,
+    VALID_REVIEW_DIMENSIONS,
+    parse_stored_review_dimensions,
+)
 from .reading_challenges import build_challenges_export_payload
 from .shelf_acquisition import (
     normalize_acquired_at,
@@ -172,7 +177,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
 
     with connect() as con:
         read_rows = con.execute(
-            "SELECT id, title, author, rating, read_at, isbn, review, tags, "
+            "SELECT id, title, author, rating, read_at, isbn, review, review_dimensions, tags, "
             "content_warnings, page_count, audio_minutes, source, exclude_from_recommendations, created_at, "
             "owned, book_format, narrator, translator, "
             "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, moods, pace "
@@ -317,6 +322,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "read_at": _clean_optional_str(item["read_at"]),
                     "isbn": _clean_optional_str(item["isbn"]),
                     "review": str(item["review"] or ""),
+                    "review_dimensions": parse_stored_review_dimensions(
+                        item["review_dimensions"]
+                    ),
                     "content_warnings": _clean_optional_str(item["content_warnings"]),
                     "tags": parse_stored_personal_tags(item["tags"]),
                     "page_count": _normalize_positive_int(item["page_count"]),
@@ -805,6 +813,14 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
         rating = _normalize_rating(item.get("rating"))
         if rating is not None:
             _append_yaml_scalar(frontmatter, "rating", rating)
+        review_dimensions = parse_stored_review_dimensions(
+            item.get("review_dimensions")
+        )
+        if review_dimensions:
+            frontmatter.append("review_dimensions:")
+            for dim_key in VALID_REVIEW_DIMENSIONS:
+                if dim_key in review_dimensions:
+                    frontmatter.append(f"  {dim_key}: {review_dimensions[dim_key]}")
         read_at = _clean_optional_str(item.get("read_at"))
         if read_at:
             _append_yaml_scalar(frontmatter, "read_at", read_at)
@@ -912,6 +928,18 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
         review = _normalize_multiline(item.get("review"))
         if review:
             body_sections.append(f"## Review\n\n{review}")
+        review_dimensions = parse_stored_review_dimensions(
+            item.get("review_dimensions")
+        )
+        if review_dimensions:
+            dimension_lines = [
+                f"- **{REVIEW_DIMENSION_LABELS[dim_key]}**: {review_dimensions[dim_key]}/5"
+                for dim_key in VALID_REVIEW_DIMENSIONS
+                if dim_key in review_dimensions
+            ]
+            body_sections.append(
+                "## Review Breakdown\n\n" + "\n".join(dimension_lines)
+            )
     else:
         note = _normalize_multiline(item.get("note"))
         if note:

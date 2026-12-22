@@ -1,5 +1,6 @@
 import type { RequestHandler } from "./$types";
 import type { ReadCompletion } from "#lib/components/reader/types.js";
+import type { ReviewDimensions } from "#lib/review-dimensions.js";
 import { engineStatus, engine } from "#lib/server/engine.js";
 
 type ReadingHistoryItem = {
@@ -13,6 +14,7 @@ type ReadingHistoryItem = {
   source: string;
   created_at: string;
   review?: string;
+  review_dimensions?: ReviewDimensions;
   tags?: string[];
   page_count: number | null;
   genres: string[];
