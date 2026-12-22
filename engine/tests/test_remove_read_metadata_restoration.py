@@ -19,6 +19,10 @@ METADATA_COLUMNS = (
     "acquisition_source",
     "acquired_at",
     "purchase_price",
+    "audio_minutes",
+    "recommended_by",
+    "moods",
+    "pace",
 )
 
 
@@ -42,10 +46,14 @@ def _fetch_candidate_metadata(candidate_id: int) -> dict[str, object]:
         "acquisition_source": row["acquisition_source"],
         "acquired_at": row["acquired_at"],
         "purchase_price": row["purchase_price"],
+        "audio_minutes": row["audio_minutes"],
+        "recommended_by": row["recommended_by"],
+        "moods": json.loads(row["moods"]) if row["moods"] is not None else None,
+        "pace": row["pace"],
     }
 
 
-def test_remove_read_to_shortlist_restores_all_ten_metadata_fields_on_empty_candidates(
+def test_remove_read_to_shortlist_restores_all_fourteen_metadata_fields_on_empty_candidates(
     tmp_path: Path, monkeypatch
 ):
     monkeypatch.setattr(settings, "db", str(tmp_path / "remove_read_empty_shortlist.db"))
@@ -107,6 +115,10 @@ def test_remove_read_to_shortlist_restores_all_ten_metadata_fields_on_empty_cand
             "acquisition_source": "Libro.fm",
             "acquired_at": "2025-10-15",
             "purchase_price": "$14.99",
+            "audio_minutes": 418,
+            "recommended_by": "Book Club",
+            "moods": ["mysterious", "reflective"],
+            "pace": "medium",
         }
         imported_payload = {
             "tags": ["sci-fi-classics"],
@@ -119,6 +131,10 @@ def test_remove_read_to_shortlist_restores_all_ten_metadata_fields_on_empty_cand
             "acquisition_source": "Powell's Books",
             "acquired_at": "2024-06",
             "purchase_price": "$26.00",
+            "audio_minutes": 725,
+            "recommended_by": "Sam",
+            "moods": ["challenging", "hopeful"],
+            "pace": "slow",
         }
 
         assert (
@@ -162,6 +178,10 @@ def test_remove_read_to_shortlist_restores_all_ten_metadata_fields_on_empty_cand
             "acquisition_source": "Libro.fm",
             "acquired_at": "2025-10-15",
             "purchase_price": "$14.99",
+            "audio_minutes": 418,
+            "recommended_by": "Book Club",
+            "moods": ["mysterious", "reflective"],
+            "pace": "medium",
         }
         assert _fetch_candidate_metadata(c_imported) == {
             "status": "imported",
@@ -175,6 +195,10 @@ def test_remove_read_to_shortlist_restores_all_ten_metadata_fields_on_empty_cand
             "acquisition_source": "Powell's Books",
             "acquired_at": "2024-06",
             "purchase_price": "$26.00",
+            "audio_minutes": 725,
+            "recommended_by": "Sam",
+            "moods": ["challenging", "hopeful"],
+            "pace": "slow",
         }
 
 
@@ -196,13 +220,15 @@ def test_remove_read_to_shortlist_persists_read_side_edits_and_clears(
                     "INSERT INTO candidates("
                     "title,author,description,source_url,source_id,status,normalized_key,"
                     "tags,owned,book_format,narrator,translator,content_warnings,"
-                    "shelf_location,acquisition_source,acquired_at,purchase_price"
+                    "shelf_location,acquisition_source,acquired_at,purchase_price,"
+                    "audio_minutes,recommended_by,moods,pace"
                     ") VALUES("
                     "'The Memory Police','Yoko Ogawa','Disappearing objects',"
                     "'https://example.test/memory-police',?,'saved',"
                     "'the memory police::yoko ogawa',"
                     "'[\"pre-read\"]',1,'print','Old Narrator','Stephen Snyder',"
-                    "'Old warning','Hallway Shelf','Gift','2023-01-01','$20.00'"
+                    "'Old warning','Hallway Shelf','Gift','2023-01-01','$20.00',"
+                    "510,'Old Friend','[\"dark\",\"mysterious\"]','slow'"
                     ")",
                     (source_id,),
                 ).lastrowid
@@ -232,6 +258,10 @@ def test_remove_read_to_shortlist_persists_read_side_edits_and_clears(
                 "acquisition_source": None,
                 "acquired_at": "2025-11",
                 "purchase_price": None,
+                "audio_minutes": None,
+                "recommended_by": "Updated Recommender",
+                "moods": [],
+                "pace": None,
             },
             headers=headers,
         )
@@ -255,6 +285,10 @@ def test_remove_read_to_shortlist_persists_read_side_edits_and_clears(
             "acquisition_source": None,
             "acquired_at": "2025-11",
             "purchase_price": None,
+            "audio_minutes": None,
+            "recommended_by": "Updated Recommender",
+            "moods": None,
+            "pace": None,
         }
 
 
@@ -277,13 +311,15 @@ def test_remove_read_merges_metadata_into_already_shortlisted_candidate_nondestr
                     "INSERT INTO candidates("
                     "title,author,description,source_url,source_id,status,normalized_key,"
                     "tags,owned,book_format,narrator,translator,content_warnings,"
-                    "shelf_location,acquisition_source,acquired_at,purchase_price"
+                    "shelf_location,acquisition_source,acquired_at,purchase_price,"
+                    "audio_minutes,recommended_by,moods,pace"
                     ") VALUES("
                     "'A Wizard of Earthsea','Ursula K. Le Guin','Archipelago magic',"
                     "'https://example.test/earthsea',?,'saved',"
                     "'a wizard of earthsea::ursula k. le guin',"
                     "'[\"owned\",\"Shortlist-Keep\"]',0,'hardcover',NULL,'Existing Translator',"
-                    "'Existing warning\nShared warning','Living Room',NULL,NULL,'$18.00'"
+                    "'Existing warning\nShared warning','Living Room',NULL,NULL,'$18.00',"
+                    "NULL,'Existing Recommender','[\"adventurous\",\"reflective\"]','medium'"
                     ")",
                     (source_id,),
                 ).lastrowid
@@ -298,27 +334,31 @@ def test_remove_read_merges_metadata_into_already_shortlisted_candidate_nondestr
                 con.execute(
                     "INSERT INTO reads("
                     "title,author,source,tags,owned,book_format,narrator,translator,"
-                    "content_warnings,shelf_location,acquisition_source,acquired_at,purchase_price"
+                    "content_warnings,shelf_location,acquisition_source,acquired_at,purchase_price,"
+                    "audio_minutes,recommended_by,moods,pace"
                     ") VALUES("
                     "'A Wizard of Earthsea','Ursula K. Le Guin','goodreads_csv',"
                     "'[\"OWNED\",\"favorites\",\"  reread  \"]',1,'audiobook',"
                     "'Rob Inglis','Other Translator','shared warning\nNew warning',"
-                    "'Basement','Local Bookstore','2025-11-04','$24.00'"
+                    "'Basement','Local Bookstore','2025-11-04','$24.00',"
+                    "435,'Other Recommender','[\"REFLECTIVE\",\"mysterious\"]','fast'"
                     ")"
                 ).lastrowid
             )
 
-            # Second already-shortlisted candidate where owned=1 already and read has owned=0 + empty fields
+            # Second already-shortlisted candidate where owned=1 already and read has owned=0 + empty/invalid fields
             c_keep_owned = int(
                 con.execute(
                     "INSERT INTO candidates("
                     "title,author,description,source_url,source_id,status,normalized_key,"
-                    "tags,owned,book_format,shelf_location"
+                    "tags,owned,book_format,shelf_location,"
+                    "audio_minutes,recommended_by,moods,pace"
                     ") VALUES("
                     "'The Left Hand of Darkness','Ursula K. Le Guin','Winter planet',"
                     "'https://example.test/left-hand',?,'saved',"
                     "'the left hand of darkness::ursula k. le guin',"
-                    "'[\"keep\"]',1,'ebook','Kindle'"
+                    "'[\"keep\"]',1,'ebook','Kindle',"
+                    "620,'Library Friend','[\"challenging\"]','slow'"
                     ")",
                     (source_id,),
                 ).lastrowid
@@ -330,8 +370,8 @@ def test_remove_read_merges_metadata_into_already_shortlisted_candidate_nondestr
             )
             r_empty = int(
                 con.execute(
-                    "INSERT INTO reads(title,author,source,tags,owned) "
-                    "VALUES('The Left Hand of Darkness','Ursula K. Le Guin','goodreads_csv','[]',0)"
+                    "INSERT INTO reads(title,author,source,tags,owned,audio_minutes,moods) "
+                    "VALUES('The Left Hand of Darkness','Ursula K. Le Guin','goodreads_csv','[]',0,0,'[]')"
                 ).lastrowid
             )
             con.commit()
@@ -356,6 +396,10 @@ def test_remove_read_merges_metadata_into_already_shortlisted_candidate_nondestr
             "acquisition_source": "Local Bookstore",
             "acquired_at": "2025-11-04",
             "purchase_price": "$18.00",
+            "audio_minutes": 435,
+            "recommended_by": "Existing Recommender",
+            "moods": ["adventurous", "mysterious", "reflective"],
+            "pace": "medium",
         }
 
         del_empty = client.delete(
@@ -378,10 +422,14 @@ def test_remove_read_merges_metadata_into_already_shortlisted_candidate_nondestr
             "acquisition_source": None,
             "acquired_at": None,
             "purchase_price": None,
+            "audio_minutes": 620,
+            "recommended_by": "Library Friend",
+            "moods": ["challenging"],
+            "pace": "slow",
         }
 
 
-def test_remove_read_to_discover_restores_all_ten_metadata_fields(
+def test_remove_read_to_discover_restores_all_fourteen_metadata_fields(
     tmp_path: Path, monkeypatch
 ):
     monkeypatch.setattr(settings, "db", str(tmp_path / "remove_read_discover.db"))
@@ -451,11 +499,13 @@ def test_remove_read_to_discover_restores_all_ten_metadata_fields(
                 con.execute(
                     "INSERT INTO reads("
                     "title,author,isbn,source,tags,owned,book_format,narrator,translator,"
-                    "content_warnings,shelf_location,acquisition_source,acquired_at,purchase_price"
+                    "content_warnings,shelf_location,acquisition_source,acquired_at,purchase_price,"
+                    "audio_minutes,recommended_by,moods,pace"
                     ") VALUES("
                     "'Roadside Picnic','Arkady Strugatsky','9781613743416','manual',"
                     "'[\"russian-sf\"]',1,'print','Robert Forster','Olena Bormashenko',"
-                    "'Body horror','Sci-Fi Shelf','Bookshop.org','2025-08-12','$17.95'"
+                    "'Body horror','Sci-Fi Shelf','Bookshop.org','2025-08-12','$17.95',"
+                    "390,'Sci-Fi Podcast','[\"dark\",\"tense\"]','fast'"
                     ")"
                 ).lastrowid
             )
@@ -483,6 +533,10 @@ def test_remove_read_to_discover_restores_all_ten_metadata_fields(
             "acquisition_source": "Kobo Store",
             "acquired_at": "2025-03-20",
             "purchase_price": "$9.99",
+            "audio_minutes": 480,
+            "recommended_by": "Alex",
+            "moods": ["mysterious", "sad"],
+            "pace": "slow",
         }
         new_payload = {
             "tags": ["literary", "short"],
@@ -495,6 +549,10 @@ def test_remove_read_to_discover_restores_all_ten_metadata_fields(
             "acquisition_source": "Used Bookstore",
             "acquired_at": "2022",
             "purchase_price": "$8.50",
+            "audio_minutes": 295,
+            "recommended_by": "Professor Kim",
+            "moods": ["reflective", "relaxing"],
+            "pace": "medium",
         }
 
         assert (
@@ -549,6 +607,10 @@ def test_remove_read_to_discover_restores_all_ten_metadata_fields(
             "acquisition_source": "Kobo Store",
             "acquired_at": "2025-03-20",
             "purchase_price": "$9.99",
+            "audio_minutes": 480,
+            "recommended_by": "Alex",
+            "moods": ["mysterious", "sad"],
+            "pace": "slow",
         }
         assert _fetch_candidate_metadata(c_new) == {
             "status": "new",
@@ -562,6 +624,10 @@ def test_remove_read_to_discover_restores_all_ten_metadata_fields(
             "acquisition_source": "Used Bookstore",
             "acquired_at": "2022",
             "purchase_price": "$8.50",
+            "audio_minutes": 295,
+            "recommended_by": "Professor Kim",
+            "moods": ["reflective", "relaxing"],
+            "pace": "medium",
         }
 
         expected_hidden_meta = {
@@ -575,6 +641,10 @@ def test_remove_read_to_discover_restores_all_ten_metadata_fields(
             "acquisition_source": "Bookshop.org",
             "acquired_at": "2025-08-12",
             "purchase_price": "$17.95",
+            "audio_minutes": 390,
+            "recommended_by": "Sci-Fi Podcast",
+            "moods": ["dark", "tense"],
+            "pace": "fast",
         }
         primary_meta = _fetch_candidate_metadata(c_hidden_primary)
         assert primary_meta["status"] in {"recommended", "new"}
