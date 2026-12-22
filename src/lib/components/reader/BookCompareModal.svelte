@@ -1,0 +1,439 @@
+<script lang="ts">
+  import {
+    ArrowUpToLine,
+    BookOpen,
+    Check,
+    RefreshCw,
+    TriangleAlert,
+    X,
+  } from "@lucide/svelte";
+  import type { FocusTarget } from "#lib/actions/modal-focus.js";
+  import {
+    formatBookComparison,
+    type ComparableBook,
+  } from "#lib/book-compare.js";
+  import ModalDialog from "#lib/components/ModalDialog.svelte";
+
+  let {
+    open = false,
+    books = [],
+    shortlistPositionsById = undefined,
+    today = undefined,
+    pendingPosition = false,
+    opener = undefined,
+    fallback = undefined,
+    onMoveToTop = undefined,
+    onMarkRead = undefined,
+    onRemoveBook = undefined,
+    onClose,
+  }: {
+    open?: boolean;
+    books: readonly ComparableBook[];
+    shortlistPositionsById?: ReadonlyMap<number, number>;
+    today?: string;
+    pendingPosition?: boolean;
+    opener?: Element | null;
+    fallback?: FocusTarget | readonly FocusTarget[];
+    onMoveToTop?: (book: ComparableBook) => void;
+    onMarkRead?: (book: ComparableBook) => void;
+    onRemoveBook?: (bookId: number) => void;
+    onClose: () => void;
+  } = $props();
+
+  const entries = $derived(
+    books.map((book) => ({
+      book,
+      formatted: formatBookComparison(book, {
+        shortlistPosition: shortlistPositionsById?.get(book.id) ?? null,
+        today,
+      }),
+    })),
+  );
+
+  const columnCount = $derived(Math.max(2, Math.min(4, entries.length)));
+</script>
+
+<ModalDialog
+  {open}
+  ariaLabelledby="book-compare-modal-title"
+  ariaDescribedby="book-compare-modal-subtitle"
+  {opener}
+  {fallback}
+  {onClose}
+  class="card w-[min(78rem,calc(100vw-1.5rem))] preset-filled-surface-100-900 p-4 shadow-2xl sm:p-6"
+>
+  <div data-book-compare-modal class="flex flex-col gap-4">
+    <div class="flex items-start justify-between gap-3">
+      <div class="min-w-0">
+        <p
+          class="text-xs font-semibold uppercase tracking-[0.16em] text-surface-600-400"
+        >
+          Shortlist comparison
+        </p>
+        <h2
+          id="book-compare-modal-title"
+          class="text-reflow mt-0.5 text-xl font-semibold text-surface-950-50 sm:text-2xl"
+        >
+          Compare {entries.length} shortlisted {entries.length === 1 ? "book" : "books"}
+        </h2>
+        <p
+          id="book-compare-modal-subtitle"
+          class="mt-1 text-sm text-surface-700-300"
+        >
+          Weigh fit, length, mood, warnings, and ownership side by side, then pick your next read.
+        </p>
+      </div>
+      <button
+        type="button"
+        data-book-compare-close
+        class="btn-icon btn-icon-sm min-h-10 min-w-10 shrink-0 preset-tonal-surface"
+        aria-label="Close book comparison"
+        onclick={onClose}
+      >
+        <X size={18} aria-hidden="true" />
+      </button>
+    </div>
+
+    <div
+      data-book-compare-scroll
+      class="compare-scroll -mx-1 overflow-x-auto px-1 pb-2"
+    >
+      <div
+        data-book-compare-grid
+        class="compare-grid grid gap-4"
+        style={`--compare-cols: ${columnCount};`}
+      >
+        {#each entries as { book, formatted } (formatted.id)}
+          <article
+            data-compare-book-column={formatted.id}
+            aria-label={formatted.title}
+            class="flex min-w-0 flex-col rounded-2xl border border-surface-300-700/60 preset-filled-surface-50-950 p-4 shadow-sm"
+          >
+            <div class="mb-3 flex items-center justify-between gap-2">
+              {#if formatted.shortlistPosition !== null}
+                <span
+                  data-compare-rank={formatted.id}
+                  class="badge badge-sm preset-tonal-secondary tabular-nums"
+                >
+                  Shortlist #{formatted.shortlistPosition}
+                </span>
+              {:else}
+                <span class="badge badge-sm preset-tonal-surface">
+                  Shortlisted
+                </span>
+              {/if}
+              {#if onRemoveBook}
+                <button
+                  type="button"
+                  data-compare-remove={formatted.id}
+                  class="btn btn-sm min-h-9 shrink-0 preset-tonal-surface px-2.5 text-xs"
+                  aria-label={`Remove ${formatted.title} from comparison`}
+                  onclick={() => onRemoveBook(formatted.id)}
+                >
+                  <X size={14} aria-hidden="true" />
+                  <span>Remove</span>
+                </button>
+              {/if}
+            </div>
+
+            <div class="mb-3 flex items-start gap-3">
+              {#if formatted.coverUrl}
+                <img
+                  src={formatted.coverUrl}
+                  alt=""
+                  class="h-18 w-12 shrink-0 rounded-lg border border-surface-300-700/50 object-cover"
+                />
+              {:else}
+                <div
+                  aria-hidden="true"
+                  class="grid h-18 w-12 shrink-0 place-items-center rounded-lg border border-surface-300-700/50 preset-tonal-surface text-surface-600-400"
+                >
+                  <BookOpen size={18} />
+                </div>
+              {/if}
+              <div class="min-w-0 flex-1">
+                <h3
+                  class="text-reflow text-base font-semibold leading-snug text-surface-950-50"
+                >
+                  {formatted.title}
+                </h3>
+                <p class="mt-0.5 text-sm text-surface-700-300">
+                  {formatted.author}
+                </p>
+              </div>
+            </div>
+
+            <dl
+              class="flex flex-1 flex-col divide-y divide-surface-300-700/40 text-sm"
+            >
+              <div class="py-2 first:pt-0" data-compare-row="fit-score">
+                <dt
+                  class="text-[0.7rem] font-semibold uppercase tracking-[0.12em] text-surface-600-400"
+                >
+                  Fit score
+                </dt>
+                <dd class="mt-1">
+                  <span
+                    class={`badge badge-sm tabular-nums ${formatted.fitScoreValue !== null ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                  >
+                    {formatted.fitScoreLabel}
+                  </span>
+                </dd>
+              </div>
+
+              <div class="py-2" data-compare-row="explanation">
+                <dt
+                  class="text-[0.7rem] font-semibold uppercase tracking-[0.12em] text-surface-600-400"
+                >
+                  Why it matches
+                </dt>
+                <dd class="mt-1 text-xs leading-relaxed text-surface-800-200">
+                  {#if formatted.explanationItems.length > 0}
+                    <ul class="list-disc space-y-1 pl-4">
+                      {#each formatted.explanationItems as item}
+                        <li>{item}</li>
+                      {/each}
+                    </ul>
+                  {:else}
+                    <span class="text-surface-600-400">
+                      {formatted.explanationFallback}
+                    </span>
+                  {/if}
+                </dd>
+              </div>
+
+              <div class="py-2" data-compare-row="length">
+                <dt
+                  class="text-[0.7rem] font-semibold uppercase tracking-[0.12em] text-surface-600-400"
+                >
+                  Length &amp; format
+                </dt>
+                <dd class="mt-1">
+                  {#if formatted.lengthFallback}
+                    <span class="text-xs text-surface-600-400">
+                      {formatted.lengthFallback}
+                    </span>
+                  {:else}
+                    <div class="flex flex-wrap gap-1.5">
+                      {#if formatted.pageCountLabel}
+                        <span class="badge badge-sm preset-tonal-surface tabular-nums">
+                          {formatted.pageCountLabel}
+                        </span>
+                      {/if}
+                      {#if formatted.audioDurationLabel}
+                        <span class="badge badge-sm preset-tonal-surface tabular-nums">
+                          {formatted.audioDurationLabel}
+                        </span>
+                      {/if}
+                      {#if formatted.formatLabel}
+                        <span class="badge badge-sm preset-tonal-secondary">
+                          {formatted.formatLabel}
+                        </span>
+                      {/if}
+                    </div>
+                  {/if}
+                </dd>
+              </div>
+
+              <div class="py-2" data-compare-row="mood-pace">
+                <dt
+                  class="text-[0.7rem] font-semibold uppercase tracking-[0.12em] text-surface-600-400"
+                >
+                  Moods &amp; pace
+                </dt>
+                <dd class="mt-1">
+                  {#if formatted.moodPaceFallback}
+                    <span class="text-xs text-surface-600-400">
+                      {formatted.moodPaceFallback}
+                    </span>
+                  {:else}
+                    <div class="flex flex-wrap gap-1.5">
+                      {#if formatted.paceLabel}
+                        <span class="badge badge-sm preset-tonal-primary">
+                          {formatted.paceLabel} pace
+                        </span>
+                      {/if}
+                      {#each formatted.moodLabels as mood}
+                        <span class="badge badge-sm preset-tonal-surface">
+                          {mood}
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+                </dd>
+              </div>
+
+              <div class="py-2" data-compare-row="genres">
+                <dt
+                  class="text-[0.7rem] font-semibold uppercase tracking-[0.12em] text-surface-600-400"
+                >
+                  Genres
+                </dt>
+                <dd class="mt-1">
+                  {#if formatted.genresFallback}
+                    <span class="text-xs text-surface-600-400">
+                      {formatted.genresFallback}
+                    </span>
+                  {:else}
+                    <div class="flex flex-wrap gap-1.5">
+                      {#each formatted.genres as genre}
+                        <span class="badge badge-sm preset-tonal-surface">
+                          {genre}
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+                </dd>
+              </div>
+
+              <div class="py-2" data-compare-row="content-warnings">
+                <dt
+                  class="text-[0.7rem] font-semibold uppercase tracking-[0.12em] text-surface-600-400"
+                >
+                  Content warnings
+                </dt>
+                <dd class="mt-1 space-y-1.5 text-xs">
+                  {#if formatted.contentWarningsFallback}
+                    <span class="text-surface-600-400">
+                      {formatted.contentWarningsFallback}
+                    </span>
+                  {:else}
+                    {#if formatted.matchedContentWarnings.length > 0}
+                      <div class="flex flex-wrap gap-1.5">
+                        {#each formatted.matchedContentWarnings as warning}
+                          <span class="badge badge-sm preset-tonal-warning gap-1">
+                            <TriangleAlert size={12} aria-hidden="true" />
+                            {warning}
+                          </span>
+                        {/each}
+                      </div>
+                    {/if}
+                    {#if formatted.contentWarningsText}
+                      <p class="leading-relaxed text-surface-800-200">
+                        {formatted.contentWarningsText}
+                      </p>
+                    {/if}
+                  {/if}
+                </dd>
+              </div>
+
+              <div class="py-2" data-compare-row="series">
+                <dt
+                  class="text-[0.7rem] font-semibold uppercase tracking-[0.12em] text-surface-600-400"
+                >
+                  Series status
+                </dt>
+                <dd class="mt-1 space-y-1 text-xs text-surface-800-200">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span>{formatted.seriesStatusLabel}</span>
+                    {#if formatted.isSeriesContinuation}
+                      <span class="badge badge-sm preset-tonal-secondary">
+                        Next in series
+                      </span>
+                    {/if}
+                  </div>
+                  {#if formatted.seriesContext}
+                    <p class="text-surface-600-400">{formatted.seriesContext}</p>
+                  {/if}
+                </dd>
+              </div>
+
+              <div class="py-2" data-compare-row="ownership-loan">
+                <dt
+                  class="text-[0.7rem] font-semibold uppercase tracking-[0.12em] text-surface-600-400"
+                >
+                  Ownership &amp; loan
+                </dt>
+                <dd class="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
+                  <span
+                    class={`badge badge-sm ${formatted.ownershipLabel === "Owned" ? "preset-tonal-success" : "preset-tonal-surface"}`}
+                  >
+                    {formatted.ownershipLabel}
+                  </span>
+                  {#if formatted.loanBadgeText}
+                    <span class="badge badge-sm preset-tonal-secondary">
+                      {formatted.loanBadgeText}
+                    </span>
+                  {/if}
+                  {#if formatted.loanDueText}
+                    <span
+                      class={`badge badge-sm ${
+                        formatted.loanUrgency === "overdue"
+                          ? "preset-tonal-error"
+                          : formatted.loanUrgency === "due_soon"
+                            ? "preset-tonal-warning"
+                            : "preset-tonal-surface"
+                      }`}
+                    >
+                      {formatted.loanDueText}
+                    </span>
+                  {/if}
+                </dd>
+              </div>
+
+              <div class="py-2 last:pb-0" data-compare-row="recommender">
+                <dt
+                  class="text-[0.7rem] font-semibold uppercase tracking-[0.12em] text-surface-600-400"
+                >
+                  Recommended by
+                </dt>
+                <dd
+                  class={`mt-1 text-xs ${formatted.hasRecommender ? "text-surface-900-100" : "text-surface-600-400"}`}
+                >
+                  {formatted.recommenderLabel}
+                </dd>
+              </div>
+            </dl>
+
+            <div
+              class="mt-3 flex flex-col gap-2 border-t border-surface-300-700/50 pt-3"
+            >
+              {#if onMoveToTop}
+                <button
+                  type="button"
+                  data-compare-move-top={formatted.id}
+                  class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-secondary"
+                  disabled={pendingPosition || formatted.isPinnedFirst}
+                  aria-busy={pendingPosition}
+                  onclick={() => onMoveToTop(book)}
+                >
+                  {#if pendingPosition}
+                    <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                  {:else}
+                    <ArrowUpToLine size={14} aria-hidden="true" />
+                  {/if}
+                  <span>{formatted.isPinnedFirst ? "At #1" : "Move to #1"}</span>
+                </button>
+              {/if}
+              {#if onMarkRead}
+                <button
+                  type="button"
+                  data-compare-mark-read={formatted.id}
+                  class="btn btn-sm btn-reflow min-h-10 w-full preset-filled-primary-500"
+                  onclick={() => onMarkRead(book)}
+                >
+                  <Check size={14} aria-hidden="true" />
+                  <span>Mark Read</span>
+                </button>
+              {/if}
+            </div>
+          </article>
+        {/each}
+      </div>
+    </div>
+  </div>
+</ModalDialog>
+
+<style>
+  .compare-scroll {
+    max-width: 100%;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+
+  .compare-grid {
+    display: grid;
+    grid-template-columns: repeat(var(--compare-cols, 2), minmax(15.5rem, 1fr));
+    gap: 1rem;
+  }
+</style>

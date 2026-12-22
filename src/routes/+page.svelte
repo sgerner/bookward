@@ -22,6 +22,7 @@
     CircleQuestionMark,
     CircleUserRound,
     Clock,
+    Columns2,
     Compass,
     Download,
     EllipsisVertical,
@@ -367,7 +368,14 @@
     RemoveReadBookItem,
   } from "#lib/components/reader/types.js";
   import type AuthorBacklistModalType from "#lib/components/reader/AuthorBacklistModal.svelte";
+  import type BookCompareModalType from "#lib/components/reader/BookCompareModal.svelte";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
+  import {
+    MAX_COMPARE_BOOKS,
+    MIN_COMPARE_BOOKS,
+    canCompareBookCount,
+    resolveComparedBooks,
+  } from "#lib/book-compare.js";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
   import AssignToPromptControl from "#lib/components/reader/AssignToPromptControl.svelte";
@@ -587,6 +595,7 @@
   >(null);
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
   let AuthorBacklistModalComponent = $state<typeof AuthorBacklistModalType | null>(null);
+  let BookCompareModalComponent = $state<typeof BookCompareModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
   let authorModalTarget = $state<{ author: string; key?: string | null } | null>(null);
@@ -598,6 +607,7 @@
     null;
   let markReadModalPromise: Promise<typeof MarkReadModalType> | null = null;
   let authorBacklistModalPromise: Promise<typeof AuthorBacklistModalType> | null = null;
+  let bookCompareModalPromise: Promise<typeof BookCompareModalType> | null = null;
   let librarrModalPromise: Promise<typeof LibrarrModalType> | null = null;
 
   function loadSourcesView() {
@@ -703,6 +713,24 @@
         throw error;
       });
     return authorBacklistModalPromise;
+  }
+
+  function loadBookCompareModal() {
+    if (BookCompareModalComponent) {
+      return Promise.resolve(BookCompareModalComponent);
+    }
+    bookCompareModalPromise ??= import(
+      "#lib/components/reader/BookCompareModal.svelte"
+    )
+      .then((mod) => {
+        BookCompareModalComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        bookCompareModalPromise = null;
+        throw error;
+      });
+    return bookCompareModalPromise;
   }
 
   function openAuthorBacklistModal(
@@ -1620,9 +1648,13 @@
   let shortlistSelectToggleButtonEl = $state<HTMLButtonElement | null>(null);
   let shortlistBulkBarEl = $state<HTMLElement | null>(null);
   let shortlistBulkSelectAllButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkCompareButtonEl = $state<HTMLButtonElement | null>(null);
   let shortlistBulkClearButtonEl = $state<HTMLButtonElement | null>(null);
   let shortlistBulkDoneButtonEl = $state<HTMLButtonElement | null>(null);
   let shortlistBulkUndoCounter = 0;
+  let comparedBookIds = $state<number[]>([]);
+  let compareModalOpen = $state(false);
+  let compareModalOpener = $state<Element | null>(null);
   let apiTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
   let revealedApiToken = $state<string | null>(null);
   let feedTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
@@ -2843,6 +2875,9 @@
     shortlistBulkRemoveTag = "";
     shortlistBulkPending = false;
     shortlistBulkError = "";
+    compareModalOpen = false;
+    comparedBookIds = [];
+    compareModalOpener = null;
   }
   function clearBookTagError(bookId: number) {
     if (!(bookId in bookTagErrors)) return;
@@ -4682,6 +4717,7 @@
     book: PageBook,
     targetPosition: number,
     controlKind: "input" | "top" | "up" | "down",
+    options: { restoreCardFocus?: boolean } = {},
   ) {
     if (pendingShortlistPosition) return;
     const totalCount = allShortlistCustomOrder.length;
@@ -4746,7 +4782,7 @@
       shortlistPositionAnnouncementSeq += 1;
       pendingShortlistPosition = false;
       await tick();
-      if (!isStale()) {
+      if (!isStale() && options.restoreCardFocus !== false) {
         focusShortlistReorderControl(book.id, controlKind);
       }
     } catch (error) {
@@ -10844,6 +10880,12 @@
   }
 
   const selectedShortlistCount = $derived(selectedShortlistIds.size);
+  const canCompareSelectedShortlist = $derived(
+    canCompareBookCount(selectedShortlistCount),
+  );
+  const comparedBooks = $derived(
+    resolveComparedBooks(shortlistBooks, comparedBookIds),
+  );
   const selectedShortlistTags = $derived.by(() => {
     if (!selectedShortlistIds.size) return [] as string[];
     const selectedBooks = shortlistBooks.filter((book) =>
@@ -10853,13 +10895,98 @@
   });
 
   $effect(() => {
-    if (activeView !== "saved" && (shortlistSelectMode || selectedShortlistIds.size > 0)) {
+    if (activeView !== "saved" && (shortlistSelectMode || selectedShortlistIds.size > 0 || compareModalOpen)) {
       shortlistSelectMode = false;
       selectedShortlistIds = new Set();
       shortlistBulkTagInput = "";
       shortlistBulkRemoveTag = "";
       shortlistBulkError = "";
+      compareModalOpen = false;
+      comparedBookIds = [];
+      compareModalOpener = null;
     }
+  });
+
+  function resolveShortlistCompareFallback(): HTMLElement | null {
+    if (
+      shortlistBulkCompareButtonEl !== null &&
+      !shortlistBulkCompareButtonEl.disabled
+    ) {
+      return shortlistBulkCompareButtonEl;
+    }
+    if (
+      shortlistBooks.length > 0 &&
+      shortlistBulkSelectAllButtonEl !== null &&
+      !shortlistBulkSelectAllButtonEl.disabled
+    ) {
+      return shortlistBulkSelectAllButtonEl;
+    }
+    return shortlistBulkDoneButtonEl ?? shortlistSelectToggleButtonEl;
+  }
+
+  function openBookCompareModal() {
+    const resolved = resolveComparedBooks(shortlistBooks, selectedShortlistIds);
+    if (resolved.length < MIN_COMPARE_BOOKS) {
+      shortlistBulkError = `Select between ${MIN_COMPARE_BOOKS} and ${MAX_COMPARE_BOOKS} books to compare.`;
+      return;
+    }
+    shortlistBulkError = "";
+    comparedBookIds = resolved.map((book) => book.id);
+    compareModalOpener =
+      shortlistBulkCompareButtonEl ??
+      (typeof document !== "undefined" ? document.activeElement : null);
+    compareModalOpen = true;
+    if (!BookCompareModalComponent) {
+      void loadBookCompareModal().catch(() => {
+        compareModalOpen = false;
+        comparedBookIds = [];
+        shortlistBulkError = "Book comparison dialog could not be loaded.";
+        announceActionError(shortlistBulkError);
+      });
+    }
+  }
+
+  function closeBookCompareModal() {
+    compareModalOpen = false;
+    comparedBookIds = [];
+    compareModalOpener = null;
+  }
+
+  function removeBookFromCompare(bookId: number) {
+    const remaining = comparedBookIds.filter((id) => id !== bookId);
+    if (remaining.length < MIN_COMPARE_BOOKS) {
+      closeBookCompareModal();
+      void tick().then(() => {
+        resolveShortlistCompareFallback()?.focus({ preventScroll: true });
+      });
+      return;
+    }
+    comparedBookIds = remaining;
+  }
+
+  function handleCompareMoveToTop(book: { id: number }) {
+    const target = comparedBooks.find((candidate) => candidate.id === book.id);
+    if (!target) return;
+    void updateShortlistPosition(target, 1, "top", { restoreCardFocus: false });
+  }
+
+  async function handleCompareMarkRead(book: { id: number }) {
+    const target = comparedBooks.find((candidate) => candidate.id === book.id);
+    if (!target) return;
+    closeBookCompareModal();
+    await tick();
+    openMarkRead(target);
+  }
+
+  $effect(() => {
+    if (!compareModalOpen) return;
+    if (comparedBooks.length >= MIN_COMPARE_BOOKS) return;
+    compareModalOpen = false;
+    comparedBookIds = [];
+    compareModalOpener = null;
+    void tick().then(() => {
+      resolveShortlistCompareFallback()?.focus({ preventScroll: true });
+    });
   });
 
   function focusShortlistBulkToolbarFallback() {
@@ -10938,6 +11065,9 @@
     shortlistBulkTagInput = "";
     shortlistBulkRemoveTag = "";
     shortlistBulkError = "";
+    compareModalOpen = false;
+    comparedBookIds = [];
+    compareModalOpener = null;
     if (hadFocusInside) {
       void tick().then(() => {
         shortlistSelectToggleButtonEl?.focus({ preventScroll: true });
@@ -13457,6 +13587,7 @@
           inert={Boolean(
             (markReadBook && MarkReadModalComponent) ||
               (authorModalTarget && AuthorBacklistModalComponent) ||
+              (compareModalOpen && BookCompareModalComponent) ||
               (librarrSearchOpen && LibrarrModalComponent) ||
               (removeReadItem && RemoveReadModalComponent),
           )}
@@ -14768,6 +14899,20 @@
                   onclick={() => selectVisibleShortlistBooks(viewVisibleBooks)}
                 >
                   Select all visible
+                </button>
+                <button
+                  bind:this={shortlistBulkCompareButtonEl}
+                  type="button"
+                  data-shortlist-bulk-compare-btn
+                  class={`btn btn-sm btn-reflow min-h-9 ${canCompareSelectedShortlist ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                  disabled={shortlistBulkPending || !canCompareSelectedShortlist}
+                  title={canCompareSelectedShortlist
+                    ? `Compare ${selectedShortlistCount} selected books side by side`
+                    : `Select ${MIN_COMPARE_BOOKS} to ${MAX_COMPARE_BOOKS} books to compare`}
+                  onclick={openBookCompareModal}
+                >
+                  <Columns2 size={14} aria-hidden="true" />
+                  <span>Compare ({selectedShortlistCount})</span>
                 </button>
                 {#if selectedShortlistCount > 0}
                   <button
@@ -17092,6 +17237,22 @@
           ></span>{/if}</button
       >{/each}
   </nav>
+  {#if compareModalOpen && comparedBooks.length >= MIN_COMPARE_BOOKS && BookCompareModalComponent}
+    {@const BookCompareModal = BookCompareModalComponent}
+    <BookCompareModal
+      open={compareModalOpen}
+      books={comparedBooks}
+      shortlistPositionsById={globalShortlistPositionById}
+      today={todayIsoDate}
+      pendingPosition={pendingShortlistPosition}
+      opener={compareModalOpener}
+      fallback={resolveShortlistCompareFallback}
+      onMoveToTop={handleCompareMoveToTop}
+      onMarkRead={handleCompareMarkRead}
+      onRemoveBook={removeBookFromCompare}
+      onClose={closeBookCompareModal}
+    />
+  {/if}
   {#if authorModalTarget && AuthorBacklistModalComponent}
     {@const AuthorBacklistModal = AuthorBacklistModalComponent}
     <AuthorBacklistModal
