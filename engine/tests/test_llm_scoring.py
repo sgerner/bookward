@@ -356,7 +356,218 @@ def test_the_rating_counts_half_once_a_save_chance_exists(library):
         )
     candidates = [{"id": library[name]} for name in ("Alpha", "Beta", "Gamma")]
     llm_scoring.attach_llm_scores(candidates)
-    assert [item["llm_adjustment"] for item in candidates] == [-10.0, 0.0, 20.0]
+    # Center is computed from active Discover books (Alpha=2.0, Beta=3.0 -> 2.5);
+    # Gamma is saved and receives a rating-only adjustment at full POINTS_PER_STAR.
+    assert [item["llm_adjustment"] for item in candidates] == [-5.0, 5.0, 30.0]
+
+
+def test_centering_excludes_rejected_saved_and_non_discover_rows(library):
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE url='builtin://upcoming'"
+        ).fetchone()[0]
+        # Keep Alpha and Beta as active recommended; convert Gamma to saved and add a second saved
+        # plus an imported book, 10 rejected books, and read/hidden/dnf rows.
+        con.execute("UPDATE candidates SET status='saved' WHERE title='Gamma'")
+        saved_2_id = con.execute(
+            "INSERT INTO candidates(title,author,status,normalized_key,source_id) "
+            "VALUES('Saved 2','Author','saved','saved-2',?)",
+            (source_id,),
+        ).lastrowid
+        imported_id = con.execute(
+            "INSERT INTO candidates(title,author,status,normalized_key,source_id) "
+            "VALUES('Imported 1','Author','imported','imported-1',?)",
+            (source_id,),
+        ).lastrowid
+        rejected_ids = [
+            con.execute(
+                "INSERT INTO candidates(title,author,status,normalized_key,source_id) "
+                "VALUES(?,'Author','rejected',?,?)",
+                (f"Rejected {index}", f"rejected-{index}", source_id),
+            ).lastrowid
+            for index in range(10)
+        ]
+        other_ids = [
+            con.execute(
+                "INSERT INTO candidates(title,author,status,normalized_key,source_id) "
+                "VALUES(?,'Author',?,?,?)",
+                (f"Status {status}", status, f"status-{status}", source_id),
+            ).lastrowid
+            for status in ("read", "hidden", "dnf")
+        ]
+        con.executemany(
+            "INSERT INTO predicted_ratings"
+            "(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,25)",
+            [
+                (library["Alpha"], 3.8, 50.0, MODEL),
+                (library["Beta"], 3.8, 50.0, MODEL),
+                (library["Gamma"], 4.5, 90.0, MODEL),
+                (saved_2_id, 4.5, 90.0, MODEL),
+                (imported_id, 4.3, 85.0, MODEL),
+                *[(cid, 2.8, 10.0, MODEL) for cid in rejected_ids],
+                *[(cid, 2.0, 5.0, MODEL) for cid in other_ids],
+            ],
+        )
+
+    candidates = [
+        {"id": library["Alpha"]},
+        {"id": library["Beta"]},
+        {"id": library["Gamma"]},
+        {"id": saved_2_id},
+        {"id": imported_id},
+    ]
+    llm_scoring.attach_llm_scores(candidates)
+    # Active Discover center is (3.8, 50.0): both recommended books stay neutral at 0.0.
+    assert candidates[0]["llm_adjustment"] == 0.0
+    assert candidates[1]["llm_adjustment"] == 0.0
+    # Saved and imported keep their predicted rating and rating-only adjustment (no save_chance).
+    assert candidates[2]["llm_predicted_rating"] == 4.5
+    assert candidates[2]["llm_adjustment"] == pytest.approx((4.5 - 3.8) * 20.0)
+    assert candidates[3]["llm_predicted_rating"] == 4.5
+    assert candidates[3]["llm_adjustment"] == pytest.approx((4.5 - 3.8) * 20.0)
+    assert candidates[4]["llm_predicted_rating"] == 4.3
+    assert candidates[4]["llm_adjustment"] == pytest.approx((4.3 - 3.8) * 20.0)
+
+
+def test_centering_includes_maybe_later_and_falls_back_to_saved_when_no_discover(library):
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='maybe_later' WHERE title='Beta'")
+        con.execute("UPDATE candidates SET status='rejected' WHERE title='Gamma'")
+        con.executemany(
+            "INSERT INTO predicted_ratings"
+            "(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,25)",
+            [
+                (library["Alpha"], 3.0, 40.0, MODEL),
+                (library["Beta"], 4.0, 60.0, MODEL),
+                (library["Gamma"], 1.5, 5.0, MODEL),
+            ],
+        )
+    candidates = [{"id": library["Alpha"]}, {"id": library["Beta"]}]
+    llm_scoring.attach_llm_scores(candidates)
+    # rating_center=3.5, chance_center=50.0 from recommended + maybe_later only.
+    assert [item["llm_adjustment"] for item in candidates] == [-11.0, 11.0]
+
+    # When no active Discover books have predictions, fall back to saved/imported only.
+    with transaction() as con:
+        con.execute("DELETE FROM predicted_ratings")
+        con.execute("UPDATE candidates SET status='saved' WHERE title='Alpha'")
+        con.execute("UPDATE candidates SET status='imported' WHERE title='Beta'")
+        con.execute("UPDATE candidates SET status='rejected' WHERE title='Gamma'")
+        con.executemany(
+            "INSERT INTO predicted_ratings"
+            "(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,25)",
+            [
+                (library["Alpha"], 3.0, 80.0, MODEL),
+                (library["Beta"], 4.0, 90.0, MODEL),
+                (library["Gamma"], 1.0, 5.0, MODEL),
+            ],
+        )
+    fallback_candidates = [{"id": library["Alpha"]}, {"id": library["Beta"]}]
+    llm_scoring.attach_llm_scores(fallback_candidates)
+    # Fallback rating_center=3.5 from saved + imported (Gamma rejected is ignored).
+    assert [item["llm_adjustment"] for item in fallback_candidates] == [-10.0, 10.0]
+
+    # When only rejected predictions exist, attach nothing.
+    with transaction() as con:
+        con.execute(
+            "DELETE FROM predicted_ratings WHERE candidate_id IN (?,?)",
+            (library["Alpha"], library["Beta"]),
+        )
+    rejected_only = [{"id": library["Gamma"]}]
+    llm_scoring.attach_llm_scores(rejected_only)
+    assert "llm_adjustment" not in rejected_only[0]
+
+
+def test_unscored_new_arrival_ties_average_scored_discover_book_and_replays(library):
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE url='builtin://upcoming'"
+        ).fetchone()[0]
+        # Make Alpha and Beta identical metadata to the unscored arrival Gamma.
+        con.execute(
+            "UPDATE candidates SET author='Shared Author', description='Same description.', "
+            "genres='[\"Fiction\"]' WHERE title IN ('Alpha', 'Beta', 'Gamma')"
+        )
+        # Add 10 rejected books with low predictions and 2 saved books with high predictions.
+        rejected_ids = [
+            con.execute(
+                "INSERT INTO candidates(title,author,description,genres,status,normalized_key,source_id) "
+                "VALUES(?,'Other','Desc','[\"Fiction\"]','rejected',?,?)",
+                (f"Rejected {index}", f"rej-parity-{index}", source_id),
+            ).lastrowid
+            for index in range(10)
+        ]
+        saved_ids = [
+            con.execute(
+                "INSERT INTO candidates(title,author,description,genres,status,normalized_key,source_id) "
+                "VALUES(?,'Other','Desc','[\"Fiction\"]','saved',?,?)",
+                (f"Saved {index}", f"sav-parity-{index}", source_id),
+            ).lastrowid
+            for index in range(2)
+        ]
+        con.executemany(
+            "INSERT INTO predicted_ratings"
+            "(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,25)",
+            [
+                (library["Alpha"], 3.8, 50.0, MODEL),
+                (library["Beta"], 3.8, 50.0, MODEL),
+                *[(cid, 2.8, 10.0, MODEL) for cid in rejected_ids],
+                *[(cid, 4.5, 90.0, MODEL) for cid in saved_ids],
+            ],
+        )
+
+    asyncio.run(score_all(embedder=FlatEmbedder()))
+    scored = {r["title"]: r for r in rows("SELECT * FROM candidates")}
+    assert scored["Alpha"]["score"] == pytest.approx(scored["Gamma"]["score"])
+    assert scored["Beta"]["score"] == pytest.approx(scored["Gamma"]["score"])
+    with connect() as con:
+        batch = load_scoring_batch(con, scored["Alpha"]["score_batch_id"])
+    assert verify_scoring_batch_replay(batch)["matches_archived"] is True
+
+
+def test_undone_later_feedback_preserves_standing_decisions(library):
+    decide(10, saved=False)
+    decide(10, saved=True)
+    with transaction() as con:
+        saved_0_id = con.execute(
+            "SELECT id FROM candidates WHERE title='Saved 0'"
+        ).fetchone()[0]
+        rejected_0_id = con.execute(
+            "SELECT id FROM candidates WHERE title='Rejected 0'"
+        ).fetchone()[0]
+        # Reader accidentally rejected a saved book and undid it.
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action,undone_at) "
+            "VALUES(?,'reject','2026-01-02T00:00:00Z')",
+            (saved_0_id,),
+        )
+        # Reader accidentally saved a rejected book and undid it.
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action,undone_at) "
+            "VALUES(?,'save','2026-01-02T00:00:00Z')",
+            (rejected_0_id,),
+        )
+
+    decisions = llm_scoring.load_decisions()
+    assert len(decisions) == 20
+    by_title = {item["title"]: bool(item["saved"]) for item in decisions}
+    assert by_title["Saved 0"] is True
+    assert by_title["Rejected 0"] is False
+
+    # Undoing the only decision on a candidate and returning it to recommended omits it.
+    decide(1, saved=False, start=10)
+    with transaction() as con:
+        only_id = con.execute(
+            "SELECT id FROM candidates WHERE title='Rejected 10'"
+        ).fetchone()[0]
+        con.execute(
+            "UPDATE feedback SET undone_at='2026-01-03T00:00:00Z' WHERE candidate_id=?",
+            (only_id,),
+        )
+        con.execute("UPDATE candidates SET status='recommended' WHERE id=?", (only_id,))
+    titles = {item["title"] for item in llm_scoring.load_decisions()}
+    assert "Rejected 10" not in titles
+    assert len(titles) == 20
 
 
 def test_upgrading_rescores_old_predictions_but_keeps_using_them(library):

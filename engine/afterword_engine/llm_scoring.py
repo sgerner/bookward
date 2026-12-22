@@ -20,6 +20,7 @@ import anthropic
 
 from .config import settings
 from .database import rows
+from .event_reversals import feedback_active_sql
 from .jobs import enqueue_job, fenced_write_transaction, run_fenced_write_stage
 from .profiles import auth_connect
 
@@ -263,7 +264,11 @@ def load_decisions() -> list[dict[str, Any]]:
     decisions = rows(
         "SELECT c.title,c.author,c.release_date,c.genres,c.description,f.action='save' AS saved "
         "FROM feedback f JOIN candidates c ON c.id=f.candidate_id "
-        "WHERE f.id=(SELECT MAX(id) FROM feedback WHERE candidate_id=c.id) "
+        f"WHERE {feedback_active_sql('f')} "
+        "AND f.id=("
+        "SELECT MAX(f2.id) FROM feedback f2 "
+        f"WHERE f2.candidate_id=c.id AND {feedback_active_sql('f2')}"
+        ") "
         "AND ((f.action='save' AND c.status IN ('saved','imported','read')) "
         "OR (f.action='reject' AND c.status='rejected')) ORDER BY f.id"
     )[-MAX_DECISIONS:]
@@ -411,9 +416,11 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
 def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
     """Add each saved prediction and its score adjustment to candidate rows.
 
-    Predictions are centred on the reader's average prediction, so a book that
-    has no prediction yet stays neutral instead of sinking or leading. The save
-    chance is ignored for books already saved.
+    Predictions are centred on active Discover candidates so a new book without
+    a prediction yet stays neutral instead of sinking behind older scored rows.
+    If no active Discover candidates have predictions yet, rating centering
+    falls back to saved and imported candidates. The save chance is ignored for
+    books already saved or imported.
     """
     if not scoring_enabled() or not candidates:
         return
@@ -422,12 +429,16 @@ def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
         "AND COALESCE(exclude_from_recommendations, 0) = 0 LIMIT 1"
     ):
         return
-    saved = {
-        int(row["candidate_id"]): (float(row["predicted_rating"]), row["save_chance"])
+    saved: dict[int, tuple[float, float | None, str]] = {
+        int(row["candidate_id"]): (
+            float(row["predicted_rating"]),
+            float(row["save_chance"]) if row["save_chance"] is not None else None,
+            str(row["status"] or ""),
+        )
         for row in rows(
             "SELECT p.candidate_id,p.predicted_rating,"
             "CASE WHEN c.status NOT IN ('saved','imported') THEN p.save_chance END "
-            "AS save_chance FROM predicted_ratings p "
+            "AS save_chance,c.status FROM predicted_ratings p "
             "JOIN candidates c ON c.id=p.candidate_id "
             "WHERE p.model=? AND p.predicted_rating IS NOT NULL",
             (settings.llm_scoring_model,),
@@ -435,13 +446,29 @@ def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
     }
     if not saved:
         return
-    rating_center = sum(rating for rating, _ in saved.values()) / len(saved)
-    chances = [chance for _, chance in saved.values() if chance is not None]
-    chance_center = sum(chances) / len(chances) if chances else 0.0
+    discover = [
+        (rating, chance)
+        for rating, chance, status in saved.values()
+        if status in ("recommended", "maybe_later")
+    ]
+    if discover:
+        rating_center = sum(rating for rating, _ in discover) / len(discover)
+        chances = [chance for _, chance in discover if chance is not None]
+        chance_center = sum(chances) / len(chances) if chances else 0.0
+    else:
+        fallback_ratings = [
+            rating
+            for rating, _, status in saved.values()
+            if status in ("saved", "imported")
+        ]
+        if not fallback_ratings:
+            return
+        rating_center = sum(fallback_ratings) / len(fallback_ratings)
+        chance_center = 0.0
     for candidate in candidates:
         if int(candidate["id"]) not in saved:
             continue
-        rating, chance = saved[int(candidate["id"])]
+        rating, chance, _ = saved[int(candidate["id"])]
         adjustment = (rating - rating_center) * (
             POINTS_PER_STAR if chance is None else POINTS_PER_STAR_WITH_SAVE
         )
