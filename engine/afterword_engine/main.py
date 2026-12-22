@@ -11912,6 +11912,37 @@ def delete_reading_history_entry(
             _parse_json_list(deleted_read.get("tags"))
         )
         deleted_read_tags_json = json.dumps(deleted_read_tags, ensure_ascii=False)
+        deleted_read_owned = int(bool(deleted_read.get("owned")))
+        deleted_read_book_format = normalize_book_format(deleted_read.get("book_format"))
+        deleted_read_narrator = normalize_contributor_credit(deleted_read.get("narrator"))
+        deleted_read_translator = normalize_contributor_credit(
+            deleted_read.get("translator")
+        )
+        deleted_read_content_warnings = _normalize_content_warnings_note(
+            deleted_read.get("content_warnings")
+        )
+        deleted_read_shelf_location = normalize_shelf_location(
+            deleted_read.get("shelf_location")
+        )
+        deleted_read_acquisition_source = normalize_acquisition_source(
+            deleted_read.get("acquisition_source")
+        )
+        deleted_read_acquired_at = normalize_acquired_at(deleted_read.get("acquired_at"))
+        deleted_read_purchase_price = normalize_purchase_price(
+            deleted_read.get("purchase_price")
+        )
+        deleted_read_metadata_params = (
+            deleted_read_tags_json,
+            deleted_read_owned,
+            deleted_read_book_format,
+            deleted_read_narrator,
+            deleted_read_translator,
+            deleted_read_content_warnings,
+            deleted_read_shelf_location,
+            deleted_read_acquisition_source,
+            deleted_read_acquired_at,
+            deleted_read_purchase_price,
+        )
 
         target_meta_rows = [
             dict(item)
@@ -12083,7 +12114,7 @@ def delete_reading_history_entry(
                 unmatched_candidates.append(cand)
 
         already_shortlisted_candidates: list[dict[str, Any]] = []
-        already_shortlisted_existing_tags: dict[int, Any] = {}
+        already_shortlisted_existing_metadata: dict[int, dict[str, Any]] = {}
         if effective_target == "shortlist" and not unmatched_candidates:
             catalog_candidates = [
                 dict(item)
@@ -12136,7 +12167,18 @@ def delete_reading_history_entry(
                     already_shortlisted_candidates.append(
                         {"id": cid, "status": str(cand["status"])}
                     )
-                    already_shortlisted_existing_tags[cid] = cand.get("tags")
+                    already_shortlisted_existing_metadata[cid] = {
+                        "tags": cand.get("tags"),
+                        "owned": cand.get("owned"),
+                        "book_format": cand.get("book_format"),
+                        "narrator": cand.get("narrator"),
+                        "translator": cand.get("translator"),
+                        "content_warnings": cand.get("content_warnings"),
+                        "shelf_location": cand.get("shelf_location"),
+                        "acquisition_source": cand.get("acquisition_source"),
+                        "acquired_at": cand.get("acquired_at"),
+                        "purchase_price": cand.get("purchase_price"),
+                    }
                     continue
                 if is_intrinsically_rejected_candidate(cand, check_local_defects=True):
                     if str(cand["status"]) == "hidden":
@@ -12427,16 +12469,97 @@ def delete_reading_history_entry(
 
         for shortlisted in already_shortlisted_candidates:
             scid = int(shortlisted["id"])
+            existing_meta = already_shortlisted_existing_metadata.get(scid, {})
             existing_shortlist_tags = normalize_personal_tags(
-                _parse_json_list(already_shortlisted_existing_tags.get(scid))
+                _parse_json_list(existing_meta.get("tags"))
             )
             merged_shortlist_tags = normalize_personal_tags(
                 [*existing_shortlist_tags, *deleted_read_tags]
             )
-            if merged_shortlist_tags != existing_shortlist_tags:
+            existing_shortlist_owned = int(bool(existing_meta.get("owned")))
+            merged_shortlist_owned = (
+                1 if (existing_shortlist_owned or deleted_read_owned) else 0
+            )
+            existing_shortlist_book_format = normalize_book_format(
+                existing_meta.get("book_format")
+            )
+            merged_shortlist_book_format = (
+                existing_shortlist_book_format or deleted_read_book_format
+            )
+            existing_shortlist_narrator = normalize_contributor_credit(
+                existing_meta.get("narrator")
+            )
+            merged_shortlist_narrator = (
+                existing_shortlist_narrator or deleted_read_narrator
+            )
+            existing_shortlist_translator = normalize_contributor_credit(
+                existing_meta.get("translator")
+            )
+            merged_shortlist_translator = (
+                existing_shortlist_translator or deleted_read_translator
+            )
+            existing_shortlist_content_warnings = _normalize_content_warnings_note(
+                existing_meta.get("content_warnings")
+            )
+            merged_shortlist_content_warnings = merge_content_warnings_notes(
+                existing_shortlist_content_warnings,
+                deleted_read_content_warnings,
+            )
+            existing_shortlist_shelf_location = normalize_shelf_location(
+                existing_meta.get("shelf_location")
+            )
+            merged_shortlist_shelf_location = (
+                existing_shortlist_shelf_location or deleted_read_shelf_location
+            )
+            existing_shortlist_acquisition_source = normalize_acquisition_source(
+                existing_meta.get("acquisition_source")
+            )
+            merged_shortlist_acquisition_source = (
+                existing_shortlist_acquisition_source or deleted_read_acquisition_source
+            )
+            existing_shortlist_acquired_at = normalize_acquired_at(
+                existing_meta.get("acquired_at")
+            )
+            merged_shortlist_acquired_at = (
+                existing_shortlist_acquired_at or deleted_read_acquired_at
+            )
+            existing_shortlist_purchase_price = normalize_purchase_price(
+                existing_meta.get("purchase_price")
+            )
+            merged_shortlist_purchase_price = (
+                existing_shortlist_purchase_price or deleted_read_purchase_price
+            )
+            if (
+                merged_shortlist_tags != existing_shortlist_tags
+                or merged_shortlist_owned != existing_shortlist_owned
+                or merged_shortlist_book_format != existing_shortlist_book_format
+                or merged_shortlist_narrator != existing_shortlist_narrator
+                or merged_shortlist_translator != existing_shortlist_translator
+                or merged_shortlist_content_warnings != existing_shortlist_content_warnings
+                or merged_shortlist_shelf_location != existing_shortlist_shelf_location
+                or merged_shortlist_acquisition_source
+                != existing_shortlist_acquisition_source
+                or merged_shortlist_acquired_at != existing_shortlist_acquired_at
+                or merged_shortlist_purchase_price != existing_shortlist_purchase_price
+            ):
                 con.execute(
-                    "UPDATE candidates SET tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (json.dumps(merged_shortlist_tags, ensure_ascii=False), scid),
+                    "UPDATE candidates SET tags=?, owned=?, book_format=?, narrator=?, "
+                    "translator=?, content_warnings=?, shelf_location=?, "
+                    "acquisition_source=?, acquired_at=?, purchase_price=?, "
+                    "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (
+                        json.dumps(merged_shortlist_tags, ensure_ascii=False),
+                        merged_shortlist_owned,
+                        merged_shortlist_book_format,
+                        merged_shortlist_narrator,
+                        merged_shortlist_translator,
+                        merged_shortlist_content_warnings,
+                        merged_shortlist_shelf_location,
+                        merged_shortlist_acquisition_source,
+                        merged_shortlist_acquired_at,
+                        merged_shortlist_purchase_price,
+                        scid,
+                    ),
                 )
         restored_candidates.extend(already_shortlisted_candidates)
         unmatched_candidate_ids: set[int] = set()
@@ -12455,9 +12578,12 @@ def delete_reading_history_entry(
                 if cid in imported_candidate_ids:
                     next_status = "imported"
                     con.execute(
-                        "UPDATE candidates SET status='imported', tags=?, score_batch_id=NULL, "
+                        "UPDATE candidates SET status='imported', tags=?, owned=?, "
+                        "book_format=?, narrator=?, translator=?, content_warnings=?, "
+                        "shelf_location=?, acquisition_source=?, acquired_at=?, "
+                        "purchase_price=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (deleted_read_tags_json, cid),
+                        (*deleted_read_metadata_params, cid),
                     )
                     _retract_negative_explicit_feedback_outcomes(
                         con,
@@ -12511,9 +12637,12 @@ def delete_reading_history_entry(
                 else:
                     next_status = "saved"
                     con.execute(
-                        "UPDATE candidates SET status='saved', tags=?, score_batch_id=NULL, "
+                        "UPDATE candidates SET status='saved', tags=?, owned=?, "
+                        "book_format=?, narrator=?, translator=?, content_warnings=?, "
+                        "shelf_location=?, acquisition_source=?, acquired_at=?, "
+                        "purchase_price=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (deleted_read_tags_json, cid),
+                        (*deleted_read_metadata_params, cid),
                     )
                     _retract_negative_explicit_feedback_outcomes(
                         con,
@@ -12574,16 +12703,22 @@ def delete_reading_history_entry(
                 if _is_candidate_restorable(cand, con=con) and float(cand.get("score") or 0) > 0:
                     next_status = "recommended"
                     con.execute(
-                        "UPDATE candidates SET status='recommended', tags=?, score_batch_id=NULL, "
+                        "UPDATE candidates SET status='recommended', tags=?, owned=?, "
+                        "book_format=?, narrator=?, translator=?, content_warnings=?, "
+                        "shelf_location=?, acquisition_source=?, acquired_at=?, "
+                        "purchase_price=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (deleted_read_tags_json, cid),
+                        (*deleted_read_metadata_params, cid),
                     )
                 else:
                     next_status = "new"
                     con.execute(
-                        "UPDATE candidates SET status='new', tags=?, score=0, explanation='[]', "
+                        "UPDATE candidates SET status='new', tags=?, owned=?, "
+                        "book_format=?, narrator=?, translator=?, content_warnings=?, "
+                        "shelf_location=?, acquisition_source=?, acquired_at=?, "
+                        "purchase_price=?, score=0, explanation='[]', "
                         "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (deleted_read_tags_json, cid),
+                        (*deleted_read_metadata_params, cid),
                     )
                 _clear_explicit_feedback_outcomes(
                     con,
@@ -12657,8 +12792,11 @@ def delete_reading_history_entry(
                         updated_candidate_ids.append(cid)
                     if final_status in {"recommended", "new"} and cid not in unmatched_candidate_ids:
                         con.execute(
-                            "UPDATE candidates SET tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                            (deleted_read_tags_json, cid),
+                            "UPDATE candidates SET tags=?, owned=?, book_format=?, "
+                            "narrator=?, translator=?, content_warnings=?, shelf_location=?, "
+                            "acquisition_source=?, acquired_at=?, purchase_price=?, "
+                            "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                            (*deleted_read_metadata_params, cid),
                         )
                     if final_status in {"recommended", "new", "saved", "imported"}:
                         restored_candidates.append({"id": cid, "status": final_status})
