@@ -181,6 +181,7 @@ BOOK_QUOTES_RESURFACE_MIGRATION_VERSION = 69
 PREDICTED_RATINGS_MIGRATION_VERSION = 70
 FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION = 71
 REVIEW_DIMENSIONS_MIGRATION_VERSION = 72
+RESCORE_PREDICTIONS_MIGRATION_VERSION = 73
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -2805,6 +2806,12 @@ MIGRATIONS = [
         """
         ALTER TABLE reads ADD COLUMN review_dimensions TEXT;
         """,
+    ),
+    (
+        RESCORE_PREDICTIONS_MIGRATION_VERSION,
+        # Predictions now use genres and descriptions. A size this far off marks the
+        # older ones as due while ranking keeps using them until they are replaced.
+        "UPDATE predicted_ratings SET history_size=-1000;",
     ),
 ]
 

@@ -3358,6 +3358,35 @@ The shipped formula adds `0.3 * (save chance - mean)` to the rating term. Save w
 
 The API gains over current were +0.013 to +0.252 and +0.038 to +0.135. This repeats the same test rather than adding new evidence about the reader. All 509 predictions were usable. The nine requests cost $0.84; a batch of 19 or 20 books that reused the cached history cost about $0.013.
 
+**Descriptions and save weight (December 21, 2026).** Ideas from psychophysics, foraging ecology, economics and information theory were tested through the API on decisions 41 to 140. Decisions 141 to 191 stayed closed until one design and its shipping rule were fixed in writing.
+
+| Prompt variant, save chance alone | Runs | Mean single-run AUC |
+| --- | ---: | ---: |
+| Current: title, author, year | 5 | 0.791 |
+| **Add genres and a 260-character description** | 3 | **0.817** |
+| Current with decisions refreshed every 10 instead of 50 | 1 | 0.808 |
+| Descriptions with decisions refreshed every 10 | 2 | 0.807 |
+| Descriptions, write decision rules first | 3 | 0.797 |
+| Descriptions, separate hook, dealbreaker and favourite estimates | 3 | 0.818 |
+| Descriptions, order the books instead of scoring them | 3 | 0.788 |
+| Descriptions, medium effort | 2 | 0.820 |
+| Descriptions, Opus 5.6 | 2 | 0.805 |
+| Descriptions, Haiku 5.5 | 5 | 0.759 |
+| Descriptions, decisions without the rating history | 3 | 0.712 |
+
+Averaging repeat runs gained at most 0.02, except for Haiku, because the runs already agree (rank correlation 0.945). Among the 75 development books that had a description, averaged AUC rose from 0.788 to 0.826, so the gain does not come from which books have one.
+
+| Full score, mean of two runs | Previous | Shipped |
+| --- | ---: | ---: |
+| Decisions 41–140 (development) | 0.803 | 0.842 |
+| Decisions 141–191 (opened once, 12 saves) | 0.697 | 0.755 |
+| All 151 | 0.764 | **0.813** (0.722, 0.887) |
+| All 151, pairs from the same day only | 0.745 | 0.784 |
+
+The shipped score adds genres and descriptions and uses `10 * rating + 0.6 * save chance`, capped at 45 points; the rating keeps its weight of 20 when no save chance exists. The gain on all 151 decisions is +0.019 to +0.074. Caveats: one reader, the closed set is small and its own interval starts at zero, the previous formula was seen on it in earlier studies, and the lower rating weight was not tested on star ratings.
+
+**Rejected on principle: session state.** The recent save rate, session mood and contrast with the previous books raised pooled AUC by up to 0.03. The save rate shifts every book in a session equally, so it predicts when the reader saves, not which book. Report same-day AUC with pooled AUC for this reason.
+
 **Serving regression.** LLM reranking was applied in every run that recorded a result through November 30 and in none of the 12 from December 3 to 20 (`cache_miss`). Results are computed after the page is served and kept in memory for 15 minutes, so a reader who returns days later never sees them.
 
 **Next evidence needed:** more decisions with archived snapshots, and fresh ratings. Imports had stopped on October 28, when Goodreads retired its shelf RSS feeds.

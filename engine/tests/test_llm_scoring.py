@@ -283,8 +283,9 @@ def decide(count, *, saved, start=0):
         for index in range(start, start + count):
             name = f"{'Saved' if saved else 'Rejected'} {index}"
             candidate_id = con.execute(
-                "INSERT INTO candidates(title,author,status,normalized_key,release_date) "
-                "VALUES(?,?,?,?,'2024-05-01')",
+                "INSERT INTO candidates(title,author,status,normalized_key,release_date,"
+                "genres,description) VALUES(?,?,?,?,'2024-05-01','[\"Fiction\",\"Space\"]',"
+                "'<p>A | long</p>\nstory.')",
                 (name, "Someone", "saved" if saved else "rejected", name),
             ).lastrowid
             con.execute(
@@ -308,8 +309,10 @@ def test_past_decisions_join_the_prompt_once_both_kinds_are_common(library):
         con.execute("DELETE FROM predicted_ratings")
     refresh(api(requests, [(1, 4.0)]))
     history = requests[1]["messages"][0]["content"][0]["text"]
-    assert "rejected | Rejected 0 | Someone | 2024" in history
-    assert "saved | Saved 0 | Someone | 2024" in history
+    assert "rejected | Rejected 0 | Someone | 2024 | Fiction, Space | A / long story." in history
+    assert "saved | Saved 0 | Someone | 2024 | Fiction, Space | A / long story." in history
+    books = requests[1]["messages"][0]["content"][1]["text"]
+    assert "| Fiction | A description." in books
     assert rows("SELECT save_chance FROM predicted_ratings WHERE save_chance=50")
 
 
@@ -336,4 +339,35 @@ def test_save_chance_moves_the_score_except_for_saved_books(library):
         )
     candidates = [{"id": library[name]} for name in ("Alpha", "Beta", "Gamma")]
     llm_scoring.attach_llm_scores(candidates)
-    assert [item["llm_adjustment"] for item in candidates] == [-6.0, 6.0, 0.0]
+    assert [item["llm_adjustment"] for item in candidates] == [-12.0, 12.0, 0.0]
+
+
+def test_the_rating_counts_half_once_a_save_chance_exists(library):
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE title='Gamma'")
+        con.executemany(
+            "INSERT INTO predicted_ratings"
+            "(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,50,?,25)",
+            [
+                (library["Alpha"], 2.0, MODEL),
+                (library["Beta"], 3.0, MODEL),
+                (library["Gamma"], 4.0, MODEL),
+            ],
+        )
+    candidates = [{"id": library[name]} for name in ("Alpha", "Beta", "Gamma")]
+    llm_scoring.attach_llm_scores(candidates)
+    assert [item["llm_adjustment"] for item in candidates] == [-10.0, 0.0, 20.0]
+
+
+def test_upgrading_rescores_old_predictions_but_keeps_using_them(library):
+    refresh(api([], [(1, 4.0), (2, 3.0), (3, 2.0)]))
+    assert llm_scoring._load_work(MODEL)[2] == []
+    with transaction() as con:
+        con.execute("DELETE FROM schema_migrations WHERE version=73")
+    initialize()
+    candidates = [{"id": candidate_id} for candidate_id in library.values()]
+    llm_scoring.attach_llm_scores(candidates)
+    assert all("llm_adjustment" in item for item in candidates)
+    with transaction() as con:
+        con.execute("UPDATE predicted_ratings SET scored_at='2020-01-01'")
+    assert len(llm_scoring._load_work(MODEL)[2]) == 3
