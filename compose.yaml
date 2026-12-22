@@ -64,6 +64,9 @@ services:
       AFTERWORD_LLM_RERANK_MODEL: ${LLM_RERANK_MODEL:-gpt-4o-mini}
       AFTERWORD_LLM_RERANK_ALLOWED_HOSTS: ${LLM_RERANK_ALLOWED_HOSTS:-}
       AFTERWORD_LLM_RERANK_TOP_K: ${LLM_RERANK_TOP_K:-24}
+      AFTERWORD_ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AFTERWORD_LLM_SCORING_MODEL: ${LLM_SCORING_MODEL:-}
+      AFTERWORD_LLM_SCORING_MONTHLY_BUDGET_USD: ${LLM_SCORING_MONTHLY_BUDGET_USD:-10}
     volumes: ["afterword-data:/data", "afterword-backups:/backups"]
     expose: ["8000"]
     extra_hosts: ["host.docker.internal:host-gateway"]

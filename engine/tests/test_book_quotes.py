@@ -464,7 +464,7 @@ def test_migration_69_adds_last_surfaced_at_and_rotation_index(
         assert "last_surfaced_at" in cols
         assert con.execute(
             "SELECT MAX(version) FROM schema_migrations"
-        ).fetchone()[0] == MIGRATIONS[-1][0]
+        ).fetchone()[0] == full_migrations[-1][0]
         index_row = con.execute(
             "SELECT name FROM sqlite_master WHERE type='index' "
             "AND name='idx_book_quotes_resurface'"

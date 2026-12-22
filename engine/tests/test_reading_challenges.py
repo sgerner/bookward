@@ -14,8 +14,8 @@ from afterword_engine.config import settings
 from afterword_engine.database import (
     MIGRATIONS,
     BOOK_QUOTES_MIGRATION_VERSION,
-    BOOK_QUOTES_RESURFACE_MIGRATION_VERSION,
     FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION,
+    PREDICTED_RATINGS_MIGRATION_VERSION,
     READING_CHALLENGES_MIGRATION_VERSION,
     connect,
     initialize,
@@ -638,14 +638,17 @@ def test_mark_read_from_discover_does_not_promote_orphaned_prompts_and_clears_li
     assert rejected_row["read_id"] is None
 
 
-def test_migration_70_adds_cleared_challenge_prompt_ids_to_feedback(
+def test_migration_71_adds_cleared_challenge_prompt_ids_to_feedback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION == 70
-    assert BOOK_QUOTES_RESURFACE_MIGRATION_VERSION < FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION
+    assert FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION == 71
+    assert (
+        PREDICTED_RATINGS_MIGRATION_VERSION
+        < FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION
+    )
 
-    db_path = tmp_path / "upgrade-69-to-70.db"
+    db_path = tmp_path / "upgrade-70-to-71.db"
     monkeypatch.setattr(settings, "db", str(db_path))
     monkeypatch.setattr(settings, "backup_dir", "")
 
@@ -656,7 +659,7 @@ def test_migration_70_adds_cleared_challenge_prompt_ids_to_feedback(
         [
             entry
             for entry in full_migrations
-            if entry[0] <= BOOK_QUOTES_RESURFACE_MIGRATION_VERSION
+            if entry[0] <= PREDICTED_RATINGS_MIGRATION_VERSION
         ],
     )
     initialize(seed_demo=False)

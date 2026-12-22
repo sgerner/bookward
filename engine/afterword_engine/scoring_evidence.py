@@ -100,6 +100,7 @@ CANDIDATE_FIELDS = (
     "quality_openlibrary_work_id", "quality_provider", "quality_provider_id",
     "quality_isbn13", "quality_isbn10", "quality_isbn_verified", "quality_audit_version",
     "flags_json", "score_batch_id", "first_publication_year", "publication_work_id",
+    "llm_predicted_rating", "llm_adjustment",
 )
 
 

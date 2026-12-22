@@ -367,6 +367,8 @@ Copy `.env.example` to `.env` for Docker, or export variables in the shell for a
 | `EMBEDDING_ALLOWED_HOSTS` | Comma-separated private hostnames allowed to receive embedding requests; defaults to `ollama`. |
 | `LIBRARR_ALLOWED_HOSTS` | Comma-separated private hostnames allowed to receive the Librarr API key. |
 | `LLM_RERANK_ALLOWED_HOSTS` | Optional comma-separated local runtime hostnames explicitly opted in for LLM reranking (`AFTERWORD_LLM_RERANK_ALLOWED_HOSTS` for local engine runs; empty by default). If an API key is configured for an allowlisted `http://` host, the key is sent unencrypted over HTTP. |
+| `ANTHROPIC_API_KEY` / `LLM_SCORING_MODEL` | Optional Claude predictions of ratings and saves, used as the main ranking signal; off until both are set. Every profile's rated titles, authors and ratings, and its saved and rejected suggestions, are sent to Anthropic. The key must belong to a single workspace. `claude-sonnet-5-6` is the tested model; `claude-opus-5-6` is also accepted. Each book is scored once and refreshed after 50 new ratings or 25 decisions; fewer than 25 waiting books are sent at most weekly. |
+| `LLM_SCORING_MONTHLY_BUDGET_USD` | Hard monthly spending limit for those predictions, shared by all profiles; defaults to `10`. Ranking keeps using saved predictions when the limit is reached. |
 
 The engine also persists source cadence and application settings in SQLite, so changes made in the UI survive restarts.
 
