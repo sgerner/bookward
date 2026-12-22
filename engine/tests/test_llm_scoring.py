@@ -12,6 +12,7 @@ from afterword_engine.config import settings
 from afterword_engine.database import connect, initialize, row, rows, transaction
 from afterword_engine.main import handle_job
 from afterword_engine.profiles import auth_connect, initialize_auth
+from afterword_engine.ranking import is_caveat_explanation, rank_candidates
 from afterword_engine.scoring import score_all
 from afterword_engine.scoring_evidence import (
     load_scoring_batch,
