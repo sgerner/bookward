@@ -157,7 +157,14 @@
       </button>
     </div>
 
-    <InlineAlert message={actionError} size="sm" />
+    {#if actionError}
+      <div
+        data-book-compare-error
+        class="sticky top-0 z-10 rounded-xl preset-filled-surface-100-900"
+      >
+        <InlineAlert message={actionError} size="sm" />
+      </div>
+    {/if}
 
     <div
       data-book-compare-scroll

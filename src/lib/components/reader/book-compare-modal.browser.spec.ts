@@ -10,6 +10,7 @@ describe("BookCompareModal in Chromium", () => {
   beforeAll(async () => {
     const bundle = await compileSvelteClientBundle({
       entryFile: "src/lib/components/reader/__virtual_compare_modal_entry.ts",
+      includeTailwindAndLayoutCss: true,
       files: {
         "src/lib/components/reader/__virtual_CompareModalHost.svelte": `
           <script lang="ts">
@@ -357,6 +358,7 @@ describe("BookCompareModal in Chromium", () => {
         `,
         "src/lib/components/reader/__virtual_compare_modal_entry.ts": `
           import { mount } from "svelte";
+          import "../../../routes/layout.css";
           import Host from "./__virtual_CompareModalHost.svelte";
 
           mount(Host, { target: document.getElementById("app")! });
@@ -741,6 +743,42 @@ describe("BookCompareModal in Chromium", () => {
     expect(result.statusAfterRetrySuccess).toBe(
       "Moved Alecto the Ninth to position #1 of 4.",
     );
+  });
+
+  it("keeps the move error in view when the dialog is scrolled down", async () => {
+    await session.setViewport(800, 400);
+    const result = await session.evaluate<{
+      scrolled: number;
+      alertVisible: boolean;
+    }>(`
+      (async () => {
+        window.__resetCompareHostCalls();
+        window.__setCompareHostOptions({ moveMode: 'deferred', showMarkRead: true });
+        document.getElementById('open-compare-3').click();
+        await new Promise((r) => setTimeout(r, 40));
+
+        const dialog = document.querySelector('dialog[open]');
+        document.querySelector('[data-compare-move-top="101"]').click();
+        await new Promise((r) => setTimeout(r, 25));
+        dialog.scrollTop = dialog.scrollHeight;
+        window.__resolvePendingMove('error', 'Server unavailable. Please try again.');
+        await new Promise((r) => setTimeout(r, 40));
+
+        const alertEl = dialog.querySelector('[role="alert"]');
+        const box = alertEl.getBoundingClientRect();
+        const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        const scrolled = dialog.scrollTop;
+        const alertVisible = alertEl.contains(hit);
+
+        document.querySelector('[data-book-compare-close]').click();
+        await new Promise((r) => setTimeout(r, 30));
+        return { scrolled, alertVisible };
+      })()
+    `);
+    await session.setViewport(1280, 800);
+
+    expect(result.scrolled).toBeGreaterThan(100);
+    expect(result.alertVisible).toBe(true);
   });
 
   it("supports 4 columns and horizontal scrolling inside the modal body on narrow viewports", async () => {
