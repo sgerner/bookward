@@ -19592,12 +19592,24 @@ def _complete_goodreads_rss_sync(
 ) -> tuple[dict[str, int], str]:
     shelves = ingestion._apply_goodreads_shelves(shelf_results)
     synced_at = datetime.now(UTC).isoformat(timespec="seconds")
+    unavailable_shelves = [
+        shelf
+        for shelf, result in shelf_results.items()
+        if result == ingestion._UNAVAILABLE_GOODREADS_SHELF
+    ]
+    warning = ""
+    if unavailable_shelves:
+        shelf_list = " and ".join(unavailable_shelves)
+        warning = (
+            f"Goodreads retired shelf RSS feeds; preserved existing {shelf_list} "
+            "shelf items. Import a Goodreads CSV export to refresh them."
+        )
     upsert_settings(
         {
             "goodreads_rss_last_sync_at": synced_at,
             "goodreads_rss_last_status": "succeeded",
             "goodreads_rss_last_attempt_at": synced_at,
-            "goodreads_rss_last_error": "",
+            "goodreads_rss_last_error": warning,
         }
     )
     return shelves, synced_at

@@ -8037,6 +8037,7 @@ _GOODREADS_SHELF_SNAPSHOT_COLUMNS: tuple[str, ...] = (
     "openlibrary_work_id",
 )
 _PRIVATE_GOODREADS_SHELF = "private_shelf"
+_UNAVAILABLE_GOODREADS_SHELF = "unavailable_shelf"
 GoodreadsShelfFetchResult = list[GoodreadsShelfRow] | str | None
 
 
@@ -8076,8 +8077,10 @@ async def _fetch_goodreads_shelf(
         content, _ = await fetch_bytes(shelf_url, allow_goodreads_http=True, client=client)
     except httpx.HTTPStatusError as exc:
         status_code = exc.response.status_code if exc.response is not None else 0
-        if status_code in {401, 403, 404, 410}:
+        if status_code in {401, 403}:
             return _PRIVATE_GOODREADS_SHELF
+        if status_code in {404, 410}:
+            return _UNAVAILABLE_GOODREADS_SHELF
         return None
     except (RestoreEpochError, ProfileDeletedError, ImportQueueFullError):
         raise
@@ -9470,7 +9473,8 @@ def _apply_goodreads_shelves(
     imported: dict[str, int] = {}
     updated_shelves: list[str] = []
     for shelf in shelves:
-        if fetched_shelves.get(shelf) is None:
+        result = fetched_shelves.get(shelf)
+        if result is None or result == _UNAVAILABLE_GOODREADS_SHELF:
             imported[shelf] = 0
         else:
             updated_shelves.append(shelf)

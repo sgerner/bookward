@@ -1299,13 +1299,13 @@ def test_migration_32_csv_plus_rss_on_v26_db_preserves_csv_across_disconnects_an
         "currently-reading": 1,
     }
 
-    # 1) HTTP 404 private-shelf disconnect path deletes 'goodreads_rss' on to-read
+    # 1) HTTP 403 private-shelf disconnect path deletes 'goodreads_rss' on to-read
     #    without deleting pre-v32 'legacy' CSV rows.
     async def private_to_read_fetch(url: str, **kwargs):
         if "shelf=to-read" in url:
             req = httpx.Request("GET", url)
-            resp = httpx.Response(404, request=req)
-            raise httpx.HTTPStatusError("404 Not Found", request=req, response=resp)
+            resp = httpx.Response(403, request=req)
+            raise httpx.HTTPStatusError("403 Forbidden", request=req, response=resp)
         if "shelf=currently-reading" in url:
             return reading_xml, "application/xml"
         raise AssertionError(url)
@@ -1505,12 +1505,12 @@ def test_rss_url_switch_and_404_clear_stale_rss_preserving_csv_and_undo_hidden(
     ).encode("utf-8")
     import_goodreads_csv(csv_second)
 
-    # 2. HTTP 404 on private to-read feed clears 'goodreads_rss' to-read row while keeping CSV.
+    # 2. HTTP 403 on private to-read feed clears 'goodreads_rss' to-read row while keeping CSV.
     async def private_to_read_fetch(url: str, **kwargs):
         if "shelf=to-read" in url:
             req = httpx.Request("GET", url)
-            resp = httpx.Response(404, request=req)
-            raise httpx.HTTPStatusError("404 Not Found", request=req, response=resp)
+            resp = httpx.Response(403, request=req)
+            raise httpx.HTTPStatusError("403 Forbidden", request=req, response=resp)
         if "shelf=currently-reading" in url:
             return reading_xml, "application/xml"
         raise AssertionError(url)
