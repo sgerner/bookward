@@ -3385,6 +3385,25 @@ Averaging repeat runs gained at most 0.02, except for Haiku, because the runs al
 
 The shipped score adds genres and descriptions and uses `10 * rating + 0.6 * save chance`, capped at 45 points; the rating keeps its weight of 20 when no save chance exists. The gain on all 151 decisions is +0.019 to +0.074. Caveats: one reader, the closed set is small and its own interval starts at zero, the previous formula was seen on it in earlier studies, and the lower rating weight was not tested on star ratings.
 
+**New books by known authors (December 22, 2026).** Whether the reader already knows the author separates saves from rejections more than most scores do:
+
+| Saves / decisions | Published 2025 or later | Older |
+| --- | ---: | ---: |
+| Author already read | 33 / 40 (82%) | 21 / 43 (49%) |
+| New author | 9 / 43 (21%) | 7 / 64 (11%) |
+
+Only 143 of 899 pool books were by an author already read, because sources list what is popular. `author_releases.py` finds the authors of verified reads by Open Library ID and searches for their books from the current period. It leaves out authors averaging below 2.5. Unseen results were mixed with random pool books, without descriptions, and scored blind by the live Claude predictor:
+
+| Batch | Group | Books | Mean save chance | At 40% or more |
+| --- | --- | ---: | ---: | ---: |
+| 1 | First published 2026–2027 | 98 | 24.7 | 16 |
+| 1 | Random pool books | 60 | 15.4 | 5 |
+| 2 | First published 2026–2027 | 22 | 30.8 | 5 |
+| 2 | First published 2025 | 50 | 23.6 | 6 |
+| 2 | Random pool books | 25 | 20.5 | 4 |
+
+Batch 1 included authors below 2.5, whose 30 books averaged 17.1. The 2025 group contained many misdated reprints, so the window starts at the year six months ago. This differs from the dropped E5 channel, which searched by name and returned any year. Caveats: predicted saves are not real saves, the same predictor knows the reader's history, and the save rates come from books that were chosen for display.
+
 **Rejected on principle: session state.** The recent save rate, session mood and contrast with the previous books raised pooled AUC by up to 0.03. The save rate shifts every book in a session equally, so it predicts when the reader saves, not which book. Report same-day AUC with pooled AUC for this reason.
 
 **Serving regression.** LLM reranking was applied in every run that recorded a result through November 30 and in none of the 12 from December 3 to 20 (`cache_miss`). Results are computed after the page is served and kept in memory for 15 minutes, so a reader who returns days later never sees them.
