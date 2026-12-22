@@ -52,6 +52,7 @@ from .database import (
     transaction,
     upsert_setting,
 )
+from .digest_email import render_digest_email
 from .identity import (
     ReadIdentityIndex,
     StartedSeriesIndex,
@@ -1042,14 +1043,16 @@ def _normalized_matched_warnings(item: dict) -> list[str]:
     return [text for value in raw_warnings if (text := str(value).strip())]
 
 
-def _format_resurfaced_quote_lines(
+def _resurfaced_quote_parts(
     resurfaced_quote: Mapping[str, object] | None,
-) -> list[str]:
+) -> tuple[str, str, str] | None:
+    """Return the quote's ``(text, attribution, note)``, or ``None`` without a quote."""
+
     if not isinstance(resurfaced_quote, Mapping):
-        return []
+        return None
     quote_text = str(resurfaced_quote.get("quote_text") or "").strip()
     if not quote_text:
-        return []
+        return None
     book_title = str(resurfaced_quote.get("book_title") or "").strip()
     book_author = str(resurfaced_quote.get("book_author") or "").strip()
     raw_loc_type = resurfaced_quote.get("location_type")
@@ -1064,7 +1067,16 @@ def _format_resurfaced_quote_lines(
     attribution = " — ".join(attribution_parts)
     if location_label:
         attribution = f"{attribution} ({location_label})" if attribution else location_label
+    return quote_text, attribution, note
 
+
+def _format_resurfaced_quote_lines(
+    resurfaced_quote: Mapping[str, object] | None,
+) -> list[str]:
+    parts = _resurfaced_quote_parts(resurfaced_quote)
+    if parts is None:
+        return []
+    quote_text, attribution, note = parts
     quote_lines = ["", "From your saved quotes", f"“{quote_text}”"]
     if attribution:
         quote_lines.append(f"— {attribution}")
@@ -1108,6 +1120,49 @@ def _lines(
         lines.extend(_format_resurfaced_quote_lines(resurfaced_quote))
     lines += ["", f"Review and shortlist these books in Bookward: {_link(config, key)}"]
     return "\n".join(lines)
+
+
+def _email_html(
+    items: list[dict],
+    config: dict,
+    key: str,
+    test: bool = False,
+    *,
+    preset_name: str | None = None,
+    resurfaced_quote: Mapping[str, object] | None = None,
+) -> str:
+    if test:
+        return render_digest_email(
+            heading="Your digest email works",
+            intro="This is a test notification. Your digest channel is configured correctly.",
+            period="",
+            button_label="Open Bookward",
+            link=config["app_url"],
+        )
+    count = len(items)
+    year, week = key.split("-W")
+    titles = [str(item["title"]) for item in items[:2]]
+    remaining = count - len(titles)
+    if remaining:
+        intro = f"{', '.join(titles)} and {remaining} more."
+    else:
+        intro = f"{' and '.join(titles)}."
+    return render_digest_email(
+        heading=f"{count} new book{'s' if count != 1 else ''} for you",
+        intro=f"From your {preset_name} view: {intro}" if preset_name else intro,
+        period=f"Week {int(week)}, {year}",
+        button_label="Review your picks",
+        link=_link(config, key),
+        books=[
+            {
+                **item,
+                "reason": _select_digest_reason(item),
+                "warnings": _normalized_matched_warnings(item),
+            }
+            for item in items
+        ],
+        quote=_resurfaced_quote_parts(resurfaced_quote),
+    )
 
 
 def _discord_payload(
@@ -1390,7 +1445,7 @@ async def _send_webhook(config: dict, payload: dict) -> str:
     return "Webhook"
 
 
-def _smtp_send(config: dict, subject: str, body: str) -> str:
+def _smtp_send(config: dict, subject: str, body: str, html: str | None = None) -> str:
     raw_host = config.get("smtp_host", "")
     port = int(config["smtp_port"])
     if validate_smtp_host is not _DEFAULT_VALIDATE_SMTP_HOST:
@@ -1480,12 +1535,14 @@ def _smtp_send(config: dict, subject: str, body: str) -> str:
         message["Subject"] = subject
         message["Date"] = formatdate(localtime=False)
         message.set_content(body)
+        if html:
+            message.add_alternative(html, subtype="html")
         client.send_message(message)
     return config["email_to"]
 
 
-async def _send_email(config: dict, subject: str, body: str) -> str:
-    return await asyncio.to_thread(_smtp_send, config, subject, body)
+async def _send_email(config: dict, subject: str, body: str, html: str | None = None) -> str:
+    return await asyncio.to_thread(_smtp_send, config, subject, body, html)
 
 
 _DELIVERY_PAYLOAD_RESURFACED_QUOTE_ID_KEY = "_resurfaced_quote_id"
@@ -1591,7 +1648,9 @@ async def send_digest(
                     payload = _webhook_payload([], config, key, True)
                     await _send_webhook(config, payload)
                 else:
-                    await _send_email(config, subject, body)
+                    await _send_email(
+                        config, subject, body, _email_html([], config, key, True)
+                    )
                 return {"channel": channel, "status": "sent"}
             except RestoreEpochError:
                 raise
@@ -1756,7 +1815,17 @@ async def send_digest(
             )
             recipient = "Webhook"
         else:
-            payload = {"subject": subject, "body": body}
+            payload = {
+                "subject": subject,
+                "body": body,
+                "html": _email_html(
+                    items,
+                    config,
+                    key,
+                    preset_name=preset_name,
+                    resurfaced_quote=resurfaced_quote,
+                ),
+            }
             recipient = config["email_to"]
         stored_payload = _stored_delivery_payload(payload, resurfaced_quote_id)
         delivery_id = _insert_delivery(key, channel, recipient, stored_payload, candidate_ids)
@@ -1770,7 +1839,7 @@ async def send_digest(
             elif channel == "webhook":
                 await _send_webhook(config, payload)
             else:
-                await _send_email(config, subject, body)
+                await _send_email(config, subject, body, payload["html"])
             _delivery_result(delivery_id, True)
             return {"id": delivery_id, "channel": channel, "status": "sent"}
         except RestoreEpochError:
@@ -1832,7 +1901,12 @@ async def retry_delivery(delivery_id: str, values: dict | None = None) -> dict:
         elif channel == "webhook":
             await _send_webhook(config, payload)
         elif channel == "email":
-            await _send_email(config, payload.get("subject", "Bookward digest"), payload.get("body", ""))
+            await _send_email(
+                config,
+                payload.get("subject", "Bookward digest"),
+                payload.get("body", ""),
+                payload.get("html"),
+            )
         else:
             raise ValueError("Unsupported delivery channel")
         _delivery_result(delivery_id, True)

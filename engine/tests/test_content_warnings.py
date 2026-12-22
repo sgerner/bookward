@@ -965,7 +965,7 @@ async def test_send_digest_retry_recomputes_matched_content_warnings_without_ref
         sent_discord.append(payload)
         return "discord webhook"
 
-    async def fake_send_email(_config, subject, body):
+    async def fake_send_email(_config, subject, body, _html=None):
         if fail_secondary_channels:
             raise RuntimeError("SMTP temporarily unavailable")
         sent_emails.append((subject, body))

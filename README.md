@@ -63,7 +63,7 @@ Choose the feeds that shape your recommendations. A permanent source can refresh
 - Switch to FastEmbed, Ollama, or an OpenAI-compatible remote embedding endpoint when you want to experiment.
 - Add permanent feeds or one-time imports from public, HTTPS-accessible pages, or batch-import and export custom feed subscriptions as OPML.
 - Set source refresh cadence to manual-only, every 6 hours, daily, or weekly.
-- Send weekly digests to Discord, SMTP email, or both, with minimum-score and “only new books” controls.
+- Send weekly digests to Discord, SMTP email, or both, with minimum-score and “only new books” controls. Emails include an HTML version with covers and synopses (covers load from their original image hosts) and a plain-text version.
 
 ### For self-hosters
 
