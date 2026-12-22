@@ -45,6 +45,7 @@ TYPED_FIELD_PADDED_SAMPLES: dict[str, tuple[str, int | float | bool]] = {
     "llm_rerank_top_k": ("  16  ", 16),
     "llm_rerank_timeout_seconds": ("  30.5  ", 30.5),
     "llm_rerank_max_delta": ("  1.5  ", 1.5),
+    "llm_scoring_monthly_budget_usd": ("  5.5  ", 5.5),
     "oidc_auto_provision": ("  true  ", True),
 }
 
@@ -69,7 +70,7 @@ def test_all_typed_and_string_settings_fields_use_defaults_when_blank_or_whitesp
     blank_value: str,
 ) -> None:
     typed_names = _typed_field_names()
-    assert len(typed_names) == 35
+    assert len(typed_names) == 36
     assert set(TYPED_FIELD_PADDED_SAMPLES) == typed_names
 
     _clean_afterword_env(monkeypatch)

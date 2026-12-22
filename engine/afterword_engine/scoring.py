@@ -771,12 +771,14 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
     for item in interaction_candidates:
         candidate_items_by_id.setdefault(int(item["id"]), item)
     candidate_items = list(candidate_items_by_id.values())
+    from .llm_scoring import attach_llm_scores
     from .publication_year_metadata import attach_publication_years
 
     with connect() as con:
         verify_connection_restore_fence(con, for_write=True)
         verify_active_job_claim(con)
         attach_publication_years(con, reads, candidates)
+        attach_llm_scores(candidates)
         shelf_rows = con.execute(
             "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
             "FROM goodreads_shelf_items"
@@ -2139,6 +2141,13 @@ async def score_single_book(
             item,
             matched_candidate_id,
         )
+        if matched_candidate_id:
+            from .llm_scoring import attach_llm_scores
+
+            prediction = {"id": matched_candidate_id}
+            await asyncio.to_thread(attach_llm_scores, [prediction])
+            del prediction["id"]
+            scoring_item = {**scoring_item, **prediction}
         read_profile = await asyncio.to_thread(
             prepare_read_profile, rated_reads, read_vectors
         )

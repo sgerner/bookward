@@ -529,6 +529,11 @@ from .quality import (
     suppressed_shelf_identity_index,
 )
 from . import llm_reranker
+from .llm_scoring import (
+    JOB_KIND as LLM_SCORING_JOB_KIND,
+    queue_llm_scoring_if_needed,
+    refresh_llm_scores,
+)
 from .llm_reranker import (
     apply_llm_rerank_adjustments,
     apply_llm_rerank_order,
@@ -2157,7 +2162,10 @@ async def handle_job(kind: str):
                 "followup_job_id": followup_job_id,
             }
         digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
+        await run_fenced_write_stage(queue_llm_scoring_if_needed)
         return {"scored": scored, "digest_job_id": digest_job_id}
+    if kind == LLM_SCORING_JOB_KIND:
+        return await refresh_llm_scores()
     if kind == "metadata":
         metadata = await refresh_missing_candidate_metadata()
         finished = await asyncio.to_thread(

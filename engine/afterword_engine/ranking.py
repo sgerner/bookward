@@ -1052,6 +1052,7 @@ def rank_candidates_with_profile(
             if era_adjustment:
                 # Validate and deploy the same one-decimal baseline scale.
                 score = round(max(0.0, min(100.0, score)), 1) + era_adjustment
+            score += float(candidate.get("llm_adjustment") or 0.0)
             score = max(0.0, min(100.0, score))
             positive_reasons: list[str] = []
             source_reasons: list[str] = []
@@ -1167,6 +1168,16 @@ def rank_candidates_with_profile(
                 else:
                     caveat_reasons.append(era_reason)
 
+            if candidate.get("llm_predicted_rating") is not None:
+                predicted = f"{float(candidate['llm_predicted_rating']):.1f} of 5"
+                if float(candidate.get("llm_adjustment") or 0.0) > 0:
+                    positive_reasons.append(
+                        f"Predicted {predicted} from your reading history"
+                    )
+                else:
+                    caveat_reasons.append(
+                        f"Reduced: predicted {predicted} from your reading history"
+                    )
             if candidate.get("source_name"):
                 source_reasons.append(f"From {candidate['source_name']}")
             if metadata_confidence < 0.65:
