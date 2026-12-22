@@ -16,6 +16,7 @@ type ReadingHistoryItem = {
   tags?: string[];
   page_count: number | null;
   genres: string[];
+  cover_url?: string | null;
   series_label?: string | null;
   series_name?: string | null;
   series_volume?: string | null;

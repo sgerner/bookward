@@ -54,6 +54,7 @@ export type WrapUpSourceItem = Omit<TasteSummarySourceItem, "completions"> & {
   completions?: readonly WrapUpCompletionLike[];
   book_format?: BookFormat | string | null;
   owned?: boolean | null;
+  cover_url?: string | null;
 };
 
 export type WrapUpDnfDecisionItem = {
@@ -257,13 +258,13 @@ export function extractCompletionDatePrecision(
   return null;
 }
 
-type IndexedCompletion = {
+export type IndexedCompletion = {
   parsed: ParsedCompletionDate | null;
   rating: number | null;
   originalIndex: number;
 };
 
-function resolveChronologicalCompletions(
+export function resolveChronologicalCompletions(
   item: Pick<WrapUpSourceItem, "read_at" | "rating" | "completions">,
 ): IndexedCompletion[] {
   const itemRating = parseValidRating(item.rating);

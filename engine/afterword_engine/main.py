@@ -9669,7 +9669,8 @@ def reading_history():
                     "m.identity_provider AS rm_identity_provider,"
                     "m.identity_provider_id AS rm_identity_provider_id,"
                     "m.identity_hash AS rm_identity_hash,"
-                    "m.description AS rm_description,m.genres AS rm_genres "
+                    "m.description AS rm_description,m.genres AS rm_genres,"
+                    "m.cover_url AS rm_cover_url "
                     "FROM reads r "
                     "LEFT JOIN read_metadata m ON m.read_id=r.id "
                     f"ORDER BY {reads_recent_order_prefixed}"
@@ -9807,6 +9808,9 @@ def reading_history():
                 if verified_meta is not None
                 else []
             )
+            verified_cover_url = (
+                verified_meta["cover_url"] if verified_meta is not None else None
+            )
             series_meta = derive_series_metadata(raw.get("title"))
             series_key = (
                 canonical_series_key(
@@ -9856,6 +9860,7 @@ def reading_history():
                     ),
                     "page_count": parse_page_count(raw.get("page_count")),
                     "genres": verified_genres,
+                    "cover_url": verified_cover_url,
                     "series_label": series_meta.series_label,
                     "series_name": series_meta.series_name,
                     "series_volume": series_meta.series_volume,
@@ -13062,9 +13067,16 @@ def _verified_read_metadata_for_scoring(
         )
         if provider_id and canonical_meta_work_id != canonical_provider_work_id:
             return None
+    raw_cover_url = str(read.get("rm_cover_url") or "").strip()
+    verified_cover_url: str | None = None
+    if raw_cover_url:
+        parsed_cover = urlparse(raw_cover_url)
+        if parsed_cover.scheme.lower() in {"http", "https"} and parsed_cover.hostname:
+            verified_cover_url = raw_cover_url
     return {
         "description": str(read.get("rm_description") or ""),
         "genres": read.get("rm_genres") or "[]",
+        "cover_url": verified_cover_url,
         "catalog_confidence": 1.0,
     }
 
