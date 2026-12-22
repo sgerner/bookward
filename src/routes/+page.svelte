@@ -1675,6 +1675,8 @@
   let comparedBookIds = $state<number[]>([]);
   let compareModalOpen = $state(false);
   let compareModalOpener = $state<Element | null>(null);
+  let compareModalError = $state("");
+  let compareModalErrorBookId = $state<number | null>(null);
   let apiTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
   let revealedApiToken = $state<string | null>(null);
   let feedTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
@@ -2923,6 +2925,8 @@
     compareModalOpen = false;
     comparedBookIds = [];
     compareModalOpener = null;
+    compareModalError = "";
+    compareModalErrorBookId = null;
   }
   function clearBookTagError(bookId: number) {
     if (!(bookId in bookTagErrors)) return;
@@ -4767,7 +4771,10 @@
     book: PageBook,
     targetPosition: number,
     controlKind: "input" | "top" | "up" | "down",
-    options: { restoreCardFocus?: boolean } = {},
+    options: {
+      restoreCardFocus?: boolean;
+      onError?: (message: string) => void;
+    } = {},
   ) {
     if (pendingShortlistPosition) return;
     const totalCount = allShortlistCustomOrder.length;
@@ -4845,7 +4852,11 @@
         ...shortlistPositionErrors,
         [book.id]: errorMessage,
       };
-      announceActionError(errorMessage);
+      if (options.onError) {
+        options.onError(errorMessage);
+      } else {
+        announceActionError(errorMessage);
+      }
     } finally {
       if (!isStale()) {
         pendingShortlistPosition = false;
@@ -11003,6 +11014,8 @@
       compareModalOpen = false;
       comparedBookIds = [];
       compareModalOpener = null;
+      compareModalError = "";
+      compareModalErrorBookId = null;
     }
   });
 
@@ -11030,6 +11043,9 @@
       return;
     }
     shortlistBulkError = "";
+    compareModalError = "";
+    compareModalErrorBookId = null;
+    shortlistPositionAnnouncement = "";
     comparedBookIds = resolved.map((book) => book.id);
     compareModalOpener =
       shortlistBulkCompareButtonEl ??
@@ -11049,9 +11065,15 @@
     compareModalOpen = false;
     comparedBookIds = [];
     compareModalOpener = null;
+    compareModalError = "";
+    compareModalErrorBookId = null;
   }
 
   function removeBookFromCompare(bookId: number) {
+    if (compareModalErrorBookId === bookId) {
+      compareModalError = "";
+      compareModalErrorBookId = null;
+    }
     const remaining = comparedBookIds.filter((id) => id !== bookId);
     if (remaining.length < MIN_COMPARE_BOOKS) {
       closeBookCompareModal();
@@ -11066,7 +11088,19 @@
   function handleCompareMoveToTop(book: { id: number }) {
     const target = comparedBooks.find((candidate) => candidate.id === book.id);
     if (!target) return;
-    void updateShortlistPosition(target, 1, "top", { restoreCardFocus: false });
+    compareModalError = "";
+    compareModalErrorBookId = null;
+    return updateShortlistPosition(target, 1, "top", {
+      restoreCardFocus: false,
+      onError: (message) => {
+        if (compareModalOpen && comparedBookIds.includes(target.id)) {
+          compareModalError = message;
+          compareModalErrorBookId = target.id;
+        } else {
+          announceActionError(message);
+        }
+      },
+    });
   }
 
   async function handleCompareMarkRead(book: { id: number }) {
@@ -11083,6 +11117,8 @@
     compareModalOpen = false;
     comparedBookIds = [];
     compareModalOpener = null;
+    compareModalError = "";
+    compareModalErrorBookId = null;
     void tick().then(() => {
       resolveShortlistCompareFallback()?.focus({ preventScroll: true });
     });
@@ -11167,6 +11203,8 @@
     compareModalOpen = false;
     comparedBookIds = [];
     compareModalOpener = null;
+    compareModalError = "";
+    compareModalErrorBookId = null;
     if (hadFocusInside) {
       void tick().then(() => {
         shortlistSelectToggleButtonEl?.focus({ preventScroll: true });
@@ -17178,7 +17216,7 @@
         immediate={true}
         contextKey={`shortlist-position-${shortlistPositionAnnouncementSeq}`}
         announceOnMount={true}
-        paused={activeView !== "saved"}
+        paused={activeView !== "saved" || compareModalOpen}
       />
       <StatusRegion
         message={upcomingCalendarExporting ? "Preparing upcoming releases (.ics) calendar export…" : ""}
@@ -17416,6 +17454,9 @@
       shortlistPositionsById={globalShortlistPositionById}
       today={todayIsoDate}
       pendingPosition={pendingShortlistPosition}
+      actionError={compareModalError}
+      statusAnnouncement={shortlistPositionAnnouncement}
+      statusAnnouncementKey={`shortlist-position-${shortlistPositionAnnouncementSeq}`}
       opener={compareModalOpener}
       fallback={resolveShortlistCompareFallback}
       onMoveToTop={handleCompareMoveToTop}

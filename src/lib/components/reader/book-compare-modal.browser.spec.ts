@@ -141,24 +141,65 @@ describe("BookCompareModal in Chromium", () => {
             let comparedIds = $state<number[]>([101, 102]);
             let opener = $state<Element | null>(null);
             let fallbackBtnEl = $state<HTMLButtonElement | null>(null);
+            let pendingPosition = $state(false);
+            let actionError = $state("");
+            let actionErrorBookId = $state<number | null>(null);
+            let statusAnnouncement = $state("");
+            let statusAnnouncementSeq = $state(0);
+            let showMarkRead = $state(true);
+            let moveMode = $state<"immediate" | "deferred">("immediate");
+            let positions = $state<Record<number, number>>({
+              101: 2,
+              102: 1,
+              103: 3,
+              104: 4,
+            });
             let moveToTopCalls = $state<number[]>([]);
             let markReadCalls = $state<number[]>([]);
             let removedCalls = $state<number[]>([]);
             let closeCount = $state(0);
+            let pendingMoveResolver:
+              | ((outcome: "success" | "error", errorMessage?: string) => void)
+              | null = null;
 
             const books = $derived(
-              catalog.filter((book) => comparedIds.includes(book.id)),
+              catalog
+                .filter((book) => comparedIds.includes(book.id))
+                .map((book) => ({
+                  ...book,
+                  shortlist_position:
+                    positions[book.id] ?? book.shortlist_position,
+                })),
             );
             const positionsById = $derived(
               new Map(
                 catalog.map((book, idx) => [
                   book.id,
-                  book.shortlist_position ?? idx + 1,
+                  positions[book.id] ?? book.shortlist_position ?? idx + 1,
                 ]),
               ),
             );
 
+            function applyMoveToTopRank(book: ComparableBook) {
+              const oldPos = positions[book.id] ?? 1;
+              const next: Record<number, number> = { ...positions };
+              for (const item of catalog) {
+                const pos = next[item.id] ?? item.shortlist_position ?? 1;
+                if (item.id === book.id) {
+                  next[item.id] = 1;
+                } else if (pos < oldPos) {
+                  next[item.id] = pos + 1;
+                }
+              }
+              positions = next;
+              statusAnnouncement = \`Moved \${book.title} to position #1 of \${catalog.length}.\`;
+              statusAnnouncementSeq += 1;
+            }
+
             function openWithIds(ids: number[], el: Element | null) {
+              actionError = "";
+              actionErrorBookId = null;
+              statusAnnouncement = "";
               comparedIds = ids;
               opener = el;
               open = true;
@@ -166,15 +207,23 @@ describe("BookCompareModal in Chromium", () => {
 
             function handleClose() {
               open = false;
+              actionError = "";
+              actionErrorBookId = null;
               closeCount += 1;
             }
 
             function handleRemove(bookId: number) {
+              if (actionErrorBookId === bookId) {
+                actionError = "";
+                actionErrorBookId = null;
+              }
               removedCalls = [...removedCalls, bookId];
               const next = comparedIds.filter((id) => id !== bookId);
               if (next.length < MIN_COMPARE_BOOKS) {
                 open = false;
                 comparedIds = [];
+                actionError = "";
+                actionErrorBookId = null;
                 void tick().then(() => {
                   fallbackBtnEl?.focus({ preventScroll: true });
                 });
@@ -183,16 +232,67 @@ describe("BookCompareModal in Chromium", () => {
               comparedIds = next;
             }
 
+            async function handleMoveToTop(book: ComparableBook) {
+              moveToTopCalls = [...moveToTopCalls, book.id];
+              actionError = "";
+              actionErrorBookId = null;
+              if (moveMode === "immediate") {
+                applyMoveToTopRank(book);
+                return;
+              }
+              pendingPosition = true;
+              await new Promise<void>((resolve) => {
+                pendingMoveResolver = (outcome, errorMessage) => {
+                  pendingMoveResolver = null;
+                  if (outcome === "success") {
+                    applyMoveToTopRank(book);
+                  } else {
+                    actionError =
+                      errorMessage ?? "Shortlist position could not be saved.";
+                    actionErrorBookId = book.id;
+                  }
+                  pendingPosition = false;
+                  resolve();
+                };
+              });
+            }
+
             const win = window as unknown as Record<string, unknown>;
             win.__getCompareHostState = () => ({
               open,
               comparedIds: [...comparedIds],
+              pendingPosition,
+              actionError,
+              statusAnnouncement,
+              positions: { ...positions },
               moveToTopCalls: [...moveToTopCalls],
               markReadCalls: [...markReadCalls],
               removedCalls: [...removedCalls],
               closeCount,
             });
+            win.__setCompareHostOptions = (opts: {
+              moveMode?: "immediate" | "deferred";
+              showMarkRead?: boolean;
+            }) => {
+              if (opts.moveMode !== undefined) moveMode = opts.moveMode;
+              if (opts.showMarkRead !== undefined) showMarkRead = opts.showMarkRead;
+            };
+            win.__resolvePendingMove = (
+              outcome: "success" | "error",
+              errorMessage?: string,
+            ) => {
+              pendingMoveResolver?.(outcome, errorMessage);
+            };
             win.__resetCompareHostCalls = () => {
+              pendingMoveResolver = null;
+              pendingPosition = false;
+              actionError = "";
+              actionErrorBookId = null;
+              statusAnnouncement = "";
+              statusAnnouncementSeq = 0;
+              showMarkRead = true;
+              moveMode = "immediate";
+              positions = { 101: 2, 102: 1, 103: 3, 104: 4 };
               moveToTopCalls = [];
               markReadCalls = [];
               removedCalls = [];
@@ -237,15 +337,19 @@ describe("BookCompareModal in Chromium", () => {
               {books}
               shortlistPositionsById={positionsById}
               today="2026-12-21"
+              {pendingPosition}
+              {actionError}
+              {statusAnnouncement}
+              statusAnnouncementKey={\`shortlist-position-\${statusAnnouncementSeq}\`}
               {opener}
               fallback={() => fallbackBtnEl}
-              onMoveToTop={(book) => {
-                moveToTopCalls = [...moveToTopCalls, book.id];
-              }}
-              onMarkRead={(book) => {
-                markReadCalls = [...markReadCalls, book.id];
-                open = false;
-              }}
+              onMoveToTop={handleMoveToTop}
+              onMarkRead={showMarkRead
+                ? (book) => {
+                    markReadCalls = [...markReadCalls, book.id];
+                    open = false;
+                  }
+                : undefined}
               onRemoveBook={handleRemove}
               onClose={handleClose}
             />
@@ -407,6 +511,236 @@ describe("BookCompareModal in Chromium", () => {
     expect(result.focusedIdAfterAutoClose).toBe("bulk-fallback");
     expect(result.markReadCalls).toEqual([101]);
     expect(result.openAfterMarkRead).toBe(false);
+  });
+
+  it("retains focus while Move to #1 is pending, hands off focus on success, and announces status inside the dialog", async () => {
+    const result = await session.evaluate<{
+      pendingDisabled: boolean;
+      pendingAriaDisabled: string | null;
+      pendingAriaBusy: string | null;
+      focusedAttrWhilePending: string | null;
+      moveCallsAfterDuplicateClick: number[];
+      afterSuccessDisabled: boolean;
+      afterSuccessLabel: string;
+      afterSuccessRank: string;
+      focusedAttrAfterSuccess: string | null;
+      statusTextInsideDialog: string;
+      focusedCloseWhenNoMarkRead: boolean;
+    }>(`
+      (async () => {
+        window.__resetCompareHostCalls();
+        window.__setCompareHostOptions({ moveMode: 'deferred', showMarkRead: true });
+        document.getElementById('open-compare-2').click();
+        await new Promise((r) => setTimeout(r, 40));
+
+        const moveBtn = document.querySelector('[data-compare-move-top="101"]');
+        moveBtn.focus();
+        moveBtn.click();
+        await new Promise((r) => setTimeout(r, 25));
+
+        const pendingDisabled = Boolean(moveBtn.disabled);
+        const pendingAriaDisabled = moveBtn.getAttribute('aria-disabled');
+        const pendingAriaBusy = moveBtn.getAttribute('aria-busy');
+        const focusedAttrWhilePending =
+          document.activeElement?.getAttribute('data-compare-move-top') ?? null;
+
+        // Duplicate click while pending must be ignored.
+        moveBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+        const moveCallsAfterDuplicateClick = window.__getCompareHostState().moveToTopCalls;
+
+        window.__resolvePendingMove('success');
+        await new Promise((r) => setTimeout(r, 40));
+
+        const afterSuccessDisabled = Boolean(moveBtn.disabled);
+        const afterSuccessLabel = moveBtn.textContent?.trim() ?? '';
+        const afterSuccessRank =
+          document.querySelector('[data-compare-rank="101"]')?.textContent?.trim() ?? '';
+        const focusedAttrAfterSuccess =
+          document.activeElement?.getAttribute('data-compare-mark-read') ?? null;
+        const dialog = document.querySelector('dialog[open]');
+        const statusTextInsideDialog =
+          dialog?.querySelector('[role="status"]')?.textContent?.trim() ?? '';
+
+        document.querySelector('[data-book-compare-close]')?.click();
+        await new Promise((r) => setTimeout(r, 30));
+
+        // Verify fallback to closeButton when onMarkRead is omitted.
+        window.__resetCompareHostCalls();
+        window.__setCompareHostOptions({ moveMode: 'deferred', showMarkRead: false });
+        document.getElementById('open-compare-2').click();
+        await new Promise((r) => setTimeout(r, 40));
+
+        const moveBtnNoMarkRead = document.querySelector('[data-compare-move-top="101"]');
+        moveBtnNoMarkRead.focus();
+        moveBtnNoMarkRead.click();
+        await new Promise((r) => setTimeout(r, 25));
+        window.__resolvePendingMove('success');
+        await new Promise((r) => setTimeout(r, 40));
+        const focusedCloseWhenNoMarkRead =
+          document.activeElement?.hasAttribute('data-book-compare-close') ?? false;
+
+        document.querySelector('[data-book-compare-close]')?.click();
+        await new Promise((r) => setTimeout(r, 30));
+
+        return {
+          pendingDisabled,
+          pendingAriaDisabled,
+          pendingAriaBusy,
+          focusedAttrWhilePending,
+          moveCallsAfterDuplicateClick,
+          afterSuccessDisabled,
+          afterSuccessLabel,
+          afterSuccessRank,
+          focusedAttrAfterSuccess,
+          statusTextInsideDialog,
+          focusedCloseWhenNoMarkRead,
+        };
+      })()
+    `);
+
+    expect(result.pendingDisabled).toBe(false);
+    expect(result.pendingAriaDisabled).toBe("true");
+    expect(result.pendingAriaBusy).toBe("true");
+    expect(result.focusedAttrWhilePending).toBe("101");
+    expect(result.moveCallsAfterDuplicateClick).toEqual([101]);
+    expect(result.afterSuccessDisabled).toBe(true);
+    expect(result.afterSuccessLabel).toBe("At #1");
+    expect(result.afterSuccessRank).toBe("Shortlist #1");
+    expect(result.focusedAttrAfterSuccess).toBe("101");
+    expect(result.statusTextInsideDialog).toBe("Moved Piranesi to position #1 of 4.");
+    expect(result.focusedCloseWhenNoMarkRead).toBe(true);
+  });
+
+  it("does not steal focus if the user moves focus to another control while Move to #1 is pending", async () => {
+    const result = await session.evaluate<{
+      focusedCloseBeforeResolve: boolean;
+      focusedCloseAfterResolve: boolean;
+    }>(`
+      (async () => {
+        window.__resetCompareHostCalls();
+        window.__setCompareHostOptions({ moveMode: 'deferred', showMarkRead: true });
+        document.getElementById('open-compare-2').click();
+        await new Promise((r) => setTimeout(r, 40));
+
+        const moveBtn = document.querySelector('[data-compare-move-top="101"]');
+        const closeBtn = document.querySelector('[data-book-compare-close]');
+        moveBtn.focus();
+        moveBtn.click();
+        await new Promise((r) => setTimeout(r, 25));
+
+        closeBtn.focus();
+        const focusedCloseBeforeResolve = document.activeElement === closeBtn;
+
+        window.__resolvePendingMove('success');
+        await new Promise((r) => setTimeout(r, 40));
+        const focusedCloseAfterResolve = document.activeElement === closeBtn;
+
+        closeBtn.click();
+        await new Promise((r) => setTimeout(r, 30));
+
+        return {
+          focusedCloseBeforeResolve,
+          focusedCloseAfterResolve,
+        };
+      })()
+    `);
+
+    expect(result.focusedCloseBeforeResolve).toBe(true);
+    expect(result.focusedCloseAfterResolve).toBe(true);
+  });
+
+  it("shows a visible role=alert inside the dialog on Move to #1 failure and clears it on removal or retry", async () => {
+    const result = await session.evaluate<{
+      alertTextOnFailure: string;
+      alertInsideDialog: boolean;
+      focusedMoveBtnAfterFailure: string | null;
+      moveBtnDisabledAfterFailure: boolean;
+      alertPresentAfterRemovingFailingBook: boolean;
+      alertTextOnSecondFailure: string;
+      alertPresentWhileRetrying: boolean;
+      focusedMarkReadAfterRetrySuccess: string | null;
+      statusAfterRetrySuccess: string;
+    }>(`
+      (async () => {
+        window.__resetCompareHostCalls();
+        window.__setCompareHostOptions({ moveMode: 'deferred', showMarkRead: true });
+        document.getElementById('open-compare-3').click();
+        await new Promise((r) => setTimeout(r, 40));
+
+        const dialog = document.querySelector('dialog[open]');
+        const moveBtn101 = document.querySelector('[data-compare-move-top="101"]');
+        moveBtn101.focus();
+        moveBtn101.click();
+        await new Promise((r) => setTimeout(r, 25));
+        window.__resolvePendingMove('error', 'Server unavailable. Please try again.');
+        await new Promise((r) => setTimeout(r, 40));
+
+        const alertEl = dialog?.querySelector('[role="alert"]');
+        const alertTextOnFailure = alertEl?.textContent?.trim() ?? '';
+        const alertInsideDialog = Boolean(alertEl && dialog?.contains(alertEl));
+        const focusedMoveBtnAfterFailure =
+          document.activeElement?.getAttribute('data-compare-move-top') ?? null;
+        const moveBtnDisabledAfterFailure = Boolean(moveBtn101.disabled);
+
+        // Removing the failing book clears the inline alert.
+        document.querySelector('[data-compare-remove="101"]').click();
+        await new Promise((r) => setTimeout(r, 40));
+        const alertPresentAfterRemovingFailingBook = Boolean(
+          dialog?.querySelector('[role="alert"]'),
+        );
+
+        // Fail on 103, then retry and succeed.
+        const moveBtn103 = document.querySelector('[data-compare-move-top="103"]');
+        moveBtn103.focus();
+        moveBtn103.click();
+        await new Promise((r) => setTimeout(r, 25));
+        window.__resolvePendingMove('error', 'Could not save shortlist rank.');
+        await new Promise((r) => setTimeout(r, 40));
+        const alertTextOnSecondFailure =
+          dialog?.querySelector('[role="alert"]')?.textContent?.trim() ?? '';
+
+        moveBtn103.click();
+        await new Promise((r) => setTimeout(r, 25));
+        const alertPresentWhileRetrying = Boolean(
+          dialog?.querySelector('[role="alert"]'),
+        );
+
+        window.__resolvePendingMove('success');
+        await new Promise((r) => setTimeout(r, 40));
+        const focusedMarkReadAfterRetrySuccess =
+          document.activeElement?.getAttribute('data-compare-mark-read') ?? null;
+        const statusAfterRetrySuccess =
+          dialog?.querySelector('[role="status"]')?.textContent?.trim() ?? '';
+
+        document.querySelector('[data-book-compare-close]')?.click();
+        await new Promise((r) => setTimeout(r, 30));
+
+        return {
+          alertTextOnFailure,
+          alertInsideDialog,
+          focusedMoveBtnAfterFailure,
+          moveBtnDisabledAfterFailure,
+          alertPresentAfterRemovingFailingBook,
+          alertTextOnSecondFailure,
+          alertPresentWhileRetrying,
+          focusedMarkReadAfterRetrySuccess,
+          statusAfterRetrySuccess,
+        };
+      })()
+    `);
+
+    expect(result.alertInsideDialog).toBe(true);
+    expect(result.alertTextOnFailure).toBe("Server unavailable. Please try again.");
+    expect(result.focusedMoveBtnAfterFailure).toBe("101");
+    expect(result.moveBtnDisabledAfterFailure).toBe(false);
+    expect(result.alertPresentAfterRemovingFailingBook).toBe(false);
+    expect(result.alertTextOnSecondFailure).toBe("Could not save shortlist rank.");
+    expect(result.alertPresentWhileRetrying).toBe(false);
+    expect(result.focusedMarkReadAfterRetrySuccess).toBe("103");
+    expect(result.statusAfterRetrySuccess).toBe(
+      "Moved Alecto the Ninth to position #1 of 4.",
+    );
   });
 
   it("supports 4 columns and horizontal scrolling inside the modal body on narrow viewports", async () => {
