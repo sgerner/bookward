@@ -3501,7 +3501,9 @@
       readingHistoryLengthFilter !== "all" ||
       readingHistoryGenreFilter !== null ||
       readingHistoryAuthorFilter !== null ||
-      readingHistoryYearFilter !== "all",
+      readingHistoryYearFilter !== "all" ||
+      readingHistoryMoodFilters.length > 0 ||
+      Boolean(readingHistoryPaceFilter),
   );
 
   function toggleStarBandFilter(band: ReadingHistoryStarBandKey) {
@@ -3519,6 +3521,19 @@
   function toggleGenreFilter(genreKey: string) {
     readingHistoryGenreFilter =
       readingHistoryGenreFilter === genreKey ? null : genreKey;
+    immediate = false;
+  }
+
+  function toggleMoodFilter(mood: BookMood) {
+    const active = readingHistoryMoodFilters.includes(mood);
+    readingHistoryMoodFilters = active
+      ? readingHistoryMoodFilters.filter((entry) => entry !== mood)
+      : normalizeMoods([...readingHistoryMoodFilters, mood]);
+    immediate = false;
+  }
+
+  function togglePaceFilter(pace: BookPace) {
+    readingHistoryPaceFilter = readingHistoryPaceFilter === pace ? "" : pace;
     immediate = false;
   }
 
@@ -3540,6 +3555,8 @@
     readingHistoryGenreFilter = null;
     readingHistoryAuthorFilter = null;
     readingHistoryYearFilter = "all";
+    readingHistoryMoodFilters = [];
+    readingHistoryPaceFilter = "";
     immediate = false;
   }
 
@@ -5217,7 +5234,11 @@
                     >
                       <span class="flex w-full items-center justify-between gap-2 tabular-nums">
                         <span class="min-w-0 truncate">{genre.name}</span>
-                        <span class="shrink-0">{genre.count}</span>
+                        <span class="shrink-0 text-surface-700-300">
+                          {genre.meanRating !== null
+                            ? `${genre.count} · ${genre.meanRating.toFixed(1)}★`
+                            : `${genre.count} · Unrated`}
+                        </span>
                       </span>
                       <span
                         class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
@@ -5233,6 +5254,90 @@
                 </div>
               {:else}
                 <p class="text-xs text-surface-700-300">No verified genre data yet.</p>
+              {/if}
+            </div>
+            <div class="min-w-0" role="group" aria-labelledby="taste-moods-label" data-taste-moods>
+              <p id="taste-moods-label" class="mb-2 flex min-h-10 items-center text-sm font-semibold text-surface-950-50">
+                Moods
+              </p>
+              {#if tasteSummary.moods.length > 0}
+                <div class="space-y-1">
+                  {#each tasteSummary.moods as mood (mood.key)}
+                    {@const active = readingHistoryMoodFilters.includes(mood.key)}
+                    <button
+                      type="button"
+                      aria-pressed={active}
+                      data-taste-mood={mood.key}
+                      class={`focus-ring flex min-h-10 w-full flex-col justify-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors motion-reduce:transition-none ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                      onclick={() => toggleMoodFilter(mood.key)}
+                    >
+                      <span class="flex w-full items-center justify-between gap-2 tabular-nums">
+                        <span class="min-w-0 truncate">{mood.label}</span>
+                        <span class="shrink-0 text-surface-700-300">
+                          {mood.meanRating !== null
+                            ? `${mood.count} · ${mood.meanRating.toFixed(1)}★`
+                            : `${mood.count} · Unrated`}
+                        </span>
+                      </span>
+                      <span
+                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                        aria-hidden="true"
+                      >
+                        <span
+                          class={`block h-full rounded-full transition-[width] motion-reduce:transition-none ${active ? "bg-primary-500" : "bg-primary-500/75"}`}
+                          style={`width: ${mood.percentage.toFixed(1)}%`}
+                        ></span>
+                      </span>
+                    </button>
+                  {/each}
+                </div>
+              {:else}
+                <p data-taste-moods-empty class="text-xs text-surface-700-300">
+                  No mood tags recorded yet.
+                </p>
+              {/if}
+            </div>
+            <div class="min-w-0" role="group" aria-labelledby="taste-pace-label" data-taste-pace>
+              <p id="taste-pace-label" class="mb-2 flex min-h-10 items-center text-sm font-semibold text-surface-950-50">
+                Pace
+              </p>
+              {#if tasteSummary.paces.some((bucket) => bucket.count > 0)}
+                <div class="space-y-1">
+                  {#each tasteSummary.paces as bucket (bucket.key)}
+                    {@const active = readingHistoryPaceFilter === bucket.key}
+                    <button
+                      type="button"
+                      aria-pressed={active}
+                      data-taste-pace-bucket={bucket.key}
+                      class={`focus-ring flex min-h-10 w-full flex-col justify-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors motion-reduce:transition-none ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                      onclick={() => togglePaceFilter(bucket.key)}
+                    >
+                      <span class="flex w-full items-center justify-between gap-2 tabular-nums">
+                        <span class="min-w-0 truncate">{bucket.label}</span>
+                        <span class="shrink-0 text-surface-700-300">
+                          {bucket.count === 0
+                            ? "0"
+                            : bucket.meanRating !== null
+                              ? `${bucket.count} · ${bucket.meanRating.toFixed(1)}★`
+                              : `${bucket.count} · Unrated`}
+                        </span>
+                      </span>
+                      <span
+                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                        aria-hidden="true"
+                      >
+                        <span
+                          class={`block h-full rounded-full transition-[width] motion-reduce:transition-none ${active ? "bg-primary-500" : bucket.count === 0 ? "bg-surface-500/70" : "bg-primary-500/75"}`}
+                          style={`width: ${bucket.percentage.toFixed(1)}%`}
+                        ></span>
+                      </span>
+                    </button>
+                  {/each}
+                </div>
+              {:else}
+                <p data-taste-pace-empty class="text-xs text-surface-700-300">
+                  No pace tags recorded yet.
+                </p>
               {/if}
             </div>
             <div class="min-w-0" role="group" aria-labelledby="taste-top-authors-label">

@@ -13,6 +13,7 @@
   import {
     buildWrapUpMarkdownFilename,
     collectWrapUpYears,
+    compareReadingYearWrapUps,
     computeReadingYearWrapUp,
     formatReadingYearWrapUpMarkdown,
     type WrapUpDnfDecisionItem,
@@ -37,6 +38,7 @@
 
   let sectionOpen = $state(false);
   let chosenYear = $state<string | null>(null);
+  let compareYearChoice = $state("");
 
   const availableYears = $derived(collectWrapUpYears(items));
   const selectedYear = $derived(
@@ -45,6 +47,14 @@
       : defaultYear && availableYears.includes(defaultYear)
         ? defaultYear
         : (availableYears[0] ?? ""),
+  );
+  const compareYearOptions = $derived(
+    availableYears.filter((yearOption) => yearOption !== selectedYear),
+  );
+  const effectiveCompareYear = $derived(
+    compareYearChoice && compareYearOptions.includes(compareYearChoice)
+      ? compareYearChoice
+      : "",
   );
   const selectedGoal = $derived(
     selectedYear ? (readingGoals[selectedYear] ?? null) : null,
@@ -58,6 +68,18 @@
         })
       : null,
   );
+  const baselineWrapUp = $derived(
+    effectiveCompareYear
+      ? computeReadingYearWrapUp(items, effectiveCompareYear, {
+          goal: readingGoals[effectiveCompareYear] ?? null,
+        })
+      : null,
+  );
+  const comparison = $derived(
+    wrapUp && baselineWrapUp
+      ? compareReadingYearWrapUps(wrapUp, baselineWrapUp)
+      : null,
+  );
 
   function formatRating(rating: number): string {
     return Number.isInteger(rating)
@@ -65,9 +87,29 @@
       : rating.toFixed(2).replace(/0$/, "");
   }
 
+  function formatSignedInt(value: number): string {
+    if (value > 0) return `+${value.toLocaleString("en-US")}`;
+    if (value < 0) return `-${Math.abs(value).toLocaleString("en-US")}`;
+    return "0";
+  }
+
+  function formatSignedRating(value: number): string {
+    const abs = Math.abs(value).toFixed(2);
+    if (value > 0) return `+${abs}★`;
+    if (value < 0) return `-${abs}★`;
+    return "0.00★";
+  }
+
+  function formatSignedListeningHours(minutesDelta: number): string {
+    const abs = formatListeningHours(Math.abs(minutesDelta));
+    if (minutesDelta > 0) return `+${abs} hrs`;
+    if (minutesDelta < 0) return `-${abs} hrs`;
+    return "0 hrs";
+  }
+
   function handleExportMarkdown() {
     if (!wrapUp) return;
-    const markdown = formatReadingYearWrapUpMarkdown(wrapUp);
+    const markdown = formatReadingYearWrapUpMarkdown(wrapUp, comparison);
     const filename = buildWrapUpMarkdownFilename(wrapUp.year);
     const blob = new Blob([markdown], {
       type: "text/markdown;charset=utf-8",
@@ -158,26 +200,52 @@
           data-wrap-up-controls
           class="flex flex-wrap items-end justify-between gap-3 rounded-xl border border-surface-300-700/40 bg-surface-100-900/50 p-3 print:hidden"
         >
-          <div class="flex flex-col gap-1">
-            <label
-              for="reading-wrap-up-year-select"
-              class="text-xs font-medium text-surface-700-300"
-            >
-              Wrap-up year
-            </label>
-            <select
-              id="reading-wrap-up-year-select"
-              data-reading-wrap-up-year
-              class="select focus-ring min-h-10 min-w-28 bg-surface-50-950 px-3 text-sm tabular-nums"
-              value={selectedYear}
-              onchange={(event) => {
-                chosenYear = event.currentTarget.value;
-              }}
-            >
-              {#each availableYears as yearOption (yearOption)}
-                <option value={yearOption}>{yearOption}</option>
-              {/each}
-            </select>
+          <div class="flex flex-wrap items-end gap-3">
+            <div class="flex flex-col gap-1">
+              <label
+                for="reading-wrap-up-year-select"
+                class="text-xs font-medium text-surface-700-300"
+              >
+                Wrap-up year
+              </label>
+              <select
+                id="reading-wrap-up-year-select"
+                data-reading-wrap-up-year
+                class="select focus-ring min-h-10 min-w-28 bg-surface-50-950 px-3 text-sm tabular-nums"
+                value={selectedYear}
+                onchange={(event) => {
+                  chosenYear = event.currentTarget.value;
+                }}
+              >
+                {#each availableYears as yearOption (yearOption)}
+                  <option value={yearOption}>{yearOption}</option>
+                {/each}
+              </select>
+            </div>
+            {#if availableYears.length >= 2}
+              <div class="flex flex-col gap-1">
+                <label
+                  for="reading-wrap-up-compare-select"
+                  class="text-xs font-medium text-surface-700-300"
+                >
+                  Compare with
+                </label>
+                <select
+                  id="reading-wrap-up-compare-select"
+                  data-reading-wrap-up-compare
+                  class="select focus-ring min-h-10 min-w-28 bg-surface-50-950 px-3 text-sm tabular-nums"
+                  value={effectiveCompareYear}
+                  onchange={(event) => {
+                    compareYearChoice = event.currentTarget.value;
+                  }}
+                >
+                  <option value="">None</option>
+                  {#each compareYearOptions as yearOption (yearOption)}
+                    <option value={yearOption}>{yearOption}</option>
+                  {/each}
+                </select>
+              </div>
+            {/if}
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <button
@@ -203,9 +271,167 @@
 
         <div class="hidden print:block" data-wrap-up-print-heading>
           <h2 class="text-xl font-bold text-surface-950-50">
-            {wrapUp.year} Reading Wrap-Up
+            {comparison
+              ? `${wrapUp.year} Reading Wrap-Up (vs ${comparison.baselineYear})`
+              : `${wrapUp.year} Reading Wrap-Up`}
           </h2>
         </div>
+
+        {#if comparison && baselineWrapUp}
+          {@const activeFormatShifts = comparison.formatShifts.filter(
+            (shift) => shift.primaryCount > 0 || shift.baselineCount > 0,
+          )}
+          {@const activeMoodShifts = comparison.moodShifts.slice(0, 6)}
+          {@const activePaceShifts = comparison.paceShifts.filter(
+            (shift) => shift.primaryCount > 0 || shift.baselineCount > 0,
+          )}
+          {@const showListeningDelta =
+            wrapUp.totalListeningMinutes > 0 ||
+            baselineWrapUp.totalListeningMinutes > 0}
+          <div
+            data-wrap-up-comparison
+            class="space-y-3 rounded-xl border border-primary-500/35 bg-primary-500/5 p-3.5"
+          >
+            <div class="flex flex-wrap items-baseline justify-between gap-2">
+              <h4 class="text-xs font-semibold text-surface-950-50">
+                Year comparison: {comparison.primaryYear} vs {comparison.baselineYear}
+              </h4>
+              <span class="text-xs text-surface-700-300 tabular-nums">
+                Signed deltas ({comparison.primaryYear} − {comparison.baselineYear})
+              </span>
+            </div>
+
+            <div
+              class={`grid grid-cols-1 gap-2.5 sm:grid-cols-2 ${showListeningDelta ? "xl:grid-cols-4" : "xl:grid-cols-3"}`}
+              data-wrap-up-comparison-deltas
+            >
+              <div
+                data-wrap-up-delta="completions"
+                class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs tabular-nums"
+              >
+                <p class="font-medium text-surface-700-300">Completions</p>
+                <p class="mt-0.5 text-base font-semibold text-surface-950-50">
+                  {formatSignedInt(comparison.completionsDelta)}
+                </p>
+                <p class="text-surface-700-300">
+                  {wrapUp.totalCompletions.toLocaleString("en-US")} vs {baselineWrapUp.totalCompletions.toLocaleString("en-US")}
+                  ({formatSignedInt(comparison.uniqueBooksDelta)} unique)
+                </p>
+              </div>
+
+              <div
+                data-wrap-up-delta="pages"
+                class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs tabular-nums"
+              >
+                <p class="font-medium text-surface-700-300">Pages read</p>
+                <p class="mt-0.5 text-base font-semibold text-surface-950-50">
+                  {formatSignedInt(comparison.totalPagesDelta)} pages
+                </p>
+                <p class="text-surface-700-300">
+                  {wrapUp.totalPages.toLocaleString("en-US")} vs {baselineWrapUp.totalPages.toLocaleString("en-US")}
+                </p>
+              </div>
+
+              {#if showListeningDelta}
+                <div
+                  data-wrap-up-delta="listening"
+                  class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs tabular-nums"
+                >
+                  <p class="font-medium text-surface-700-300">Listening time</p>
+                  <p class="mt-0.5 text-base font-semibold text-surface-950-50">
+                    {formatSignedListeningHours(comparison.listeningMinutesDelta)}
+                  </p>
+                  <p class="text-surface-700-300">
+                    {wrapUp.formattedListeningHours} vs {baselineWrapUp.formattedListeningHours} hrs
+                  </p>
+                </div>
+              {/if}
+
+              <div
+                data-wrap-up-delta="rating"
+                class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs tabular-nums"
+              >
+                <p class="font-medium text-surface-700-300">Average rating</p>
+                <p class="mt-0.5 text-base font-semibold text-surface-950-50">
+                  {comparison.meanRatingDelta !== null
+                    ? formatSignedRating(comparison.meanRatingDelta)
+                    : "Unrated"}
+                </p>
+                <p class="text-surface-700-300">
+                  {wrapUp.meanRating !== null ? `${wrapUp.meanRating.toFixed(2)}★` : "Unrated"}
+                  vs {baselineWrapUp.meanRating !== null ? `${baselineWrapUp.meanRating.toFixed(2)}★` : "Unrated"}
+                </p>
+              </div>
+            </div>
+
+            {#if activeFormatShifts.length > 0 || activeMoodShifts.length > 0 || activePaceShifts.length > 0}
+              <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
+                {#if activeFormatShifts.length > 0}
+                  <div
+                    data-wrap-up-comparison-formats
+                    class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs"
+                  >
+                    <p class="mb-1.5 font-semibold text-surface-950-50">
+                      Format mix shift
+                    </p>
+                    <ul class="space-y-1 tabular-nums">
+                      {#each activeFormatShifts as shift (shift.key)}
+                        <li class="flex items-center justify-between gap-2">
+                          <span class="min-w-0 truncate text-surface-800-200">{shift.label}</span>
+                          <span class="shrink-0 text-surface-700-300">
+                            {shift.primaryCount} vs {shift.baselineCount} ({formatSignedInt(shift.countDelta)})
+                          </span>
+                        </li>
+                      {/each}
+                    </ul>
+                  </div>
+                {/if}
+
+                {#if activeMoodShifts.length > 0}
+                  <div
+                    data-wrap-up-comparison-moods
+                    class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs"
+                  >
+                    <p class="mb-1.5 font-semibold text-surface-950-50">
+                      Top mood shifts
+                    </p>
+                    <ul class="space-y-1 tabular-nums">
+                      {#each activeMoodShifts as shift (shift.key)}
+                        <li class="flex items-center justify-between gap-2">
+                          <span class="min-w-0 truncate text-surface-800-200">{shift.label}</span>
+                          <span class="shrink-0 text-surface-700-300">
+                            {shift.primaryCount} vs {shift.baselineCount} ({formatSignedInt(shift.countDelta)})
+                          </span>
+                        </li>
+                      {/each}
+                    </ul>
+                  </div>
+                {/if}
+
+                {#if activePaceShifts.length > 0}
+                  <div
+                    data-wrap-up-comparison-pace
+                    class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs"
+                  >
+                    <p class="mb-1.5 font-semibold text-surface-950-50">
+                      Pace shift
+                    </p>
+                    <ul class="space-y-1 tabular-nums">
+                      {#each activePaceShifts as shift (shift.key)}
+                        <li class="flex items-center justify-between gap-2">
+                          <span class="min-w-0 truncate text-surface-800-200">{shift.label}</span>
+                          <span class="shrink-0 text-surface-700-300">
+                            {shift.primaryCount} vs {shift.baselineCount} ({formatSignedInt(shift.countDelta)})
+                          </span>
+                        </li>
+                      {/each}
+                    </ul>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/if}
 
         <div
           class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4"
@@ -474,6 +700,11 @@
                     <span class="text-surface-800-200">{bucket.label}</span>
                     <span class="text-surface-700-300">
                       {bucket.count.toLocaleString("en-US")} ({Math.round(bucket.percentage)}%)
+                      {#if bucket.count > 0}
+                        · {bucket.meanRating !== null
+                          ? `${bucket.meanRating.toFixed(1)}★`
+                          : "Unrated"}
+                      {/if}
                     </span>
                   </div>
                   <div
@@ -534,6 +765,88 @@
                 </div>
               </div>
             </div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div
+            data-wrap-up-moods
+            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+          >
+            <h4 class="mb-2.5 text-xs font-semibold text-surface-950-50">
+              Moods
+            </h4>
+            {#if wrapUp.moods.length > 0}
+              <div class="space-y-2">
+                {#each wrapUp.moods as mood (mood.key)}
+                  <div data-wrap-up-mood={mood.key} class="space-y-1">
+                    <div class="flex items-center justify-between gap-2 text-xs tabular-nums">
+                      <span class="min-w-0 truncate text-surface-800-200">{mood.label}</span>
+                      <span class="shrink-0 text-surface-700-300">
+                        {mood.count.toLocaleString("en-US")} ({Math.round(mood.percentage)}%)
+                        · {mood.meanRating !== null
+                          ? `${mood.meanRating.toFixed(1)}★`
+                          : "Unrated"}
+                      </span>
+                    </div>
+                    <div
+                      class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                      aria-hidden="true"
+                    >
+                      <div
+                        class="h-full rounded-full bg-primary-500/80 transition-[width] motion-reduce:transition-none"
+                        style={`width: ${mood.percentage.toFixed(1)}%`}
+                      ></div>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <p data-wrap-up-moods-empty class="text-xs text-surface-700-300">
+                No mood tags recorded for {wrapUp.year}.
+              </p>
+            {/if}
+          </div>
+
+          <div
+            data-wrap-up-pace
+            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+          >
+            <h4 class="mb-2.5 text-xs font-semibold text-surface-950-50">
+              Pace
+            </h4>
+            {#if wrapUp.paces.some((bucket) => bucket.count > 0)}
+              <div class="space-y-2">
+                {#each wrapUp.paces as bucket (bucket.key)}
+                  <div data-wrap-up-pace-bucket={bucket.key} class="space-y-1">
+                    <div class="flex items-center justify-between gap-2 text-xs tabular-nums">
+                      <span class="text-surface-800-200">{bucket.label}</span>
+                      <span class="text-surface-700-300">
+                        {bucket.count.toLocaleString("en-US")} ({Math.round(bucket.percentage)}%)
+                        {#if bucket.count > 0}
+                          · {bucket.meanRating !== null
+                            ? `${bucket.meanRating.toFixed(1)}★`
+                            : "Unrated"}
+                        {/if}
+                      </span>
+                    </div>
+                    <div
+                      class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                      aria-hidden="true"
+                    >
+                      <div
+                        class={`h-full rounded-full transition-[width] motion-reduce:transition-none ${bucket.count === 0 ? "bg-surface-500/70" : "bg-primary-500/80"}`}
+                        style={`width: ${bucket.percentage.toFixed(1)}%`}
+                      ></div>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <p data-wrap-up-pace-empty class="text-xs text-surface-700-300">
+                No pace tags recorded for {wrapUp.year}.
+              </p>
+            {/if}
           </div>
         </div>
 
@@ -655,7 +968,9 @@
                           {genre.name}
                         </span>
                         <span class="shrink-0 text-surface-700-300">
-                          {genre.count}
+                          {genre.meanRating !== null
+                            ? `${genre.count} · ${genre.meanRating.toFixed(1)}★`
+                            : `${genre.count} · Unrated`}
                         </span>
                       </div>
                       <div

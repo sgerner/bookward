@@ -673,4 +673,93 @@ describe("reading-history-taste-summary", () => {
     expect(summary.topRecommenders[4].name).toBe("Eve");
   });
 
+  it("computes ratedCount and meanRating for topGenres, moods, paces, and formats without NaN on unrated buckets", () => {
+    const items: TasteSummarySourceItem[] = [
+      {
+        author: "Ursula K. Le Guin",
+        rating: 5,
+        read_at: "2026-01-10",
+        genres: ["Science Fiction", "Classics"],
+        book_format: "print",
+        moods: ["reflective", "hopeful", "REFLECTIVE", "not-a-mood"],
+        pace: "slow",
+      },
+      {
+        author: "Ted Chiang",
+        rating: 4,
+        read_at: "2026-02-15",
+        genres: ["Science Fiction"],
+        book_format: "ebook",
+        moods: ["reflective", "informative"],
+        pace: "medium",
+      },
+      {
+        author: "Becky Chambers",
+        rating: null,
+        read_at: "2026-03-01",
+        genres: ["Science Fiction", "Cozy"],
+        book_format: "audiobook",
+        moods: ["hopeful", "relaxing"],
+        pace: "slow",
+      },
+      {
+        author: "Unrated Author",
+        rating: null,
+        read_at: null,
+        genres: ["Cozy"],
+        book_format: null,
+        moods: ["relaxing"],
+        pace: null,
+      },
+    ];
+
+    const summary = computeReadingHistoryTasteSummary(items);
+
+    const sciFi = summary.topGenres.find((g) => g.key === "science fiction");
+    expect(sciFi).toMatchObject({
+      name: "Science Fiction",
+      count: 3,
+      ratedCount: 2,
+      meanRating: 4.5,
+      percentage: 75,
+    });
+    const cozy = summary.topGenres.find((g) => g.key === "cozy");
+    expect(cozy).toMatchObject({
+      name: "Cozy",
+      count: 2,
+      ratedCount: 0,
+      meanRating: null,
+      percentage: 50,
+    });
+
+    // Moods sorted by count desc, then meanRating desc, then label asc
+    expect(summary.moods.map((m) => [m.key, m.label, m.count, m.ratedCount, m.meanRating])).toEqual([
+      ["hopeful", "Hopeful", 2, 1, 5],
+      ["reflective", "Reflective", 2, 2, 4.5],
+      ["relaxing", "Relaxing", 2, 0, null],
+      ["informative", "Informative", 1, 1, 4],
+    ]);
+
+    // Paces in canonical order; fast has 0 count and null meanRating
+    expect(summary.paces.map((p) => [p.key, p.label, p.count, p.ratedCount, p.meanRating])).toEqual([
+      ["slow", "Slow", 2, 1, 5],
+      ["medium", "Medium", 1, 1, 4],
+      ["fast", "Fast", 0, 0, null],
+    ]);
+
+    // Formats in canonical order + unspecified
+    expect(summary.formats.map((f) => [f.key, f.count, f.ratedCount, f.meanRating])).toEqual([
+      ["print", 1, 1, 5],
+      ["ebook", 1, 1, 4],
+      ["audiobook", 1, 0, null],
+      ["unspecified", 1, 0, null],
+    ]);
+
+    // Empty library returns empty moods and zeroed paces/formats with null ratings
+    const empty = computeReadingHistoryTasteSummary([]);
+    expect(empty.moods).toEqual([]);
+    expect(empty.paces.every((p) => p.count === 0 && p.meanRating === null)).toBe(true);
+    expect(empty.formats.every((f) => f.count === 0 && f.meanRating === null)).toBe(true);
+  });
+
 });
