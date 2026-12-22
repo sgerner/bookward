@@ -4069,7 +4069,7 @@ def test_refresh_read_metadata_clears_homonym_poisoned_work_id_falls_back_and_pr
                         ]
                     }
                 ),
-                datetime.now(UTC).isoformat(),
+                (datetime.now(UTC) - timedelta(days=2)).isoformat(),
             ),
         )
 
@@ -4536,15 +4536,14 @@ def test_refresh_read_metadata_clears_hard_contradictions_and_resets_lookup_atte
     result = asyncio.run(ingestion.refresh_read_metadata())
     assert result["checked"] == 5
 
-    # All four hard contradictions clear openlibrary_work_id AND reset openlibrary_lookup_attempted_at to NULL.
+    # All four hard contradictions clear openlibrary_work_id AND stamp the lookup, so the ID job waits before retrying.
     for rid in (homonym_id, not_found_id, mismatch_id, invalid_id):
-        assert row(
+        cleared = row(
             "SELECT openlibrary_work_id,openlibrary_lookup_attempted_at FROM reads WHERE id=?",
             (rid,),
-        ) == {
-            "openlibrary_work_id": "",
-            "openlibrary_lookup_attempted_at": None,
-        }
+        )
+        assert cleared["openlibrary_work_id"] == ""
+        assert cleared["openlibrary_lookup_attempted_at"] > stamped_at
 
     # Transient 503 preserves both openlibrary_work_id and openlibrary_lookup_attempted_at.
     assert row(
