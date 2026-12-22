@@ -3098,6 +3098,10 @@
         Goodreads RSS sync failed{#if profile.goodreads_rss_last_attempt_at} on <time datetime={profile.goodreads_rss_last_attempt_at}>{profile.goodreads_rss_last_attempt_at}</time> UTC{/if}.
         {profile.goodreads_rss_last_error || "Try syncing the feed again."}
       </p>
+    {:else if profile.goodreads_rss_last_status === "succeeded" && profile.goodreads_rss_last_error}
+      <p class="mt-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+        {profile.goodreads_rss_last_error}
+      </p>
     {/if}
     {#if hasUnreadableSecret("goodreads_rss_url")}
       <p class="mt-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">

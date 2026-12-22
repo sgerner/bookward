@@ -13,7 +13,9 @@
     formatBookComparison,
     type ComparableBook,
   } from "#lib/book-compare.js";
+  import InlineAlert from "#lib/components/InlineAlert.svelte";
   import ModalDialog from "#lib/components/ModalDialog.svelte";
+  import StatusRegion from "#lib/components/StatusRegion.svelte";
 
   let {
     open = false,
@@ -21,6 +23,9 @@
     shortlistPositionsById = undefined,
     today = undefined,
     pendingPosition = false,
+    actionError = "",
+    statusAnnouncement = "",
+    statusAnnouncementKey = undefined,
     opener = undefined,
     fallback = undefined,
     onMoveToTop = undefined,
@@ -33,9 +38,12 @@
     shortlistPositionsById?: ReadonlyMap<number, number>;
     today?: string;
     pendingPosition?: boolean;
+    actionError?: string | null;
+    statusAnnouncement?: string | null;
+    statusAnnouncementKey?: string;
     opener?: Element | null;
     fallback?: FocusTarget | readonly FocusTarget[];
-    onMoveToTop?: (book: ComparableBook) => void;
+    onMoveToTop?: (book: ComparableBook) => void | Promise<void>;
     onMarkRead?: (book: ComparableBook) => void;
     onRemoveBook?: (bookId: number) => void;
     onClose: () => void;
@@ -51,6 +59,7 @@
     })),
   );
 
+  let modalContentEl = $state<HTMLDivElement | null>(null);
   let closeButton = $state<HTMLButtonElement | null>(null);
 
   async function removeBook(bookId: number) {
@@ -58,6 +67,38 @@
     await tick();
     // The focused Remove button is gone; keep keyboard focus in the dialog.
     if (open) closeButton?.focus();
+  }
+
+  async function moveBookToTop(book: ComparableBook, isPinnedFirst: boolean) {
+    if (pendingPosition || isPinnedFirst) return;
+    try {
+      await onMoveToTop?.(book);
+    } finally {
+      await tick();
+      if (open && typeof document !== "undefined") {
+        const active = document.activeElement;
+        const dialogEl = modalContentEl?.closest("dialog");
+        const activeIsDisabled =
+          active instanceof HTMLElement && active.matches(":disabled");
+        const focusInsideDialog = Boolean(
+          active &&
+            !activeIsDisabled &&
+            (dialogEl
+              ? dialogEl.contains(active) && active !== dialogEl
+              : modalContentEl?.contains(active)),
+        );
+        if (!focusInsideDialog) {
+          const markReadBtn = modalContentEl?.querySelector<HTMLButtonElement>(
+            `[data-compare-mark-read="${book.id}"]`,
+          );
+          if (markReadBtn && !markReadBtn.disabled) {
+            markReadBtn.focus({ preventScroll: true });
+          } else {
+            closeButton?.focus({ preventScroll: true });
+          }
+        }
+      }
+    }
   }
 
   const columnCount = $derived(Math.max(2, Math.min(4, entries.length)));
@@ -72,7 +113,18 @@
   {onClose}
   class="card w-[min(78rem,calc(100vw-1.5rem))] preset-filled-surface-100-900 p-4 shadow-2xl sm:p-6"
 >
-  <div data-book-compare-modal class="flex flex-col gap-4">
+  <div
+    bind:this={modalContentEl}
+    data-book-compare-modal
+    class="flex flex-col gap-4"
+  >
+    <StatusRegion
+      message={statusAnnouncement}
+      immediate={true}
+      contextKey={statusAnnouncementKey}
+      announceOnMount={true}
+      paused={!open}
+    />
     <div class="flex items-start justify-between gap-3">
       <div class="min-w-0">
         <p
@@ -104,6 +156,15 @@
         <X size={18} aria-hidden="true" />
       </button>
     </div>
+
+    {#if actionError}
+      <div
+        data-book-compare-error
+        class="sticky top-0 z-10 rounded-xl preset-filled-surface-100-900"
+      >
+        <InlineAlert message={actionError} size="sm" />
+      </div>
+    {/if}
 
     <div
       data-book-compare-scroll
@@ -403,10 +464,11 @@
                 <button
                   type="button"
                   data-compare-move-top={formatted.id}
-                  class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-secondary"
-                  disabled={pendingPosition || formatted.isPinnedFirst}
+                  class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-secondary aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+                  disabled={formatted.isPinnedFirst}
+                  aria-disabled={pendingPosition || undefined}
                   aria-busy={pendingPosition}
-                  onclick={() => onMoveToTop(book)}
+                  onclick={() => moveBookToTop(book, formatted.isPinnedFirst)}
                 >
                   {#if pendingPosition}
                     <RefreshCw size={14} class="animate-spin" aria-hidden="true" />

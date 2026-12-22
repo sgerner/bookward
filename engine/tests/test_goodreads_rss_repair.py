@@ -602,3 +602,196 @@ def test_retired_goodreads_rss_falls_back_to_public_widget(
             "SELECT value FROM settings WHERE key='goodreads_rss_last_status'"
         ).fetchone()[0]
     assert status == "failed"
+
+
+@pytest.mark.parametrize("status_code", [404, 410])
+def test_retired_goodreads_rss_preserves_shelves_hidden_candidates_and_records_warning(
+    tmp_path: Path, monkeypatch, status_code: int
+) -> None:
+    from afterword_engine.quality import normalize_key
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / f"goodreads_retired_{status_code}.db"))
+    initialize(seed_demo=False)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('currently-reading', 'goodreads_rss', 'Hyperion', 'Dan Simmons')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('to-read', 'goodreads_rss', 'Piranesi', 'Susanna Clarke')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('to-read', 'goodreads_csv', 'The Left Hand of Darkness', 'Ursula K. Le Guin')"
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO sources(id, name, url, kind, enabled) "
+            "VALUES(901, 'Curated Feed', 'https://example.com/feed', 'rss', 1)"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
+            "VALUES(201, 901, 'Hyperion', 'Dan Simmons', 'hidden', ?)",
+            (normalize_key("Hyperion", "Dan Simmons"),),
+        )
+
+    widget = (
+        f"var widget_code = '{_widget_book('Dune', 'Frank Herbert', 'it was amazing')}'\n"
+        "var widget_div = document.getElementById('x')"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/review/custom_widget/"):
+            return httpx.Response(
+                200, text=widget, headers={"content-type": "text/javascript"}
+            )
+        return httpx.Response(status_code, text="Gone" if status_code == 410 else "Not Found")
+
+    monkeypatch.setattr(
+        ingestion,
+        "_source_client",
+        lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), follow_redirects=False, trust_env=False
+        ),
+    )
+
+    url = "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read"
+    result = asyncio.run(main._sync_goodreads_rss(url))
+    assert result["imported"] == 1
+    assert result["shelves"] == {"to-read": 0, "currently-reading": 0}
+
+    with connect() as con:
+        shelf_rows = [
+            tuple(row)
+            for row in con.execute(
+                "SELECT shelf, source, title, author FROM goodreads_shelf_items "
+                "ORDER BY shelf, source, title"
+            ).fetchall()
+        ]
+        candidate_status = con.execute(
+            "SELECT status FROM candidates WHERE id=201"
+        ).fetchone()[0]
+        sync_settings = dict(
+            con.execute(
+                "SELECT key, value FROM settings "
+                "WHERE key IN ('goodreads_rss_last_status', 'goodreads_rss_last_error')"
+            ).fetchall()
+        )
+
+    assert shelf_rows == [
+        ("currently-reading", "goodreads_rss", "Hyperion", "Dan Simmons"),
+        ("to-read", "goodreads_csv", "The Left Hand of Darkness", "Ursula K. Le Guin"),
+        ("to-read", "goodreads_rss", "Piranesi", "Susanna Clarke"),
+    ]
+    assert candidate_status == "hidden"
+    assert sync_settings["goodreads_rss_last_status"] == "succeeded"
+    warning = sync_settings["goodreads_rss_last_error"]
+    assert "retired" in warning.casefold()
+    assert "to-read" in warning
+    assert "currently-reading" in warning
+    assert "csv" in warning.casefold()
+    # CSV imports keep RSS rows, so the advice must name the action that clears them.
+    assert "Remove saved feed" in warning
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_goodreads_private_shelf_401_403_still_clears_stale_rss_rows(
+    tmp_path: Path, monkeypatch, status_code: int
+) -> None:
+    from afterword_engine.quality import normalize_key
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / f"goodreads_private_{status_code}.db"))
+    initialize(seed_demo=False)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('currently-reading', 'goodreads_rss', 'Hyperion', 'Dan Simmons')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('to-read', 'goodreads_csv', 'The Left Hand of Darkness', 'Ursula K. Le Guin')"
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO sources(id, name, url, kind, enabled) "
+            "VALUES(901, 'Curated Feed', 'https://example.com/feed', 'rss', 1)"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
+            "VALUES(201, 901, 'Hyperion', 'Dan Simmons', 'hidden', ?)",
+            (normalize_key("Hyperion", "Dan Simmons"),),
+        )
+
+    read_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Dune</title>
+        <author_name>Frank Herbert</author_name>
+        <user_rating>5</user_rating>
+      </item>
+    </channel></rss>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("shelf") == "read":
+            return httpx.Response(
+                200, content=read_xml, headers={"content-type": "application/rss+xml"}
+            )
+        return httpx.Response(status_code, text="Access denied")
+
+    def make_client() -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), follow_redirects=False, trust_env=False
+        )
+
+    monkeypatch.setattr(ingestion, "_source_client", make_client)
+    url = "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read"
+
+    async def check_direct_fetch() -> str | list | None:
+        async with make_client() as client:
+            return await ingestion._fetch_goodreads_shelf(url, "currently-reading", client)
+
+    assert asyncio.run(check_direct_fetch()) == ingestion._PRIVATE_GOODREADS_SHELF
+
+    result = asyncio.run(main._sync_goodreads_rss(url))
+    assert result["imported"] == 1
+    assert result["shelves"] == {"to-read": 0, "currently-reading": 0}
+
+    with connect() as con:
+        shelf_rows = [
+            tuple(row)
+            for row in con.execute(
+                "SELECT shelf, source, title FROM goodreads_shelf_items ORDER BY shelf, source"
+            ).fetchall()
+        ]
+        candidate_status = con.execute(
+            "SELECT status FROM candidates WHERE id=201"
+        ).fetchone()[0]
+        sync_settings = dict(
+            con.execute(
+                "SELECT key, value FROM settings "
+                "WHERE key IN ('goodreads_rss_last_status', 'goodreads_rss_last_error')"
+            ).fetchall()
+        )
+
+    assert shelf_rows == [("to-read", "goodreads_csv", "The Left Hand of Darkness")]
+    assert candidate_status == "new"
+    assert sync_settings == {
+        "goodreads_rss_last_status": "succeeded",
+        "goodreads_rss_last_error": "",
+    }
+

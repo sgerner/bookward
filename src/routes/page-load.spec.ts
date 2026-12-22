@@ -251,6 +251,29 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
     expect(body).toContain('name="__profile_id" value="profile-ssr-42"');
   });
 
+  it("shows the Goodreads RSS warning recorded by a succeeded sync", async () => {
+    const url = new URL("http://bookward.test/?view=settings");
+    mockPage.url = url;
+    mockPage.shallow = null;
+
+    const resolved = await runLoad(url.href);
+    const { body } = render(Page, {
+      props: {
+        data: {
+          ...resolved,
+          profile: {
+            ...(resolved.profile as object),
+            goodreads_rss_last_status: "succeeded",
+            goodreads_rss_last_error: "Goodreads retired shelf RSS feeds.",
+          },
+        } as never,
+        form: null,
+      },
+    });
+    expect(body).toContain("Goodreads retired shelf RSS feeds.");
+    expect(body).not.toContain("Goodreads RSS sync failed");
+  });
+
   it("preloads SettingsView when restoreFenced is active even on / or ?view=sources", async () => {
     for (const path of [
       "http://bookward.test/",

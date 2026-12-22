@@ -1135,6 +1135,8 @@ export function buildViewUrl(
   url.searchParams.delete("on_loan_only");
   url.searchParams.delete("mood");
   url.searchParams.delete("pace");
+  url.searchParams.delete("check_isbn");
+  url.searchParams.delete("check_q");
   if ((next.view === "discover" && !digestMode) || next.view === "saved") {
     const normalizedSearch = (next.searchQuery ?? "")
       .trim()

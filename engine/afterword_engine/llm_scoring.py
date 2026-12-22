@@ -20,6 +20,7 @@ import anthropic
 
 from .config import settings
 from .database import rows
+from .event_reversals import feedback_active_sql
 from .jobs import enqueue_job, fenced_write_transaction, run_fenced_write_stage
 from .profiles import auth_connect
 
@@ -263,7 +264,11 @@ def load_decisions() -> list[dict[str, Any]]:
     decisions = rows(
         "SELECT c.title,c.author,c.release_date,c.genres,c.description,f.action='save' AS saved "
         "FROM feedback f JOIN candidates c ON c.id=f.candidate_id "
-        "WHERE f.id=(SELECT MAX(id) FROM feedback WHERE candidate_id=c.id) "
+        f"WHERE {feedback_active_sql('f')} "
+        "AND f.id=("
+        "SELECT MAX(f2.id) FROM feedback f2 "
+        f"WHERE f2.candidate_id=c.id AND {feedback_active_sql('f2')}"
+        ") "
         "AND ((f.action='save' AND c.status IN ('saved','imported','read')) "
         "OR (f.action='reject' AND c.status='rejected')) ORDER BY f.id"
     )[-MAX_DECISIONS:]
@@ -381,13 +386,13 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
                 # Rejected requests are not billed.
                 await asyncio.to_thread(adjust_spend, month, -reserved)
                 LOGGER.warning("LLM scoring request failed: HTTP %s", error.status_code)
-                result["skipped"] = "api_error"
-                break
+                raise RuntimeError(
+                    f"LLM scoring request failed: HTTP {error.status_code}"
+                ) from None
             except anthropic.APIConnectionError:
                 # A timed-out request may still be billed, so keep the reservation.
                 LOGGER.warning("LLM scoring request failed: connection error")
-                result["skipped"] = "api_error"
-                break
+                raise RuntimeError("LLM scoring request failed: connection error") from None
             cost = usage_cost(model, response.usage)
             await asyncio.to_thread(adjust_spend, month, cost - reserved)
             result["usd"] = round(result["usd"] + cost, 4)
@@ -411,18 +416,29 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
 def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
     """Add each saved prediction and its score adjustment to candidate rows.
 
-    Predictions are centred on the reader's average prediction, so a book that
-    has no prediction yet stays neutral instead of sinking or leading. The save
-    chance is ignored for books already saved.
+    Predictions are centred on active Discover candidates so a new book without
+    a prediction yet stays neutral instead of sinking behind older scored rows.
+    If no active Discover candidates have predictions yet, both averages use all
+    saved predictions. The save chance is ignored for books already saved or
+    imported.
     """
-    if not scoring_enabled():
+    if not scoring_enabled() or not candidates:
         return
-    saved = {
-        int(row["candidate_id"]): (float(row["predicted_rating"]), row["save_chance"])
+    if not rows(
+        "SELECT 1 FROM reads WHERE rating > 0 AND rating <= 5 "
+        "AND COALESCE(exclude_from_recommendations, 0) = 0 LIMIT 1"
+    ):
+        return
+    saved: dict[int, tuple[float, float | None, str]] = {
+        int(row["candidate_id"]): (
+            float(row["predicted_rating"]),
+            float(row["save_chance"]) if row["save_chance"] is not None else None,
+            str(row["status"] or ""),
+        )
         for row in rows(
             "SELECT p.candidate_id,p.predicted_rating,"
             "CASE WHEN c.status NOT IN ('saved','imported') THEN p.save_chance END "
-            "AS save_chance FROM predicted_ratings p "
+            "AS save_chance,c.status FROM predicted_ratings p "
             "JOIN candidates c ON c.id=p.candidate_id "
             "WHERE p.model=? AND p.predicted_rating IS NOT NULL",
             (settings.llm_scoring_model,),
@@ -430,19 +446,33 @@ def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
     }
     if not saved:
         return
-    rating_center = sum(rating for rating, _ in saved.values()) / len(saved)
-    chances = [chance for _, chance in saved.values() if chance is not None]
+    discover = [
+        value for value in saved.values() if value[2] in ("recommended", "maybe_later")
+    ]
+    pool = discover or list(saved.values())
+    rating_center = sum(rating for rating, _, _ in pool) / len(pool)
+    chances = [chance for _, chance, _ in pool if chance is not None]
     chance_center = sum(chances) / len(chances) if chances else 0.0
     for candidate in candidates:
         if int(candidate["id"]) not in saved:
             continue
-        rating, chance = saved[int(candidate["id"])]
-        adjustment = (rating - rating_center) * (
+        rating, chance, _ = saved[int(candidate["id"])]
+        rating_adjustment = (rating - rating_center) * (
             POINTS_PER_STAR if chance is None else POINTS_PER_STAR_WITH_SAVE
         )
-        if chance is not None:
-            adjustment += (chance - chance_center) * POINTS_PER_SAVE_PERCENT
+        save_adjustment = (
+            (chance - chance_center) * POINTS_PER_SAVE_PERCENT
+            if chance is not None
+            else None
+        )
+        adjustment = rating_adjustment
+        if save_adjustment is not None:
+            adjustment += save_adjustment
         candidate["llm_predicted_rating"] = rating
+        candidate["llm_rating_adjustment"] = round(rating_adjustment, 2)
+        if chance is not None and save_adjustment is not None:
+            candidate["llm_save_chance"] = float(chance)
+            candidate["llm_save_adjustment"] = round(save_adjustment, 2)
         candidate["llm_adjustment"] = round(
             max(-MAX_ADJUSTMENT, min(MAX_ADJUSTMENT, adjustment)), 2
         )

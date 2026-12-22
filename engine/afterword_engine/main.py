@@ -12005,6 +12005,15 @@ def delete_reading_history_entry(
         deleted_read_purchase_price = normalize_purchase_price(
             deleted_read.get("purchase_price")
         )
+        deleted_read_audio_minutes = normalize_audio_minutes(
+            deleted_read.get("audio_minutes")
+        )
+        deleted_read_recommended_by = normalize_recommended_by(
+            deleted_read.get("recommended_by")
+        )
+        deleted_read_moods = parse_stored_moods(deleted_read.get("moods"))
+        deleted_read_moods_json = serialize_moods_for_storage(deleted_read_moods)
+        deleted_read_pace = normalize_pace(deleted_read.get("pace"))
         deleted_read_metadata_params = (
             deleted_read_tags_json,
             deleted_read_owned,
@@ -12016,6 +12025,10 @@ def delete_reading_history_entry(
             deleted_read_acquisition_source,
             deleted_read_acquired_at,
             deleted_read_purchase_price,
+            deleted_read_audio_minutes,
+            deleted_read_recommended_by,
+            deleted_read_moods_json,
+            deleted_read_pace,
         )
 
         target_meta_rows = [
@@ -12252,6 +12265,10 @@ def delete_reading_history_entry(
                         "acquisition_source": cand.get("acquisition_source"),
                         "acquired_at": cand.get("acquired_at"),
                         "purchase_price": cand.get("purchase_price"),
+                        "audio_minutes": cand.get("audio_minutes"),
+                        "recommended_by": cand.get("recommended_by"),
+                        "moods": cand.get("moods"),
+                        "pace": cand.get("pace"),
                     }
                     continue
                 if is_intrinsically_rejected_candidate(cand, check_local_defects=True):
@@ -12603,6 +12620,27 @@ def delete_reading_history_entry(
             merged_shortlist_purchase_price = (
                 existing_shortlist_purchase_price or deleted_read_purchase_price
             )
+            existing_shortlist_audio_minutes = normalize_audio_minutes(
+                existing_meta.get("audio_minutes")
+            )
+            merged_shortlist_audio_minutes = (
+                existing_shortlist_audio_minutes
+                if existing_shortlist_audio_minutes is not None
+                else deleted_read_audio_minutes
+            )
+            existing_shortlist_recommended_by = normalize_recommended_by(
+                existing_meta.get("recommended_by")
+            )
+            merged_shortlist_recommended_by = (
+                existing_shortlist_recommended_by or deleted_read_recommended_by
+            )
+            existing_shortlist_moods = parse_stored_moods(existing_meta.get("moods"))
+            merged_shortlist_moods = merge_moods(
+                existing_shortlist_moods,
+                deleted_read_moods,
+            )
+            existing_shortlist_pace = normalize_pace(existing_meta.get("pace"))
+            merged_shortlist_pace = existing_shortlist_pace or deleted_read_pace
             if (
                 merged_shortlist_tags != existing_shortlist_tags
                 or merged_shortlist_owned != existing_shortlist_owned
@@ -12615,11 +12653,16 @@ def delete_reading_history_entry(
                 != existing_shortlist_acquisition_source
                 or merged_shortlist_acquired_at != existing_shortlist_acquired_at
                 or merged_shortlist_purchase_price != existing_shortlist_purchase_price
+                or merged_shortlist_audio_minutes != existing_shortlist_audio_minutes
+                or merged_shortlist_recommended_by != existing_shortlist_recommended_by
+                or merged_shortlist_moods != existing_shortlist_moods
+                or merged_shortlist_pace != existing_shortlist_pace
             ):
                 con.execute(
                     "UPDATE candidates SET tags=?, owned=?, book_format=?, narrator=?, "
                     "translator=?, content_warnings=?, shelf_location=?, "
                     "acquisition_source=?, acquired_at=?, purchase_price=?, "
+                    "audio_minutes=?, recommended_by=?, moods=?, pace=?, "
                     "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (
                         json.dumps(merged_shortlist_tags, ensure_ascii=False),
@@ -12632,6 +12675,10 @@ def delete_reading_history_entry(
                         merged_shortlist_acquisition_source,
                         merged_shortlist_acquired_at,
                         merged_shortlist_purchase_price,
+                        merged_shortlist_audio_minutes,
+                        merged_shortlist_recommended_by,
+                        serialize_moods_for_storage(merged_shortlist_moods),
+                        merged_shortlist_pace,
                         scid,
                     ),
                 )
@@ -12655,7 +12702,8 @@ def delete_reading_history_entry(
                         "UPDATE candidates SET status='imported', tags=?, owned=?, "
                         "book_format=?, narrator=?, translator=?, content_warnings=?, "
                         "shelf_location=?, acquisition_source=?, acquired_at=?, "
-                        "purchase_price=?, score_batch_id=NULL, "
+                        "purchase_price=?, audio_minutes=?, recommended_by=?, "
+                        "moods=?, pace=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         (*deleted_read_metadata_params, cid),
                     )
@@ -12714,7 +12762,8 @@ def delete_reading_history_entry(
                         "UPDATE candidates SET status='saved', tags=?, owned=?, "
                         "book_format=?, narrator=?, translator=?, content_warnings=?, "
                         "shelf_location=?, acquisition_source=?, acquired_at=?, "
-                        "purchase_price=?, score_batch_id=NULL, "
+                        "purchase_price=?, audio_minutes=?, recommended_by=?, "
+                        "moods=?, pace=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         (*deleted_read_metadata_params, cid),
                     )
@@ -12780,7 +12829,8 @@ def delete_reading_history_entry(
                         "UPDATE candidates SET status='recommended', tags=?, owned=?, "
                         "book_format=?, narrator=?, translator=?, content_warnings=?, "
                         "shelf_location=?, acquisition_source=?, acquired_at=?, "
-                        "purchase_price=?, score_batch_id=NULL, "
+                        "purchase_price=?, audio_minutes=?, recommended_by=?, "
+                        "moods=?, pace=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         (*deleted_read_metadata_params, cid),
                     )
@@ -12790,7 +12840,8 @@ def delete_reading_history_entry(
                         "UPDATE candidates SET status='new', tags=?, owned=?, "
                         "book_format=?, narrator=?, translator=?, content_warnings=?, "
                         "shelf_location=?, acquisition_source=?, acquired_at=?, "
-                        "purchase_price=?, score=0, explanation='[]', "
+                        "purchase_price=?, audio_minutes=?, recommended_by=?, "
+                        "moods=?, pace=?, score=0, explanation='[]', "
                         "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         (*deleted_read_metadata_params, cid),
                     )
@@ -12869,6 +12920,7 @@ def delete_reading_history_entry(
                             "UPDATE candidates SET tags=?, owned=?, book_format=?, "
                             "narrator=?, translator=?, content_warnings=?, shelf_location=?, "
                             "acquisition_source=?, acquired_at=?, purchase_price=?, "
+                            "audio_minutes=?, recommended_by=?, moods=?, pace=?, "
                             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                             (*deleted_read_metadata_params, cid),
                         )
@@ -19540,12 +19592,25 @@ def _complete_goodreads_rss_sync(
 ) -> tuple[dict[str, int], str]:
     shelves = ingestion._apply_goodreads_shelves(shelf_results)
     synced_at = datetime.now(UTC).isoformat(timespec="seconds")
+    unavailable_shelves = [
+        shelf
+        for shelf, result in shelf_results.items()
+        if result == ingestion._UNAVAILABLE_GOODREADS_SHELF
+    ]
+    warning = ""
+    if unavailable_shelves:
+        shelf_list = " and ".join(unavailable_shelves)
+        warning = (
+            f"Goodreads retired shelf RSS feeds; kept your existing {shelf_list} "
+            "shelf items, and a CSV import will not remove them. To clear them, "
+            "choose Remove saved feed, then import a Goodreads CSV export."
+        )
     upsert_settings(
         {
             "goodreads_rss_last_sync_at": synced_at,
             "goodreads_rss_last_status": "succeeded",
             "goodreads_rss_last_attempt_at": synced_at,
-            "goodreads_rss_last_error": "",
+            "goodreads_rss_last_error": warning,
         }
     )
     return shelves, synced_at

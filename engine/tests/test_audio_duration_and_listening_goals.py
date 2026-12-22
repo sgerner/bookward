@@ -12,6 +12,7 @@ from afterword_engine.database import (
     connect,
     initialize,
 )
+from afterword_engine.ingestion import import_goodreads_csv
 from afterword_engine.library_export import (
     LIBRARY_CSV_HEADERS,
     build_library_export_payload,
@@ -244,6 +245,38 @@ def test_audio_minutes_endpoints_validation_roundtrip_and_mark_read(isolated_db)
         assert transferred is not None
         assert transferred["audio_minutes"] == 659
         assert transferred["book_format"] == "audiobook"
+
+
+def test_goodreads_import_then_delete_read_keeps_audio_minutes(isolated_db):
+    with connect() as con:
+        cand_id = _insert_candidate(
+            con,
+            title="The Martian",
+            author="Andy Weir",
+            book_format="audiobook",
+            audio_minutes=600,
+        )
+        con.commit()
+
+    client = TestClient(app)
+    headers = authenticated_headers()
+    import_goodreads_csv(
+        b"Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        b"The Martian,Andy Weir,5,2026/03/01,read\n"
+    )
+    with connect() as con:
+        read = con.execute("SELECT id,audio_minutes FROM reads").fetchone()
+    assert read["audio_minutes"] == 600
+
+    assert (
+        client.delete(f"/api/reading-history/{read['id']}", headers=headers).status_code
+        == 200
+    )
+    with connect() as con:
+        restored = con.execute(
+            "SELECT status,audio_minutes FROM candidates WHERE id=?", (cand_id,)
+        ).fetchone()
+    assert tuple(restored) == ("recommended", 600)
 
 
 def test_reading_goals_hours_target_validation_and_backward_compat(isolated_db):
