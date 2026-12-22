@@ -8904,6 +8904,8 @@ def reset_profile_history(
                 )
                 con.execute("DELETE FROM goodreads_shelf_items")
                 con.execute("DELETE FROM embeddings")
+                if _table_exists(con, "predicted_ratings"):
+                    con.execute("DELETE FROM predicted_ratings")
                 con.execute("DELETE FROM association_evidence")
                 con.execute("DELETE FROM association_runs")
                 con.execute("DELETE FROM association_requests")
@@ -8919,7 +8921,7 @@ def reset_profile_history(
                 con.execute(
                     "DELETE FROM jobs WHERE kind='goodreads_rss' "
                     "OR (status IN ('queued','running') AND ("
-                    "kind IN ('score','rebuild_embeddings','read_work_identities','read_metadata','digest') "
+                    "kind IN ('score','llm_scores','rebuild_embeddings','read_work_identities','read_metadata','digest') "
                     "OR kind LIKE 'digest:%' OR kind LIKE 'notification_retry:%' "
                     "OR kind LIKE 'association:%'))"
                 )

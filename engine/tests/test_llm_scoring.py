@@ -371,3 +371,101 @@ def test_upgrading_rescores_old_predictions_but_keeps_using_them(library):
     with transaction() as con:
         con.execute("UPDATE predicted_ratings SET scored_at='2020-01-01'")
     assert len(llm_scoring._load_work(MODEL)[2]) == 3
+
+
+def test_attach_llm_scores_skips_when_profile_has_no_eligible_rated_reads(library):
+    with transaction() as con:
+        con.executemany(
+            "INSERT INTO predicted_ratings"
+            "(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,25)",
+            [
+                (library["Alpha"], 5.0, 100.0, MODEL),
+                (library["Beta"], 1.0, 0.0, MODEL),
+                (library["Gamma"], 3.0, 50.0, MODEL),
+            ],
+        )
+        con.execute("DELETE FROM reads")
+
+    # Empty reads table: leftover predictions must not modify candidates.
+    candidates = [{"id": library[name]} for name in ("Alpha", "Beta", "Gamma")]
+    llm_scoring.attach_llm_scores(candidates)
+    assert candidates == [{"id": library[name]} for name in ("Alpha", "Beta", "Gamma")]
+
+    # Unrated, out-of-range, and excluded reads still count as zero eligible rated reads.
+    with transaction() as con:
+        con.executemany(
+            "INSERT INTO reads(title,author,rating,exclude_from_recommendations,source) "
+            "VALUES(?,?,?,?,'test')",
+            [
+                ("Unrated", "Writer A", None, 0),
+                ("Zero Rated", "Writer B", 0, 0),
+                ("Over Rated", "Writer C", 6, 0),
+                ("Excluded", "Writer D", 5, 1),
+            ],
+        )
+    candidates = [{"id": library[name]} for name in ("Alpha", "Beta", "Gamma")]
+    llm_scoring.attach_llm_scores(candidates)
+    assert candidates == [{"id": library[name]} for name in ("Alpha", "Beta", "Gamma")]
+
+    # Once an eligible rated read exists, saved predictions apply normally.
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,exclude_from_recommendations,source) "
+            "VALUES('Eligible','Writer E',4,0,'test')"
+        )
+    candidates = [{"id": library[name]} for name in ("Alpha", "Beta", "Gamma")]
+    llm_scoring.attach_llm_scores(candidates)
+    assert all("llm_adjustment" in item for item in candidates)
+
+
+def test_reset_profile_history_purges_predictions_rescores_neutrally_and_allows_reimport(library):
+    from afterword_engine.database import reset_profile_history
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        for index in range(30):
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,'test')",
+                (f"Read {index}", f"Writer {index}", 1 + index % 5, f"2025-01-{index + 1:02d}"),
+            )
+        con.executemany(
+            "INSERT INTO predicted_ratings"
+            "(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,30)",
+            [
+                (library["Alpha"], 5.0, 100.0, MODEL),
+                (library["Beta"], 1.0, 0.0, MODEL),
+                (library["Gamma"], 3.0, 50.0, MODEL),
+            ],
+        )
+        con.execute(
+            "INSERT INTO jobs(id,kind,status,attempts,started_at) "
+            "VALUES('llm-queued','llm_scores','queued',0,NULL),"
+            "('llm-running','llm_scores','running',1,'2026-12-01T00:00:00+00:00')"
+        )
+
+    result = reset_profile_history("legacy")
+    assert result["reset"] is True
+    assert result["reads_removed"] == 30
+    assert rows("SELECT * FROM predicted_ratings") == []
+    assert rows("SELECT * FROM jobs WHERE kind='llm_scores' AND status IN ('queued','running')") == []
+
+    # Rescoring immediately on an empty library produces neutral scores and no prediction explanations.
+    asyncio.run(score_all(embedder=FlatEmbedder()))
+    rescored = {r["title"]: r for r in rows("SELECT title,score,explanation FROM candidates")}
+    scores = {rescored[name]["score"] for name in ("Alpha", "Beta", "Gamma")}
+    assert len(scores) == 1
+    for name in ("Alpha", "Beta", "Gamma"):
+        explanations = json.loads(rescored[name]["explanation"])
+        assert not any("from your reading history" in line for line in explanations)
+
+    # Importing 25 new rated reads after resetting a 30-read history makes all candidates pending.
+    with transaction() as con:
+        for index in range(25):
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,'test')",
+                (f"New Read {index}", f"New Writer {index}", 1 + index % 5, f"2026-01-{index + 1:02d}"),
+            )
+    history, _decisions, pending = llm_scoring._load_work(MODEL)
+    assert len(history) == 25
+    assert {item["id"] for item in pending} == set(library.values())
+

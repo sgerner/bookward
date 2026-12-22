@@ -3101,6 +3101,51 @@ def test_reset_history_cancels_derived_jobs_and_resets_digest_cursor(identity_st
         assert sync_job["lease_token"] is None
 
 
+def test_reset_profile_history_deletes_predicted_ratings_and_cancels_llm_scores_jobs(
+    identity_store,
+):
+    reader = profiles.create_account("reset-llm-cleanup", _fake_cred("reset-llm-cleanup"))
+    profile_id = reader["profile_id"]
+    seeded = _populate_profile_activity(profile_id)
+    with profile_scope(profile_id):
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO predicted_ratings"
+                "(candidate_id,predicted_rating,save_chance,model,history_size) "
+                "VALUES(?,?,?,?,?)",
+                (seeded["candidate_id"], 4.8, 92.0, "claude-sonnet-5-6", 30),
+            )
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,attempts,started_at) VALUES(?,?,?,?,?)",
+                ("reset-llm-queued", "llm_scores", "queued", 0, None),
+            )
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,attempts,started_at) VALUES(?,?,?,?,?)",
+                (
+                    "reset-llm-running",
+                    "llm_scores",
+                    "running",
+                    1,
+                    "2026-11-30T12:00:00+00:00",
+                ),
+            )
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,attempts,started_at) VALUES(?,?,?,?,?)",
+                ("reset-llm-complete", "llm_scores", "complete", 1, None),
+            )
+
+        result = database.reset_profile_history(profile_id)
+        assert result["reset"] is True
+        assert row("SELECT COUNT(*) AS count FROM predicted_ratings")["count"] == 0
+        assert row("SELECT id FROM jobs WHERE id='reset-llm-queued'") is None
+        assert row("SELECT id FROM jobs WHERE id='reset-llm-running'") is None
+        assert row("SELECT id FROM jobs WHERE id='reset-llm-complete'") is not None
+        # Backups remain preserved across history reset.
+        assert any(
+            item["id"] == seeded["backup_id"] for item in backups.list_backups()
+        )
+
+
 def test_account_erasure_scrubs_session_metadata_from_live_registry_and_backups(
     identity_store, monkeypatch
 ):
