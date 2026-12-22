@@ -2463,7 +2463,13 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
         raise BackupError("That identity-registry snapshot is unavailable.")
     _validate_auth_snapshot(path)
     from .auth_retention import prune_auth_registry
-    from .profiles import AUTH_SCHEMA_INITIALIZED_KEY, auth_path, iso, utc_now
+    from .profiles import (
+        AUTH_SCHEMA_INITIALIZED_KEY,
+        auth_path,
+        iso,
+        migrate_auth_schema,
+        utc_now,
+    )
 
     live = auth_path()
     live_hold = _read_auth_restore_hold(live)
@@ -2486,6 +2492,7 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
     try:
         shutil.copyfile(path, staged)
         _chmod_private_file(staged, require_write=True)
+        migrate_auth_schema(staged)
         now_dt = utc_now()
         now_iso = iso(now_dt)
         con = sqlite3.connect(staged, timeout=30)

@@ -28,6 +28,7 @@ from .backups import (
 from .database import is_profile_tombstoned
 from .profiles import (
     auth_path,
+    migrate_auth_schema,
     profile_ids,
     profiles_journal_summary,
     reset_password_by_target,
@@ -188,9 +189,11 @@ def main(argv: list[str] | None = None):
                 parser.error(str(exc))
         try:
             with guard_against_offline_auth_restore():
-                if not auth_path().is_file():
+                db_path = auth_path()
+                if not db_path.is_file():
                     print("Identity registry database not found.", file=sys.stderr)
                     raise SystemExit(1)
+                migrate_auth_schema(db_path)
                 if args.unlock_all:
                     result = unlock_all_accounts()
                     print(f"Cleared {result['cleared_attempts']} failed sign-in attempts across all accounts.")
@@ -381,9 +384,11 @@ def main(argv: list[str] | None = None):
             )
         try:
             with guard_against_offline_auth_restore():
-                if not auth_path().is_file():
+                db_path = auth_path()
+                if not db_path.is_file():
                     print("Identity registry database not found.", file=sys.stderr)
                     raise SystemExit(1)
+                migrate_auth_schema(db_path)
                 updated = set_account_role_by_target(
                     target_account,
                     args.role,
@@ -454,9 +459,11 @@ def main(argv: list[str] | None = None):
             operator = "unknown"
         try:
             with guard_against_offline_auth_restore():
-                if not auth_path().is_file():
+                db_path = auth_path()
+                if not db_path.is_file():
                     print("Identity registry database not found.", file=sys.stderr)
                     raise SystemExit(1)
+                migrate_auth_schema(db_path)
                 reset_password_by_target(
                     target_account,
                     password,
