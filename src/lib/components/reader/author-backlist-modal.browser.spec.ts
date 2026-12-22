@@ -15,6 +15,15 @@ describe("AuthorBacklistModal in Chromium", () => {
           <script lang="ts">
             import AuthorBacklistModal from "./AuthorBacklistModal.svelte";
             import type { FollowedAuthor, MutedAuthor } from "#lib/muted-authors.js";
+            import {
+              applyBookStatusDeltas,
+              computeShortlistTotalCount,
+              reconcileUnknownBookDeltas,
+              type BookStatusDelta,
+              type HydratedOverviewSlices,
+            } from "#lib/page-state.js";
+            import { createPendingActionSubmit } from "#lib/reader-form-actions.js";
+            import type { SetPendingFn } from "./types.js";
 
             let open = $state(false);
             let author = $state("Tamsyn Muir");
@@ -24,6 +33,24 @@ describe("AuthorBacklistModal in Chromium", () => {
             let mutedAuthors = $state<MutedAuthor[]>([]);
             let filterTabCalls = $state<string[]>([]);
             let filterBucketCalls = $state<Array<{ target: string; author: string }>>([]);
+            let announcedErrors = $state<string[]>([]);
+            let pendingKeys = $state<Record<string, boolean>>({});
+            let hydratedSlices = $state<HydratedOverviewSlices>({
+              discover: true,
+              saved: false,
+              decisions: true,
+              history: false,
+            });
+            let workspaceShortlistCount = $state(1);
+
+            const shortlistTotalCount = $derived(
+              computeShortlistTotalCount({
+                hydratedSaved: hydratedSlices.saved,
+                serverShortlistCount: workspaceShortlistCount,
+                baselineShortlistIds: new Set(),
+                effectiveBooks: [],
+              }),
+            );
 
             function openModal(nextAuthor: string, nextKey: string | null, el: Element | null) {
               author = nextAuthor;
@@ -32,10 +59,129 @@ describe("AuthorBacklistModal in Chromium", () => {
               open = true;
             }
 
+            function announceActionError(message: string) {
+              announcedErrors = [...announcedErrors, message];
+            }
+
+            function isPending(key: string): boolean {
+              return Boolean(pendingKeys[key]);
+            }
+
+            function withPending(key: string, next: boolean) {
+              pendingKeys = { ...pendingKeys, [key]: next };
+            }
+
+            const setPending: SetPendingFn = (key, optimistic, options) =>
+              createPendingActionSubmit<{ delta?: { books?: BookStatusDelta[] } }>({
+                key,
+                isPending,
+                setPending: withPending,
+                startOptimistic: optimistic,
+                announceError: announceActionError,
+                onError: options?.onError,
+                onSuccess: ({ data }) => {
+                  const updates = data?.delta?.books ?? [];
+                  if (!updates.length) return;
+                  const applied = applyBookStatusDeltas(
+                    {
+                      serverBooks: [],
+                      serverShortlistBooks: [],
+                      serverDecisions: [],
+                      digestReviewBooks: [],
+                      additionalDiscoverBooks: [],
+                      additionalDecisionBooks: [],
+                      filteredDiscoverBooks: [],
+                      queriedDecisionBooks: [],
+                      detachedBooks: new Map(),
+                    },
+                    updates,
+                  );
+                  const reconciled = reconcileUnknownBookDeltas({
+                    unknownBookIds: applied.unknownBookIds,
+                    updates,
+                    previousStatuses: options?.previousBookStatuses,
+                    hydratedSlices,
+                    workspaceShortlistCount,
+                    shortlistTotalCount,
+                  });
+                  if (reconciled.changed) {
+                    hydratedSlices = reconciled.hydratedSlices;
+                    workspaceShortlistCount = reconciled.workspaceShortlistCount;
+                  }
+                },
+              });
+
+            function optimisticFollowAuthor(authorName: string) {
+              return () => {
+                const previous = followedAuthors;
+                followedAuthors = [
+                  ...followedAuthors,
+                  { key: authorName.toLowerCase(), name: authorName },
+                ];
+                return {
+                  rollback() {
+                    followedAuthors = previous;
+                  },
+                };
+              };
+            }
+
+            function optimisticUnfollowAuthor(key: string) {
+              return () => {
+                const previous = followedAuthors;
+                followedAuthors = followedAuthors.filter((entry) => entry.key !== key);
+                return {
+                  rollback() {
+                    followedAuthors = previous;
+                  },
+                };
+              };
+            }
+
+            function optimisticMuteAuthor(authorName: string) {
+              return () => {
+                const previous = mutedAuthors;
+                mutedAuthors = [
+                  ...mutedAuthors,
+                  { key: authorName.toLowerCase(), name: authorName },
+                ];
+                return {
+                  rollback() {
+                    mutedAuthors = previous;
+                  },
+                };
+              };
+            }
+
+            function optimisticUnmuteAuthor(key: string) {
+              return () => {
+                const previous = mutedAuthors;
+                mutedAuthors = mutedAuthors.filter((entry) => entry.key !== key);
+                return {
+                  rollback() {
+                    mutedAuthors = previous;
+                  },
+                };
+              };
+            }
+
             const win = window as unknown as Record<string, unknown>;
             win.__setAuthorPrefs = (nextFollowed: FollowedAuthor[], nextMuted: MutedAuthor[]) => {
               followedAuthors = nextFollowed;
               mutedAuthors = nextMuted;
+            };
+            win.__resetWorkspaceState = (next?: {
+              hydratedSlices?: HydratedOverviewSlices;
+              workspaceShortlistCount?: number;
+            }) => {
+              hydratedSlices = next?.hydratedSlices ?? {
+                discover: true,
+                saved: false,
+                decisions: true,
+                history: false,
+              };
+              workspaceShortlistCount = next?.workspaceShortlistCount ?? 1;
+              announcedErrors = [];
             };
             win.__getModalHostState = () => ({
               open,
@@ -43,6 +189,10 @@ describe("AuthorBacklistModal in Chromium", () => {
               mutedAuthors: [...mutedAuthors],
               filterTabCalls: [...filterTabCalls],
               filterBucketCalls: [...filterBucketCalls],
+              announcedErrors: [...announcedErrors],
+              hydratedSlices: { ...hydratedSlices },
+              workspaceShortlistCount,
+              shortlistTotalCount,
             });
           </script>
 
@@ -78,6 +228,13 @@ describe("AuthorBacklistModal in Chromium", () => {
               activeView="discover"
               {followedAuthors}
               {mutedAuthors}
+              {setPending}
+              {isPending}
+              {announceActionError}
+              {optimisticFollowAuthor}
+              {optimisticUnfollowAuthor}
+              {optimisticMuteAuthor}
+              {optimisticUnmuteAuthor}
               onFilterCurrentTab={(name) => {
                 filterTabCalls = [...filterTabCalls, name];
               }}
@@ -95,8 +252,27 @@ describe("AuthorBacklistModal in Chromium", () => {
           import Host from "./__virtual_AuthorModalHost.svelte";
 
           let errorAttempt = 0;
+          const win = window as unknown as Record<string, unknown>;
+          win.__enableNetworkFormActions = true;
+          let nextActionMode: "success" | "failure" | "error" | "deferred-failure" = "success";
+          let nextActionMessage = "Action failed.";
+          let releaseDeferredAction: (() => void) | null = null;
 
-          window.fetch = async (input: RequestInfo | URL) => {
+          win.__setActionBehavior = (
+            mode: "success" | "failure" | "error" | "deferred-failure",
+            message = "Action failed.",
+          ) => {
+            nextActionMode = mode;
+            nextActionMessage = message;
+            releaseDeferredAction = null;
+          };
+          win.__releaseDeferredAction = () => {
+            const fn = releaseDeferredAction;
+            releaseDeferredAction = null;
+            fn?.();
+          };
+
+          window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
             const url = new URL(
               typeof input === "string"
                 ? input
@@ -105,6 +281,61 @@ describe("AuthorBacklistModal in Chromium", () => {
                   : input.url,
               window.location.href,
             );
+            if (url.search.startsWith("?/")) {
+              const mode = nextActionMode;
+              const message = nextActionMessage;
+              if (mode === "deferred-failure") {
+                await new Promise<void>((resolve) => {
+                  releaseDeferredAction = resolve;
+                });
+                return new Response(
+                  JSON.stringify({
+                    type: "failure",
+                    status: 500,
+                    data: { message },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              if (mode === "failure") {
+                return new Response(
+                  JSON.stringify({
+                    type: "failure",
+                    status: 400,
+                    data: { message },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              if (mode === "error") {
+                return new Response(
+                  JSON.stringify({
+                    type: "error",
+                    status: 500,
+                    error: { message },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              let id = 0;
+              let status = "";
+              if (init?.body instanceof FormData) {
+                id = Number(init.body.get("id"));
+                status = String(init.body.get("status") ?? "");
+              }
+              const deltaBooks =
+                url.search.includes("?/decide") && Number.isInteger(id) && id > 0 && status
+                  ? [{ id, status }]
+                  : [];
+              return new Response(
+                JSON.stringify({
+                  type: "success",
+                  status: 200,
+                  data: deltaBooks.length > 0 ? { delta: { books: deltaBooks } } : {},
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
             if (url.pathname === "/api/authors/summary") {
               const authorParam = url.searchParams.get("author") ?? "";
               if (authorParam === "Error Author") {
@@ -383,5 +614,195 @@ describe("AuthorBacklistModal in Chromium", () => {
     expect(result.recoveredReadBucket).toBe(true);
     expect(result.sawEmpty).toBe(true);
     expect(result.filterTabCalls).toEqual(["Tamsyn Muir"]);
+  });
+
+  it("reconciles off-page Shortlist removal and Past Decisions/Discover transitions while keeping the modal open", async () => {
+    const result = await session.evaluate<{
+      afterRemove: {
+        open: boolean;
+        shortlistTotalCount: number;
+        hydratedSlices: { discover: boolean; saved: boolean; decisions: boolean; history: boolean };
+        shortlistHas201: boolean;
+        discoverHas201: boolean;
+      };
+      afterPass: {
+        hydratedSlices: { discover: boolean; saved: boolean; decisions: boolean; history: boolean };
+        pastHas301: boolean;
+      };
+    }>(`(async () => {
+      window.__setActionBehavior("success");
+      window.__resetWorkspaceState({
+        hydratedSlices: { discover: true, saved: false, decisions: true, history: false },
+        workspaceShortlistCount: 1,
+      });
+      document.getElementById("opener-muir").click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-bucket="shortlist"] [data-author-book-id="201"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      // Click Remove on off-page shortlisted book 201
+      const removeBtn = document.querySelector('[data-author-bucket="shortlist"] [data-author-book-id="201"] button[type="submit"]');
+      removeBtn.click();
+      for (let i = 0; i < 40; i += 1) {
+        if (window.__getModalHostState().shortlistTotalCount === 0) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const afterRemoveState = window.__getModalHostState();
+      const afterRemove = {
+        open: afterRemoveState.open,
+        shortlistTotalCount: afterRemoveState.shortlistTotalCount,
+        hydratedSlices: afterRemoveState.hydratedSlices,
+        shortlistHas201: Boolean(document.querySelector('[data-author-bucket="shortlist"] [data-author-book-id="201"]')),
+        discoverHas201: Boolean(document.querySelector('[data-author-bucket="discover"] [data-author-book-id="201"]')),
+      };
+
+      // Reset hydratedSlices to all true, then click Pass on off-page discover book 301
+      window.__resetWorkspaceState({
+        hydratedSlices: { discover: true, saved: true, decisions: true, history: false },
+        workspaceShortlistCount: 0,
+      });
+      const passBtn = document.querySelector('[data-author-bucket="discover"] [data-author-book-id="301"] button[title="Pass"]');
+      passBtn.click();
+      for (let i = 0; i < 40; i += 1) {
+        if (!window.__getModalHostState().hydratedSlices.decisions) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const afterPassState = window.__getModalHostState();
+      const afterPass = {
+        hydratedSlices: afterPassState.hydratedSlices,
+        pastHas301: Boolean(document.querySelector('[data-author-bucket="past_decisions"] [data-author-book-id="301"]')),
+      };
+
+      document.querySelector('[data-author-modal-close]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      return { afterRemove, afterPass };
+    })()`);
+
+    expect(result.afterRemove.open).toBe(true);
+    expect(result.afterRemove.shortlistTotalCount).toBe(0);
+    expect(result.afterRemove.hydratedSlices.discover).toBe(false);
+    expect(result.afterRemove.hydratedSlices.decisions).toBe(true);
+    expect(result.afterRemove.shortlistHas201).toBe(false);
+    expect(result.afterRemove.discoverHas201).toBe(true);
+
+    expect(result.afterPass.hydratedSlices.discover).toBe(false);
+    expect(result.afterPass.hydratedSlices.decisions).toBe(false);
+    expect(result.afterPass.hydratedSlices.saved).toBe(true);
+    expect(result.afterPass.pastHas301).toBe(true);
+  });
+
+  it("shows InlineAlert inside the dialog on failed modal actions, clears on recovery, and falls back to page error toast when closed", async () => {
+    const result = await session.evaluate<{
+      decideAlertText: string;
+      decideAlertInsideDialog: boolean;
+      decideRolledBackBook301InDiscover: boolean;
+      decideAnnouncedErrors: string[];
+      followAlertText: string;
+      followRolledBackPressed: string | null;
+      muteAlertText: string;
+      muteRolledBackPressed: string | null;
+      clearedAfterSuccess: boolean;
+      closedFallbackAnnouncedErrors: string[];
+      closedModalAlertPresent: boolean;
+    }>(`(async () => {
+      window.__setAuthorPrefs([], []);
+      window.__resetWorkspaceState();
+      document.getElementById("opener-muir").click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-modal-shortlist="301"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      // 1. Failed ?/decide rolls back book 301 to Discover and renders InlineAlert inside <dialog>
+      window.__setActionBehavior("failure", "Could not save shortlist decision.");
+      document.querySelector('[data-author-modal-shortlist="301"]').click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-modal-action-error] [role="alert"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const decideAlertEl = document.querySelector('[data-author-modal-action-error] [role="alert"]');
+      const decideAlertText = decideAlertEl?.textContent?.trim() ?? "";
+      const decideAlertInsideDialog = Boolean(decideAlertEl?.closest("dialog"));
+      const decideRolledBackBook301InDiscover = Boolean(
+        document.querySelector('[data-author-bucket="discover"] [data-author-book-id="301"]'),
+      );
+      const decideAnnouncedErrors = window.__getModalHostState().announcedErrors;
+
+      // 2. Failed ?/followAuthor rolls back follow state and shows InlineAlert inside <dialog>
+      window.__setActionBehavior("error", "Follow service unavailable.");
+      document.querySelector('[data-author-modal-follow-toggle]').click();
+      for (let i = 0; i < 40; i += 1) {
+        const text = document.querySelector('[data-author-modal-action-error] [role="alert"]')?.textContent ?? "";
+        if (text.includes("Follow service unavailable.")) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const followAlertText =
+        document.querySelector('[data-author-modal-action-error] [role="alert"]')?.textContent?.trim() ?? "";
+      const followRolledBackPressed =
+        document.querySelector('[data-author-modal-follow-toggle]')?.getAttribute("aria-pressed") ?? null;
+
+      // 3. Failed ?/muteAuthor rolls back mute state and shows InlineAlert inside <dialog>
+      window.__setActionBehavior("failure", "Mute request rejected.");
+      document.querySelector('[data-author-modal-mute-toggle]').click();
+      for (let i = 0; i < 40; i += 1) {
+        const text = document.querySelector('[data-author-modal-action-error] [role="alert"]')?.textContent ?? "";
+        if (text.includes("Mute request rejected.")) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const muteAlertText =
+        document.querySelector('[data-author-modal-action-error] [role="alert"]')?.textContent?.trim() ?? "";
+      const muteRolledBackPressed =
+        document.querySelector('[data-author-modal-mute-toggle]')?.getAttribute("aria-pressed") ?? null;
+
+      // 4. Subsequent successful modal action clears the InlineAlert
+      window.__setActionBehavior("success");
+      document.querySelector('[data-author-modal-shortlist="301"]').click();
+      for (let i = 0; i < 40; i += 1) {
+        if (!document.querySelector('[data-author-modal-action-error]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const clearedAfterSuccess = !document.querySelector('[data-author-modal-action-error]');
+
+      // 5. Failed modal action that settles after closing dialog falls back to announceActionError
+      window.__setActionBehavior("deferred-failure", "Delayed failure after close.");
+      document.querySelector('[data-author-modal-follow-toggle]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      document.querySelector('[data-author-modal-close]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      window.__releaseDeferredAction();
+      for (let i = 0; i < 40; i += 1) {
+        if (window.__getModalHostState().announcedErrors.length > 0) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const closedFallbackAnnouncedErrors = window.__getModalHostState().announcedErrors;
+      const closedModalAlertPresent = Boolean(document.querySelector('[data-author-modal-action-error]'));
+
+      return {
+        decideAlertText,
+        decideAlertInsideDialog,
+        decideRolledBackBook301InDiscover,
+        decideAnnouncedErrors,
+        followAlertText,
+        followRolledBackPressed,
+        muteAlertText,
+        muteRolledBackPressed,
+        clearedAfterSuccess,
+        closedFallbackAnnouncedErrors,
+        closedModalAlertPresent,
+      };
+    })()`);
+
+    expect(result.decideAlertText).toBe("Could not save shortlist decision.");
+    expect(result.decideAlertInsideDialog).toBe(true);
+    expect(result.decideRolledBackBook301InDiscover).toBe(true);
+    expect(result.decideAnnouncedErrors).toEqual([]);
+    expect(result.followAlertText).toBe("Follow service unavailable.");
+    expect(result.followRolledBackPressed).toBe("false");
+    expect(result.muteAlertText).toBe("Mute request rejected.");
+    expect(result.muteRolledBackPressed).toBe("false");
+    expect(result.clearedAfterSuccess).toBe(true);
+    expect(result.closedFallbackAnnouncedErrors).toEqual(["Delayed failure after close."]);
+    expect(result.closedModalAlertPresent).toBe(false);
   });
 });

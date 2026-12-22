@@ -531,5 +531,7 @@ export type SetPendingFn = (
   optimistic?: OptimisticFactory,
   options?: {
     fallbackSnapshots?: ReadonlyMap<number, PageBook>;
+    previousBookStatuses?: ReadonlyMap<number, string>;
+    onError?: (message: string) => void;
   },
 ) => SubmitFunction;

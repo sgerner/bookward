@@ -3904,6 +3904,128 @@ export function applyBookStatusDeltas<
   };
 }
 
+export function reconcileUnknownBookDeltas(params: {
+  unknownBookIds: readonly number[];
+  updates: readonly BookStatusDelta[];
+  previousStatuses?: ReadonlyMap<number, string>;
+  hydratedSlices: HydratedOverviewSlices;
+  workspaceShortlistCount: number;
+  shortlistTotalCount: number;
+  reconcileShortlistAdditions?: boolean;
+}): {
+  hydratedSlices: HydratedOverviewSlices;
+  workspaceShortlistCount: number;
+  shouldResetBaselineShortlistIds: boolean;
+  changed: boolean;
+} {
+  if (!params.unknownBookIds.length || !params.updates.length) {
+    return {
+      hydratedSlices: params.hydratedSlices,
+      workspaceShortlistCount: params.workspaceShortlistCount,
+      shouldResetBaselineShortlistIds: false,
+      changed: false,
+    };
+  }
+
+  const unknownIdSet = new Set(params.unknownBookIds);
+  const unknownStatusById = new Map<number, string>();
+  for (const entry of params.updates) {
+    if (unknownIdSet.has(entry.id)) {
+      unknownStatusById.set(entry.id, entry.status);
+    }
+  }
+  if (unknownStatusById.size === 0) {
+    return {
+      hydratedSlices: params.hydratedSlices,
+      workspaceShortlistCount: params.workspaceShortlistCount,
+      shouldResetBaselineShortlistIds: false,
+      changed: false,
+    };
+  }
+
+  const reconcileAdditions = params.reconcileShortlistAdditions !== false;
+  let addedShortlistCount = 0;
+  let removedShortlistCount = 0;
+  let touchedDiscover = false;
+  let touchedDecisions = false;
+
+  for (const [id, nextStatus] of unknownStatusById.entries()) {
+    const previousStatus = params.previousStatuses?.get(id);
+    const wasShortlist =
+      previousStatus !== undefined && isShortlistBookStatus(previousStatus);
+    const isShortlist = isShortlistBookStatus(nextStatus);
+
+    if (reconcileAdditions && isShortlist && !wasShortlist) {
+      addedShortlistCount += 1;
+    } else if (wasShortlist && !isShortlist) {
+      removedShortlistCount += 1;
+    }
+
+    if (nextStatus === "recommended" || previousStatus === "recommended") {
+      touchedDiscover = true;
+    }
+    if (
+      isDecisionStatus(nextStatus) ||
+      (previousStatus !== undefined && isDecisionStatus(previousStatus))
+    ) {
+      touchedDecisions = true;
+    }
+  }
+
+  let nextHydratedSlices = params.hydratedSlices;
+  let nextWorkspaceShortlistCount = params.workspaceShortlistCount;
+  let shouldResetBaselineShortlistIds = false;
+  let changed = false;
+
+  const ensureHydratedCopy = () => {
+    if (nextHydratedSlices === params.hydratedSlices) {
+      nextHydratedSlices = { ...params.hydratedSlices };
+    }
+  };
+
+  if (addedShortlistCount > 0 || removedShortlistCount > 0) {
+    const netShortlistDelta = addedShortlistCount - removedShortlistCount;
+    if (nextHydratedSlices.saved) {
+      ensureHydratedCopy();
+      nextHydratedSlices.saved = false;
+      nextWorkspaceShortlistCount = Math.max(
+        0,
+        params.shortlistTotalCount + netShortlistDelta,
+      );
+      shouldResetBaselineShortlistIds = true;
+      changed = true;
+    } else {
+      const updatedCount = Math.max(
+        0,
+        nextWorkspaceShortlistCount + netShortlistDelta,
+      );
+      if (updatedCount !== nextWorkspaceShortlistCount) {
+        nextWorkspaceShortlistCount = updatedCount;
+        changed = true;
+      }
+    }
+  }
+
+  if (touchedDiscover && nextHydratedSlices.discover) {
+    ensureHydratedCopy();
+    nextHydratedSlices.discover = false;
+    changed = true;
+  }
+
+  if (touchedDecisions && nextHydratedSlices.decisions) {
+    ensureHydratedCopy();
+    nextHydratedSlices.decisions = false;
+    changed = true;
+  }
+
+  return {
+    hydratedSlices: nextHydratedSlices,
+    workspaceShortlistCount: nextWorkspaceShortlistCount,
+    shouldResetBaselineShortlistIds,
+    changed,
+  };
+}
+
 export function applySourceEnabledToBookSlices<
   T extends {
     id: number;

@@ -422,6 +422,7 @@ export function createPendingActionSubmit<
 		context: { action: URL; submitter: HTMLElement | null }
 	) => OptimisticChange | void;
 	announceError: (message: string) => void;
+	onError?: (message: string) => void;
 	getView?: () => string;
 	refreshWorkspace?: () => Promise<void>;
 	flushTelemetry?: () => Promise<void> | void;
@@ -515,10 +516,22 @@ export function createPendingActionSubmit<
 				: options.startOptimistic?.(formData, { action, submitter }),
 		onAfterOptimistic: options.onAfterOptimistic,
 		flushTelemetry: options.flushTelemetry,
-		reportError: options.announceError,
+		reportError: options.onError ?? options.announceError,
 		onNonSuccess: async ({ result, update, ctx, pendingKey }) => {
+			const reportActionError = options.onError ?? options.announceError;
 			if (result.type === 'error') {
-				options.announceError(actionResultMessage(result));
+				reportActionError(actionResultMessage(result));
+				return;
+			}
+			if (result.type === 'failure' && options.onError) {
+				options.onError(actionResultMessage(result));
+				if (result.data) {
+					options.onFailureData?.({
+						key: pendingKey,
+						data: result.data as TData,
+						formData: ctx.formData
+					});
+				}
 				return;
 			}
 			await runWorkspaceUpdate({ update, reload: false, reset: false });
