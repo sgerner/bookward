@@ -377,6 +377,8 @@ def _finalize_cached_vectors_stage(
     else:
         for (index, _item, _text, _digest), vector in zip(missing, validated_generated):
             vectors[index] = vector
+    if isinstance(cached_dimensions, set):
+        cached_dimensions.add(dimensions)
     return vectors
 
 
@@ -434,35 +436,47 @@ async def cached_vectors(
             and "_embed_sync" not in embedder.__dict__
             and type(embedder).embed is LocalHashingEmbedder.embed
         )
-        generated = []
-        for start in range(0, len(missing), 64):
-            await _checkpoint_stage(for_write=bool(persist))
-            batch_texts = [entry[2] for entry in missing[start : start + 64]]
-            generated.extend(
-                await (
-                    embedder._embed_numpy(batch_texts)
-                    if use_numpy_embed
-                    else embedder.embed(batch_texts)
-                )
-            )
-        await _checkpoint_stage(for_write=bool(persist))
         if persist:
-            vectors = await run_fenced_write_stage(
-                _finalize_cached_vectors_stage,
-                entity_type,
-                embedder.name,
-                embedder.model,
-                vectors,
-                missing,
-                generated,
-                cached_dimensions,
-                embedding_rows,
-                persist=persist,
-                expected_dimensions=expected_dimensions,
-                as_numpy=_as_numpy,
-                expected_fence=expected_fence,
-            )
+            for start in range(0, len(missing), 64):
+                await _checkpoint_stage(for_write=True)
+                batch_missing = missing[start : start + 64]
+                batch_texts = [entry[2] for entry in batch_missing]
+                batch_generated = list(
+                    await (
+                        embedder._embed_numpy(batch_texts)
+                        if use_numpy_embed
+                        else embedder.embed(batch_texts)
+                    )
+                )
+                await _checkpoint_stage(for_write=True)
+                vectors = await run_fenced_write_stage(
+                    _finalize_cached_vectors_stage,
+                    entity_type,
+                    embedder.name,
+                    embedder.model,
+                    vectors,
+                    batch_missing,
+                    batch_generated,
+                    cached_dimensions,
+                    embedding_rows,
+                    persist=True,
+                    expected_dimensions=expected_dimensions,
+                    as_numpy=_as_numpy,
+                    expected_fence=expected_fence,
+                )
         else:
+            generated = []
+            for start in range(0, len(missing), 64):
+                await _checkpoint_stage(for_write=False)
+                batch_texts = [entry[2] for entry in missing[start : start + 64]]
+                generated.extend(
+                    await (
+                        embedder._embed_numpy(batch_texts)
+                        if use_numpy_embed
+                        else embedder.embed(batch_texts)
+                    )
+                )
+            await _checkpoint_stage(for_write=False)
             vectors = await asyncio.to_thread(
                 _finalize_cached_vectors_stage,
                 entity_type,
@@ -473,7 +487,7 @@ async def cached_vectors(
                 generated,
                 cached_dimensions,
                 embedding_rows,
-                persist=persist,
+                persist=False,
                 expected_dimensions=expected_dimensions,
                 as_numpy=_as_numpy,
             )
