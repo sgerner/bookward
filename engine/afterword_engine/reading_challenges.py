@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from .database import connect, transaction, validate_reading_goal_year
@@ -641,20 +642,124 @@ def promote_shortlist_prompts_to_read(
     return int(cur.rowcount or 0)
 
 
+def serialize_cleared_challenge_prompt_ids(prompt_ids: Sequence[int]) -> str | None:
+    """Serialize cleared challenge prompt IDs as compact sorted JSON, or None when empty."""
+    normalized = sorted(
+        {
+            int(pid)
+            for pid in prompt_ids
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+        }
+    )
+    if not normalized:
+        return None
+    return json.dumps(normalized, separators=(",", ":"))
+
+
+def parse_cleared_challenge_prompt_ids(raw: object) -> list[int]:
+    """Defensively parse stored cleared_challenge_prompt_ids JSON into sorted positive ints."""
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return sorted(
+        {
+            int(item)
+            for item in parsed
+            if isinstance(item, int) and not isinstance(item, bool) and item > 0
+        }
+    )
+
+
+def clear_unshortlisted_candidate_prompts_returning_ids(
+    con: sqlite3.Connection,
+    candidate_id: int,
+) -> list[int]:
+    """Clear candidate_id on uncompleted prompts and return their sorted IDs."""
+    if candidate_id <= 0 or not _tables_exist(con):
+        return []
+    rows = con.execute(
+        "SELECT id, challenge_id FROM reading_challenge_prompts "
+        "WHERE candidate_id = ? AND read_id IS NULL "
+        "ORDER BY id ASC",
+        (candidate_id,),
+    ).fetchall()
+    if not rows:
+        return []
+    prompt_ids = [int(row["id"]) for row in rows]
+    challenge_ids = sorted({int(row["challenge_id"]) for row in rows})
+    p_placeholders = ",".join("?" for _ in prompt_ids)
+    con.execute(
+        f"UPDATE reading_challenge_prompts "
+        f"SET candidate_id = NULL, updated_at = CURRENT_TIMESTAMP "
+        f"WHERE id IN ({p_placeholders}) AND candidate_id = ? AND read_id IS NULL",
+        (*prompt_ids, candidate_id),
+    )
+    if challenge_ids:
+        c_placeholders = ",".join("?" for _ in challenge_ids)
+        con.execute(
+            f"UPDATE reading_challenges SET updated_at = CURRENT_TIMESTAMP "
+            f"WHERE id IN ({c_placeholders})",
+            tuple(challenge_ids),
+        )
+    return prompt_ids
+
+
 def clear_unshortlisted_candidate_prompts(
     con: sqlite3.Connection,
     candidate_id: int,
 ) -> int:
     """Clear candidate_id on uncompleted prompts when a candidate leaves the shortlist."""
+    return len(clear_unshortlisted_candidate_prompts_returning_ids(con, candidate_id))
+
+
+def restore_unshortlisted_candidate_prompts(
+    con: sqlite3.Connection,
+    candidate_id: int,
+    prompt_ids: Sequence[int],
+) -> list[int]:
+    """Restore candidate_id on prompts that are still unassigned and uncompleted."""
     if candidate_id <= 0 or not _tables_exist(con):
-        return 0
-    cur = con.execute(
-        "UPDATE reading_challenge_prompts "
-        "SET candidate_id = NULL, updated_at = CURRENT_TIMESTAMP "
-        "WHERE candidate_id = ? AND read_id IS NULL",
-        (candidate_id,),
+        return []
+    normalized_ids = sorted(
+        {
+            int(pid)
+            for pid in prompt_ids
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+        }
     )
-    return int(cur.rowcount or 0)
+    if not normalized_ids:
+        return []
+    placeholders = ",".join("?" for _ in normalized_ids)
+    rows = con.execute(
+        f"SELECT id, challenge_id FROM reading_challenge_prompts "
+        f"WHERE id IN ({placeholders}) AND candidate_id IS NULL AND read_id IS NULL "
+        "ORDER BY id ASC",
+        tuple(normalized_ids),
+    ).fetchall()
+    if not rows:
+        return []
+    restored_ids = [int(row["id"]) for row in rows]
+    challenge_ids = sorted({int(row["challenge_id"]) for row in rows})
+    r_placeholders = ",".join("?" for _ in restored_ids)
+    con.execute(
+        f"UPDATE reading_challenge_prompts "
+        f"SET candidate_id = ?, updated_at = CURRENT_TIMESTAMP "
+        f"WHERE id IN ({r_placeholders}) AND candidate_id IS NULL AND read_id IS NULL",
+        (candidate_id, *restored_ids),
+    )
+    if challenge_ids:
+        c_placeholders = ",".join("?" for _ in challenge_ids)
+        con.execute(
+            f"UPDATE reading_challenges SET updated_at = CURRENT_TIMESTAMP "
+            f"WHERE id IN ({c_placeholders})",
+            tuple(challenge_ids),
+        )
+    return restored_ids
 
 
 def build_challenges_export_payload(con: sqlite3.Connection) -> list[dict[str, Any]]:

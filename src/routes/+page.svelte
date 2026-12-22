@@ -8167,6 +8167,9 @@
         const unknownBookIds = applyActionDelta(responseData?.delta, undefined, {
           sliceRunIds,
         });
+        if (responseData?.delta?.books?.length) {
+          void hydrateReadingChallengesIfNeeded({ force: true });
+        }
         if (unknownBookIds.length > 0 && responseData?.delta?.books?.length) {
           const unknownIdSet = new Set(unknownBookIds);
           const unknownDeltas = responseData.delta.books.filter((entry) =>
@@ -8792,6 +8795,9 @@
         );
         if (!reloadedWorkspace) {
           applyActionDelta(responseData?.delta, options?.fallbackSnapshots);
+          if (responseData?.delta?.books?.length) {
+            void hydrateReadingChallengesIfNeeded({ force: true });
+          }
           clearResolvedUnreadableSecrets(actionKey, formData, responseData);
           if (
             !trackedUuidJob &&
