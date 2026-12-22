@@ -8,6 +8,7 @@
     NotebookPen,
     Pencil,
     Plus,
+    Sparkles,
     Trash2,
     X,
   } from "@lucide/svelte";
@@ -31,6 +32,11 @@
     profileHeaders: Record<string, string>;
     onSelectList: (listId: number | null) => void;
     onListsChanged: () => Promise<void> | void;
+    onFindSimilarList?: (list: {
+      id: number;
+      name: string;
+      itemCount: number;
+    }) => void;
     onClose?: () => void;
   };
 
@@ -40,6 +46,7 @@
     profileHeaders,
     onSelectList,
     onListsChanged,
+    onFindSimilarList,
     onClose,
   }: Props = $props();
 
@@ -777,6 +784,24 @@
               {/if}
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
+              {#if onFindSimilarList}
+                <button
+                  type="button"
+                  data-custom-list-find-similar-button
+                  disabled={detail.items.length === 0}
+                  class="btn btn-xs min-h-8 gap-1 preset-tonal-primary"
+                  onclick={() =>
+                    detail &&
+                    onFindSimilarList({
+                      id: detail.id,
+                      name: detail.name,
+                      itemCount: detail.items.length,
+                    })}
+                >
+                  <Sparkles size={12} aria-hidden="true" />
+                  <span>Find similar</span>
+                </button>
+              {/if}
               <button
                 type="button"
                 data-custom-list-edit-button

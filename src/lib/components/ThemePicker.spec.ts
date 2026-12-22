@@ -51,6 +51,6 @@ describe('ThemePicker focus and template invariants', () => {
 		expect(pageSource).not.toContain('role="switch"');
 		expect(pageSource).not.toContain('text-amber-300');
 		expect((pageSource.match(/<SwitchControl\b/g) ?? []).length).toBe(8);
-		expect((pageSource.match(/<StarRating\b/g) ?? []).length).toBe(3);
+		expect((pageSource.match(/<StarRating\b/g) ?? []).length).toBe(4);
 	});
 });

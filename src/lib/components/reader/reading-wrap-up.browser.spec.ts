@@ -419,4 +419,298 @@ describe("ReadingHistoryPanel year-in-review wrap-up in Chromium", () => {
 
     await session.send("Emulation.setEmulatedMedia", { media: "screen" });
   });
+
+  it("supports optional Compare with year selection, renders signed deltas and per-dimension ratings, and exports comparison Markdown", async () => {
+    const compareResult = await session.evaluate<{
+      compareExists: boolean;
+      defaultCompareValue: string;
+      compareOptions: string[];
+      comparisonInitiallyVisible: boolean;
+      formatPrintText: string;
+      genreFantasyText: string;
+      moodsEmptyVisible: boolean;
+      paceEmptyVisible: boolean;
+      comparisonVisibleAfterSelect: boolean;
+      completionsDeltaText: string;
+      pagesDeltaText: string;
+      ratingDeltaText: string;
+      markdown: string;
+    }>(`(async () => {
+      const yearSelect = document.querySelector('[data-reading-wrap-up-year]');
+      yearSelect.value = '2026';
+      yearSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const compareSelect = document.querySelector('[data-reading-wrap-up-compare]');
+      const defaultCompareValue = compareSelect?.value ?? '';
+      const compareOptions = Array.from(compareSelect?.options ?? []).map((opt) => opt.value);
+      const comparisonInitiallyVisible = Boolean(document.querySelector('[data-wrap-up-comparison]'));
+      const formatPrintText = document.querySelector('[data-wrap-up-format="print"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+      const genreFantasyText = document.querySelector('[data-wrap-up-top-lists]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+      const moodsEmptyVisible = Boolean(document.querySelector('[data-wrap-up-moods-empty]'));
+      const paceEmptyVisible = Boolean(document.querySelector('[data-wrap-up-pace-empty]'));
+
+      compareSelect.value = '2025';
+      compareSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const comparisonVisibleAfterSelect = Boolean(document.querySelector('[data-wrap-up-comparison]'));
+      const completionsDeltaText = document.querySelector('[data-wrap-up-delta="completions"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+      const pagesDeltaText = document.querySelector('[data-wrap-up-delta="pages"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+      const ratingDeltaText = document.querySelector('[data-wrap-up-delta="rating"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+
+      document.querySelector('[data-wrap-up-export-md]').click();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      return {
+        compareExists: Boolean(compareSelect),
+        defaultCompareValue,
+        compareOptions,
+        comparisonInitiallyVisible,
+        formatPrintText,
+        genreFantasyText,
+        moodsEmptyVisible,
+        paceEmptyVisible,
+        comparisonVisibleAfterSelect,
+        completionsDeltaText,
+        pagesDeltaText,
+        ratingDeltaText,
+        markdown: window.__wrapUpHarness.getDownloadedMarkdown(),
+      };
+    })()`);
+
+    expect(compareResult.compareExists).toBe(true);
+    expect(compareResult.defaultCompareValue).toBe("");
+    expect(compareResult.compareOptions).toEqual(["", "2025", "2024"]);
+    expect(compareResult.comparisonInitiallyVisible).toBe(false);
+    expect(compareResult.formatPrintText).toContain("5.0★");
+    expect(compareResult.genreFantasyText).toContain("2 · 4.3★");
+    expect(compareResult.moodsEmptyVisible).toBe(true);
+    expect(compareResult.paceEmptyVisible).toBe(true);
+    expect(compareResult.comparisonVisibleAfterSelect).toBe(true);
+    expect(compareResult.completionsDeltaText).toContain("+2");
+    expect(compareResult.pagesDeltaText).toContain("+1,204 pages");
+    expect(compareResult.ratingDeltaText).toContain("-0.50★");
+    expect(compareResult.markdown).toContain("# 2026 Reading Wrap-Up (vs 2025)");
+    expect(compareResult.markdown).toContain("## Year Comparison (2026 vs 2025)");
+    expect(compareResult.markdown).toContain("**Completions:** +2 (+2 unique books)");
+  });
 });
+
+describe("ReadingWrapUpSection monthly cover calendar in Chromium", () => {
+  let session: CdpBrowserSession;
+
+  beforeAll(async () => {
+    const svgCoverA =
+      "data:image/svg+xml," +
+      encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="180"><rect width="120" height="180" fill="#2b4c7e"/><text x="60" y="95" text-anchor="middle" fill="#fff" font-size="22" font-family="sans-serif">LHD</text></svg>',
+      );
+    const svgCoverB =
+      "data:image/svg+xml," +
+      encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="180"><rect width="120" height="180" fill="#7a3e2e"/><text x="60" y="95" text-anchor="middle" fill="#fff" font-size="22" font-family="sans-serif">WOK</text></svg>',
+      );
+
+    const bundle = await compileSvelteClientBundle({
+      entryFile: "src/lib/components/reader/__virtual_calendar_entry.ts",
+      files: {
+        "src/lib/components/reader/__virtual_CalendarHost.svelte": `
+          <script lang="ts">
+            import ReadingWrapUpSection from "./ReadingWrapUpSection.svelte";
+            import type { WrapUpSourceItem } from "#lib/reading-year-wrap-up.js";
+
+            const items: WrapUpSourceItem[] = [
+              {
+                id: 1,
+                title: "The Left Hand of Darkness",
+                author: "Ursula K. Le Guin",
+                rating: 5,
+                read_at: "2026-03-14",
+                page_count: 304,
+                genres: ["Science Fiction"],
+                cover_url: ${JSON.stringify(svgCoverA)},
+                completions: [
+                  { id: 101, read_at: "2024-05-01", rating: 4.5 },
+                  { id: 102, read_at: "2026-03-14", rating: 5 },
+                ],
+              },
+              {
+                id: 2,
+                title: "A Wizard of Earthsea",
+                author: "Ursula K. Le Guin",
+                rating: 4.5,
+                read_at: "2026-03-14",
+                page_count: 183,
+                genres: ["Fantasy"],
+                cover_url: ${JSON.stringify(svgCoverB)},
+              },
+              {
+                id: 3,
+                title: "Piranesi",
+                author: "Susanna Clarke",
+                rating: 4,
+                read_at: "2026-03-20",
+                page_count: 245,
+                genres: ["Fantasy"],
+                cover_url: null,
+              },
+              {
+                id: 4,
+                title: "Broken Cover Book",
+                author: "Error Author",
+                rating: null,
+                read_at: "2026-03-22",
+                page_count: 200,
+                genres: ["Mystery"],
+                cover_url: "http://127.0.0.1:1/does-not-exist-cover.jpg",
+              },
+              {
+                id: 5,
+                title: "March Undated Essay",
+                author: "Month Author",
+                rating: 4,
+                read_at: "2026-03",
+                page_count: 120,
+                genres: ["Essays"],
+                cover_url: null,
+              },
+              {
+                id: 6,
+                title: "February Leap Check",
+                author: "Winter Writer",
+                rating: 5,
+                read_at: "2026-02-11",
+                page_count: 310,
+                genres: ["Fiction"],
+                cover_url: ${JSON.stringify(svgCoverB)},
+              },
+            ];
+          </script>
+
+          <div class="min-h-screen bg-surface-50-950 p-6 text-surface-950-50">
+            <main class="mx-auto max-w-4xl">
+              <ReadingWrapUpSection {items} defaultYear="2026" />
+            </main>
+          </div>
+        `,
+        "src/lib/components/reader/__virtual_calendar_entry.ts": `
+          import "../../../routes/layout.css";
+          import { mount } from "svelte";
+          import Host from "./__virtual_CalendarHost.svelte";
+
+          const target = document.createElement("div");
+          document.body.appendChild(target);
+          mount(Host, { target });
+        `,
+      },
+    });
+
+    session = await CdpBrowserSession.launch();
+    await session.loadBundle(bundle);
+  }, 60_000);
+
+  afterAll(async () => {
+    await session?.close();
+  });
+
+  it("renders covers, title-initial fallbacks, same-day +N overflow, day details, month-only note, and month switching", async () => {
+    const initial = await session.evaluate<{
+      selectedMonthValue: string;
+      day14HasImg: boolean;
+      day14OverflowText: string;
+      day20FallbackText: string;
+      day22HasFallback: boolean;
+      monthOnlyText: string;
+      marchDay1HasButton: boolean;
+    }>(`(async () => {
+      const toggle = document.querySelector('[data-reading-wrap-up-toggle]');
+      toggle.click();
+      // Wait for broken cover image on day 22 to fire onerror and fall back
+      for (let i = 0; i < 40; i += 1) {
+        const day22Fallback = document.querySelector('[data-wrap-up-calendar-day="2026-03-22"] [data-wrap-up-calendar-fallback]');
+        if (day22Fallback) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const monthSelect = document.querySelector('[data-wrap-up-calendar-month]');
+      const day14 = document.querySelector('[data-wrap-up-calendar-day="2026-03-14"]');
+      const day20 = document.querySelector('[data-wrap-up-calendar-day="2026-03-20"]');
+      const day22 = document.querySelector('[data-wrap-up-calendar-day="2026-03-22"]');
+      return {
+        selectedMonthValue: monthSelect?.value ?? '',
+        day14HasImg: Boolean(day14?.querySelector('img')),
+        day14OverflowText: day14?.querySelector('[data-wrap-up-calendar-overflow]')?.textContent?.trim() ?? '',
+        day20FallbackText: day20?.querySelector('[data-wrap-up-calendar-fallback]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        day22HasFallback: Boolean(day22?.querySelector('[data-wrap-up-calendar-fallback]')),
+        monthOnlyText: document.querySelector('[data-wrap-up-calendar-month-only]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        marchDay1HasButton: Boolean(document.querySelector('[data-wrap-up-calendar-day="2026-03-01"]')),
+      };
+    })()`);
+
+    expect(initial.selectedMonthValue).toBe("3");
+    expect(initial.day14HasImg).toBe(true);
+    expect(initial.day14OverflowText).toBe("+1");
+    expect(initial.day20FallbackText).toContain("PI");
+    expect(initial.day22HasFallback).toBe(true);
+    expect(initial.monthOnlyText).toContain("March Undated Essay");
+    expect(initial.marchDay1HasButton).toBe(false);
+
+    const dayDetail = await session.evaluate<{
+      detailHeading: string;
+      itemCount: number;
+      detailText: string;
+      hasRereadBadge: boolean;
+      closedAfterToggle: boolean;
+    }>(`(async () => {
+      const day14 = document.querySelector('[data-wrap-up-calendar-day="2026-03-14"]');
+      day14.click();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const detail = document.querySelector('[data-wrap-up-calendar-day-detail="2026-03-14"]');
+      const detailText = detail?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+      const itemCount = detail?.querySelectorAll('[data-wrap-up-calendar-detail-item]').length ?? 0;
+      const hasRereadBadge = Boolean(detail?.querySelector('[data-wrap-up-calendar-reread]'));
+      const closeBtn = detail?.querySelector('[data-wrap-up-calendar-day-close]');
+      closeBtn?.click();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return {
+        detailHeading: detail?.querySelector('p')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        itemCount,
+        detailText,
+        hasRereadBadge,
+        closedAfterToggle: !document.querySelector('[data-wrap-up-calendar-day-detail]'),
+      };
+    })()`);
+
+    expect(dayDetail.detailHeading).toContain("March 14, 2026");
+    expect(dayDetail.itemCount).toBe(2);
+    expect(dayDetail.detailText).toContain("A Wizard of Earthsea");
+    expect(dayDetail.detailText).toContain("The Left Hand of Darkness");
+    expect(dayDetail.detailText).toContain("Ursula K. Le Guin");
+    expect(dayDetail.detailText).toContain("5.0★");
+    expect(dayDetail.hasRereadBadge).toBe(true);
+    expect(dayDetail.closedAfterToggle).toBe(true);
+
+    const switchedMonth = await session.evaluate<{
+      selectedMonthValue: string;
+      feb11Present: boolean;
+      monthOnlyPresent: boolean;
+      febAriaPressed: string | null;
+    }>(`(async () => {
+      const febBarBtn = document.querySelector('[data-wrap-up-month-button="2"]');
+      febBarBtn.click();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return {
+        selectedMonthValue: document.querySelector('[data-wrap-up-calendar-month]')?.value ?? '',
+        feb11Present: Boolean(document.querySelector('[data-wrap-up-calendar-day="2026-02-11"]')),
+        monthOnlyPresent: Boolean(document.querySelector('[data-wrap-up-calendar-month-only]')),
+        febAriaPressed: febBarBtn.getAttribute('aria-pressed'),
+      };
+    })()`);
+
+    expect(switchedMonth.selectedMonthValue).toBe("2");
+    expect(switchedMonth.feb11Present).toBe(true);
+    expect(switchedMonth.monthOnlyPresent).toBe(false);
+    expect(switchedMonth.febAriaPressed).toBe("true");
+  });
+});
+

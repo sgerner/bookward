@@ -31,6 +31,11 @@ import {
 } from "#lib/reading-challenges.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
 import {
+  normalizeReviewDimensions,
+  parseReviewDimensionsFormValue,
+  type ReviewDimensions,
+} from "#lib/review-dimensions.js";
+import {
   canonicalGenreKey,
   type MutedGenre,
 } from "#lib/muted-genres.js";
@@ -607,15 +612,29 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedDiscoverSourceId = isDiscoverFilterEligible
     ? readDiscoverSourceId(url.searchParams.get("source"))
     : null;
-  const requestedSimilarToRead = isDiscoverFilterEligible
+  const parsedSimilarToRead = isDiscoverFilterEligible
     ? readDiscoverSourceId(url.searchParams.get("similar_to_read"))
     : null;
+  const parsedSimilarToCandidate = isDiscoverFilterEligible
+    ? readDiscoverSourceId(url.searchParams.get("similar_to_candidate"))
+    : null;
+  const parsedSimilarToList = isDiscoverFilterEligible
+    ? readDiscoverSourceId(url.searchParams.get("similar_to_list"))
+    : null;
+  const requestedSimilarParamCount =
+    Number(parsedSimilarToRead !== null) +
+    Number(parsedSimilarToCandidate !== null) +
+    Number(parsedSimilarToList !== null);
+  const requestedSimilarToRead =
+    requestedSimilarParamCount > 1 ? null : parsedSimilarToRead;
   const requestedSimilarToCandidate =
-    isDiscoverFilterEligible && requestedSimilarToRead === null
-      ? readDiscoverSourceId(url.searchParams.get("similar_to_candidate"))
-      : null;
+    requestedSimilarParamCount > 1 ? null : parsedSimilarToCandidate;
+  const requestedSimilarToList =
+    requestedSimilarParamCount > 1 ? null : parsedSimilarToList;
   const hasRequestedSimilarFilter =
-    requestedSimilarToRead !== null || requestedSimilarToCandidate !== null;
+    requestedSimilarToRead !== null ||
+    requestedSimilarToCandidate !== null ||
+    requestedSimilarToList !== null;
   const requestedDiscoverExcludeGenres = isDiscoverFilterEligible
     ? readExcludeGenres(url.searchParams)
     : [];
@@ -691,6 +710,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           params.set("similar_to_read", String(requestedSimilarToRead));
         } else if (requestedSimilarToCandidate !== null) {
           params.set("similar_to_candidate", String(requestedSimilarToCandidate));
+        } else if (requestedSimilarToList !== null) {
+          params.set("similar_to_list", String(requestedSimilarToList));
         }
         for (const genre of requestedDiscoverExcludeGenres) {
           params.append("exclude_genre", genre);
@@ -1057,6 +1078,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   let discoverSimilarSlice: {
     similar_to_read: number | null;
     similar_to_candidate: number | null;
+    similar_to_list: number | null;
     source_id: number | null;
     q: string;
     genre: string;
@@ -1081,6 +1103,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     discoverSimilarSlice = {
       similar_to_read: requestedSimilarToRead,
       similar_to_candidate: requestedSimilarToCandidate,
+      similar_to_list: requestedSimilarToList,
       source_id: discoverSourceNotice ? null : requestedDiscoverSourceId,
       q: requestedDiscoverSearch,
       genre: requestedDiscoverGenre,
@@ -3266,6 +3289,9 @@ export const actions: Actions = {
       callerTimezone,
     );
     const parsedReview = parseReadReviewFormValue(data.get("review"));
+    const parsedReviewDimensions = parseReviewDimensionsFormValue(
+      data.get("review_dimensions"),
+    );
     if (
       !id.success ||
       !parsedRating.ok ||
@@ -3288,6 +3314,12 @@ export const actions: Actions = {
         fieldErrors: { review: parsedReview.message },
       });
     }
+    if (!parsedReviewDimensions.ok) {
+      return fail(400, {
+        message: parsedReviewDimensions.message,
+        fieldErrors: { review_dimensions: parsedReviewDimensions.message },
+      });
+    }
     try {
       const result = await engine<{
         id?: number;
@@ -3301,6 +3333,7 @@ export const actions: Actions = {
         source?: string;
         created_at?: string;
         review?: string;
+        review_dimensions?: ReviewDimensions;
         tags?: string[];
         content_warnings?: string | null;
         already_present?: boolean;
@@ -3317,6 +3350,9 @@ export const actions: Actions = {
           ...(parsedReadAt.value === undefined ? {} : { read_at: parsedReadAt.value }),
           ...(callerTimezone ? { timezone: callerTimezone } : {}),
           ...(parsedReview.value === undefined ? {} : { review: parsedReview.value }),
+          ...(parsedReviewDimensions.value === undefined
+            ? {}
+            : { review_dimensions: parsedReviewDimensions.value }),
           ...(runId ? { run_id: runId } : {}),
         }),
       });
@@ -3391,6 +3427,19 @@ export const actions: Actions = {
                   ? { review: result.review }
                   : parsedReview.value !== undefined
                     ? { review: parsedReview.value }
+                    : {}),
+                ...(result.review_dimensions !== undefined
+                  ? {
+                      review_dimensions: normalizeReviewDimensions(
+                        result.review_dimensions,
+                      ),
+                    }
+                  : parsedReviewDimensions.value !== undefined
+                    ? {
+                        review_dimensions: normalizeReviewDimensions(
+                          parsedReviewDimensions.value,
+                        ),
+                      }
                     : {}),
                 ...(Array.isArray(result.tags)
                   ? { tags: normalizePersonalTags(result.tags) }

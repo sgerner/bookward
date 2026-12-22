@@ -9,6 +9,18 @@ import {
   type BookFormat,
 } from "./book-format.js";
 import {
+  MOOD_OPTIONS,
+  PACE_OPTIONS,
+  normalizeMoods,
+  normalizePace,
+  type BookMood,
+  type BookPace,
+} from "./mood-pace.js";
+import {
+  computeYearScopedSpending,
+  type YearScopedSpendingSummary,
+} from "./book-spending.js";
+import {
   formatDnfReasonLabel,
   isRevisitLaterDnfBook,
   normalizeDnfAffectsTaste,
@@ -26,6 +38,8 @@ import {
 } from "./reading-history-metadata.js";
 import {
   computeYearlyReadingGoalProgress,
+  type MoodSummary,
+  type PaceSummary,
   type TasteSummarySourceItem,
   type TopAuthorSummary,
   type TopGenreSummary,
@@ -54,6 +68,10 @@ export type WrapUpSourceItem = Omit<TasteSummarySourceItem, "completions"> & {
   completions?: readonly WrapUpCompletionLike[];
   book_format?: BookFormat | string | null;
   owned?: boolean | null;
+  cover_url?: string | null;
+  acquisition_source?: string | null;
+  acquired_at?: string | null;
+  purchase_price?: string | null;
 };
 
 export type WrapUpDnfDecisionItem = {
@@ -79,6 +97,8 @@ export type FormatMixBucket = {
   key: FormatMixKey;
   label: string;
   count: number;
+  ratedCount: number;
+  meanRating: number | null;
   percentage: number;
 };
 
@@ -149,7 +169,42 @@ export type ReadingYearWrapUp = {
   busiestMonth: BusiestMonthHighlight | null;
   topGenres: TopGenreSummary[];
   topAuthors: TopAuthorSummary[];
+  moods: MoodSummary[];
+  paces: PaceSummary[];
+  spending: YearScopedSpendingSummary;
 };
+
+export type WrapUpDimensionShift = {
+  key: string;
+  label: string;
+  primaryCount: number;
+  baselineCount: number;
+  countDelta: number;
+  primaryPercentage: number;
+  baselinePercentage: number;
+  percentageDelta: number;
+  primaryMeanRating: number | null;
+  baselineMeanRating: number | null;
+  ratingDelta: number | null;
+};
+
+export type ReadingYearWrapUpComparison = {
+  primaryYear: string;
+  baselineYear: string;
+  completionsDelta: number;
+  uniqueBooksDelta: number;
+  totalPagesDelta: number;
+  listeningMinutesDelta: number;
+  listeningHoursDelta: number;
+  meanRatingDelta: number | null;
+  formatShifts: WrapUpDimensionShift[];
+  moodShifts: WrapUpDimensionShift[];
+  paceShifts: WrapUpDimensionShift[];
+};
+
+const MOOD_LABEL_BY_KEY = new Map<BookMood, string>(
+  MOOD_OPTIONS.map((opt) => [opt.value, opt.label]),
+);
 
 const MONTH_DEFINITIONS: ReadonlyArray<{
   month: number;
@@ -257,13 +312,13 @@ export function extractCompletionDatePrecision(
   return null;
 }
 
-type IndexedCompletion = {
+export type IndexedCompletion = {
   parsed: ParsedCompletionDate | null;
   rating: number | null;
   originalIndex: number;
 };
 
-function resolveChronologicalCompletions(
+export function resolveChronologicalCompletions(
   item: Pick<WrapUpSourceItem, "read_at" | "rating" | "completions">,
 ): IndexedCompletion[] {
   const itemRating = parseValidRating(item.rating);
@@ -401,22 +456,41 @@ export function computeReadingYearWrapUp(
   let ratedCount = 0;
   let ratingSum = 0;
 
-  const formatCounts: Record<FormatMixKey, number> = {
-    print: 0,
-    ebook: 0,
-    audiobook: 0,
-    unspecified: 0,
+  const formatStats: Record<
+    FormatMixKey,
+    { count: number; ratedCount: number; ratingSum: number }
+  > = {
+    print: { count: 0, ratedCount: 0, ratingSum: 0 },
+    ebook: { count: 0, ratedCount: 0, ratingSum: 0 },
+    audiobook: { count: 0, ratedCount: 0, ratingSum: 0 },
+    unspecified: { count: 0, ratedCount: 0, ratingSum: 0 },
   };
   let ownedCount = 0;
   let notOwnedCount = 0;
 
-  const genreMap = new Map<string, { name: string; count: number }>();
+  const genreMap = new Map<
+    string,
+    { name: string; count: number; ratedCount: number; ratingSum: number }
+  >();
+  const moodMap = new Map<
+    BookMood,
+    { label: string; count: number; ratedCount: number; ratingSum: number }
+  >();
+  const paceStats: Record<
+    BookPace,
+    { count: number; ratedCount: number; ratingSum: number }
+  > = {
+    slow: { count: 0, ratedCount: 0, ratingSum: 0 },
+    medium: { count: 0, ratedCount: 0, ratingSum: 0 },
+    fast: { count: 0, ratedCount: 0, ratingSum: 0 },
+  };
   const authorMap = new Map<
     string,
     { name: string; bookCount: number; ratedCount: number; ratingSum: number }
   >();
 
   const finishedBooks: YearlyBookHighlight[] = [];
+  const finishedSourceItems: WrapUpSourceItem[] = [];
 
   for (const item of items) {
     const orderedCompletions = resolveChronologicalCompletions(item);
@@ -439,6 +513,7 @@ export function computeReadingYearWrapUp(
     if (matchedInYear.length === 0) continue;
 
     uniqueBooksFinished += 1;
+    finishedSourceItems.push(item);
     const validPages = parseValidPageCount(item.page_count);
     const validAudioMinutes = normalizeAudioMinutes(item.audio_minutes);
     let bestBookRating: number | null = null;
@@ -475,7 +550,12 @@ export function computeReadingYearWrapUp(
     }
 
     const format = normalizeBookFormat(item.book_format);
-    formatCounts[format ?? "unspecified"] += 1;
+    const formatBucket = formatStats[format ?? "unspecified"];
+    formatBucket.count += 1;
+    if (bestBookRating !== null) {
+      formatBucket.ratedCount += 1;
+      formatBucket.ratingSum += bestBookRating;
+    }
 
     if (item.owned === true) {
       ownedCount += 1;
@@ -494,10 +574,43 @@ export function computeReadingYearWrapUp(
         seenGenres.add(key);
         let bucket = genreMap.get(key);
         if (!bucket) {
-          bucket = { name: cleaned, count: 0 };
+          bucket = { name: cleaned, count: 0, ratedCount: 0, ratingSum: 0 };
           genreMap.set(key, bucket);
         }
         bucket.count += 1;
+        if (bestBookRating !== null) {
+          bucket.ratedCount += 1;
+          bucket.ratingSum += bestBookRating;
+        }
+      }
+    }
+
+    const normalizedMoods = normalizeMoods(item.moods);
+    for (const mood of normalizedMoods) {
+      let bucket = moodMap.get(mood);
+      if (!bucket) {
+        bucket = {
+          label: MOOD_LABEL_BY_KEY.get(mood) ?? mood,
+          count: 0,
+          ratedCount: 0,
+          ratingSum: 0,
+        };
+        moodMap.set(mood, bucket);
+      }
+      bucket.count += 1;
+      if (bestBookRating !== null) {
+        bucket.ratedCount += 1;
+        bucket.ratingSum += bestBookRating;
+      }
+    }
+
+    const normalizedPace = normalizePace(item.pace);
+    if (normalizedPace !== null) {
+      const paceBucket = paceStats[normalizedPace];
+      paceBucket.count += 1;
+      if (bestBookRating !== null) {
+        paceBucket.ratedCount += 1;
+        paceBucket.ratingSum += bestBookRating;
       }
     }
 
@@ -560,22 +673,34 @@ export function computeReadingYearWrapUp(
       : null;
 
   const formatMix: FormatMixBucket[] = [
-    ...BOOK_FORMAT_OPTIONS.map((opt) => ({
-      key: opt.value as FormatMixKey,
-      label: opt.label,
-      count: formatCounts[opt.value],
-      percentage:
-        uniqueBooksFinished > 0
-          ? (formatCounts[opt.value] / uniqueBooksFinished) * 100
-          : 0,
-    })),
+    ...BOOK_FORMAT_OPTIONS.map((opt) => {
+      const bucket = formatStats[opt.value];
+      return {
+        key: opt.value as FormatMixKey,
+        label: opt.label,
+        count: bucket.count,
+        ratedCount: bucket.ratedCount,
+        meanRating:
+          bucket.ratedCount > 0 ? bucket.ratingSum / bucket.ratedCount : null,
+        percentage:
+          uniqueBooksFinished > 0
+            ? (bucket.count / uniqueBooksFinished) * 100
+            : 0,
+      };
+    }),
     {
       key: "unspecified" as FormatMixKey,
       label: "Unspecified",
-      count: formatCounts.unspecified,
+      count: formatStats.unspecified.count,
+      ratedCount: formatStats.unspecified.ratedCount,
+      meanRating:
+        formatStats.unspecified.ratedCount > 0
+          ? formatStats.unspecified.ratingSum /
+            formatStats.unspecified.ratedCount
+          : null,
       percentage:
         uniqueBooksFinished > 0
-          ? (formatCounts.unspecified / uniqueBooksFinished) * 100
+          ? (formatStats.unspecified.count / uniqueBooksFinished) * 100
           : 0,
     },
   ];
@@ -639,6 +764,9 @@ export function computeReadingYearWrapUp(
       key,
       name: bucket.name,
       count: bucket.count,
+      ratedCount: bucket.ratedCount,
+      meanRating:
+        bucket.ratedCount > 0 ? bucket.ratingSum / bucket.ratedCount : null,
       percentage:
         uniqueBooksFinished > 0
           ? (bucket.count / uniqueBooksFinished) * 100
@@ -649,6 +777,43 @@ export function computeReadingYearWrapUp(
       return left.name.localeCompare(right.name);
     })
     .slice(0, 5);
+
+  const moods: MoodSummary[] = Array.from(moodMap.entries())
+    .map(([key, bucket]) => ({
+      key,
+      label: bucket.label,
+      count: bucket.count,
+      ratedCount: bucket.ratedCount,
+      meanRating:
+        bucket.ratedCount > 0 ? bucket.ratingSum / bucket.ratedCount : null,
+      percentage:
+        uniqueBooksFinished > 0
+          ? (bucket.count / uniqueBooksFinished) * 100
+          : 0,
+    }))
+    .sort((left, right) => {
+      if (right.count !== left.count) return right.count - left.count;
+      const leftMean = left.meanRating ?? -1;
+      const rightMean = right.meanRating ?? -1;
+      if (rightMean !== leftMean) return rightMean - leftMean;
+      return left.label.localeCompare(right.label);
+    });
+
+  const paces: PaceSummary[] = PACE_OPTIONS.map((opt) => {
+    const bucket = paceStats[opt.value];
+    return {
+      key: opt.value,
+      label: opt.label,
+      count: bucket.count,
+      ratedCount: bucket.ratedCount,
+      meanRating:
+        bucket.ratedCount > 0 ? bucket.ratingSum / bucket.ratedCount : null,
+      percentage:
+        uniqueBooksFinished > 0
+          ? (bucket.count / uniqueBooksFinished) * 100
+          : 0,
+    };
+  });
 
   const sortedAuthors = Array.from(authorMap.entries())
     .map(([key, bucket]) => ({
@@ -702,6 +867,9 @@ export function computeReadingYearWrapUp(
     options?.dnfDecisions ?? [],
     options?.decisionsHasMore ?? false,
   );
+  const spending = computeYearScopedSpending(items, year, {
+    finishedItemsInYear: finishedSourceItems,
+  });
 
   return {
     year,
@@ -733,6 +901,116 @@ export function computeReadingYearWrapUp(
     busiestMonth,
     topGenres,
     topAuthors,
+    moods,
+    paces,
+    spending,
+  };
+}
+
+function buildDimensionShifts(
+  primaryBuckets: ReadonlyArray<{
+    key: string;
+    label: string;
+    count: number;
+    percentage: number;
+    meanRating: number | null;
+  }>,
+  baselineBuckets: ReadonlyArray<{
+    key: string;
+    label: string;
+    count: number;
+    percentage: number;
+    meanRating: number | null;
+  }>,
+  options?: { preserveOrder?: boolean },
+): WrapUpDimensionShift[] {
+  const primaryByKey = new Map(primaryBuckets.map((b) => [b.key, b]));
+  const baselineByKey = new Map(baselineBuckets.map((b) => [b.key, b]));
+  const orderedKeys: string[] = [];
+  const seen = new Set<string>();
+
+  for (const bucket of primaryBuckets) {
+    if (!seen.has(bucket.key)) {
+      seen.add(bucket.key);
+      orderedKeys.push(bucket.key);
+    }
+  }
+  for (const bucket of baselineBuckets) {
+    if (!seen.has(bucket.key)) {
+      seen.add(bucket.key);
+      orderedKeys.push(bucket.key);
+    }
+  }
+
+  const shifts: WrapUpDimensionShift[] = orderedKeys.map((key) => {
+    const primary = primaryByKey.get(key);
+    const baseline = baselineByKey.get(key);
+    const primaryCount = primary?.count ?? 0;
+    const baselineCount = baseline?.count ?? 0;
+    const primaryPercentage = primary?.percentage ?? 0;
+    const baselinePercentage = baseline?.percentage ?? 0;
+    const primaryMeanRating = primary?.meanRating ?? null;
+    const baselineMeanRating = baseline?.meanRating ?? null;
+    return {
+      key,
+      label: primary?.label ?? baseline?.label ?? key,
+      primaryCount,
+      baselineCount,
+      countDelta: primaryCount - baselineCount,
+      primaryPercentage,
+      baselinePercentage,
+      percentageDelta: primaryPercentage - baselinePercentage,
+      primaryMeanRating,
+      baselineMeanRating,
+      ratingDelta:
+        primaryMeanRating !== null && baselineMeanRating !== null
+          ? primaryMeanRating - baselineMeanRating
+          : null,
+    };
+  });
+
+  if (!options?.preserveOrder) {
+    shifts.sort((left, right) => {
+      const absDiff = Math.abs(right.countDelta) - Math.abs(left.countDelta);
+      if (absDiff !== 0) return absDiff;
+      const totalDiff =
+        right.primaryCount +
+        right.baselineCount -
+        (left.primaryCount + left.baselineCount);
+      if (totalDiff !== 0) return totalDiff;
+      return left.label.localeCompare(right.label);
+    });
+  }
+
+  return shifts;
+}
+
+export function compareReadingYearWrapUps(
+  primary: ReadingYearWrapUp,
+  baseline: ReadingYearWrapUp,
+): ReadingYearWrapUpComparison {
+  const listeningMinutesDelta =
+    primary.totalListeningMinutes - baseline.totalListeningMinutes;
+  return {
+    primaryYear: primary.year,
+    baselineYear: baseline.year,
+    completionsDelta: primary.totalCompletions - baseline.totalCompletions,
+    uniqueBooksDelta:
+      primary.uniqueBooksFinished - baseline.uniqueBooksFinished,
+    totalPagesDelta: primary.totalPages - baseline.totalPages,
+    listeningMinutesDelta,
+    listeningHoursDelta: listeningMinutesDelta / 60,
+    meanRatingDelta:
+      primary.meanRating !== null && baseline.meanRating !== null
+        ? primary.meanRating - baseline.meanRating
+        : null,
+    formatShifts: buildDimensionShifts(primary.formatMix, baseline.formatMix, {
+      preserveOrder: true,
+    }),
+    moodShifts: buildDimensionShifts(primary.moods, baseline.moods),
+    paceShifts: buildDimensionShifts(primary.paces, baseline.paces, {
+      preserveOrder: true,
+    }),
   };
 }
 
@@ -753,11 +1031,36 @@ export function buildWrapUpMarkdownFilename(year: string): string {
   return `bookward-${safeYear}-reading-wrap-up.md`;
 }
 
+function formatSignedInteger(value: number): string {
+  if (value > 0) return `+${formatNumber(value)}`;
+  if (value < 0) return `-${formatNumber(Math.abs(value))}`;
+  return "0";
+}
+
+function formatSignedRatingDelta(value: number): string {
+  const fixed = Math.abs(value).toFixed(2);
+  if (value > 0) return `+${fixed}★`;
+  if (value < 0) return `-${fixed}★`;
+  return "0.00★";
+}
+
+function formatSignedHoursDelta(minutesDelta: number): string {
+  const absFormatted = formatListeningHours(Math.abs(minutesDelta));
+  if (minutesDelta > 0) return `+${absFormatted} hrs`;
+  if (minutesDelta < 0) return `-${absFormatted} hrs`;
+  return "0 hrs";
+}
+
 export function formatReadingYearWrapUpMarkdown(
   wrapUp: ReadingYearWrapUp,
+  comparison?: ReadingYearWrapUpComparison | null,
 ): string {
   const lines: string[] = [];
-  lines.push(`# ${wrapUp.year} Reading Wrap-Up`);
+  lines.push(
+    comparison
+      ? `# ${wrapUp.year} Reading Wrap-Up (vs ${comparison.baselineYear})`
+      : `# ${wrapUp.year} Reading Wrap-Up`,
+  );
   lines.push("");
 
   lines.push("## Overview");
@@ -825,8 +1128,14 @@ export function formatReadingYearWrapUpMarkdown(
   lines.push("");
   lines.push("### Format Mix");
   for (const bucket of wrapUp.formatMix) {
+    const ratingNote =
+      bucket.count > 0
+        ? bucket.meanRating !== null
+          ? ` · ${bucket.meanRating.toFixed(1)}★`
+          : " · Unrated"
+        : "";
     lines.push(
-      `- ${bucket.label}: ${formatNumber(bucket.count)} (${formatPercent(bucket.percentage)})`,
+      `- ${bucket.label}: ${formatNumber(bucket.count)} (${formatPercent(bucket.percentage)})${ratingNote}`,
     );
   }
   lines.push("");
@@ -838,6 +1147,41 @@ export function formatReadingYearWrapUpMarkdown(
     `- Not owned: ${formatNumber(wrapUp.ownership.notOwnedCount)} (${formatPercent(wrapUp.ownership.notOwnedPercentage)})`,
   );
   lines.push("");
+
+  const hasMoods = wrapUp.moods.length > 0;
+  const hasPaces = wrapUp.paces.some((bucket) => bucket.count > 0);
+  if (hasMoods || hasPaces) {
+    lines.push("## Moods & Pace");
+    lines.push("");
+    if (hasMoods) {
+      lines.push("### Moods");
+      for (const mood of wrapUp.moods) {
+        const ratingNote =
+          mood.meanRating !== null
+            ? ` · ${mood.meanRating.toFixed(1)}★`
+            : " · Unrated";
+        lines.push(
+          `- ${mood.label}: ${formatNumber(mood.count)} (${formatPercent(mood.percentage)})${ratingNote}`,
+        );
+      }
+      lines.push("");
+    }
+    if (hasPaces) {
+      lines.push("### Pace");
+      for (const pace of wrapUp.paces) {
+        const ratingNote =
+          pace.count > 0
+            ? pace.meanRating !== null
+              ? ` · ${pace.meanRating.toFixed(1)}★`
+              : " · Unrated"
+            : "";
+        lines.push(
+          `- ${pace.label}: ${formatNumber(pace.count)} (${formatPercent(pace.percentage)})${ratingNote}`,
+        );
+      }
+      lines.push("");
+    }
+  }
 
   lines.push("## Highlights");
   lines.push("");
@@ -889,8 +1233,12 @@ export function formatReadingYearWrapUpMarkdown(
   if (wrapUp.topGenres.length > 0) {
     lines.push("- **Top genres:**");
     for (const genre of wrapUp.topGenres) {
+      const ratingNote =
+        genre.meanRating !== null
+          ? ` · ${genre.meanRating.toFixed(1)}★`
+          : " · Unrated";
       lines.push(
-        `  - ${genre.name}: ${formatNumber(genre.count)} (${formatPercent(genre.percentage)})`,
+        `  - ${genre.name}: ${formatNumber(genre.count)} (${formatPercent(genre.percentage)})${ratingNote}`,
       );
     }
   }
@@ -905,6 +1253,46 @@ export function formatReadingYearWrapUpMarkdown(
     }
   }
   lines.push("");
+
+  if (wrapUp.spending.hasData) {
+    lines.push("## Spending & Acquisition");
+    lines.push("");
+    if (wrapUp.spending.totalsByCurrency.length > 0) {
+      const currencyParts = wrapUp.spending.totalsByCurrency.map(
+        (entry) =>
+          `${entry.formatted} (${formatNumber(entry.pricedCount)} ${entry.pricedCount === 1 ? "book" : "books"})`,
+      );
+      lines.push(
+        `- **Acquired in ${wrapUp.year}:** ${currencyParts.join(" · ")}`,
+      );
+    } else if (wrapUp.spending.freeCount > 0) {
+      lines.push(
+        `- **Acquired in ${wrapUp.year}:** ${formatNumber(wrapUp.spending.freeCount)} free / zero-cost ${wrapUp.spending.freeCount === 1 ? "book" : "books"}`,
+      );
+    }
+    if (
+      wrapUp.spending.totalsByCurrency.length > 0 &&
+      wrapUp.spending.freeCount > 0
+    ) {
+      lines.push(
+        `- **Free / zero-cost acquisitions:** ${formatNumber(wrapUp.spending.freeCount)} ${wrapUp.spending.freeCount === 1 ? "book" : "books"}`,
+      );
+    }
+    if (wrapUp.spending.unparsedCount > 0) {
+      lines.push(
+        `- *Note: ${formatNumber(wrapUp.spending.unparsedCount)} purchase ${wrapUp.spending.unparsedCount === 1 ? "price" : "prices"} could not be parsed as a numeric amount and ${wrapUp.spending.unparsedCount === 1 ? "was" : "were"} excluded from totals.*`,
+      );
+    }
+    if (wrapUp.spending.topSources.length > 0) {
+      lines.push("- **Top acquisition sources:**");
+      for (const source of wrapUp.spending.topSources) {
+        lines.push(
+          `  - ${source.name}: ${formatNumber(source.count)} (${formatPercent(source.percentage)})`,
+        );
+      }
+    }
+    lines.push("");
+  }
 
   if (wrapUp.dnf.totalCount > 0 || wrapUp.dnf.hasMoreUnloaded) {
     lines.push("## Did Not Finish (Library Decisions)");
@@ -921,6 +1309,65 @@ export function formatReadingYearWrapUpMarkdown(
       lines.push(
         "- *Note: Additional decisions have not been loaded yet; load more decisions to include all DNF entries.*",
       );
+    }
+    lines.push("");
+  }
+
+  if (comparison) {
+    lines.push(
+      `## Year Comparison (${comparison.primaryYear} vs ${comparison.baselineYear})`,
+    );
+    lines.push("");
+    lines.push(
+      `- **Completions:** ${formatSignedInteger(comparison.completionsDelta)} (${formatSignedInteger(comparison.uniqueBooksDelta)} unique books)`,
+    );
+    lines.push(
+      `- **Pages read:** ${formatSignedInteger(comparison.totalPagesDelta)} pages`,
+    );
+    if (
+      wrapUp.totalListeningMinutes > 0 ||
+      comparison.listeningMinutesDelta !== 0
+    ) {
+      lines.push(
+        `- **Listening time:** ${formatSignedHoursDelta(comparison.listeningMinutesDelta)}`,
+      );
+    }
+    lines.push(
+      `- **Average rating:** ${comparison.meanRatingDelta !== null ? formatSignedRatingDelta(comparison.meanRatingDelta) : "N/A"}`,
+    );
+
+    const activeFormatShifts = comparison.formatShifts.filter(
+      (shift) => shift.primaryCount > 0 || shift.baselineCount > 0,
+    );
+    if (activeFormatShifts.length > 0) {
+      lines.push("- **Format shifts:**");
+      for (const shift of activeFormatShifts) {
+        lines.push(
+          `  - ${shift.label}: ${formatNumber(shift.primaryCount)} vs ${formatNumber(shift.baselineCount)} (${formatSignedInteger(shift.countDelta)})`,
+        );
+      }
+    }
+
+    const activeMoodShifts = comparison.moodShifts.slice(0, 6);
+    if (activeMoodShifts.length > 0) {
+      lines.push("- **Mood shifts:**");
+      for (const shift of activeMoodShifts) {
+        lines.push(
+          `  - ${shift.label}: ${formatNumber(shift.primaryCount)} vs ${formatNumber(shift.baselineCount)} (${formatSignedInteger(shift.countDelta)})`,
+        );
+      }
+    }
+
+    const activePaceShifts = comparison.paceShifts.filter(
+      (shift) => shift.primaryCount > 0 || shift.baselineCount > 0,
+    );
+    if (activePaceShifts.length > 0) {
+      lines.push("- **Pace shifts:**");
+      for (const shift of activePaceShifts) {
+        lines.push(
+          `  - ${shift.label}: ${formatNumber(shift.primaryCount)} vs ${formatNumber(shift.baselineCount)} (${formatSignedInteger(shift.countDelta)})`,
+        );
+      }
     }
     lines.push("");
   }

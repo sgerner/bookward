@@ -693,11 +693,13 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
         "recommended_by",
         "moods",
         "pace",
+        "review_dimensions",
         "active_loan",
         "content_warnings",
         "page_count",
         "audio_minutes",
         "genres",
+        "cover_url",
         "series_label",
         "series_name",
         "series_volume",
@@ -1683,3 +1685,156 @@ def test_reading_history_returns_page_count_and_verified_genres(database):
 
     assert by_id[missing_meta_id]["page_count"] is None
     assert by_id[missing_meta_id]["genres"] == []
+
+
+def test_reading_history_returns_verified_cover_url_and_omits_unverified_or_invalid(
+    database,
+):
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM read_metadata")
+
+        verified_https_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,isbn,source,openlibrary_work_id) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    "The Left Hand of Darkness",
+                    "Ursula K. Le Guin",
+                    5,
+                    "2026-03-14",
+                    "9780441478125",
+                    "manual",
+                    "/works/OL59863W",
+                ),
+            ).lastrowid
+        )
+        invalid_scheme_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source,openlibrary_work_id) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    "Invalid Cover Scheme",
+                    "Test Author",
+                    4,
+                    "2026-03-15",
+                    "manual",
+                    "/works/OL11111W",
+                ),
+            ).lastrowid
+        )
+        empty_cover_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source,openlibrary_work_id) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    "Empty Cover",
+                    "Test Author",
+                    4,
+                    "2026-03-16",
+                    "manual",
+                    "/works/OL22222W",
+                ),
+            ).lastrowid
+        )
+        stale_hash_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source,openlibrary_work_id) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    "Stale Metadata Book",
+                    "Test Author",
+                    4,
+                    "2026-03-17",
+                    "manual",
+                    "/works/OL33333W",
+                ),
+            ).lastrowid
+        )
+        no_meta_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+                ("No Metadata Book", "Test Author", 4, "2026-03-18", "manual"),
+            ).lastrowid
+        )
+
+        for read_id, work_id, cover_url, stale in [
+            (
+                verified_https_id,
+                "/works/OL59863W",
+                "https://covers.openlibrary.org/b/id/12345-M.jpg",
+                False,
+            ),
+            (
+                invalid_scheme_id,
+                "/works/OL11111W",
+                "javascript:alert(1)",
+                False,
+            ),
+            (
+                empty_cover_id,
+                "/works/OL22222W",
+                "http://[bad",
+                False,
+            ),
+            (
+                stale_hash_id,
+                "/works/OL33333W",
+                "https://covers.openlibrary.org/b/id/99999-M.jpg",
+                True,
+            ),
+        ]:
+            row = dict(
+                con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+            )
+            con.execute(
+                "INSERT INTO read_metadata("
+                "read_id,verified_work_id,identity_provider,identity_provider_id,"
+                "identity_hash,description,genres,cover_url"
+                ") VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    read_id,
+                    work_id,
+                    "openlibrary",
+                    work_id,
+                    "stale-hash" if stale else read_metadata_identity_hash(row),
+                    "Description",
+                    "[]",
+                    cover_url,
+                ),
+            )
+
+    with TestClient(main.app) as client:
+        response = client.get("/api/reading-history", headers=authenticated_headers())
+        assert response.status_code == 200
+        by_id = {entry["id"]: entry for entry in response.json()}
+
+    assert (
+        by_id[verified_https_id]["cover_url"]
+        == "https://covers.openlibrary.org/b/id/12345-M.jpg"
+    )
+    assert by_id[invalid_scheme_id]["cover_url"] is None
+    assert by_id[empty_cover_id]["cover_url"] is None
+    assert by_id[stale_hash_id]["cover_url"] is None
+    assert by_id[no_meta_id]["cover_url"] is None
+
+
+def test_reading_history_handles_missing_read_metadata_table_for_cover_url(database):
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+                ("Legacy Read", "Legacy Author", 5, "2026-03-10", "manual"),
+            ).lastrowid
+        )
+        con.execute("DROP TABLE read_metadata")
+
+    with TestClient(main.app) as client:
+        response = client.get("/api/reading-history", headers=authenticated_headers())
+        assert response.status_code == 200
+        by_id = {entry["id"]: entry for entry in response.json()}
+
+    assert by_id[read_id]["cover_url"] is None
+    assert by_id[read_id]["genres"] == []
+

@@ -704,6 +704,169 @@ def validate_credentials(username: str, password: str) -> tuple[str, str]:
     return clean_username, _hash_password_sync(password)
 
 
+def _migrate_auth_schema_connection(con: sqlite3.Connection) -> None:
+    """Apply idempotent identity-registry schema, column, index, and row migrations."""
+    restore_row_factory = isinstance(con, sqlite3.Connection)
+    previous_row_factory = con.row_factory if restore_row_factory else None
+    if restore_row_factory:
+        con.row_factory = sqlite3.Row
+    try:
+        con.executescript(AUTH_SCHEMA)
+        account_columns = {row[1] for row in con.execute("PRAGMA table_info(accounts)")}
+        if "must_change_password" not in account_columns:
+            con.execute(
+                "ALTER TABLE accounts ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0"
+            )
+        if "has_local_username" not in account_columns:
+            con.execute(
+                "ALTER TABLE accounts ADD COLUMN has_local_username INTEGER NOT NULL DEFAULT 1 "
+                "CHECK(has_local_username IN (0,1))"
+            )
+        # Idempotent; runs every start so a crash between ALTER and backfill self-heals.
+        _backfill_has_local_username(con)
+        session_columns = {
+            row[1] for row in con.execute("PRAGMA table_info(auth_sessions)")
+        }
+        if "enrollment_verified_at" not in session_columns:
+            con.execute(
+                "ALTER TABLE auth_sessions ADD COLUMN enrollment_verified_at TEXT"
+            )
+        if "session_id" not in session_columns:
+            con.execute("ALTER TABLE auth_sessions ADD COLUMN session_id TEXT")
+        if "client_label" not in session_columns:
+            con.execute(
+                "ALTER TABLE auth_sessions ADD COLUMN client_label TEXT NOT NULL DEFAULT 'Web browser'"
+            )
+        if "auth_method" not in session_columns:
+            con.execute(
+                "ALTER TABLE auth_sessions ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'password'"
+            )
+            con.execute(
+                "UPDATE auth_sessions SET auth_method='oidc' "
+                "WHERE account_id IN (SELECT id FROM accounts WHERE password_hash IS NULL)"
+            )
+        if "ip_prefix" not in session_columns:
+            con.execute(
+                "ALTER TABLE auth_sessions ADD COLUMN ip_prefix TEXT NOT NULL DEFAULT ''"
+            )
+        # Idempotent; runs every start so a crash between ALTER and backfill self-heals.
+        _backfill_session_ids(con)
+        con.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_sessions_session_id "
+            "ON auth_sessions(session_id)"
+        )
+        attempt_columns = {
+            row[1] for row in con.execute("PRAGMA table_info(login_attempts)")
+        }
+        if "session_bucket" not in attempt_columns:
+            con.execute("ALTER TABLE login_attempts ADD COLUMN session_bucket TEXT")
+        con.execute(
+            "UPDATE login_attempts SET session_bucket=remote_address "
+            "WHERE session_bucket IS NULL AND remote_address>='session:' AND remote_address<'session;'"
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_login_attempts_session_lookup "
+            "ON login_attempts(normalized_username, session_bucket, attempted_at)"
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_login_attempts_attempted_at "
+            "ON login_attempts(attempted_at)"
+        )
+        token_columns = {row[1] for row in con.execute("PRAGMA table_info(api_tokens)")}
+        if "scope" not in token_columns:
+            con.execute(
+                "ALTER TABLE api_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'read_write' "
+                "CHECK(scope IN ('read','read_write'))"
+            )
+        if "expires_at" not in token_columns:
+            con.execute("ALTER TABLE api_tokens ADD COLUMN expires_at TEXT")
+        transaction_sql = con.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='auth_transactions'"
+        ).fetchone()
+        transaction_columns = {
+            row[1] for row in con.execute("PRAGMA table_info(auth_transactions)")
+        }
+        if transaction_sql and (
+            "'enroll'" not in (transaction_sql[0] or "")
+            or "session_hash" not in transaction_columns
+        ):
+            session_expr = (
+                "session_hash" if "session_hash" in transaction_columns else "NULL"
+            )
+            if con.in_transaction:
+                con.commit()
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                con.execute("DROP TABLE IF EXISTS auth_transactions_legacy")
+                con.execute(
+                    "ALTER TABLE auth_transactions RENAME TO auth_transactions_legacy"
+                )
+                con.execute(
+                    """
+                    CREATE TABLE auth_transactions (
+                        state_hash TEXT PRIMARY KEY,
+                        csrf_hash TEXT NOT NULL,
+                        nonce TEXT NOT NULL,
+                        code_verifier TEXT NOT NULL,
+                        purpose TEXT NOT NULL CHECK(purpose IN ('login','link','enroll')),
+                        account_id TEXT REFERENCES accounts(id) ON DELETE CASCADE,
+                        session_hash TEXT,
+                        expires_at TEXT NOT NULL,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+                con.execute(
+                    f"""
+                    INSERT INTO auth_transactions(
+                        state_hash, csrf_hash, nonce, code_verifier, purpose, account_id, session_hash, expires_at, created_at
+                    )
+                    SELECT state_hash, csrf_hash, nonce, code_verifier, purpose, account_id, {session_expr}, expires_at, created_at
+                    FROM auth_transactions_legacy
+                    WHERE purpose IN ('login', 'link', 'enroll')
+                      AND (account_id IS NULL OR account_id IN (SELECT id FROM accounts))
+                    """
+                )
+                con.execute("DROP TABLE auth_transactions_legacy")
+                con.commit()
+            except Exception:
+                con.rollback()
+                raise
+        if con.in_transaction:
+            con.commit()
+    finally:
+        if restore_row_factory:
+            con.row_factory = previous_row_factory
+
+
+def migrate_auth_schema(target: sqlite3.Connection | Path | str) -> None:
+    """Apply idempotent identity-registry schema migrations to an existing DB or connection.
+
+    Never creates a missing database file, inserts backup holds, seeds profiles,
+    or bootstraps accounts from environment variables.
+    """
+    if not isinstance(target, (str, os.PathLike)):
+        _migrate_auth_schema_connection(target)
+        return
+    path = Path(target)
+    if path.is_symlink():
+        raise PermissionError("Auth registry file cannot be a symlink")
+    if not path.is_file():
+        raise FileNotFoundError(f"Identity registry database not found: {path}")
+    busy_ms = max(1, int(AUTH_BUSY_TIMEOUT_MS))
+    connect_timeout = 30.0 if AUTH_BUSY_TIMEOUT_MS == 5000 else max(0.001, busy_ms / 1000)
+    with sqlite3.connect(
+        f"{path.resolve().as_uri()}?mode=rw",
+        uri=True,
+        timeout=connect_timeout,
+        factory=_AuthConnection,
+    ) as con:
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA foreign_keys=ON")
+        con.execute(f"PRAGMA busy_timeout={busy_ms}")
+        _migrate_auth_schema_connection(con)
+
+
 def initialize_auth(display_name: str | None = None) -> None:
     """Create the identity store and establish the existing-data profile."""
     with auth_connect() as con:
@@ -744,112 +907,7 @@ def initialize_auth(display_name: str | None = None) -> None:
             if con.in_transaction:
                 con.rollback()
             raise
-        con.executescript(AUTH_SCHEMA)
-        account_columns = {row[1] for row in con.execute("PRAGMA table_info(accounts)")}
-        if "must_change_password" not in account_columns:
-            con.execute("ALTER TABLE accounts ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0")
-        if "has_local_username" not in account_columns:
-            con.execute(
-                "ALTER TABLE accounts ADD COLUMN has_local_username INTEGER NOT NULL DEFAULT 1 "
-                "CHECK(has_local_username IN (0,1))"
-            )
-        # Idempotent; runs every start so a crash between ALTER and backfill self-heals.
-        _backfill_has_local_username(con)
-        session_columns = {row[1] for row in con.execute("PRAGMA table_info(auth_sessions)")}
-        if "enrollment_verified_at" not in session_columns:
-            con.execute("ALTER TABLE auth_sessions ADD COLUMN enrollment_verified_at TEXT")
-        if "session_id" not in session_columns:
-            con.execute("ALTER TABLE auth_sessions ADD COLUMN session_id TEXT")
-        if "client_label" not in session_columns:
-            con.execute(
-                "ALTER TABLE auth_sessions ADD COLUMN client_label TEXT NOT NULL DEFAULT 'Web browser'"
-            )
-        if "auth_method" not in session_columns:
-            con.execute(
-                "ALTER TABLE auth_sessions ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'password'"
-            )
-            con.execute(
-                "UPDATE auth_sessions SET auth_method='oidc' "
-                "WHERE account_id IN (SELECT id FROM accounts WHERE password_hash IS NULL)"
-            )
-        if "ip_prefix" not in session_columns:
-            con.execute(
-                "ALTER TABLE auth_sessions ADD COLUMN ip_prefix TEXT NOT NULL DEFAULT ''"
-            )
-        # Idempotent; runs every start so a crash between ALTER and backfill self-heals.
-        _backfill_session_ids(con)
-        con.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_sessions_session_id "
-            "ON auth_sessions(session_id)"
-        )
-        attempt_columns = {row[1] for row in con.execute("PRAGMA table_info(login_attempts)")}
-        if "session_bucket" not in attempt_columns:
-            con.execute("ALTER TABLE login_attempts ADD COLUMN session_bucket TEXT")
-        con.execute(
-            "UPDATE login_attempts SET session_bucket=remote_address "
-            "WHERE session_bucket IS NULL AND remote_address>='session:' AND remote_address<'session;'"
-        )
-        con.execute(
-            "CREATE INDEX IF NOT EXISTS idx_login_attempts_session_lookup "
-            "ON login_attempts(normalized_username, session_bucket, attempted_at)"
-        )
-        con.execute(
-            "CREATE INDEX IF NOT EXISTS idx_login_attempts_attempted_at "
-            "ON login_attempts(attempted_at)"
-        )
-        token_columns = {row[1] for row in con.execute("PRAGMA table_info(api_tokens)")}
-        if "scope" not in token_columns:
-            con.execute(
-                "ALTER TABLE api_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'read_write' "
-                "CHECK(scope IN ('read','read_write'))"
-            )
-        if "expires_at" not in token_columns:
-            con.execute("ALTER TABLE api_tokens ADD COLUMN expires_at TEXT")
-        transaction_sql = con.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='auth_transactions'"
-        ).fetchone()
-        transaction_columns = {row[1] for row in con.execute("PRAGMA table_info(auth_transactions)")}
-        if transaction_sql and (
-            "'enroll'" not in (transaction_sql[0] or "") or "session_hash" not in transaction_columns
-        ):
-            session_expr = "session_hash" if "session_hash" in transaction_columns else "NULL"
-            if con.in_transaction:
-                con.commit()
-            con.execute("BEGIN IMMEDIATE")
-            try:
-                con.execute("DROP TABLE IF EXISTS auth_transactions_legacy")
-                con.execute("ALTER TABLE auth_transactions RENAME TO auth_transactions_legacy")
-                con.execute(
-                    """
-                    CREATE TABLE auth_transactions (
-                        state_hash TEXT PRIMARY KEY,
-                        csrf_hash TEXT NOT NULL,
-                        nonce TEXT NOT NULL,
-                        code_verifier TEXT NOT NULL,
-                        purpose TEXT NOT NULL CHECK(purpose IN ('login','link','enroll')),
-                        account_id TEXT REFERENCES accounts(id) ON DELETE CASCADE,
-                        session_hash TEXT,
-                        expires_at TEXT NOT NULL,
-                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-                    )
-                    """
-                )
-                con.execute(
-                    f"""
-                    INSERT INTO auth_transactions(
-                        state_hash, csrf_hash, nonce, code_verifier, purpose, account_id, session_hash, expires_at, created_at
-                    )
-                    SELECT state_hash, csrf_hash, nonce, code_verifier, purpose, account_id, {session_expr}, expires_at, created_at
-                    FROM auth_transactions_legacy
-                    WHERE purpose IN ('login', 'link', 'enroll')
-                      AND (account_id IS NULL OR account_id IN (SELECT id FROM accounts))
-                    """
-                )
-                con.execute("DROP TABLE auth_transactions_legacy")
-                con.commit()
-            except Exception:
-                con.rollback()
-                raise
+        migrate_auth_schema(con)
         con.execute(
             "INSERT OR IGNORE INTO profiles(id,display_name) VALUES('legacy','My profile')"
         )

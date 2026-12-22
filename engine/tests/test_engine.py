@@ -5415,6 +5415,91 @@ def test_float32_overflow_from_finite_provider_values_is_not_persisted(database)
     ) is None
 
 
+def test_cached_vectors_persists_completed_batches_incrementally(database):
+    class FailOnThirdBatchEmbedder:
+        name, model = "incremental-persist", "fixture-v1"
+
+        def __init__(self):
+            self.fail_on_call = 3
+            self.batch_sizes = []
+
+        async def embed(self, texts):
+            self.batch_sizes.append(len(texts))
+            if len(self.batch_sizes) == self.fail_on_call:
+                raise RuntimeError("transient provider failure on batch 3")
+            return [[float(idx + 1), 0.5, 0.25] for idx, _ in enumerate(texts)]
+
+    items = [
+        {"id": 1000 + i, "title": f"Book {i}", "author": f"Author {i}"}
+        for i in range(130)
+    ]
+    embedder = FailOnThirdBatchEmbedder()
+
+    with pytest.raises(RuntimeError, match="transient provider failure on batch 3"):
+        asyncio.run(cached_vectors(embedder, "candidate", items, persist=True))
+
+    assert embedder.batch_sizes == [64, 64, 2]
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM embeddings "
+            "WHERE entity_type='candidate' AND backend='incremental-persist' AND model='fixture-v1'"
+        )["count"]
+        == 128
+    )
+
+    embedder.fail_on_call = None
+    embedder.batch_sizes.clear()
+    vectors = asyncio.run(cached_vectors(embedder, "candidate", items, persist=True))
+
+    assert embedder.batch_sizes == [2]
+    assert len(vectors) == 130
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM embeddings "
+            "WHERE entity_type='candidate' AND backend='incremental-persist' AND model='fixture-v1'"
+        )["count"]
+        == 130
+    )
+
+
+def test_cached_vectors_rejects_mid_run_dimension_change_before_persist(database):
+    class MidRunDimensionChangeEmbedder:
+        name, model = "mid-run-dim-change", "fixture-v1"
+
+        def __init__(self):
+            self.calls = 0
+
+        async def embed(self, texts):
+            self.calls += 1
+            width = 3 if self.calls == 1 else 2
+            return [[1.0] + [0.0] * (width - 1) for _ in texts]
+
+    items = [
+        {"id": 2000 + i, "title": f"Width Book {i}", "author": f"Author {i}"}
+        for i in range(70)
+    ]
+    embedder = MidRunDimensionChangeEmbedder()
+
+    with pytest.raises(ValueError, match="differ from valid cached vectors"):
+        asyncio.run(cached_vectors(embedder, "candidate", items, persist=True))
+
+    assert embedder.calls == 2
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM embeddings "
+            "WHERE entity_type='candidate' AND backend='mid-run-dim-change' AND model='fixture-v1'"
+        )["count"]
+        == 64
+    )
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM embeddings "
+            "WHERE entity_type='candidate' AND backend='mid-run-dim-change' AND entity_id>=2064"
+        )["count"]
+        == 0
+    )
+
+
 def test_score_all_recovers_from_corrupt_matching_hash_cache(database):
     import numpy as np
 
@@ -5578,6 +5663,77 @@ def test_forced_nonpersistent_rebuild_rejects_cross_kind_dimension_change(databa
     assert row(
         "SELECT COUNT(*) count FROM embeddings WHERE backend='forced-cross-kind'"
     )["count"] == 1
+
+
+def test_rebuild_all_embeddings_keeps_persist_false_and_preserves_cache_on_batch_failure(
+    database, monkeypatch
+):
+    import numpy as np
+    from afterword_engine import scoring as scoring_module
+
+    class FailOnSecondBatchEmbedder:
+        name, model = "rebuild-atomic-check", "fixture-v1"
+
+        def __init__(self):
+            self.calls = 0
+
+        async def embed(self, texts):
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError("provider failure on batch 2")
+            return [[1.0, 0.0, 0.0] for _ in texts]
+
+    with transaction() as con:
+        for i in range(70):
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+                (f"Rebuild Batch Read {i}", f"Author {i}", 5, "2026-01-01", "test"),
+            )
+        con.execute(
+            "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) VALUES(?,?,?,?,?,?,?)",
+            (
+                "read",
+                9998,
+                "rebuild-atomic-check",
+                "fixture-v1",
+                np.asarray([0.25, 0.75], dtype=np.float32).tobytes(),
+                2,
+                "existing-cache-entry",
+            ),
+        )
+
+    embedder = FailOnSecondBatchEmbedder()
+    monkeypatch.setattr(
+        "afterword_engine.scoring.get_embedder",
+        lambda *_args, **_kwargs: embedder,
+    )
+    persist_flags = []
+    real_cached_vectors = scoring_module.cached_vectors
+
+    async def spy_cached_vectors(*args, **kwargs):
+        persist_flags.append(kwargs.get("persist", True))
+        return await real_cached_vectors(*args, **kwargs)
+
+    monkeypatch.setattr(scoring_module, "cached_vectors", spy_cached_vectors)
+
+    with pytest.raises(RuntimeError, match="provider failure on batch 2"):
+        asyncio.run(rebuild_all_embeddings("rebuild-atomic-check", "fixture-v1"))
+
+    assert persist_flags == [False]
+    assert embedder.calls == 2
+    retained = row(
+        "SELECT vector,dimensions,content_hash FROM embeddings "
+        "WHERE backend='rebuild-atomic-check' AND entity_id=9998"
+    )
+    assert retained["vector"] == np.asarray([0.25, 0.75], dtype=np.float32).tobytes()
+    assert retained["dimensions"] == 2
+    assert retained["content_hash"] == "existing-cache-entry"
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM embeddings WHERE backend='rebuild-atomic-check'"
+        )["count"]
+        == 1
+    )
 
 
 def test_reading_history_score_path_rejects_cross_kind_dimension_change(database, monkeypatch):

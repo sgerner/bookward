@@ -12,6 +12,7 @@ const ALLOWED_OVERRIDE_KEYS = new Set([
   "author",
   "rating",
   "review",
+  "review_dimensions",
   "page_count",
   "isbn",
   "book_format",

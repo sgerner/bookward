@@ -22,6 +22,7 @@
     CircleQuestionMark,
     CircleUserRound,
     Clock,
+    Columns2,
     Compass,
     Download,
     EllipsisVertical,
@@ -60,6 +61,14 @@
   import CustomListPicker from "#lib/components/reader/CustomListPicker.svelte";
   import CustomListsPanel from "#lib/components/reader/CustomListsPanel.svelte";
   import SavedViewsBar from "#lib/components/reader/SavedViewsBar.svelte";
+  import ShortlistInsightsCard from "#lib/components/reader/ShortlistInsightsCard.svelte";
+  import {
+    computeShortlistInsights,
+    formatShortlistAgeBucketLabel,
+    matchesShortlistAgeBucket,
+    type ShortlistAgeBucketFilter,
+    type ShortlistAgeBucketKey,
+  } from "#lib/shortlist-insights.js";
   import {
     normalizeCustomLists,
     type CustomListSummary,
@@ -315,6 +324,7 @@
     readSeriesMode,
     readUrlViewState,
     reconcilePagedBooks,
+    reconcileUnknownBookDeltas,
     resolveNeededHydrationTarget,
     retainActiveUndoDetachedBooks,
     runPagedRecommendationsRequest,
@@ -367,7 +377,14 @@
     RemoveReadBookItem,
   } from "#lib/components/reader/types.js";
   import type AuthorBacklistModalType from "#lib/components/reader/AuthorBacklistModal.svelte";
+  import type BookCompareModalType from "#lib/components/reader/BookCompareModal.svelte";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
+  import {
+    MAX_COMPARE_BOOKS,
+    MIN_COMPARE_BOOKS,
+    canCompareBookCount,
+    resolveComparedBooks,
+  } from "#lib/book-compare.js";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
   import AssignToPromptControl from "#lib/components/reader/AssignToPromptControl.svelte";
@@ -587,6 +604,7 @@
   >(null);
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
   let AuthorBacklistModalComponent = $state<typeof AuthorBacklistModalType | null>(null);
+  let BookCompareModalComponent = $state<typeof BookCompareModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
   let authorModalTarget = $state<{ author: string; key?: string | null } | null>(null);
@@ -598,6 +616,7 @@
     null;
   let markReadModalPromise: Promise<typeof MarkReadModalType> | null = null;
   let authorBacklistModalPromise: Promise<typeof AuthorBacklistModalType> | null = null;
+  let bookCompareModalPromise: Promise<typeof BookCompareModalType> | null = null;
   let librarrModalPromise: Promise<typeof LibrarrModalType> | null = null;
 
   function loadSourcesView() {
@@ -703,6 +722,24 @@
         throw error;
       });
     return authorBacklistModalPromise;
+  }
+
+  function loadBookCompareModal() {
+    if (BookCompareModalComponent) {
+      return Promise.resolve(BookCompareModalComponent);
+    }
+    bookCompareModalPromise ??= import(
+      "#lib/components/reader/BookCompareModal.svelte"
+    )
+      .then((mod) => {
+        BookCompareModalComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        bookCompareModalPromise = null;
+        throw error;
+      });
+    return bookCompareModalPromise;
   }
 
   function openAuthorBacklistModal(
@@ -926,6 +963,9 @@
   let similarToCandidate = $state<number | null>(
     untrack(() => initialUrlState.similarToCandidate),
   );
+  let similarToList = $state<number | null>(
+    untrack(() => initialUrlState.similarToList),
+  );
   let savedGenre = $state(
     untrack(() =>
       initialUrlState.view === "saved" ? (initialUrlState.genre ?? "") : "",
@@ -978,6 +1018,7 @@
   let savedShelfLocationFilter = $state("");
   let savedAcquisitionSourceFilter = $state("");
   let savedRecommendedByFilter = $state("");
+  let savedAgeBucket = $state<ShortlistAgeBucketFilter>("");
   let savedLength = $state<BookLengthBucket>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -1073,12 +1114,15 @@
   const initialDiscoverSourceId = initialUrlState.discoverSourceId;
   const initialSimilarToRead = initialUrlState.similarToRead;
   const initialSimilarToCandidate = initialUrlState.similarToCandidate;
+  const initialSimilarToList = initialUrlState.similarToList;
   const initialSimilarFilterKey =
     initialSimilarToRead !== null
       ? `read:${initialSimilarToRead}`
       : initialSimilarToCandidate !== null
         ? `candidate:${initialSimilarToCandidate}`
-        : "";
+        : initialSimilarToList !== null
+          ? `list:${initialSimilarToList}`
+          : "";
   const initialDiscoverExcludeGenres =
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? (initialUrlState.excludeGenres ?? [])
@@ -1152,6 +1196,7 @@
     source_id?: number | null;
     similar_to_read?: number | null;
     similar_to_candidate?: number | null;
+    similar_to_list?: number | null;
     exclude_genres?: readonly string[] | null;
     published_after?: number | null;
     published_before?: number | null;
@@ -1175,6 +1220,7 @@
       sourceId: slice.source_id ?? null,
       similarToRead: slice.similar_to_read ?? null,
       similarToCandidate: slice.similar_to_candidate ?? null,
+      similarToList: slice.similar_to_list ?? null,
       excludeGenres: slice.exclude_genres ?? [],
       yearKey: `${slice.published_after ?? ""}:${slice.published_before ?? ""}`,
       lengthKey: normalizeBookLength(slice.length ?? ""),
@@ -1193,6 +1239,7 @@
         sourceId: initialDiscoverSourceId,
         similarToRead: initialSimilarToRead,
         similarToCandidate: initialSimilarToCandidate,
+        similarToList: initialSimilarToList,
         excludeGenres: initialDiscoverExcludeGenres,
         yearKey: initialDiscoverYearKey,
         lengthKey: initialDiscoverLength,
@@ -1212,6 +1259,7 @@
         data.discover_source_notice !== null ? null : initialDiscoverSourceId,
       similarToRead: initialSimilarToRead,
       similarToCandidate: initialSimilarToCandidate,
+      similarToList: initialSimilarToList,
       excludeGenres: initialDiscoverExcludeGenres,
       yearKey: initialDiscoverYearKey,
       lengthKey: initialDiscoverLength,
@@ -1620,9 +1668,13 @@
   let shortlistSelectToggleButtonEl = $state<HTMLButtonElement | null>(null);
   let shortlistBulkBarEl = $state<HTMLElement | null>(null);
   let shortlistBulkSelectAllButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkCompareButtonEl = $state<HTMLButtonElement | null>(null);
   let shortlistBulkClearButtonEl = $state<HTMLButtonElement | null>(null);
   let shortlistBulkDoneButtonEl = $state<HTMLButtonElement | null>(null);
   let shortlistBulkUndoCounter = 0;
+  let comparedBookIds = $state<number[]>([]);
+  let compareModalOpen = $state(false);
+  let compareModalOpener = $state<Element | null>(null);
   let apiTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
   let revealedApiToken = $state<string | null>(null);
   let feedTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
@@ -1830,7 +1882,11 @@
       if (discoverSearchMode === nextMode) return;
       discoverSearchMode = nextMode;
       if (nextMode === "semantic") {
-        if (similarToRead !== null || similarToCandidate !== null) {
+        if (
+          similarToRead !== null ||
+          similarToCandidate !== null ||
+          similarToList !== null
+        ) {
           discoverSimilarAnchor = null;
           urlNavigation.selectDiscoverSimilar(null);
         }
@@ -2128,6 +2184,7 @@
       discoverSourceId: targetView === "discover" ? nextDiscoverSourceId : null,
       similarToRead: targetView === "discover" ? similarToRead : null,
       similarToCandidate: targetView === "discover" ? similarToCandidate : null,
+      similarToList: targetView === "discover" ? similarToList : null,
       searchQuery: nextSearchQuery,
       searchMode: nextSearchMode,
       genre: nextGenre,
@@ -2340,6 +2397,26 @@
       : normalizeMoods([...savedMoods, mood]);
     savedMoods = nextMoods;
     syncViewFilterUrl("saved", { moods: nextMoods });
+  }
+  function toggleSavedBookFormat(format: BookFormat) {
+    setSavedBookFormat(savedBookFormat === format ? "" : format);
+  }
+  function toggleSavedLength(length: Exclude<BookLengthBucket, "">) {
+    setLengthForView("saved", savedLength === length ? "" : length);
+  }
+  function toggleSavedGenre(genreName: string) {
+    const targetNorm = genreName.trim().toLowerCase();
+    if (savedGenre.trim().toLowerCase() === targetNorm) {
+      setGenreForView("saved", "");
+      return;
+    }
+    const canonical =
+      savedGenres.find((entry) => entry.toLowerCase() === targetNorm) ??
+      genreName;
+    setGenreForView("saved", canonical);
+  }
+  function toggleSavedAgeBucket(bucket: ShortlistAgeBucketKey) {
+    savedAgeBucket = savedAgeBucket === bucket ? "" : bucket;
   }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
@@ -2843,6 +2920,9 @@
     shortlistBulkRemoveTag = "";
     shortlistBulkPending = false;
     shortlistBulkError = "";
+    compareModalOpen = false;
+    comparedBookIds = [];
+    compareModalOpener = null;
   }
   function clearBookTagError(bookId: number) {
     if (!(bookId in bookTagErrors)) return;
@@ -3833,7 +3913,9 @@
       ? `read:${similarToRead}`
       : similarToCandidate !== null
         ? `candidate:${similarToCandidate}`
-        : "",
+        : similarToList !== null
+          ? `list:${similarToList}`
+          : "",
   );
   const hasActiveDiscoverSimilar = $derived(
     !digestVisible && activeDiscoverSimilarKey !== "",
@@ -4141,6 +4223,7 @@
       savedBooks.map((book) => book.recommended_by),
     ),
   );
+  const shortlistInsights = $derived(computeShortlistInsights(savedBooks));
   const shortlistBooks = $derived.by(() => {
     if (activeSavedSemanticKey !== "") {
       if (savedSemanticLoadedKey !== activeSavedSemanticKey) {
@@ -4169,7 +4252,8 @@
         )
         .filter((book) =>
           matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
-          matchesMoodsAndPaceFilter(book, savedMoods, savedPace),
+          matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
+          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return reconciled;
@@ -4202,7 +4286,8 @@
             savedAcquisitionSourceFilter,
           ) &&
           matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
-          matchesMoodsAndPaceFilter(book, savedMoods, savedPace),
+          matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
+          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket),
       ),
       shortlistSort,
     );
@@ -4682,6 +4767,7 @@
     book: PageBook,
     targetPosition: number,
     controlKind: "input" | "top" | "up" | "down",
+    options: { restoreCardFocus?: boolean } = {},
   ) {
     if (pendingShortlistPosition) return;
     const totalCount = allShortlistCustomOrder.length;
@@ -4746,7 +4832,7 @@
       shortlistPositionAnnouncementSeq += 1;
       pendingShortlistPosition = false;
       await tick();
-      if (!isStale()) {
+      if (!isStale() && options.restoreCardFocus !== false) {
         focusShortlistReorderControl(book.id, controlKind);
       }
     } catch (error) {
@@ -5207,6 +5293,7 @@
     }
     similarToRead = null;
     similarToCandidate = null;
+    similarToList = null;
     discoverSimilarAnchor = null;
     discoverSearch = f.q;
     discoverSearchMode = nextSearchMode;
@@ -5299,6 +5386,7 @@
     discoverSourceId = null;
     similarToRead = null;
     similarToCandidate = null;
+    similarToList = null;
     discoverSimilarAnchor = null;
     filteredDiscoverPending = false;
     filteredDiscoverBooks = [];
@@ -5354,6 +5442,7 @@
       savedShelfLocationFilter = "";
       savedAcquisitionSourceFilter = "";
       savedRecommendedByFilter = "";
+      savedAgeBucket = "";
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -5417,7 +5506,11 @@
     if (discoverSourceId !== null) {
       selectDiscoverSource(null);
     }
-    if (similarToRead !== null || similarToCandidate !== null) {
+    if (
+      similarToRead !== null ||
+      similarToCandidate !== null ||
+      similarToList !== null
+    ) {
       selectDiscoverSimilar(null);
     }
     if (
@@ -5762,6 +5855,7 @@
       discoverSourceId,
       similarToRead,
       similarToCandidate,
+      similarToList,
       searchQuery: activeView === "saved" ? savedSearch : discoverSearch,
       genre: activeView === "saved" ? savedGenre : discoverGenre,
       discoverSort: activeView === "discover" ? discoverSort : "score",
@@ -6156,6 +6250,7 @@
         discoverSourceId,
         similarToRead,
         similarToCandidate,
+        similarToList,
         discoverSearch,
         savedSearch,
         searchQuery: activeView === "saved" ? savedSearch : discoverSearch,
@@ -6225,6 +6320,9 @@
       }
       if (patch.similarToCandidate !== undefined) {
         similarToCandidate = patch.similarToCandidate;
+      }
+      if (patch.similarToList !== undefined) {
+        similarToList = patch.similarToList;
       }
       if (patch.discoverSearch !== undefined) {
         discoverSearch = patch.discoverSearch;
@@ -6334,9 +6432,11 @@
       }
       if (
         (patch.similarToRead !== undefined ||
-          patch.similarToCandidate !== undefined) &&
+          patch.similarToCandidate !== undefined ||
+          patch.similarToList !== undefined) &&
         similarToRead === null &&
-        similarToCandidate === null
+        similarToCandidate === null &&
+        similarToList === null
       ) {
         discoverSimilarAnchor = null;
       }
@@ -6423,6 +6523,7 @@
       discoverSourceId,
       similarToRead,
       similarToCandidate,
+      similarToList,
     }));
     urlNavigation.syncFromUrl(url);
     const navigationChanged = untrack(
@@ -6432,7 +6533,8 @@
         previousState.digestMode !== digestMode ||
         previousState.discoverSourceId !== discoverSourceId ||
         previousState.similarToRead !== similarToRead ||
-        previousState.similarToCandidate !== similarToCandidate,
+        previousState.similarToCandidate !== similarToCandidate ||
+        previousState.similarToList !== similarToList,
     );
     if (hadConnectedFocus && navigationChanged && typeof window !== "undefined") {
       void tick().then(() => {
@@ -6469,7 +6571,7 @@
   function selectDiscoverSimilar(
     next:
       | {
-          entityType: "read" | "candidate";
+          entityType: "read" | "candidate" | "list";
           entityId: number;
           title?: string;
           author?: string;
@@ -8167,6 +8269,9 @@
         const unknownBookIds = applyActionDelta(responseData?.delta, undefined, {
           sliceRunIds,
         });
+        if (responseData?.delta?.books?.length) {
+          void hydrateReadingChallengesIfNeeded({ force: true });
+        }
         if (unknownBookIds.length > 0 && responseData?.delta?.books?.length) {
           const unknownIdSet = new Set(unknownBookIds);
           const unknownDeltas = responseData.delta.books.filter((entry) =>
@@ -8621,6 +8726,8 @@
     optimistic?: OptimisticFactory,
     options?: {
       fallbackSnapshots?: ReadonlyMap<number, PageBook>;
+      previousBookStatuses?: ReadonlyMap<number, string>;
+      onError?: (message: string) => void;
     },
   ): SubmitFunction {
     let capturedEpoch = discoverSession.getEpoch();
@@ -8632,6 +8739,7 @@
       setPending: withPending,
       startOptimistic: optimistic,
       announceError: announceActionError,
+      onError: options?.onError,
       getView: () => activeView,
       flushTelemetry: () => telemetry.flush(),
       onBeforeReload: () => {
@@ -8791,7 +8899,31 @@
           },
         );
         if (!reloadedWorkspace) {
-          applyActionDelta(responseData?.delta, options?.fallbackSnapshots);
+          const unknownBookIds = applyActionDelta(
+            responseData?.delta,
+            options?.fallbackSnapshots,
+          );
+          if (unknownBookIds.length > 0 && responseData?.delta?.books?.length) {
+            const reconciled = reconcileUnknownBookDeltas({
+              unknownBookIds,
+              updates: responseData.delta.books,
+              previousStatuses: options?.previousBookStatuses,
+              hydratedSlices,
+              workspaceShortlistCount,
+              shortlistTotalCount,
+              reconcileShortlistAdditions: false,
+            });
+            if (reconciled.changed) {
+              hydratedSlices = reconciled.hydratedSlices;
+              workspaceShortlistCount = reconciled.workspaceShortlistCount;
+              if (reconciled.shouldResetBaselineShortlistIds) {
+                baselineShortlistIds = collectCommittedShortlistIds();
+              }
+            }
+          }
+          if (responseData?.delta?.books?.length) {
+            void hydrateReadingChallengesIfNeeded({ force: true });
+          }
           clearResolvedUnreadableSecrets(actionKey, formData, responseData);
           if (
             !trackedUuidJob &&
@@ -10130,6 +10262,7 @@
       authorFamiliarity: discoverAuthorFamiliarity,
       similarToRead,
       similarToCandidate,
+      similarToList,
       publishedAfter: discoverPublishedAfter,
       publishedBefore: discoverPublishedBefore,
       releaseStatus: discoverReleaseStatus,
@@ -10247,6 +10380,7 @@
     selectedSourceId: number | null = null,
     selectedSimilarToRead: number | null = null,
     selectedSimilarToCandidate: number | null = null,
+    selectedSimilarToList: number | null = null,
     selectedExcludeGenres: readonly string[] = [],
     selectedPublishedAfter: number | null = null,
     selectedPublishedBefore: number | null = null,
@@ -10264,6 +10398,7 @@
       selectedSourceId,
       selectedSimilarToRead,
       selectedSimilarToCandidate,
+      selectedSimilarToList,
       selectedExcludeGenres,
       selectedPublishedAfter,
       selectedPublishedBefore,
@@ -10844,6 +10979,12 @@
   }
 
   const selectedShortlistCount = $derived(selectedShortlistIds.size);
+  const canCompareSelectedShortlist = $derived(
+    canCompareBookCount(selectedShortlistCount),
+  );
+  const comparedBooks = $derived(
+    resolveComparedBooks(shortlistBooks, comparedBookIds),
+  );
   const selectedShortlistTags = $derived.by(() => {
     if (!selectedShortlistIds.size) return [] as string[];
     const selectedBooks = shortlistBooks.filter((book) =>
@@ -10853,13 +10994,98 @@
   });
 
   $effect(() => {
-    if (activeView !== "saved" && (shortlistSelectMode || selectedShortlistIds.size > 0)) {
+    if (activeView !== "saved" && (shortlistSelectMode || selectedShortlistIds.size > 0 || compareModalOpen)) {
       shortlistSelectMode = false;
       selectedShortlistIds = new Set();
       shortlistBulkTagInput = "";
       shortlistBulkRemoveTag = "";
       shortlistBulkError = "";
+      compareModalOpen = false;
+      comparedBookIds = [];
+      compareModalOpener = null;
     }
+  });
+
+  function resolveShortlistCompareFallback(): HTMLElement | null {
+    if (
+      shortlistBulkCompareButtonEl !== null &&
+      !shortlistBulkCompareButtonEl.disabled
+    ) {
+      return shortlistBulkCompareButtonEl;
+    }
+    if (
+      shortlistBooks.length > 0 &&
+      shortlistBulkSelectAllButtonEl !== null &&
+      !shortlistBulkSelectAllButtonEl.disabled
+    ) {
+      return shortlistBulkSelectAllButtonEl;
+    }
+    return shortlistBulkDoneButtonEl ?? shortlistSelectToggleButtonEl;
+  }
+
+  function openBookCompareModal() {
+    const resolved = resolveComparedBooks(shortlistBooks, selectedShortlistIds);
+    if (resolved.length < MIN_COMPARE_BOOKS) {
+      shortlistBulkError = `Select between ${MIN_COMPARE_BOOKS} and ${MAX_COMPARE_BOOKS} books to compare.`;
+      return;
+    }
+    shortlistBulkError = "";
+    comparedBookIds = resolved.map((book) => book.id);
+    compareModalOpener =
+      shortlistBulkCompareButtonEl ??
+      (typeof document !== "undefined" ? document.activeElement : null);
+    compareModalOpen = true;
+    if (!BookCompareModalComponent) {
+      void loadBookCompareModal().catch(() => {
+        compareModalOpen = false;
+        comparedBookIds = [];
+        shortlistBulkError = "Book comparison dialog could not be loaded.";
+        announceActionError(shortlistBulkError);
+      });
+    }
+  }
+
+  function closeBookCompareModal() {
+    compareModalOpen = false;
+    comparedBookIds = [];
+    compareModalOpener = null;
+  }
+
+  function removeBookFromCompare(bookId: number) {
+    const remaining = comparedBookIds.filter((id) => id !== bookId);
+    if (remaining.length < MIN_COMPARE_BOOKS) {
+      closeBookCompareModal();
+      void tick().then(() => {
+        resolveShortlistCompareFallback()?.focus({ preventScroll: true });
+      });
+      return;
+    }
+    comparedBookIds = remaining;
+  }
+
+  function handleCompareMoveToTop(book: { id: number }) {
+    const target = comparedBooks.find((candidate) => candidate.id === book.id);
+    if (!target) return;
+    void updateShortlistPosition(target, 1, "top", { restoreCardFocus: false });
+  }
+
+  async function handleCompareMarkRead(book: { id: number }) {
+    const target = comparedBooks.find((candidate) => candidate.id === book.id);
+    if (!target) return;
+    closeBookCompareModal();
+    await tick();
+    openMarkRead(target);
+  }
+
+  $effect(() => {
+    if (!compareModalOpen) return;
+    if (comparedBooks.length >= MIN_COMPARE_BOOKS) return;
+    compareModalOpen = false;
+    comparedBookIds = [];
+    compareModalOpener = null;
+    void tick().then(() => {
+      resolveShortlistCompareFallback()?.focus({ preventScroll: true });
+    });
   });
 
   function focusShortlistBulkToolbarFallback() {
@@ -10938,6 +11164,9 @@
     shortlistBulkTagInput = "";
     shortlistBulkRemoveTag = "";
     shortlistBulkError = "";
+    compareModalOpen = false;
+    comparedBookIds = [];
+    compareModalOpener = null;
     if (hadFocusInside) {
       void tick().then(() => {
         shortlistSelectToggleButtonEl?.focus({ preventScroll: true });
@@ -12501,6 +12730,7 @@
     const selectedSourceId = effectiveDiscoverSourceId;
     const selectedSimilarToRead = similarToRead;
     const selectedSimilarToCandidate = similarToCandidate;
+    const selectedSimilarToList = similarToList;
     const selectedSimilarKey = activeDiscoverSimilarKey;
     if (!filtered) {
       const wasCommitted = untrack(() => filteredDiscoverCommitted);
@@ -12638,6 +12868,7 @@
         selectedSourceId,
         selectedSimilarToRead,
         selectedSimilarToCandidate,
+        selectedSimilarToList,
         selectedExcludeGenres,
         selectedPublishedAfter,
         selectedPublishedBefore,
@@ -12659,6 +12890,7 @@
         selectedSourceId,
         selectedSimilarToRead,
         selectedSimilarToCandidate,
+        selectedSimilarToList,
         selectedExcludeGenres,
         selectedPublishedAfter,
         selectedPublishedBefore,
@@ -12849,6 +13081,7 @@
           discoverSourceId: null,
           similarToRead,
           similarToCandidate,
+          similarToList,
           searchQuery: discoverSearch,
           genre: discoverGenre,
           excludeGenres: discoverExcludedGenres,
@@ -13170,7 +13403,8 @@
             savedPace !== "" ||
             savedShelfLocationFilter.trim() ||
             savedAcquisitionSourceFilter.trim() ||
-            savedRecommendedByFilter.trim())) ||
+            savedRecommendedByFilter.trim() ||
+            savedAgeBucket !== "")) ||
         (view === "decisions" &&
           decisionFilter === "dnf" &&
           dnfRevisitLaterOnly) ||
@@ -13457,6 +13691,7 @@
           inert={Boolean(
             (markReadBook && MarkReadModalComponent) ||
               (authorModalTarget && AuthorBacklistModalComponent) ||
+              (compareModalOpen && BookCompareModalComponent) ||
               (librarrSearchOpen && LibrarrModalComponent) ||
               (removeReadItem && RemoveReadModalComponent),
           )}
@@ -14420,6 +14655,43 @@
             >Clear tag</button>
           </div>
         {/if}
+        {#if view === "saved" && savedAgeBucket}
+          <div
+            data-shortlist-active-age-bar
+            class="mb-4 flex flex-wrap items-center gap-3 px-1 text-sm text-surface-700-300 sm:px-0"
+          >
+            <p>
+              Showing {shortlistBooks.length} {shortlistBooks.length === 1 ? "book" : "books"} saved <span class="font-semibold text-surface-950-50">{formatShortlistAgeBucketLabel(savedAgeBucket)}</span>
+            </p>
+            <button
+              type="button"
+              data-clear-shortlist-age
+              class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-600-400 hover:underline"
+              onclick={() => (savedAgeBucket = "")}
+            >Clear age filter</button>
+          </div>
+        {/if}
+        {#if view === "saved" && savedBooks.length > 0}
+          <ShortlistInsightsCard
+            summary={shortlistInsights}
+            {savedOwnedOnly}
+            {savedBookFormat}
+            {savedLength}
+            {savedGenre}
+            {savedMoods}
+            {savedPace}
+            {savedAgeBucket}
+            hasActiveFilters={viewHasFilter}
+            onToggleOwnedOnly={() => setSavedOwnedOnly(!savedOwnedOnly)}
+            onToggleFormat={toggleSavedBookFormat}
+            onToggleLength={toggleSavedLength}
+            onToggleGenre={toggleSavedGenre}
+            onTogglePace={toggleSavedPace}
+            onToggleMood={toggleSavedMood}
+            onToggleAgeBucket={toggleSavedAgeBucket}
+            onClearFilters={() => clearFiltersForView("saved")}
+          />
+        {/if}
         {#if view === "saved"}
           <datalist id="shortlist-tag-suggestions">
             {#each candidateTagSuggestions as suggestion (suggestion)}
@@ -14434,6 +14706,12 @@
               {profileHeaders}
               onSelectList={(id) => (selectedCustomListId = id)}
               onListsChanged={() => loadCustomLists(true)}
+              onFindSimilarList={(list) =>
+                selectDiscoverSimilar({
+                  entityType: "list",
+                  entityId: list.id,
+                  title: list.name,
+                })}
               onClose={() => (customListsPanelOpen = false)}
             />
           {/if}
@@ -14597,12 +14875,27 @@
         {#if view === "discover" && !digestVisible && hasActiveDiscoverSimilar}
           {@const similarTitle = discoverSimilarAnchor?.title?.trim() || ""}
           {@const similarAuthor = discoverSimilarAnchor?.author?.trim() || ""}
+          {@const isListAnchor = discoverSimilarAnchor?.entity_type === "list"}
+          {@const listSeedCount =
+            isListAnchor && typeof discoverSimilarAnchor?.seed_count === "number"
+              ? discoverSimilarAnchor.seed_count
+              : null}
+          {@const listTotalSeedCount =
+            isListAnchor && typeof discoverSimilarAnchor?.total_seed_count === "number"
+              ? discoverSimilarAnchor.total_seed_count
+              : null}
           <div
             data-active-similar-strip
             class="mb-6 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-sm text-surface-700-300 sm:px-0"
           >
             <span>
-              {#if similarTitle}
+              {#if isListAnchor}
+                {#if similarTitle}
+                  Showing books similar to list <strong class="font-medium text-surface-950-50">{similarTitle}</strong>{#if listSeedCount !== null && listTotalSeedCount !== null && listSeedCount > 0}{#if listSeedCount < listTotalSeedCount}{" "}({listSeedCount} of {listTotalSeedCount} books matched){:else}{" "}({listSeedCount} {listSeedCount === 1 ? "book" : "books"}){/if}{/if}
+                {:else}
+                  Showing books similar to this personal list
+                {/if}
+              {:else if similarTitle}
                 Showing books similar to <strong class="font-medium text-surface-950-50">{similarTitle}</strong>{#if similarAuthor}{" "}by {similarAuthor}{/if}
               {:else}
                 Showing similar books
@@ -14768,6 +15061,20 @@
                   onclick={() => selectVisibleShortlistBooks(viewVisibleBooks)}
                 >
                   Select all visible
+                </button>
+                <button
+                  bind:this={shortlistBulkCompareButtonEl}
+                  type="button"
+                  data-shortlist-bulk-compare-btn
+                  class={`btn btn-sm btn-reflow min-h-9 ${canCompareSelectedShortlist ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                  disabled={shortlistBulkPending || !canCompareSelectedShortlist}
+                  title={canCompareSelectedShortlist
+                    ? `Compare ${selectedShortlistCount} selected books side by side`
+                    : `Select ${MIN_COMPARE_BOOKS} to ${MAX_COMPARE_BOOKS} books to compare`}
+                  onclick={openBookCompareModal}
+                >
+                  <Columns2 size={14} aria-hidden="true" />
+                  <span>Compare ({selectedShortlistCount})</span>
                 </button>
                 {#if selectedShortlistCount > 0}
                   <button
@@ -16551,8 +16858,8 @@
                   {/if}
                 </span>
                 <div>
-                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0 ? "No followed authors yet" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? "Similarity data is not cached yet" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? "Anchor book not found" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" && decisionFilter === "dnf" ? "No did not finish books" : view === "decisions" ? "No past decisions" : digestPeriodRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
-                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0 ? "Follow favorite authors from More options on any Discover book card, or from Top authors in Reading History, to track their releases here." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? `Bookward has not cached an embedding for ${discoverSimilarAnchor.title || "this book"} under the active embedding model yet. Run scoring or check back once scoring finishes.` : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? "That book is no longer available in your library or catalog. Clear the similar filter to return to Discover." : viewHasFilter ? (view === "discover" && hasActiveDiscoverSimilar ? "Try clearing the search, genre, source, or similar filter to see more books." : view === "discover" && activeDiscoverSource ? "Change the search, genre, or source filter to see more books." : "Change the search or genre filter to see more books.") : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" && decisionFilter === "dnf" ? "Books you mark as Did not finish—or import from a tracker's did-not-finish shelf—will appear here." : view === "decisions" ? "Books you pass on, set aside for later, or mark as Did not finish will appear here." : digestPeriodRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
+                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0 ? "No followed authors yet" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? (discoverSimilarAnchor.entity_type === "list" && discoverSimilarAnchor.total_seed_count === 0 ? "Personal list is empty" : "Similarity data is not cached yet") : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? (discoverSimilarAnchor.entity_type === "list" ? "Personal list not found" : "Anchor book not found") : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" && decisionFilter === "dnf" ? "No did not finish books" : view === "decisions" ? "No past decisions" : digestPeriodRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
+                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0 ? "Follow favorite authors from More options on any Discover book card, or from Top authors in Reading History, to track their releases here." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? (discoverSimilarAnchor.entity_type === "list" ? (discoverSimilarAnchor.total_seed_count === 0 ? `${discoverSimilarAnchor.title || "This personal list"} has no books yet. Add books from your Shortlist or Reading History, or clear the similar filter to return to Discover.` : `Bookward has not cached embeddings for any books in ${discoverSimilarAnchor.title || "this personal list"} under the active embedding model yet. Run scoring or clear the similar filter to return to Discover.`) : `Bookward has not cached an embedding for ${discoverSimilarAnchor.title || "this book"} under the active embedding model yet. Run scoring or check back once scoring finishes.`) : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? (discoverSimilarAnchor.entity_type === "list" ? "That personal list is no longer available. Clear the similar filter to return to Discover." : "That book is no longer available in your library or catalog. Clear the similar filter to return to Discover.") : viewHasFilter ? (view === "discover" && hasActiveDiscoverSimilar ? "Try clearing the search, genre, source, or similar filter to see more books." : view === "discover" && activeDiscoverSource ? "Change the search, genre, or source filter to see more books." : "Change the search or genre filter to see more books.") : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" && decisionFilter === "dnf" ? "Books you mark as Did not finish—or import from a tracker's did-not-finish shelf—will appear here." : view === "decisions" ? "Books you pass on, set aside for later, or mark as Did not finish will appear here." : digestPeriodRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
                 </div>
                 {#if view === "saved" && shortlistTotalCount === 0}<button in:fly={{ y: 8, duration: motionDuration(220) }} type="button" class="btn btn-reflow preset-filled-primary-500" onclick={() => go("discover")}>Browse recommendations <ArrowRight size={16} /></button>{/if}
                 {#if viewHasFilter && !(view === "saved" && shortlistTotalCount === 0)}
@@ -16780,6 +17087,12 @@
                 title: book.title,
                 author: book.author,
               })}
+            onFindSimilarList={(list) =>
+              selectDiscoverSimilar({
+                entityType: "list",
+                entityId: list.id,
+                title: list.name,
+              })}
             onOpenSeriesInView={openStartedSeriesInView}
             onOpenAuthorModal={openAuthorBacklistModal}
             mutedSeries={workspaceProfile.muted_series ?? []}
@@ -16804,6 +17117,9 @@
             onRefreshCustomLists={() => loadCustomLists(true)}
             dnfDecisions={wrapUpDnfDecisions}
             decisionsHasMore={unfilteredDecisionsHasMore}
+            shortlistBooks={workspaceShortlistBooks}
+            shortlistCount={workspaceShortlistCount}
+            shortlistLoaded={hydratedSlices.saved}
             duplicateReviewOpenRequestVersion={readingHistoryDuplicateOpenVersion}
           />
         {:else}
@@ -17092,6 +17408,22 @@
           ></span>{/if}</button
       >{/each}
   </nav>
+  {#if compareModalOpen && comparedBooks.length >= MIN_COMPARE_BOOKS && BookCompareModalComponent}
+    {@const BookCompareModal = BookCompareModalComponent}
+    <BookCompareModal
+      open={compareModalOpen}
+      books={comparedBooks}
+      shortlistPositionsById={globalShortlistPositionById}
+      today={todayIsoDate}
+      pendingPosition={pendingShortlistPosition}
+      opener={compareModalOpener}
+      fallback={resolveShortlistCompareFallback}
+      onMoveToTop={handleCompareMoveToTop}
+      onMarkRead={handleCompareMarkRead}
+      onRemoveBook={removeBookFromCompare}
+      onClose={closeBookCompareModal}
+    />
+  {/if}
   {#if authorModalTarget && AuthorBacklistModalComponent}
     {@const AuthorBacklistModal = AuthorBacklistModalComponent}
     <AuthorBacklistModal
@@ -17106,6 +17438,7 @@
       mutedAuthors={workspaceProfile.muted_authors ?? []}
       {setPending}
       {isPending}
+      {announceActionError}
       optimisticFollowAuthor={(authorName) => optimisticFollowAuthor(authorName)}
       optimisticUnfollowAuthor={(key) => optimisticUnfollowAuthor(key)}
       optimisticMuteAuthor={(authorName) => optimisticMuteAuthorByName(authorName)}

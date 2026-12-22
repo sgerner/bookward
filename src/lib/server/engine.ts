@@ -75,6 +75,8 @@ export const ENGINE_UNAVAILABLE_MESSAGE = "Bookward's recommendation engine is u
 export const SERVICE_AUTH_MISMATCH_MESSAGE =
   'Bookward is temporarily unavailable due to a server configuration mismatch. Ask an administrator to verify the service secret settings.';
 export const SERVICE_AUTH_WARN_COOLDOWN_MS = 60_000;
+export const LIBRARR_REQUEST_TIMEOUT_MS = 40_000;
+export const LIBRARR_STREAM_TIMEOUT_MS = 65_000;
 
 let lastServiceAuthWarnAtMs: number | null = null;
 let suppressedServiceAuthMismatchCount = 0;
@@ -582,8 +584,12 @@ export async function engine<T>(path: string, init?: RequestInit, timeoutMs = 30
   return data;
 }
 
-export async function engineStream(path: string, init?: RequestInit): Promise<Response> {
-  const timeout = AbortSignal.timeout(55_000);
+export async function engineStream(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = LIBRARR_STREAM_TIMEOUT_MS
+): Promise<Response> {
+  const timeout = AbortSignal.timeout(timeoutMs);
   const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
   const requestHeaders = internalHeaders(init?.headers, 'text/event-stream');
   let response: Response;

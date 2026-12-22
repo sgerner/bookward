@@ -5,6 +5,8 @@ import {
 	EngineError,
 	IDENTITY_BACKUP_FAILED_MESSAGE,
 	IMPORT_QUEUE_FULL_MESSAGE,
+	LIBRARR_REQUEST_TIMEOUT_MS,
+	LIBRARR_STREAM_TIMEOUT_MS,
 	SELF_DELETE_DEFERRED_MESSAGE,
 	SERVICE_AUTH_MISMATCH_CODE,
 	SERVICE_AUTH_MISMATCH_MESSAGE,
@@ -779,6 +781,31 @@ describe('private engine client', () => {
 
 		expect(timeoutSpy).toHaveBeenNthCalledWith(1, 30_000);
 		expect(timeoutSpy).toHaveBeenNthCalledWith(2, 120_000);
+		timeoutSpy.mockRestore();
+	});
+
+	it('gives engineStream Librarr stream timeout headroom by default and honors explicit timeoutMs overrides', async () => {
+		expect(LIBRARR_REQUEST_TIMEOUT_MS).toBe(40_000);
+		expect(LIBRARR_STREAM_TIMEOUT_MS).toBe(65_000);
+
+		const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockImplementation(() =>
+				Promise.resolve(
+					new Response('event: complete\ndata: {}\n\n', {
+						status: 200,
+						headers: { 'content-type': 'text/event-stream; charset=utf-8' }
+					})
+				)
+			)
+		);
+
+		await engineStream('/api/librarr/search/stream?q=dune&media_type=ebook');
+		await engineStream('/api/librarr/search/stream?q=dune&media_type=ebook', undefined, 75_000);
+
+		expect(timeoutSpy).toHaveBeenNthCalledWith(1, LIBRARR_STREAM_TIMEOUT_MS);
+		expect(timeoutSpy).toHaveBeenNthCalledWith(2, 75_000);
 		timeoutSpy.mockRestore();
 	});
 

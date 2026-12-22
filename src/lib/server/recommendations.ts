@@ -621,11 +621,13 @@ export type SemanticSearchMeta = {
 };
 
 export type SimilarAnchor = {
-  entity_type: "read" | "candidate";
+  entity_type: "read" | "candidate" | "list";
   entity_id: number;
   title: string;
   author: string;
   cache_status: "cached" | "uncached" | "not_found";
+  seed_count?: number;
+  total_seed_count?: number;
 };
 
 export type RecommendationsPagePayload = {
@@ -707,7 +709,9 @@ export function parseSimilarAnchor(raw: unknown): SimilarAnchor | null {
   if (!candidate || typeof candidate !== "object") return null;
   const obj = candidate as Record<string, unknown>;
   const entityType =
-    obj.entity_type === "read" || obj.entity_type === "candidate"
+    obj.entity_type === "read" ||
+    obj.entity_type === "candidate" ||
+    obj.entity_type === "list"
       ? obj.entity_type
       : null;
   const entityId =
@@ -723,12 +727,28 @@ export function parseSimilarAnchor(raw: unknown): SimilarAnchor | null {
       ? obj.cache_status
       : null;
   if (!entityType || entityId === null || !cacheStatus) return null;
+  const seedCount =
+    typeof obj.seed_count === "number" &&
+    Number.isSafeInteger(obj.seed_count) &&
+    obj.seed_count >= 0
+      ? obj.seed_count
+      : undefined;
+  const totalSeedCount =
+    typeof obj.total_seed_count === "number" &&
+    Number.isSafeInteger(obj.total_seed_count) &&
+    obj.total_seed_count >= 0
+      ? obj.total_seed_count
+      : undefined;
   return {
     entity_type: entityType,
     entity_id: entityId,
     title: typeof obj.title === "string" ? obj.title : "",
     author: typeof obj.author === "string" ? obj.author : "",
     cache_status: cacheStatus,
+    ...(seedCount !== undefined ? { seed_count: seedCount } : {}),
+    ...(totalSeedCount !== undefined
+      ? { total_seed_count: totalSeedCount }
+      : {}),
   };
 }
 

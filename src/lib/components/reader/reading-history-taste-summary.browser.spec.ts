@@ -671,3 +671,204 @@ describe('ReadingHistoryPanel year-scoped taste stats, book length, and top genr
 		expect(filtered.restoredCount).toBe(5);
 	});
 });
+
+describe('ReadingHistoryPanel genre ratings and interactive mood/pace cards in Chromium', () => {
+	let session: CdpBrowserSession;
+
+	beforeAll(async () => {
+		const bundle = await compileSvelteClientBundle({
+			entryFile: 'src/lib/components/reader/__virtual_taste_mood_pace_entry.ts',
+			files: {
+				'src/lib/components/reader/__virtual_TasteMoodPaceHost.svelte': `
+					<script lang="ts">
+						import ReadingHistoryPanel from './ReadingHistoryPanel.svelte';
+
+						const cacheKey = {};
+						const sessionKey = {};
+					</script>
+
+					<main>
+						<ReadingHistoryPanel
+							{cacheKey}
+							{sessionKey}
+							isOpen={true}
+							serverHistory={[]}
+							decisionsSearch=""
+							browserTimeZone="UTC"
+							profileHeaders={{}}
+							announceActionSuccess={() => {}}
+							announceActionError={() => {}}
+						/>
+					</main>
+				`,
+				'src/lib/components/reader/__virtual_taste_mood_pace_entry.ts': `
+					import { mount } from 'svelte';
+					import Host from './__virtual_TasteMoodPaceHost.svelte';
+
+					const items = [
+						{
+							id: 1,
+							title: 'The Left Hand of Darkness',
+							author: 'Ursula K. Le Guin',
+							additional_authors: '',
+							rating: 5,
+							read_at: '2026-02-14',
+							page_count: 304,
+							genres: ['Science Fiction'],
+							book_format: 'print',
+							moods: ['reflective', 'hopeful'],
+							pace: 'slow',
+							source: 'manual',
+							created_at: '2026-02-14T12:00:00Z',
+							rank_score: null,
+							algorithm_score: 96,
+							algorithm_explanation: [],
+							metadata_confidence: 1,
+						},
+						{
+							id: 2,
+							title: 'Project Hail Mary',
+							author: 'Andy Weir',
+							additional_authors: '',
+							rating: 4,
+							read_at: '2026-03-10',
+							page_count: 496,
+							genres: ['Science Fiction'],
+							book_format: 'audiobook',
+							moods: ['adventurous', 'hopeful'],
+							pace: 'fast',
+							source: 'manual',
+							created_at: '2026-03-10T12:00:00Z',
+							rank_score: null,
+							algorithm_score: 92,
+							algorithm_explanation: [],
+							metadata_confidence: 1,
+						},
+						{
+							id: 3,
+							title: 'Unrated Cozy Mystery',
+							author: 'Cozy Author',
+							additional_authors: '',
+							rating: null,
+							read_at: '2026-04-01',
+							page_count: 240,
+							genres: ['Mystery'],
+							book_format: 'ebook',
+							moods: ['relaxing'],
+							pace: 'medium',
+							source: 'manual',
+							created_at: '2026-04-01T12:00:00Z',
+							rank_score: null,
+							algorithm_score: 85,
+							algorithm_explanation: [],
+							metadata_confidence: 1,
+						},
+					];
+
+					window.fetch = async (input, init) => {
+						const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+						const method = (init?.method ?? 'GET').toUpperCase();
+						if (url.includes('/api/reading-history/scores')) {
+							return new Response(JSON.stringify({ scores: [] }), {
+								status: 200,
+								headers: { 'content-type': 'application/json' },
+							});
+						}
+						if (url.includes('/api/reading-history') && method === 'GET') {
+							return new Response(JSON.stringify({ items }), {
+								status: 200,
+								headers: { 'content-type': 'application/json' },
+							});
+						}
+						return new Response(JSON.stringify({ ok: true }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' },
+						});
+					};
+
+					mount(Host, { target: document.getElementById('app')! });
+				`,
+			},
+		});
+
+		session = await CdpBrowserSession.launch();
+		await session.loadBundle(bundle);
+	}, 60_000);
+
+	afterAll(async () => {
+		await session?.close();
+	});
+
+	it('renders genre mean ratings and synchronizes interactive mood and pace bars with existing filter pills', async () => {
+		const initial = await session.evaluate<{
+			sciFiText: string;
+			mysteryText: string;
+			hopefulText: string;
+			relaxingText: string;
+			slowText: string;
+		}>(`(async () => {
+			for (let i = 0; i < 40 && !document.querySelector('[data-taste-mood="hopeful"]'); i++) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			return {
+				sciFiText: document.querySelector('[data-taste-genre="science fiction"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+				mysteryText: document.querySelector('[data-taste-genre="mystery"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+				hopefulText: document.querySelector('[data-taste-mood="hopeful"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+				relaxingText: document.querySelector('[data-taste-mood="relaxing"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+				slowText: document.querySelector('[data-taste-pace-bucket="slow"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+			};
+		})()`);
+
+		expect(initial.sciFiText).toContain('2 · 4.5★');
+		expect(initial.mysteryText).toContain('1 · Unrated');
+		expect(initial.hopefulText).toContain('2 · 4.5★');
+		expect(initial.relaxingText).toContain('1 · Unrated');
+		expect(initial.slowText).toContain('1 · 5.0★');
+
+		const afterFilters = await session.evaluate<{
+			moodBarPressed: string | null;
+			moodPillPressed: string | null;
+			titlesAfterMood: Array<string | undefined>;
+			paceBarPressed: string | null;
+			pacePillPressed: string | null;
+			titlesAfterPace: Array<string | undefined>;
+			titlesAfterClear: Array<string | undefined>;
+		}>(`(async () => {
+			const hopefulBar = document.querySelector('[data-taste-mood="hopeful"]');
+			hopefulBar.click();
+			await new Promise((r) => setTimeout(r, 30));
+			const moodBarPressed = hopefulBar.getAttribute('aria-pressed');
+			const moodPillPressed = document.querySelector('[data-reading-history-mood-pill="hopeful"]')?.getAttribute('aria-pressed') ?? null;
+			const titlesAfterMood = Array.from(document.querySelectorAll('section[aria-label="Read books"] article h2')).map((el) => el.textContent?.trim());
+
+			const slowBar = document.querySelector('[data-taste-pace-bucket="slow"]');
+			slowBar.click();
+			await new Promise((r) => setTimeout(r, 30));
+			const paceBarPressed = slowBar.getAttribute('aria-pressed');
+			const pacePillPressed = document.querySelector('[data-reading-history-pace-pill="slow"]')?.getAttribute('aria-pressed') ?? null;
+			const titlesAfterPace = Array.from(document.querySelectorAll('section[aria-label="Read books"] article h2')).map((el) => el.textContent?.trim());
+
+			document.querySelector('[data-clear-taste-filters]').click();
+			await new Promise((r) => setTimeout(r, 30));
+			const titlesAfterClear = Array.from(document.querySelectorAll('section[aria-label="Read books"] article h2')).map((el) => el.textContent?.trim());
+
+			return {
+				moodBarPressed,
+				moodPillPressed,
+				titlesAfterMood,
+				paceBarPressed,
+				pacePillPressed,
+				titlesAfterPace,
+				titlesAfterClear,
+			};
+		})()`);
+
+		expect(afterFilters.moodBarPressed).toBe('true');
+		expect(afterFilters.moodPillPressed).toBe('true');
+		expect(afterFilters.titlesAfterMood).toHaveLength(2);
+		expect(afterFilters.paceBarPressed).toBe('true');
+		expect(afterFilters.pacePillPressed).toBe('true');
+		expect(afterFilters.titlesAfterPace).toEqual(['The Left Hand of Darkness']);
+		expect(afterFilters.titlesAfterClear).toHaveLength(3);
+	});
+});

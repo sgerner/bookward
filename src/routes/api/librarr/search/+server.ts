@@ -1,5 +1,5 @@
 import type { RequestHandler } from './$types';
-import { engineStatus, engine } from '#lib/server/engine.js';
+import { LIBRARR_REQUEST_TIMEOUT_MS, engineStatus, engine } from '#lib/server/engine.js';
 
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : 'Librarr search failed.';
 
@@ -11,7 +11,9 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   const params = new URLSearchParams({ q: query, media_type: mediaType });
   try {
-    return Response.json(await engine(`/api/librarr/search?${params.toString()}`));
+    return Response.json(
+      await engine(`/api/librarr/search?${params.toString()}`, undefined, LIBRARR_REQUEST_TIMEOUT_MS),
+    );
   } catch (error) {
     return Response.json({ message: errorMessage(error) }, { status: engineStatus(error) });
   }

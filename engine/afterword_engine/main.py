@@ -123,6 +123,11 @@ from .mood_pace import (
     validate_moods_input,
     validate_pace_input,
 )
+from .review_dimensions import (
+    parse_stored_review_dimensions,
+    serialize_review_dimensions_for_storage,
+    validate_review_dimensions_input,
+)
 from .shelf_acquisition import (
     normalize_acquired_at,
     normalize_acquisition_source,
@@ -253,13 +258,17 @@ from .reading_challenges import (
     ChallengeNotFoundError,
     ChallengePromptNotFoundError,
     clear_unshortlisted_candidate_prompts,
+    clear_unshortlisted_candidate_prompts_returning_ids,
     create_challenge_prompt,
     create_reading_challenge,
     delete_challenge_prompt,
     delete_reading_challenge,
     list_reading_challenges,
     list_shortlist_book_options,
+    parse_cleared_challenge_prompt_ids,
     reorder_challenge_prompts,
+    restore_unshortlisted_candidate_prompts,
+    serialize_cleared_challenge_prompt_ids,
     update_challenge_prompt,
     update_reading_challenge,
 )
@@ -4707,6 +4716,13 @@ def _validate_pace_http(value: Any) -> str | None:
         raise HTTPException(400, str(exc)) from exc
 
 
+def _validate_review_dimensions_http(value: Any) -> dict[str, int | float]:
+    try:
+        return validate_review_dimensions_input(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 def _validate_contributor_credit_input(value: Any, field_name: str) -> str | None:
     if value is None:
         return None
@@ -5072,6 +5088,7 @@ class MarkReadIn(BaseModel):
     read_at: str | None = Field(default=None, max_length=64)
     timezone: str | None = Field(default=None, max_length=64)
     review: str | None = None
+    review_dimensions: dict[str, int | float] | None = None
     owned: bool | None = None
     book_format: str | None = None
     narrator: str | None = None
@@ -5099,6 +5116,11 @@ class MarkReadIn(BaseModel):
     @classmethod
     def validate_review(cls, value: Any) -> str | None:
         return _validate_read_review(value)
+
+    @field_validator("review_dimensions", mode="before")
+    @classmethod
+    def validate_review_dimensions(cls, value: Any) -> dict[str, int | float]:
+        return _validate_review_dimensions_http(value)
 
     @field_validator("owned", mode="before")
     @classmethod
@@ -5135,6 +5157,7 @@ class ReadingHistoryRatingIn(BaseModel):
     read_at: str | None = Field(default=None, max_length=64)
     timezone: str | None = Field(default=None, max_length=64)
     review: str | None = None
+    review_dimensions: dict[str, int | float] | None = None
     exclude_from_recommendations: bool | None = None
     tags: list[str] | None = None
     owned: bool | None = None
@@ -5174,6 +5197,11 @@ class ReadingHistoryRatingIn(BaseModel):
     @classmethod
     def validate_review(cls, value: Any) -> str | None:
         return _validate_read_review(value)
+
+    @field_validator("review_dimensions", mode="before")
+    @classmethod
+    def validate_review_dimensions(cls, value: Any) -> dict[str, int | float]:
+        return _validate_review_dimensions_http(value)
 
     @field_validator("exclude_from_recommendations", mode="before")
     @classmethod
@@ -5261,6 +5289,7 @@ class ReadingHistoryRatingIn(BaseModel):
                 "rating",
                 "read_at",
                 "review",
+                "review_dimensions",
                 "exclude_from_recommendations",
                 "tags",
                 "owned",
@@ -5280,7 +5309,7 @@ class ReadingHistoryRatingIn(BaseModel):
             & self.model_fields_set
         ):
             raise ValueError(
-                "Provide rating, read_at, review, exclude_from_recommendations, tags, owned, book_format, moods, pace, narrator, translator, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, purchase_price, or recommended_by to update"
+                "Provide rating, read_at, review, review_dimensions, exclude_from_recommendations, tags, owned, book_format, moods, pace, narrator, translator, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, purchase_price, or recommended_by to update"
             )
         return self
 
@@ -5591,6 +5620,7 @@ class ReadingHistoryMergeIn(BaseModel):
     author: str | None = Field(default=None, max_length=500)
     rating: float | None = None
     review: str | None = None
+    review_dimensions: dict[str, int | float] | None = None
     page_count: int | None = Field(default=None, ge=1, le=50000)
     isbn: str | None = Field(default=None, max_length=64)
     book_format: str | None = None
@@ -5621,6 +5651,11 @@ class ReadingHistoryMergeIn(BaseModel):
         if value is None:
             return None
         return _validate_read_review(value)
+
+    @field_validator("review_dimensions", mode="before")
+    @classmethod
+    def validate_review_dimensions(cls, value: Any) -> dict[str, int | float]:
+        return _validate_review_dimensions_http(value)
 
     @field_validator("book_format", mode="before")
     @classmethod
@@ -7106,6 +7141,7 @@ def _prepare_tracked_recommendations(
     author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -7131,13 +7167,15 @@ def _prepare_tracked_recommendations(
     session_id: str = "",
     seed_run_id: str | None = None,
 ) -> dict[str, Any]:
-    if similar_to_read is not None and similar_to_candidate is not None:
-        raise HTTPException(
-            status_code=400,
-            detail="Choose either similar_to_read or similar_to_candidate, not both.",
-        )
+    _validate_similarity_anchor_params(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+    )
     has_similarity_anchor = (
-        similar_to_read is not None or similar_to_candidate is not None
+        similar_to_read is not None
+        or similar_to_candidate is not None
+        or similar_to_list is not None
     )
     has_active_semantic_search = (
         str(search_mode or "literal").strip().casefold() == "semantic"
@@ -7603,6 +7641,7 @@ def _prepare_tracked_recommendations(
             author_familiarity=clean_author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             published_after=clean_published_after,
             published_before=clean_published_before,
             release_status=clean_release_status,
@@ -8689,6 +8728,7 @@ def tracked_recommendations_page(
     author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -8729,6 +8769,7 @@ def tracked_recommendations_page(
         author_familiarity=author_familiarity,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,
@@ -8774,6 +8815,7 @@ def tracked_recommendations(
     author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -8817,6 +8859,7 @@ def tracked_recommendations(
             author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -8866,6 +8909,7 @@ def tracked_recommendations(
             author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -9667,7 +9711,7 @@ def reading_history():
                 for item in connection.execute(
                     "SELECT r.id,r.title,r.author,r.rating,r.read_at,r.isbn,"
                     "r.source,r.created_at,r.openlibrary_work_id,"
-                    "r.additional_authors,r.review,"
+                    "r.additional_authors,r.review,r.review_dimensions,"
                     "r.exclude_from_recommendations,r.tags,r.page_count,r.audio_minutes,"
                     "r.owned,r.book_format,r.narrator,r.translator,r.content_warnings,"
                     "r.shelf_location,r.acquisition_source,r.acquired_at,r.purchase_price,r.recommended_by,"
@@ -9677,7 +9721,8 @@ def reading_history():
                     "m.identity_provider AS rm_identity_provider,"
                     "m.identity_provider_id AS rm_identity_provider_id,"
                     "m.identity_hash AS rm_identity_hash,"
-                    "m.description AS rm_description,m.genres AS rm_genres "
+                    "m.description AS rm_description,m.genres AS rm_genres,"
+                    "m.cover_url AS rm_cover_url "
                     "FROM reads r "
                     "LEFT JOIN read_metadata m ON m.read_id=r.id "
                     f"ORDER BY {reads_recent_order_prefixed}"
@@ -9690,7 +9735,7 @@ def reading_history():
                 dict(item)
                 for item in connection.execute(
                     "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
-                    "openlibrary_work_id,additional_authors,review,"
+                    "openlibrary_work_id,additional_authors,review,review_dimensions,"
                     "exclude_from_recommendations,tags,page_count,audio_minutes,owned,book_format,narrator,translator,content_warnings,"
                     "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace FROM reads "
                     f"ORDER BY {READS_RECENT_ORDER_SQL}"
@@ -9815,6 +9860,9 @@ def reading_history():
                 if verified_meta is not None
                 else []
             )
+            verified_cover_url = (
+                verified_meta["cover_url"] if verified_meta is not None else None
+            )
             series_meta = derive_series_metadata(raw.get("title"))
             series_key = (
                 canonical_series_key(
@@ -9834,6 +9882,9 @@ def reading_history():
                     "source": raw["source"],
                     "created_at": raw["created_at"],
                     "review": str(raw.get("review") or ""),
+                    "review_dimensions": parse_stored_review_dimensions(
+                        raw.get("review_dimensions")
+                    ),
                     "exclude_from_recommendations": bool(
                         raw.get("exclude_from_recommendations")
                     ),
@@ -9864,6 +9915,7 @@ def reading_history():
                     ),
                     "page_count": parse_page_count(raw.get("page_count")),
                     "genres": verified_genres,
+                    "cover_url": verified_cover_url,
                     "series_label": series_meta.series_label,
                     "series_name": series_meta.series_name,
                     "series_volume": series_meta.series_volume,
@@ -10396,6 +10448,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     rating_updated = "rating" in payload.model_fields_set
     read_at_updated = "read_at" in payload.model_fields_set
     review_updated = "review" in payload.model_fields_set
+    review_dimensions_updated = "review_dimensions" in payload.model_fields_set
     exclude_updated = "exclude_from_recommendations" in payload.model_fields_set
     tags_updated = "tags" in payload.model_fields_set
     owned_updated = "owned" in payload.model_fields_set
@@ -10430,6 +10483,14 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         new_rating = payload.rating if rating_updated else existing["rating"]
         new_read_at = normalized_read_at if read_at_updated else existing["read_at"]
         new_review = (payload.review or "") if review_updated else str(existing["review"] or "")
+        new_review_dimensions = (
+            dict(payload.review_dimensions or {})
+            if review_dimensions_updated
+            else parse_stored_review_dimensions(existing["review_dimensions"])
+        )
+        new_review_dimensions_json = serialize_review_dimensions_for_storage(
+            new_review_dimensions
+        )
         new_exclude = (
             int(bool(payload.exclude_from_recommendations))
             if exclude_updated
@@ -10513,7 +10574,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         elif read_at_updated and new_read_at is None and new_source == "manual":
             new_source = "manual_history"
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, source=?, review=?, "
+            "UPDATE reads SET rating=?, read_at=?, source=?, review=?, review_dimensions=?, "
             "exclude_from_recommendations=?, tags=?, owned=?, book_format=?, "
             "narrator=?, translator=?, audio_minutes=?, content_warnings=?, shelf_location=?, acquisition_source=?, "
             "acquired_at=?, purchase_price=?, recommended_by=?, moods=?, pace=? WHERE id=?",
@@ -10522,6 +10583,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 new_read_at,
                 new_source,
                 new_review,
+                new_review_dimensions_json,
                 new_exclude,
                 new_tags_json,
                 new_owned,
@@ -10796,6 +10858,7 @@ def merge_reading_history(payload: ReadingHistoryMergeIn):
         "author",
         "rating",
         "review",
+        "review_dimensions",
         "page_count",
         "isbn",
         "book_format",
@@ -10877,6 +10940,9 @@ def _serialize_reading_history_read_row(
         "source": updated.get("source") or "",
         "created_at": updated.get("created_at"),
         "review": str(updated.get("review") or ""),
+        "review_dimensions": parse_stored_review_dimensions(
+            updated.get("review_dimensions")
+        ),
         "exclude_from_recommendations": bool(
             updated.get("exclude_from_recommendations")
         ),
@@ -11920,6 +11986,37 @@ def delete_reading_history_entry(
             _parse_json_list(deleted_read.get("tags"))
         )
         deleted_read_tags_json = json.dumps(deleted_read_tags, ensure_ascii=False)
+        deleted_read_owned = int(bool(deleted_read.get("owned")))
+        deleted_read_book_format = normalize_book_format(deleted_read.get("book_format"))
+        deleted_read_narrator = normalize_contributor_credit(deleted_read.get("narrator"))
+        deleted_read_translator = normalize_contributor_credit(
+            deleted_read.get("translator")
+        )
+        deleted_read_content_warnings = _normalize_content_warnings_note(
+            deleted_read.get("content_warnings")
+        )
+        deleted_read_shelf_location = normalize_shelf_location(
+            deleted_read.get("shelf_location")
+        )
+        deleted_read_acquisition_source = normalize_acquisition_source(
+            deleted_read.get("acquisition_source")
+        )
+        deleted_read_acquired_at = normalize_acquired_at(deleted_read.get("acquired_at"))
+        deleted_read_purchase_price = normalize_purchase_price(
+            deleted_read.get("purchase_price")
+        )
+        deleted_read_metadata_params = (
+            deleted_read_tags_json,
+            deleted_read_owned,
+            deleted_read_book_format,
+            deleted_read_narrator,
+            deleted_read_translator,
+            deleted_read_content_warnings,
+            deleted_read_shelf_location,
+            deleted_read_acquisition_source,
+            deleted_read_acquired_at,
+            deleted_read_purchase_price,
+        )
 
         target_meta_rows = [
             dict(item)
@@ -12091,7 +12188,7 @@ def delete_reading_history_entry(
                 unmatched_candidates.append(cand)
 
         already_shortlisted_candidates: list[dict[str, Any]] = []
-        already_shortlisted_existing_tags: dict[int, Any] = {}
+        already_shortlisted_existing_metadata: dict[int, dict[str, Any]] = {}
         if effective_target == "shortlist" and not unmatched_candidates:
             catalog_candidates = [
                 dict(item)
@@ -12144,7 +12241,18 @@ def delete_reading_history_entry(
                     already_shortlisted_candidates.append(
                         {"id": cid, "status": str(cand["status"])}
                     )
-                    already_shortlisted_existing_tags[cid] = cand.get("tags")
+                    already_shortlisted_existing_metadata[cid] = {
+                        "tags": cand.get("tags"),
+                        "owned": cand.get("owned"),
+                        "book_format": cand.get("book_format"),
+                        "narrator": cand.get("narrator"),
+                        "translator": cand.get("translator"),
+                        "content_warnings": cand.get("content_warnings"),
+                        "shelf_location": cand.get("shelf_location"),
+                        "acquisition_source": cand.get("acquisition_source"),
+                        "acquired_at": cand.get("acquired_at"),
+                        "purchase_price": cand.get("purchase_price"),
+                    }
                     continue
                 if is_intrinsically_rejected_candidate(cand, check_local_defects=True):
                     if str(cand["status"]) == "hidden":
@@ -12435,16 +12543,97 @@ def delete_reading_history_entry(
 
         for shortlisted in already_shortlisted_candidates:
             scid = int(shortlisted["id"])
+            existing_meta = already_shortlisted_existing_metadata.get(scid, {})
             existing_shortlist_tags = normalize_personal_tags(
-                _parse_json_list(already_shortlisted_existing_tags.get(scid))
+                _parse_json_list(existing_meta.get("tags"))
             )
             merged_shortlist_tags = normalize_personal_tags(
                 [*existing_shortlist_tags, *deleted_read_tags]
             )
-            if merged_shortlist_tags != existing_shortlist_tags:
+            existing_shortlist_owned = int(bool(existing_meta.get("owned")))
+            merged_shortlist_owned = (
+                1 if (existing_shortlist_owned or deleted_read_owned) else 0
+            )
+            existing_shortlist_book_format = normalize_book_format(
+                existing_meta.get("book_format")
+            )
+            merged_shortlist_book_format = (
+                existing_shortlist_book_format or deleted_read_book_format
+            )
+            existing_shortlist_narrator = normalize_contributor_credit(
+                existing_meta.get("narrator")
+            )
+            merged_shortlist_narrator = (
+                existing_shortlist_narrator or deleted_read_narrator
+            )
+            existing_shortlist_translator = normalize_contributor_credit(
+                existing_meta.get("translator")
+            )
+            merged_shortlist_translator = (
+                existing_shortlist_translator or deleted_read_translator
+            )
+            existing_shortlist_content_warnings = _normalize_content_warnings_note(
+                existing_meta.get("content_warnings")
+            )
+            merged_shortlist_content_warnings = merge_content_warnings_notes(
+                existing_shortlist_content_warnings,
+                deleted_read_content_warnings,
+            )
+            existing_shortlist_shelf_location = normalize_shelf_location(
+                existing_meta.get("shelf_location")
+            )
+            merged_shortlist_shelf_location = (
+                existing_shortlist_shelf_location or deleted_read_shelf_location
+            )
+            existing_shortlist_acquisition_source = normalize_acquisition_source(
+                existing_meta.get("acquisition_source")
+            )
+            merged_shortlist_acquisition_source = (
+                existing_shortlist_acquisition_source or deleted_read_acquisition_source
+            )
+            existing_shortlist_acquired_at = normalize_acquired_at(
+                existing_meta.get("acquired_at")
+            )
+            merged_shortlist_acquired_at = (
+                existing_shortlist_acquired_at or deleted_read_acquired_at
+            )
+            existing_shortlist_purchase_price = normalize_purchase_price(
+                existing_meta.get("purchase_price")
+            )
+            merged_shortlist_purchase_price = (
+                existing_shortlist_purchase_price or deleted_read_purchase_price
+            )
+            if (
+                merged_shortlist_tags != existing_shortlist_tags
+                or merged_shortlist_owned != existing_shortlist_owned
+                or merged_shortlist_book_format != existing_shortlist_book_format
+                or merged_shortlist_narrator != existing_shortlist_narrator
+                or merged_shortlist_translator != existing_shortlist_translator
+                or merged_shortlist_content_warnings != existing_shortlist_content_warnings
+                or merged_shortlist_shelf_location != existing_shortlist_shelf_location
+                or merged_shortlist_acquisition_source
+                != existing_shortlist_acquisition_source
+                or merged_shortlist_acquired_at != existing_shortlist_acquired_at
+                or merged_shortlist_purchase_price != existing_shortlist_purchase_price
+            ):
                 con.execute(
-                    "UPDATE candidates SET tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (json.dumps(merged_shortlist_tags, ensure_ascii=False), scid),
+                    "UPDATE candidates SET tags=?, owned=?, book_format=?, narrator=?, "
+                    "translator=?, content_warnings=?, shelf_location=?, "
+                    "acquisition_source=?, acquired_at=?, purchase_price=?, "
+                    "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (
+                        json.dumps(merged_shortlist_tags, ensure_ascii=False),
+                        merged_shortlist_owned,
+                        merged_shortlist_book_format,
+                        merged_shortlist_narrator,
+                        merged_shortlist_translator,
+                        merged_shortlist_content_warnings,
+                        merged_shortlist_shelf_location,
+                        merged_shortlist_acquisition_source,
+                        merged_shortlist_acquired_at,
+                        merged_shortlist_purchase_price,
+                        scid,
+                    ),
                 )
         restored_candidates.extend(already_shortlisted_candidates)
         unmatched_candidate_ids: set[int] = set()
@@ -12463,9 +12652,12 @@ def delete_reading_history_entry(
                 if cid in imported_candidate_ids:
                     next_status = "imported"
                     con.execute(
-                        "UPDATE candidates SET status='imported', tags=?, score_batch_id=NULL, "
+                        "UPDATE candidates SET status='imported', tags=?, owned=?, "
+                        "book_format=?, narrator=?, translator=?, content_warnings=?, "
+                        "shelf_location=?, acquisition_source=?, acquired_at=?, "
+                        "purchase_price=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (deleted_read_tags_json, cid),
+                        (*deleted_read_metadata_params, cid),
                     )
                     _retract_negative_explicit_feedback_outcomes(
                         con,
@@ -12519,9 +12711,12 @@ def delete_reading_history_entry(
                 else:
                     next_status = "saved"
                     con.execute(
-                        "UPDATE candidates SET status='saved', tags=?, score_batch_id=NULL, "
+                        "UPDATE candidates SET status='saved', tags=?, owned=?, "
+                        "book_format=?, narrator=?, translator=?, content_warnings=?, "
+                        "shelf_location=?, acquisition_source=?, acquired_at=?, "
+                        "purchase_price=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (deleted_read_tags_json, cid),
+                        (*deleted_read_metadata_params, cid),
                     )
                     _retract_negative_explicit_feedback_outcomes(
                         con,
@@ -12582,16 +12777,22 @@ def delete_reading_history_entry(
                 if _is_candidate_restorable(cand, con=con) and float(cand.get("score") or 0) > 0:
                     next_status = "recommended"
                     con.execute(
-                        "UPDATE candidates SET status='recommended', tags=?, score_batch_id=NULL, "
+                        "UPDATE candidates SET status='recommended', tags=?, owned=?, "
+                        "book_format=?, narrator=?, translator=?, content_warnings=?, "
+                        "shelf_location=?, acquisition_source=?, acquired_at=?, "
+                        "purchase_price=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (deleted_read_tags_json, cid),
+                        (*deleted_read_metadata_params, cid),
                     )
                 else:
                     next_status = "new"
                     con.execute(
-                        "UPDATE candidates SET status='new', tags=?, score=0, explanation='[]', "
+                        "UPDATE candidates SET status='new', tags=?, owned=?, "
+                        "book_format=?, narrator=?, translator=?, content_warnings=?, "
+                        "shelf_location=?, acquisition_source=?, acquired_at=?, "
+                        "purchase_price=?, score=0, explanation='[]', "
                         "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (deleted_read_tags_json, cid),
+                        (*deleted_read_metadata_params, cid),
                     )
                 _clear_explicit_feedback_outcomes(
                     con,
@@ -12665,8 +12866,11 @@ def delete_reading_history_entry(
                         updated_candidate_ids.append(cid)
                     if final_status in {"recommended", "new"} and cid not in unmatched_candidate_ids:
                         con.execute(
-                            "UPDATE candidates SET tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                            (deleted_read_tags_json, cid),
+                            "UPDATE candidates SET tags=?, owned=?, book_format=?, "
+                            "narrator=?, translator=?, content_warnings=?, shelf_location=?, "
+                            "acquisition_source=?, acquired_at=?, purchase_price=?, "
+                            "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                            (*deleted_read_metadata_params, cid),
                         )
                     if final_status in {"recommended", "new", "saved", "imported"}:
                         restored_candidates.append({"id": cid, "status": final_status})
@@ -13070,9 +13274,19 @@ def _verified_read_metadata_for_scoring(
         )
         if provider_id and canonical_meta_work_id != canonical_provider_work_id:
             return None
+    raw_cover_url = str(read.get("rm_cover_url") or "").strip()
+    verified_cover_url: str | None = None
+    if raw_cover_url:
+        try:
+            parsed_cover = urlparse(raw_cover_url)
+            if parsed_cover.scheme.lower() in {"http", "https"} and parsed_cover.hostname:
+                verified_cover_url = raw_cover_url
+        except ValueError:
+            pass  # A malformed stored URL must not break the whole history.
     return {
         "description": str(read.get("rm_description") or ""),
         "genres": read.get("rm_genres") or "[]",
+        "cover_url": verified_cover_url,
         "catalog_confidence": 1.0,
     }
 
@@ -13904,97 +14118,315 @@ def _load_similarity_anchor_row(
     return dict(fetched) if fetched is not None else None
 
 
+def _validate_similarity_anchor_params(
+    *,
+    similar_to_read: int | None = None,
+    similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
+) -> None:
+    provided = sum(
+        param is not None
+        for param in (similar_to_read, similar_to_candidate, similar_to_list)
+    )
+    if provided > 1:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Choose only one of similar_to_read, similar_to_candidate, "
+                "or similar_to_list."
+            ),
+        )
+
+
 def _apply_similarity_filter_in_connection(
     con,
     items: list[dict[str, Any]],
     *,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
     candidate_match_keys: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
     | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    entity_type: Literal["read", "candidate"] = (
-        "read" if similar_to_read is not None else "candidate"
-    )
-    entity_id = int(
-        similar_to_read if similar_to_read is not None else similar_to_candidate or 0
-    )
-    anchor_row = _load_similarity_anchor_row(
-        con,
-        entity_type=entity_type,
-        entity_id=entity_id,
-    )
-    if anchor_row is None:
-        return [], {
-            "entity_type": entity_type,
-            "entity_id": entity_id,
-            "title": "",
-            "author": "",
-            "cache_status": "not_found",
-        }
-    anchor_title = str(anchor_row.get("title") or "").strip()
-    anchor_author = str(anchor_row.get("author") or "").strip()
     target_fence = read_embedding_target_fence(con)
     backend_name = target_fence.backend
     model_name = target_fence.model
-    anchor_emb_row = con.execute(
-        "SELECT vector, dimensions FROM embeddings "
-        "WHERE entity_type=? AND entity_id=? AND backend=? AND model=?",
-        (entity_type, entity_id, backend_name, model_name),
-    ).fetchone()
-    anchor_vec = (
-        _cached_vector_values(dict(anchor_emb_row), as_numpy=True)
-        if anchor_emb_row is not None
-        else None
-    )
-    if anchor_vec is None or len(anchor_vec) == 0:
-        return [], {
-            "entity_type": entity_type,
-            "entity_id": entity_id,
-            "title": anchor_title,
-            "author": anchor_author,
-            "cache_status": "uncached",
-        }
-    try:
-        anchor_matrix = normalized_vector_matrix([anchor_vec])
-    except ValueError:
-        return [], {
-            "entity_type": entity_type,
-            "entity_id": entity_id,
-            "title": anchor_title,
-            "author": anchor_author,
-            "cache_status": "uncached",
-        }
-    if anchor_matrix.shape[0] != 1 or not np.any(anchor_matrix[0]):
-        return [], {
-            "entity_type": entity_type,
-            "entity_id": entity_id,
-            "title": anchor_title,
-            "author": anchor_author,
-            "cache_status": "uncached",
-        }
-    anchor_unit = anchor_matrix[0]
-    anchor_dims = int(anchor_matrix.shape[1])
-    anchor_meta = {
-        "entity_type": entity_type,
-        "entity_id": entity_id,
-        "title": anchor_title,
-        "author": anchor_author,
-        "cache_status": "cached",
-    }
-
-    projected_anchor = (
-        _projected_verified_identity_row(anchor_row)
-        if entity_type == "candidate"
-        else anchor_row
-    )
-    anchor_exact_keys, anchor_prefix_keys = book_row_exact_and_prefix_match_keys(
-        projected_anchor
-    )
+    excluded_candidate_ids: set[int] = set()
     anchor_identity_index = WorkIdentityIndex()
-    anchor_identity_index.add_keys(anchor_exact_keys, anchor_prefix_keys)
+
+    if similar_to_list is not None:
+        list_id = int(similar_to_list)
+        try:
+            list_detail = get_custom_list_detail_in_connection(con, list_id)
+        except CustomListNotFoundError:
+            return [], {
+                "entity_type": "list",
+                "entity_id": list_id,
+                "title": "",
+                "author": "",
+                "cache_status": "not_found",
+                "seed_count": 0,
+                "total_seed_count": 0,
+            }
+        list_name = str(list_detail.get("name") or "").strip()
+        list_items = list_detail.get("items") or []
+        total_seed_count = len(list_items)
+        if total_seed_count == 0:
+            return [], {
+                "entity_type": "list",
+                "entity_id": list_id,
+                "title": list_name,
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": 0,
+            }
+
+        list_read_ids: list[int] = []
+        list_candidate_ids: list[int] = []
+        seen_read_ids: set[int] = set()
+        seen_candidate_ids: set[int] = set()
+        for entry in list_items:
+            raw_read_id = entry.get("read_id")
+            if raw_read_id is not None:
+                rid = int(raw_read_id)
+                if rid not in seen_read_ids:
+                    seen_read_ids.add(rid)
+                    list_read_ids.append(rid)
+            raw_cand_id = entry.get("candidate_id")
+            if raw_cand_id is not None:
+                cid = int(raw_cand_id)
+                if cid not in seen_candidate_ids:
+                    seen_candidate_ids.add(cid)
+                    list_candidate_ids.append(cid)
+
+        seed_vectors_by_key: dict[tuple[str, int], np.ndarray] = {}
+        for entity_kind, ids in (
+            ("read", list_read_ids),
+            ("candidate", list_candidate_ids),
+        ):
+            for start in range(0, len(ids), 500):
+                batch_ids = ids[start : start + 500]
+                placeholders = ",".join("?" for _ in batch_ids)
+                fetched_rows = con.execute(
+                    "SELECT entity_id, vector, dimensions FROM embeddings "
+                    f"WHERE entity_type=? AND backend=? AND model=? AND entity_id IN ({placeholders})",
+                    (entity_kind, backend_name, model_name, *batch_ids),
+                ).fetchall()
+                for emb_row in fetched_rows:
+                    vec = _cached_vector_values(dict(emb_row), as_numpy=True)
+                    if vec is not None and len(vec) > 0:
+                        seed_vectors_by_key[(entity_kind, int(emb_row["entity_id"]))] = vec
+
+        raw_seed_vectors: list[np.ndarray] = []
+        expected_dims: int | None = None
+        for entry in list_items:
+            key: tuple[str, int] | None = None
+            if entry.get("read_id") is not None:
+                key = ("read", int(entry["read_id"]))
+            elif entry.get("candidate_id") is not None:
+                key = ("candidate", int(entry["candidate_id"]))
+            if key is None:
+                continue
+            vec = seed_vectors_by_key.get(key)
+            if vec is None:
+                continue
+            if expected_dims is None:
+                expected_dims = int(len(vec))
+            elif int(len(vec)) != expected_dims:
+                continue
+            raw_seed_vectors.append(vec)
+
+        if not raw_seed_vectors or expected_dims is None:
+            return [], {
+                "entity_type": "list",
+                "entity_id": list_id,
+                "title": list_name,
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+
+        try:
+            seed_matrix = normalized_vector_matrix(
+                [vec.tolist() for vec in raw_seed_vectors],
+                dimensions=expected_dims,
+            )
+        except ValueError:
+            return [], {
+                "entity_type": "list",
+                "entity_id": list_id,
+                "title": list_name,
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+        non_zero_mask = np.any(seed_matrix, axis=1)
+        valid_seed_matrix = seed_matrix[non_zero_mask]
+        seed_count = int(valid_seed_matrix.shape[0])
+        if seed_count == 0:
+            return [], {
+                "entity_type": "list",
+                "entity_id": list_id,
+                "title": list_name,
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+
+        centroid = np.mean(valid_seed_matrix.astype(np.float64), axis=0)
+        try:
+            centroid_matrix = normalized_vector_matrix(
+                [centroid.tolist()], dimensions=expected_dims
+            )
+        except ValueError:
+            return [], {
+                "entity_type": "list",
+                "entity_id": list_id,
+                "title": list_name,
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+        if centroid_matrix.shape[0] != 1 or not np.any(centroid_matrix[0]):
+            return [], {
+                "entity_type": "list",
+                "entity_id": list_id,
+                "title": list_name,
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+
+        anchor_unit = centroid_matrix[0]
+        anchor_dims = int(centroid_matrix.shape[1])
+        anchor_meta: dict[str, Any] = {
+            "entity_type": "list",
+            "entity_id": list_id,
+            "title": list_name,
+            "author": "",
+            "cache_status": "cached",
+            "seed_count": seed_count,
+            "total_seed_count": total_seed_count,
+        }
+
+        excluded_candidate_ids.update(list_candidate_ids)
+        for start in range(0, len(list_read_ids), 500):
+            batch_ids = list_read_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in batch_ids)
+            read_rows = con.execute(
+                f"SELECT * FROM reads WHERE id IN ({placeholders})",
+                tuple(batch_ids),
+            ).fetchall()
+            for read_row in read_rows:
+                exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(
+                    dict(read_row)
+                )
+                anchor_identity_index.add_keys(exact_keys, prefix_keys)
+        if list_candidate_ids:
+            projection = _candidate_quality_identity_projection(con)
+            for start in range(0, len(list_candidate_ids), 500):
+                batch_ids = list_candidate_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in batch_ids)
+                cand_rows = con.execute(
+                    f"SELECT c.*, {projection} "
+                    "FROM candidates c "
+                    "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+                    f"WHERE c.id IN ({placeholders})",
+                    tuple(batch_ids),
+                ).fetchall()
+                for cand_row in cand_rows:
+                    projected = _projected_verified_identity_row(dict(cand_row))
+                    exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(
+                        projected
+                    )
+                    anchor_identity_index.add_keys(exact_keys, prefix_keys)
+    else:
+        entity_type: Literal["read", "candidate"] = (
+            "read" if similar_to_read is not None else "candidate"
+        )
+        entity_id = int(
+            similar_to_read if similar_to_read is not None else similar_to_candidate or 0
+        )
+        anchor_row = _load_similarity_anchor_row(
+            con,
+            entity_type=entity_type,
+            entity_id=entity_id,
+        )
+        if anchor_row is None:
+            return [], {
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "title": "",
+                "author": "",
+                "cache_status": "not_found",
+            }
+        anchor_title = str(anchor_row.get("title") or "").strip()
+        anchor_author = str(anchor_row.get("author") or "").strip()
+        anchor_emb_row = con.execute(
+            "SELECT vector, dimensions FROM embeddings "
+            "WHERE entity_type=? AND entity_id=? AND backend=? AND model=?",
+            (entity_type, entity_id, backend_name, model_name),
+        ).fetchone()
+        anchor_vec = (
+            _cached_vector_values(dict(anchor_emb_row), as_numpy=True)
+            if anchor_emb_row is not None
+            else None
+        )
+        if anchor_vec is None or len(anchor_vec) == 0:
+            return [], {
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "title": anchor_title,
+                "author": anchor_author,
+                "cache_status": "uncached",
+            }
+        try:
+            anchor_matrix = normalized_vector_matrix([anchor_vec])
+        except ValueError:
+            return [], {
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "title": anchor_title,
+                "author": anchor_author,
+                "cache_status": "uncached",
+            }
+        if anchor_matrix.shape[0] != 1 or not np.any(anchor_matrix[0]):
+            return [], {
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "title": anchor_title,
+                "author": anchor_author,
+                "cache_status": "uncached",
+            }
+        anchor_unit = anchor_matrix[0]
+        anchor_dims = int(anchor_matrix.shape[1])
+        anchor_meta = {
+            "entity_type": entity_type,
+            "entity_id": entity_id,
+            "title": anchor_title,
+            "author": anchor_author,
+            "cache_status": "cached",
+        }
+        if entity_type == "candidate":
+            excluded_candidate_ids.add(entity_id)
+
+        projected_anchor = (
+            _projected_verified_identity_row(anchor_row)
+            if entity_type == "candidate"
+            else anchor_row
+        )
+        anchor_exact_keys, anchor_prefix_keys = book_row_exact_and_prefix_match_keys(
+            projected_anchor
+        )
+        anchor_identity_index.add_keys(anchor_exact_keys, anchor_prefix_keys)
 
     eligible_items: list[dict[str, Any]] = []
     for item in items:
@@ -14002,7 +14434,7 @@ def _apply_similarity_filter_in_connection(
         if raw_id is None:
             continue
         cid = int(raw_id)
-        if entity_type == "candidate" and cid == entity_id:
+        if cid in excluded_candidate_ids:
             continue
         if candidate_match_keys is not None and cid in candidate_match_keys:
             cand_exact, cand_prefix = candidate_match_keys[cid]
@@ -14063,6 +14495,7 @@ def _apply_similarity_filter(
     *,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
     candidate_match_keys: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
@@ -14074,6 +14507,7 @@ def _apply_similarity_filter(
             items,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             candidate_match_keys=candidate_match_keys,
         )
     with connect() as read_con:
@@ -14082,6 +14516,7 @@ def _apply_similarity_filter(
             items,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             candidate_match_keys=candidate_match_keys,
         )
 
@@ -14516,6 +14951,7 @@ def _recommendation_rows(
     author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -14539,11 +14975,11 @@ def _recommendation_rows(
     include_content_warnings: bool = True,
     private: dict[str, str] | None = None,
 ):
-    if similar_to_read is not None and similar_to_candidate is not None:
-        raise HTTPException(
-            status_code=400,
-            detail="Choose either similar_to_read or similar_to_candidate, not both.",
-        )
+    _validate_similarity_anchor_params(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+    )
     if candidate_ids is not None:
         clean_candidate_ids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
         if not clean_candidate_ids:
@@ -14928,12 +15364,17 @@ def _recommendation_rows(
                 on_loan_only=clean_on_loan_only,
             )
         ]
-    if similar_to_read is not None or similar_to_candidate is not None:
+    if (
+        similar_to_read is not None
+        or similar_to_candidate is not None
+        or similar_to_list is not None
+    ):
         visible, anchor_meta = _apply_similarity_filter(
             connection,
             visible,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             candidate_match_keys=candidate_match_keys,
         )
         if page_summary is not None:
@@ -15135,6 +15576,7 @@ def recommendation_list(
     author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -15185,6 +15627,7 @@ def recommendation_list(
             author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -15259,6 +15702,7 @@ def recommendation_list(
             author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -15339,6 +15783,7 @@ def recommendations(
     author_familiarity: Annotated[Literal["all", "read_authors", "new_authors", "followed_authors"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
+    similar_to_list: Annotated[int | None, Query(ge=1)] = None,
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
@@ -15357,13 +15802,15 @@ def recommendations(
         ),
     ] = None,
 ):
-    if similar_to_read is not None and similar_to_candidate is not None:
-        raise HTTPException(
-            status_code=400,
-            detail="Choose either similar_to_read or similar_to_candidate, not both.",
-        )
+    _validate_similarity_anchor_params(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+    )
     if search_mode == "semantic" and (
-        similar_to_read is not None or similar_to_candidate is not None
+        similar_to_read is not None
+        or similar_to_candidate is not None
+        or similar_to_list is not None
     ):
         raise HTTPException(
             status_code=400,
@@ -15406,6 +15853,7 @@ def recommendations(
         author_familiarity=author_familiarity,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
         published_after=clean_published_after,
         published_before=clean_published_before,
         release_status=clean_release_status,
@@ -15471,6 +15919,8 @@ def _mark_candidate_read_in_connection(
     read_at_provided: bool = False,
     review: str | None = None,
     review_provided: bool = False,
+    review_dimensions: dict[str, int | float] | None = None,
+    review_dimensions_provided: bool = False,
     owned: bool | None = None,
     owned_provided: bool = False,
     book_format: str | None = None,
@@ -15573,10 +16023,10 @@ def _mark_candidate_read_in_connection(
         )
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
-            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
+            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,review_dimensions,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
             "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -15587,6 +16037,9 @@ def _mark_candidate_read_in_connection(
                 openlibrary_work_id,
                 openlibrary_work_id,
                 review or "",
+                serialize_review_dimensions_for_storage(review_dimensions)
+                if review_dimensions_provided
+                else None,
                 json.dumps(candidate_tags, ensure_ascii=False),
                 target_owned,
                 target_book_format,
@@ -15642,6 +16095,13 @@ def _mark_candidate_read_in_connection(
             (review or "")
             if review_provided
             else str(existing.get("review") or "")
+        )
+        target_review_dimensions = (
+            serialize_review_dimensions_for_storage(review_dimensions)
+            if review_dimensions_provided
+            else serialize_review_dimensions_for_storage(
+                existing.get("review_dimensions")
+            )
         )
         existing_tags = normalize_personal_tags(_parse_json_list(existing.get("tags")))
         target_tags = normalize_personal_tags([*existing_tags, *candidate_tags])
@@ -15705,7 +16165,7 @@ def _mark_candidate_read_in_connection(
         target_moods = merge_moods(existing.get("moods"), candidate_moods)
         target_pace = normalize_pace(existing.get("pace")) or candidate_pace
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, audio_minutes=?, content_warnings=?, "
+            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, review_dimensions=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, audio_minutes=?, content_warnings=?, "
             "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, moods=?, pace=? WHERE id=?",
             (
                 target_rating,
@@ -15713,6 +16173,7 @@ def _mark_candidate_read_in_connection(
                 target_isbn,
                 target_source,
                 target_review,
+                target_review_dimensions,
                 json.dumps(target_tags, ensure_ascii=False),
                 target_owned,
                 target_book_format,
@@ -15748,7 +16209,7 @@ def _mark_candidate_read_in_connection(
     if transfer_summary_out is not None:
         transfer_summary_out.update(transfer_summary)
     read = con.execute(
-        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
+        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
         "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace "
         "FROM reads WHERE id=?",
         (read_row_id,),
@@ -15761,7 +16222,7 @@ def _mark_candidate_read_in_connection(
             (openlibrary_work_id, read["id"]),
         )
         read = con.execute(
-            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
+            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
             "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace "
             "FROM reads WHERE id=?",
             (read["id"],),
@@ -16224,7 +16685,12 @@ def _apply_feedback(
                 "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (status, resolved_dnf_reason, stored_affects_taste, candidate_id),
             )
-            clear_unshortlisted_candidate_prompts(con, candidate_id)
+            cleared_prompt_ids = clear_unshortlisted_candidate_prompts_returning_ids(
+                con, candidate_id
+            )
+            recorded_cleared_prompt_ids = serialize_cleared_challenge_prompt_ids(
+                cleared_prompt_ids
+            )
             compacted_positions = _compact_shortlist_positions_in_connection(con)
             recorded_previous_shortlist_position = previous_shortlist_position
         else:
@@ -16233,13 +16699,15 @@ def _apply_feedback(
                 (status, resolved_dnf_reason, stored_affects_taste, candidate_id),
             )
             recorded_previous_shortlist_position = None
+            recorded_cleared_prompt_ids = None
         feedback_id = con.execute(
-            "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,dnf_reason,affects_taste) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids,dnf_reason,affects_taste) VALUES(?,?,?,?,?,?,?)",
             (
                 candidate_id,
                 payload.action,
                 previous_status,
                 recorded_previous_shortlist_position,
+                recorded_cleared_prompt_ids,
                 resolved_dnf_reason,
                 stored_affects_taste,
             ),
@@ -16923,7 +17391,7 @@ def _undo_feedback_in_connection(
     _unhidden_ids_out: set[int] | None = None,
 ):
     decision = con.execute(
-        "SELECT id,action,previous_status,previous_shortlist_position,undone_at FROM feedback "
+        "SELECT id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids,undone_at FROM feedback "
         "WHERE id=? AND candidate_id=?",
         (decision_id, candidate_id),
     ).fetchone()
@@ -17055,6 +17523,11 @@ def _undo_feedback_in_connection(
             "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (previous_status, candidate_id),
         )
+        cleared_prompt_ids = parse_cleared_challenge_prompt_ids(
+            decision["cleared_challenge_prompt_ids"]
+        )
+        if cleared_prompt_ids:
+            restore_unshortlisted_candidate_prompts(con, candidate_id, cleared_prompt_ids)
         if previous_shortlist_position is not None:
             (
                 restored_shortlist_position,
@@ -17379,6 +17852,9 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                 read_at_provided="read_at" in payload.model_fields_set,
                 review=payload.review,
                 review_provided="review" in payload.model_fields_set,
+                review_dimensions=payload.review_dimensions,
+                review_dimensions_provided="review_dimensions"
+                in payload.model_fields_set,
                 owned=payload.owned,
                 owned_provided="owned" in payload.model_fields_set,
                 book_format=normalized_book_format,
@@ -17500,6 +17976,9 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "source": read["source"],
         "created_at": read["created_at"],
         "review": str(read["review"] or ""),
+        "review_dimensions": parse_stored_review_dimensions(
+            read["review_dimensions"]
+        ),
         "tags": normalize_personal_tags(_parse_json_list(read["tags"])),
         "owned": bool(read["owned"]),
         "book_format": normalize_book_format(read["book_format"]),
@@ -17620,7 +18099,12 @@ def _apply_bulk_feedback(
                     "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (target_status, candidate_id),
                 )
-                clear_unshortlisted_candidate_prompts(con, candidate_id)
+                cleared_prompt_ids = clear_unshortlisted_candidate_prompts_returning_ids(
+                    con, candidate_id
+                )
+                recorded_cleared_prompt_ids = serialize_cleared_challenge_prompt_ids(
+                    cleared_prompt_ids
+                )
                 recorded_previous_shortlist_position = previous_shortlist_position
             else:
                 con.execute(
@@ -17628,13 +18112,15 @@ def _apply_bulk_feedback(
                     (target_status, candidate_id),
                 )
                 recorded_previous_shortlist_position = None
+                recorded_cleared_prompt_ids = None
             feedback_id = con.execute(
-                "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) VALUES(?,?,?,?)",
+                "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids) VALUES(?,?,?,?,?)",
                 (
                     candidate_id,
                     payload.action,
                     previous_status,
                     recorded_previous_shortlist_position,
+                    recorded_cleared_prompt_ids,
                 ),
             ).lastrowid
             if payload.action == "restore":
@@ -17828,10 +18314,21 @@ def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
                         candidate_id,
                     ),
                 )
-                clear_unshortlisted_candidate_prompts(con, candidate_id)
+                cleared_prompt_ids = clear_unshortlisted_candidate_prompts_returning_ids(
+                    con, candidate_id
+                )
+                recorded_cleared_prompt_ids = serialize_cleared_challenge_prompt_ids(
+                    cleared_prompt_ids
+                )
                 raw_feedback_id = con.execute(
-                    "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) VALUES(?,?,?,?)",
-                    (candidate_id, "restore", previous_status, previous_shortlist_position),
+                    "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids) VALUES(?,?,?,?,?)",
+                    (
+                        candidate_id,
+                        "restore",
+                        previous_status,
+                        previous_shortlist_position,
+                        recorded_cleared_prompt_ids,
+                    ),
                 ).lastrowid
                 if raw_feedback_id is not None:
                     decision_id = int(raw_feedback_id)
@@ -23324,6 +23821,7 @@ def api_recommendations(
     author_familiarity: Annotated[Literal["all", "read_authors", "new_authors", "followed_authors"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
+    similar_to_list: Annotated[int | None, Query(ge=1)] = None,
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
@@ -23357,6 +23855,7 @@ def api_recommendations(
         author_familiarity=author_familiarity,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,

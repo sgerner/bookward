@@ -8,11 +8,12 @@ vi.mock("#lib/server/engine.js", async (importOriginal) => ({
 }));
 
 import { POST } from "./download/+server";
+import { LIBRARR_REQUEST_TIMEOUT_MS } from "../../../lib/server/engine.js";
 
 afterEach(() => vi.clearAllMocks());
 
 describe("librarr download endpoint", () => {
-  it("forwards candidate_id and optional run_id to the engine", async () => {
+  it("forwards candidate_id, optional run_id, and Librarr timeout headroom to the engine", async () => {
     engineMock.mockResolvedValue({
       ok: true,
       media_type: "ebook",
@@ -45,6 +46,7 @@ describe("librarr download endpoint", () => {
           result: { title: "A Book", author: "A Writer" },
         }),
       }),
+      LIBRARR_REQUEST_TIMEOUT_MS,
     );
     expect(await response.json()).toEqual({
       ok: true,
