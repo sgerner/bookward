@@ -486,7 +486,7 @@ def test_centering_excludes_rejected_saved_and_non_discover_rows(library):
     assert candidates[4]["llm_adjustment"] == pytest.approx((4.3 - 3.8) * 20.0)
 
 
-def test_centering_includes_maybe_later_and_falls_back_to_saved_when_no_discover(library):
+def test_centering_includes_maybe_later_and_falls_back_to_all_when_no_discover(library):
     with transaction() as con:
         con.execute("UPDATE candidates SET status='maybe_later' WHERE title='Beta'")
         con.execute("UPDATE candidates SET status='rejected' WHERE title='Gamma'")
@@ -504,35 +504,14 @@ def test_centering_includes_maybe_later_and_falls_back_to_saved_when_no_discover
     # rating_center=3.5, chance_center=50.0 from recommended + maybe_later only.
     assert [item["llm_adjustment"] for item in candidates] == [-11.0, 11.0]
 
-    # When no active Discover books have predictions, fall back to saved/imported only.
+    # Without scored Discover books, both averages use every saved prediction.
     with transaction() as con:
-        con.execute("DELETE FROM predicted_ratings")
         con.execute("UPDATE candidates SET status='saved' WHERE title='Alpha'")
         con.execute("UPDATE candidates SET status='imported' WHERE title='Beta'")
-        con.execute("UPDATE candidates SET status='rejected' WHERE title='Gamma'")
-        con.executemany(
-            "INSERT INTO predicted_ratings"
-            "(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,25)",
-            [
-                (library["Alpha"], 3.0, 80.0, MODEL),
-                (library["Beta"], 4.0, 90.0, MODEL),
-                (library["Gamma"], 1.0, 5.0, MODEL),
-            ],
-        )
-    fallback_candidates = [{"id": library["Alpha"]}, {"id": library["Beta"]}]
-    llm_scoring.attach_llm_scores(fallback_candidates)
-    # Fallback rating_center=3.5 from saved + imported (Gamma rejected is ignored).
-    assert [item["llm_adjustment"] for item in fallback_candidates] == [-10.0, 10.0]
-
-    # When only rejected predictions exist, attach nothing.
-    with transaction() as con:
-        con.execute(
-            "DELETE FROM predicted_ratings WHERE candidate_id IN (?,?)",
-            (library["Alpha"], library["Beta"]),
-        )
-    rejected_only = [{"id": library["Gamma"]}]
-    llm_scoring.attach_llm_scores(rejected_only)
-    assert "llm_adjustment" not in rejected_only[0]
+    fallback = [{"id": library[name]} for name in ("Alpha", "Beta", "Gamma")]
+    llm_scoring.attach_llm_scores(fallback)
+    # rating_center=8.5/3; only rejected Gamma keeps a save chance, so it is its own center.
+    assert [item["llm_adjustment"] for item in fallback] == [3.33, 23.33, -13.33]
 
 
 def test_unscored_new_arrival_ties_average_scored_discover_book_and_replays(library):

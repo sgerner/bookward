@@ -418,9 +418,9 @@ def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
 
     Predictions are centred on active Discover candidates so a new book without
     a prediction yet stays neutral instead of sinking behind older scored rows.
-    If no active Discover candidates have predictions yet, rating centering
-    falls back to saved and imported candidates. The save chance is ignored for
-    books already saved or imported.
+    If no active Discover candidates have predictions yet, both averages use all
+    saved predictions. The save chance is ignored for books already saved or
+    imported.
     """
     if not scoring_enabled() or not candidates:
         return
@@ -447,24 +447,12 @@ def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
     if not saved:
         return
     discover = [
-        (rating, chance)
-        for rating, chance, status in saved.values()
-        if status in ("recommended", "maybe_later")
+        value for value in saved.values() if value[2] in ("recommended", "maybe_later")
     ]
-    if discover:
-        rating_center = sum(rating for rating, _ in discover) / len(discover)
-        chances = [chance for _, chance in discover if chance is not None]
-        chance_center = sum(chances) / len(chances) if chances else 0.0
-    else:
-        fallback_ratings = [
-            rating
-            for rating, _, status in saved.values()
-            if status in ("saved", "imported")
-        ]
-        if not fallback_ratings:
-            return
-        rating_center = sum(fallback_ratings) / len(fallback_ratings)
-        chance_center = 0.0
+    pool = discover or list(saved.values())
+    rating_center = sum(rating for rating, _, _ in pool) / len(pool)
+    chances = [chance for _, chance, _ in pool if chance is not None]
+    chance_center = sum(chances) / len(chances) if chances else 0.0
     for candidate in candidates:
         if int(candidate["id"]) not in saved:
             continue
