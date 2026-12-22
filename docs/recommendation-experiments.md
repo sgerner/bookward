@@ -3347,7 +3347,16 @@ The 358 later ratings that no LLM test had used were then scored once: current 0
 | Opus save chance, exploratory prompt | 0.800 (0.724, 0.864) | — |
 | **Shipped formula, shipped wording, Sonnet** | **0.789 (0.704, 0.867)** | **16** |
 
-The shipped formula adds `0.3 * (save chance - mean)` to the rating term. Save weights from 0.1 to 0.4 gave 0.770 to 0.791. The gain over current is +0.027 to +0.260. In the exploratory run the advantage held within the same month and among books of similar age. Caveats: one reader, 151 decisions, the exact prompt was tested on the same decisions as the exploratory one, listed years are missing more often for rejected books, and session agents made the predictions rather than the API.
+The shipped formula adds `0.3 * (save chance - mean)` to the rating term. Save weights from 0.1 to 0.4 gave 0.770 to 0.791. The gain over current is +0.027 to +0.260. In the exploratory run the advantage held within the same month and among books of similar age. Caveats: one reader, 151 decisions, the exact prompt was tested on the same decisions as the exploratory one, and listed years are missing more often for rejected books.
+
+**Repeated through the API.** The table's predictions came from session agents. The same blind inputs were then sent to Sonnet 5.6 through the production API with this code's `build_request` and `parse_predictions`:
+
+| Shipped formula | Current | Agents | API |
+| --- | ---: | ---: | ---: |
+| Save/reject AUC, 151 decisions | 0.647 | 0.789 | 0.780 (0.692, 0.857) |
+| Star ratings, 358 later ratings | 0.551 | 0.629 | 0.636 |
+
+The API gains over current were +0.013 to +0.252 and +0.038 to +0.135. This repeats the same test rather than adding new evidence about the reader. All 509 predictions were usable. The nine requests cost $0.84; a batch of 19 or 20 books that reused the cached history cost about $0.013.
 
 **Serving regression.** LLM reranking was applied in every run that recorded a result through November 30 and in none of the 12 from December 3 to 20 (`cache_miss`). Results are computed after the page is served and kept in memory for 15 minutes, so a reader who returns days later never sees them.
 
