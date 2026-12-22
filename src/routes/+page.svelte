@@ -60,6 +60,14 @@
   import CustomListPicker from "#lib/components/reader/CustomListPicker.svelte";
   import CustomListsPanel from "#lib/components/reader/CustomListsPanel.svelte";
   import SavedViewsBar from "#lib/components/reader/SavedViewsBar.svelte";
+  import ShortlistInsightsCard from "#lib/components/reader/ShortlistInsightsCard.svelte";
+  import {
+    computeShortlistInsights,
+    formatShortlistAgeBucketLabel,
+    matchesShortlistAgeBucket,
+    type ShortlistAgeBucketFilter,
+    type ShortlistAgeBucketKey,
+  } from "#lib/shortlist-insights.js";
   import {
     normalizeCustomLists,
     type CustomListSummary,
@@ -982,6 +990,7 @@
   let savedShelfLocationFilter = $state("");
   let savedAcquisitionSourceFilter = $state("");
   let savedRecommendedByFilter = $state("");
+  let savedAgeBucket = $state<ShortlistAgeBucketFilter>("");
   let savedLength = $state<BookLengthBucket>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -2356,6 +2365,26 @@
       : normalizeMoods([...savedMoods, mood]);
     savedMoods = nextMoods;
     syncViewFilterUrl("saved", { moods: nextMoods });
+  }
+  function toggleSavedBookFormat(format: BookFormat) {
+    setSavedBookFormat(savedBookFormat === format ? "" : format);
+  }
+  function toggleSavedLength(length: Exclude<BookLengthBucket, "">) {
+    setLengthForView("saved", savedLength === length ? "" : length);
+  }
+  function toggleSavedGenre(genreName: string) {
+    const targetNorm = genreName.trim().toLowerCase();
+    if (savedGenre.trim().toLowerCase() === targetNorm) {
+      setGenreForView("saved", "");
+      return;
+    }
+    const canonical =
+      savedGenres.find((entry) => entry.toLowerCase() === targetNorm) ??
+      genreName;
+    setGenreForView("saved", canonical);
+  }
+  function toggleSavedAgeBucket(bucket: ShortlistAgeBucketKey) {
+    savedAgeBucket = savedAgeBucket === bucket ? "" : bucket;
   }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
@@ -4159,6 +4188,7 @@
       savedBooks.map((book) => book.recommended_by),
     ),
   );
+  const shortlistInsights = $derived(computeShortlistInsights(savedBooks));
   const shortlistBooks = $derived.by(() => {
     if (activeSavedSemanticKey !== "") {
       if (savedSemanticLoadedKey !== activeSavedSemanticKey) {
@@ -4187,7 +4217,8 @@
         )
         .filter((book) =>
           matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
-          matchesMoodsAndPaceFilter(book, savedMoods, savedPace),
+          matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
+          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return reconciled;
@@ -4220,7 +4251,8 @@
             savedAcquisitionSourceFilter,
           ) &&
           matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
-          matchesMoodsAndPaceFilter(book, savedMoods, savedPace),
+          matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
+          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket),
       ),
       shortlistSort,
     );
@@ -5374,6 +5406,7 @@
       savedShelfLocationFilter = "";
       savedAcquisitionSourceFilter = "";
       savedRecommendedByFilter = "";
+      savedAgeBucket = "";
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -13234,7 +13267,8 @@
             savedPace !== "" ||
             savedShelfLocationFilter.trim() ||
             savedAcquisitionSourceFilter.trim() ||
-            savedRecommendedByFilter.trim())) ||
+            savedRecommendedByFilter.trim() ||
+            savedAgeBucket !== "")) ||
         (view === "decisions" &&
           decisionFilter === "dnf" &&
           dnfRevisitLaterOnly) ||
@@ -14483,6 +14517,43 @@
               onclick={() => setSavedTag("")}
             >Clear tag</button>
           </div>
+        {/if}
+        {#if view === "saved" && savedAgeBucket}
+          <div
+            data-shortlist-active-age-bar
+            class="mb-4 flex flex-wrap items-center gap-3 px-1 text-sm text-surface-700-300 sm:px-0"
+          >
+            <p>
+              Showing {shortlistBooks.length} {shortlistBooks.length === 1 ? "book" : "books"} saved <span class="font-semibold text-surface-950-50">{formatShortlistAgeBucketLabel(savedAgeBucket)}</span>
+            </p>
+            <button
+              type="button"
+              data-clear-shortlist-age
+              class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-600-400 hover:underline"
+              onclick={() => (savedAgeBucket = "")}
+            >Clear age filter</button>
+          </div>
+        {/if}
+        {#if view === "saved" && savedBooks.length > 0}
+          <ShortlistInsightsCard
+            summary={shortlistInsights}
+            {savedOwnedOnly}
+            {savedBookFormat}
+            {savedLength}
+            {savedGenre}
+            {savedMoods}
+            {savedPace}
+            {savedAgeBucket}
+            hasActiveFilters={viewHasFilter}
+            onToggleOwnedOnly={() => setSavedOwnedOnly(!savedOwnedOnly)}
+            onToggleFormat={toggleSavedBookFormat}
+            onToggleLength={toggleSavedLength}
+            onToggleGenre={toggleSavedGenre}
+            onTogglePace={toggleSavedPace}
+            onToggleMood={toggleSavedMood}
+            onToggleAgeBucket={toggleSavedAgeBucket}
+            onClearFilters={() => clearFiltersForView("saved")}
+          />
         {/if}
         {#if view === "saved"}
           <datalist id="shortlist-tag-suggestions">
