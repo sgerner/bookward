@@ -6049,4 +6049,108 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(noop.changed).toBe(false);
     expect(noop.hydratedSlices).toBe(allHydrated);
   });
+
+  it("strips check_isbn and check_q in buildViewUrl, navigation controller transitions, Back popstate, and workspace reloads while preserving initial deep-link resolution", () => {
+    const isbnDeepLink = new URL(
+      "http://bookward.test/?view=sources&check_isbn=9780441172719",
+    );
+    const bareQueryDeepLink = new URL("http://bookward.test/?check_q=Dune");
+    const emptyParamsUrl = new URL(
+      "http://bookward.test/?view=sources&check_isbn=&check_q=%20%20",
+    );
+
+    // Initial deep-link resolution remains unchanged.
+    expect(readUrlViewState(isbnDeepLink).view).toBe("sources");
+    expect(readUrlViewState(bareQueryDeepLink).view).toBe("sources");
+
+    // buildViewUrl strips check_isbn and check_q for Discover and every other tab.
+    for (const sourceUrl of [isbnDeepLink, bareQueryDeepLink, emptyParamsUrl]) {
+      const discoverUrl = buildViewUrl(sourceUrl, { view: "discover" });
+      expect(discoverUrl.pathname + discoverUrl.search).toBe("/");
+      expect(discoverUrl.searchParams.has("check_isbn")).toBe(false);
+      expect(discoverUrl.searchParams.has("check_q")).toBe(false);
+      expect(readUrlViewState(discoverUrl).view).toBe("discover");
+
+      for (const view of ["sources", "saved", "decisions", "settings"] as const) {
+        const built = buildViewUrl(sourceUrl, { view });
+        expect(built.searchParams.get("view")).toBe(view);
+        expect(built.searchParams.has("check_isbn")).toBe(false);
+        expect(built.searchParams.has("check_q")).toBe(false);
+        expect(readUrlViewState(built).view).toBe(view);
+      }
+    }
+
+    // Navigation controller: go("discover") and Back popstate stay on Discover.
+    for (const initialUrl of [isbnDeepLink, bareQueryDeepLink]) {
+      const historyStack: URL[] = [new URL(initialUrl.href)];
+      let historyIndex = 0;
+      let state: {
+        view: View;
+        decisionFilter: DecisionFilter;
+        digestMode: boolean;
+      } = {
+        view: readUrlViewState(initialUrl).view,
+        decisionFilter: "all",
+        digestMode: false,
+      };
+
+      const controller = createUrlNavigationController({
+        getState: () => ({ ...state }),
+        setState: (patch) => {
+          state = { ...state, ...patch };
+        },
+        getDigestReviewRequested: () => false,
+        getCurrentLocationUrl: () => new URL(historyStack[historyIndex].href),
+        pushUrl: (nextUrl) => {
+          historyStack.splice(historyIndex + 1);
+          historyStack.push(new URL(nextUrl.href));
+          historyIndex = historyStack.length - 1;
+          // Mirror SvelteKit shallow pushState $effect calling syncFromUrl.
+          controller.syncFromUrl(new URL(historyStack[historyIndex].href));
+        },
+      });
+
+      expect(state.view).toBe("sources");
+
+      controller.go("discover");
+      expect(historyStack[historyIndex].pathname + historyStack[historyIndex].search).toBe("/");
+      expect(historyStack[historyIndex].searchParams.has("check_isbn")).toBe(false);
+      expect(historyStack[historyIndex].searchParams.has("check_q")).toBe(false);
+      expect(state.view).toBe("discover");
+
+      // Navigate forward to Shortlist, then press Back to Discover.
+      controller.go("saved");
+      expect(state.view).toBe("saved");
+      expect(historyStack[historyIndex].pathname + historyStack[historyIndex].search).toBe(
+        "/?view=saved",
+      );
+
+      historyIndex -= 1;
+      controller.syncFromUrl(new URL(historyStack[historyIndex].href));
+      expect(historyStack[historyIndex].pathname + historyStack[historyIndex].search).toBe("/");
+      expect(state.view).toBe("discover");
+    }
+
+    // Workspace reload URLs drop stale check_isbn and check_q for both Sources and Discover.
+    const sourcesReload = buildActiveWorkspaceReloadUrl({
+      baseUrl: isbnDeepLink,
+      activeView: "sources",
+      decisionFilter: "all",
+      digestMode: false,
+    });
+    expect(sourcesReload.pathname + sourcesReload.search).toBe("/?view=sources");
+    expect(sourcesReload.searchParams.has("check_isbn")).toBe(false);
+    expect(sourcesReload.searchParams.has("check_q")).toBe(false);
+
+    const discoverReload = buildActiveWorkspaceReloadUrl({
+      baseUrl: bareQueryDeepLink,
+      activeView: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+    });
+    expect(discoverReload.pathname + discoverReload.search).toBe("/");
+    expect(discoverReload.searchParams.has("check_isbn")).toBe(false);
+    expect(discoverReload.searchParams.has("check_q")).toBe(false);
+    expect(readUrlViewState(discoverReload).view).toBe("discover");
+  });
 });
