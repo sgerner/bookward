@@ -1082,7 +1082,7 @@ def test_off_schedule_saved_credentials_validate_and_allow_test_without_enabling
     monkeypatch.setattr(
         digest,
         "_smtp_send",
-        lambda cfg, subject, body: sent_emails.append((cfg["email_to"], subject)),
+        lambda cfg, subject, body, _html=None: sent_emails.append((cfg["email_to"], subject)),
     )
     saved_email = client.put(
         "/api/digest/settings",
@@ -2267,7 +2267,7 @@ def test_digest_quote_resurface_toggle_preview_formatting_and_atomic_stamping(
 
     fail_email = {"should_fail": True}
 
-    async def fake_email(_config, subject, body):
+    async def fake_email(_config, subject, body, _html=None):
         if fail_email["should_fail"]:
             raise RuntimeError("smtp temporary failure")
         sent_emails.append((subject, body))
@@ -2351,7 +2351,7 @@ def test_retry_delivery_stamps_only_persisted_original_quote_id(
             raise RuntimeError("discord temporary outage")
         sent_discords.append(payload)
 
-    async def fake_email(_config, subject, body):
+    async def fake_email(_config, subject, body, _html=None):
         sent_emails.append((subject, body))
 
     monkeypatch.setattr(digest, "_send_discord", fake_discord)
@@ -2445,7 +2445,7 @@ def test_retry_delivery_stamps_only_persisted_original_quote_id(
     sent_emails_2: list[tuple[str, str]] = []
     fail_email_2 = {"should_fail": True}
 
-    async def fake_email_2(_config, subject, body):
+    async def fake_email_2(_config, subject, body, _html=None):
         if fail_email_2["should_fail"]:
             raise RuntimeError("smtp temporary outage")
         sent_emails_2.append((subject, body))

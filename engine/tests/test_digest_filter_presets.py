@@ -337,7 +337,7 @@ def test_digest_preview_and_send_apply_discover_facets_before_maximum_books(
     async def fake_discord(_config, payload):
         sent_discord.append(payload)
 
-    async def fake_email(_config, subject, body):
+    async def fake_email(_config, subject, body, _html=None):
         sent_emails.append((subject, body))
 
     async def fake_webhook(_config, payload):
@@ -991,7 +991,7 @@ def test_digest_release_asc_sorts_before_maximum_books_truncation(tmp_path, monk
     async def fake_discord(_config, payload):
         sent_discord.append(payload)
 
-    async def fake_email(_config, subject, body):
+    async def fake_email(_config, subject, body, _html=None):
         sent_emails.append((subject, body))
 
     async def fake_webhook(_config, payload):

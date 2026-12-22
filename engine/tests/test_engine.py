@@ -6355,7 +6355,7 @@ def test_partial_digest_delivery_retries_only_failed_channel(database, monkeypat
         calls["discord"] += 1
         return "discord webhook"
 
-    async def email(_config, _subject, _body):
+    async def email(_config, _subject, _body, _html=None):
         calls["email"] += 1
         if calls["email"] == 1:
             raise RuntimeError("SMTP temporarily unavailable")
