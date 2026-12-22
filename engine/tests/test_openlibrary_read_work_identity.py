@@ -1,5 +1,6 @@
 import asyncio
 import socket
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -788,3 +789,126 @@ def test_read_verification_preserves_work_id_and_accepts_folded_diacritics_subti
     assert ingestion.read_metadata_refresh_remaining() == 0
 
 
+
+
+def _add_read_with_work_id(work_id: str) -> int:
+    with transaction() as con:
+        return int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,isbn,source,openlibrary_work_id) "
+                "VALUES(?,?,?,?,?,?)",
+                ("Sparse Book", "Test Author", 4, ISBN13, "manual", work_id),
+            ).lastrowid
+        )
+
+
+def _age_metadata_check(read_id: int, **age) -> None:
+    with transaction() as con:
+        con.execute(
+            "UPDATE read_metadata SET metadata_checked_at=? WHERE read_id=?",
+            ((datetime.now(UTC) - timedelta(**age)).isoformat(), read_id),
+        )
+
+
+@respx.mock
+def test_verified_work_without_details_is_not_looked_up_again_until_the_retry_window(
+    database, monkeypatch
+):
+    """A match with no description, genres, cover or date must not loop forever."""
+    pin_openlibrary_dns(monkeypatch)
+    read_id = _add_read_with_work_id("/works/OL77W")
+    work = respx.get(f"https://{PINNED_ADDRESS}/works/OL77W.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "key": "/works/OL77W",
+                "title": "Sparse Book",
+                "authors": [{"author": {"key": "/authors/OL77A"}}],
+            },
+        )
+    )
+    respx.get(f"https://{PINNED_ADDRESS}/authors/OL77A.json").mock(
+        return_value=httpx.Response(
+            200, json={"key": "/authors/OL77A", "name": "Test Author"}
+        )
+    )
+
+    # The first refresh and the later re-verification must both settle.
+    for expected_calls in (1, 2):
+        result = asyncio.run(ingestion.refresh_read_metadata())
+        assert (result["checked"], result["remaining"]) == (1, 0)
+        assert work.call_count == expected_calls
+        _age_metadata_check(read_id, days=2)
+        assert ingestion.read_metadata_refresh_remaining() == 0
+        _age_metadata_check(read_id, days=31)
+        assert ingestion.read_metadata_refresh_remaining() == 1
+
+
+@pytest.mark.parametrize(
+    "provenance",
+    [
+        "{}",
+        "[]",
+        '{"source_payloads":[{"provider":"openlibrary","provider_id":"/works/OL77W",'
+        '"payload":{"title":"Another Book","authors":["Someone Else"]}}]}',
+        '{"fetch_trace":[{"provider":"openlibrary","query_kind":"verified_work_id",'
+        '"status":"matched"}]}',
+    ],
+)
+@pytest.mark.parametrize("cached_work_id", ["/works/OL77W", "/works/OL88W", ""])
+def test_any_completed_lookup_waits_before_the_same_book_is_retried(
+    database, provenance, cached_work_id
+):
+    """Whatever a lookup saved, an unchanged book is never due again immediately."""
+    read_id = _add_read_with_work_id("/works/OL77W")
+    read = row("SELECT * FROM reads WHERE id=?", (read_id,))
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_hash,"
+            "metadata_provenance,metadata_checked_at) VALUES(?,?,?,?,?)",
+            (
+                read_id,
+                cached_work_id,
+                read_metadata_identity_hash(read),
+                provenance,
+                datetime.now(UTC).isoformat(),
+            ),
+        )
+    assert ingestion.read_metadata_refresh_remaining() == 0
+
+    with transaction() as con:
+        con.execute("UPDATE reads SET title='Corrected title' WHERE id=?", (read_id,))
+    assert ingestion.read_metadata_refresh_remaining() == 1
+
+
+def test_rejected_work_id_is_not_reassigned_immediately(database):
+    """Otherwise the two lookup jobs could hand the same bad ID back and forth."""
+    read_id = _add_read_with_work_id("/works/OL77W")
+    with transaction() as con:
+        source_id = con.execute(
+            "INSERT INTO sources(name,kind,url,enabled) VALUES('Test','web','https://example.com/x',1)"
+        ).lastrowid
+        candidate_id = con.execute(
+            "INSERT INTO candidates(title,author,status,normalized_key,source_id) "
+            "VALUES('Different Book','Test Author','recommended','different',?)",
+            (source_id,),
+        ).lastrowid
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,openlibrary_work_id) "
+            "VALUES(?,'accepted','/works/OL99W')",
+            (candidate_id,),
+        )
+    with transaction() as con:
+        con.execute("UPDATE reads SET openlibrary_work_id='' WHERE id=?", (read_id,))
+    # Without a rejection this book is a normal target for the ID job.
+    assert ingestion.read_work_identities_refresh_remaining() == 1
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE reads SET openlibrary_work_id='/works/OL77W' WHERE id=?", (read_id,)
+        )
+    read = row("SELECT * FROM reads WHERE id=?", (read_id,))
+    assert ingestion._clear_contradicted_read_work_id(
+        read_id, read_metadata_identity_hash(read), "/works/OL77W"
+    )
+    assert ingestion.read_work_identities_refresh_remaining() == 0

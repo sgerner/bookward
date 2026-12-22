@@ -6295,10 +6295,7 @@ def _read_metadata_attempt_is_due(read, retry_before):
     cached_work_id = book_openlibrary_work_id(
         {"openlibrary_work_id": read.get("cached_work_id") or ""}
     )
-    if (
-        str(read.get("cached_identity_hash") or "") != read_metadata_identity_hash(read)
-        or (current_work_id and cached_work_id and cached_work_id != current_work_id)
-    ):
+    if str(read.get("cached_identity_hash") or "") != read_metadata_identity_hash(read):
         return True
     attempted_at = read.get("metadata_checked_at")
     if not attempted_at:
@@ -6309,6 +6306,13 @@ def _read_metadata_attempt_is_due(read, retry_before):
         return True
     if attempted.tzinfo is None:
         attempted = attempted.replace(tzinfo=UTC)
+    transient_retry_before = datetime.now(UTC) - timedelta(hours=READ_METADATA_TRANSIENT_RETRY_HOURS)
+    if attempted > transient_retry_before:
+        # The job requeues itself while reads are due, so a completed lookup must
+        # always wait, whatever it saved. Otherwise one odd book loops forever.
+        return False
+    if current_work_id and cached_work_id and cached_work_id != current_work_id:
+        return True
     try:
         provenance = json.loads(read.get("cached_metadata_provenance") or "{}")
     except (TypeError, ValueError, json.JSONDecodeError):
@@ -6377,10 +6381,7 @@ def _read_metadata_attempt_is_due(read, retry_before):
             )
         ):
             return True
-    if transient:
-        transient_retry_before = datetime.now(UTC) - timedelta(hours=READ_METADATA_TRANSIENT_RETRY_HOURS)
-        return attempted <= transient_retry_before
-    return attempted <= retry_before
+    return transient or attempted <= retry_before
 
 
 def _openlibrary_work_identity_match(metadata, read) -> tuple[bool, bool, bool]:
@@ -6833,6 +6834,8 @@ def _read_metadata_provenance_for_storage(existing, attempt, fields_added, verif
             if isinstance(source, dict) and source.get("provider") and source.get("provider_id"):
                 needed_sources.add((str(source["provider"]), str(source["provider_id"])))
     payload_by_source = {}
+    # Keep every payload behind this verification, even when it added no fields:
+    # the due check compares its title and author with the read.
     for provenance in (previous, attempt):
         payloads = provenance.get("source_payloads", []) if isinstance(provenance, dict) else []
         if not isinstance(payloads, list):
@@ -6841,7 +6844,7 @@ def _read_metadata_provenance_for_storage(existing, attempt, fields_added, verif
             if not isinstance(source, dict):
                 continue
             pair = (str(source.get("provider") or ""), str(source.get("provider_id") or ""))
-            if pair in needed_sources and isinstance(source.get("payload"), dict):
+            if (provenance is attempt or pair in needed_sources) and isinstance(source.get("payload"), dict):
                 payload_by_source[pair] = source
 
     combined = dict(attempt)
@@ -7029,9 +7032,10 @@ def _clear_contradicted_read_work_id(
             or book_openlibrary_work_id(current_dict) != expected_work_id
         ):
             return False
+        # Stamp the lookup so the identity job does not reassign the same ID at once.
         con.execute(
-            "UPDATE reads SET openlibrary_work_id='',openlibrary_lookup_attempted_at=NULL WHERE id=?",
-            (read_id,),
+            "UPDATE reads SET openlibrary_work_id='',openlibrary_lookup_attempted_at=? WHERE id=?",
+            (datetime.now(UTC).isoformat(), read_id),
         )
         return True
 
