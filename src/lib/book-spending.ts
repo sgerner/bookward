@@ -1,0 +1,771 @@
+import {
+  normalizeAcquiredAt,
+  normalizeAcquisitionSource,
+} from "./shelf-acquisition.js";
+
+export const UNSPECIFIED_CURRENCY_KEY = "UNSPECIFIED";
+
+export type ParsedPurchasePrice =
+  | { status: "empty" }
+  | { status: "free"; amount: 0; currencyKey: string | null; raw: string }
+  | { status: "parsed"; amount: number; currencyKey: string; raw: string }
+  | { status: "unparsed"; raw: string };
+
+export type SpendingSourceItem = {
+  id?: number;
+  title?: string;
+  owned?: boolean | null;
+  acquisition_source?: string | null;
+  acquired_at?: string | null;
+  purchase_price?: string | null;
+};
+
+export type CurrencyTotal = {
+  currencyKey: string;
+  amount: number;
+  formatted: string;
+  pricedCount: number;
+};
+
+export type AcquisitionSourceCount = {
+  key: string;
+  name: string;
+  count: number;
+  percentage: number;
+};
+
+export type YearlySpendingBucket = {
+  year: string;
+  acquiredCount: number;
+  pricedCount: number;
+  freeCount: number;
+  unparsedCount: number;
+  totalsByCurrency: CurrencyTotal[];
+};
+
+export type BacklogValueSummary = {
+  ownedUnreadCount: number;
+  pricedCount: number;
+  freeCount: number;
+  unparsedCount: number;
+  totalsByCurrency: CurrencyTotal[];
+  shortlistLoaded: boolean;
+  shortlistTotalCount: number;
+  unloadedShortlist: boolean;
+};
+
+export type YearScopedSpendingSummary = {
+  year: string;
+  acquiredCount: number;
+  pricedCount: number;
+  freeCount: number;
+  unparsedCount: number;
+  totalsByCurrency: CurrencyTotal[];
+  topSources: AcquisitionSourceCount[];
+  hasData: boolean;
+};
+
+export type BookSpendingAnalytics = {
+  totalBooksConsidered: number;
+  pricedCount: number;
+  freeCount: number;
+  unparsedCount: number;
+  unparsedSamples: string[];
+  totalsByCurrency: CurrencyTotal[];
+  yearlySpend: YearlySpendingBucket[];
+  undatedSpend: {
+    acquiredCount: number;
+    pricedCount: number;
+    freeCount: number;
+    unparsedCount: number;
+    totalsByCurrency: CurrencyTotal[];
+  };
+  topSources: AcquisitionSourceCount[];
+  backlog: BacklogValueSummary;
+  hasData: boolean;
+};
+
+const ISO_CURRENCY_CODES = new Set<string>([
+  "AED",
+  "AFN",
+  "ALL",
+  "AMD",
+  "ANG",
+  "AOA",
+  "ARS",
+  "AUD",
+  "AWG",
+  "AZN",
+  "BAM",
+  "BBD",
+  "BDT",
+  "BGN",
+  "BHD",
+  "BIF",
+  "BMD",
+  "BND",
+  "BOB",
+  "BRL",
+  "BSD",
+  "BTN",
+  "BWP",
+  "BYN",
+  "BZD",
+  "CAD",
+  "CDF",
+  "CHF",
+  "CLP",
+  "CNY",
+  "COP",
+  "CRC",
+  "CUP",
+  "CVE",
+  "CZK",
+  "DJF",
+  "DKK",
+  "DOP",
+  "DZD",
+  "EGP",
+  "ERN",
+  "ETB",
+  "EUR",
+  "FJD",
+  "FKP",
+  "GBP",
+  "GEL",
+  "GHS",
+  "GIP",
+  "GMD",
+  "GNF",
+  "GTQ",
+  "GYD",
+  "HKD",
+  "HNL",
+  "HRK",
+  "HTG",
+  "HUF",
+  "IDR",
+  "ILS",
+  "INR",
+  "IQD",
+  "IRR",
+  "ISK",
+  "JMD",
+  "JOD",
+  "JPY",
+  "KES",
+  "KGS",
+  "KHR",
+  "KMF",
+  "KPW",
+  "KRW",
+  "KWD",
+  "KYD",
+  "KZT",
+  "LAK",
+  "LBP",
+  "LKR",
+  "LRD",
+  "LSL",
+  "LYD",
+  "MAD",
+  "MDL",
+  "MGA",
+  "MKD",
+  "MMK",
+  "MNT",
+  "MOP",
+  "MRU",
+  "MUR",
+  "MVR",
+  "MWK",
+  "MXN",
+  "MYR",
+  "MZN",
+  "NAD",
+  "NGN",
+  "NIO",
+  "NOK",
+  "NPR",
+  "NZD",
+  "OMR",
+  "PAB",
+  "PEN",
+  "PGK",
+  "PHP",
+  "PKR",
+  "PLN",
+  "PYG",
+  "QAR",
+  "RON",
+  "RSD",
+  "RUB",
+  "RWF",
+  "SAR",
+  "SBD",
+  "SCR",
+  "SDG",
+  "SEK",
+  "SGD",
+  "SHP",
+  "SLE",
+  "SLL",
+  "SOS",
+  "SRD",
+  "SSP",
+  "STN",
+  "SYP",
+  "SZL",
+  "THB",
+  "TJS",
+  "TMT",
+  "TND",
+  "TOP",
+  "TRY",
+  "TTD",
+  "TWD",
+  "TZS",
+  "UAH",
+  "UGX",
+  "USD",
+  "UYU",
+  "UZS",
+  "VES",
+  "VND",
+  "VUV",
+  "WST",
+  "XAF",
+  "XCD",
+  "XOF",
+  "XPF",
+  "YER",
+  "ZAR",
+  "ZMW",
+  "ZWL",
+]);
+
+// Ordered longest-first so multi-character symbols match before "$", "¥", etc.
+const PREFIX_CURRENCY_SYMBOLS: ReadonlyArray<readonly [string, string]> = [
+  ["US$", "USD"],
+  ["CA$", "CAD"],
+  ["AU$", "AUD"],
+  ["NZ$", "NZD"],
+  ["HK$", "HKD"],
+  ["SG$", "SGD"],
+  ["JP¥", "JPY"],
+  ["CN¥", "CNY"],
+  ["C$", "CAD"],
+  ["A$", "AUD"],
+  ["S$", "SGD"],
+  ["$", "USD"],
+  ["€", "EUR"],
+  ["£", "GBP"],
+  ["¥", "JPY"],
+  ["₹", "INR"],
+  ["₩", "KRW"],
+];
+
+const SUFFIX_CURRENCY_SYMBOLS: ReadonlyArray<readonly [string, string]> = [
+  ["US$", "USD"],
+  ["CA$", "CAD"],
+  ["AU$", "AUD"],
+  ["NZ$", "NZD"],
+  ["HK$", "HKD"],
+  ["$", "USD"],
+  ["€", "EUR"],
+  ["£", "GBP"],
+  ["¥", "JPY"],
+  ["₹", "INR"],
+  ["₩", "KRW"],
+];
+
+const INTEGER_RE = /^\d+$/;
+const US_DECIMAL_RE = /^\d+\.\d{1,2}$/;
+const US_THOUSANDS_DECIMAL_RE = /^\d{1,3}(?:,\d{3})+\.\d{1,2}$/;
+const US_THOUSANDS_INT_RE = /^\d{1,3}(?:,\d{3})+$/;
+const EU_DECIMAL_RE = /^\d+,\d{1,2}$/;
+const EU_THOUSANDS_DECIMAL_RE = /^\d{1,3}(?:\.\d{3})+,\d{1,2}$/;
+const EU_THOUSANDS_INT_RE = /^\d{1,3}(?:\.\d{3})+$/;
+
+function roundCurrencyAmount(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function parseNonNegativeNumericToken(token: string): number | null {
+  if (!token || token.length > 20) return null;
+
+  let normalized: string | null = null;
+  if (INTEGER_RE.test(token) || US_DECIMAL_RE.test(token)) {
+    normalized = token;
+  } else if (
+    US_THOUSANDS_DECIMAL_RE.test(token) ||
+    US_THOUSANDS_INT_RE.test(token)
+  ) {
+    normalized = token.replaceAll(",", "");
+  } else if (EU_DECIMAL_RE.test(token)) {
+    normalized = token.replace(",", ".");
+  } else if (EU_THOUSANDS_DECIMAL_RE.test(token)) {
+    normalized = token.replaceAll(".", "").replace(",", ".");
+  } else if (EU_THOUSANDS_INT_RE.test(token)) {
+    normalized = token.replaceAll(".", "");
+  }
+
+  if (normalized === null) return null;
+  const parsed = Number(normalized);
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  return roundCurrencyAmount(parsed);
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function extractLeadingIsoCode(
+  input: string,
+): { code: string; rest: string } | null {
+  if (input.length < 4) return null;
+  const c0 = input.charCodeAt(0);
+  const c1 = input.charCodeAt(1);
+  const c2 = input.charCodeAt(2);
+  if (!isAsciiLetter(c0) || !isAsciiLetter(c1) || !isAsciiLetter(c2)) {
+    return null;
+  }
+  const fourth = input.charAt(3);
+  if (fourth !== " " && (fourth < "0" || fourth > "9")) {
+    return null;
+  }
+  const code = input.slice(0, 3).toUpperCase();
+  if (!ISO_CURRENCY_CODES.has(code)) return null;
+  return { code, rest: input.slice(3).trim() };
+}
+
+function extractTrailingIsoCode(
+  input: string,
+): { code: string; rest: string } | null {
+  if (input.length < 4) return null;
+  const len = input.length;
+  const c0 = input.charCodeAt(len - 3);
+  const c1 = input.charCodeAt(len - 2);
+  const c2 = input.charCodeAt(len - 1);
+  if (!isAsciiLetter(c0) || !isAsciiLetter(c1) || !isAsciiLetter(c2)) {
+    return null;
+  }
+  const before = input.charAt(len - 4);
+  if (before !== " " && (before < "0" || before > "9")) {
+    return null;
+  }
+  const code = input.slice(len - 3).toUpperCase();
+  if (!ISO_CURRENCY_CODES.has(code)) return null;
+  return { code, rest: input.slice(0, len - 3).trim() };
+}
+
+export function parsePurchasePrice(
+  raw: string | null | undefined,
+): ParsedPurchasePrice {
+  if (typeof raw !== "string") return { status: "empty" };
+  const cleaned = raw.trim();
+  if (!cleaned) return { status: "empty" };
+  if (cleaned.length > 64) return { status: "unparsed", raw: cleaned };
+
+  if (cleaned.toLowerCase() === "free") {
+    return { status: "free", amount: 0, currencyKey: null, raw: cleaned };
+  }
+
+  // Collapse internal whitespace linearly without regex backtracking.
+  const compact = cleaned.split(/\s+/).join(" ");
+
+  let currencyKey: string | null = null;
+  let numericPart = compact;
+
+  // 1. Check prefix currency symbols (case-insensitive for US$, CA$, etc.).
+  const upperCompact = compact.toUpperCase();
+  for (const [symbol, iso] of PREFIX_CURRENCY_SYMBOLS) {
+    if (upperCompact.startsWith(symbol)) {
+      currencyKey = iso;
+      numericPart = compact.slice(symbol.length).trim();
+      break;
+    }
+  }
+
+  // 2. If no prefix symbol, check suffix currency symbols.
+  if (currencyKey === null) {
+    for (const [symbol, iso] of SUFFIX_CURRENCY_SYMBOLS) {
+      if (upperCompact.endsWith(symbol)) {
+        currencyKey = iso;
+        numericPart = compact.slice(0, compact.length - symbol.length).trim();
+        break;
+      }
+    }
+  }
+
+  // 3. If no symbol, check leading or trailing 3-letter ISO currency code.
+  if (currencyKey === null) {
+    const leading = extractLeadingIsoCode(compact);
+    if (leading) {
+      currencyKey = leading.code;
+      numericPart = leading.rest;
+    } else {
+      const trailing = extractTrailingIsoCode(compact);
+      if (trailing) {
+        currencyKey = trailing.code;
+        numericPart = trailing.rest;
+      }
+    }
+  }
+
+  const amount = parseNonNegativeNumericToken(numericPart);
+  if (amount === null) {
+    return { status: "unparsed", raw: cleaned };
+  }
+
+  if (amount === 0) {
+    return { status: "free", amount: 0, currencyKey, raw: cleaned };
+  }
+
+  return {
+    status: "parsed",
+    amount,
+    currencyKey: currencyKey ?? UNSPECIFIED_CURRENCY_KEY,
+    raw: cleaned,
+  };
+}
+
+export function formatCurrencyAmount(
+  amount: number,
+  currencyKey: string,
+): string {
+  const rounded = roundCurrencyAmount(amount);
+  if (currencyKey === UNSPECIFIED_CURRENCY_KEY) {
+    const formattedNumber = rounded.toLocaleString("en-US", {
+      minimumFractionDigits: Number.isInteger(rounded) ? 0 : 2,
+      maximumFractionDigits: 2,
+    });
+    return `${formattedNumber} (no currency)`;
+  }
+
+  try {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: currencyKey,
+    }).format(rounded);
+  } catch {
+    const formattedNumber = rounded.toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    return `${currencyKey} ${formattedNumber}`;
+  }
+}
+
+export function extractAcquiredYear(
+  acquiredAt: string | null | undefined,
+): string | null {
+  const normalized = normalizeAcquiredAt(acquiredAt);
+  if (!normalized) return null;
+  return normalized.slice(0, 4);
+}
+
+type MutableCurrencyBucket = {
+  amount: number;
+  pricedCount: number;
+};
+
+function addCurrencyAmount(
+  map: Map<string, MutableCurrencyBucket>,
+  currencyKey: string,
+  amount: number,
+): void {
+  const existing = map.get(currencyKey);
+  if (existing) {
+    existing.amount = roundCurrencyAmount(existing.amount + amount);
+    existing.pricedCount += 1;
+  } else {
+    map.set(currencyKey, {
+      amount: roundCurrencyAmount(amount),
+      pricedCount: 1,
+    });
+  }
+}
+
+function finalizeCurrencyTotals(
+  map: Map<string, MutableCurrencyBucket>,
+): CurrencyTotal[] {
+  return Array.from(map.entries())
+    .map(([currencyKey, bucket]) => ({
+      currencyKey,
+      amount: bucket.amount,
+      formatted: formatCurrencyAmount(bucket.amount, currencyKey),
+      pricedCount: bucket.pricedCount,
+    }))
+    .sort((left, right) => {
+      if (right.pricedCount !== left.pricedCount) {
+        return right.pricedCount - left.pricedCount;
+      }
+      if (left.currencyKey === UNSPECIFIED_CURRENCY_KEY) return 1;
+      if (right.currencyKey === UNSPECIFIED_CURRENCY_KEY) return -1;
+      return left.currencyKey.localeCompare(right.currencyKey);
+    });
+}
+
+function collectTopSources(
+  items: Iterable<SpendingSourceItem>,
+  limit = 6,
+): AcquisitionSourceCount[] {
+  const sourceMap = new Map<string, { name: string; count: number }>();
+  let totalWithSource = 0;
+
+  for (const item of items) {
+    const normalized = normalizeAcquisitionSource(item.acquisition_source);
+    if (!normalized) continue;
+    totalWithSource += 1;
+    const key = normalized.toLowerCase();
+    const existing = sourceMap.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      sourceMap.set(key, { name: normalized, count: 1 });
+    }
+  }
+
+  return Array.from(sourceMap.entries())
+    .map(([key, bucket]) => ({
+      key,
+      name: bucket.name,
+      count: bucket.count,
+      percentage:
+        totalWithSource > 0 ? (bucket.count / totalWithSource) * 100 : 0,
+    }))
+    .sort((left, right) => {
+      if (right.count !== left.count) return right.count - left.count;
+      return left.name.localeCompare(right.name);
+    })
+    .slice(0, limit);
+}
+
+export function computeYearScopedSpending(
+  items: readonly SpendingSourceItem[],
+  year: string,
+  options?: {
+    finishedItemsInYear?: readonly SpendingSourceItem[];
+    topSourceLimit?: number;
+  },
+): YearScopedSpendingSummary {
+  const currencyMap = new Map<string, MutableCurrencyBucket>();
+  let acquiredCount = 0;
+  let pricedCount = 0;
+  let freeCount = 0;
+  let unparsedCount = 0;
+
+  const sourcePool = new Set<SpendingSourceItem>();
+
+  for (const item of items) {
+    if (extractAcquiredYear(item.acquired_at) !== year) continue;
+    acquiredCount += 1;
+    sourcePool.add(item);
+
+    const parsed = parsePurchasePrice(item.purchase_price);
+    if (parsed.status === "parsed") {
+      pricedCount += 1;
+      addCurrencyAmount(currencyMap, parsed.currencyKey, parsed.amount);
+    } else if (parsed.status === "free") {
+      freeCount += 1;
+    } else if (parsed.status === "unparsed") {
+      unparsedCount += 1;
+    }
+  }
+
+  if (options?.finishedItemsInYear) {
+    for (const item of options.finishedItemsInYear) {
+      sourcePool.add(item);
+    }
+  }
+
+  const totalsByCurrency = finalizeCurrencyTotals(currencyMap);
+  const topSources = collectTopSources(
+    sourcePool,
+    options?.topSourceLimit ?? 5,
+  );
+  const hasData =
+    pricedCount > 0 ||
+    freeCount > 0 ||
+    unparsedCount > 0 ||
+    topSources.length > 0;
+
+  return {
+    year,
+    acquiredCount,
+    pricedCount,
+    freeCount,
+    unparsedCount,
+    totalsByCurrency,
+    topSources,
+    hasData,
+  };
+}
+
+export function computeBookSpendingAnalytics(
+  readItems: readonly SpendingSourceItem[],
+  options?: {
+    shortlistItems?: readonly SpendingSourceItem[];
+    shortlistCount?: number;
+    shortlistLoaded?: boolean;
+    topSourceLimit?: number;
+  },
+): BookSpendingAnalytics {
+  const shortlistLoaded = options?.shortlistLoaded ?? true;
+  const shortlistItems = shortlistLoaded ? (options?.shortlistItems ?? []) : [];
+  const shortlistTotalCount =
+    typeof options?.shortlistCount === "number"
+      ? options.shortlistCount
+      : shortlistItems.length;
+  const unloadedShortlist = !shortlistLoaded && shortlistTotalCount > 0;
+
+  const allItems: SpendingSourceItem[] = [...readItems, ...shortlistItems];
+
+  const overallCurrencyMap = new Map<string, MutableCurrencyBucket>();
+  const yearlyBuckets = new Map<
+    string,
+    {
+      acquiredCount: number;
+      pricedCount: number;
+      freeCount: number;
+      unparsedCount: number;
+      currencyMap: Map<string, MutableCurrencyBucket>;
+    }
+  >();
+  const undatedCurrencyMap = new Map<string, MutableCurrencyBucket>();
+  let undatedAcquiredCount = 0;
+  let undatedPricedCount = 0;
+  let undatedFreeCount = 0;
+  let undatedUnparsedCount = 0;
+
+  let pricedCount = 0;
+  let freeCount = 0;
+  let unparsedCount = 0;
+  const unparsedSamples: string[] = [];
+  const seenUnparsed = new Set<string>();
+
+  for (const item of allItems) {
+    const acquiredYear = extractAcquiredYear(item.acquired_at);
+    const parsed = parsePurchasePrice(item.purchase_price);
+
+    if (parsed.status === "parsed") {
+      pricedCount += 1;
+      addCurrencyAmount(overallCurrencyMap, parsed.currencyKey, parsed.amount);
+    } else if (parsed.status === "free") {
+      freeCount += 1;
+    } else if (parsed.status === "unparsed") {
+      unparsedCount += 1;
+      const sampleKey = parsed.raw.toLowerCase();
+      if (!seenUnparsed.has(sampleKey) && unparsedSamples.length < 3) {
+        seenUnparsed.add(sampleKey);
+        unparsedSamples.push(parsed.raw);
+      }
+    }
+
+    if (acquiredYear) {
+      let bucket = yearlyBuckets.get(acquiredYear);
+      if (!bucket) {
+        bucket = {
+          acquiredCount: 0,
+          pricedCount: 0,
+          freeCount: 0,
+          unparsedCount: 0,
+          currencyMap: new Map(),
+        };
+        yearlyBuckets.set(acquiredYear, bucket);
+      }
+      bucket.acquiredCount += 1;
+      if (parsed.status === "parsed") {
+        bucket.pricedCount += 1;
+        addCurrencyAmount(bucket.currencyMap, parsed.currencyKey, parsed.amount);
+      } else if (parsed.status === "free") {
+        bucket.freeCount += 1;
+      } else if (parsed.status === "unparsed") {
+        bucket.unparsedCount += 1;
+      }
+    } else if (parsed.status !== "empty") {
+      undatedAcquiredCount += 1;
+      if (parsed.status === "parsed") {
+        undatedPricedCount += 1;
+        addCurrencyAmount(undatedCurrencyMap, parsed.currencyKey, parsed.amount);
+      } else if (parsed.status === "free") {
+        undatedFreeCount += 1;
+      } else if (parsed.status === "unparsed") {
+        undatedUnparsedCount += 1;
+      }
+    }
+  }
+
+  const yearlySpend: YearlySpendingBucket[] = Array.from(yearlyBuckets.entries())
+    .map(([year, bucket]) => ({
+      year,
+      acquiredCount: bucket.acquiredCount,
+      pricedCount: bucket.pricedCount,
+      freeCount: bucket.freeCount,
+      unparsedCount: bucket.unparsedCount,
+      totalsByCurrency: finalizeCurrencyTotals(bucket.currencyMap),
+    }))
+    .sort((left, right) => right.year.localeCompare(left.year));
+
+  const backlogCurrencyMap = new Map<string, MutableCurrencyBucket>();
+  let ownedUnreadCount = 0;
+  let backlogPricedCount = 0;
+  let backlogFreeCount = 0;
+  let backlogUnparsedCount = 0;
+
+  for (const item of shortlistItems) {
+    if (item.owned !== true) continue;
+    ownedUnreadCount += 1;
+    const parsed = parsePurchasePrice(item.purchase_price);
+    if (parsed.status === "parsed") {
+      backlogPricedCount += 1;
+      addCurrencyAmount(backlogCurrencyMap, parsed.currencyKey, parsed.amount);
+    } else if (parsed.status === "free") {
+      backlogFreeCount += 1;
+    } else if (parsed.status === "unparsed") {
+      backlogUnparsedCount += 1;
+    }
+  }
+
+  const topSources = collectTopSources(allItems, options?.topSourceLimit ?? 6);
+  const totalsByCurrency = finalizeCurrencyTotals(overallCurrencyMap);
+  const backlogTotalsByCurrency = finalizeCurrencyTotals(backlogCurrencyMap);
+
+  const hasData =
+    pricedCount > 0 ||
+    freeCount > 0 ||
+    unparsedCount > 0 ||
+    yearlySpend.length > 0 ||
+    topSources.length > 0 ||
+    ownedUnreadCount > 0;
+
+  return {
+    totalBooksConsidered: allItems.length,
+    pricedCount,
+    freeCount,
+    unparsedCount,
+    unparsedSamples,
+    totalsByCurrency,
+    yearlySpend,
+    undatedSpend: {
+      acquiredCount: undatedAcquiredCount,
+      pricedCount: undatedPricedCount,
+      freeCount: undatedFreeCount,
+      unparsedCount: undatedUnparsedCount,
+      totalsByCurrency: finalizeCurrencyTotals(undatedCurrencyMap),
+    },
+    topSources,
+    backlog: {
+      ownedUnreadCount,
+      pricedCount: backlogPricedCount,
+      freeCount: backlogFreeCount,
+      unparsedCount: backlogUnparsedCount,
+      totalsByCurrency: backlogTotalsByCurrency,
+      shortlistLoaded,
+      shortlistTotalCount,
+      unloadedShortlist,
+    },
+    hasData,
+  };
+}

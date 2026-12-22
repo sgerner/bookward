@@ -600,4 +600,90 @@ describe("reading-year-wrap-up", () => {
     expect(markdown).toContain("**Average rating:** +0.50★");
     expect(markdown).toContain("- Hopeful: 2 vs 0 (+2)");
   });
+
+  it("computes year-scoped spending by acquired_at, top sources, and includes them in Markdown export", () => {
+    const items: WrapUpSourceItem[] = [
+      {
+        id: 1,
+        title: "Book One",
+        author: "Author One",
+        rating: 5,
+        read_at: "2026-03-14",
+        acquired_at: "2026-01-20",
+        purchase_price: "$18.50",
+        acquisition_source: "Powell's",
+        owned: true,
+      },
+      {
+        id: 2,
+        title: "Book Two",
+        author: "Author Two",
+        rating: 4.5,
+        read_at: "2026-05-01",
+        acquired_at: "2026-02",
+        purchase_price: "12 EUR",
+        acquisition_source: "powell's",
+        owned: true,
+      },
+      {
+        id: 3,
+        title: "Library Read",
+        author: "Author Three",
+        rating: 4,
+        read_at: "2026-06-10",
+        acquired_at: "2026",
+        purchase_price: "Free",
+        acquisition_source: "Library",
+        owned: false,
+      },
+      {
+        id: 4,
+        title: "Unparsed Price Read",
+        author: "Author Four",
+        rating: 4,
+        read_at: "2026-08-01",
+        acquired_at: "2026-07-01",
+        purchase_price: "Gift",
+        acquisition_source: "Friend",
+        owned: true,
+      },
+      {
+        id: 5,
+        title: "Prior Year Purchase",
+        author: "Author Five",
+        rating: 5,
+        read_at: "2026-09-01",
+        acquired_at: "2024-10-15",
+        purchase_price: "$50.00",
+        acquisition_source: "Old Store",
+        owned: true,
+      },
+    ];
+
+    const wrapUp = computeReadingYearWrapUp(items, "2026");
+
+    expect(wrapUp.spending.hasData).toBe(true);
+    expect(wrapUp.spending.acquiredCount).toBe(4);
+    expect(wrapUp.spending.pricedCount).toBe(2);
+    expect(wrapUp.spending.freeCount).toBe(1);
+    expect(wrapUp.spending.unparsedCount).toBe(1);
+    expect(
+      wrapUp.spending.totalsByCurrency.map((c) => [c.currencyKey, c.amount]),
+    ).toEqual([
+      ["EUR", 12],
+      ["USD", 18.5],
+    ]);
+    expect(wrapUp.spending.topSources[0]).toMatchObject({
+      name: "Powell's",
+      count: 2,
+    });
+
+    const markdown = formatReadingYearWrapUpMarkdown(wrapUp);
+    expect(markdown).toContain("## Spending & Acquisition");
+    expect(markdown).toContain("€12.00 (1 book)");
+    expect(markdown).toContain("$18.50 (1 book)");
+    expect(markdown).toContain("**Free / zero-cost acquisitions:** 1 book");
+    expect(markdown).toContain("1 purchase price could not be parsed");
+    expect(markdown).toContain("- Powell's: 2");
+  });
 });

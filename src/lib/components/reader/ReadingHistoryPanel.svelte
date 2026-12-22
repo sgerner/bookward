@@ -224,6 +224,8 @@
   } from "#lib/reading-challenges.js";
   import AssignToPromptControl from "./AssignToPromptControl.svelte";
   import ReadingChallengesSection from "./ReadingChallengesSection.svelte";
+  import type { SpendingSourceItem } from "#lib/book-spending.js";
+  import BookSpendingSection from "./BookSpendingSection.svelte";
   import ReadingWrapUpSection from "./ReadingWrapUpSection.svelte";
   import type { WrapUpDnfDecisionItem } from "#lib/reading-year-wrap-up.js";
   import {
@@ -385,6 +387,9 @@
     onRefreshCustomLists = undefined,
     dnfDecisions = [],
     decisionsHasMore = false,
+    shortlistBooks = [],
+    shortlistCount = 0,
+    shortlistLoaded = true,
     duplicateReviewOpenRequestVersion = 0,
   }: {
     cacheKey: object;
@@ -459,6 +464,9 @@
     onRefreshCustomLists?: () => Promise<void> | void;
     dnfDecisions?: readonly WrapUpDnfDecisionItem[];
     decisionsHasMore?: boolean;
+    shortlistBooks?: readonly SpendingSourceItem[];
+    shortlistCount?: number;
+    shortlistLoaded?: boolean;
     duplicateReviewOpenRequestVersion?: number;
   } = $props();
 
@@ -5155,6 +5163,12 @@
           {dnfDecisions}
           {decisionsHasMore}
           onSuccess={announceActionSuccess}
+        />
+        <BookSpendingSection
+          readItems={synchronizedReadingHistory}
+          {shortlistBooks}
+          {shortlistCount}
+          {shortlistLoaded}
         />
         {#if tasteSummaryOpen}
           <div

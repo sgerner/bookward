@@ -1365,6 +1365,99 @@
           </div>
         </div>
 
+        {#if wrapUp.spending.hasData}
+          <div
+            data-wrap-up-spending
+            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+          >
+            <div class="flex flex-wrap items-baseline justify-between gap-2">
+              <h4 class="text-xs font-semibold text-surface-950-50">
+                Spending &amp; acquisition ({wrapUp.year})
+              </h4>
+              {#if wrapUp.spending.acquiredCount > 0}
+                <span class="text-xs text-surface-700-300 tabular-nums">
+                  {wrapUp.spending.acquiredCount.toLocaleString("en-US")}
+                  {wrapUp.spending.acquiredCount === 1
+                    ? " book acquired"
+                    : " books acquired"}
+                </span>
+              {/if}
+            </div>
+
+            <div class="mt-2.5 grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div class="min-w-0 space-y-1.5" data-wrap-up-spending-totals>
+                <p class="text-[11px] font-medium text-surface-700-300">
+                  Yearly spend by date acquired
+                </p>
+                {#if wrapUp.spending.totalsByCurrency.length > 0}
+                  <div class="flex flex-wrap gap-1.5">
+                    {#each wrapUp.spending.totalsByCurrency as entry (entry.currencyKey)}
+                      <span
+                        data-wrap-up-currency={entry.currencyKey}
+                        class="rounded-full border border-surface-300-700/60 bg-surface-200-800/60 px-2.5 py-0.5 text-xs font-semibold text-surface-950-50 tabular-nums"
+                      >
+                        {entry.formatted}
+                        <span class="font-normal text-surface-700-300">
+                          ({entry.pricedCount})
+                        </span>
+                      </span>
+                    {/each}
+                  </div>
+                {:else if wrapUp.spending.freeCount > 0}
+                  <p class="text-xs text-surface-800-200 tabular-nums">
+                    {wrapUp.spending.freeCount.toLocaleString("en-US")} free /
+                    zero-cost
+                    {wrapUp.spending.freeCount === 1 ? " book" : " books"}
+                  </p>
+                {:else}
+                  <p class="text-xs text-surface-700-300">
+                    No purchase prices recorded for {wrapUp.year} acquisitions.
+                  </p>
+                {/if}
+                {#if wrapUp.spending.totalsByCurrency.length > 0 && wrapUp.spending.freeCount > 0}
+                  <p class="text-xs text-surface-700-300 tabular-nums">
+                    + {wrapUp.spending.freeCount.toLocaleString("en-US")} free /
+                    zero-cost
+                    {wrapUp.spending.freeCount === 1 ? " book" : " books"}
+                  </p>
+                {/if}
+                {#if wrapUp.spending.unparsedCount > 0}
+                  <p
+                    data-wrap-up-spending-unparsed
+                    class="text-reflow text-xs text-surface-700-300"
+                  >
+                    {wrapUp.spending.unparsedCount.toLocaleString("en-US")}
+                    unparsed
+                    {wrapUp.spending.unparsedCount === 1 ? " price" : " prices"}
+                    excluded from totals.
+                  </p>
+                {/if}
+              </div>
+
+              <div class="min-w-0 space-y-1.5" data-wrap-up-spending-sources>
+                <p class="text-[11px] font-medium text-surface-700-300">
+                  Top acquisition sources
+                </p>
+                {#if wrapUp.spending.topSources.length > 0}
+                  <div class="flex flex-wrap gap-1.5">
+                    {#each wrapUp.spending.topSources as source (source.key)}
+                      <span
+                        class="rounded-full border border-surface-300-700/60 bg-surface-200-800/60 px-2.5 py-0.5 text-xs text-surface-800-200 tabular-nums"
+                      >
+                        {source.name}: {source.count}
+                      </span>
+                    {/each}
+                  </div>
+                {:else}
+                  <p class="text-xs text-surface-700-300">
+                    No acquisition sources recorded.
+                  </p>
+                {/if}
+              </div>
+            </div>
+          </div>
+        {/if}
+
         {#if wrapUp.dnf.totalCount > 0 || wrapUp.dnf.hasMoreUnloaded}
           <div
             data-wrap-up-dnf

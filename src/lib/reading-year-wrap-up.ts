@@ -17,6 +17,10 @@ import {
   type BookPace,
 } from "./mood-pace.js";
 import {
+  computeYearScopedSpending,
+  type YearScopedSpendingSummary,
+} from "./book-spending.js";
+import {
   formatDnfReasonLabel,
   isRevisitLaterDnfBook,
   normalizeDnfAffectsTaste,
@@ -65,6 +69,9 @@ export type WrapUpSourceItem = Omit<TasteSummarySourceItem, "completions"> & {
   book_format?: BookFormat | string | null;
   owned?: boolean | null;
   cover_url?: string | null;
+  acquisition_source?: string | null;
+  acquired_at?: string | null;
+  purchase_price?: string | null;
 };
 
 export type WrapUpDnfDecisionItem = {
@@ -164,6 +171,7 @@ export type ReadingYearWrapUp = {
   topAuthors: TopAuthorSummary[];
   moods: MoodSummary[];
   paces: PaceSummary[];
+  spending: YearScopedSpendingSummary;
 };
 
 export type WrapUpDimensionShift = {
@@ -192,7 +200,6 @@ export type ReadingYearWrapUpComparison = {
   formatShifts: WrapUpDimensionShift[];
   moodShifts: WrapUpDimensionShift[];
   paceShifts: WrapUpDimensionShift[];
-  genreShifts: WrapUpDimensionShift[];
 };
 
 const MOOD_LABEL_BY_KEY = new Map<BookMood, string>(
@@ -483,6 +490,7 @@ export function computeReadingYearWrapUp(
   >();
 
   const finishedBooks: YearlyBookHighlight[] = [];
+  const finishedSourceItems: WrapUpSourceItem[] = [];
 
   for (const item of items) {
     const orderedCompletions = resolveChronologicalCompletions(item);
@@ -505,6 +513,7 @@ export function computeReadingYearWrapUp(
     if (matchedInYear.length === 0) continue;
 
     uniqueBooksFinished += 1;
+    finishedSourceItems.push(item);
     const validPages = parseValidPageCount(item.page_count);
     const validAudioMinutes = normalizeAudioMinutes(item.audio_minutes);
     let bestBookRating: number | null = null;
@@ -858,6 +867,9 @@ export function computeReadingYearWrapUp(
     options?.dnfDecisions ?? [],
     options?.decisionsHasMore ?? false,
   );
+  const spending = computeYearScopedSpending(items, year, {
+    finishedItemsInYear: finishedSourceItems,
+  });
 
   return {
     year,
@@ -891,6 +903,7 @@ export function computeReadingYearWrapUp(
     topAuthors,
     moods,
     paces,
+    spending,
   };
 }
 
@@ -998,22 +1011,6 @@ export function compareReadingYearWrapUps(
     paceShifts: buildDimensionShifts(primary.paces, baseline.paces, {
       preserveOrder: true,
     }),
-    genreShifts: buildDimensionShifts(
-      primary.topGenres.map((g) => ({
-        key: g.key,
-        label: g.name,
-        count: g.count,
-        percentage: g.percentage,
-        meanRating: g.meanRating,
-      })),
-      baseline.topGenres.map((g) => ({
-        key: g.key,
-        label: g.name,
-        count: g.count,
-        percentage: g.percentage,
-        meanRating: g.meanRating,
-      })),
-    ),
   };
 }
 
@@ -1256,6 +1253,46 @@ export function formatReadingYearWrapUpMarkdown(
     }
   }
   lines.push("");
+
+  if (wrapUp.spending.hasData) {
+    lines.push("## Spending & Acquisition");
+    lines.push("");
+    if (wrapUp.spending.totalsByCurrency.length > 0) {
+      const currencyParts = wrapUp.spending.totalsByCurrency.map(
+        (entry) =>
+          `${entry.formatted} (${formatNumber(entry.pricedCount)} ${entry.pricedCount === 1 ? "book" : "books"})`,
+      );
+      lines.push(
+        `- **Acquired in ${wrapUp.year}:** ${currencyParts.join(" · ")}`,
+      );
+    } else if (wrapUp.spending.freeCount > 0) {
+      lines.push(
+        `- **Acquired in ${wrapUp.year}:** ${formatNumber(wrapUp.spending.freeCount)} free / zero-cost ${wrapUp.spending.freeCount === 1 ? "book" : "books"}`,
+      );
+    }
+    if (
+      wrapUp.spending.totalsByCurrency.length > 0 &&
+      wrapUp.spending.freeCount > 0
+    ) {
+      lines.push(
+        `- **Free / zero-cost acquisitions:** ${formatNumber(wrapUp.spending.freeCount)} ${wrapUp.spending.freeCount === 1 ? "book" : "books"}`,
+      );
+    }
+    if (wrapUp.spending.unparsedCount > 0) {
+      lines.push(
+        `- *Note: ${formatNumber(wrapUp.spending.unparsedCount)} purchase ${wrapUp.spending.unparsedCount === 1 ? "price" : "prices"} could not be parsed as a numeric amount and ${wrapUp.spending.unparsedCount === 1 ? "was" : "were"} excluded from totals.*`,
+      );
+    }
+    if (wrapUp.spending.topSources.length > 0) {
+      lines.push("- **Top acquisition sources:**");
+      for (const source of wrapUp.spending.topSources) {
+        lines.push(
+          `  - ${source.name}: ${formatNumber(source.count)} (${formatPercent(source.percentage)})`,
+        );
+      }
+    }
+    lines.push("");
+  }
 
   if (wrapUp.dnf.totalCount > 0 || wrapUp.dnf.hasMoreUnloaded) {
     lines.push("## Did Not Finish (Library Decisions)");
