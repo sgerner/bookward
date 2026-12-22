@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ThreadPoolExecutor,
+    wait as wait_futures,
+)
 from contextlib import contextmanager
 import contextvars
 from datetime import UTC, datetime
@@ -12,6 +17,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from typing import Any, Literal
 from urllib.parse import urlparse, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
@@ -31,6 +37,10 @@ OPML_MAX_UNIQUE_FEEDS = 250
 OPML_MAX_SKIP_REASONS = 25
 OPML_MAX_OUTLINES = 5_000
 OPML_DNS_CONCURRENCY = 16
+OPML_DNS_HOST_TIMEOUT_SECONDS = 5.0
+OPML_DNS_TOTAL_TIMEOUT_SECONDS = 15.0
+OPML_DNS_PER_IMPORT_CONCURRENCY = 8
+_OPML_DNS_TIMEOUT_ERROR = "Host resolution timed out"
 OPML_FILENAME = "bookward-sources.opml"
 BOOKWARD_OPML_NAMESPACE = "https://bookward.app/ns/opml/1.0"
 ET.register_namespace("bookward", BOOKWARD_OPML_NAMESPACE)
@@ -289,14 +299,73 @@ class _ResolverPool:
         self._executor_lock = threading.Lock()
         self.inflight_lock = threading.Lock()
         self.inflight: dict[PublicTarget, Future[str | None]] = {}
+        self._inflight_waiters: dict[Future[str | None], int] = {}
 
     @contextmanager
-    def slot(self) -> Iterator[None]:
-        self.semaphore.acquire()
+    def slot(self, timeout: float | None = None) -> Iterator[None]:
+        acquired = (
+            self.semaphore.acquire()
+            if timeout is None
+            else self.semaphore.acquire(timeout=max(0.0, timeout))
+        )
+        if not acquired:
+            raise TimeoutError("Timed out waiting for OPML DNS resolver slot")
         try:
             yield
         finally:
             self.semaphore.release()
+
+    def acquire_existing_inflight(
+        self, target: PublicTarget
+    ) -> Future[str | None] | None:
+        with self.inflight_lock:
+            existing = self.inflight.get(target)
+            if existing is not None:
+                self._inflight_waiters[existing] = (
+                    self._inflight_waiters.get(existing, 0) + 1
+                )
+            return existing
+
+    def submit_or_join_inflight(
+        self,
+        target: PublicTarget,
+        executor: ThreadPoolExecutor,
+        runner: Callable[[_ResolverPool, PublicTarget], str | None],
+    ) -> tuple[Future[str | None], bool]:
+        created = False
+        with self.inflight_lock:
+            existing = self.inflight.get(target)
+            if existing is None:
+                existing = executor.submit(
+                    contextvars.copy_context().run,
+                    runner,
+                    self,
+                    target,
+                )
+                self.inflight[target] = existing
+                self._inflight_waiters[existing] = 1
+                created = True
+            else:
+                self._inflight_waiters[existing] = (
+                    self._inflight_waiters.get(existing, 0) + 1
+                )
+        if created:
+            def _cleanup_inflight(done_future: Future[str | None]) -> None:
+                with self.inflight_lock:
+                    if self.inflight.get(target) is done_future:
+                        self.inflight.pop(target, None)
+
+            existing.add_done_callback(_cleanup_inflight)
+        return existing, created
+
+    def release_inflight_waiter(self, future: Future[str | None]) -> bool:
+        with self.inflight_lock:
+            remaining = self._inflight_waiters.get(future, 0) - 1
+            if remaining <= 0:
+                self._inflight_waiters.pop(future, None)
+                return True
+            self._inflight_waiters[future] = remaining
+            return False
 
     def executor(self) -> ThreadPoolExecutor:
         if self._executor is None:
@@ -382,64 +451,136 @@ def _resolve_public_targets(
 ) -> dict[PublicTarget, str | None]:
     if not targets:
         return {}
-    if len(targets) == 1:
-        only_target = targets[0]
-        own_future: Future[str | None] | None = None
-        with pool.inflight_lock:
-            existing = pool.inflight.get(only_target)
-            if existing is None:
-                own_future = Future()
-                own_future.set_running_or_notify_cancel()
-                pool.inflight[only_target] = own_future
-        if existing is not None:
-            return {only_target: existing.result()}
-        assert own_future is not None
-        try:
-            with pool.slot():
-                err = _check_public_target(only_target)
-        except BaseException as exc:
-            with pool.inflight_lock:
-                if pool.inflight.get(only_target) is own_future:
-                    pool.inflight.pop(only_target, None)
-            own_future.set_exception(exc)
-            raise
-        with pool.inflight_lock:
-            if pool.inflight.get(only_target) is own_future:
-                pool.inflight.pop(only_target, None)
-        own_future.set_result(err)
-        return {only_target: err}
 
-    with pool.inflight_lock:
-        futures: dict[PublicTarget, Future[str | None]] = {
-            target: existing
-            for target in targets
-            if (existing := pool.inflight.get(target)) is not None
-        }
-    if len(futures) < len(targets):
-        executor = pool.executor()
-        with pool.inflight_lock:
-            for target in targets:
-                if target in futures:
-                    continue
-                existing = pool.inflight.get(target)
-                if existing is None:
-                    existing = executor.submit(
-                        contextvars.copy_context().run,
-                        _run_inflight_public_target,
-                        pool,
-                        target,
-                    )
-                    pool.inflight[target] = existing
-                futures[target] = existing
+    pending = list(dict.fromkeys(targets))
+    per_import_limit = max(
+        1, min(int(OPML_DNS_PER_IMPORT_CONCURRENCY), pool.concurrency)
+    )
+    host_timeout = max(0.0, float(OPML_DNS_HOST_TIMEOUT_SECONDS))
+    total_timeout = max(0.0, float(OPML_DNS_TOTAL_TIMEOUT_SECONDS))
+    total_deadline = time.monotonic() + total_timeout
 
     errors: dict[PublicTarget, str | None] = {}
     first_unexpected: BaseException | None = None
-    for target, future in futures.items():
-        try:
-            errors[target] = future.result()
-        except BaseException as exc:
-            if first_unexpected is None:
-                first_unexpected = exc
+    active: dict[Future[str | None], tuple[PublicTarget, float, bool]] = {}
+    stalled_owned: set[Future[str | None]] = set()
+    tracked_waiters: set[Future[str | None]] = set()
+
+    def owned_count() -> int:
+        done_stalled = [fut for fut in stalled_owned if fut.done()]
+        for fut in done_stalled:
+            stalled_owned.discard(fut)
+        return len(stalled_owned) + sum(
+            1 for _, _, owns_slot in active.values() if owns_slot
+        )
+
+    def release_waiter(fut: Future[str | None], *, allow_cancel: bool) -> None:
+        if fut not in tracked_waiters:
+            return
+        tracked_waiters.discard(fut)
+        should_cancel = pool.release_inflight_waiter(fut)
+        if allow_cancel and should_cancel:
+            fut.cancel()
+
+    executor: ThreadPoolExecutor | None = None
+    pending_idx = 0
+
+    try:
+        while pending_idx < len(pending) or active:
+            now = time.monotonic()
+            if now >= total_deadline:
+                for fut, (target, _, _) in list(active.items()):
+                    if fut.done():
+                        try:
+                            errors[target] = fut.result()
+                        except BaseException as exc:
+                            if first_unexpected is None:
+                                first_unexpected = exc
+                        release_waiter(fut, allow_cancel=False)
+                    else:
+                        errors[target] = _OPML_DNS_TIMEOUT_ERROR
+                        release_waiter(fut, allow_cancel=True)
+                active.clear()
+                for target in pending[pending_idx:]:
+                    errors[target] = _OPML_DNS_TIMEOUT_ERROR
+                break
+
+            while pending_idx < len(pending):
+                target = pending[pending_idx]
+                existing = pool.acquire_existing_inflight(target)
+                if existing is not None:
+                    tracked_waiters.add(existing)
+                    target_deadline = min(now + host_timeout, total_deadline)
+                    active[existing] = (target, target_deadline, False)
+                    pending_idx += 1
+                    continue
+
+                if owned_count() >= per_import_limit:
+                    break
+
+                if executor is None:
+                    executor = pool.executor()
+                fut, owns_slot = pool.submit_or_join_inflight(
+                    target,
+                    executor,
+                    _run_inflight_public_target,
+                )
+                tracked_waiters.add(fut)
+                target_deadline = min(now + host_timeout, total_deadline)
+                active[fut] = (target, target_deadline, owns_slot)
+                pending_idx += 1
+
+            now = time.monotonic()
+            next_deadline = total_deadline
+            for _, target_deadline, _ in active.values():
+                if target_deadline < next_deadline:
+                    next_deadline = target_deadline
+
+            wait_set: set[Future[str | None]] = set(active.keys())
+            if pending_idx < len(pending) and stalled_owned:
+                wait_set.update(stalled_owned)
+            if not wait_set:
+                break
+
+            done, _ = wait_futures(
+                wait_set,
+                timeout=max(0.0, next_deadline - now),
+                return_when=FIRST_COMPLETED,
+            )
+
+            for fut in done:
+                if fut in stalled_owned:
+                    stalled_owned.discard(fut)
+                info = active.pop(fut, None)
+                if info is not None:
+                    target, _, _ = info
+                    try:
+                        errors[target] = fut.result()
+                    except BaseException as exc:
+                        if first_unexpected is None:
+                            first_unexpected = exc
+                    release_waiter(fut, allow_cancel=False)
+
+            now = time.monotonic()
+            for fut, (target, target_deadline, owns_slot) in list(active.items()):
+                if fut.done():
+                    active.pop(fut, None)
+                    try:
+                        errors[target] = fut.result()
+                    except BaseException as exc:
+                        if first_unexpected is None:
+                            first_unexpected = exc
+                    release_waiter(fut, allow_cancel=False)
+                elif now >= target_deadline:
+                    active.pop(fut, None)
+                    errors[target] = _OPML_DNS_TIMEOUT_ERROR
+                    release_waiter(fut, allow_cancel=True)
+                    if owns_slot and not fut.done():
+                        stalled_owned.add(fut)
+    finally:
+        for fut in list(tracked_waiters):
+            release_waiter(fut, allow_cancel=True)
+
     if first_unexpected is not None:
         raise first_unexpected
     return errors
@@ -453,35 +594,121 @@ def _resolve_custom_targets(
     if not targets:
         return {}
 
-    def check_url(target_url: str) -> str | None:
-        with pool.slot():
-            try:
-                url_validator(target_url)
-            except ValueError as exc:
-                return str(exc)
-            return None
+    pending = list(targets.items())
+    per_import_limit = max(
+        1, min(int(OPML_DNS_PER_IMPORT_CONCURRENCY), pool.concurrency)
+    )
+    host_timeout = max(0.0, float(OPML_DNS_HOST_TIMEOUT_SECONDS))
+    total_timeout = max(0.0, float(OPML_DNS_TOTAL_TIMEOUT_SECONDS))
+    total_deadline = time.monotonic() + total_timeout
 
-    if len(targets) == 1:
-        only_key, only_url = next(iter(targets.items()))
-        return {only_key: check_url(only_url)}
+    def check_url(target_url: str, target_deadline: float) -> str | None:
+        remaining = target_deadline - time.monotonic()
+        if remaining <= 0.0:
+            return _OPML_DNS_TIMEOUT_ERROR
+        try:
+            with pool.slot(timeout=remaining):
+                try:
+                    url_validator(target_url)
+                except ValueError as exc:
+                    return str(exc)
+                return None
+        except TimeoutError:
+            return _OPML_DNS_TIMEOUT_ERROR
 
     executor = pool.executor()
-    futures = {
-        target_key: executor.submit(
-            contextvars.copy_context().run,
-            check_url,
-            target_url,
-        )
-        for target_key, target_url in targets.items()
-    }
     errors: dict[str, str | None] = {}
     first_unexpected: BaseException | None = None
-    for target_key, future in futures.items():
-        try:
-            errors[target_key] = future.result()
-        except BaseException as exc:
-            if first_unexpected is None:
-                first_unexpected = exc
+    active: dict[Future[str | None], tuple[str, float]] = {}
+    stalled_owned: set[Future[str | None]] = set()
+    pending_idx = 0
+
+    def owned_count() -> int:
+        done_stalled = [fut for fut in stalled_owned if fut.done()]
+        for fut in done_stalled:
+            stalled_owned.discard(fut)
+        return len(stalled_owned) + len(active)
+
+    try:
+        while pending_idx < len(pending) or active:
+            now = time.monotonic()
+            if now >= total_deadline:
+                for fut, (target_key, _) in list(active.items()):
+                    if fut.done():
+                        try:
+                            errors[target_key] = fut.result()
+                        except BaseException as exc:
+                            if first_unexpected is None:
+                                first_unexpected = exc
+                    else:
+                        errors[target_key] = _OPML_DNS_TIMEOUT_ERROR
+                        fut.cancel()
+                active.clear()
+                for target_key, _ in pending[pending_idx:]:
+                    errors[target_key] = _OPML_DNS_TIMEOUT_ERROR
+                break
+
+            while pending_idx < len(pending) and owned_count() < per_import_limit:
+                target_key, target_url = pending[pending_idx]
+                target_deadline = min(now + host_timeout, total_deadline)
+                fut = executor.submit(
+                    contextvars.copy_context().run,
+                    check_url,
+                    target_url,
+                    target_deadline,
+                )
+                active[fut] = (target_key, target_deadline)
+                pending_idx += 1
+
+            now = time.monotonic()
+            next_deadline = total_deadline
+            for _, target_deadline in active.values():
+                if target_deadline < next_deadline:
+                    next_deadline = target_deadline
+
+            wait_set: set[Future[str | None]] = set(active.keys())
+            if pending_idx < len(pending) and stalled_owned:
+                wait_set.update(stalled_owned)
+            if not wait_set:
+                break
+
+            done, _ = wait_futures(
+                wait_set,
+                timeout=max(0.0, next_deadline - now),
+                return_when=FIRST_COMPLETED,
+            )
+
+            for fut in done:
+                if fut in stalled_owned:
+                    stalled_owned.discard(fut)
+                info = active.pop(fut, None)
+                if info is not None:
+                    target_key, _ = info
+                    try:
+                        errors[target_key] = fut.result()
+                    except BaseException as exc:
+                        if first_unexpected is None:
+                            first_unexpected = exc
+
+            now = time.monotonic()
+            for fut, (target_key, target_deadline) in list(active.items()):
+                if fut.done():
+                    active.pop(fut, None)
+                    try:
+                        errors[target_key] = fut.result()
+                    except BaseException as exc:
+                        if first_unexpected is None:
+                            first_unexpected = exc
+                elif now >= target_deadline:
+                    active.pop(fut, None)
+                    errors[target_key] = _OPML_DNS_TIMEOUT_ERROR
+                    fut.cancel()
+                    if not fut.done():
+                        stalled_owned.add(fut)
+    finally:
+        for fut in active:
+            fut.cancel()
+
     if first_unexpected is not None:
         raise first_unexpected
     return errors

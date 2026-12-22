@@ -23,6 +23,9 @@ from afterword_engine.database import initialize, row, rows, transaction
 from afterword_engine.main import app, handle_job
 from afterword_engine.opml import (
     OPML_DNS_CONCURRENCY,
+    OPML_DNS_HOST_TIMEOUT_SECONDS,
+    OPML_DNS_PER_IMPORT_CONCURRENCY,
+    OPML_DNS_TOTAL_TIMEOUT_SECONDS,
     OPML_MAX_BYTES,
     OPML_MAX_SKIP_REASONS,
     import_opml_sources,
@@ -403,6 +406,32 @@ def test_opml_resolves_slow_hosts_concurrently_with_deterministic_order(
 def test_opml_caps_dns_worker_concurrency_and_skips_executor_for_zero_or_one_target(
     database, monkeypatch: pytest.MonkeyPatch
 ):
+    assert OPML_DNS_CONCURRENCY == 16
+    assert OPML_DNS_PER_IMPORT_CONCURRENCY == 8
+    assert OPML_DNS_HOST_TIMEOUT_SECONDS == 5.0
+    assert OPML_DNS_TOTAL_TIMEOUT_SECONDS == 15.0
+
+    opml.shutdown_opml_resolver(wait=True)
+    real_executor = opml.ThreadPoolExecutor
+
+    def forbidden_executor(*args, **kwargs):
+        raise AssertionError("ThreadPoolExecutor must not be created for 0 targets")
+
+    # Zero-target upload (only local/invalid skips) must avoid creating ThreadPoolExecutor.
+    monkeypatch.setattr(opml, "ThreadPoolExecutor", forbidden_executor)
+    zero_target_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Local" xmlUrl="https://localhost/skip.xml" />
+  </body>
+</opml>
+"""
+    zero_res = import_opml_sources(zero_target_xml)
+    assert zero_res["imported"] == 0
+    assert zero_res["skipped"] == 1
+
+    # Single-target upload uses the shared executor so single-target lookups honor DNS timeouts.
+    monkeypatch.setattr(opml, "ThreadPoolExecutor", real_executor)
     dns_calls: list[str] = []
 
     def single_target_dns(host: str, port: int, *args, **kwargs):
@@ -410,13 +439,6 @@ def test_opml_caps_dns_worker_concurrency_and_skips_executor_for_zero_or_one_tar
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
 
     monkeypatch.setattr(socket, "getaddrinfo", single_target_dns)
-
-    real_executor = opml.ThreadPoolExecutor
-
-    def forbidden_executor(*args, **kwargs):
-        raise AssertionError("ThreadPoolExecutor must not be created for <=1 target")
-
-    monkeypatch.setattr(opml, "ThreadPoolExecutor", forbidden_executor)
 
     single_host_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
 <opml version="2.0">
@@ -432,16 +454,53 @@ def test_opml_caps_dns_worker_concurrency_and_skips_executor_for_zero_or_one_tar
     assert first["skipped"] == 1
     assert dns_calls == ["single-host.example"]
 
-    # Second upload has 0 lookup targets (2 duplicates + 1 local skip) and also avoids executor creation.
+    # Re-uploading has 0 lookup targets (2 duplicates + 1 local skip) and skips executor creation.
+    opml.shutdown_opml_resolver(wait=True)
+    monkeypatch.setattr(opml, "ThreadPoolExecutor", forbidden_executor)
     second = import_opml_sources(single_host_xml)
     assert second["imported"] == 0
     assert second["duplicates"] == 2
     assert second["skipped"] == 1
     assert dns_calls == ["single-host.example"]
 
-    # Verify OPML_DNS_CONCURRENCY bounds active worker threads when many unique hosts are uploaded.
-    assert OPML_DNS_CONCURRENCY == 16
+    # Verify a stalled single-target lookup times out cleanly within OPML_DNS_HOST_TIMEOUT_SECONDS.
     monkeypatch.setattr(opml, "ThreadPoolExecutor", real_executor)
+    monkeypatch.setattr(opml, "OPML_DNS_HOST_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(opml, "OPML_DNS_TOTAL_TIMEOUT_SECONDS", 1.0)
+    release_single = threading.Event()
+
+    def stalled_single_dns(host: str, port: int, *args, **kwargs):
+        release_single.wait(timeout=5.0)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", stalled_single_dns)
+    stalled_single_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Stalled Single" xmlUrl="https://stalled-single.example/feed.xml" />
+  </body>
+</opml>
+"""
+    try:
+        started = time.monotonic()
+        stalled_res = import_opml_sources(stalled_single_xml)
+        elapsed = time.monotonic() - started
+        assert stalled_res["imported"] == 0
+        assert stalled_res["skipped"] == 1
+        assert stalled_res["skip_reasons"] == [
+            {
+                "url": "https://stalled-single.example/feed.xml",
+                "reason": "Host resolution timed out",
+            }
+        ]
+        assert elapsed < 0.5
+    finally:
+        release_single.set()
+        opml.shutdown_opml_resolver(wait=True)
+
+    # Verify OPML_DNS_CONCURRENCY bounds active worker threads when many unique hosts are uploaded.
+    monkeypatch.setattr(opml, "OPML_DNS_HOST_TIMEOUT_SECONDS", 5.0)
+    monkeypatch.setattr(opml, "OPML_DNS_TOTAL_TIMEOUT_SECONDS", 15.0)
     monkeypatch.setattr(opml, "OPML_DNS_CONCURRENCY", 3)
 
     active = 0
@@ -472,6 +531,7 @@ def test_opml_caps_dns_worker_concurrency_and_skips_executor_for_zero_or_one_tar
     batch = import_opml_sources(many_hosts_xml)
     assert batch["imported"] == 10
     assert 2 <= max_active <= 3
+    opml.shutdown_opml_resolver(wait=True)
 
 
 def test_opml_reresolves_hosts_across_uploads_and_preserves_custom_validate_url(
@@ -746,6 +806,348 @@ def test_opml_bounds_aggregate_resolver_work_across_concurrent_imports(
     assert 2 <= max_active <= 4
 
     opml.shutdown_opml_resolver(wait=True)
+
+
+def test_opml_resolver_pool_slot_enforces_timeout():
+    pool = opml._ResolverPool(1, opml.ThreadPoolExecutor)
+    with pool.slot(timeout=0.1):
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            with pool.slot(timeout=0.04):
+                raise AssertionError("Should not acquire exhausted slot")
+        elapsed = time.monotonic() - started
+        assert 0.03 <= elapsed < 0.5
+    # Slot is released and acquirable again.
+    with pool.slot(timeout=0.1):
+        pass
+
+
+def test_opml_per_host_timeout_imports_fast_feeds_and_skips_stalled_hosts(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    opml.shutdown_opml_resolver(wait=True)
+    monkeypatch.setattr(opml, "OPML_DNS_HOST_TIMEOUT_SECONDS", 0.06)
+    monkeypatch.setattr(opml, "OPML_DNS_TOTAL_TIMEOUT_SECONDS", 2.0)
+
+    release_stalled = threading.Event()
+
+    def mixed_dns(host: str, port: int, *args, **kwargs):
+        normalized = host.lower().rstrip(".")
+        if normalized.startswith("stalled-"):
+            release_stalled.wait(timeout=5.0)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", mixed_dns)
+
+    opml_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Fast A" xmlUrl="https://fast-a.example/rss.xml" />
+    <outline text="Stalled One" xmlUrl="https://stalled-1.example/rss.xml" />
+    <outline text="Fast B" xmlUrl="https://fast-b.example/rss.xml" />
+    <outline text="Stalled Two" xmlUrl="https://stalled-2.example/rss.xml" />
+  </body>
+</opml>
+"""
+    try:
+        started = time.monotonic()
+        result = import_opml_sources(opml_xml)
+        elapsed = time.monotonic() - started
+
+        assert result["imported"] == 2
+        assert result["skipped"] == 2
+        assert result["skip_reasons"] == [
+            {
+                "url": "https://stalled-1.example/rss.xml",
+                "reason": "Host resolution timed out",
+            },
+            {
+                "url": "https://stalled-2.example/rss.xml",
+                "reason": "Host resolution timed out",
+            },
+        ]
+        # Should finish right after the per-host timeout, not wait for the 2.0s total deadline.
+        assert elapsed < 0.5
+    finally:
+        release_stalled.set()
+        opml.shutdown_opml_resolver(wait=True)
+
+
+def test_opml_total_deadline_bounds_mixed_slow_and_fast_feeds(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    opml.shutdown_opml_resolver(wait=True)
+    monkeypatch.setattr(opml, "OPML_DNS_CONCURRENCY", 4)
+    monkeypatch.setattr(opml, "OPML_DNS_PER_IMPORT_CONCURRENCY", 2)
+    monkeypatch.setattr(opml, "OPML_DNS_HOST_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(opml, "OPML_DNS_TOTAL_TIMEOUT_SECONDS", 0.12)
+
+    release_slow = threading.Event()
+    started_hosts: list[str] = []
+    lock = threading.Lock()
+
+    def slow_and_fast_dns(host: str, port: int, *args, **kwargs):
+        normalized = host.lower().rstrip(".")
+        with lock:
+            started_hosts.append(normalized)
+        if normalized.startswith("slow-"):
+            release_slow.wait(timeout=5.0)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow_and_fast_dns)
+
+    opml_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Fast 0" xmlUrl="https://fast-0.example/rss.xml" />
+    <outline text="Slow 0" xmlUrl="https://slow-0.example/rss.xml" />
+    <outline text="Fast 1" xmlUrl="https://fast-1.example/rss.xml" />
+    <outline text="Slow 1" xmlUrl="https://slow-1.example/rss.xml" />
+    <outline text="Queued Behind Stalled" xmlUrl="https://queued-2.example/rss.xml" />
+  </body>
+</opml>
+"""
+    try:
+        started = time.monotonic()
+        result = import_opml_sources(opml_xml)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 0.6
+        assert result["imported"] == 2
+        assert result["skipped"] == 3
+        assert result["skip_reasons"] == [
+            {
+                "url": "https://slow-0.example/rss.xml",
+                "reason": "Host resolution timed out",
+            },
+            {
+                "url": "https://slow-1.example/rss.xml",
+                "reason": "Host resolution timed out",
+            },
+            {
+                "url": "https://queued-2.example/rss.xml",
+                "reason": "Host resolution timed out",
+            },
+        ]
+        # Because both per-import slots were occupied by slow-0 and slow-1, queued-2 was never started.
+        assert "queued-2.example" not in started_hosts
+    finally:
+        release_slow.set()
+        opml.shutdown_opml_resolver(wait=True)
+
+
+def test_opml_custom_validate_url_enforces_host_and_total_timeouts(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    opml.shutdown_opml_resolver(wait=True)
+    monkeypatch.setattr(opml, "OPML_DNS_HOST_TIMEOUT_SECONDS", 0.06)
+    monkeypatch.setattr(opml, "OPML_DNS_TOTAL_TIMEOUT_SECONDS", 0.25)
+
+    release_slow = threading.Event()
+
+    def custom_validator(url: str) -> str:
+        if "slow" in url:
+            release_slow.wait(timeout=5.0)
+        if "blocked" in url:
+            raise ValueError("Blocked by policy")
+        return url
+
+    single_slow_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Slow Custom" xmlUrl="https://custom-slow.example/rss.xml" />
+  </body>
+</opml>
+"""
+    mixed_custom_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Fast Custom" xmlUrl="https://custom-fast.example/rss.xml" />
+    <outline text="Blocked Custom" xmlUrl="https://custom-blocked.example/rss.xml" />
+    <outline text="Slow Custom 2" xmlUrl="https://custom-slow-2.example/rss.xml" />
+  </body>
+</opml>
+"""
+    try:
+        started = time.monotonic()
+        single_res = import_opml_sources(single_slow_xml, validate_url=custom_validator)
+        assert time.monotonic() - started < 0.5
+        assert single_res["imported"] == 0
+        assert single_res["skipped"] == 1
+        assert single_res["skip_reasons"] == [
+            {
+                "url": "https://custom-slow.example/rss.xml",
+                "reason": "Host resolution timed out",
+            }
+        ]
+
+        mixed_res = import_opml_sources(mixed_custom_xml, validate_url=custom_validator)
+        assert mixed_res["imported"] == 1
+        assert mixed_res["skipped"] == 2
+        assert mixed_res["skip_reasons"] == [
+            {
+                "url": "https://custom-blocked.example/rss.xml",
+                "reason": "Blocked by policy",
+            },
+            {
+                "url": "https://custom-slow-2.example/rss.xml",
+                "reason": "Host resolution timed out",
+            },
+        ]
+    finally:
+        release_slow.set()
+        opml.shutdown_opml_resolver(wait=True)
+
+
+def test_opml_stalled_import_cannot_starve_concurrent_fast_import(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    from concurrent.futures import ThreadPoolExecutor as RealThreadPoolExecutor
+
+    opml.shutdown_opml_resolver(wait=True)
+    monkeypatch.setattr(opml, "OPML_DNS_CONCURRENCY", 4)
+    monkeypatch.setattr(opml, "OPML_DNS_PER_IMPORT_CONCURRENCY", 2)
+    monkeypatch.setattr(opml, "OPML_DNS_HOST_TIMEOUT_SECONDS", 0.08)
+    monkeypatch.setattr(opml, "OPML_DNS_TOTAL_TIMEOUT_SECONDS", 0.25)
+
+    slow_account = profiles.create_account(
+        "stalled-importer", "stalled-importer-strong-password", role="user"
+    )
+    fast_account = profiles.create_account(
+        "fast-importer", "fast-importer-strong-password", role="user"
+    )
+    for account in (slow_account, fast_account):
+        with profile_scope(account["profile_id"]):
+            initialize(seed_demo=False)
+
+    release_stalled = threading.Event()
+    stalled_entered = threading.Event()
+    active_stalled = 0
+    max_active_stalled = 0
+    lock = threading.Lock()
+
+    def isolated_dns(host: str, port: int, *args, **kwargs):
+        nonlocal active_stalled, max_active_stalled
+        normalized = host.lower().rstrip(".")
+        if normalized.startswith("dead-"):
+            with lock:
+                active_stalled += 1
+                max_active_stalled = max(max_active_stalled, active_stalled)
+                if active_stalled >= 2:
+                    stalled_entered.set()
+            try:
+                release_stalled.wait(timeout=5.0)
+            finally:
+                with lock:
+                    active_stalled -= 1
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", isolated_dns)
+
+    dead_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?><opml version="2.0"><body>'
+        + "".join(
+            f'<outline text="Dead {idx}" xmlUrl="https://dead-{idx}.example/rss.xml" />'
+            for idx in range(6)
+        )
+        + "</body></opml>"
+    ).encode("utf-8")
+    fast_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?><opml version="2.0"><body>'
+        + "".join(
+            f'<outline text="Fast {idx}" xmlUrl="https://fast-{idx}.example/rss.xml" />'
+            for idx in range(4)
+        )
+        + "</body></opml>"
+    ).encode("utf-8")
+
+    def run_stalled() -> dict:
+        with profile_scope(slow_account["profile_id"]):
+            return import_opml_sources(dead_xml)
+
+    def run_fast() -> tuple[dict, float]:
+        assert stalled_entered.wait(timeout=5.0)
+        started = time.monotonic()
+        with profile_scope(fast_account["profile_id"]):
+            res = import_opml_sources(fast_xml)
+        return res, time.monotonic() - started
+
+    try:
+        with RealThreadPoolExecutor(max_workers=2) as caller_pool:
+            stalled_future = caller_pool.submit(run_stalled)
+            fast_future = caller_pool.submit(run_fast)
+
+            fast_result, fast_elapsed = fast_future.result(timeout=5.0)
+            stalled_result = stalled_future.result(timeout=5.0)
+
+        # The responsive import must complete well before the stalled workers are released.
+        assert fast_result["imported"] == 4
+        assert fast_result["skipped"] == 0
+        assert fast_elapsed < 0.2
+
+        # The stalled import never exceeded its per-import cap of 2 workers even after its
+        # initial per-host timeout expired while workers remained blocked.
+        assert max_active_stalled == 2
+        assert stalled_result["imported"] == 0
+        assert stalled_result["skipped"] == 6
+        assert all(
+            item["reason"] == "Host resolution timed out"
+            for item in stalled_result["skip_reasons"]
+        )
+    finally:
+        release_stalled.set()
+        opml.shutdown_opml_resolver(wait=True)
+
+
+def test_opml_shared_inflight_target_enforces_independent_caller_timeouts(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    from concurrent.futures import ThreadPoolExecutor as RealThreadPoolExecutor
+
+    opml.shutdown_opml_resolver(wait=True)
+    monkeypatch.setattr(opml, "OPML_DNS_CONCURRENCY", 4)
+
+    lookup_started = threading.Event()
+    release_lookup = threading.Event()
+    lookup_count = 0
+    lock = threading.Lock()
+
+    def shared_slow_dns(host: str, port: int, *args, **kwargs):
+        nonlocal lookup_count
+        with lock:
+            lookup_count += 1
+        lookup_started.set()
+        assert release_lookup.wait(timeout=5.0)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", shared_slow_dns)
+
+    pool = opml._resolver_pool()
+    target = security.parse_public_target("https://shared-timeout.example/feed.xml")
+
+    try:
+        # Caller 1 has a generous timeout and starts the shared lookup.
+        monkeypatch.setattr(opml, "OPML_DNS_HOST_TIMEOUT_SECONDS", 2.0)
+        monkeypatch.setattr(opml, "OPML_DNS_TOTAL_TIMEOUT_SECONDS", 2.0)
+        with RealThreadPoolExecutor(max_workers=2) as caller_pool:
+            caller_one = caller_pool.submit(opml._resolve_public_targets, pool, [target])
+            assert lookup_started.wait(timeout=5.0)
+
+            # Caller 2 joins the same in-flight future with a short timeout and times out cleanly.
+            monkeypatch.setattr(opml, "OPML_DNS_HOST_TIMEOUT_SECONDS", 0.05)
+            monkeypatch.setattr(opml, "OPML_DNS_TOTAL_TIMEOUT_SECONDS", 0.05)
+            caller_two_result = opml._resolve_public_targets(pool, [target])
+            assert caller_two_result == {target: "Host resolution timed out"}
+
+            # Releasing the shared lookup lets Caller 1 finish cleanly with only 1 DNS call.
+            release_lookup.set()
+            caller_one_result = caller_one.result(timeout=5.0)
+            assert caller_one_result == {target: None}
+        assert lookup_count == 1
+        assert target not in pool.inflight
+    finally:
+        release_lookup.set()
+        opml.shutdown_opml_resolver(wait=True)
 
 
 @respx.mock
