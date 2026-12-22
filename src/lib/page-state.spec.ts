@@ -30,6 +30,7 @@ import {
   readReleaseStatus,
   readUrlViewState,
   reconcilePagedBooks,
+  reconcileUnknownBookDeltas,
   resolveNeededHydrationTarget,
   retainActiveUndoDetachedBooks,
   runPagedRecommendationsRequest,
@@ -5762,5 +5763,196 @@ describe("genre exclusion URL state and query serialization", () => {
     });
     expect(defaultParams.has("owned_only")).toBe(false);
     expect(defaultParams.has("book_format")).toBe(false);
+  });
+
+  it("reconciles off-page Shortlist removals by decrementing workspaceShortlistCount when saved is unhydrated and invalidating saved when hydrated", () => {
+    const applied = applyBookStatusDeltas(
+      {
+        serverBooks: [],
+        serverShortlistBooks: [],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [{ id: 201, status: "recommended" }],
+    );
+    expect(applied.unknownBookIds).toEqual([201]);
+
+    // Unhydrated saved slice: decrements workspaceShortlistCount and invalidates hydrated discover.
+    const unhydratedResult = reconcileUnknownBookDeltas({
+      unknownBookIds: applied.unknownBookIds,
+      updates: [{ id: 201, status: "recommended" }],
+      previousStatuses: new Map([[201, "saved"]]),
+      hydratedSlices: {
+        discover: true,
+        saved: false,
+        decisions: true,
+        history: false,
+      },
+      workspaceShortlistCount: 1,
+      shortlistTotalCount: 1,
+      reconcileShortlistAdditions: false,
+    });
+    expect(unhydratedResult.changed).toBe(true);
+    expect(unhydratedResult.workspaceShortlistCount).toBe(0);
+    expect(unhydratedResult.shouldResetBaselineShortlistIds).toBe(false);
+    expect(unhydratedResult.hydratedSlices).toEqual({
+      discover: false,
+      saved: false,
+      decisions: true,
+      history: false,
+    });
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: unhydratedResult.hydratedSlices.saved,
+        serverShortlistCount: unhydratedResult.workspaceShortlistCount,
+        baselineShortlistIds: new Set(),
+        effectiveBooks: [],
+      }),
+    ).toBe(0);
+
+    // Clamps at zero when workspaceShortlistCount is already 0.
+    const clampedResult = reconcileUnknownBookDeltas({
+      unknownBookIds: [201],
+      updates: [{ id: 201, status: "new" }],
+      previousStatuses: new Map([[201, "imported"]]),
+      hydratedSlices: {
+        discover: true,
+        saved: false,
+        decisions: true,
+        history: false,
+      },
+      workspaceShortlistCount: 0,
+      shortlistTotalCount: 0,
+      reconcileShortlistAdditions: false,
+    });
+    expect(clampedResult.workspaceShortlistCount).toBe(0);
+    expect(clampedResult.hydratedSlices.discover).toBe(true);
+    expect(clampedResult.hydratedSlices.decisions).toBe(true);
+
+    // Hydrated saved slice: invalidates hydratedSlices.saved and flags baseline reset.
+    const hydratedResult = reconcileUnknownBookDeltas({
+      unknownBookIds: [201],
+      updates: [{ id: 201, status: "recommended" }],
+      previousStatuses: new Map([[201, "saved"]]),
+      hydratedSlices: {
+        discover: true,
+        saved: true,
+        decisions: true,
+        history: false,
+      },
+      workspaceShortlistCount: 3,
+      shortlistTotalCount: 3,
+      reconcileShortlistAdditions: false,
+    });
+    expect(hydratedResult.changed).toBe(true);
+    expect(hydratedResult.hydratedSlices).toEqual({
+      discover: false,
+      saved: false,
+      decisions: true,
+      history: false,
+    });
+    expect(hydratedResult.workspaceShortlistCount).toBe(2);
+    expect(hydratedResult.shouldResetBaselineShortlistIds).toBe(true);
+  });
+
+  it("invalidates discover and decisions slices for off-page Restore, Pass, Maybe later, and Shortlist transitions", () => {
+    const allHydrated = {
+      discover: true,
+      saved: true,
+      decisions: true,
+      history: true,
+    };
+
+    // Off-page Restore from Past Decisions -> Discover invalidates both discover and decisions.
+    const restored = reconcileUnknownBookDeltas({
+      unknownBookIds: [401],
+      updates: [{ id: 401, status: "recommended" }],
+      previousStatuses: new Map([[401, "maybe_later"]]),
+      hydratedSlices: allHydrated,
+      workspaceShortlistCount: 2,
+      shortlistTotalCount: 2,
+      reconcileShortlistAdditions: false,
+    });
+    expect(restored.changed).toBe(true);
+    expect(restored.hydratedSlices).toEqual({
+      discover: false,
+      saved: true,
+      decisions: false,
+      history: true,
+    });
+    expect(restored.workspaceShortlistCount).toBe(2);
+
+    // Off-page Pass from Discover -> Past Decisions invalidates both discover and decisions.
+    const passed = reconcileUnknownBookDeltas({
+      unknownBookIds: [301],
+      updates: [{ id: 301, status: "rejected" }],
+      previousStatuses: new Map([[301, "recommended"]]),
+      hydratedSlices: allHydrated,
+      workspaceShortlistCount: 2,
+      shortlistTotalCount: 2,
+      reconcileShortlistAdditions: false,
+    });
+    expect(passed.changed).toBe(true);
+    expect(passed.hydratedSlices).toEqual({
+      discover: false,
+      saved: true,
+      decisions: false,
+      history: true,
+    });
+
+    // Off-page Maybe later from Discover -> Past Decisions invalidates both discover and decisions.
+    const deferred = reconcileUnknownBookDeltas({
+      unknownBookIds: [301],
+      updates: [{ id: 301, status: "maybe_later" }],
+      previousStatuses: new Map([[301, "recommended"]]),
+      hydratedSlices: allHydrated,
+      workspaceShortlistCount: 2,
+      shortlistTotalCount: 2,
+      reconcileShortlistAdditions: false,
+    });
+    expect(deferred.changed).toBe(true);
+    expect(deferred.hydratedSlices).toEqual({
+      discover: false,
+      saved: true,
+      decisions: false,
+      history: true,
+    });
+
+    // Off-page Shortlist from Past Decisions (dnf) invalidates decisions without double-counting additions when reconcileShortlistAdditions is false.
+    const savedFromDnf = reconcileUnknownBookDeltas({
+      unknownBookIds: [402],
+      updates: [{ id: 402, status: "saved" }],
+      previousStatuses: new Map([[402, "dnf"]]),
+      hydratedSlices: allHydrated,
+      workspaceShortlistCount: 2,
+      shortlistTotalCount: 2,
+      reconcileShortlistAdditions: false,
+    });
+    expect(savedFromDnf.changed).toBe(true);
+    expect(savedFromDnf.hydratedSlices).toEqual({
+      discover: true,
+      saved: true,
+      decisions: false,
+      history: true,
+    });
+    expect(savedFromDnf.workspaceShortlistCount).toBe(2);
+
+    // No-op when unknownBookIds is empty.
+    const noop = reconcileUnknownBookDeltas({
+      unknownBookIds: [],
+      updates: [{ id: 301, status: "rejected" }],
+      previousStatuses: new Map([[301, "recommended"]]),
+      hydratedSlices: allHydrated,
+      workspaceShortlistCount: 2,
+      shortlistTotalCount: 2,
+      reconcileShortlistAdditions: false,
+    });
+    expect(noop.changed).toBe(false);
+    expect(noop.hydratedSlices).toBe(allHydrated);
   });
 });

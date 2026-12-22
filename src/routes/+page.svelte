@@ -315,6 +315,7 @@
     readSeriesMode,
     readUrlViewState,
     reconcilePagedBooks,
+    reconcileUnknownBookDeltas,
     resolveNeededHydrationTarget,
     retainActiveUndoDetachedBooks,
     runPagedRecommendationsRequest,
@@ -8621,6 +8622,8 @@
     optimistic?: OptimisticFactory,
     options?: {
       fallbackSnapshots?: ReadonlyMap<number, PageBook>;
+      previousBookStatuses?: ReadonlyMap<number, string>;
+      onError?: (message: string) => void;
     },
   ): SubmitFunction {
     let capturedEpoch = discoverSession.getEpoch();
@@ -8632,6 +8635,7 @@
       setPending: withPending,
       startOptimistic: optimistic,
       announceError: announceActionError,
+      onError: options?.onError,
       getView: () => activeView,
       flushTelemetry: () => telemetry.flush(),
       onBeforeReload: () => {
@@ -8791,7 +8795,28 @@
           },
         );
         if (!reloadedWorkspace) {
-          applyActionDelta(responseData?.delta, options?.fallbackSnapshots);
+          const unknownBookIds = applyActionDelta(
+            responseData?.delta,
+            options?.fallbackSnapshots,
+          );
+          if (unknownBookIds.length > 0 && responseData?.delta?.books?.length) {
+            const reconciled = reconcileUnknownBookDeltas({
+              unknownBookIds,
+              updates: responseData.delta.books,
+              previousStatuses: options?.previousBookStatuses,
+              hydratedSlices,
+              workspaceShortlistCount,
+              shortlistTotalCount,
+              reconcileShortlistAdditions: false,
+            });
+            if (reconciled.changed) {
+              hydratedSlices = reconciled.hydratedSlices;
+              workspaceShortlistCount = reconciled.workspaceShortlistCount;
+              if (reconciled.shouldResetBaselineShortlistIds) {
+                baselineShortlistIds = collectCommittedShortlistIds();
+              }
+            }
+          }
           clearResolvedUnreadableSecrets(actionKey, formData, responseData);
           if (
             !trackedUuidJob &&
@@ -17106,6 +17131,7 @@
       mutedAuthors={workspaceProfile.muted_authors ?? []}
       {setPending}
       {isPending}
+      {announceActionError}
       optimisticFollowAuthor={(authorName) => optimisticFollowAuthor(authorName)}
       optimisticUnfollowAuthor={(key) => optimisticUnfollowAuthor(key)}
       optimisticMuteAuthor={(authorName) => optimisticMuteAuthorByName(authorName)}

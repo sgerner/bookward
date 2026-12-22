@@ -47,6 +47,7 @@
     mutedAuthors = undefined,
     setPending = undefined,
     isPending = undefined,
+    announceActionError = undefined,
     optimisticFollowAuthor = undefined,
     optimisticUnfollowAuthor = undefined,
     optimisticMuteAuthor = undefined,
@@ -68,6 +69,7 @@
     mutedAuthors?: readonly MutedAuthor[];
     setPending?: SetPendingFn;
     isPending?: (key: string) => boolean;
+    announceActionError?: (message: string) => void;
     optimisticFollowAuthor?: (authorName: string) => OptimisticFactory;
     optimisticUnfollowAuthor?: (key: string) => OptimisticFactory;
     optimisticMuteAuthor?: (authorName: string) => OptimisticFactory;
@@ -87,8 +89,11 @@
 
   let loading = $state(false);
   let error = $state("");
+  let actionError = $state("");
   let summary = $state<AuthorSummaryResponse | null>(null);
   let retrySeq = $state(0);
+  let modalInstanceOpen = false;
+  let modalSessionEpoch = 0;
 
   const resolvedName = $derived(
     summary?.display_name?.trim() ||
@@ -155,6 +160,20 @@
           summary.past_decisions.length
       : 0,
   );
+
+  $effect(() => {
+    const isOpen = open;
+    const trimmedAuthor = author.trim();
+    const trimmedKey = authorKey?.trim() ?? "";
+    void trimmedAuthor;
+    void trimmedKey;
+    modalSessionEpoch += 1;
+    modalInstanceOpen = isOpen;
+    actionError = "";
+    return () => {
+      modalInstanceOpen = false;
+    };
+  });
 
   $effect(() => {
     const trimmedAuthor = author.trim();
@@ -301,11 +320,51 @@
     };
   }
 
-  function enhanceDecision(actionKey: string): SubmitFunction {
-    if (setPending) {
-      return setPending(actionKey, optimisticModalDecision);
+  function enhanceModalAction(
+    actionKey: string,
+    resolveOptimistic?: () => OptimisticFactory | undefined,
+    options?: {
+      previousBookStatuses?: ReadonlyMap<number, string>;
+    },
+  ): SubmitFunction {
+    if (!setPending) {
+      return noopSubmit;
     }
-    return noopSubmit;
+    let submittedEpoch = modalSessionEpoch;
+    return setPending(
+      actionKey,
+      (formData, context) => {
+        submittedEpoch = modalSessionEpoch;
+        actionError = "";
+        return resolveOptimistic?.()?.(formData, context);
+      },
+      {
+        ...options,
+        onError: (message) => {
+          const trimmed = message.trim();
+          if (!trimmed) return;
+          if (!modalInstanceOpen || modalSessionEpoch !== submittedEpoch) {
+            announceActionError?.(trimmed);
+            return;
+          }
+          actionError = trimmed;
+        },
+      },
+    );
+  }
+
+  function enhanceDecision(
+    actionKey: string,
+    bookId?: number,
+    previousStatus?: string,
+  ): SubmitFunction {
+    const previousBookStatuses =
+      bookId !== undefined && previousStatus
+        ? new Map<number, string>([[bookId, previousStatus]])
+        : undefined;
+    return enhanceModalAction(actionKey, () => optimisticModalDecision, {
+      ...(previousBookStatuses ? { previousBookStatuses } : {}),
+    });
   }
 
   function handleFilterCurrentTab() {
@@ -387,14 +446,11 @@
         method="POST"
         action={isFollowed ? "?/unfollowAuthor" : "?/followAuthor"}
         class="shrink-0"
-        use:enhance={setPending
-          ? setPending(
-              followPendingKey,
-              isFollowed
-                ? optimisticUnfollowAuthor?.(matchedFollowed?.key ?? resolvedKey)
-                : optimisticFollowAuthor?.(resolvedName),
-            )
-          : noopSubmit}
+        use:enhance={enhanceModalAction(followPendingKey, () =>
+          isFollowed
+            ? optimisticUnfollowAuthor?.(matchedFollowed?.key ?? resolvedKey)
+            : optimisticFollowAuthor?.(resolvedName),
+        )}
       >
         <ProfileField {profileId} view={activeView} />
         {#if isFollowed}
@@ -427,14 +483,11 @@
         method="POST"
         action={isMuted ? "?/unmuteAuthor" : "?/muteAuthor"}
         class="shrink-0"
-        use:enhance={setPending
-          ? setPending(
-              mutePendingKey,
-              isMuted
-                ? optimisticUnmuteAuthor?.(matchedMuted?.key ?? resolvedKey)
-                : optimisticMuteAuthor?.(resolvedName),
-            )
-          : noopSubmit}
+        use:enhance={enhanceModalAction(mutePendingKey, () =>
+          isMuted
+            ? optimisticUnmuteAuthor?.(matchedMuted?.key ?? resolvedKey)
+            : optimisticMuteAuthor?.(resolvedName),
+        )}
       >
         <ProfileField {profileId} view={activeView} />
         {#if isMuted}
@@ -473,6 +526,12 @@
         </button>
       {/if}
     </div>
+
+    {#if actionError}
+      <div data-author-modal-action-error>
+        <InlineAlert message={actionError} size="sm" />
+      </div>
+    {/if}
 
     {#if loading}
       <div
@@ -618,7 +677,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`restore-${book.id}`)}
+                      use:enhance={enhanceDecision(`restore-${book.id}`, book.id, book.status)}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />
@@ -694,7 +753,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`save-${book.id}`)}
+                      use:enhance={enhanceDecision(`save-${book.id}`, book.id, book.status)}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />
@@ -716,7 +775,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`later-${book.id}`)}
+                      use:enhance={enhanceDecision(`later-${book.id}`, book.id, book.status)}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />
@@ -737,7 +796,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`pass-${book.id}`)}
+                      use:enhance={enhanceDecision(`pass-${book.id}`, book.id, book.status)}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />
@@ -807,7 +866,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`save-${book.id}`)}
+                      use:enhance={enhanceDecision(`save-${book.id}`, book.id, book.status)}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />
@@ -825,7 +884,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`restore-${book.id}`)}
+                      use:enhance={enhanceDecision(`restore-${book.id}`, book.id, book.status)}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />

@@ -2536,4 +2536,75 @@ describe('Consolidated optimistic submit lifecycle parity', () => {
 		expect(clearFiltersBtn.focus).not.toHaveBeenCalled();
 		expect(doc.activeElement).toBe(connectedSummary);
 	});
+
+	it('routes error and failure results to optional onError callback without updating page form state', async () => {
+		const announceError = vi.fn();
+		const onError = vi.fn();
+		const onFailureData = vi.fn();
+		const rollback = vi.fn();
+		const update = vi.fn().mockResolvedValue(undefined);
+
+		const submit = createPendingActionSubmit<{ message?: string; delta?: { books?: Array<{ id: number; status: string }> } }>({
+			key: 'save-301',
+			setPending: vi.fn(),
+			startOptimistic: () => ({ rollback }),
+			announceError,
+			onError,
+			onFailureData
+		});
+
+		const formData = new FormData();
+		formData.set('id', '301');
+		formData.set('status', 'saved');
+
+		// 1. result.type === 'failure' routes to onError, invokes onFailureData, and skips page update().
+		const runFailure = submit({
+			formData,
+			action: new URL('http://bookward.test/?/decide'),
+			formElement: {} as HTMLFormElement,
+			submitter: null,
+			cancel: vi.fn(),
+			controller: new AbortController()
+		} as never);
+		await (runFailure as (arg: unknown) => Promise<void>)({
+			update,
+			result: {
+				type: 'failure',
+				status: 400,
+				data: { message: 'Could not update decision.' }
+			}
+		});
+		expect(rollback).toHaveBeenCalledTimes(1);
+		expect(onError).toHaveBeenCalledWith('Could not update decision.');
+		expect(announceError).not.toHaveBeenCalled();
+		expect(update).not.toHaveBeenCalled();
+		expect(onFailureData).toHaveBeenCalledWith({
+			key: 'save-301',
+			data: { message: 'Could not update decision.' },
+			formData
+		});
+
+		// 2. result.type === 'error' routes to onError instead of announceError.
+		onError.mockClear();
+		const runError = submit({
+			formData,
+			action: new URL('http://bookward.test/?/decide'),
+			formElement: {} as HTMLFormElement,
+			submitter: null,
+			cancel: vi.fn(),
+			controller: new AbortController()
+		} as never);
+		await (runError as (arg: unknown) => Promise<void>)({
+			update,
+			result: {
+				type: 'error',
+				status: 500,
+				error: { message: 'Engine unreachable.' }
+			}
+		});
+		expect(rollback).toHaveBeenCalledTimes(2);
+		expect(onError).toHaveBeenCalledWith('Engine unreachable.');
+		expect(announceError).not.toHaveBeenCalled();
+		expect(update).not.toHaveBeenCalled();
+	});
 });
