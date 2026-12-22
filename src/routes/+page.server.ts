@@ -31,6 +31,11 @@ import {
 } from "#lib/reading-challenges.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
 import {
+  normalizeReviewDimensions,
+  parseReviewDimensionsFormValue,
+  type ReviewDimensions,
+} from "#lib/review-dimensions.js";
+import {
   canonicalGenreKey,
   type MutedGenre,
 } from "#lib/muted-genres.js";
@@ -3266,6 +3271,9 @@ export const actions: Actions = {
       callerTimezone,
     );
     const parsedReview = parseReadReviewFormValue(data.get("review"));
+    const parsedReviewDimensions = parseReviewDimensionsFormValue(
+      data.get("review_dimensions"),
+    );
     if (
       !id.success ||
       !parsedRating.ok ||
@@ -3288,6 +3296,12 @@ export const actions: Actions = {
         fieldErrors: { review: parsedReview.message },
       });
     }
+    if (!parsedReviewDimensions.ok) {
+      return fail(400, {
+        message: parsedReviewDimensions.message,
+        fieldErrors: { review_dimensions: parsedReviewDimensions.message },
+      });
+    }
     try {
       const result = await engine<{
         id?: number;
@@ -3301,6 +3315,7 @@ export const actions: Actions = {
         source?: string;
         created_at?: string;
         review?: string;
+        review_dimensions?: ReviewDimensions;
         tags?: string[];
         content_warnings?: string | null;
         already_present?: boolean;
@@ -3317,6 +3332,9 @@ export const actions: Actions = {
           ...(parsedReadAt.value === undefined ? {} : { read_at: parsedReadAt.value }),
           ...(callerTimezone ? { timezone: callerTimezone } : {}),
           ...(parsedReview.value === undefined ? {} : { review: parsedReview.value }),
+          ...(parsedReviewDimensions.value === undefined
+            ? {}
+            : { review_dimensions: parsedReviewDimensions.value }),
           ...(runId ? { run_id: runId } : {}),
         }),
       });
@@ -3391,6 +3409,19 @@ export const actions: Actions = {
                   ? { review: result.review }
                   : parsedReview.value !== undefined
                     ? { review: parsedReview.value }
+                    : {}),
+                ...(result.review_dimensions !== undefined
+                  ? {
+                      review_dimensions: normalizeReviewDimensions(
+                        result.review_dimensions,
+                      ),
+                    }
+                  : parsedReviewDimensions.value !== undefined
+                    ? {
+                        review_dimensions: normalizeReviewDimensions(
+                          parsedReviewDimensions.value,
+                        ),
+                      }
                     : {}),
                 ...(Array.isArray(result.tags)
                   ? { tags: normalizePersonalTags(result.tags) }

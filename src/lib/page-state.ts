@@ -13,6 +13,7 @@ import {
   type ShortlistSort,
 } from "./shortlist-picker.js";
 import { MAX_PERSONAL_TAG_LENGTH } from "./personal-tags.js";
+import type { ReviewDimensions } from "./review-dimensions.js";
 import {
   normalizeBookFormatFilter,
   parseOwnedFlagQuery,
@@ -3154,6 +3155,7 @@ export type ReadHistoryDelta = {
   source?: string;
   created_at?: string;
   review?: string;
+  review_dimensions?: ReviewDimensions;
   tags?: string[];
   content_warnings?: string | null;
   already_present?: boolean;
@@ -4018,6 +4020,7 @@ export function applyReadHistoryDelta<
           source?: string;
           created_at?: string;
           review?: string;
+          review_dimensions?: ReviewDimensions;
           tags?: string[];
           content_warnings?: string | null;
         })
@@ -4048,6 +4051,9 @@ export function applyReadHistoryDelta<
       : {}),
     ...(params.delta.review !== undefined
       ? { review: params.delta.review }
+      : {}),
+    ...(params.delta.review_dimensions !== undefined
+      ? { review_dimensions: { ...params.delta.review_dimensions } }
       : {}),
     ...(params.delta.tags !== undefined
       ? { tags: [...params.delta.tags] }

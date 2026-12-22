@@ -1,7 +1,7 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import { tick, untrack } from "svelte";
-  import { BookOpen, Check, RefreshCw, X } from "@lucide/svelte";
+  import { BookOpen, Check, ChevronDown, RefreshCw, X } from "@lucide/svelte";
   import type { FocusTarget } from "#lib/actions/modal-focus.js";
   import FormField from "#lib/components/FormField.svelte";
   import ModalDialog from "#lib/components/ModalDialog.svelte";
@@ -16,6 +16,14 @@
     READ_DATE_UPDATE_VALIDATION_MESSAGE,
   } from "#lib/reading-history-dates.js";
   import { MAX_READ_REVIEW_LENGTH } from "#lib/reading-history-reviews.js";
+  import {
+    REVIEW_DIMENSION_OPTIONS,
+    countReviewDimensions,
+    hasReviewDimensions,
+    normalizeReviewDimensions,
+    type ReviewDimensionKey,
+    type ReviewDimensions,
+  } from "#lib/review-dimensions.js";
   import ToggleButtonGroup from "#lib/components/ToggleButtonGroup.svelte";
   import type {
     ActionResponseData,
@@ -136,6 +144,8 @@
   let markReadHistorical = $state(untrack(() => Boolean(initialHistorical)));
   let markReadDate = $state("");
   let markReadReview = $state("");
+  let markReadReviewDimensions = $state<ReviewDimensions>({});
+  let reviewRubricOpen = $state(false);
   let markReadDateInput = $state<HTMLInputElement | null>(null);
   let modalBody = $state<HTMLDivElement | null>(null);
   let previousBookId: number | null = untrack(() => book?.id ?? null);
@@ -153,6 +163,34 @@
     fieldErrors.read_at ?? (hasDateError ? error : ""),
   );
   const reviewError = $derived(fieldErrors.review ?? "");
+  const reviewDimensionsError = $derived(fieldErrors.review_dimensions ?? "");
+  const scoredDimensionCount = $derived(
+    countReviewDimensions(markReadReviewDimensions),
+  );
+  const serializedReviewDimensions = $derived(
+    hasReviewDimensions(markReadReviewDimensions)
+      ? JSON.stringify(normalizeReviewDimensions(markReadReviewDimensions))
+      : "",
+  );
+
+  function setMarkReadDimension(
+    key: ReviewDimensionKey,
+    nextScore: number | null,
+  ) {
+    if (pending) return;
+    const next: ReviewDimensions = { ...markReadReviewDimensions };
+    if (nextScore === null) {
+      delete next[key];
+    } else {
+      next[key] = nextScore;
+    }
+    markReadReviewDimensions = normalizeReviewDimensions(next);
+    if (fieldErrors.review_dimensions) {
+      const nextErrors = { ...fieldErrors };
+      delete nextErrors.review_dimensions;
+      fieldErrors = nextErrors;
+    }
+  }
 
   function clearMarkReadDate() {
     if (pending) return;
@@ -188,6 +226,8 @@
       markReadHistorical = nextHistorical;
       markReadDate = "";
       markReadReview = "";
+      markReadReviewDimensions = {};
+      reviewRubricOpen = false;
       fieldErrors = {};
     }
   });
@@ -251,6 +291,11 @@
         {#if effectiveRunId}<input type="hidden" name="run_id" value={effectiveRunId} />{/if}
         <input type="hidden" name="rating" value={markReadRating || ""} />
         <input type="hidden" name="historical" value={markReadHistorical ? "1" : ""} />
+        <input
+          type="hidden"
+          name="review_dimensions"
+          value={serializedReviewDimensions}
+        />
 
         <div class="flex flex-wrap items-center gap-4 rounded-2xl border border-surface-200-800/80 bg-surface-950/5 p-3">
           <div class="relative grid h-18 w-12 aspect-[2/3] shrink-0 place-items-center overflow-hidden rounded-xl border border-surface-200-800/80 bg-surface-900/40">
@@ -342,7 +387,7 @@
 
         <MarkReadErrorAlert
           id="mark-read-error"
-          message={readAtError || reviewError ? "" : error}
+          message={readAtError || reviewError || reviewDimensionsError ? "" : error}
           transitionDuration={motionDuration(180)}
         />
 
@@ -357,6 +402,78 @@
             ariaDisabled={pending}
             busy={pending || undefined}
           />
+        </div>
+
+        <div class="mt-4 rounded-2xl border border-surface-200-800/80 bg-surface-950/5">
+          <button
+            type="button"
+            data-mark-read-rubric-toggle
+            aria-expanded={reviewRubricOpen}
+            aria-controls="mark-read-review-dimensions-panel"
+            aria-disabled={pending}
+            onclick={() => {
+              if (!pending) reviewRubricOpen = !reviewRubricOpen;
+            }}
+            class="flex min-h-11 w-full items-center justify-between gap-3 rounded-2xl px-3.5 py-2.5 text-left text-sm font-semibold text-surface-950-50 transition-colors hover:bg-surface-950/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-500 motion-reduce:transition-none"
+          >
+            <span class="min-w-0 flex-1">Review breakdown</span>
+            <span class="flex shrink-0 items-center gap-2 text-xs font-normal text-surface-600-400">
+              <span>
+                {scoredDimensionCount > 0
+                  ? `${scoredDimensionCount} of 4 scored`
+                  : "Optional"}
+              </span>
+              <ChevronDown
+                size={16}
+                aria-hidden="true"
+                class={`transition-transform motion-reduce:transition-none ${reviewRubricOpen ? "rotate-180" : ""}`}
+              />
+            </span>
+          </button>
+
+          {#if reviewRubricOpen}
+            <div
+              id="mark-read-review-dimensions-panel"
+              data-mark-read-rubric-panel
+              class="grid gap-3 border-t border-surface-200-800/70 px-3.5 py-3"
+            >
+              <p class="text-xs leading-5 text-surface-600-400">
+                Score any dimensions on the quarter-star scale. These are saved independently from your overall rating.
+              </p>
+              <div class="grid gap-2.5">
+                {#each REVIEW_DIMENSION_OPTIONS as option (option.key)}
+                  <div class="grid gap-1">
+                    <span
+                      id={`mark-read-dim-${option.key}-label`}
+                      class="text-xs font-semibold text-surface-800-200"
+                    >
+                      {option.label}
+                    </span>
+                    <StarRating
+                      size="sm"
+                      value={markReadReviewDimensions[option.key] ?? null}
+                      label={`${option.label} rating`}
+                      labelledBy={`mark-read-dim-${option.key}-label`}
+                      clearLabel={`Clear ${option.label.toLowerCase()} rating`}
+                      groupKey={`mark-read-dim-${option.key}`}
+                      ariaDisabled={pending}
+                      busy={pending || undefined}
+                      onchange={(nextScore) =>
+                        setMarkReadDimension(option.key, nextScore)}
+                    />
+                  </div>
+                {/each}
+              </div>
+              {#if reviewDimensionsError}
+                <p
+                  role="alert"
+                  class="text-xs font-medium leading-5 text-error-600-400"
+                >
+                  {reviewDimensionsError}
+                </p>
+              {/if}
+            </div>
+          {/if}
         </div>
 
         <FormField

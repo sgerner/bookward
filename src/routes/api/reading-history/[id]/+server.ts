@@ -35,6 +35,10 @@ import {
   type BookPace,
 } from "#lib/mood-pace.js";
 import { parsePersonalTagsPayload } from "#lib/personal-tags.js";
+import {
+  parseReviewDimensionsPayload,
+  type ReviewDimensions,
+} from "#lib/review-dimensions.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 import type { ReadCompletion } from "#lib/components/reader/types.js";
 
@@ -49,6 +53,7 @@ type ReadingHistoryRatingResponse = {
   source: string;
   created_at: string;
   review?: string;
+  review_dimensions?: ReviewDimensions;
   exclude_from_recommendations?: boolean;
   tags?: string[];
   owned?: boolean;
@@ -105,6 +110,10 @@ export const PUT: RequestHandler = async ({ params, request }) => {
   const hasRating = Object.prototype.hasOwnProperty.call(record, "rating");
   const hasReadAt = Object.prototype.hasOwnProperty.call(record, "read_at");
   const hasReview = Object.prototype.hasOwnProperty.call(record, "review");
+  const hasReviewDimensions = Object.prototype.hasOwnProperty.call(
+    record,
+    "review_dimensions",
+  );
   const hasExclude = Object.prototype.hasOwnProperty.call(
     record,
     "exclude_from_recommendations",
@@ -154,6 +163,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasRating &&
     !hasReadAt &&
     !hasReview &&
+    !hasReviewDimensions &&
     !hasExclude &&
     !hasTags &&
     !hasOwned &&
@@ -177,6 +187,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     rating?: number | null;
     read_at?: string | null;
     review?: string;
+    review_dimensions?: ReviewDimensions;
     exclude_from_recommendations?: boolean;
     tags?: string[];
     owned?: boolean;
@@ -214,6 +225,18 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       return Response.json({ message: parsedReview.message }, { status: 400 });
     }
     payload.review = parsedReview.value;
+  }
+  if (hasReviewDimensions) {
+    const parsedDimensions = parseReviewDimensionsPayload(
+      record.review_dimensions,
+    );
+    if (!parsedDimensions.ok) {
+      return Response.json(
+        { message: parsedDimensions.message },
+        { status: 400 },
+      );
+    }
+    payload.review_dimensions = parsedDimensions.value;
   }
   if (hasExclude) {
     if (typeof record.exclude_from_recommendations !== "boolean") {

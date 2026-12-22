@@ -3,6 +3,7 @@ import type { BackupStatus } from "#lib/backup-status.js";
 import type { BookFormat } from "#lib/book-format.js";
 import type { BookLoan } from "#lib/book-loans.js";
 import type { BookMood, BookPace } from "#lib/mood-pace.js";
+import type { ReviewDimensions } from "#lib/review-dimensions.js";
 import type { ExternalLinkTemplate } from "#lib/external-links.js";
 import type { SavedFilterPreset } from "#lib/filter-presets.js";
 import type { ReadingGoalsMap } from "#lib/reading-goals.js";
@@ -464,6 +465,7 @@ export type ReadingHistoryItem = {
   source: string;
   created_at: string;
   review?: string;
+  review_dimensions?: ReviewDimensions;
   exclude_from_recommendations?: boolean;
   tags?: string[];
   owned?: boolean;
