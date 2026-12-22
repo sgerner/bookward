@@ -1,5 +1,5 @@
 import type { RequestHandler } from './$types';
-import { engineStatus, engine } from '#lib/server/engine.js';
+import { LIBRARR_REQUEST_TIMEOUT_MS, engineStatus, engine } from '#lib/server/engine.js';
 
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : 'Librarr download failed.';
 
@@ -33,7 +33,7 @@ export const POST: RequestHandler = async ({ request }) => {
         ...(runId ? { run_id: runId } : {}),
         result: payload.result,
       }),
-    }));
+    }, LIBRARR_REQUEST_TIMEOUT_MS));
   } catch (error) {
     return Response.json({ message: errorMessage(error) }, { status: engineStatus(error) });
   }
