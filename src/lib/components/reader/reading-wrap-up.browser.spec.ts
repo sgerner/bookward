@@ -419,6 +419,82 @@ describe("ReadingHistoryPanel year-in-review wrap-up in Chromium", () => {
 
     await session.send("Emulation.setEmulatedMedia", { media: "screen" });
   });
+
+  it("supports optional Compare with year selection, renders signed deltas and per-dimension ratings, and exports comparison Markdown", async () => {
+    const compareResult = await session.evaluate<{
+      compareExists: boolean;
+      defaultCompareValue: string;
+      compareOptions: string[];
+      comparisonInitiallyVisible: boolean;
+      formatPrintText: string;
+      genreFantasyText: string;
+      moodsEmptyVisible: boolean;
+      paceEmptyVisible: boolean;
+      comparisonVisibleAfterSelect: boolean;
+      completionsDeltaText: string;
+      pagesDeltaText: string;
+      ratingDeltaText: string;
+      markdown: string;
+    }>(`(async () => {
+      const yearSelect = document.querySelector('[data-reading-wrap-up-year]');
+      yearSelect.value = '2026';
+      yearSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const compareSelect = document.querySelector('[data-reading-wrap-up-compare]');
+      const defaultCompareValue = compareSelect?.value ?? '';
+      const compareOptions = Array.from(compareSelect?.options ?? []).map((opt) => opt.value);
+      const comparisonInitiallyVisible = Boolean(document.querySelector('[data-wrap-up-comparison]'));
+      const formatPrintText = document.querySelector('[data-wrap-up-format="print"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+      const genreFantasyText = document.querySelector('[data-wrap-up-top-lists]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+      const moodsEmptyVisible = Boolean(document.querySelector('[data-wrap-up-moods-empty]'));
+      const paceEmptyVisible = Boolean(document.querySelector('[data-wrap-up-pace-empty]'));
+
+      compareSelect.value = '2025';
+      compareSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const comparisonVisibleAfterSelect = Boolean(document.querySelector('[data-wrap-up-comparison]'));
+      const completionsDeltaText = document.querySelector('[data-wrap-up-delta="completions"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+      const pagesDeltaText = document.querySelector('[data-wrap-up-delta="pages"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+      const ratingDeltaText = document.querySelector('[data-wrap-up-delta="rating"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+
+      document.querySelector('[data-wrap-up-export-md]').click();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      return {
+        compareExists: Boolean(compareSelect),
+        defaultCompareValue,
+        compareOptions,
+        comparisonInitiallyVisible,
+        formatPrintText,
+        genreFantasyText,
+        moodsEmptyVisible,
+        paceEmptyVisible,
+        comparisonVisibleAfterSelect,
+        completionsDeltaText,
+        pagesDeltaText,
+        ratingDeltaText,
+        markdown: window.__wrapUpHarness.getDownloadedMarkdown(),
+      };
+    })()`);
+
+    expect(compareResult.compareExists).toBe(true);
+    expect(compareResult.defaultCompareValue).toBe("");
+    expect(compareResult.compareOptions).toEqual(["", "2025", "2024"]);
+    expect(compareResult.comparisonInitiallyVisible).toBe(false);
+    expect(compareResult.formatPrintText).toContain("5.0★");
+    expect(compareResult.genreFantasyText).toContain("2 · 4.3★");
+    expect(compareResult.moodsEmptyVisible).toBe(true);
+    expect(compareResult.paceEmptyVisible).toBe(true);
+    expect(compareResult.comparisonVisibleAfterSelect).toBe(true);
+    expect(compareResult.completionsDeltaText).toContain("+2");
+    expect(compareResult.pagesDeltaText).toContain("+1,204 pages");
+    expect(compareResult.ratingDeltaText).toContain("-0.50★");
+    expect(compareResult.markdown).toContain("# 2026 Reading Wrap-Up (vs 2025)");
+    expect(compareResult.markdown).toContain("## Year Comparison (2026 vs 2025)");
+    expect(compareResult.markdown).toContain("**Completions:** +2 (+2 unique books)");
+  });
 });
 
 describe("ReadingWrapUpSection monthly cover calendar in Chromium", () => {

@@ -1,4 +1,17 @@
 import { normalizeAudioMinutes } from "./audio-duration.js";
+import {
+  BOOK_FORMAT_OPTIONS,
+  normalizeBookFormat,
+  type BookFormat,
+} from "./book-format.js";
+import {
+  MOOD_OPTIONS,
+  PACE_OPTIONS,
+  normalizeMoods,
+  normalizePace,
+  type BookMood,
+  type BookPace,
+} from "./mood-pace.js";
 import { matchesBookLength } from "./page-state.js";
 import type { ReadingGoal } from "./reading-goals.js";
 import {
@@ -62,6 +75,9 @@ export type TasteSummarySourceItem = {
   page_count?: number | null;
   audio_minutes?: number | null;
   genres?: readonly string[] | null;
+  book_format?: BookFormat | string | null;
+  moods?: readonly string[] | null;
+  pace?: string | null;
   recommended_by?: string | null;
 };
 
@@ -83,6 +99,37 @@ export type TopGenreSummary = {
   key: string;
   name: string;
   count: number;
+  ratedCount: number;
+  meanRating: number | null;
+  percentage: number;
+};
+
+export type MoodSummary = {
+  key: BookMood;
+  label: string;
+  count: number;
+  ratedCount: number;
+  meanRating: number | null;
+  percentage: number;
+};
+
+export type PaceSummary = {
+  key: BookPace;
+  label: string;
+  count: number;
+  ratedCount: number;
+  meanRating: number | null;
+  percentage: number;
+};
+
+export type FormatSummaryKey = BookFormat | "unspecified";
+
+export type FormatSummary = {
+  key: FormatSummaryKey;
+  label: string;
+  count: number;
+  ratedCount: number;
+  meanRating: number | null;
   percentage: number;
 };
 
@@ -125,12 +172,19 @@ export type ReadingHistoryTasteSummary = {
   ratingBands: RatingBandSummary[];
   lengthBuckets: LengthBucketSummary[];
   topGenres: TopGenreSummary[];
+  moods: MoodSummary[];
+  paces: PaceSummary[];
+  formats: FormatSummary[];
   topAuthors: TopAuthorSummary[];
   topRecommenders: TopRecommenderSummary[];
   years: ReadingYearSummary[];
   undatedCount: number;
   undatedPercentage: number;
 };
+
+const MOOD_LABEL_BY_KEY = new Map<BookMood, string>(
+  MOOD_OPTIONS.map((opt) => [opt.value, opt.label]),
+);
 
 function parseValidRating(rating: number | null | undefined): number | null {
   if (
@@ -307,7 +361,31 @@ export function computeReadingHistoryTasteSummary(
     unknown: 0,
   };
 
-  const genreMap = new Map<string, { name: string; count: number }>();
+  const genreMap = new Map<
+    string,
+    { name: string; count: number; ratedCount: number; ratingSum: number }
+  >();
+  const moodMap = new Map<
+    BookMood,
+    { label: string; count: number; ratedCount: number; ratingSum: number }
+  >();
+  const paceStats: Record<
+    BookPace,
+    { count: number; ratedCount: number; ratingSum: number }
+  > = {
+    slow: { count: 0, ratedCount: 0, ratingSum: 0 },
+    medium: { count: 0, ratedCount: 0, ratingSum: 0 },
+    fast: { count: 0, ratedCount: 0, ratingSum: 0 },
+  };
+  const formatStats: Record<
+    FormatSummaryKey,
+    { count: number; ratedCount: number; ratingSum: number }
+  > = {
+    print: { count: 0, ratedCount: 0, ratingSum: 0 },
+    ebook: { count: 0, ratedCount: 0, ratingSum: 0 },
+    audiobook: { count: 0, ratedCount: 0, ratingSum: 0 },
+    unspecified: { count: 0, ratedCount: 0, ratingSum: 0 },
+  };
 
   const authorMap = new Map<
     string,
@@ -333,6 +411,18 @@ export function computeReadingHistoryTasteSummary(
     }
     lengthCounts[classifyBookLength(validPages)] += 1;
 
+    const validRating = parseValidRating(item.rating);
+    const band = classifyRatingBand(validRating);
+    bandCounts[band] += 1;
+
+    if (validRating !== null) {
+      ratedCount += 1;
+      ratingSum += validRating;
+      if (validRating >= POSITIVE_RATING_MIN) {
+        positiveCount += 1;
+      }
+    }
+
     if (Array.isArray(item.genres) && item.genres.length > 0) {
       const seenGenres = new Set<string>();
       for (const rawGenre of item.genres) {
@@ -344,23 +434,53 @@ export function computeReadingHistoryTasteSummary(
         seenGenres.add(key);
         let bucket = genreMap.get(key);
         if (!bucket) {
-          bucket = { name: cleaned, count: 0 };
+          bucket = { name: cleaned, count: 0, ratedCount: 0, ratingSum: 0 };
           genreMap.set(key, bucket);
         }
         bucket.count += 1;
+        if (validRating !== null) {
+          bucket.ratedCount += 1;
+          bucket.ratingSum += validRating;
+        }
       }
     }
 
-    const validRating = parseValidRating(item.rating);
-    const band = classifyRatingBand(validRating);
-    bandCounts[band] += 1;
-
-    if (validRating !== null) {
-      ratedCount += 1;
-      ratingSum += validRating;
-      if (validRating >= POSITIVE_RATING_MIN) {
-        positiveCount += 1;
+    const normalizedMoods = normalizeMoods(item.moods);
+    for (const mood of normalizedMoods) {
+      let bucket = moodMap.get(mood);
+      if (!bucket) {
+        bucket = {
+          label: MOOD_LABEL_BY_KEY.get(mood) ?? mood,
+          count: 0,
+          ratedCount: 0,
+          ratingSum: 0,
+        };
+        moodMap.set(mood, bucket);
       }
+      bucket.count += 1;
+      if (validRating !== null) {
+        bucket.ratedCount += 1;
+        bucket.ratingSum += validRating;
+      }
+    }
+
+    const normalizedPace = normalizePace(item.pace);
+    if (normalizedPace !== null) {
+      const paceBucket = paceStats[normalizedPace];
+      paceBucket.count += 1;
+      if (validRating !== null) {
+        paceBucket.ratedCount += 1;
+        paceBucket.ratingSum += validRating;
+      }
+    }
+
+    const formatKey: FormatSummaryKey =
+      normalizeBookFormat(item.book_format) ?? "unspecified";
+    const formatBucket = formatStats[formatKey];
+    formatBucket.count += 1;
+    if (validRating !== null) {
+      formatBucket.ratedCount += 1;
+      formatBucket.ratingSum += validRating;
     }
 
     const contributors = extractReadContributors(
@@ -458,6 +578,9 @@ export function computeReadingHistoryTasteSummary(
       key,
       name: bucket.name,
       count: bucket.count,
+      ratedCount: bucket.ratedCount,
+      meanRating:
+        bucket.ratedCount > 0 ? bucket.ratingSum / bucket.ratedCount : null,
       percentage: totalBooks > 0 ? (bucket.count / totalBooks) * 100 : 0,
     }))
     .sort((left, right) => {
@@ -467,6 +590,71 @@ export function computeReadingHistoryTasteSummary(
       return left.name.localeCompare(right.name);
     })
     .slice(0, 5);
+
+  const moods: MoodSummary[] = Array.from(moodMap.entries())
+    .map(([key, bucket]) => ({
+      key,
+      label: bucket.label,
+      count: bucket.count,
+      ratedCount: bucket.ratedCount,
+      meanRating:
+        bucket.ratedCount > 0 ? bucket.ratingSum / bucket.ratedCount : null,
+      percentage: totalBooks > 0 ? (bucket.count / totalBooks) * 100 : 0,
+    }))
+    .sort((left, right) => {
+      if (right.count !== left.count) {
+        return right.count - left.count;
+      }
+      const leftMean = left.meanRating ?? -1;
+      const rightMean = right.meanRating ?? -1;
+      if (rightMean !== leftMean) {
+        return rightMean - leftMean;
+      }
+      return left.label.localeCompare(right.label);
+    });
+
+  const paces: PaceSummary[] = PACE_OPTIONS.map((opt) => {
+    const bucket = paceStats[opt.value];
+    return {
+      key: opt.value,
+      label: opt.label,
+      count: bucket.count,
+      ratedCount: bucket.ratedCount,
+      meanRating:
+        bucket.ratedCount > 0 ? bucket.ratingSum / bucket.ratedCount : null,
+      percentage: totalBooks > 0 ? (bucket.count / totalBooks) * 100 : 0,
+    };
+  });
+
+  const formats: FormatSummary[] = [
+    ...BOOK_FORMAT_OPTIONS.map((opt) => {
+      const bucket = formatStats[opt.value];
+      return {
+        key: opt.value as FormatSummaryKey,
+        label: opt.label,
+        count: bucket.count,
+        ratedCount: bucket.ratedCount,
+        meanRating:
+          bucket.ratedCount > 0 ? bucket.ratingSum / bucket.ratedCount : null,
+        percentage: totalBooks > 0 ? (bucket.count / totalBooks) * 100 : 0,
+      };
+    }),
+    {
+      key: "unspecified" as FormatSummaryKey,
+      label: "Unspecified",
+      count: formatStats.unspecified.count,
+      ratedCount: formatStats.unspecified.ratedCount,
+      meanRating:
+        formatStats.unspecified.ratedCount > 0
+          ? formatStats.unspecified.ratingSum /
+            formatStats.unspecified.ratedCount
+          : null,
+      percentage:
+        totalBooks > 0
+          ? (formatStats.unspecified.count / totalBooks) * 100
+          : 0,
+    },
+  ];
 
   const sortedAuthors = Array.from(authorMap.entries())
     .map(([key, bucket]) => ({
@@ -572,6 +760,9 @@ export function computeReadingHistoryTasteSummary(
     ratingBands,
     lengthBuckets,
     topGenres,
+    moods,
+    paces,
+    formats,
     topAuthors,
     topRecommenders,
     years,

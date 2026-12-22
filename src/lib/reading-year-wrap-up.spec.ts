@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildWrapUpMarkdownFilename,
   collectWrapUpYears,
+  compareReadingYearWrapUps,
   computeReadingYearWrapUp,
   extractCompletionDatePrecision,
   formatReadingYearWrapUpMarkdown,
@@ -427,5 +428,176 @@ describe("reading-year-wrap-up", () => {
     expect(printOnly.completionsWithAudioMinutes).toBe(0);
     expect(printOnly.longestAudiobook).toBeNull();
     expect(printOnly.shortestAudiobook).toBeNull();
+  });
+
+  it("computes per-dimension meanRating, yearly moods and paces, year-over-year comparison deltas, and comparison Markdown", () => {
+    const items: WrapUpSourceItem[] = [
+      {
+        id: 1,
+        title: "The Left Hand of Darkness",
+        author: "Ursula K. Le Guin",
+        rating: 5,
+        read_at: "2026-01-15",
+        page_count: 304,
+        genres: ["Science Fiction", "Classics"],
+        book_format: "print",
+        moods: ["reflective", "hopeful"],
+        pace: "slow",
+        owned: true,
+      },
+      {
+        id: 2,
+        title: "Project Hail Mary",
+        author: "Andy Weir",
+        rating: 4.5,
+        read_at: "2026-04-10",
+        page_count: 496,
+        audio_minutes: 960,
+        genres: ["Science Fiction"],
+        book_format: "audiobook",
+        moods: ["adventurous", "hopeful", "funny"],
+        pace: "fast",
+        owned: true,
+      },
+      {
+        id: 3,
+        title: "Unrated Ebook",
+        author: "Someone",
+        rating: null,
+        read_at: "2026-08-20",
+        page_count: 200,
+        genres: ["Mystery"],
+        book_format: "ebook",
+        moods: ["mysterious"],
+        pace: "medium",
+        owned: false,
+      },
+      {
+        id: 4,
+        title: "2025 Print Read",
+        author: "Ted Chiang",
+        rating: 4,
+        read_at: "2025-05-12",
+        page_count: 350,
+        genres: ["Science Fiction"],
+        book_format: "print",
+        moods: ["reflective"],
+        pace: "medium",
+        owned: true,
+      },
+      {
+        id: 5,
+        title: "2025 Audiobook",
+        author: "Martha Wells",
+        rating: 4.5,
+        read_at: "2025-09-01",
+        audio_minutes: 300,
+        genres: ["Science Fiction"],
+        book_format: "audiobook",
+        moods: ["funny"],
+        pace: "fast",
+        owned: false,
+      },
+    ];
+
+    const wrapUp2026 = computeReadingYearWrapUp(items, "2026");
+    const wrapUp2025 = computeReadingYearWrapUp(items, "2025");
+
+    // Format mix ratings
+    expect(wrapUp2026.formatMix.find((f) => f.key === "print")).toMatchObject({
+      count: 1,
+      ratedCount: 1,
+      meanRating: 5,
+    });
+    expect(wrapUp2026.formatMix.find((f) => f.key === "ebook")).toMatchObject({
+      count: 1,
+      ratedCount: 0,
+      meanRating: null,
+    });
+    expect(wrapUp2026.formatMix.find((f) => f.key === "audiobook")).toMatchObject({
+      count: 1,
+      ratedCount: 1,
+      meanRating: 4.5,
+    });
+
+    // Top genre ratings
+    expect(wrapUp2026.topGenres.find((g) => g.key === "science fiction")).toMatchObject({
+      count: 2,
+      ratedCount: 2,
+      meanRating: 4.75,
+    });
+    expect(wrapUp2026.topGenres.find((g) => g.key === "mystery")).toMatchObject({
+      count: 1,
+      ratedCount: 0,
+      meanRating: null,
+    });
+
+    // Yearly moods and paces
+    expect(wrapUp2026.moods[0]).toMatchObject({
+      key: "hopeful",
+      label: "Hopeful",
+      count: 2,
+      ratedCount: 2,
+      meanRating: 4.75,
+    });
+    expect(wrapUp2026.moods.find((m) => m.key === "mysterious")).toMatchObject({
+      count: 1,
+      ratedCount: 0,
+      meanRating: null,
+    });
+    expect(wrapUp2026.paces.map((p) => [p.key, p.count, p.meanRating])).toEqual([
+      ["slow", 1, 5],
+      ["medium", 1, null],
+      ["fast", 1, 4.5],
+    ]);
+
+    // Year comparison
+    const comparison = compareReadingYearWrapUps(wrapUp2026, wrapUp2025);
+    expect(comparison.primaryYear).toBe("2026");
+    expect(comparison.baselineYear).toBe("2025");
+    expect(comparison.completionsDelta).toBe(1);
+    expect(comparison.uniqueBooksDelta).toBe(1);
+    expect(comparison.totalPagesDelta).toBe(650);
+    expect(comparison.listeningMinutesDelta).toBe(660);
+    expect(comparison.listeningHoursDelta).toBeCloseTo(11, 5);
+    expect(comparison.meanRatingDelta).toBeCloseTo(4.75 - 4.25, 5);
+
+    const hopefulShift = comparison.moodShifts.find((s) => s.key === "hopeful");
+    expect(hopefulShift).toMatchObject({
+      primaryCount: 2,
+      baselineCount: 0,
+      countDelta: 2,
+      ratingDelta: null,
+    });
+    const slowShift = comparison.paceShifts.find((s) => s.key === "slow");
+    expect(slowShift).toMatchObject({
+      primaryCount: 1,
+      baselineCount: 0,
+      countDelta: 1,
+    });
+
+    // Unrated baseline produces null meanRatingDelta
+    const unratedYear = computeReadingYearWrapUp(
+      [{ id: 9, title: "Only Unrated", author: "Author", rating: null, read_at: "2024-02-01" }],
+      "2024",
+    );
+    expect(compareReadingYearWrapUps(wrapUp2026, unratedYear).meanRatingDelta).toBeNull();
+
+    // Markdown export includes ratings, moods & pace, and comparison deltas
+    const markdown = formatReadingYearWrapUpMarkdown(wrapUp2026, comparison);
+    expect(markdown).toContain("# 2026 Reading Wrap-Up (vs 2025)");
+    expect(markdown).toContain("- Print: 1 (33%) · 5.0★");
+    expect(markdown).toContain("- Ebook: 1 (33%) · Unrated");
+    expect(markdown).toContain("## Moods & Pace");
+    expect(markdown).toContain("- Hopeful: 2 (67%) · 4.8★");
+    expect(markdown).toContain("- Slow: 1 (33%) · 5.0★");
+    expect(markdown).toContain("- Science Fiction: 2 (67%) · 4.8★");
+    expect(markdown).toContain("- Mystery: 1 (33%) · Unrated");
+    expect(markdown).toContain("## Year Comparison (2026 vs 2025)");
+    expect(markdown).toContain("**Completions:** +1 (+1 unique books)");
+    expect(markdown).toContain("**Pages read:** +650 pages");
+    expect(markdown).toContain("**Listening time:** +11 hrs");
+    expect(markdown).toContain("**Average rating:** +0.50★");
+    expect(markdown).toContain("- Hopeful: 2 vs 0 (+2)");
   });
 });
