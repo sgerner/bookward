@@ -4495,7 +4495,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     assert AUDIO_MINUTES_MIGRATION_VERSION < RECOMMENDED_BY_MIGRATION_VERSION
     assert RECOMMENDED_BY_MIGRATION_VERSION < MOOD_PACE_MIGRATION_VERSION
     assert MOOD_PACE_MIGRATION_VERSION < BOOK_QUOTES_RESURFACE_MIGRATION_VERSION
-    assert BOOK_QUOTES_RESURFACE_MIGRATION_VERSION == MIGRATIONS[-1][0]
+    assert BOOK_QUOTES_RESURFACE_MIGRATION_VERSION < MIGRATIONS[-1][0]
     db_module._validate_migrations()
 
     for invalid_migrations in (

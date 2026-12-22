@@ -1260,7 +1260,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         < RECOMMENDED_BY_MIGRATION_VERSION
         < MOOD_PACE_MIGRATION_VERSION
         < BOOK_QUOTES_RESURFACE_MIGRATION_VERSION
-        == MIGRATIONS[-1][0]
+        < MIGRATIONS[-1][0]
         == len(MIGRATIONS)
     )
 
