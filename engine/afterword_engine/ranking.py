@@ -1172,11 +1172,11 @@ def rank_candidates_with_profile(
                 predicted = f"{float(candidate['llm_predicted_rating']):.1f} of 5"
                 if float(candidate.get("llm_adjustment") or 0.0) > 0:
                     positive_reasons.append(
-                        f"Predicted {predicted} from your full rating history"
+                        f"Predicted {predicted} from your reading history"
                     )
                 else:
                     caveat_reasons.append(
-                        f"Reduced: predicted {predicted} from your full rating history"
+                        f"Reduced: predicted {predicted} from your reading history"
                     )
             if candidate.get("source_name"):
                 source_reasons.append(f"From {candidate['source_name']}")

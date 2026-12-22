@@ -2785,6 +2785,7 @@ MIGRATIONS = [
         CREATE TABLE IF NOT EXISTS predicted_ratings (
             candidate_id INTEGER PRIMARY KEY REFERENCES candidates(id) ON DELETE CASCADE,
             predicted_rating REAL,
+            save_chance REAL,
             model TEXT NOT NULL,
             history_size INTEGER NOT NULL,
             scored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP

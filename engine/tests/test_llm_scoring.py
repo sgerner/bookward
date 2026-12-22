@@ -60,14 +60,14 @@ def library(tmp_path, monkeypatch):
     return {row["title"]: row["id"] for row in rows("SELECT id,title FROM candidates")}
 
 
-def api(requests, ratings, *, status=200, stop_reason="end_turn"):
+def api(requests, ratings, *, status=200, stop_reason="end_turn", save=50):
     def respond(request):
         requests.append(json.loads(request.content))
         if status != 200:
             return httpx2.Response(
                 status, json={"type": "error", "error": {"type": "x", "message": "x"}}
             )
-        text = json.dumps({"ratings": [{"n": n, "rating": r} for n, r in ratings]})
+        text = json.dumps({"ratings": [{"n": n, "rating": r, "save": save} for n, r in ratings]})
         return httpx2.Response(
             200,
             json={
@@ -252,10 +252,10 @@ def test_saved_predictions_lead_the_score_and_replay_exactly(library):
     assert after["Alpha"]["score"] == pytest.approx(before["Alpha"] - 10, abs=0.11)
     assert after["Beta"]["score"] == pytest.approx(before["Beta"] + 10, abs=0.11)
     assert after["Gamma"]["score"] == before["Gamma"]
-    assert "Predicted 3.5 of 5 from your full rating history" in json.loads(
+    assert "Predicted 3.5 of 5 from your reading history" in json.loads(
         after["Beta"]["explanation"]
     )
-    assert "Reduced: predicted 2.5 of 5 from your full rating history" in json.loads(
+    assert "Reduced: predicted 2.5 of 5 from your reading history" in json.loads(
         after["Alpha"]["explanation"]
     )
     with connect() as con:
@@ -276,3 +276,64 @@ def test_score_job_queues_scoring_and_the_job_runs_it(library, monkeypatch):
     client = api([], [(1, 4.0), (2, 3.0), (3, 2.0)])
     monkeypatch.setattr(llm_scoring.anthropic, "AsyncAnthropic", lambda **_: client)
     assert asyncio.run(handle_job("llm_scores"))["scored"] == 3
+
+
+def decide(count, *, saved, start=0):
+    with transaction() as con:
+        for index in range(start, start + count):
+            name = f"{'Saved' if saved else 'Rejected'} {index}"
+            candidate_id = con.execute(
+                "INSERT INTO candidates(title,author,status,normalized_key,release_date) "
+                "VALUES(?,?,?,?,'2024-05-01')",
+                (name, "Someone", "saved" if saved else "rejected", name),
+            ).lastrowid
+            con.execute(
+                "INSERT INTO feedback(candidate_id,action) VALUES(?,?)",
+                (candidate_id, "save" if saved else "reject"),
+            )
+
+
+def test_past_decisions_join_the_prompt_once_both_kinds_are_common(library):
+    decide(10, saved=False)
+    decide(9, saved=True)
+    assert llm_scoring.load_decisions() == []
+    requests = []
+    refresh(api(requests, [(1, 4.0)]))
+    assert "PAST DECISIONS" not in requests[0]["messages"][0]["content"][0]["text"]
+    # A save chance with nothing to learn from is not kept.
+    assert rows("SELECT 1 FROM predicted_ratings WHERE save_chance IS NOT NULL") == []
+
+    decide(1, saved=True, start=9)
+    with transaction() as con:
+        con.execute("DELETE FROM predicted_ratings")
+    refresh(api(requests, [(1, 4.0)]))
+    history = requests[1]["messages"][0]["content"][0]["text"]
+    assert "rejected | Rejected 0 | Someone | 2024" in history
+    assert "saved | Saved 0 | Someone | 2024" in history
+    assert rows("SELECT save_chance FROM predicted_ratings WHERE save_chance=50")
+
+
+def test_undone_decisions_are_left_out(library):
+    decide(11, saved=False)
+    decide(10, saved=True)
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='recommended' WHERE title='Rejected 0'")
+    titles = {item["title"] for item in llm_scoring.load_decisions()}
+    assert "Rejected 1" in titles and "Rejected 0" not in titles
+
+
+def test_save_chance_moves_the_score_except_for_saved_books(library):
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE title='Gamma'")
+        con.executemany(
+            "INSERT INTO predicted_ratings"
+            "(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,3,?,?,25)",
+            [
+                (library["Alpha"], 20, MODEL),
+                (library["Beta"], 60, MODEL),
+                (library["Gamma"], 99, MODEL),
+            ],
+        )
+    candidates = [{"id": library[name]} for name in ("Alpha", "Beta", "Gamma")]
+    llm_scoring.attach_llm_scores(candidates)
+    assert [item["llm_adjustment"] for item in candidates] == [-6.0, 6.0, 0.0]

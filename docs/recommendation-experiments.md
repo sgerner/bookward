@@ -3322,7 +3322,32 @@ Sonnet minus Haiku is +0.064 (+0.005, +0.115), so Haiku's lower price is not wor
 
 Sonnet also predicted ratings for all 191 save/reject decisions from titles and authors only, using the 1,728 ratings before the first decision. Plain AUC was 0.630 for the current score, 0.687 for Sonnet (change -0.058 to +0.170), and 0.713 for a 50/50 blend (+0.018 to +0.151). The two scores correlate at 0.05. The current score has the advantage of the contaminated metadata described above.
 
-**Shipped as opt-in: saved Claude predictions lead the score.** `llm_scoring.py` saves one prediction per recommended book and adds `20 * (prediction - mean prediction)`, capped at 30 points, before shelf and interaction adjustments. The production score has a standard deviation of 3.8, so predictions carry roughly twice its weight. The weight was chosen after seeing these results, and session agents made the predictions, not the API at `effort: low`. Repeat the blind test through the API before enabling it.
+**Shipped as opt-in: saved Claude predictions lead the score.** `llm_scoring.py` saves one prediction per recommended book and adds `20 * (prediction - mean prediction)`, plus the save term described below, capped at 30 points in total, before shelf and interaction adjustments. The production score has a standard deviation of 3.8, so predictions carry roughly twice its weight. The weight was chosen after seeing these results, and session agents made the predictions, not the API at `effort: low`. Repeat the blind test through the API before enabling it.
+
+**Search for a 0.75 score.** Each approach below was new to this reader's data. Star ratings are balanced AUC on the 384 ratings above unless noted.
+
+| Approach | Star ratings |
+| --- | ---: |
+| Open Library community averages | 0.482 |
+| Taste model: 31 Claude-written traits per book, made without seeing any reader ratings, plus author and series history | 0.633 (0.635 on 975 earlier ratings) |
+| Opus with public averages and the taste model's estimates | 0.664 |
+| Best blend of Claude, Sonnet, Opus and taste model | 0.669 |
+
+Independent methods converge near 0.67. The previous volume's own rating predicts the next volume in a series at only 0.679 (257 pairs), so 0.75 is not a realistic target for star ratings.
+
+The 358 later ratings that no LLM test had used were then scored once: current 0.551, Sonnet 0.630, taste model 0.646, current plus Sonnet as shipped 0.629 (change +0.023 to +0.131). The taste model was not shipped because it adds only about 0.01 to Sonnet and needs its own annotation pipeline.
+
+**Save/reject decisions passed 0.75.** Claude read the ratings before the first decision plus all earlier decisions, then predicted the next 50 or 51, for three consecutive groups covering decisions 41 to 191 (51 saves, 100 rejections):
+
+| Scorer | AUC (95% interval) | Saves in top 20 |
+| --- | ---: | ---: |
+| Current | 0.647 (0.549, 0.735) | 10 |
+| Newest publication year first | 0.714 (0.630, 0.788) | — |
+| Sonnet save chance, exploratory prompt | 0.785 (0.702, 0.855) | — |
+| Opus save chance, exploratory prompt | 0.800 (0.724, 0.864) | — |
+| **Shipped formula, shipped wording, Sonnet** | **0.789 (0.704, 0.867)** | **16** |
+
+The shipped formula adds `0.3 * (save chance - mean)` to the rating term. Save weights from 0.1 to 0.4 gave 0.770 to 0.791. The gain over current is +0.027 to +0.260. In the exploratory run the advantage held within the same month and among books of similar age. Caveats: one reader, 151 decisions, the exact prompt was tested on the same decisions as the exploratory one, listed years are missing more often for rejected books, and session agents made the predictions rather than the API.
 
 **Serving regression.** LLM reranking was applied in every run that recorded a result through November 30 and in none of the 12 from December 3 to 20 (`cache_miss`). Results are computed after the page is served and kept in memory for 15 minutes, so a reader who returns days later never sees them.
 
