@@ -39,7 +39,6 @@ JOB_HEARTBEAT_SECONDS = 30
 JOB_DEFERRED_HEARTBEAT_RETRY_SECONDS = 1.0
 JOB_REAPER_SECONDS = 30
 JOB_MAX_ATTEMPTS = 3
-JOB_RETRY_BACKOFF_SECONDS = 5.0
 JOB_STOP_GRACE_SECONDS = 5.0
 DEFAULT_WORKER_MAX_CONCURRENCY = 4
 PROFILE_RETRY_SECONDS = 60
@@ -60,66 +59,6 @@ _INTERRUPTED_DELIVERY_ERROR = "Interrupted before completion"
 _ACTIVE_JOB_CONTEXT: ContextVar[tuple[str, str, Any] | None] = ContextVar(
     "afterword_active_job", default=None
 )
-
-
-class JobExecutionError(RuntimeError):
-    """Typed job error that can request worker retries and carry partial results."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        retryable: bool = False,
-        result: dict[str, Any] | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.retryable = bool(retryable)
-        self.result = dict(result) if result is not None else None
-
-
-def _retry_backoff_seconds(attempts: int) -> float:
-    base = max(0.0, float(JOB_RETRY_BACKOFF_SECONDS))
-    if base <= 0:
-        return 0.0
-    return base * (2 ** max(0, int(attempts) - 1))
-
-
-def _merge_partial_result(
-    existing_raw: str | None, new_result: Any
-) -> Any:
-    existing: dict[str, Any] | None = None
-    if isinstance(existing_raw, str) and existing_raw.strip():
-        try:
-            loaded = json.loads(existing_raw)
-            if isinstance(loaded, dict):
-                existing = dict(loaded)
-        except ValueError:
-            existing = None
-    if new_result is None:
-        return existing
-    if existing is None or not isinstance(new_result, dict):
-        return dict(new_result) if isinstance(new_result, dict) else new_result
-    merged = dict(existing)
-    for key, value in new_result.items():
-        if (
-            key == "scored"
-            and isinstance(value, int)
-            and not isinstance(value, bool)
-            and isinstance(merged.get(key), int)
-            and not isinstance(merged.get(key), bool)
-        ):
-            merged[key] = merged[key] + value
-        elif (
-            key == "usd"
-            and isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and isinstance(merged.get(key), (int, float))
-            and not isinstance(merged.get(key), bool)
-        ):
-            merged[key] = round(float(merged[key]) + float(value), 4)
-        elif value is not None:
-            merged[key] = value
-    return merged
 
 
 def active_job_claim() -> _ActiveJobClaim | None:
@@ -738,7 +677,6 @@ def _claim_profile_job(
     profile_retry_after: dict[str, float],
     fenced_profiles: set[str],
     last_quality_recovery_at: Mapping[str, float] | float | None = None,
-    job_retry_after: dict[str, float] | None = None,
 ):
     from .backups import has_restore_journal, recover_interrupted_restore
     from .database import initialize, row
@@ -798,29 +736,10 @@ def _claim_profile_job(
                 ):
                     _reap_abandoned_jobs()
                     last_reaped_at[profile_id] = current
-                delayed_job_ids: list[str] = []
-                if job_retry_after:
-                    expired_ids = [
-                        jid
-                        for jid, retry_at in job_retry_after.items()
-                        if retry_at <= current
-                    ]
-                    for jid in expired_ids:
-                        job_retry_after.pop(jid, None)
-                    delayed_job_ids = list(job_retry_after.keys())
-                if delayed_job_ids:
-                    placeholders = ",".join("?" for _ in delayed_job_ids)
-                    job = row(
-                        f"SELECT * FROM jobs WHERE status='queued' "
-                        f"AND id NOT IN ({placeholders}) "
-                        f"ORDER BY {_JOB_CLAIM_PRIORITY_SQL}, created_at, rowid LIMIT 1",
-                        tuple(delayed_job_ids),
-                    )
-                else:
-                    job = row(
-                        f"SELECT * FROM jobs WHERE status='queued' "
-                        f"ORDER BY {_JOB_CLAIM_PRIORITY_SQL}, created_at, rowid LIMIT 1"
-                    )
+                job = row(
+                    f"SELECT * FROM jobs WHERE status='queued' "
+                    f"ORDER BY {_JOB_CLAIM_PRIORITY_SQL}, created_at, rowid LIMIT 1"
+                )
                 if not job:
                     return ("idle", None, None, None)
                 is_manual_recovery = False
@@ -889,13 +808,11 @@ def _complete_claimed_job(
 
     with profile_scope(profile_id), bind_restore_epoch(epoch), transaction() as con:
         claimed = con.execute(
-            "SELECT kind, result FROM jobs WHERE id=? AND status='running' AND lease_token=?",
+            "SELECT kind FROM jobs WHERE id=? AND status='running' AND lease_token=?",
             (job_id, lease_token),
         ).fetchone()
         if claimed is None:
             return False
-        if isinstance(result, dict):
-            result = _merge_partial_result(claimed["result"], result)
         kind = str(claimed["kind"] or "")
         followup = None
         if kind in {"sync", "rebuild_embeddings"}:
@@ -929,38 +846,23 @@ def _complete_claimed_job(
 
 
 def _fail_claimed_job(
-    profile_id: str,
-    job_id: str,
-    lease_token: str,
-    epoch: int,
-    error_message: str,
-    *,
-    partial_result: dict[str, Any] | None = None,
+    profile_id: str, job_id: str, lease_token: str, epoch: int, error_message: str
 ) -> bool:
     from .tenancy import profile_scope
 
     with profile_scope(profile_id), bind_restore_epoch(epoch), transaction() as con:
         owned = con.execute(
-            "SELECT kind, result FROM jobs WHERE id=? AND status='running' AND lease_token=?",
+            "SELECT kind FROM jobs WHERE id=? AND status='running' AND lease_token=?",
             (job_id, lease_token),
         ).fetchone()
         if owned is None:
             return False
-        merged_result = _merge_partial_result(owned["result"], partial_result)
-        if merged_result is not None:
-            updated = con.execute(
-                "UPDATE jobs SET status='failed',result=?,error=?,finished_at=?,"
-                "heartbeat_at=NULL,lease_token=NULL "
-                "WHERE id=? AND status='running' AND lease_token=?",
-                (json.dumps(merged_result), error_message, now(), job_id, lease_token),
-            ).rowcount
-        else:
-            updated = con.execute(
-                "UPDATE jobs SET status='failed',error=?,finished_at=?,"
-                "heartbeat_at=NULL,lease_token=NULL "
-                "WHERE id=? AND status='running' AND lease_token=?",
-                (error_message, now(), job_id, lease_token),
-            ).rowcount
+        updated = con.execute(
+            "UPDATE jobs SET status='failed',error=?,finished_at=?,"
+            "heartbeat_at=NULL,lease_token=NULL "
+            "WHERE id=? AND status='running' AND lease_token=?",
+            (error_message, now(), job_id, lease_token),
+        ).rowcount
         if updated:
             owned_kind = str(owned["kind"] or "")
             if owned_kind == "candidate_quality_recovery":
@@ -976,72 +878,6 @@ def _fail_claimed_job(
                 error_message=error_message,
             )
     return bool(updated)
-
-
-def _requeue_retryable_job(
-    profile_id: str,
-    job_id: str,
-    lease_token: str,
-    epoch: int,
-    error_message: str,
-    *,
-    partial_result: dict[str, Any] | None = None,
-) -> tuple[str, int]:
-    """Requeue a job after a retryable error, or fail it once attempts are exhausted."""
-
-    from .tenancy import profile_scope
-
-    with profile_scope(profile_id), bind_restore_epoch(epoch), transaction() as con:
-        owned = con.execute(
-            "SELECT kind, attempts, result FROM jobs WHERE id=? AND status='running' AND lease_token=?",
-            (job_id, lease_token),
-        ).fetchone()
-        if owned is None:
-            return ("lost", 0)
-        attempts = int(owned["attempts"] or 0)
-        merged_result = _merge_partial_result(owned["result"], partial_result)
-        serialized_result = (
-            json.dumps(merged_result)
-            if merged_result is not None
-            else owned["result"]
-        )
-        if attempts < JOB_MAX_ATTEMPTS:
-            updated = con.execute(
-                "UPDATE jobs SET status='queued',result=?,error=?,started_at=NULL,"
-                "heartbeat_at=NULL,lease_token=NULL "
-                "WHERE id=? AND status='running' AND lease_token=?",
-                (serialized_result, error_message, job_id, lease_token),
-            ).rowcount
-            return ("requeued", attempts) if updated else ("lost", 0)
-        if serialized_result is not None:
-            updated = con.execute(
-                "UPDATE jobs SET status='failed',result=?,error=?,finished_at=?,"
-                "heartbeat_at=NULL,lease_token=NULL "
-                "WHERE id=? AND status='running' AND lease_token=?",
-                (serialized_result, error_message, now(), job_id, lease_token),
-            ).rowcount
-        else:
-            updated = con.execute(
-                "UPDATE jobs SET status='failed',error=?,finished_at=?,"
-                "heartbeat_at=NULL,lease_token=NULL "
-                "WHERE id=? AND status='running' AND lease_token=?",
-                (error_message, now(), job_id, lease_token),
-            ).rowcount
-        if updated:
-            owned_kind = str(owned["kind"] or "")
-            if owned_kind == "candidate_quality_recovery":
-                upsert_settings({QUALITY_RECOVERY_MANUAL_KEY: ""}, connection=con)
-            _reconcile_interrupted_association_runs(
-                con,
-                owned_kind,
-                error_message=error_message,
-            )
-            _reconcile_interrupted_digest_deliveries(
-                con,
-                owned_kind,
-                error_message=error_message,
-            )
-        return ("failed", attempts) if updated else ("lost", 0)
 
 
 def _requeue_aborted_job(
@@ -1184,7 +1020,6 @@ async def _run_claimed_profile_job(
     fenced_profiles: set[str],
     profile_retry_after: dict[str, float],
     last_quality_recovery_at: dict[str, float],
-    job_retry_after: dict[str, float] | None = None,
 ) -> None:
     from .backups import has_restore_journal
     from .tenancy import profile_scope
@@ -1366,8 +1201,6 @@ async def _run_claimed_profile_job(
                                 epoch,
                                 result,
                             )
-                            if job_retry_after is not None:
-                                job_retry_after.pop(job["id"], None)
                             if job_aborted.is_set():
                                 reset_profile_ready(profile_id)
                             elif completed and not bool(
@@ -1448,50 +1281,15 @@ async def _run_claimed_profile_job(
                         else:
                             if job_aborted.is_set():
                                 reset_profile_ready(profile_id)
-                            error_message = safe_error_message(exc, limit=2000)
-                            partial_result = (
-                                exc.result
-                                if isinstance(exc, JobExecutionError)
-                                else None
-                            )
-                            retryable = (
-                                isinstance(exc, JobExecutionError)
-                                and exc.retryable
-                            )
                             try:
-                                if retryable:
-                                    outcome, attempt_count = await asyncio.to_thread(
-                                        _requeue_retryable_job,
-                                        profile_id,
-                                        job["id"],
-                                        lease_token,
-                                        epoch,
-                                        error_message,
-                                        partial_result=partial_result,
-                                    )
-                                    if job_retry_after is not None:
-                                        if outcome == "requeued":
-                                            delay = _retry_backoff_seconds(attempt_count)
-                                            if delay > 0:
-                                                job_retry_after[job["id"]] = (
-                                                    time.monotonic() + delay
-                                                )
-                                            else:
-                                                job_retry_after.pop(job["id"], None)
-                                        else:
-                                            job_retry_after.pop(job["id"], None)
-                                else:
-                                    if job_retry_after is not None:
-                                        job_retry_after.pop(job["id"], None)
-                                    await asyncio.to_thread(
-                                        _fail_claimed_job,
-                                        profile_id,
-                                        job["id"],
-                                        lease_token,
-                                        epoch,
-                                        error_message,
-                                        partial_result=partial_result,
-                                    )
+                                await asyncio.to_thread(
+                                    _fail_claimed_job,
+                                    profile_id,
+                                    job["id"],
+                                    lease_token,
+                                    epoch,
+                                    safe_error_message(exc, limit=2000),
+                                )
                             except ProfileDeletedError:
                                 raise
                             except RestoreEpochError:
@@ -1562,7 +1360,6 @@ async def worker_loop(handler, stop, *, max_concurrency: int | None = None):
     profile_retry_after: dict[str, float] = {}
     fenced_profiles: set[str] = set()
     last_quality_recovery_at: dict[str, float] = {}
-    job_retry_after: dict[str, float] = {}
     active_profile_tasks: dict[str, asyncio.Task[None]] = {}
     next_profile_index = 0
 
@@ -1647,7 +1444,6 @@ async def worker_loop(handler, stop, *, max_concurrency: int | None = None):
                                 profile_retry_after,
                                 fenced_profiles,
                                 last_quality_recovery_at,
-                                job_retry_after,
                             )
                             if status != "claimed":
                                 continue
@@ -1675,7 +1471,6 @@ async def worker_loop(handler, stop, *, max_concurrency: int | None = None):
                                         fenced_profiles=fenced_profiles,
                                         profile_retry_after=profile_retry_after,
                                         last_quality_recovery_at=last_quality_recovery_at,
-                                        job_retry_after=job_retry_after,
                                     )
                                 )
                         except ProfileDeletedError:
@@ -1710,13 +1505,9 @@ async def worker_loop(handler, stop, *, max_concurrency: int | None = None):
                 stop_wait_task,
                 *active_profile_tasks.values(),
             }
-            wait_timeout = 0.5
-            if job_retry_after:
-                soonest_retry = min(job_retry_after.values())
-                wait_timeout = min(0.5, max(0.01, soonest_retry - time.monotonic()))
             await asyncio.wait(
                 wait_tasks,
-                timeout=wait_timeout,
+                timeout=0.5,
                 return_when=asyncio.FIRST_COMPLETED,
             )
 

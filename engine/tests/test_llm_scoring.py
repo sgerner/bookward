@@ -1,15 +1,14 @@
 import asyncio
 import json
-import time
 
 import anthropic
 import httpx2
 import numpy as np
 import pytest
 
-from afterword_engine import jobs, llm_scoring, main
+from afterword_engine import jobs, llm_scoring
 from afterword_engine.config import settings
-from afterword_engine.database import connect, initialize, row, rows, transaction
+from afterword_engine.database import connect, initialize, rows, transaction
 from afterword_engine.main import handle_job
 from afterword_engine.profiles import auth_connect, initialize_auth
 from afterword_engine.ranking import is_caveat_explanation, rank_candidates
@@ -65,9 +64,13 @@ def library(tmp_path, monkeypatch):
 def api(requests, ratings, *, status=200, stop_reason="end_turn", save=50):
     def respond(request):
         requests.append(json.loads(request.content))
-        if status != 200:
+        # A list gives one status per request; None drops the connection.
+        code = status[len(requests) - 1] if isinstance(status, list) else status
+        if code is None:
+            raise httpx2.ConnectError("dropped")
+        if code != 200:
             return httpx2.Response(
-                status, json={"type": "error", "error": {"type": "x", "message": "x"}}
+                code, json={"type": "error", "error": {"type": "x", "message": "x"}}
             )
         text = json.dumps({"ratings": [{"n": n, "rating": r, "save": save} for n, r in ratings]})
         return httpx2.Response(
@@ -210,13 +213,63 @@ def test_budget_reservation_is_cumulative(library):
     assert llm_scoring.reserve_spend("2026-12", 6.0)
 
 
-def test_api_errors_release_the_reservation_and_save_nothing(library):
-    with pytest.raises(llm_scoring.LLMScoringError) as exc_info:
-        refresh(api([], [], status=401))
-    assert exc_info.value.retryable is False
-    assert "401" in str(exc_info.value)
-    assert exc_info.value.result == {"scored": 0, "usd": 0.0}
-    assert spent() == 0
+def run_job(monkeypatch, client):
+    """Run one queued scoring job through the worker and return its final row."""
+    monkeypatch.setattr(llm_scoring.anthropic, "AsyncAnthropic", lambda **_: client)
+    job_id = jobs.enqueue_job(llm_scoring.JOB_KIND)
+
+    async def run():
+        stop = asyncio.Event()
+        worker = asyncio.create_task(jobs.worker_loop(handle_job, stop, max_concurrency=1))
+        try:
+            async with asyncio.timeout(10):
+                while True:
+                    job = rows("SELECT * FROM jobs WHERE id=?", (job_id,))[0]
+                    if job["status"] in ("complete", "failed"):
+                        return job
+                    await asyncio.sleep(0.02)
+        finally:
+            stop.set()
+            await worker
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("status", "error", "refunded"),
+    [(529, "HTTP 529", True), (None, "connection error", False)],
+)
+def test_api_errors_fail_the_job_without_a_retry(library, monkeypatch, status, error, refunded):
+    requests = []
+    job = run_job(monkeypatch, api(requests, [], status=status))
+    assert (job["status"], job["attempts"]) == ("failed", 1)
+    assert error in job["error"]
+    assert len(requests) == 1
+    # A rejected request is not billed; a dropped one may be.
+    assert (spent() == 0) is refunded
+
+
+def test_a_later_batch_failure_keeps_the_earlier_batch(library, monkeypatch):
+    monkeypatch.setattr(llm_scoring, "BATCH_SIZE", 2)
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        refresh(api([], [(1, 4.5), (2, 3.0)], status=[200, 401]))
+    assert len(rows("SELECT 1 FROM predicted_ratings")) == 2
+    assert rows("SELECT 1 FROM jobs WHERE kind='score' AND status='queued'")
+    assert spent() == pytest.approx(0.002 + 0.0025 + 0.0002 + 0.010)
+
+
+def test_a_failed_job_does_not_lift_the_weekly_throttle(library, monkeypatch):
+    refresh(api([], [(1, 4.5), (2, 3.0), (3, 2.0)]))
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO candidates(title,author,status,normalized_key) "
+            "VALUES('Delta','Delta Author','recommended','delta')"
+        )
+        con.execute(
+            "INSERT INTO jobs(id,kind,status,finished_at) "
+            "VALUES('failed','llm_scores','failed',CURRENT_TIMESTAMP)"
+        )
+    assert llm_scoring.queue_llm_scoring_if_needed() is None
 
 
 def test_unusable_responses_are_paid_for_but_not_saved(library):
@@ -870,241 +923,3 @@ def test_rank_candidates_legacy_fallback_and_near_zero_deltas():
 
     assert not any("predicted" in item.casefold() for item in ranked["Near Zero Components"])
     assert not any("to save" in item.casefold() for item in ranked["Near Zero Components"])
-
-
-def _run_worker_until_terminal(job_id: str, *, handler=None, timeout: float = 10.0):
-    async def _run():
-        stop = asyncio.Event()
-        task = asyncio.create_task(
-            jobs.worker_loop(handler or handle_job, stop, max_concurrency=1)
-        )
-        deadline = time.monotonic() + timeout
-        try:
-            while time.monotonic() < deadline:
-                current = row("SELECT * FROM jobs WHERE id=?", (job_id,))
-                if current and current["status"] in {"complete", "failed"}:
-                    return current
-                await asyncio.sleep(0.02)
-            raise AssertionError(f"Job {job_id} did not finish within {timeout}s")
-        finally:
-            stop.set()
-            await asyncio.wait_for(task, timeout=5.0)
-
-    return asyncio.run(_run())
-
-
-_REAL_ASYNC_ANTHROPIC = anthropic.AsyncAnthropic
-
-
-def _sequence_api(outcomes):
-    index = {"value": 0}
-    timestamps = []
-
-    def respond(request):
-        timestamps.append(time.monotonic())
-        current = index["value"]
-        index["value"] += 1
-        outcome = outcomes[min(current, len(outcomes) - 1)]
-        if isinstance(outcome, Exception):
-            raise outcome
-        status, ratings = outcome
-        if status != 200:
-            return httpx2.Response(
-                status, json={"type": "error", "error": {"type": "x", "message": "x"}}
-            )
-        text = json.dumps(
-            {"ratings": [{"n": n, "rating": r, "save": 50} for n, r in ratings]}
-        )
-        return httpx2.Response(
-            200,
-            json={
-                "id": f"msg_{current}",
-                "type": "message",
-                "role": "assistant",
-                "model": MODEL,
-                "stop_reason": "end_turn",
-                "stop_sequence": None,
-                "content": [{"type": "text", "text": text}],
-                "usage": {
-                    "input_tokens": 1000,
-                    "output_tokens": 1000,
-                    "cache_creation_input_tokens": 1000,
-                    "cache_read_input_tokens": 1000,
-                },
-            },
-        )
-
-    def factory(**_kwargs):
-        return _REAL_ASYNC_ANTHROPIC(
-            api_key="test-value",
-            max_retries=0,
-            http_client=anthropic.DefaultAsyncHttpxClient(
-                transport=httpx2.MockTransport(respond)
-            ),
-        )
-
-    return factory, timestamps
-
-
-def test_worker_marks_http_401_failed_on_attempt_1_and_refunds_spend(
-    library, monkeypatch
-):
-    monkeypatch.setattr(jobs, "JOB_RETRY_BACKOFF_SECONDS", 0.0)
-    factory, timestamps = _sequence_api([(401, [])])
-    monkeypatch.setattr(llm_scoring.anthropic, "AsyncAnthropic", factory)
-
-    job_id = jobs.enqueue_job(llm_scoring.JOB_KIND)
-    _run_worker_until_terminal(job_id)
-
-    exposed = main.job(job_id)
-    assert exposed["status"] == "failed"
-    assert exposed["attempts"] == 1
-    assert "401" in (exposed["error"] or "")
-    assert json.loads(exposed["result"]) == {"scored": 0, "usd": 0.0}
-    assert len(timestamps) == 1
-    assert spent() == 0.0
-
-
-def test_worker_marks_connection_error_failed_on_attempt_1_and_keeps_spend(
-    library, monkeypatch
-):
-    monkeypatch.setattr(jobs, "JOB_RETRY_BACKOFF_SECONDS", 0.0)
-    factory, timestamps = _sequence_api([httpx2.ConnectError("connection dropped")])
-    monkeypatch.setattr(llm_scoring.anthropic, "AsyncAnthropic", factory)
-
-    job_id = jobs.enqueue_job(llm_scoring.JOB_KIND)
-    _run_worker_until_terminal(job_id)
-
-    exposed = main.job(job_id)
-    assert exposed["status"] == "failed"
-    assert exposed["attempts"] == 1
-    assert "connection error" in (exposed["error"] or "").lower()
-    assert len(timestamps) == 1
-    assert spent() > 0.0
-
-
-def test_worker_retries_transient_http_529_and_completes_on_recovery(
-    library, monkeypatch
-):
-    monkeypatch.setattr(jobs, "JOB_RETRY_BACKOFF_SECONDS", 0.0)
-    factory, timestamps = _sequence_api(
-        [(529, []), (200, [(1, 4.5), (2, 3.5), (3, 2.5)])]
-    )
-    monkeypatch.setattr(llm_scoring.anthropic, "AsyncAnthropic", factory)
-
-    job_id = jobs.enqueue_job(llm_scoring.JOB_KIND)
-    _run_worker_until_terminal(job_id)
-
-    exposed = main.job(job_id)
-    assert exposed["status"] == "complete"
-    assert exposed["attempts"] == 2
-    assert exposed["error"] is None
-    assert json.loads(exposed["result"])["scored"] == 3
-    assert len(timestamps) == 2
-
-
-def test_worker_exhausts_http_529_after_partial_batch_preserves_result_and_bypasses_throttle(
-    library, monkeypatch
-):
-    monkeypatch.setattr(jobs, "JOB_RETRY_BACKOFF_SECONDS", 0.0)
-    with transaction() as con:
-        source_id = con.execute(
-            "SELECT id FROM sources WHERE url='builtin://upcoming'"
-        ).fetchone()[0]
-        for index in range(102):
-            name = f"Extra {index}"
-            cursor = con.execute(
-                "INSERT INTO candidates(title,author,description,genres,status,normalized_key,source_id) "
-                "VALUES(?,?,?,?,'recommended',?,?)",
-                (name, f"{name} Author", "A description.", '["Fiction"]', name, source_id),
-            )
-            con.execute(
-                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.85 "
-                "WHERE candidate_id=?",
-                (cursor.lastrowid,),
-            )
-
-    batch_one = [(n, 4.0) for n in range(1, 101)]
-    factory, timestamps = _sequence_api(
-        [(200, batch_one), (529, []), (529, []), (529, [])]
-    )
-    monkeypatch.setattr(llm_scoring.anthropic, "AsyncAnthropic", factory)
-
-    async def llm_only_handler(kind: str):
-        if kind == llm_scoring.JOB_KIND:
-            return await llm_scoring.refresh_llm_scores()
-        return {"skipped": True}
-
-    job_id = jobs.enqueue_job(llm_scoring.JOB_KIND)
-    _run_worker_until_terminal(job_id, handler=llm_only_handler)
-
-    exposed = main.job(job_id)
-    assert exposed["status"] == "failed"
-    assert exposed["attempts"] == jobs.JOB_MAX_ATTEMPTS
-    assert "529" in (exposed["error"] or "")
-    partial = json.loads(exposed["result"])
-    assert partial["scored"] == 100
-    assert partial["usd"] > 0
-    assert partial["score_job_id"]
-    # Batch 1 succeeded once, then batch 2 was attempted on all JOB_MAX_ATTEMPTS attempts.
-    assert len(timestamps) == 1 + jobs.JOB_MAX_ATTEMPTS
-
-    # Remaining 5 books bypass the 7-day small-run throttle because latest llm_scores failed.
-    followup_id = llm_scoring.queue_llm_scoring_if_needed()
-    assert followup_id is not None
-
-    followup_factory, _ = _sequence_api([(200, [(n, 3.5) for n in range(1, 6)])])
-    monkeypatch.setattr(llm_scoring.anthropic, "AsyncAnthropic", followup_factory)
-    _run_worker_until_terminal(followup_id, handler=llm_only_handler)
-
-    followup = main.job(followup_id)
-    assert followup["status"] == "complete"
-    assert followup["error"] is None
-    assert json.loads(followup["result"])["scored"] == 5
-
-    # Once a clean complete run finishes, a single new book is throttled again.
-    with transaction() as con:
-        con.execute(
-            "INSERT INTO candidates(title,author,status,normalized_key) "
-            "VALUES('Later Book','Later Author','recommended','later-book')"
-        )
-    assert llm_scoring.queue_llm_scoring_if_needed() is None
-
-
-def test_worker_retry_backoff_prevents_immediate_spin_loop(library, monkeypatch):
-    monkeypatch.setattr(jobs, "JOB_RETRY_BACKOFF_SECONDS", 0.2)
-    factory, timestamps = _sequence_api(
-        [(529, []), (200, [(1, 4.5), (2, 3.5), (3, 2.5)])]
-    )
-    monkeypatch.setattr(llm_scoring.anthropic, "AsyncAnthropic", factory)
-
-    job_id = jobs.enqueue_job(llm_scoring.JOB_KIND)
-    _run_worker_until_terminal(job_id)
-
-    exposed = main.job(job_id)
-    assert exposed["status"] == "complete"
-    assert exposed["attempts"] == 2
-    assert len(timestamps) == 2
-    assert timestamps[1] - timestamps[0] >= 0.18
-
-
-@pytest.mark.parametrize(
-    "mode",
-    ["not_configured", "nothing_to_score", "monthly_budget_reached"],
-)
-def test_worker_clean_skips_complete_without_error(library, monkeypatch, mode):
-    if mode == "not_configured":
-        monkeypatch.setattr(settings, "anthropic_api_key", "")
-    elif mode == "nothing_to_score":
-        with transaction() as con:
-            con.execute("DELETE FROM candidates")
-    elif mode == "monthly_budget_reached":
-        monkeypatch.setattr(settings, "llm_scoring_monthly_budget_usd", 0.01)
-
-    job_id = jobs.enqueue_job(llm_scoring.JOB_KIND)
-    _run_worker_until_terminal(job_id)
-
-    exposed = main.job(job_id)
-    assert exposed["status"] == "complete"
-    assert exposed["error"] is None
-    assert json.loads(exposed["result"])["skipped"] == mode

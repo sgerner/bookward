@@ -21,23 +21,12 @@ import anthropic
 from .config import settings
 from .database import rows
 from .event_reversals import feedback_active_sql
-from .jobs import (
-    JobExecutionError,
-    active_job_claim,
-    enqueue_job,
-    fenced_write_transaction,
-    run_fenced_write_stage,
-)
+from .jobs import enqueue_job, fenced_write_transaction, run_fenced_write_stage
 from .profiles import auth_connect
 
 LOGGER = logging.getLogger(__name__)
 
 JOB_KIND = "llm_scores"
-RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504, 529})
-
-
-class LLMScoringError(JobExecutionError):
-    """Typed Anthropic API failure raised by ``refresh_llm_scores``."""
 # USD per million (input, output) tokens. Haiku tested too weak to offer.
 MODEL_PRICES = {
     "claude-sonnet-5-6": (2.0, 10.0),
@@ -305,22 +294,7 @@ def _pending_books(history_size: int, model: str) -> list[dict[str, Any]]:
         "ORDER BY s.candidate_id IS NOT NULL, c.score DESC, c.id LIMIT ?",
         (model, history_size, REFRESH_AFTER_RATINGS, BATCH_SIZE * MAX_BATCHES_PER_JOB),
     )
-    if not pending:
-        return []
     if len(pending) >= MIN_PENDING_BOOKS:
-        return pending
-    claim = active_job_claim()
-    if claim is not None and rows(
-        "SELECT 1 FROM jobs WHERE id=? AND kind=? AND status='running' AND attempts > 1 LIMIT 1",
-        (claim.job_id, JOB_KIND),
-    ):
-        return pending
-    latest_finished = rows(
-        "SELECT status FROM jobs WHERE kind=? AND status IN ('complete', 'failed') "
-        "ORDER BY COALESCE(finished_at, created_at) DESC, rowid DESC LIMIT 1",
-        (JOB_KIND,),
-    )
-    if latest_finished and latest_finished[0]["status"] == "failed":
         return pending
     ran_recently = rows(
         "SELECT 1 FROM predicted_ratings WHERE model=? "
@@ -412,19 +386,13 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
                 # Rejected requests are not billed.
                 await asyncio.to_thread(adjust_spend, month, -reserved)
                 LOGGER.warning("LLM scoring request failed: HTTP %s", error.status_code)
-                raise LLMScoringError(
-                    f"LLM scoring request failed: HTTP {error.status_code}",
-                    retryable=error.status_code in RETRYABLE_STATUS_CODES,
-                    result=dict(result),
-                ) from error
-            except anthropic.APIConnectionError as error:
+                raise RuntimeError(
+                    f"LLM scoring request failed: HTTP {error.status_code}"
+                ) from None
+            except anthropic.APIConnectionError:
                 # A timed-out request may still be billed, so keep the reservation.
                 LOGGER.warning("LLM scoring request failed: connection error")
-                raise LLMScoringError(
-                    "LLM scoring request failed: connection error",
-                    retryable=False,
-                    result=dict(result),
-                ) from error
+                raise RuntimeError("LLM scoring request failed: connection error") from None
             cost = usage_cost(model, response.usage)
             await asyncio.to_thread(adjust_spend, month, cost - reserved)
             result["usd"] = round(result["usd"] + cost, 4)
