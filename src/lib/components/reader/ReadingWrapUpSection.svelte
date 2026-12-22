@@ -2,13 +2,21 @@
   import {
     Calendar,
     ChevronDown,
+    ChevronLeft,
+    ChevronRight,
     Download,
     Printer,
+    X,
   } from "@lucide/svelte";
   import {
     formatAudioDuration,
     formatListeningHours,
   } from "#lib/audio-duration.js";
+  import {
+    buildMonthlyCoverCalendar,
+    selectDefaultCalendarMonth,
+    type CalendarDayCell,
+  } from "#lib/reading-calendar.js";
   import type { ReadingGoalsMap } from "#lib/reading-goals.js";
   import {
     buildWrapUpMarkdownFilename,
@@ -37,6 +45,9 @@
 
   let sectionOpen = $state(false);
   let chosenYear = $state<string | null>(null);
+  let chosenMonth = $state<number | null>(null);
+  let selectedDayDate = $state<string | null>(null);
+  let failedCoverUrls = $state<Record<string, boolean>>({});
 
   const availableYears = $derived(collectWrapUpYears(items));
   const selectedYear = $derived(
@@ -58,6 +69,42 @@
         })
       : null,
   );
+  const selectedMonth = $derived(
+    chosenMonth !== null && chosenMonth >= 1 && chosenMonth <= 12
+      ? chosenMonth
+      : selectedYear
+        ? selectDefaultCalendarMonth(items, selectedYear)
+        : 1,
+  );
+  const monthlyCalendar = $derived(
+    selectedYear
+      ? buildMonthlyCoverCalendar(items, selectedYear, selectedMonth)
+      : null,
+  );
+  const selectedDayCell = $derived.by((): CalendarDayCell | null => {
+    if (!monthlyCalendar || !selectedDayDate) return null;
+    return (
+      monthlyCalendar.cells.find(
+        (cell) => cell.date === selectedDayDate && cell.books.length > 0,
+      ) ?? null
+    );
+  });
+
+  function selectCalendarMonth(month: number) {
+    const clamped = Math.min(12, Math.max(1, Math.trunc(month)));
+    chosenMonth = clamped;
+    selectedDayDate = null;
+  }
+
+  function toggleCalendarDay(date: string) {
+    selectedDayDate = selectedDayDate === date ? null : date;
+  }
+
+  function markCoverFailed(url: string) {
+    if (!failedCoverUrls[url]) {
+      failedCoverUrls = { ...failedCoverUrls, [url]: true };
+    }
+  }
 
   function formatRating(rating: number): string {
     return Number.isInteger(rating)
@@ -172,6 +219,8 @@
               value={selectedYear}
               onchange={(event) => {
                 chosenYear = event.currentTarget.value;
+                chosenMonth = null;
+                selectedDayDate = null;
               }}
             >
               {#each availableYears as yearOption (yearOption)}
@@ -423,29 +472,318 @@
             aria-label={`Monthly completions for ${wrapUp.year}`}
           >
             {#each wrapUp.months as bucket (bucket.month)}
+              {@const isSelectedMonth = selectedMonth === bucket.month}
               <div
                 role="listitem"
                 data-wrap-up-month={bucket.month}
-                class="flex flex-col items-center gap-1"
+                class="flex flex-col items-center"
               >
-                <span class="text-xs font-medium text-surface-800-200 tabular-nums">
-                  {bucket.count}
-                </span>
-                <div
-                  class="flex h-20 w-full max-w-8 items-end rounded-md bg-surface-300-700/40 p-0.5"
-                  aria-hidden="true"
+                <button
+                  type="button"
+                  data-wrap-up-month-button={bucket.month}
+                  aria-pressed={isSelectedMonth}
+                  aria-label={`${bucket.label} ${wrapUp.year}: ${bucket.count} ${bucket.count === 1 ? "completion" : "completions"}. Show cover calendar`}
+                  class={`focus-ring flex w-full flex-col items-center gap-1 rounded-lg px-1 py-1 transition-colors motion-reduce:transition-none ${isSelectedMonth ? "bg-primary-500/12 ring-1 ring-primary-500/40" : "hover:bg-surface-200-800/60"}`}
+                  onclick={() => selectCalendarMonth(bucket.month)}
                 >
+                  <span class="text-xs font-medium text-surface-800-200 tabular-nums">
+                    {bucket.count}
+                  </span>
                   <div
-                    class={`w-full rounded-sm transition-[height] motion-reduce:transition-none ${bucket.count > 0 ? "bg-primary-500" : "bg-transparent"}`}
-                    style={`height: ${bucket.count > 0 ? Math.max(10, bucket.percentage).toFixed(1) : "0"}%`}
-                  ></div>
-                </div>
-                <span class="text-[11px] text-surface-700-300">
-                  {bucket.shortLabel}
-                </span>
+                    class="flex h-20 w-full max-w-8 items-end rounded-md bg-surface-300-700/40 p-0.5"
+                    aria-hidden="true"
+                  >
+                    <div
+                      class={`w-full rounded-sm transition-[height] motion-reduce:transition-none ${bucket.count > 0 ? "bg-primary-500" : "bg-transparent"}`}
+                      style={`height: ${bucket.count > 0 ? Math.max(10, bucket.percentage).toFixed(1) : "0"}%`}
+                    ></div>
+                  </div>
+                  <span
+                    class={`text-[11px] ${isSelectedMonth ? "font-semibold text-surface-950-50" : "text-surface-700-300"}`}
+                  >
+                    {bucket.shortLabel}
+                  </span>
+                </button>
               </div>
             {/each}
           </div>
+
+          {#if monthlyCalendar}
+            <div
+              data-wrap-up-calendar
+              class="mt-4 border-t border-surface-300-700/40 pt-3.5"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex min-w-0 flex-wrap items-baseline gap-2">
+                  <h5 class="text-xs font-semibold text-surface-950-50">
+                    {monthlyCalendar.monthLabel} {monthlyCalendar.yearString} cover calendar
+                  </h5>
+                  <span
+                    data-wrap-up-calendar-summary
+                    class="text-xs text-surface-700-300 tabular-nums"
+                  >
+                    {monthlyCalendar.dayDatedCount.toLocaleString("en-US")}
+                    {monthlyCalendar.dayDatedCount === 1 ? " dated" : " dated"}
+                    {#if monthlyCalendar.monthOnlyCompletions.length > 0}
+                      · {monthlyCalendar.monthOnlyCompletions.length.toLocaleString("en-US")} month-only
+                    {/if}
+                  </span>
+                </div>
+
+                <div class="flex shrink-0 flex-nowrap items-center gap-1.5 print:hidden">
+                  <button
+                    type="button"
+                    data-wrap-up-calendar-prev
+                    class="btn btn-xs focus-ring min-h-8 min-w-8 shrink-0 px-1.5 preset-tonal-surface"
+                    aria-label="Previous month"
+                    disabled={selectedMonth <= 1}
+                    onclick={() => selectCalendarMonth(selectedMonth - 1)}
+                  >
+                    <ChevronLeft size={14} aria-hidden="true" />
+                  </button>
+                  <label
+                    for="reading-wrap-up-month-select"
+                    class="sr-only"
+                  >
+                    Calendar month
+                  </label>
+                  <select
+                    id="reading-wrap-up-month-select"
+                    data-wrap-up-calendar-month
+                    class="select focus-ring min-h-8 w-auto min-w-28 bg-surface-50-950 px-2.5 text-xs"
+                    value={String(selectedMonth)}
+                    onchange={(event) => {
+                      selectCalendarMonth(Number(event.currentTarget.value));
+                    }}
+                  >
+                    {#each wrapUp.months as monthOption (monthOption.month)}
+                      <option value={String(monthOption.month)}>
+                        {monthOption.label}
+                      </option>
+                    {/each}
+                  </select>
+                  <button
+                    type="button"
+                    data-wrap-up-calendar-next
+                    class="btn btn-xs focus-ring min-h-8 min-w-8 shrink-0 px-1.5 preset-tonal-surface"
+                    aria-label="Next month"
+                    disabled={selectedMonth >= 12}
+                    onclick={() => selectCalendarMonth(selectedMonth + 1)}
+                  >
+                    <ChevronRight size={14} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+
+              <div
+                class="mt-2.5 grid grid-cols-7 gap-1 text-center sm:gap-1.5"
+                aria-hidden="true"
+              >
+                {#each monthlyCalendar.weekdayLabels as weekday (weekday)}
+                  <span class="text-[11px] font-medium text-surface-600-400">
+                    {weekday}
+                  </span>
+                {/each}
+              </div>
+
+              <div
+                data-wrap-up-calendar-grid
+                class="mt-1 grid grid-cols-7 gap-1 sm:gap-1.5"
+              >
+                {#each monthlyCalendar.cells as cell, cellIndex (cell.date ?? `pad-${cellIndex}`)}
+                  {#if !cell.inMonth}
+                    <div
+                      class="min-h-14 rounded-lg bg-surface-200-800/20 sm:min-h-20"
+                      aria-hidden="true"
+                    ></div>
+                  {:else if cell.books.length === 0}
+                    <div
+                      data-wrap-up-calendar-empty-day={cell.date}
+                      class="flex min-h-14 flex-col justify-between rounded-lg border border-surface-300-700/25 bg-surface-100-900/30 p-1 sm:min-h-20 sm:p-1.5"
+                    >
+                      <span class="text-[11px] text-surface-600-400 tabular-nums">
+                        {cell.dayOfMonth}
+                      </span>
+                    </div>
+                  {:else}
+                    {@const firstBook = cell.books[0]}
+                    {@const showCoverImage = Boolean(
+                      firstBook.coverUrl && !failedCoverUrls[firstBook.coverUrl],
+                    )}
+                    <button
+                      type="button"
+                      data-wrap-up-calendar-day={cell.date}
+                      aria-pressed={selectedDayDate === cell.date}
+                      aria-expanded={selectedDayDate === cell.date}
+                      aria-label={`${monthlyCalendar.monthLabel} ${cell.dayOfMonth}, ${monthlyCalendar.yearString}: ${cell.books.length} ${cell.books.length === 1 ? "book" : "books"} finished — ${firstBook.title}${cell.overflowCount > 0 ? ` and ${cell.overflowCount} more` : ""}`}
+                      class={`focus-ring group relative flex min-h-14 flex-col items-center justify-center overflow-hidden rounded-lg border p-1 transition-colors motion-reduce:transition-none sm:min-h-20 ${selectedDayDate === cell.date ? "border-primary-500 bg-primary-500/12 ring-2 ring-primary-500/40" : "border-surface-300-700/60 bg-surface-100-900/60 hover:border-primary-500/60 hover:bg-surface-200-800/60"}`}
+                      onclick={() => cell.date && toggleCalendarDay(cell.date)}
+                    >
+                      <span class="absolute top-1 left-1 z-10 rounded bg-surface-950/75 px-1 py-0.5 text-[10px] leading-none font-semibold text-surface-50 tabular-nums">
+                        {cell.dayOfMonth}
+                      </span>
+                      {#if cell.overflowCount > 0}
+                        <span
+                          data-wrap-up-calendar-overflow
+                          class="absolute right-1 bottom-1 z-10 rounded-full bg-primary-600 px-1.5 py-0.5 text-[10px] leading-none font-bold text-white tabular-nums shadow-xs"
+                        >
+                          +{cell.overflowCount}
+                        </span>
+                      {/if}
+                      <div class="relative aspect-[2/3] w-9 overflow-hidden rounded border border-surface-300-700/50 bg-surface-200-800 sm:w-11">
+                        {#if showCoverImage && firstBook.coverUrl}
+                          <img
+                            src={firstBook.coverUrl}
+                            alt=""
+                            loading="lazy"
+                            decoding="async"
+                            class="h-full w-full object-cover"
+                            onerror={() =>
+                              firstBook.coverUrl &&
+                              markCoverFailed(firstBook.coverUrl)}
+                          />
+                        {:else}
+                          <div
+                            data-wrap-up-calendar-fallback
+                            class="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-primary-500/20 to-surface-300-700/60 px-0.5 text-center"
+                          >
+                            <span class="text-xs font-bold tracking-tight text-surface-950-50">
+                              {firstBook.titleInitials}
+                            </span>
+                            <span class="mt-0.5 line-clamp-2 w-full text-[8px] leading-tight text-surface-700-300">
+                              {firstBook.title}
+                            </span>
+                          </div>
+                        {/if}
+                      </div>
+                    </button>
+                  {/if}
+                {/each}
+              </div>
+
+              {#if selectedDayCell}
+                <div
+                  data-wrap-up-calendar-day-detail={selectedDayCell.date}
+                  class="mt-3 rounded-xl border border-primary-500/35 bg-surface-100-900/75 p-3"
+                >
+                  <div class="mb-2 flex items-center justify-between gap-2">
+                    <p class="text-xs font-semibold text-surface-950-50">
+                      {monthlyCalendar.monthLabel} {selectedDayCell.dayOfMonth}, {monthlyCalendar.yearString}
+                      <span class="font-normal text-surface-700-300 tabular-nums">
+                        · {selectedDayCell.books.length}
+                        {selectedDayCell.books.length === 1
+                          ? " book finished"
+                          : " books finished"}
+                      </span>
+                    </p>
+                    <button
+                      type="button"
+                      data-wrap-up-calendar-day-close
+                      class="btn btn-xs focus-ring min-h-8 preset-tonal-surface print:hidden"
+                      aria-label="Close day details"
+                      onclick={() => (selectedDayDate = null)}
+                    >
+                      <X size={13} aria-hidden="true" />
+                      <span>Close</span>
+                    </button>
+                  </div>
+                  <ul class="space-y-2">
+                    {#each selectedDayCell.books as book (book.key)}
+                      {@const showDetailCover = Boolean(
+                        book.coverUrl && !failedCoverUrls[book.coverUrl],
+                      )}
+                      <li
+                        data-wrap-up-calendar-detail-item
+                        class="flex items-center gap-2.5 rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2 text-xs"
+                      >
+                        <div class="relative aspect-[2/3] w-8 shrink-0 overflow-hidden rounded border border-surface-300-700/50 bg-surface-200-800">
+                          {#if showDetailCover && book.coverUrl}
+                            <img
+                              src={book.coverUrl}
+                              alt=""
+                              loading="lazy"
+                              decoding="async"
+                              class="h-full w-full object-cover"
+                              onerror={() =>
+                                book.coverUrl && markCoverFailed(book.coverUrl)}
+                            />
+                          {:else}
+                            <div
+                              data-wrap-up-calendar-fallback
+                              class="flex h-full w-full items-center justify-center bg-gradient-to-br from-primary-500/20 to-surface-300-700/60 text-[11px] font-bold text-surface-950-50"
+                            >
+                              {book.titleInitials}
+                            </div>
+                          {/if}
+                        </div>
+                        <div class="min-w-0 flex-1">
+                          <p class="text-reflow font-medium text-surface-950-50">
+                            {book.title}
+                          </p>
+                          <p class="text-reflow text-surface-700-300">
+                            {book.author}
+                          </p>
+                        </div>
+                        <div class="flex shrink-0 flex-wrap items-center justify-end gap-1.5 tabular-nums">
+                          {#if book.isReread}
+                            <span
+                              data-wrap-up-calendar-reread
+                              class="rounded-full bg-primary-500/15 px-2 py-0.5 text-[11px] font-medium text-primary-700-300"
+                            >
+                              Reread
+                            </span>
+                          {/if}
+                          <span class="font-medium text-surface-800-200">
+                            {book.rating !== null
+                              ? `${formatRating(book.rating)}★`
+                              : "Unrated"}
+                          </span>
+                        </div>
+                      </li>
+                    {/each}
+                  </ul>
+                </div>
+              {/if}
+
+              {#if monthlyCalendar.monthOnlyCompletions.length > 0}
+                <div
+                  data-wrap-up-calendar-month-only
+                  class="mt-3 rounded-lg bg-surface-200-800/60 px-2.5 py-2 text-xs text-surface-800-200"
+                >
+                  <p class="font-medium text-surface-950-50 tabular-nums">
+                    Month-only completions ({monthlyCalendar.monthLabel} {monthlyCalendar.yearString}): {monthlyCalendar.monthOnlyCompletions.length.toLocaleString("en-US")}
+                    {monthlyCalendar.monthOnlyCompletions.length === 1
+                      ? " book"
+                      : " books"} without a day of the month
+                  </p>
+                  <ul class="mt-1 space-y-0.5">
+                    {#each monthlyCalendar.monthOnlyCompletions as book (book.key)}
+                      <li class="flex flex-wrap items-baseline justify-between gap-2">
+                        <span class="text-reflow min-w-0">
+                          <span class="font-medium text-surface-950-50">
+                            {book.title}
+                          </span>
+                          <span class="text-surface-700-300">
+                            · {book.author}
+                          </span>
+                          {#if book.isReread}
+                            <span class="ml-1 rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-medium text-primary-700-300">
+                              Reread
+                            </span>
+                          {/if}
+                        </span>
+                        <span class="shrink-0 text-surface-700-300 tabular-nums">
+                          {book.rating !== null
+                            ? `${formatRating(book.rating)}★`
+                            : "Unrated"}
+                        </span>
+                      </li>
+                    {/each}
+                  </ul>
+                </div>
+              {/if}
+            </div>
+          {/if}
 
           {#if wrapUp.yearOnlyCount > 0}
             <p
