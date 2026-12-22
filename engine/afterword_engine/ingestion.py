@@ -100,6 +100,7 @@ from .database import (
     demote_orphaned_recommended_candidates,
     join_contributor_credits,
     merge_content_warnings_notes,
+    normalize_audio_minutes,
     normalize_content_warnings_note,
     normalize_contributor_credit,
     normalize_key,
@@ -5152,7 +5153,7 @@ def transition_matching_shortlist_candidates_to_read(
         dict(row)
         for row in con.execute(
             f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,"
-            f"c.narrator,c.translator,c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,c.recommended_by,c.moods,c.pace,{quality_projection} "
+            f"c.narrator,c.translator,c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,c.recommended_by,c.moods,c.pace,c.audio_minutes,{quality_projection} "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.status IN ('saved','imported') "
@@ -5177,6 +5178,7 @@ def transition_matching_shortlist_candidates_to_read(
     recommended_by_by_read_id: dict[int, str] = {}
     moods_by_read_id: dict[int, list[str]] = {}
     pace_by_read_id: dict[int, str] = {}
+    audio_minutes_by_read_id: dict[int, int] = {}
     for candidate in shortlisted:
         matched_rows = read_index.matching_rows(candidate)
         if not matched_rows:
@@ -5219,6 +5221,7 @@ def transition_matching_shortlist_candidates_to_read(
         candidate_recommended_by = normalize_recommended_by(candidate.get("recommended_by"))
         candidate_moods = parse_stored_moods(candidate.get("moods"))
         candidate_pace = normalize_pace(candidate.get("pace"))
+        candidate_audio_minutes = normalize_audio_minutes(candidate.get("audio_minutes"))
         if (
             not candidate_tags
             and not candidate_owned
@@ -5233,6 +5236,7 @@ def transition_matching_shortlist_candidates_to_read(
             and candidate_recommended_by is None
             and not candidate_moods
             and candidate_pace is None
+            and candidate_audio_minutes is None
         ):
             continue
         for read_id in target_read_ids:
@@ -5279,6 +5283,11 @@ def transition_matching_shortlist_candidates_to_read(
                 moods_by_read_id.setdefault(read_id, []).extend(candidate_moods)
             if candidate_pace is not None and read_id not in pace_by_read_id:
                 pace_by_read_id[read_id] = candidate_pace
+            if (
+                candidate_audio_minutes is not None
+                and read_id not in audio_minutes_by_read_id
+            ):
+                audio_minutes_by_read_id[read_id] = candidate_audio_minutes
     for start in range(0, len(matched_ids), 400):
         chunk = matched_ids[start : start + 400]
         placeholders = ",".join("?" for _ in chunk)
@@ -5317,6 +5326,7 @@ def transition_matching_shortlist_candidates_to_read(
                 *recommended_by_by_read_id.keys(),
                 *moods_by_read_id.keys(),
                 *pace_by_read_id.keys(),
+                *audio_minutes_by_read_id.keys(),
             )
         )
     )
@@ -5337,6 +5347,7 @@ def transition_matching_shortlist_candidates_to_read(
                 str | None,
                 list[str],
                 str | None,
+                int | None,
             ],
         ] = {}
         for start in range(0, len(metadata_read_ids), 400):
@@ -5344,7 +5355,7 @@ def transition_matching_shortlist_candidates_to_read(
             placeholders = ",".join("?" for _ in chunk)
             for read_row in con.execute(
                 f"SELECT id,tags,owned,book_format,content_warnings,narrator,translator,"
-                f"shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace "
+                f"shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace,audio_minutes "
                 f"FROM reads WHERE id IN ({placeholders})",
                 chunk,
             ).fetchall():
@@ -5362,6 +5373,7 @@ def transition_matching_shortlist_candidates_to_read(
                     normalize_recommended_by(read_row["recommended_by"]),
                     parse_stored_moods(read_row["moods"]),
                     normalize_pace(read_row["pace"]),
+                    normalize_audio_minutes(read_row["audio_minutes"]),
                 )
         for read_id in metadata_read_ids:
             if read_id not in existing_meta_by_read_id:
@@ -5380,6 +5392,7 @@ def transition_matching_shortlist_candidates_to_read(
                 existing_recommended_by,
                 existing_moods,
                 existing_pace,
+                existing_audio_minutes,
             ) = existing_meta_by_read_id[read_id]
             incoming_tags = tags_by_read_id.get(read_id, [])
             merged_tags = normalize_personal_tags([*existing_tags, *incoming_tags])
@@ -5410,6 +5423,9 @@ def transition_matching_shortlist_candidates_to_read(
             )
             merged_moods = merge_moods(existing_moods, moods_by_read_id.get(read_id, []))
             merged_pace = existing_pace or pace_by_read_id.get(read_id)
+            merged_audio_minutes = (
+                existing_audio_minutes or audio_minutes_by_read_id.get(read_id)
+            )
             if (
                 merged_tags != existing_tags
                 or merged_owned != existing_owned
@@ -5424,12 +5440,13 @@ def transition_matching_shortlist_candidates_to_read(
                 or merged_recommended_by != existing_recommended_by
                 or merged_moods != existing_moods
                 or merged_pace != existing_pace
+                or merged_audio_minutes != existing_audio_minutes
             ):
                 con.execute(
                     "UPDATE reads SET tags=?, owned=?, book_format=?, content_warnings=?, "
                     "narrator=?, translator=?, "
                     "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, "
-                    "recommended_by=?, moods=?, pace=? WHERE id=?",
+                    "recommended_by=?, moods=?, pace=?, audio_minutes=? WHERE id=?",
                     (
                         json.dumps(merged_tags, ensure_ascii=False),
                         merged_owned,
@@ -5444,6 +5461,7 @@ def transition_matching_shortlist_candidates_to_read(
                         merged_recommended_by,
                         serialize_moods_for_storage(merged_moods),
                         merged_pace,
+                        merged_audio_minutes,
                         read_id,
                     ),
                 )
