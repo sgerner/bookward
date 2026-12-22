@@ -253,13 +253,17 @@ from .reading_challenges import (
     ChallengeNotFoundError,
     ChallengePromptNotFoundError,
     clear_unshortlisted_candidate_prompts,
+    clear_unshortlisted_candidate_prompts_returning_ids,
     create_challenge_prompt,
     create_reading_challenge,
     delete_challenge_prompt,
     delete_reading_challenge,
     list_reading_challenges,
     list_shortlist_book_options,
+    parse_cleared_challenge_prompt_ids,
     reorder_challenge_prompts,
+    restore_unshortlisted_candidate_prompts,
+    serialize_cleared_challenge_prompt_ids,
     update_challenge_prompt,
     update_reading_challenge,
 )
@@ -16617,7 +16621,12 @@ def _apply_feedback(
                 "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (status, resolved_dnf_reason, stored_affects_taste, candidate_id),
             )
-            clear_unshortlisted_candidate_prompts(con, candidate_id)
+            cleared_prompt_ids = clear_unshortlisted_candidate_prompts_returning_ids(
+                con, candidate_id
+            )
+            recorded_cleared_prompt_ids = serialize_cleared_challenge_prompt_ids(
+                cleared_prompt_ids
+            )
             compacted_positions = _compact_shortlist_positions_in_connection(con)
             recorded_previous_shortlist_position = previous_shortlist_position
         else:
@@ -16626,13 +16635,15 @@ def _apply_feedback(
                 (status, resolved_dnf_reason, stored_affects_taste, candidate_id),
             )
             recorded_previous_shortlist_position = None
+            recorded_cleared_prompt_ids = None
         feedback_id = con.execute(
-            "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,dnf_reason,affects_taste) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids,dnf_reason,affects_taste) VALUES(?,?,?,?,?,?,?)",
             (
                 candidate_id,
                 payload.action,
                 previous_status,
                 recorded_previous_shortlist_position,
+                recorded_cleared_prompt_ids,
                 resolved_dnf_reason,
                 stored_affects_taste,
             ),
@@ -17316,7 +17327,7 @@ def _undo_feedback_in_connection(
     _unhidden_ids_out: set[int] | None = None,
 ):
     decision = con.execute(
-        "SELECT id,action,previous_status,previous_shortlist_position,undone_at FROM feedback "
+        "SELECT id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids,undone_at FROM feedback "
         "WHERE id=? AND candidate_id=?",
         (decision_id, candidate_id),
     ).fetchone()
@@ -17448,6 +17459,11 @@ def _undo_feedback_in_connection(
             "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (previous_status, candidate_id),
         )
+        cleared_prompt_ids = parse_cleared_challenge_prompt_ids(
+            decision["cleared_challenge_prompt_ids"]
+        )
+        if cleared_prompt_ids:
+            restore_unshortlisted_candidate_prompts(con, candidate_id, cleared_prompt_ids)
         if previous_shortlist_position is not None:
             (
                 restored_shortlist_position,
@@ -18013,7 +18029,12 @@ def _apply_bulk_feedback(
                     "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (target_status, candidate_id),
                 )
-                clear_unshortlisted_candidate_prompts(con, candidate_id)
+                cleared_prompt_ids = clear_unshortlisted_candidate_prompts_returning_ids(
+                    con, candidate_id
+                )
+                recorded_cleared_prompt_ids = serialize_cleared_challenge_prompt_ids(
+                    cleared_prompt_ids
+                )
                 recorded_previous_shortlist_position = previous_shortlist_position
             else:
                 con.execute(
@@ -18021,13 +18042,15 @@ def _apply_bulk_feedback(
                     (target_status, candidate_id),
                 )
                 recorded_previous_shortlist_position = None
+                recorded_cleared_prompt_ids = None
             feedback_id = con.execute(
-                "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) VALUES(?,?,?,?)",
+                "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids) VALUES(?,?,?,?,?)",
                 (
                     candidate_id,
                     payload.action,
                     previous_status,
                     recorded_previous_shortlist_position,
+                    recorded_cleared_prompt_ids,
                 ),
             ).lastrowid
             if payload.action == "restore":
@@ -18221,10 +18244,21 @@ def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
                         candidate_id,
                     ),
                 )
-                clear_unshortlisted_candidate_prompts(con, candidate_id)
+                cleared_prompt_ids = clear_unshortlisted_candidate_prompts_returning_ids(
+                    con, candidate_id
+                )
+                recorded_cleared_prompt_ids = serialize_cleared_challenge_prompt_ids(
+                    cleared_prompt_ids
+                )
                 raw_feedback_id = con.execute(
-                    "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) VALUES(?,?,?,?)",
-                    (candidate_id, "restore", previous_status, previous_shortlist_position),
+                    "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids) VALUES(?,?,?,?,?)",
+                    (
+                        candidate_id,
+                        "restore",
+                        previous_status,
+                        previous_shortlist_position,
+                        recorded_cleared_prompt_ids,
+                    ),
                 ).lastrowid
                 if raw_feedback_id is not None:
                     decision_id = int(raw_feedback_id)

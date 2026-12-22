@@ -14,6 +14,8 @@ from afterword_engine.config import settings
 from afterword_engine.database import (
     MIGRATIONS,
     BOOK_QUOTES_MIGRATION_VERSION,
+    BOOK_QUOTES_RESURFACE_MIGRATION_VERSION,
+    FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION,
     READING_CHALLENGES_MIGRATION_VERSION,
     connect,
     initialize,
@@ -21,7 +23,14 @@ from afterword_engine.database import (
 )
 from afterword_engine.library_export import LIBRARY_CSV_HEADERS
 from afterword_engine.main import app
-from afterword_engine.reading_challenges import promote_shortlist_prompts_to_read
+from afterword_engine.reading_challenges import (
+    clear_unshortlisted_candidate_prompts,
+    clear_unshortlisted_candidate_prompts_returning_ids,
+    parse_cleared_challenge_prompt_ids,
+    promote_shortlist_prompts_to_read,
+    restore_unshortlisted_candidate_prompts,
+    serialize_cleared_challenge_prompt_ids,
+)
 
 
 @pytest.fixture()
@@ -627,4 +636,424 @@ def test_mark_read_from_discover_does_not_promote_orphaned_prompts_and_clears_li
     assert rejected_row is not None
     assert rejected_row["candidate_id"] is None
     assert rejected_row["read_id"] is None
+
+
+def test_migration_70_adds_cleared_challenge_prompt_ids_to_feedback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION == 71
+    assert BOOK_QUOTES_RESURFACE_MIGRATION_VERSION < FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION
+
+    db_path = tmp_path / "upgrade-69-to-70.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    full_migrations = list(MIGRATIONS)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [
+            entry
+            for entry in full_migrations
+            if entry[0] <= BOOK_QUOTES_RESURFACE_MIGRATION_VERSION
+        ],
+    )
+    initialize(seed_demo=False)
+    with connect() as con:
+        cols_before = {
+            str(r["name"]) for r in con.execute("PRAGMA table_info(feedback)").fetchall()
+        }
+        assert "cleared_challenge_prompt_ids" not in cols_before
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        cols_after = {
+            str(r["name"]) for r in con.execute("PRAGMA table_info(feedback)").fetchall()
+        }
+        assert "cleared_challenge_prompt_ids" in cols_after
+        assert (
+            con.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+            == MIGRATIONS[-1][0]
+        )
+
+
+def test_single_item_remove_and_dnf_persist_and_restore_cleared_prompts(
+    client: TestClient,
+) -> None:
+    headers = authenticated_headers()
+    cid = _insert_candidate("The Goblin Emperor", "Katherine Addison", status="saved")
+
+    challenge = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={"title": "2026 Undo Test", "prompts": ["Labyrinth", "Mythic Fantasy"]},
+    ).json()["challenge"]
+    challenge_id = challenge["id"]
+    p1, p2 = [p["id"] for p in challenge["prompts"]]
+
+    for pid in (p1, p2):
+        resp = client.patch(
+            f"/api/challenges/{challenge_id}/prompts/{pid}",
+            headers=headers,
+            json={"candidate_id": cid},
+        )
+        assert resp.status_code == 200, resp.text
+
+    # Single-item remove from shortlist (restore action)
+    with transaction() as con:
+        con.execute(
+            "UPDATE reading_challenges SET updated_at = '2020-01-01 00:00:00' WHERE id = ?",
+            (challenge_id,),
+        )
+    remove_resp = client.post(
+        f"/api/recommendations/{cid}/feedback",
+        headers=headers,
+        json={"action": "restore"},
+    )
+    assert remove_resp.status_code == 200, remove_resp.text
+    remove_decision_id = remove_resp.json()["decision_id"]
+
+    with connect() as con:
+        fb_row = con.execute(
+            "SELECT cleared_challenge_prompt_ids FROM feedback WHERE id = ?",
+            (remove_decision_id,),
+        ).fetchone()
+        assert fb_row is not None
+        assert fb_row["cleared_challenge_prompt_ids"] == json.dumps(
+            sorted([p1, p2]), separators=(",", ":")
+        )
+        prompt_cids = {
+            int(r["id"]): r["candidate_id"]
+            for r in con.execute(
+                "SELECT id, candidate_id FROM reading_challenge_prompts WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchall()
+        }
+        assert prompt_cids == {p1: None, p2: None}
+        ch_updated = con.execute(
+            "SELECT updated_at FROM reading_challenges WHERE id = ?", (challenge_id,)
+        ).fetchone()["updated_at"]
+        assert ch_updated != "2020-01-01 00:00:00"
+
+    # Undo single-item remove restores both prompt links and bumps updated_at
+    with transaction() as con:
+        con.execute(
+            "UPDATE reading_challenges SET updated_at = '2020-01-01 00:00:00' WHERE id = ?",
+            (challenge_id,),
+        )
+    undo_remove = client.post(
+        f"/api/recommendations/{cid}/undo",
+        headers=headers,
+        json={"decision_id": remove_decision_id},
+    )
+    assert undo_remove.status_code == 200, undo_remove.text
+    with connect() as con:
+        prompt_cids = {
+            int(r["id"]): r["candidate_id"]
+            for r in con.execute(
+                "SELECT id, candidate_id FROM reading_challenge_prompts WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchall()
+        }
+        assert prompt_cids == {p1: cid, p2: cid}
+        ch_updated = con.execute(
+            "SELECT updated_at FROM reading_challenges WHERE id = ?", (challenge_id,)
+        ).fetchone()["updated_at"]
+        assert ch_updated != "2020-01-01 00:00:00"
+
+    # Single-item DNF also persists cleared prompt IDs and restores on undo
+    dnf_resp = client.post(
+        f"/api/recommendations/{cid}/feedback",
+        headers=headers,
+        json={"action": "dnf", "dnf_reason": "pacing", "affects_taste": False},
+    )
+    assert dnf_resp.status_code == 200, dnf_resp.text
+    dnf_decision_id = dnf_resp.json()["decision_id"]
+
+    with connect() as con:
+        fb_row = con.execute(
+            "SELECT cleared_challenge_prompt_ids FROM feedback WHERE id = ?",
+            (dnf_decision_id,),
+        ).fetchone()
+        assert fb_row["cleared_challenge_prompt_ids"] == json.dumps(
+            sorted([p1, p2]), separators=(",", ":")
+        )
+        prompt_cids = {
+            int(r["id"]): r["candidate_id"]
+            for r in con.execute(
+                "SELECT id, candidate_id FROM reading_challenge_prompts WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchall()
+        }
+        assert prompt_cids == {p1: None, p2: None}
+
+    undo_dnf = client.post(
+        f"/api/recommendations/{cid}/undo",
+        headers=headers,
+        json={"decision_id": dnf_decision_id},
+    )
+    assert undo_dnf.status_code == 200, undo_dnf.text
+    with connect() as con:
+        prompt_cids = {
+            int(r["id"]): r["candidate_id"]
+            for r in con.execute(
+                "SELECT id, candidate_id FROM reading_challenge_prompts WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchall()
+        }
+        assert prompt_cids == {p1: cid, p2: cid}
+
+
+def test_bulk_remove_and_bulk_feedback_persist_and_restore_cleared_prompts(
+    client: TestClient,
+) -> None:
+    headers = authenticated_headers()
+    c1 = _insert_candidate("The Dispossessed", "Ursula K. Le Guin", status="saved")
+    c2 = _insert_candidate("The Left Hand of Darkness", "Ursula K. Le Guin", status="saved")
+    c3 = _insert_candidate("No Prompt Book", "Author Z", status="saved")
+
+    challenge = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={"title": "2026 Bulk Undo", "prompts": ["Prompt A", "Prompt B"]},
+    ).json()["challenge"]
+    challenge_id = challenge["id"]
+    p1, p2 = [p["id"] for p in challenge["prompts"]]
+
+    assert (
+        client.patch(
+            f"/api/challenges/{challenge_id}/prompts/{p1}",
+            headers=headers,
+            json={"candidate_id": c1},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.patch(
+            f"/api/challenges/{challenge_id}/prompts/{p2}",
+            headers=headers,
+            json={"candidate_id": c2},
+        ).status_code
+        == 200
+    )
+
+    # 1) Bulk shortlist removal via /api/recommendations/bulk-edit
+    bulk_edit_resp = client.post(
+        "/api/recommendations/bulk-edit",
+        headers=headers,
+        json={"ids": [c1, c2, c3], "remove_from_shortlist": True},
+    )
+    assert bulk_edit_resp.status_code == 200, bulk_edit_resp.text
+    edit_decisions = bulk_edit_resp.json()["decisions"]
+    decision_by_cid = {int(d["id"]): int(d["decision_id"]) for d in edit_decisions}
+
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT cleared_challenge_prompt_ids FROM feedback WHERE id = ?",
+                (decision_by_cid[c1],),
+            ).fetchone()["cleared_challenge_prompt_ids"]
+            == f"[{p1}]"
+        )
+        assert (
+            con.execute(
+                "SELECT cleared_challenge_prompt_ids FROM feedback WHERE id = ?",
+                (decision_by_cid[c2],),
+            ).fetchone()["cleared_challenge_prompt_ids"]
+            == f"[{p2}]"
+        )
+        assert (
+            con.execute(
+                "SELECT cleared_challenge_prompt_ids FROM feedback WHERE id = ?",
+                (decision_by_cid[c3],),
+            ).fetchone()["cleared_challenge_prompt_ids"]
+            is None
+        )
+        prompt_cids = {
+            int(r["id"]): r["candidate_id"]
+            for r in con.execute(
+                "SELECT id, candidate_id FROM reading_challenge_prompts WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchall()
+        }
+        assert prompt_cids == {p1: None, p2: None}
+
+    bulk_undo_resp = client.post(
+        "/api/recommendations/bulk-undo",
+        headers=headers,
+        json={"decisions": edit_decisions},
+    )
+    assert bulk_undo_resp.status_code == 200, bulk_undo_resp.text
+    with connect() as con:
+        prompt_cids = {
+            int(r["id"]): r["candidate_id"]
+            for r in con.execute(
+                "SELECT id, candidate_id FROM reading_challenge_prompts WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchall()
+        }
+        assert prompt_cids == {p1: c1, p2: c2}
+
+    # 2) Bulk feedback reject via /api/recommendations/bulk-feedback + bulk-undo
+    bulk_reject_resp = client.post(
+        "/api/recommendations/bulk-feedback",
+        headers=headers,
+        json={"ids": [c1, c2], "action": "reject"},
+    )
+    assert bulk_reject_resp.status_code == 200, bulk_reject_resp.text
+    reject_decisions = bulk_reject_resp.json()["decisions"]
+    with connect() as con:
+        prompt_cids = {
+            int(r["id"]): r["candidate_id"]
+            for r in con.execute(
+                "SELECT id, candidate_id FROM reading_challenge_prompts WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchall()
+        }
+        assert prompt_cids == {p1: None, p2: None}
+
+    bulk_undo_reject = client.post(
+        "/api/recommendations/bulk-undo",
+        headers=headers,
+        json={"decisions": reject_decisions},
+    )
+    assert bulk_undo_reject.status_code == 200, bulk_undo_reject.text
+    with connect() as con:
+        prompt_cids = {
+            int(r["id"]): r["candidate_id"]
+            for r in con.execute(
+                "SELECT id, candidate_id FROM reading_challenge_prompts WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchall()
+        }
+        assert prompt_cids == {p1: c1, p2: c2}
+
+
+def test_undo_skips_reassigned_completed_deleted_prompts_and_handles_legacy_feedback(
+    client: TestClient,
+) -> None:
+    headers = authenticated_headers()
+    cid = _insert_candidate("Book One", "Author One", status="saved")
+    other_cid = _insert_candidate("Book Two", "Author Two", status="saved")
+    completed_read_id = _insert_read("Completed Book", "Author Three")
+
+    challenge = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "Edge Cases",
+            "prompts": ["Eligible", "Reassigned", "Completed", "Deleted"],
+        },
+    ).json()["challenge"]
+    challenge_id = challenge["id"]
+    p_eligible, p_reassigned, p_completed, p_deleted = [
+        p["id"] for p in challenge["prompts"]
+    ]
+
+    for pid in (p_eligible, p_reassigned, p_completed, p_deleted):
+        assert (
+            client.patch(
+                f"/api/challenges/{challenge_id}/prompts/{pid}",
+                headers=headers,
+                json={"candidate_id": cid},
+            ).status_code
+            == 200
+        )
+
+    remove_resp = client.post(
+        f"/api/recommendations/{cid}/feedback",
+        headers=headers,
+        json={"action": "restore"},
+    )
+    assert remove_resp.status_code == 200, remove_resp.text
+    decision_id = remove_resp.json()["decision_id"]
+
+    # Before clicking Undo: reassign p_reassigned, complete p_completed, delete p_deleted
+    assert (
+        client.patch(
+            f"/api/challenges/{challenge_id}/prompts/{p_reassigned}",
+            headers=headers,
+            json={"candidate_id": other_cid},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.patch(
+            f"/api/challenges/{challenge_id}/prompts/{p_completed}",
+            headers=headers,
+            json={"read_id": completed_read_id},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.delete(
+            f"/api/challenges/{challenge_id}/prompts/{p_deleted}",
+            headers=headers,
+        ).status_code
+        == 200
+    )
+
+    undo_resp = client.post(
+        f"/api/recommendations/{cid}/undo",
+        headers=headers,
+        json={"decision_id": decision_id},
+    )
+    assert undo_resp.status_code == 200, undo_resp.text
+
+    with connect() as con:
+        rows = {
+            int(r["id"]): (r["candidate_id"], r["read_id"])
+            for r in con.execute(
+                "SELECT id, candidate_id, read_id FROM reading_challenge_prompts WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchall()
+        }
+    assert rows == {
+        p_eligible: (cid, None),
+        p_reassigned: (other_cid, None),
+        p_completed: (None, completed_read_id),
+    }
+
+    # Legacy/corrupt cleared_challenge_prompt_ids values must not break undo
+    for raw_value in (None, "", "not-json", "{}", "[null, -1, true, \"x\"]"):
+        rem = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            headers=headers,
+            json={"action": "restore"},
+        )
+        assert rem.status_code == 200, rem.text
+        rem_decision_id = rem.json()["decision_id"]
+        with transaction() as con:
+            con.execute(
+                "UPDATE feedback SET cleared_challenge_prompt_ids = ? WHERE id = ?",
+                (raw_value, rem_decision_id),
+            )
+        undo_legacy = client.post(
+            f"/api/recommendations/{cid}/undo",
+            headers=headers,
+            json={"decision_id": rem_decision_id},
+        )
+        assert undo_legacy.status_code == 200, undo_legacy.text
+
+
+def test_prompt_helpers_handle_serialization_and_missing_tables(tmp_path: Path) -> None:
+    assert serialize_cleared_challenge_prompt_ids([]) is None
+    assert serialize_cleared_challenge_prompt_ids([5, 2, 5, 0, -1, True]) == "[2,5]"  # type: ignore[list-item]
+    assert parse_cleared_challenge_prompt_ids(None) == []
+    assert parse_cleared_challenge_prompt_ids("invalid") == []
+    assert parse_cleared_challenge_prompt_ids("{}") == []
+    assert parse_cleared_challenge_prompt_ids('[9, 3, 9, -2, 0, true, "a", null]') == [3, 9]
+
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / "empty.db") as con:
+        con.row_factory = sqlite3.Row
+        assert clear_unshortlisted_candidate_prompts(con, 1) == 0
+        assert clear_unshortlisted_candidate_prompts_returning_ids(con, 1) == []
+        assert restore_unshortlisted_candidate_prompts(con, 1, [1, 2]) == []
+
 
