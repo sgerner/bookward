@@ -68,7 +68,7 @@ def _make_rsa_jwk(kid: str) -> tuple[rsa.RSAPrivateKey, dict[str, str]]:
 def _sign_id_token(
     private_key: rsa.RSAPrivateKey,
     *,
-    kid: str,
+    kid: str | None,
     issuer: str = "https://identity.example",
     client_id: str = "bookward-client",
     subject: str = "subject-1",
@@ -92,7 +92,8 @@ def _sign_id_token(
     }
     if extra_claims:
         claims.update(extra_claims)
-    return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": kid})
+    headers = {"kid": kid} if kid is not None else None
+    return jwt.encode(claims, private_key, algorithm="RS256", headers=headers)
 
 
 def _sign_minimal_id_token(
@@ -2234,3 +2235,238 @@ def test_oidc_start_forwards_allowlisted_select_account_prompt_without_overridin
         enroll_query = parse_qs(urlparse(enroll_start.json()["authorization_url"]).query)
         assert enroll_query["prompt"] == ["login"]
         assert enroll_query["max_age"] == ["600"]
+
+
+def test_match_jwk_filters_signing_keys_and_supports_single_key_fallback() -> None:
+    enc_key: dict[str, Any] = {"kty": "RSA", "kid": "shared", "use": "enc", "alg": "RS256"}
+    sig_key: dict[str, Any] = {"kty": "RSA", "kid": "shared", "use": "sig", "alg": "RS256"}
+    non_verify_ops: dict[str, Any] = {
+        "kty": "RSA",
+        "kid": "ops-kid",
+        "key_ops": ["encrypt", "wrapKey"],
+    }
+    invalid_ops_type: dict[str, Any] = {
+        "kty": "RSA",
+        "kid": "ops-kid",
+        "key_ops": "verify",
+    }
+    verify_ops: dict[str, Any] = {
+        "kty": "RSA",
+        "kid": "ops-kid",
+        "key_ops": ["verify"],
+    }
+    es256_key: dict[str, Any] = {"kty": "EC", "kid": "alg-kid", "use": "sig", "alg": "ES256"}
+    rs256_key: dict[str, Any] = {"kty": "RSA", "kid": "alg-kid", "use": "sig", "alg": "RS256"}
+    minimal_key: dict[str, Any] = {"kty": "RSA", "kid": "minimal-kid"}
+
+    # Skips use="enc" listed before use="sig" with the same kid.
+    assert OidcClient._match_jwk((enc_key, sig_key), "shared", alg="RS256") == sig_key
+    assert OidcClient._match_jwk((enc_key,), "shared", alg="RS256") is None
+
+    # Excludes non-verify and non-list key_ops entries.
+    assert (
+        OidcClient._match_jwk((non_verify_ops, invalid_ops_type, verify_ops), "ops-kid")
+        == verify_ops
+    )
+    assert OidcClient._match_jwk((non_verify_ops, invalid_ops_type), "ops-kid") is None
+
+    # Excludes mismatched alg when both token alg and JWK alg are present.
+    assert OidcClient._match_jwk((es256_key, rs256_key), "alg-kid", alg="RS256") == rs256_key
+    assert OidcClient._match_jwk((es256_key,), "alg-kid", alg="RS256") is None
+    assert OidcClient._match_jwk((es256_key,), "alg-kid", alg=None) == es256_key
+
+    # Keys omitting use, key_ops, and alg stay eligible.
+    assert OidcClient._match_jwk((minimal_key,), "minimal-kid", alg="RS256") == minimal_key
+
+    # Single-key fallback when token omits kid: succeeds only with exactly one eligible signing key.
+    assert OidcClient._match_jwk((enc_key, sig_key), None, alg="RS256") == sig_key
+    assert OidcClient._match_jwk((minimal_key,), None, alg="RS256") == minimal_key
+    assert OidcClient._match_jwk((enc_key,), None, alg="RS256") is None
+    assert OidcClient._match_jwk((sig_key, minimal_key), None, alg="RS256") is None
+    assert OidcClient._match_jwk((), None, alg="RS256") is None
+
+
+@respx.mock
+def test_oidc_exchange_filters_mixed_use_key_ops_and_alg_jwks(
+    oidc_env: Path,
+) -> None:
+    issuer = settings.oidc_issuer
+    client = OidcClient()
+    _enc_private, enc_jwk = _make_rsa_jwk("shared-kid")
+    enc_jwk["use"] = "enc"
+    sig_private, sig_jwk = _make_rsa_jwk("shared-kid")
+
+    _bad_ops_private, bad_ops_jwk = _make_rsa_jwk("ops-kid")
+    bad_ops_jwk.pop("use")
+    bad_ops_jwk["key_ops"] = ["encrypt"]
+    ops_private, ops_jwk = _make_rsa_jwk("ops-kid")
+    ops_jwk.pop("use")
+    ops_jwk["key_ops"] = ["verify"]
+
+    _wrong_alg_private, wrong_alg_jwk = _make_rsa_jwk("alg-kid")
+    wrong_alg_jwk["alg"] = "ES256"
+    alg_private, alg_jwk = _make_rsa_jwk("alg-kid")
+    alg_jwk["alg"] = "RS256"
+
+    active_jwks: list[dict[str, Any]] = [enc_jwk, sig_jwk]
+    active_token = [
+        _sign_id_token(sig_private, kid="shared-kid", nonce="nonce-shared")
+    ]
+
+    respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+            },
+        )
+    )
+    respx.get(f"{issuer}/jwks").mock(
+        side_effect=lambda _req: httpx.Response(200, json={"keys": list(active_jwks)})
+    )
+    respx.post(f"{issuer}/token").mock(
+        side_effect=lambda _req: httpx.Response(200, json={"id_token": active_token[0]})
+    )
+
+    # 1. Mixed use="enc" before use="sig" with shared kid verifies using the signing key.
+    _iss, claims = asyncio.run(
+        client.exchange_code_and_verify(
+            code="code-shared",
+            code_verifier="verifier",
+            expected_nonce="nonce-shared",
+            purpose="login",
+        )
+    )
+    assert claims["sub"] == "subject-1"
+
+    # 2. Non-verify key_ops before verify key_ops selects the verify key.
+    client.clear_cache()
+    active_jwks[:] = [bad_ops_jwk, ops_jwk]
+    active_token[0] = _sign_id_token(ops_private, kid="ops-kid", nonce="nonce-ops")
+    _iss, claims = asyncio.run(
+        client.exchange_code_and_verify(
+            code="code-ops",
+            code_verifier="verifier",
+            expected_nonce="nonce-ops",
+            purpose="login",
+        )
+    )
+    assert claims["sub"] == "subject-1"
+
+    # 3. Only non-verify key_ops key fails closed with HTTP 401.
+    client.clear_cache()
+    active_jwks[:] = [bad_ops_jwk]
+    with pytest.raises(CodedHTTPException) as exc_info:
+        asyncio.run(
+            client.exchange_code_and_verify(
+                code="code-ops-fail",
+                code_verifier="verifier",
+                expected_nonce="nonce-ops",
+                purpose="login",
+            )
+        )
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.code == "oidc_verification_failed"
+
+    # 4. Mismatched JWK alg is skipped in favor of matching alg, and rejected when alone.
+    client.clear_cache()
+    active_jwks[:] = [wrong_alg_jwk, alg_jwk]
+    active_token[0] = _sign_id_token(alg_private, kid="alg-kid", nonce="nonce-alg")
+    _iss, claims = asyncio.run(
+        client.exchange_code_and_verify(
+            code="code-alg",
+            code_verifier="verifier",
+            expected_nonce="nonce-alg",
+            purpose="login",
+        )
+    )
+    assert claims["sub"] == "subject-1"
+
+    client.clear_cache()
+    active_jwks[:] = [wrong_alg_jwk]
+    with pytest.raises(CodedHTTPException) as exc_info:
+        asyncio.run(
+            client.exchange_code_and_verify(
+                code="code-alg-fail",
+                code_verifier="verifier",
+                expected_nonce="nonce-alg",
+                purpose="login",
+            )
+        )
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.code == "oidc_verification_failed"
+
+
+@respx.mock
+def test_oidc_exchange_single_signing_key_fallback_and_multi_key_rejection_without_kid(
+    oidc_env: Path,
+) -> None:
+    issuer = settings.oidc_issuer
+    client = OidcClient()
+    sig_private, sig_jwk = _make_rsa_jwk("only-sig")
+    _other_sig_private, other_sig_jwk = _make_rsa_jwk("second-sig")
+    _enc_private, enc_jwk = _make_rsa_jwk("enc-only")
+    enc_jwk["use"] = "enc"
+
+    token_without_kid = _sign_id_token(sig_private, kid=None, nonce="nonce-no-kid")
+    active_jwks: list[dict[str, Any]] = [sig_jwk]
+
+    respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+            },
+        )
+    )
+    respx.get(f"{issuer}/jwks").mock(
+        side_effect=lambda _req: httpx.Response(200, json={"keys": list(active_jwks)})
+    )
+    respx.post(f"{issuer}/token").mock(
+        return_value=httpx.Response(200, json={"id_token": token_without_kid})
+    )
+
+    # 1. Single-key JWKS succeeds when ID token omits kid.
+    _iss, claims = asyncio.run(
+        client.exchange_code_and_verify(
+            code="code-single",
+            code_verifier="verifier",
+            expected_nonce="nonce-no-kid",
+            purpose="login",
+        )
+    )
+    assert claims["sub"] == "subject-1"
+
+    # 2. One signing key + one encryption key leaves a single eligible signing key and succeeds.
+    client.clear_cache()
+    active_jwks[:] = [enc_jwk, sig_jwk]
+    _iss, claims = asyncio.run(
+        client.exchange_code_and_verify(
+            code="code-single-with-enc",
+            code_verifier="verifier",
+            expected_nonce="nonce-no-kid",
+            purpose="login",
+        )
+    )
+    assert claims["sub"] == "subject-1"
+
+    # 3. Multiple eligible signing keys fail closed with HTTP 401 when ID token omits kid.
+    client.clear_cache()
+    active_jwks[:] = [sig_jwk, other_sig_jwk]
+    with pytest.raises(CodedHTTPException) as exc_info:
+        asyncio.run(
+            client.exchange_code_and_verify(
+                code="code-multi-fail",
+                code_verifier="verifier",
+                expected_nonce="nonce-no-kid",
+                purpose="login",
+            )
+        )
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.code == "oidc_verification_failed"
