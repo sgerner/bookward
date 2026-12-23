@@ -29,8 +29,6 @@ export type ChecklistCopyStatus = {
 export const CHECKLIST_COPY_FAILURE_MESSAGE =
   "Copy failed. Check clipboard permissions and try again.";
 
-export const DEFAULT_PRINT_CLEANUP_FALLBACK_MS = 2000;
-
 export function resolveChecklistIsbn(
   item: Pick<ChecklistItem, "isbn13" | "isbn10" | "isbn">,
 ): string {
@@ -213,6 +211,11 @@ export function formatShortlistFilterSummary(filters: {
   moods?: readonly string[];
   ageBucket?: string;
   onLoanOnly?: boolean;
+  publishedAfter?: number | null;
+  publishedBefore?: number | null;
+  shelfLocation?: string;
+  acquisitionSource?: string;
+  recommendedBy?: string;
 }): string {
   const parts: string[] = [`Sorted by ${formatShortlistSortLabel(filters.sort)}`];
   if (filters.search?.trim()) parts.push(`Search: "${filters.search.trim()}"`);
@@ -228,12 +231,13 @@ export function formatShortlistFilterSummary(filters: {
     if (label) parts.push(`Format: ${label}`);
   }
   if (filters.length?.trim()) parts.push(`Length: ${filters.length.trim()}`);
-  if (filters.seriesMode?.trim()) parts.push(`Series: ${filters.seriesMode.trim()}`);
-  if (filters.authorFamiliarity?.trim()) {
-    parts.push(`Author: ${filters.authorFamiliarity.trim()}`);
-  }
-  if (filters.releaseStatus?.trim()) {
-    parts.push(`Release: ${filters.releaseStatus.trim()}`);
+  // "all" is the unfiltered default for these three.
+  for (const [label, value] of [
+    ["Series", filters.seriesMode],
+    ["Author", filters.authorFamiliarity],
+    ["Release", filters.releaseStatus],
+  ]) {
+    if (value?.trim() && value.trim() !== "all") parts.push(`${label}: ${value.trim()}`);
   }
   if (filters.pace?.trim()) parts.push(`Pace: ${filters.pace.trim()}`);
   if (filters.moods && filters.moods.length > 0) {
@@ -241,6 +245,16 @@ export function formatShortlistFilterSummary(filters: {
   }
   if (filters.ageBucket?.trim()) parts.push(`Age: ${filters.ageBucket.trim()}`);
   if (filters.onLoanOnly) parts.push("On loan");
+  if (filters.publishedAfter != null) parts.push(`Published from ${filters.publishedAfter}`);
+  if (filters.publishedBefore != null) parts.push(`Published to ${filters.publishedBefore}`);
+  // These values are private, so say only that the list is narrowed.
+  if (
+    filters.shelfLocation?.trim() ||
+    filters.acquisitionSource?.trim() ||
+    filters.recommendedBy?.trim()
+  ) {
+    parts.push("More filters applied");
+  }
   return parts.join(" · ");
 }
 
@@ -261,9 +275,8 @@ export function createChecklistPrintController(options: {
   setActive: (active: boolean) => void;
   windowObj?: Pick<
     Window,
-    "print" | "addEventListener" | "removeEventListener" | "setTimeout" | "clearTimeout"
+    "print" | "addEventListener" | "removeEventListener"
   >;
-  fallbackMs?: number;
 }): PrintController {
   let activeCleanup: (() => void) | null = null;
 
@@ -288,31 +301,18 @@ export function createChecklistPrintController(options: {
       await beforePrint();
     }
 
-    const fallbackMs = options.fallbackMs ?? DEFAULT_PRINT_CLEANUP_FALLBACK_MS;
-    let finished = false;
-    let timerId: number | null = null;
-
+    // Clean up only on afterprint: where print() returns at once, a timer could
+    // drop checklist mode while the preview is still open.
     const finish = () => {
-      if (finished) return;
-      finished = true;
-      win.removeEventListener("afterprint", onAfterPrint);
-      if (timerId !== null) {
-        win.clearTimeout(timerId);
-        timerId = null;
-      }
+      win.removeEventListener("afterprint", finish);
       if (activeCleanup === finish) {
         activeCleanup = null;
       }
       options.setActive(false);
     };
 
-    const onAfterPrint = () => {
-      finish();
-    };
-
     activeCleanup = finish;
-    win.addEventListener("afterprint", onAfterPrint);
-    timerId = win.setTimeout(finish, fallbackMs);
+    win.addEventListener("afterprint", finish);
 
     try {
       win.print();

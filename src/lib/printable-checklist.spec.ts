@@ -235,6 +235,28 @@ describe("printable-checklist helpers", () => {
     expect(summary).toContain("Format: Print");
   });
 
+  it("omits default filters and does not print private filter values", () => {
+    expect(
+      formatShortlistFilterSummary({
+        sort: "title",
+        seriesMode: "all",
+        authorFamiliarity: "all",
+        releaseStatus: "all",
+      }),
+    ).toBe("Sorted by Title A–Z");
+
+    const summary = formatShortlistFilterSummary({
+      sort: "title",
+      publishedAfter: 1990,
+      publishedBefore: 2000,
+      shelfLocation: "Bedroom",
+      recommendedBy: "Sam",
+    });
+    expect(summary).toBe(
+      "Sorted by Title A–Z · Published from 1990 · Published to 2000 · More filters applied",
+    );
+  });
+
   it("copies checklist markdown via clipboard and handles failures", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const ok = await copyChecklistMarkdown("- [ ] Book - Author", 1, {
@@ -265,7 +287,7 @@ describe("printable-checklist helpers", () => {
     });
   });
 
-  it("activates checklist print mode and clears on afterprint or fallback timer", async () => {
+  it("activates checklist print mode and stays active until afterprint", async () => {
     vi.useFakeTimers();
     try {
       const states: boolean[] = [];
@@ -284,22 +306,16 @@ describe("printable-checklist helpers", () => {
         removeEventListener: (type: string, cb: EventListener) => {
           listeners.get(type)?.delete(cb);
         },
-        setTimeout: (cb: () => void, ms?: number) =>
-          Number(setTimeout(cb, ms)),
-        clearTimeout: (id: number) => clearTimeout(id),
       } as unknown as Pick<
         Window,
         | "print"
         | "addEventListener"
         | "removeEventListener"
-        | "setTimeout"
-        | "clearTimeout"
       >;
 
       const controller = createChecklistPrintController({
         setActive: (active) => states.push(active),
         windowObj: fakeWindow,
-        fallbackMs: 500,
       });
 
       await controller.trigger();
@@ -312,10 +328,11 @@ describe("printable-checklist helpers", () => {
       }
       expect(states.at(-1)).toBe(false);
 
-      // Fallback timer clears if afterprint never fires
+      // No timer: a slow or non-blocking print keeps checklist mode on.
       await controller.trigger();
+      vi.advanceTimersByTime(60_000);
       expect(states.at(-1)).toBe(true);
-      vi.advanceTimersByTime(500);
+      controller.cleanup();
       expect(states.at(-1)).toBe(false);
     } finally {
       vi.useRealTimers();

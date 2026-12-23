@@ -1821,6 +1821,7 @@
     customListsLoaded = false;
     customListsPanelOpen = false;
     selectedCustomListId = null;
+    shortlistChecklistAnnouncement = "";
   });
 
   $effect(() => {
@@ -4350,7 +4351,16 @@
       moods: savedMoods,
       ageBucket: savedAgeBucket,
       onLoanOnly: savedOnLoanOnly,
+      publishedAfter: savedPublishedAfter,
+      publishedBefore: savedPublishedBefore,
+      shelfLocation: savedShelfLocationFilter,
+      acquisitionSource: savedAcquisitionSourceFilter,
+      recommendedBy: savedRecommendedByFilter,
     }),
+  );
+  // Semantic search is paged; a checklist of one page would silently omit books.
+  const shortlistChecklistPartial = $derived(
+    activeSavedSemanticKey !== "" && savedSemanticHasMore,
   );
 
   function announceShortlistChecklist(message: string) {
@@ -4359,12 +4369,12 @@
   }
 
   async function handlePrintShortlistChecklist() {
-    if (shortlistChecklistItems.length === 0) return;
+    if (shortlistChecklistPartial || shortlistChecklistItems.length === 0) return;
     await shortlistChecklistPrintController.trigger(() => tick());
   }
 
   async function handleCopyShortlistChecklist() {
-    if (shortlistChecklistItems.length === 0) return;
+    if (shortlistChecklistPartial || shortlistChecklistItems.length === 0) return;
     const markdown = formatChecklistMarkdown({
       heading: "Bookward Shortlist Checklist",
       filterSummary: shortlistChecklistFilterSummary,
@@ -14701,7 +14711,7 @@
                   type="button"
                   data-shortlist-print-checklist-btn
                   class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
-                  disabled={shortlistChecklistItems.length === 0}
+                  disabled={shortlistChecklistPartial || shortlistChecklistItems.length === 0}
                   onclick={() => void handlePrintShortlistChecklist()}
                 >
                   <Printer size={15} aria-hidden="true" /> Print checklist
@@ -14710,11 +14720,22 @@
                   type="button"
                   data-shortlist-copy-checklist-btn
                   class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
-                  disabled={shortlistChecklistItems.length === 0}
+                  disabled={shortlistChecklistPartial || shortlistChecklistItems.length === 0}
                   onclick={() => void handleCopyShortlistChecklist()}
                 >
                   <Copy size={15} aria-hidden="true" /> Copy checklist
                 </button>
+                {#if shortlistChecklistPartial}
+                  <p data-shortlist-checklist-partial class="w-full text-xs text-surface-700-300">
+                    Load all search results to print or copy the checklist.
+                  </p>
+                {/if}
+                {#if shortlistChecklistAnnouncement}
+                  <!-- Announced by the StatusRegion below; this copy is for sighted readers. -->
+                  <p data-shortlist-checklist-status aria-hidden="true" class="w-full text-xs text-surface-700-300">
+                    {shortlistChecklistAnnouncement}
+                  </p>
+                {/if}
                 {#if shortlistBooks.length > 0}
                   <div
                     role="group"

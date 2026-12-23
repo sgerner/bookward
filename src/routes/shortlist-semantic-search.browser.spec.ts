@@ -330,6 +330,12 @@ describe("Shortlist semantic search forwards ownership/format filters, paginates
 
     // Trigger a pagination error on page 2 and verify inline error recovery without wiping page 1.
     failNextPage2 = true;
+    // Only one page is loaded, so the checklist actions must be blocked.
+    await waitForCondition(
+      `document.querySelector('[data-shortlist-print-checklist-btn]').disabled && document.querySelector('[data-shortlist-copy-checklist-btn]').disabled && document.querySelector('[data-shortlist-checklist-partial]') !== null`,
+      "checklist actions blocked while results are partial",
+    );
+
     await session.evaluate(`document.querySelector('[data-pagination-footer] button').click()`);
     await waitForCondition(
       `document.querySelectorAll('article[data-book-card]').length === 24 && document.querySelector('[data-pagination-footer] [role="alert"]')?.textContent?.includes('Could not load more shortlist results.') && document.querySelector('[data-pagination-footer] button')?.textContent?.includes('Try again')`,
@@ -341,6 +347,14 @@ describe("Shortlist semantic search forwards ownership/format filters, paginates
     await waitForCondition(
       `document.querySelectorAll('article[data-book-card]').length === 30 && document.querySelector('[data-pagination-footer]') === null`,
       "all 30 semantic results loaded and pagination footer hidden",
+    );
+
+    // With every result loaded, copy works and reports visibly, here as a failure.
+    await session.evaluate(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined })`);
+    await session.evaluate(`document.querySelector('[data-shortlist-copy-checklist-btn]').click()`);
+    await waitForCondition(
+      `document.querySelector('[data-shortlist-checklist-status]')?.textContent?.includes('Copy failed.') && document.querySelector('[data-shortlist-checklist-partial]') === null`,
+      "visible copy failure message",
     );
 
     const page2Request = recommendationsRequests.find((q) => q.includes("offset=24"));
