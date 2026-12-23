@@ -18690,14 +18690,18 @@ def _resolve_shortlist_outcome_restoration(
     con,
     candidate_id: int,
     shortlist_event: Mapping[str, Any] | sqlite3.Row,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     event_type = str(shortlist_event["event_type"])
     label_kind = "explicit_feedback" if event_type == "save" else "librarr_import"
     shortlist_run_id = (
-        str(shortlist_event["run_id"]) if shortlist_event["run_id"] else None
+        str(shortlist_event["run_id"]).strip() or None
+        if shortlist_event["run_id"]
+        else None
     )
-    if shortlist_run_id and _run_impression(con, shortlist_run_id, candidate_id) is None:
-        shortlist_run_id = None
+    if shortlist_run_id is not None:
+        event_impression = _run_impression(con, shortlist_run_id, candidate_id)
+        if event_impression is None or int(event_impression["is_discover"]) != 1:
+            shortlist_run_id = None
     archived_shortlist = con.execute(
         "SELECT run_id,confidence "
         "FROM recommendation_evidence_outcomes "
@@ -18709,10 +18713,17 @@ def _resolve_shortlist_outcome_restoration(
         shortlist_run_id is None
         and archived_shortlist is not None
         and archived_shortlist["run_id"]
-        and _run_impression(con, str(archived_shortlist["run_id"]), candidate_id)
-        is not None
     ):
-        shortlist_run_id = str(archived_shortlist["run_id"])
+        archived_run_id = str(archived_shortlist["run_id"]).strip() or None
+        if archived_run_id is not None:
+            archived_impression = _run_impression(con, archived_run_id, candidate_id)
+            if (
+                archived_impression is not None
+                and int(archived_impression["is_discover"]) == 1
+            ):
+                shortlist_run_id = archived_run_id
+    if shortlist_run_id is None:
+        return None
     if (
         archived_shortlist is not None
         and shortlist_run_id == str(archived_shortlist["run_id"])
@@ -18721,7 +18732,7 @@ def _resolve_shortlist_outcome_restoration(
     elif event_type == "librarr_import":
         shortlist_confidence = 0.7
     else:
-        shortlist_confidence = 0.8 if shortlist_run_id else 0.5
+        shortlist_confidence = 0.8
     return {
         "event_id": int(shortlist_event["id"]),
         "event_key": str(shortlist_event["event_key"]),
@@ -18730,7 +18741,6 @@ def _resolve_shortlist_outcome_restoration(
         "label": 1.0,
         "label_kind": label_kind,
         "confidence": shortlist_confidence,
-        "prefer_active_save": event_type == "librarr_import",
     }
 
 
@@ -19095,7 +19105,6 @@ def _undo_feedback_in_connection(
                 label=restored_pre_dnf_shortlist["label"],
                 label_kind=restored_pre_dnf_shortlist["label_kind"],
                 confidence=restored_pre_dnf_shortlist["confidence"],
-                prefer_active_save=restored_pre_dnf_shortlist["prefer_active_save"],
             )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

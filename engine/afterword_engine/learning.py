@@ -852,33 +852,31 @@ def restore_event_outcome_in_connection(
     label: float,
     label_kind: str,
     confidence: float,
-    prefer_active_save: bool = False,
 ) -> str:
-    """Re-materialize a live and archived outcome under an existing event key without inserting an event."""
+    """Re-materialize a live and archived outcome under an existing event key without inserting an event.
+
+    Requires provable original Discover attribution via ``run_id``; when ``run_id`` is missing
+    or does not resolve to a Discover impression for ``candidate_id``, skips restoration
+    rather than falling through to a later impression.
+    """
 
     _validate_event_key(event_key)
     _validate_event_type(event_type)
     candidate_id = int(candidate_id)
     if candidate_id <= 0 or not _candidate_exists(con, candidate_id):
         raise ValueError("Recommendation not found")
-    effective_run_id = run_id.strip() or None if isinstance(run_id, str) else run_id
-    if effective_run_id is not None:
-        _validate_identifier(effective_run_id, "recommendation run")
-        if _run_impression(con, effective_run_id, candidate_id) is None:
-            effective_run_id = None
     validated_label = _validate_value(label)
     if validated_label is None:
         raise ValueError("Outcome label is required")
     validated_confidence = float(confidence)
     if not 0 <= validated_confidence <= 1:
         raise ValueError("Outcome confidence must be between 0 and 1")
-    impression = _find_latest_impression(
-        con,
-        candidate_id,
-        effective_run_id,
-        prefer_active_save=prefer_active_save,
-    )
-    if impression is None:
+    effective_run_id = run_id.strip() or None if isinstance(run_id, str) else run_id
+    if effective_run_id is None:
+        return "none"
+    _validate_identifier(effective_run_id, "recommendation run")
+    impression = _run_impression(con, effective_run_id, candidate_id)
+    if impression is None or int(impression["is_discover"]) != 1:
         return "none"
     outcome_at = utc_now()
     outcome_status = _record_outcome(
@@ -891,7 +889,7 @@ def restore_event_outcome_in_connection(
         confidence=validated_confidence,
         attributed_at=outcome_at,
     )
-    if effective_run_id is not None and outcome_status in {"created", "updated"}:
+    if outcome_status in {"created", "updated"}:
         next_revision = next_recommendation_evidence_revision(con, event_key)
         archive_recommendation_outcome(
             con,

@@ -4918,4 +4918,218 @@ def test_repeated_post_dnf_undo_and_subsequent_dnf_undo_preserve_shortlist_prove
     assert int(archived_outcomes[0]["event_revision"]) == revisions[-1]
 
 
+@pytest.mark.parametrize("use_bulk", [False, True])
+def test_undo_post_dnf_no_run_save_does_not_credit_later_impression(
+    database,
+    use_bulk: bool,
+) -> None:
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine.learning import restore_event_outcome_in_connection
+    from afterword_engine.main import app
+
+    vec = np.asarray([0.6, 0.2, -0.4], dtype=np.float32)
+    with transaction() as con:
+        cand = _candidate(
+            con,
+            f"No-Run Pre-DNF Save bulk={use_bulk}",
+            "Author NoRun",
+            score=83.0,
+        )
+        _set_embeddings(con, [cand], {cand["id"]: vec})
+        later_evidence = _build(con, [cand], [], {cand["id"]: vec})
+    cid = int(cand["id"])
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        save_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save"},
+        )
+        assert save_res.status_code == 200, save_res.text
+        original_save_key = f"feedback:{save_res.json()['decision_id']}"
+
+        dnf_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={
+                "action": "dnf",
+                "dnf_reason": "wrong_mood",
+                "affects_taste": False,
+            },
+        )
+        assert dnf_res.status_code == 200, dnf_res.text
+
+        restore_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "restore"},
+        )
+        assert restore_res.status_code == 200, restore_res.text
+        restore_decision_id = int(restore_res.json()["decision_id"])
+
+        # A Discover impression created AFTER the original no-run save must not be credited.
+        later_run_id = create_recommendation_run([cand], decision_evidence=later_evidence)
+
+        if use_bulk:
+            undo_res = client.post(
+                "/api/recommendations/bulk-undo",
+                json={"decisions": [{"id": cid, "decision_id": restore_decision_id}]},
+            )
+            assert undo_res.status_code == 200, undo_res.text
+            assert undo_res.json()["items"][0]["status"] == "dnf"
+        else:
+            undo_res = client.post(
+                f"/api/recommendations/{cid}/undo",
+                json={"decision_id": restore_decision_id},
+            )
+            assert undo_res.status_code == 200, undo_res.text
+            assert undo_res.json()["status"] == "dnf"
+
+    with connect() as con:
+        save_event = con.execute(
+            "SELECT id, event_key, run_id FROM recommendation_events WHERE event_key=?",
+            (original_save_key,),
+        ).fetchone()
+        assert save_event is not None
+        assert save_event["run_id"] is None
+
+        live_outcomes = _live_outcomes_for_candidate_in_evidence_test(con, cid)
+        loaded_later = load_decision_evidence(con, later_run_id)
+        assert loaded_later is not None
+        archived_later = [
+            item for item in loaded_later["outcomes"] if int(item["candidate_id"]) == cid
+        ]
+        archived_for_key = con.execute(
+            "SELECT run_id FROM recommendation_evidence_outcomes WHERE event_key=?",
+            (original_save_key,),
+        ).fetchall()
+
+    assert live_outcomes == []
+    assert archived_later == []
+    assert archived_for_key == []
+
+    # Direct calls to restore_event_outcome_in_connection without a valid Discover run must also skip.
+    with transaction() as con:
+        assert (
+            restore_event_outcome_in_connection(
+                con,
+                event_id=int(save_event["id"]),
+                event_key=original_save_key,
+                candidate_id=cid,
+                event_type="save",
+                run_id=None,
+                label=1.0,
+                label_kind="explicit_feedback",
+                confidence=0.5,
+            )
+            == "none"
+        )
+        assert (
+            restore_event_outcome_in_connection(
+                con,
+                event_id=int(save_event["id"]),
+                event_key=original_save_key,
+                candidate_id=cid,
+                event_type="save",
+                run_id="missing-run-id",
+                label=1.0,
+                label_kind="explicit_feedback",
+                confidence=0.8,
+            )
+            == "none"
+        )
+        assert _live_outcomes_for_candidate_in_evidence_test(con, cid) == []
+        loaded_later_after = load_decision_evidence(con, later_run_id)
+        assert loaded_later_after is not None
+        assert [
+            item
+            for item in loaded_later_after["outcomes"]
+            if int(item["candidate_id"]) == cid
+        ] == []
+
+
+def test_undo_post_dnf_save_stays_tied_to_original_impression_when_later_impression_exists(
+    database,
+) -> None:
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine.main import app
+
+    vec = np.asarray([0.6, 0.2, -0.4], dtype=np.float32)
+    with transaction() as con:
+        cand = _candidate(
+            con,
+            "Original Impression Pre-DNF Save",
+            "Author OriginalRun",
+            score=85.0,
+        )
+        _set_embeddings(con, [cand], {cand["id"]: vec})
+        early_evidence = _build(con, [cand], [], {cand["id"]: vec})
+        later_evidence = _build(con, [cand], [], {cand["id"]: vec})
+    early_run_id = create_recommendation_run([cand], decision_evidence=early_evidence)
+    cid = int(cand["id"])
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        save_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save", "run_id": early_run_id},
+        )
+        assert save_res.status_code == 200, save_res.text
+        original_save_key = f"feedback:{save_res.json()['decision_id']}"
+
+        dnf_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={
+                "action": "dnf",
+                "run_id": early_run_id,
+                "dnf_reason": "wrong_mood",
+                "affects_taste": False,
+            },
+        )
+        assert dnf_res.status_code == 200, dnf_res.text
+
+        restore_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "restore"},
+        )
+        assert restore_res.status_code == 200, restore_res.text
+        restore_decision_id = int(restore_res.json()["decision_id"])
+
+        later_run_id = create_recommendation_run([cand], decision_evidence=later_evidence)
+
+        undo_res = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": restore_decision_id},
+        )
+        assert undo_res.status_code == 200, undo_res.text
+        assert undo_res.json()["status"] == "dnf"
+
+    with connect() as con:
+        live_outcomes = _live_outcomes_for_candidate_in_evidence_test(con, cid)
+        loaded_early = load_decision_evidence(con, early_run_id)
+        loaded_later = load_decision_evidence(con, later_run_id)
+        assert loaded_early is not None
+        assert loaded_later is not None
+        archived_early = [
+            item for item in loaded_early["outcomes"] if int(item["candidate_id"]) == cid
+        ]
+        archived_later = [
+            item for item in loaded_later["outcomes"] if int(item["candidate_id"]) == cid
+        ]
+
+    assert len(live_outcomes) == 1
+    assert live_outcomes[0]["event_key"] == original_save_key
+    assert live_outcomes[0]["run_id"] == early_run_id
+    assert live_outcomes[0]["label_kind"] == "explicit_feedback"
+    assert float(live_outcomes[0]["label"]) == 1.0
+    assert float(live_outcomes[0]["confidence"]) == 0.8
+
+    assert len(archived_early) == 1
+    assert archived_early[0]["event_key"] == original_save_key
+    assert archived_early[0]["label_kind"] == "explicit_feedback"
+    assert float(archived_early[0]["label"]) == 1.0
+    assert float(archived_early[0]["confidence"]) == 0.8
+
+    assert archived_later == []
+
+
+
 
