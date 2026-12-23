@@ -44,6 +44,7 @@ from .author_releases import (
     has_rated_reads,
 )
 from .book_awards import (
+    _book_awards_table_exists,
     award_dedupe_key,
     create_book_award,
     parse_librarything_awards,
@@ -3611,6 +3612,12 @@ def _parse_csv_import(
         raise ValueError("CSV is malformed") from exc
     header_set = {header for header in normalized_headers if header}
     has_shelf_column = bool(header_set & SHELF_CAPABLE_HEADERS_BY_SOURCE[source])
+    is_bookward_export_csv = (
+        source == "custom_csv"
+        and "status" in header_set
+        and "shortlist position" in header_set
+        and "exclude from recommendations" in header_set
+    )
     shelf_rows: list[tuple] = []
     shelf_counts: dict[str, int] = {name: 0 for name in GOODREADS_SHELF_NAMES}
     seen_shelf_keys: set[tuple[str, tuple[str, ...]]] = set()
@@ -4139,6 +4146,12 @@ def _parse_csv_import(
                 else:
                     raw_shelf_value = _first_present(row_map, *CUSTOM_CSV_STATUS_HEADERS)
                     shelf = _classify_exclusive_shelf(raw_shelf_value)
+                    if (
+                        is_bookward_export_csv
+                        and shelf == "neutral"
+                        and raw_shelf_value.strip().casefold() in {"saved", "imported"}
+                    ):
+                        shelf = "to-read"
                 review_raw = _first_present(row_map, "review", "my review", "my_review")
                 private_notes_raw = _first_present(
                     row_map, "private notes", "private_notes", "notes"
@@ -4207,20 +4220,15 @@ def _parse_csv_import(
             copy_condition = parse_csv_copy_condition(row_map)
             inventory_status = parse_csv_inventory_status(row_map)
             last_verified_at = parse_csv_last_verified_at(row_map)
-            awards = (
-                parse_librarything_awards(
-                    _first_present(
-                        row_map,
-                        "awards",
-                        "awards and honors",
-                        "awards_and_honors",
-                        "award",
-                        "honors",
-                    )
-                )
-                if source == "librarything_tsv" or row_map.get("awards")
-                else []
+            raw_awards = _first_present(
+                row_map,
+                "awards",
+                "awards and honors",
+                "awards_and_honors",
+                "award",
+                "honors",
             )
+            awards = parse_librarything_awards(raw_awards) if raw_awards else []
             original_language = parse_csv_original_language(row_map)
             country = parse_csv_country(row_map)
             direct_narrators = _parse_csv_contributor_list(
@@ -4263,6 +4271,7 @@ def _parse_csv_import(
                         pace,
                         original_language,
                         country,
+                        awards,
                     )
                 )
                 shelf_dedupe_key = (shelf, _csv_read_work_key(title, author))
@@ -8211,6 +8220,41 @@ GoodreadsCsvShelfRow = (
         list[str],
         str | None,
     ]
+    | tuple[
+        str,
+        str,
+        str,
+        str,
+        str | None,
+        str | None,
+        str | None,
+        int,
+        str | None,
+        str | None,
+        str | None,
+        list[str],
+        str | None,
+        str | None,
+        str | None,
+    ]
+    | tuple[
+        str,
+        str,
+        str,
+        str,
+        str | None,
+        str | None,
+        str | None,
+        int,
+        str | None,
+        str | None,
+        str | None,
+        list[str],
+        str | None,
+        str | None,
+        str | None,
+        Sequence[Mapping[str, Any]],
+    ]
 )
 ImportedReadRow = (
     tuple[str, str, str, float | None, str | None, str | None, str]
@@ -8533,7 +8577,7 @@ def _upsert_goodreads_shelf_items(
     *,
     source: str,
 ) -> None:
-    """Upsert 5-, 6-, 7-, 9-, 11-, or 13-tuple shelf rows while preserving non-empty metadata on conflict."""
+    """Upsert 5-, 6-, 7-, 9-, 11-, 13-, 15-, or 16-tuple shelf rows while preserving non-empty metadata on conflict."""
     normalized_rows = []
     candidate_metadata_rows: list[dict[str, Any]] = []
     for item in shelf_rows:
@@ -8545,6 +8589,7 @@ def _upsert_goodreads_shelf_items(
         country_val: str | None = None
         moods_val: list[str] = []
         pace_val: str | None = None
+        awards_val: list[dict[str, Any]] = []
         if len(item) == 5:
             shelf, title, author, isbn, added_at = item
             additional_authors = ""
@@ -8590,7 +8635,7 @@ def _upsert_goodreads_shelf_items(
             book_format_val = normalize_book_format(raw_book_format)
             narrator_val = normalize_contributor_credit(raw_narrator)
             translator_val = normalize_contributor_credit(raw_translator)
-        elif len(item) in {13, 15}:
+        elif len(item) == 13:
             (
                 shelf,
                 title,
@@ -8605,7 +8650,6 @@ def _upsert_goodreads_shelf_items(
                 raw_translator,
                 raw_moods,
                 raw_pace,
-                *extra_world_meta,
             ) = item
             additional_authors = additional_authors or ""
             owned_val = int(bool(raw_owned))
@@ -8614,15 +8658,72 @@ def _upsert_goodreads_shelf_items(
             translator_val = normalize_contributor_credit(raw_translator)
             moods_val = parse_stored_moods(raw_moods)
             pace_val = normalize_pace(raw_pace)
-            if len(extra_world_meta) == 2:
-                original_language_val = normalize_original_language(extra_world_meta[0])
-                country_val = normalize_country(extra_world_meta[1])
-            else:
-                original_language_val = None
-                country_val = None
+        elif len(item) == 15:
+            (
+                shelf,
+                title,
+                author,
+                additional_authors,
+                isbn,
+                added_at,
+                raw_work_id,
+                raw_owned,
+                raw_book_format,
+                raw_narrator,
+                raw_translator,
+                raw_moods,
+                raw_pace,
+                raw_original_language,
+                raw_country,
+            ) = item
+            additional_authors = additional_authors or ""
+            owned_val = int(bool(raw_owned))
+            book_format_val = normalize_book_format(raw_book_format)
+            narrator_val = normalize_contributor_credit(raw_narrator)
+            translator_val = normalize_contributor_credit(raw_translator)
+            moods_val = parse_stored_moods(raw_moods)
+            pace_val = normalize_pace(raw_pace)
+            original_language_val = normalize_original_language(raw_original_language)
+            country_val = normalize_country(raw_country)
+        elif len(item) == 16:
+            (
+                shelf,
+                title,
+                author,
+                additional_authors,
+                isbn,
+                added_at,
+                raw_work_id,
+                raw_owned,
+                raw_book_format,
+                raw_narrator,
+                raw_translator,
+                raw_moods,
+                raw_pace,
+                raw_original_language,
+                raw_country,
+                raw_awards,
+            ) = item
+            additional_authors = additional_authors or ""
+            owned_val = int(bool(raw_owned))
+            book_format_val = normalize_book_format(raw_book_format)
+            narrator_val = normalize_contributor_credit(raw_narrator)
+            translator_val = normalize_contributor_credit(raw_translator)
+            moods_val = parse_stored_moods(raw_moods)
+            pace_val = normalize_pace(raw_pace)
+            original_language_val = normalize_original_language(raw_original_language)
+            country_val = normalize_country(raw_country)
+            if isinstance(raw_awards, Sequence) and not isinstance(
+                raw_awards, (str, bytes)
+            ):
+                awards_val = [
+                    dict(entry)
+                    for entry in raw_awards
+                    if isinstance(entry, Mapping) and entry.get("award_name")
+                ]
         else:
             raise ValueError(
-                f"Expected 5-, 6-, 7-, 9-, 11-, 13-, or 15-tuple shelf row, got {len(item)} values"
+                f"Expected 5-, 6-, 7-, 9-, 11-, 13-, 15-, or 16-tuple shelf row, got {len(item)} values"
             )
         openlibrary_work_id = (
             book_openlibrary_work_id({"openlibrary_work_id": raw_work_id}) or None
@@ -8648,6 +8749,7 @@ def _upsert_goodreads_shelf_items(
             or country_val is not None
             or moods_val
             or pace_val is not None
+            or awards_val
         ):
             candidate_metadata_rows.append(
                 {
@@ -8664,6 +8766,7 @@ def _upsert_goodreads_shelf_items(
                     "country": country_val,
                     "moods": moods_val,
                     "pace": pace_val,
+                    "awards": awards_val,
                 }
             )
     if not normalized_rows:
@@ -8716,6 +8819,7 @@ def _propagate_shelf_owned_format_to_candidates(
     if not candidates:
         return
     shelf_index = ReadIdentityIndex.from_reads(list(metadata_rows), retain_rows=True)
+    has_book_awards_table = _book_awards_table_exists(con)
     updates: list[tuple[int, str | None, str | None, str | None, str | None, str | None, str | None, str | None, int]] = []
     for candidate in candidates:
         matched = shelf_index.matching_rows(candidate)
@@ -8739,6 +8843,7 @@ def _propagate_shelf_owned_format_to_candidates(
         next_country = existing_country
         next_moods = list(existing_moods)
         next_pace = existing_pace
+        incoming_awards: list[Mapping[str, Any]] = []
         for item in matched:
             if not isinstance(item, Mapping):
                 continue
@@ -8773,6 +8878,29 @@ def _propagate_shelf_owned_format_to_candidates(
                 incoming_pace = normalize_pace(item.get("pace"))
                 if incoming_pace is not None:
                     next_pace = incoming_pace
+            raw_item_awards = item.get("awards")
+            if isinstance(raw_item_awards, Sequence) and not isinstance(
+                raw_item_awards, (str, bytes)
+            ):
+                for award_entry in raw_item_awards:
+                    if isinstance(award_entry, Mapping) and award_entry.get(
+                        "award_name"
+                    ):
+                        incoming_awards.append(award_entry)
+        if has_book_awards_table and incoming_awards:
+            candidate_id = int(candidate["id"])
+            for award_item in incoming_awards:
+                try:
+                    create_book_award(
+                        con,
+                        candidate_id=candidate_id,
+                        award_name=str(award_item["award_name"]),
+                        award_year=award_item.get("award_year"),
+                        honor_level=str(award_item.get("honor_level") or "honor"),
+                        category=str(award_item.get("category") or ""),
+                    )
+                except ValueError:
+                    continue
         if (
             next_owned != existing_owned
             or next_format != existing_format
