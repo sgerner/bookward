@@ -65,7 +65,7 @@
     normalizeBookRelationships,
     type BookRelationshipBookRef,
     type BookRelationshipRecord,
-    type LinkableBookOption,
+    showsBookRelationships,
   } from "#lib/book-relationships.js";
   import SavedViewsBar from "#lib/components/reader/SavedViewsBar.svelte";
   import ShortlistInsightsCard from "#lib/components/reader/ShortlistInsightsCard.svelte";
@@ -1776,11 +1776,9 @@
   } | null>(null);
   let customListsFetchSeq = 0;
   let bookRelationships = $state<BookRelationshipRecord[]>([]);
-  let bookRelationshipsLoaded = $state(false);
   let bookRelationshipsFetchSeq = 0;
 
-  async function loadBookRelationships(force = false) {
-    if (!force && bookRelationshipsLoaded) return;
+  async function loadBookRelationships() {
     const seq = ++bookRelationshipsFetchSeq;
     try {
       const response = await fetch("/api/relationships", {
@@ -1792,34 +1790,12 @@
       };
       if (seq !== bookRelationshipsFetchSeq) return;
       bookRelationships = normalizeBookRelationships(payload.relationships);
-      bookRelationshipsLoaded = true;
     } catch {
       // Non-fatal: relationship controls surface their own inline errors.
     }
   }
 
-  const linkableBooks = $derived.by((): LinkableBookOption[] => {
-    const items: LinkableBookOption[] = [];
-    for (const book of workspaceShortlistBooks) {
-      items.push({
-        kind: "candidate",
-        id: book.id,
-        title: book.title,
-        author: book.author,
-        status: book.status,
-      });
-    }
-    for (const read of workspaceHistory) {
-      items.push({
-        kind: "read",
-        id: read.id,
-        title: read.title,
-        author: read.author,
-        status: "read",
-      });
-    }
-    return items;
-  });
+  let focusReadId = $state<number | null>(null);
 
   function navigateToLinkedBook(book: BookRelationshipBookRef) {
     if (book.book_type === "candidate" && book.candidate_id) {
@@ -1840,25 +1816,8 @@
       return;
     }
     if (book.book_type === "read" && book.read_id) {
-      const targetReadId = book.read_id;
+      focusReadId = book.read_id;
       go("decisions", "read");
-      void tick().then(() => {
-        if (typeof document === "undefined") return;
-        const targetEl =
-          document.querySelector<HTMLElement>(
-            `[data-book-relationships-toggle="read-${targetReadId}"]`,
-          ) ??
-          document.querySelector<HTMLElement>(
-            `[data-read-owned-toggle="${targetReadId}"]`,
-          );
-        if (targetEl) {
-          targetEl.scrollIntoView({
-            behavior: motionDuration(250) === 0 ? "auto" : "smooth",
-            block: "center",
-          });
-          targetEl.focus({ preventScroll: true });
-        }
-      });
     }
   }
 
@@ -1905,7 +1864,6 @@
     customListsPanelOpen = false;
     selectedCustomListId = null;
     bookRelationships = [];
-    bookRelationshipsLoaded = false;
     bookRelationshipsFetchSeq += 1;
   });
 
@@ -1919,14 +1877,11 @@
     }
   });
 
+  // Reload on every visit: reads and shortlist books change from other views.
   $effect(() => {
-    if (
-      (activeView === "saved" && hydratedSlices.saved) ||
-      (activeView === "decisions" &&
-        decisionFilter === "read" &&
-        hydratedSlices.history)
-    ) {
-      void loadBookRelationships(false);
+    void data.user?.profile_id;
+    if (showsBookRelationships(activeView, decisionFilter)) {
+      untrack(() => void loadBookRelationships());
     }
   });
   const hasUncommittedBookStatusOverrides = $derived(
@@ -7775,6 +7730,7 @@
       if (customListsLoaded || customListsPanelOpen) {
         void loadCustomLists(true);
       }
+      void loadBookRelationships();
     }
     if (delta.books?.length) {
       unknownBookIds = commitBookStatusDeltas(delta.books, fallbackSnapshots, {
@@ -11997,6 +11953,7 @@
 
   async function refreshAfterRemoveRead() {
     await runCoordinatedWorkspaceRefresh({ preserveReadingHistory: true });
+    await loadBookRelationships();
     if (customListsLoaded || customListsPanelOpen) {
       await loadCustomLists(true);
     }
@@ -16017,9 +15974,8 @@
                   <BookRelationshipsControl
                     target={{ kind: "candidate", id: book.id, title: book.title, author: book.author }}
                     relationships={bookRelationships}
-                    availableBooks={linkableBooks}
                     {profileHeaders}
-                    onRelationshipsChanged={() => loadBookRelationships(true)}
+                    onRelationshipsChanged={() => loadBookRelationships()}
                     onNavigateToBook={navigateToLinkedBook}
                   />
                   {@const bookOwned = Boolean(book.owned)}
@@ -17269,8 +17225,10 @@
             {customLists}
             onRefreshCustomLists={() => loadCustomLists(true)}
             {bookRelationships}
-            onRefreshBookRelationships={() => loadBookRelationships(true)}
-            {linkableBooks}
+            onRefreshBookRelationships={() => loadBookRelationships()}
+            {focusReadId}
+            onReadFocused={() => (focusReadId = null)}
+            onClearSearch={() => clearFiltersForView("decisions")}
             onNavigateToLinkedBook={navigateToLinkedBook}
             dnfDecisions={wrapUpDnfDecisions}
             decisionsHasMore={unfilteredDecisionsHasMore}

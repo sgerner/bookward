@@ -18,35 +18,10 @@ describe("BookRelationshipsControl across shortlist and reading history cards in
             import type {
               BookRelationshipBookRef,
               BookRelationshipRecord,
-              LinkableBookOption,
             } from "#lib/book-relationships.js";
 
             let relationships = $state<BookRelationshipRecord[]>([]);
             const navigatedBooks: BookRelationshipBookRef[] = [];
-
-            const availableBooks: LinkableBookOption[] = [
-              {
-                kind: "read",
-                id: 201,
-                title: "His Dark Materials Omnibus",
-                author: "Philip Pullman",
-                status: "read",
-              },
-              {
-                kind: "candidate",
-                id: 101,
-                title: "The Golden Compass",
-                author: "Philip Pullman",
-                status: "saved",
-              },
-              {
-                kind: "candidate",
-                id: 102,
-                title: "Lyra's Oxford",
-                author: "Philip Pullman",
-                status: "saved",
-              },
-            ];
 
             async function refreshRelationships() {
               const res = await fetch("/api/relationships");
@@ -76,7 +51,6 @@ describe("BookRelationshipsControl across shortlist and reading history cards in
               <BookRelationshipsControl
                 target={{ kind: "read", id: 201, title: "His Dark Materials Omnibus", author: "Philip Pullman" }}
                 {relationships}
-                {availableBooks}
                 profileHeaders={{}}
                 onRelationshipsChanged={refreshRelationships}
                 onNavigateToBook={(book) => navigatedBooks.push(book)}
@@ -87,7 +61,6 @@ describe("BookRelationshipsControl across shortlist and reading history cards in
               <BookRelationshipsControl
                 target={{ kind: "candidate", id: 101, title: "The Golden Compass", author: "Philip Pullman" }}
                 {relationships}
-                {availableBooks}
                 profileHeaders={{}}
                 onRelationshipsChanged={refreshRelationships}
                 onNavigateToBook={(book) => navigatedBooks.push(book)}
@@ -141,6 +114,17 @@ describe("BookRelationshipsControl across shortlist and reading history cards in
           window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
             const url = typeof input === "string" ? input : input.toString();
             const method = (init?.method ?? "GET").toUpperCase();
+
+            if (url === "/api/relationships/books") {
+              const books = Object.values(BOOKS).map((book) => ({
+                kind: book.book_type,
+                id: book.read_id ?? book.candidate_id,
+                title: book.title,
+                author: book.author,
+                status: book.status,
+              }));
+              return new Response(JSON.stringify({ books }), { status: 200 });
+            }
 
             if (url === "/api/relationships" && method === "GET") {
               return new Response(JSON.stringify({ relationships: [...store] }), {

@@ -30,7 +30,8 @@ describe("book-relationships helper", () => {
 
     expect(getRelationshipLabel("contains")).toBe("Contains");
     expect(getRelationshipLabel("contained_in")).toBe("Contained in");
-    expect(getRelationshipLabel("sequel_or_follows")).toBe("Sequel / follows");
+    expect(getRelationshipLabel("sequel_or_follows")).toBe("Follows");
+    expect(getRelationshipLabel("prequel")).toBe("Prequel to");
     expect(getRelationshipLabel("retold_by")).toBe("Retold by");
     expect(getRelationshipLabel("adapted_by")).toBe("Adapted by");
     expect(getRelationshipLabel("referenced_by")).toBe("Referenced by");

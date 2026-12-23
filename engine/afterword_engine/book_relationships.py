@@ -290,6 +290,19 @@ def list_book_relationships_in_connection(
     return [_serialize_relationship_row(entry) for entry in rows]
 
 
+def list_linkable_books_in_connection(
+    con: sqlite3.Connection,
+) -> list[dict[str, Any]]:
+    """Every read and shortlist book that can be picked as a link target."""
+    rows = con.execute(
+        "SELECT 'candidate' AS kind, id, title, author, status FROM candidates "
+        "WHERE status IN ('saved', 'imported') "
+        "UNION ALL SELECT 'read', id, title, author, 'read' FROM reads "
+        "ORDER BY title COLLATE NOCASE, kind, id"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def create_book_relationship_in_connection(
     con: sqlite3.Connection,
     *,
@@ -322,6 +335,17 @@ def create_book_relationship_in_connection(
     _ensure_book_exists(
         con, candidate_id=tgt_cand, read_id=tgt_read, role="target"
     )
+
+    if clean_type == "companion" and _find_existing_relationship(
+        con,
+        exclude_id=0,
+        source_candidate_id=src_cand,
+        source_read_id=src_read,
+        target_candidate_id=tgt_cand,
+        target_read_id=tgt_read,
+        relationship_type=clean_type,
+    ):
+        raise ValueError(RELATIONSHIP_DUPLICATE_ERROR)
 
     try:
         cur = con.execute(
@@ -370,23 +394,26 @@ def _find_existing_relationship(
     target_read_id: int | None,
     relationship_type: str,
 ) -> sqlite3.Row | None:
-    return con.execute(
-        "SELECT id, note FROM book_relationships "
-        "WHERE id != ? "
-        "AND source_candidate_id IS ? "
-        "AND source_read_id IS ? "
-        "AND target_candidate_id IS ? "
-        "AND target_read_id IS ? "
-        "AND relationship_type = ?",
-        (
-            exclude_id,
-            source_candidate_id,
-            source_read_id,
-            target_candidate_id,
-            target_read_id,
-            relationship_type,
-        ),
-    ).fetchone()
+    """Find the same edge. ``companion`` is symmetric, so either direction counts."""
+    source = (source_candidate_id, source_read_id)
+    target = (target_candidate_id, target_read_id)
+    pairs = [(*source, *target)]
+    if relationship_type == "companion":
+        pairs.append((*target, *source))
+    for pair in pairs:
+        row = con.execute(
+            "SELECT id, note FROM book_relationships "
+            "WHERE id != ? "
+            "AND source_candidate_id IS ? "
+            "AND source_read_id IS ? "
+            "AND target_candidate_id IS ? "
+            "AND target_read_id IS ? "
+            "AND relationship_type = ?",
+            (exclude_id, *pair, relationship_type),
+        ).fetchone()
+        if row is not None:
+            return row
+    return None
 
 
 def reparent_book_relationships_in_connection(
@@ -508,12 +535,14 @@ def reparent_book_relationships_in_connection(
         )
         if existing is not None:
             existing_note = str(existing["note"] or "").strip()
-            if not existing_note and rel_note:
+            if rel_note and rel_note not in existing_note:
+                # Keep both notes, even past the input limit, so a merge loses nothing.
+                merged_note = " / ".join(filter(None, (existing_note, rel_note)))
                 con.execute(
                     "UPDATE book_relationships "
                     "SET note = ?, updated_at = CURRENT_TIMESTAMP "
                     "WHERE id = ?",
-                    (rel_note, int(existing["id"])),
+                    (merged_note, int(existing["id"])),
                 )
             con.execute("DELETE FROM book_relationships WHERE id = ?", (rel_id,))
             deduplicated += 1

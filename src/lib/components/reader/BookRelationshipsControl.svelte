@@ -19,7 +19,6 @@
   type Props = {
     target: BookRelationshipTarget;
     relationships: readonly BookRelationshipRecord[];
-    availableBooks: readonly LinkableBookOption[];
     profileHeaders: Record<string, string>;
     onRelationshipsChanged: () => Promise<void> | void;
     onNavigateToBook?: (book: BookRelationshipBookRef) => void;
@@ -28,7 +27,6 @@
   let {
     target,
     relationships,
-    availableBooks,
     profileHeaders,
     onRelationshipsChanged,
     onNavigateToBook,
@@ -41,6 +39,26 @@
   let searchQuery = $state("");
   let selectedBook = $state<LinkableBookOption | null>(null);
   let note = $state("");
+  let availableBooks = $state<LinkableBookOption[]>([]);
+  let booksState = $state<"loading" | "ready" | "failed">("loading");
+
+  async function loadLinkableBooks() {
+    booksState = "loading";
+    try {
+      const response = await fetch("/api/relationships/books", {
+        headers: { ...profileHeaders },
+      });
+      if (!response.ok) throw new Error();
+      const payload = (await response.json()) as { books?: LinkableBookOption[] };
+      availableBooks = (payload.books ?? []).map((book) => ({
+        ...book,
+        author: book.author ?? "",
+      }));
+      booksState = "ready";
+    } catch {
+      booksState = "failed";
+    }
+  }
 
   const resolvedRelationships = $derived(
     resolveRelationshipsForBook(relationships, target),
@@ -54,6 +72,14 @@
     selectedBook ? `${selectedBook.kind}:${selectedBook.id}` : "",
   );
 
+  function canOpen(book: BookRelationshipBookRef) {
+    return (
+      book.book_type === "read" ||
+      book.status === "saved" ||
+      book.status === "imported"
+    );
+  }
+
   function isBusy() {
     return busyKey !== null;
   }
@@ -61,7 +87,9 @@
   function toggleOpen() {
     open = !open;
     errorMessage = "";
-    if (!open) {
+    if (open) {
+      void loadLinkableBooks();
+    } else {
       searchQuery = "";
       selectedBook = null;
       note = "";
@@ -180,17 +208,27 @@
         data-relationship-display-type={rel.display_type}
         class="inline-flex max-w-full items-center gap-1 rounded-full border border-secondary-500/40 preset-tonal-secondary pl-2.5 pr-1 py-0.5 text-xs"
       >
-        <button
-          type="button"
-          data-book-relationship-nav={rel.id}
-          aria-label={`Open ${rel.display_label} link ${rel.related_book.title}${rel.note ? ` (${rel.note})` : ""}`}
-          title={rel.note || `${rel.display_label}: ${rel.related_book.title}`}
-          class="inline-flex min-h-7 max-w-56 items-center gap-1 truncate text-left hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-500"
-          onclick={() => onNavigateToBook?.(rel.related_book)}
-        >
-          <span class="font-semibold">{rel.display_label}:</span>
-          <span class="truncate">{rel.related_book.title}</span>
-        </button>
+        {#if canOpen(rel.related_book)}
+          <button
+            type="button"
+            data-book-relationship-nav={rel.id}
+            aria-label={`Open ${rel.display_label} link ${rel.related_book.title}${rel.note ? ` (${rel.note})` : ""}`}
+            title={rel.note || `${rel.display_label}: ${rel.related_book.title}`}
+            class="inline-flex min-h-7 max-w-56 items-center gap-1 truncate text-left hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-500"
+            onclick={() => onNavigateToBook?.(rel.related_book)}
+          >
+            <span class="font-semibold">{rel.display_label}:</span>
+            <span class="truncate">{rel.related_book.title}</span>
+          </button>
+        {:else}
+          <span
+            title={rel.note || "No longer on your shortlist"}
+            class="inline-flex min-h-7 max-w-56 items-center gap-1 truncate"
+          >
+            <span class="font-semibold">{rel.display_label}:</span>
+            <span class="truncate">{rel.related_book.title}</span>
+          </span>
+        {/if}
         <button
           type="button"
           data-book-relationship-delete={rel.id}
@@ -290,7 +328,13 @@
         aria-label={`Matching books to link with ${target.title}`}
         class="flex max-h-36 flex-col gap-1 overflow-y-auto rounded-lg border border-surface-400-600/30 p-1.5"
       >
-        {#if filteredBooks.length === 0}
+        {#if booksState !== "ready"}
+          <p role="status" class="px-2 py-1 text-[11px] text-surface-600-400">
+            {booksState === "loading"
+              ? "Loading books…"
+              : "Books could not be loaded. Close and try again."}
+          </p>
+        {:else if filteredBooks.length === 0}
           <p class="px-2 py-1 text-[11px] text-surface-600-400">
             No matching books in your library or shortlist.
           </p>

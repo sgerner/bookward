@@ -97,9 +97,9 @@ export const BOOK_RELATIONSHIP_OPTIONS: readonly BookRelationshipOption[] = [
   },
   {
     value: "prequel",
-    label: "Prequel",
+    label: "Prequel to",
     inverseType: "sequel_or_follows",
-    inverseLabel: "Sequel / follows",
+    inverseLabel: "Follows",
     description: "This work is a prequel to the linked work.",
   },
   {
@@ -139,8 +139,8 @@ const DISPLAY_LABEL_MAP: Record<BookRelationshipDisplayType, string> = {
   contained_in: "Contained in",
   companion: "Companion",
   companion_to: "Companion to",
-  prequel: "Prequel",
-  sequel_or_follows: "Sequel / follows",
+  prequel: "Prequel to",
+  sequel_or_follows: "Follows",
   retelling: "Retelling",
   retold_by: "Retold by",
   adaptation: "Adaptation",
@@ -334,6 +334,16 @@ export function resolveRelationshipsForBook(
     }
   }
   return resolved;
+}
+
+export function showsBookRelationships(
+  activeView: string,
+  decisionFilter: string,
+): boolean {
+  return (
+    activeView === "saved" ||
+    (activeView === "decisions" && decisionFilter === "read")
+  );
 }
 
 export function filterLinkableBooks(

@@ -14,6 +14,9 @@ from afterword_engine.book_relationships import (
     BOOK_RELATIONSHIP_TYPES,
     INVERSE_RELATIONSHIP_TYPES,
     MAX_BOOK_RELATIONSHIP_NOTE_LENGTH,
+    create_book_relationship_in_connection,
+    list_book_relationships_in_connection,
+    reparent_book_relationships_in_connection,
 )
 from afterword_engine.config import settings
 from afterword_engine.database import (
@@ -394,3 +397,44 @@ def test_library_json_export_includes_book_relationships(database: str) -> None:
     assert rels[0]["target"]["book_type"] == "read"
     assert rels[0]["target"]["title"] == "The Odyssey"
     assert rels[0]["target"]["isbn"] == "9780140268867"
+
+
+def test_linkable_books_cover_all_reads_and_the_shortlist(database: str) -> None:
+    read_ids = {_insert_read(title=f"Read {i}", author="A") for i in range(15)}
+    saved = _insert_candidate(title="Saved", author="A")
+    _insert_candidate(title="Rejected", author="A", status="rejected")
+
+    with TestClient(app) as client:
+        books = client.get(
+            "/api/relationships/books", headers=authenticated_headers()
+        ).json()["books"]
+
+    assert {b["id"] for b in books if b["kind"] == "read"} == read_ids
+    assert [b["id"] for b in books if b["kind"] == "candidate"] == [saved]
+
+
+def test_companion_is_symmetric_and_merge_keeps_both_notes(database: str) -> None:
+    keeper = _insert_read(title="Dune", author="Frank Herbert")
+    duplicate = _insert_read(title="Dune (reissue)", author="Frank Herbert")
+    other = _insert_read(title="Dune Companion", author="Someone")
+    with transaction() as con:
+        create_book_relationship_in_connection(
+            con, source_read_id=keeper, target_read_id=other,
+            relationship_type="companion", note="first",
+        )
+        with pytest.raises(ValueError):
+            create_book_relationship_in_connection(
+                con, source_read_id=other, target_read_id=keeper,
+                relationship_type="companion",
+            )
+        create_book_relationship_in_connection(
+            con, source_read_id=other, target_read_id=duplicate,
+            relationship_type="companion", note="second",
+        )
+        reparent_book_relationships_in_connection(
+            con, source_kind="read", source_ids=[duplicate],
+            target_kind="read", target_id=keeper,
+        )
+        remaining = list_book_relationships_in_connection(con)
+
+    assert [r["note"] for r in remaining] == ["first / second"]

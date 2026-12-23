@@ -61,6 +61,7 @@ from .book_relationships import (
     create_book_relationship_in_connection,
     delete_book_relationship_in_connection,
     list_book_relationships_in_connection,
+    list_linkable_books_in_connection,
     validate_relationship_note,
     validate_relationship_type,
 )
@@ -17402,6 +17403,13 @@ def list_book_relationships_endpoint(
             }
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/relationships/books")
+def list_linkable_books_endpoint():
+    """Return all books the active profile can link to."""
+    with connect() as con:
+        return {"books": list_linkable_books_in_connection(con)}
 
 
 @app.post("/api/relationships", status_code=201)

@@ -335,7 +335,6 @@
     normalizeBookRelationships,
     type BookRelationshipBookRef,
     type BookRelationshipRecord,
-    type LinkableBookOption,
   } from "#lib/book-relationships.js";
   import {
     normalizeCustomLists,
@@ -400,8 +399,10 @@
     onRefreshCustomLists = undefined,
     bookRelationships = undefined,
     onRefreshBookRelationships = undefined,
-    linkableBooks = undefined,
     onNavigateToLinkedBook = undefined,
+    onClearSearch = undefined,
+    focusReadId = null,
+    onReadFocused = undefined,
     dnfDecisions = [],
     decisionsHasMore = false,
     shortlistBooks = [],
@@ -481,8 +482,10 @@
     onRefreshCustomLists?: () => Promise<void> | void;
     bookRelationships?: readonly BookRelationshipRecord[];
     onRefreshBookRelationships?: () => Promise<void> | void;
-    linkableBooks?: readonly LinkableBookOption[];
     onNavigateToLinkedBook?: (book: BookRelationshipBookRef) => void;
+    focusReadId?: number | null;
+    onReadFocused?: () => void;
+    onClearSearch?: () => void;
     dnfDecisions?: readonly WrapUpDnfDecisionItem[];
     decisionsHasMore?: boolean;
     shortlistBooks?: readonly SpendingSourceItem[];
@@ -543,6 +546,7 @@
       onScoreJobQueued?.("reading-history-merge", { job_id: result.job_id });
     }
     void refreshHistoryCustomLists();
+    void refreshHistoryBookRelationships();
     void loadReadingHistory();
   }
 
@@ -661,40 +665,50 @@
     }
   });
 
-  const effectiveLinkableBooks = $derived.by((): LinkableBookOption[] => {
-    if (linkableBooks !== undefined) {
-      return [...linkableBooks];
-    }
-    const items: LinkableBookOption[] = [];
-    for (const read of readingHistory) {
-      items.push({
-        kind: "read",
-        id: read.id,
-        title: read.title,
-        author: read.author,
-        status: "read",
-      });
-    }
-    return items;
-  });
-
   function handleNavigateToLinkedBook(book: BookRelationshipBookRef) {
-    if (onNavigateToLinkedBook) {
-      onNavigateToLinkedBook(book);
+    if (book.book_type === "read" && book.read_id) {
+      void focusLinkedRead(book.read_id);
       return;
     }
-    if (book.book_type === "read" && book.read_id) {
-      ensureReadHistoryItemVisible(book.read_id);
-      void tick().then(() => {
-        if (typeof document === "undefined") return;
-        const targetEl = document.querySelector<HTMLElement>(
-          `[data-book-relationships-toggle="read-${book.read_id}"]`,
-        );
-        targetEl?.scrollIntoView({ behavior: "smooth", block: "center" });
-        targetEl?.focus({ preventScroll: true });
-      });
-    }
+    onNavigateToLinkedBook?.(book);
   }
+
+  async function focusLinkedRead(readId: number) {
+    if (!filteredReadingHistory.some((entry) => entry.id === readId)) {
+      // The linked book is hidden by a filter, so show everything.
+      clearTasteFilters();
+      clearSeriesFilter();
+      readingHistorySourceFilter = "all";
+      readingHistoryExclusionFilter = "all";
+      readingHistoryTagFilter = "all";
+      readingHistoryOwnedOnly = false;
+      readingHistoryFormatFilter = "";
+      readingHistoryShelfFilter = "";
+      readingHistoryAcquisitionSourceFilter = "";
+      readingHistoryRecommendedByFilter = "";
+      readingHistoryOnLoanOnly = false;
+      onClearSearch?.();
+      await tick();
+    }
+    ensureReadHistoryItemVisible(readId);
+    await tick();
+    const targetEl = document.querySelector<HTMLElement>(
+      `[data-book-relationships-toggle="read-${readId}"]`,
+    );
+    targetEl?.scrollIntoView({ block: "center" });
+    targetEl?.focus({ preventScroll: true });
+  }
+
+  // A link followed from the shortlist waits here until history has loaded.
+  $effect(() => {
+    const readId = focusReadId;
+    if (!readId || !isOpen) return;
+    if (!synchronizedReadingHistory.some((entry) => entry.id === readId)) return;
+    untrack(() => {
+      onReadFocused?.();
+      void focusLinkedRead(readId);
+    });
+  });
 
   const initialCache = untrack(() =>
     getOrCreateReadingHistoryCacheEntry(cacheKey),
@@ -7117,7 +7131,6 @@
             <BookRelationshipsControl
               target={{ kind: "read", id: item.id, title: item.title, author: item.author }}
               relationships={effectiveBookRelationships}
-              availableBooks={effectiveLinkableBooks}
               {profileHeaders}
               onRelationshipsChanged={refreshHistoryBookRelationships}
               onNavigateToBook={handleNavigateToLinkedBook}
