@@ -2895,6 +2895,20 @@ def verify_decision_evidence_replay(record_or_decision: Mapping[str, Any]) -> di
     return replay_decision_evidence(record_or_decision)["verification"]
 
 
+def next_recommendation_evidence_revision(connection, event_key: str) -> int:
+    """Return the next monotonically increasing revision across archived events and outcomes."""
+
+    return int(
+        connection.execute(
+            "SELECT MAX("
+            "COALESCE((SELECT MAX(revision) FROM recommendation_evidence_events WHERE event_key=?),0),"
+            "COALESCE((SELECT MAX(event_revision) FROM recommendation_evidence_outcomes WHERE event_key=?),0)"
+            ")+1 AS revision",
+            (event_key, event_key),
+        ).fetchone()["revision"]
+    )
+
+
 def archive_recommendation_event(
     connection,
     *,
@@ -2973,15 +2987,7 @@ def archive_recommendation_event(
     if not _budget_allows(connection, estimated_bytes, exclude_run_ids=(run_id,)):
         LOGGER.warning("Recommendation evidence storage quota reached for events")
         return None
-    revision = int(
-        connection.execute(
-            "SELECT MAX("
-            "COALESCE((SELECT MAX(revision) FROM recommendation_evidence_events WHERE event_key=?),0),"
-            "COALESCE((SELECT MAX(event_revision) FROM recommendation_evidence_outcomes WHERE event_key=?),0)"
-            ")+1 AS revision",
-            (event_key, event_key),
-        ).fetchone()["revision"]
-    )
+    revision = next_recommendation_evidence_revision(connection, event_key)
     try:
         connection.execute(
             "INSERT INTO recommendation_evidence_events("

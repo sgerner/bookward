@@ -494,6 +494,7 @@ from .learning import (
     record_event_in_connection,
     record_events,
     resolve_preceding_discover_impression_in_connection,
+    restore_event_outcome_in_connection,
     select_best_candidate_for_read_in_connection,
     validate_candidate_run_id,
     validated_iana_timezone,
@@ -18670,6 +18671,98 @@ def remove_custom_list_item_endpoint(list_id: int, item_id: int):
         raise HTTPException(404, str(exc)) from exc
 
 
+def _find_preserved_pre_dnf_shortlist_event(
+    con,
+    candidate_id: int,
+    dnf_event: Mapping[str, Any] | sqlite3.Row,
+):
+    """Return the active shortlist event immediately preceding an active DNF event, if any."""
+
+    prior_lifecycle = con.execute(
+        "SELECT e.id,e.event_key,e.run_id,e.event_type "
+        "FROM recommendation_events e "
+        "WHERE e.candidate_id=? "
+        "AND e.event_type IN ('save','librarr_import','reject','maybe_later','restore') "
+        f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
+        f"AND {event_not_undone_feedback_sql('e', 'f')} "
+        "AND ("
+        "datetime(e.occurred_at) < datetime(?) "
+        "OR (datetime(e.occurred_at) = datetime(?) AND e.id < ?)"
+        ") "
+        "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+        (
+            int(candidate_id),
+            dnf_event["occurred_at"],
+            dnf_event["occurred_at"],
+            int(dnf_event["id"]),
+        ),
+    ).fetchone()
+    if prior_lifecycle is None or str(prior_lifecycle["event_type"]) not in {
+        "save",
+        "librarr_import",
+    }:
+        return None
+    return prior_lifecycle
+
+
+def _resolve_shortlist_outcome_restoration(
+    con,
+    candidate_id: int,
+    shortlist_event: Mapping[str, Any] | sqlite3.Row,
+) -> dict[str, Any] | None:
+    event_type = str(shortlist_event["event_type"])
+    label_kind = "explicit_feedback" if event_type == "save" else "librarr_import"
+    shortlist_run_id = (
+        str(shortlist_event["run_id"]).strip() or None
+        if shortlist_event["run_id"]
+        else None
+    )
+    if shortlist_run_id is not None:
+        event_impression = _run_impression(con, shortlist_run_id, candidate_id)
+        if event_impression is None or int(event_impression["is_discover"]) != 1:
+            shortlist_run_id = None
+    archived_shortlist = con.execute(
+        "SELECT run_id,confidence "
+        "FROM recommendation_evidence_outcomes "
+        "WHERE event_key=? AND label_kind=? "
+        "ORDER BY event_revision DESC, id DESC LIMIT 1",
+        (str(shortlist_event["event_key"]), label_kind),
+    ).fetchone()
+    if (
+        shortlist_run_id is None
+        and archived_shortlist is not None
+        and archived_shortlist["run_id"]
+    ):
+        archived_run_id = str(archived_shortlist["run_id"]).strip() or None
+        if archived_run_id is not None:
+            archived_impression = _run_impression(con, archived_run_id, candidate_id)
+            if (
+                archived_impression is not None
+                and int(archived_impression["is_discover"]) == 1
+            ):
+                shortlist_run_id = archived_run_id
+    if shortlist_run_id is None:
+        return None
+    if (
+        archived_shortlist is not None
+        and shortlist_run_id == str(archived_shortlist["run_id"])
+    ):
+        shortlist_confidence = float(archived_shortlist["confidence"])
+    elif event_type == "librarr_import":
+        shortlist_confidence = 0.7
+    else:
+        shortlist_confidence = 0.8
+    return {
+        "event_id": int(shortlist_event["id"]),
+        "event_key": str(shortlist_event["event_key"]),
+        "event_type": event_type,
+        "run_id": shortlist_run_id,
+        "label": 1.0,
+        "label_kind": label_kind,
+        "confidence": shortlist_confidence,
+    }
+
+
 def _undo_feedback_in_connection(
     con,
     candidate_id: int,
@@ -18891,9 +18984,10 @@ def _undo_feedback_in_connection(
             "affects_taste": bool(prior_dnf_affects_taste),
         }
 
+    restored_pre_dnf_shortlist: dict[str, Any] | None = None
     if decision["action"] != "dnf" and compensation in {"save", "reject", "maybe_later", "dnf"}:
         prior_event = con.execute(
-            "SELECT e.id,e.event_key,e.run_id,e.event_type "
+            "SELECT e.id,e.event_key,e.run_id,e.event_type,e.occurred_at "
             "FROM recommendation_events e "
             "WHERE e.candidate_id=? "
             "AND e.event_type IN ('save','reject','maybe_later','dnf','restore') "
@@ -18903,6 +18997,14 @@ def _undo_feedback_in_connection(
             (candidate_id,),
         ).fetchone()
         if prior_event is not None and str(prior_event["event_type"]) == compensation:
+            if compensation == "dnf":
+                pre_dnf_shortlist_event = _find_preserved_pre_dnf_shortlist_event(
+                    con, candidate_id, prior_event
+                )
+                if pre_dnf_shortlist_event is not None:
+                    restored_pre_dnf_shortlist = _resolve_shortlist_outcome_restoration(
+                        con, candidate_id, pre_dnf_shortlist_event
+                    )
             prior_run_id = (
                 str(prior_event["run_id"]) if prior_event["run_id"] else None
             )
@@ -19011,6 +19113,18 @@ def _undo_feedback_in_connection(
             label_kind=undo_label_kind,
             confidence=undo_confidence,
         )
+        if restored_pre_dnf_shortlist is not None:
+            restore_event_outcome_in_connection(
+                con,
+                event_id=restored_pre_dnf_shortlist["event_id"],
+                event_key=restored_pre_dnf_shortlist["event_key"],
+                candidate_id=candidate_id,
+                event_type=restored_pre_dnf_shortlist["event_type"],
+                run_id=restored_pre_dnf_shortlist["run_id"],
+                label=restored_pre_dnf_shortlist["label"],
+                label_kind=restored_pre_dnf_shortlist["label_kind"],
+                confidence=restored_pre_dnf_shortlist["confidence"],
+            )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     final_status = previous_status

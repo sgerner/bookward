@@ -4484,4 +4484,652 @@ def test_excluded_read_flag_preserved_in_evidence_and_replay_parity(database):
     assert stripped_ver["matches_archived"] is False
 
 
+def _live_outcomes_for_candidate_in_evidence_test(con, candidate_id: int) -> list[dict[str, object]]:
+    rows = con.execute(
+        "SELECT o.label, o.label_kind, o.confidence, e.event_key, e.event_type, i.run_id "
+        "FROM recommendation_outcomes o "
+        "JOIN recommendation_events e ON e.id = o.event_id "
+        "JOIN recommendation_impressions i ON i.id = o.impression_id "
+        "WHERE e.candidate_id = ? "
+        "ORDER BY o.id ASC",
+        (candidate_id,),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@pytest.mark.parametrize("use_bulk", [False, True])
+@pytest.mark.parametrize(
+    (
+        "flow_name",
+        "initial_shortlist",
+        "dnf_reason",
+        "dnf_affects_taste",
+        "post_dnf_action",
+        "expected_shortlist_kind",
+        "expected_shortlist_confidence",
+        "expect_dnf_outcome",
+    ),
+    [
+        (
+            "save_situational_dnf_restore_undo",
+            "save",
+            "wrong_mood",
+            False,
+            "restore",
+            "explicit_feedback",
+            0.8,
+            False,
+        ),
+        (
+            "save_situational_dnf_save_undo",
+            "save",
+            "wrong_mood",
+            False,
+            "save",
+            "explicit_feedback",
+            0.8,
+            False,
+        ),
+        (
+            "save_situational_dnf_maybe_later_undo",
+            "save",
+            "wrong_mood",
+            False,
+            "maybe_later",
+            "explicit_feedback",
+            0.8,
+            False,
+        ),
+        (
+            "save_taste_dnf_reject_undo",
+            "save",
+            "writing_style",
+            True,
+            "reject",
+            "explicit_feedback",
+            0.8,
+            True,
+        ),
+        (
+            "librarr_import_situational_dnf_restore_undo",
+            "librarr_import",
+            "wrong_mood",
+            False,
+            "restore",
+            "librarr_import",
+            0.7,
+            False,
+        ),
+    ],
+)
+def test_undo_post_dnf_action_restores_preserved_shortlist_outcome_on_original_event_key(
+    database,
+    use_bulk: bool,
+    flow_name: str,
+    initial_shortlist: str,
+    dnf_reason: str,
+    dnf_affects_taste: bool,
+    post_dnf_action: str,
+    expected_shortlist_kind: str,
+    expected_shortlist_confidence: float,
+    expect_dnf_outcome: bool,
+) -> None:
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import evaluation
+    from afterword_engine.event_reversals import filter_active_interaction_events
+    from afterword_engine.main import _record_librarr_import_in_connection, app
+
+    vec = np.asarray([0.6, 0.2, -0.4], dtype=np.float32)
+    with transaction() as con:
+        cand = _candidate(
+            con,
+            f"Pre-DNF Shortlist {flow_name} bulk={use_bulk}",
+            "Author Preserve",
+            score=84.0,
+        )
+        _set_embeddings(con, [cand], {cand["id"]: vec})
+        evidence = _build(con, [cand], [], {cand["id"]: vec})
+    run_id = create_recommendation_run([cand], decision_evidence=evidence)
+    cid = int(cand["id"])
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        if initial_shortlist == "save":
+            save_res = client.post(
+                f"/api/recommendations/{cid}/feedback",
+                json={"action": "save", "run_id": run_id},
+            )
+            assert save_res.status_code == 200, save_res.text
+            original_shortlist_key = f"feedback:{save_res.json()['decision_id']}"
+        else:
+            with transaction() as con:
+                con.execute("UPDATE candidates SET status='imported' WHERE id=?", (cid,))
+                import_result = _record_librarr_import_in_connection(con, cid, run_id=run_id)
+                original_shortlist_key = str(
+                    con.execute(
+                        "SELECT event_key FROM recommendation_events WHERE id=?",
+                        (int(import_result["id"]),),
+                    ).fetchone()["event_key"]
+                )
+
+        dnf_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={
+                "action": "dnf",
+                "run_id": run_id,
+                "dnf_reason": dnf_reason,
+                "affects_taste": dnf_affects_taste,
+            },
+        )
+        assert dnf_res.status_code == 200, dnf_res.text
+
+        post_payload: dict[str, object] = {"action": post_dnf_action}
+        if post_dnf_action in {"save", "reject"}:
+            post_payload["run_id"] = run_id
+        post_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json=post_payload,
+        )
+        assert post_res.status_code == 200, post_res.text
+        post_decision_id = int(post_res.json()["decision_id"])
+
+        if use_bulk:
+            undo_res = client.post(
+                "/api/recommendations/bulk-undo",
+                json={"decisions": [{"id": cid, "decision_id": post_decision_id}]},
+            )
+            assert undo_res.status_code == 200, undo_res.text
+            assert undo_res.json()["items"][0]["status"] == "dnf"
+        else:
+            undo_res = client.post(
+                f"/api/recommendations/{cid}/undo",
+                json={"decision_id": post_decision_id},
+            )
+            assert undo_res.status_code == 200, undo_res.text
+            assert undo_res.json()["status"] == "dnf"
+
+    with connect() as con:
+        live_outcomes = _live_outcomes_for_candidate_in_evidence_test(con, cid)
+        loaded_evidence = load_decision_evidence(con, run_id)
+        assert loaded_evidence is not None
+        archived_outcomes = [
+            item for item in loaded_evidence["outcomes"] if int(item["candidate_id"]) == cid
+        ]
+        all_events = [
+            dict(row)
+            for row in con.execute(
+                "SELECT id, event_key, event_type, source FROM recommendation_events "
+                "WHERE candidate_id=? ORDER BY id ASC",
+                (cid,),
+            ).fetchall()
+        ]
+        all_feedback = [
+            dict(row)
+            for row in con.execute(
+                "SELECT id, action, undone_at FROM feedback WHERE candidate_id=? ORDER BY id ASC",
+                (cid,),
+            ).fetchall()
+        ]
+        archived_shortlist_revisions = [
+            int(row["event_revision"])
+            for row in con.execute(
+                "SELECT event_revision FROM recommendation_evidence_outcomes "
+                "WHERE event_key=? ORDER BY event_revision ASC",
+                (original_shortlist_key,),
+            ).fetchall()
+        ]
+
+    # No duplicate synthetic shortlist event was inserted into recommendation_events.
+    active_events = filter_active_interaction_events(all_events, all_feedback)
+    active_shortlist_events = [
+        ev for ev in active_events if ev["event_type"] == initial_shortlist
+    ]
+    assert len(active_shortlist_events) == 1
+    assert active_shortlist_events[0]["event_key"] == original_shortlist_key
+
+    # Append-only archiving appended a higher revision instead of mutating or deleting rev 1.
+    assert len(archived_shortlist_revisions) == 2
+    assert archived_shortlist_revisions[0] == 1
+    assert archived_shortlist_revisions[1] > archived_shortlist_revisions[0]
+
+    expected_kinds = {expected_shortlist_kind}
+    if expect_dnf_outcome:
+        expected_kinds.add("dnf")
+
+    live_by_kind = {str(item["label_kind"]): item for item in live_outcomes}
+    archived_by_kind = {str(item["label_kind"]): item for item in archived_outcomes}
+    assert set(live_by_kind) == expected_kinds
+    assert set(archived_by_kind) == expected_kinds
+
+    assert live_by_kind[expected_shortlist_kind]["event_key"] == original_shortlist_key
+    assert live_by_kind[expected_shortlist_kind]["run_id"] == run_id
+    assert float(live_by_kind[expected_shortlist_kind]["label"]) == 1.0
+    assert float(live_by_kind[expected_shortlist_kind]["confidence"]) == expected_shortlist_confidence
+
+    assert archived_by_kind[expected_shortlist_kind]["event_key"] == original_shortlist_key
+    assert float(archived_by_kind[expected_shortlist_kind]["label"]) == 1.0
+    assert float(archived_by_kind[expected_shortlist_kind]["confidence"]) == expected_shortlist_confidence
+    assert int(archived_by_kind[expected_shortlist_kind]["event_revision"]) == archived_shortlist_revisions[-1]
+
+    if expect_dnf_outcome:
+        assert float(live_by_kind["dnf"]["label"]) == 0.0
+        assert float(live_by_kind["dnf"]["confidence"]) == 0.8
+        assert live_by_kind["dnf"]["run_id"] == run_id
+        assert float(archived_by_kind["dnf"]["label"]) == 0.0
+        assert float(archived_by_kind["dnf"]["confidence"]) == 0.8
+
+    eval_rows = [
+        row
+        for row in evaluation.load_rows(settings.db)
+        if int(row["candidate_id"]) == cid and str(row["run_id"]) == run_id
+    ]
+    assert len(eval_rows) == 1
+    observed_kinds = {
+        (str(item["label_kind"]), float(item["label"]))
+        for item in eval_rows[0]["observed_outcomes"]
+    }
+    assert (expected_shortlist_kind, 1.0) in observed_kinds
+    if expect_dnf_outcome:
+        assert ("dnf", 0.0) in observed_kinds
+    else:
+        assert ("dnf", 0.0) not in observed_kinds
+
+
+@pytest.mark.parametrize(
+    ("case_name", "pre_dnf_steps", "post_dnf_action"),
+    [
+        ("direct_dnf_save_undo", (), "save"),
+        ("save_restore_dnf_save_undo", (("save", False), ("restore", False)), "save"),
+        ("save_reject_dnf_restore_undo", (("save", False), ("reject", False)), "restore"),
+        ("save_maybe_later_dnf_restore_undo", (("save", False), ("maybe_later", False)), "restore"),
+        ("save_undone_dnf_restore_undo", (("save", True),), "restore"),
+    ],
+)
+def test_undo_post_dnf_action_without_active_pre_dnf_shortlist_creates_no_shortlist_outcome(
+    database,
+    case_name: str,
+    pre_dnf_steps: tuple[tuple[str, bool], ...],
+    post_dnf_action: str,
+) -> None:
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine.main import app
+
+    vec = np.asarray([0.6, 0.2, -0.4], dtype=np.float32)
+    with transaction() as con:
+        cand = _candidate(con, f"No Pre-DNF Shortlist {case_name}", "Author None", score=82.0)
+        _set_embeddings(con, [cand], {cand["id"]: vec})
+        evidence = _build(con, [cand], [], {cand["id"]: vec})
+    run_id = create_recommendation_run([cand], decision_evidence=evidence)
+    cid = int(cand["id"])
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        for action, undo_immediately in pre_dnf_steps:
+            payload: dict[str, object] = {"action": action}
+            if action in {"save", "reject"}:
+                payload["run_id"] = run_id
+            step_res = client.post(f"/api/recommendations/{cid}/feedback", json=payload)
+            assert step_res.status_code == 200, step_res.text
+            if undo_immediately:
+                undo_step = client.post(
+                    f"/api/recommendations/{cid}/undo",
+                    json={"decision_id": int(step_res.json()["decision_id"])},
+                )
+                assert undo_step.status_code == 200, undo_step.text
+
+        dnf_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={
+                "action": "dnf",
+                "run_id": run_id,
+                "dnf_reason": "wrong_mood",
+                "affects_taste": False,
+            },
+        )
+        assert dnf_res.status_code == 200, dnf_res.text
+
+        post_payload = {"action": post_dnf_action}
+        if post_dnf_action in {"save", "reject"}:
+            post_payload["run_id"] = run_id
+        post_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json=post_payload,
+        )
+        assert post_res.status_code == 200, post_res.text
+
+        undo_res = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": int(post_res.json()["decision_id"])},
+        )
+        assert undo_res.status_code == 200, undo_res.text
+        assert undo_res.json()["status"] == "dnf"
+
+    with connect() as con:
+        live_outcomes = _live_outcomes_for_candidate_in_evidence_test(con, cid)
+        loaded_evidence = load_decision_evidence(con, run_id)
+        assert loaded_evidence is not None
+        archived_outcomes = [
+            item for item in loaded_evidence["outcomes"] if int(item["candidate_id"]) == cid
+        ]
+
+    assert live_outcomes == []
+    assert archived_outcomes == []
+
+
+def test_repeated_post_dnf_undo_and_subsequent_dnf_undo_preserve_shortlist_provenance(
+    database,
+) -> None:
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine.main import app
+
+    vec = np.asarray([0.6, 0.2, -0.4], dtype=np.float32)
+    with transaction() as con:
+        cand = _candidate(con, "Repeated Post-DNF Undo Book", "Author Cycle", score=86.0)
+        _set_embeddings(con, [cand], {cand["id"]: vec})
+        evidence = _build(con, [cand], [], {cand["id"]: vec})
+    run_id = create_recommendation_run([cand], decision_evidence=evidence)
+    cid = int(cand["id"])
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        save_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save", "run_id": run_id},
+        )
+        assert save_res.status_code == 200, save_res.text
+        original_save_key = f"feedback:{save_res.json()['decision_id']}"
+
+        dnf_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={
+                "action": "dnf",
+                "run_id": run_id,
+                "dnf_reason": "wrong_mood",
+                "affects_taste": False,
+            },
+        )
+        assert dnf_res.status_code == 200, dnf_res.text
+        dnf_decision_id = int(dnf_res.json()["decision_id"])
+
+        # First post-DNF cycle: restore -> undo
+        restore_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "restore"},
+        )
+        assert restore_res.status_code == 200, restore_res.text
+        assert (
+            client.post(
+                f"/api/recommendations/{cid}/undo",
+                json={"decision_id": int(restore_res.json()["decision_id"])},
+            ).status_code
+            == 200
+        )
+
+        # Second post-DNF cycle: save -> undo
+        resave_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save", "run_id": run_id},
+        )
+        assert resave_res.status_code == 200, resave_res.text
+        assert (
+            client.post(
+                f"/api/recommendations/{cid}/undo",
+                json={"decision_id": int(resave_res.json()["decision_id"])},
+            ).status_code
+            == 200
+        )
+
+        # Finally undo the DNF itself back to saved.
+        undo_dnf = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": dnf_decision_id},
+        )
+        assert undo_dnf.status_code == 200, undo_dnf.text
+        assert undo_dnf.json()["status"] == "saved"
+
+    with connect() as con:
+        live_outcomes = _live_outcomes_for_candidate_in_evidence_test(con, cid)
+        loaded_evidence = load_decision_evidence(con, run_id)
+        assert loaded_evidence is not None
+        archived_outcomes = [
+            item for item in loaded_evidence["outcomes"] if int(item["candidate_id"]) == cid
+        ]
+        revisions = [
+            int(row["event_revision"])
+            for row in con.execute(
+                "SELECT event_revision FROM recommendation_evidence_outcomes "
+                "WHERE event_key=? ORDER BY event_revision ASC",
+                (original_save_key,),
+            ).fetchall()
+        ]
+
+    assert revisions == sorted(revisions)
+    assert len(revisions) == 3
+    assert len(live_outcomes) == 1
+    assert live_outcomes[0]["event_key"] == original_save_key
+    assert live_outcomes[0]["label_kind"] == "explicit_feedback"
+    assert float(live_outcomes[0]["label"]) == 1.0
+    assert float(live_outcomes[0]["confidence"]) == 0.8
+    assert len(archived_outcomes) == 1
+    assert archived_outcomes[0]["event_key"] == original_save_key
+    assert archived_outcomes[0]["label_kind"] == "explicit_feedback"
+    assert float(archived_outcomes[0]["label"]) == 1.0
+    assert float(archived_outcomes[0]["confidence"]) == 0.8
+    assert int(archived_outcomes[0]["event_revision"]) == revisions[-1]
+
+
+@pytest.mark.parametrize("use_bulk", [False, True])
+def test_undo_post_dnf_no_run_save_does_not_credit_later_impression(
+    database,
+    use_bulk: bool,
+) -> None:
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine.learning import restore_event_outcome_in_connection
+    from afterword_engine.main import app
+
+    vec = np.asarray([0.6, 0.2, -0.4], dtype=np.float32)
+    with transaction() as con:
+        cand = _candidate(
+            con,
+            f"No-Run Pre-DNF Save bulk={use_bulk}",
+            "Author NoRun",
+            score=83.0,
+        )
+        _set_embeddings(con, [cand], {cand["id"]: vec})
+        later_evidence = _build(con, [cand], [], {cand["id"]: vec})
+    cid = int(cand["id"])
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        save_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save"},
+        )
+        assert save_res.status_code == 200, save_res.text
+        original_save_key = f"feedback:{save_res.json()['decision_id']}"
+
+        dnf_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={
+                "action": "dnf",
+                "dnf_reason": "wrong_mood",
+                "affects_taste": False,
+            },
+        )
+        assert dnf_res.status_code == 200, dnf_res.text
+
+        restore_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "restore"},
+        )
+        assert restore_res.status_code == 200, restore_res.text
+        restore_decision_id = int(restore_res.json()["decision_id"])
+
+        # A Discover impression created AFTER the original no-run save must not be credited.
+        later_run_id = create_recommendation_run([cand], decision_evidence=later_evidence)
+
+        if use_bulk:
+            undo_res = client.post(
+                "/api/recommendations/bulk-undo",
+                json={"decisions": [{"id": cid, "decision_id": restore_decision_id}]},
+            )
+            assert undo_res.status_code == 200, undo_res.text
+            assert undo_res.json()["items"][0]["status"] == "dnf"
+        else:
+            undo_res = client.post(
+                f"/api/recommendations/{cid}/undo",
+                json={"decision_id": restore_decision_id},
+            )
+            assert undo_res.status_code == 200, undo_res.text
+            assert undo_res.json()["status"] == "dnf"
+
+    with connect() as con:
+        save_event = con.execute(
+            "SELECT id, event_key, run_id FROM recommendation_events WHERE event_key=?",
+            (original_save_key,),
+        ).fetchone()
+        assert save_event is not None
+        assert save_event["run_id"] is None
+
+        live_outcomes = _live_outcomes_for_candidate_in_evidence_test(con, cid)
+        loaded_later = load_decision_evidence(con, later_run_id)
+        assert loaded_later is not None
+        archived_later = [
+            item for item in loaded_later["outcomes"] if int(item["candidate_id"]) == cid
+        ]
+        archived_for_key = con.execute(
+            "SELECT run_id FROM recommendation_evidence_outcomes WHERE event_key=?",
+            (original_save_key,),
+        ).fetchall()
+
+    assert live_outcomes == []
+    assert archived_later == []
+    assert archived_for_key == []
+
+    # Direct calls to restore_event_outcome_in_connection without a valid Discover run must also skip.
+    with transaction() as con:
+        assert (
+            restore_event_outcome_in_connection(
+                con,
+                event_id=int(save_event["id"]),
+                event_key=original_save_key,
+                candidate_id=cid,
+                event_type="save",
+                run_id=None,
+                label=1.0,
+                label_kind="explicit_feedback",
+                confidence=0.5,
+            )
+            == "none"
+        )
+        assert (
+            restore_event_outcome_in_connection(
+                con,
+                event_id=int(save_event["id"]),
+                event_key=original_save_key,
+                candidate_id=cid,
+                event_type="save",
+                run_id="missing-run-id",
+                label=1.0,
+                label_kind="explicit_feedback",
+                confidence=0.8,
+            )
+            == "none"
+        )
+        assert _live_outcomes_for_candidate_in_evidence_test(con, cid) == []
+        loaded_later_after = load_decision_evidence(con, later_run_id)
+        assert loaded_later_after is not None
+        assert [
+            item
+            for item in loaded_later_after["outcomes"]
+            if int(item["candidate_id"]) == cid
+        ] == []
+
+
+def test_undo_post_dnf_save_stays_tied_to_original_impression_when_later_impression_exists(
+    database,
+) -> None:
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine.main import app
+
+    vec = np.asarray([0.6, 0.2, -0.4], dtype=np.float32)
+    with transaction() as con:
+        cand = _candidate(
+            con,
+            "Original Impression Pre-DNF Save",
+            "Author OriginalRun",
+            score=85.0,
+        )
+        _set_embeddings(con, [cand], {cand["id"]: vec})
+        early_evidence = _build(con, [cand], [], {cand["id"]: vec})
+        later_evidence = _build(con, [cand], [], {cand["id"]: vec})
+    early_run_id = create_recommendation_run([cand], decision_evidence=early_evidence)
+    cid = int(cand["id"])
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        save_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save", "run_id": early_run_id},
+        )
+        assert save_res.status_code == 200, save_res.text
+        original_save_key = f"feedback:{save_res.json()['decision_id']}"
+
+        dnf_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={
+                "action": "dnf",
+                "run_id": early_run_id,
+                "dnf_reason": "wrong_mood",
+                "affects_taste": False,
+            },
+        )
+        assert dnf_res.status_code == 200, dnf_res.text
+
+        restore_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "restore"},
+        )
+        assert restore_res.status_code == 200, restore_res.text
+        restore_decision_id = int(restore_res.json()["decision_id"])
+
+        later_run_id = create_recommendation_run([cand], decision_evidence=later_evidence)
+
+        undo_res = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": restore_decision_id},
+        )
+        assert undo_res.status_code == 200, undo_res.text
+        assert undo_res.json()["status"] == "dnf"
+
+    with connect() as con:
+        live_outcomes = _live_outcomes_for_candidate_in_evidence_test(con, cid)
+        loaded_early = load_decision_evidence(con, early_run_id)
+        loaded_later = load_decision_evidence(con, later_run_id)
+        assert loaded_early is not None
+        assert loaded_later is not None
+        archived_early = [
+            item for item in loaded_early["outcomes"] if int(item["candidate_id"]) == cid
+        ]
+        archived_later = [
+            item for item in loaded_later["outcomes"] if int(item["candidate_id"]) == cid
+        ]
+
+    assert len(live_outcomes) == 1
+    assert live_outcomes[0]["event_key"] == original_save_key
+    assert live_outcomes[0]["run_id"] == early_run_id
+    assert live_outcomes[0]["label_kind"] == "explicit_feedback"
+    assert float(live_outcomes[0]["label"]) == 1.0
+    assert float(live_outcomes[0]["confidence"]) == 0.8
+
+    assert len(archived_early) == 1
+    assert archived_early[0]["event_key"] == original_save_key
+    assert archived_early[0]["label_kind"] == "explicit_feedback"
+    assert float(archived_early[0]["label"]) == 1.0
+    assert float(archived_early[0]["confidence"]) == 0.8
+
+    assert archived_later == []
+
+
+
 
