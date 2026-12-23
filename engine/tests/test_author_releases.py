@@ -374,3 +374,161 @@ def test_pruning_keeps_listed_and_loaned_candidates(library, monkeypatch, keeps_
         ) == {"status": "new", "source_id": None}
     assert len(rows("SELECT * FROM custom_list_items")) == 1
     assert row("SELECT candidate_id FROM book_loans") == {"candidate_id": loaned}
+
+
+def test_author_matching_handles_diacritics_inverted_names_initials_coauthors_and_translators(
+    library, monkeypatch
+):
+    seeded_reads = (
+        ("OL101W", "Gabriel Garcia Marquez", "Gregory Rabassa (Translator)", 5),
+        ("OL102W", "Ursula Le Guin", "", 5),
+        ("OL103W", "George Martin", "", 5),
+        ("OL104W", "Neil Gaiman", "Terry Pratchett", 4),
+        ("OL105W", "Stephen King", "", 3),
+        ("OL106W", "King, Stephen", "", 1),
+        ("OL107W", "King, Stephen", "", 1),
+        ("OL108W", "Atwood, Margaret", "", 4),
+    )
+    openlibrary_authors = {
+        "/works/OL101W": (
+            ["OL10A", "OL98A", "OL99A"],
+            ["Gabriel García Márquez", "Gregory Rabassa", "Uncredited Translator"],
+        ),
+        "/works/OL102W": (["OL11A"], ["Ursula K. Le Guin"]),
+        "/works/OL103W": (["OL12A"], ["George R. R. Martin"]),
+        "/works/OL104W": (["OL13A", "OL14A"], ["Neil Gaiman", "Terry Pratchett"]),
+        "/works/OL105W": (["OL15A"], ["Stephen King"]),
+        "/works/OL106W": (["OL15A"], ["Stephen King"]),
+        "/works/OL107W": (["OL15A"], ["Stephen King"]),
+        "/works/OL108W": (["OL16A"], ["Margaret Atwood"]),
+    }
+    release_docs = [
+        {
+            "key": "/works/OL201W",
+            "title": "Marquez Release",
+            "author_key": ["OL10A"],
+            "author_name": ["Gabriel García Márquez"],
+            "first_publish_year": YEAR,
+            "language": ["eng"],
+        },
+        {
+            "key": "/works/OL202W",
+            "title": "Le Guin Release",
+            "author_key": ["OL11A"],
+            "author_name": ["Ursula K. Le Guin"],
+            "first_publish_year": YEAR,
+            "language": ["eng"],
+        },
+        {
+            "key": "/works/OL203W",
+            "title": "Martin Release",
+            "author_key": ["OL12A"],
+            "author_name": ["George R. R. Martin"],
+            "first_publish_year": YEAR,
+            "language": ["eng"],
+        },
+        {
+            "key": "/works/OL204W",
+            "title": "Pratchett Release",
+            "author_key": ["OL14A"],
+            "author_name": ["Terry Pratchett"],
+            "first_publish_year": YEAR,
+            "language": ["eng"],
+        },
+        {
+            "key": "/works/OL205W",
+            "title": "Atwood Release",
+            "author_key": ["OL16A"],
+            "author_name": ["Margaret Atwood"],
+            "first_publish_year": YEAR,
+            "language": ["eng"],
+        },
+    ]
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        for work, author, additional_authors, rating in seeded_reads:
+            con.execute(
+                "INSERT INTO reads(title,author,additional_authors,rating,source,openlibrary_work_id) "
+                "VALUES(?,?,?,?,'test',?)",
+                (f"Read {work}", author, additional_authors, rating, f"/works/{work}"),
+            )
+
+    queries = []
+
+    async def request(_client, path):
+        query = {key: value[0] for key, value in parse_qs(urlsplit(path).query).items()}
+        queries.append(query)
+        if query["q"].startswith("key:"):
+            docs = [
+                {"key": key, "author_key": keys, "author_name": names}
+                for key, (keys, names) in openlibrary_authors.items()
+                if key in query["q"]
+            ]
+            return SimpleNamespace(json=lambda: {"numFound": len(docs), "docs": docs})
+        docs = release_docs if query["page"] == "1" else []
+        return SimpleNamespace(json=lambda: {"numFound": len(docs), "docs": docs})
+
+    monkeypatch.setattr(ingestion, "_request_openlibrary_json", request)
+    items = fetch()
+
+    assert len(queries) == 2
+    author_query = queries[1]["q"]
+    for included in ("OL10A", "OL11A", "OL12A", "OL13A", "OL14A", "OL16A"):
+        assert included in author_query
+    # OL15A (Stephen King) averages (3 + 1 + 1) / 3 = 1.67 < MIN_AUTHOR_AVERAGE (2.5).
+    # OL98A (role-tagged translator) and OL99A (uncredited translator) are excluded.
+    for excluded in ("OL15A", "OL98A", "OL99A"):
+        assert excluded not in author_query
+
+    assert [item["title"] for item in items] == [
+        "Marquez Release",
+        "Le Guin Release",
+        "Martin Release",
+        "Pratchett Release",
+        "Atwood Release",
+    ]
+
+
+def test_collect_author_releases_accepts_string_read_author():
+    async def stub_fetch(path):
+        query = {key: value[0] for key, value in parse_qs(urlsplit(path).query).items()}
+        if query["q"].startswith("key:"):
+            return SimpleNamespace(
+                json=lambda: {
+                    "numFound": 1,
+                    "docs": [
+                        {
+                            "key": "/works/OL101W",
+                            "author_key": ["OL10A", "OL99A"],
+                            "author_name": ["Gabriel García Márquez", "Gregory Rabassa"],
+                        }
+                    ],
+                }
+            )
+        assert "OL10A" in query["q"]
+        assert "OL99A" not in query["q"]
+        return SimpleNamespace(
+            json=lambda: {
+                "numFound": 1,
+                "docs": [
+                    {
+                        "key": "/works/OL201W",
+                        "title": "Marquez Release",
+                        "author_key": ["OL10A"],
+                        "author_name": ["Gabriel García Márquez"],
+                        "first_publish_year": YEAR,
+                        "language": ["eng"],
+                    }
+                ],
+            }
+        )
+
+    docs = asyncio.run(
+        author_releases.collect_author_releases(
+            stub_fetch,
+            {"/works/OL101W": [("Gabriel Garcia Marquez", 5.0)]},
+        )
+    )
+    assert [doc["title"] for doc in docs] == ["Marquez Release"]
+
