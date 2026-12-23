@@ -549,7 +549,7 @@
             >
               <TriangleAlert size={16} aria-hidden="true" class="mt-0.5 shrink-0" />
               <p>
-                <strong>Active loan conflict:</strong> Multiple entries in this group have an active unreturned loan. Return one loan first before merging these records.
+                <strong>Active loan conflict:</strong> Multiple entries in this group have an active loan or hold. Return one loan or cancel one hold first before merging these records.
               </p>
             </div>
           {/if}

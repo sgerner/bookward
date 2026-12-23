@@ -20,7 +20,10 @@ import {
   type BookFormatFilter,
 } from "./book-format.js";
 import { type DnfReason } from "./dnf-reasons.js";
-import { parseOnLoanFlagQuery } from "./book-loans.js";
+import {
+  parseOnHoldFlagQuery,
+  parseOnLoanFlagQuery,
+} from "./book-loans.js";
 import {
   normalizeMoods,
   normalizePaceFilter,
@@ -176,6 +179,8 @@ export type UrlViewState = {
   savedOwnedOnly?: boolean;
   onLoanOnly?: boolean;
   savedOnLoanOnly?: boolean;
+  onHoldOnly?: boolean;
+  savedOnHoldOnly?: boolean;
   bookFormat?: BookFormatFilter;
   savedBookFormat?: BookFormatFilter;
   moods?: BookMood[];
@@ -950,6 +955,10 @@ export function readUrlViewState(
     view === "saved"
       ? parseOnLoanFlagQuery(url.searchParams.get("on_loan_only"))
       : false;
+  const onHoldOnly =
+    view === "saved"
+      ? parseOnHoldFlagQuery(url.searchParams.get("on_hold_only"))
+      : false;
   const rawMoodValues =
     view === "saved"
       ? typeof url.searchParams.getAll === "function"
@@ -993,6 +1002,7 @@ export function readUrlViewState(
     ...(ownedOnly ? { ownedOnly } : {}),
     ...(bookFormat ? { bookFormat } : {}),
     ...(onLoanOnly ? { onLoanOnly } : {}),
+    ...(onHoldOnly ? { onHoldOnly } : {}),
     ...(moods.length > 0 ? { moods } : {}),
     ...(pace ? { pace } : {}),
   };
@@ -1024,6 +1034,7 @@ export function buildViewUrl(
     ownedOnly?: boolean;
     bookFormat?: BookFormatFilter;
     onLoanOnly?: boolean;
+    onHoldOnly?: boolean;
     moods?: readonly BookMood[];
     pace?: BookPaceFilter;
     clearDigestPeriod?: boolean;
@@ -1133,6 +1144,7 @@ export function buildViewUrl(
   url.searchParams.delete("owned_only");
   url.searchParams.delete("book_format");
   url.searchParams.delete("on_loan_only");
+  url.searchParams.delete("on_hold_only");
   url.searchParams.delete("mood");
   url.searchParams.delete("pace");
   url.searchParams.delete("check_isbn");
@@ -1217,6 +1229,9 @@ export function buildViewUrl(
       }
       if (next.onLoanOnly) {
         url.searchParams.set("on_loan_only", "1");
+      }
+      if (next.onHoldOnly) {
+        url.searchParams.set("on_hold_only", "1");
       }
       for (const mood of normalizeMoods(next.moods)) {
         url.searchParams.append("mood", mood);
@@ -1312,6 +1327,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
   ownedOnly?: boolean;
   bookFormat?: BookFormatFilter;
   onLoanOnly?: boolean;
+  onHoldOnly?: boolean;
   moods?: readonly BookMood[];
   pace?: BookPaceFilter;
   preserveDigestPeriod?: boolean;
@@ -1339,6 +1355,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
     ownedOnly: params.ownedOnly,
     bookFormat: params.bookFormat,
     onLoanOnly: params.onLoanOnly,
+    onHoldOnly: params.onHoldOnly,
     moods: params.moods,
     pace: params.pace,
     clearDigestPeriod: !params.preserveDigestPeriod,
@@ -1652,6 +1669,16 @@ export function createUrlNavigationController(
           options.setState({
             savedOnLoanOnly: nextOnLoanOnly,
             onLoanOnly: nextOnLoanOnly,
+          });
+        }
+        const nextOnHoldOnly = Boolean(nextUrlState.onHoldOnly);
+        const previousOnHoldOnly = Boolean(
+          previous.savedOnHoldOnly ?? previous.onHoldOnly,
+        );
+        if (previousOnHoldOnly !== nextOnHoldOnly) {
+          options.setState({
+            savedOnHoldOnly: nextOnHoldOnly,
+            onHoldOnly: nextOnHoldOnly,
           });
         }
         const nextMoods = normalizeMoods(nextUrlState.moods);
@@ -2076,6 +2103,8 @@ export function createUrlNavigationController(
               : "",
           onLoanOnly:
             view === "saved" ? Boolean(current.savedOnLoanOnly) : false,
+          onHoldOnly:
+            view === "saved" ? Boolean(current.savedOnHoldOnly) : false,
           moods: view === "saved" ? normalizeMoods(current.savedMoods) : [],
           pace:
             view === "saved" ? normalizePaceFilter(current.savedPace) : "",

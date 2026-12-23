@@ -183,6 +183,7 @@ FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION = 71
 REVIEW_DIMENSIONS_MIGRATION_VERSION = 72
 RESCORE_PREDICTIONS_MIGRATION_VERSION = 73
 BOOK_RELATIONSHIPS_MIGRATION_VERSION = 74
+BOOK_HOLDS_MIGRATION_VERSION = 75
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -2883,6 +2884,50 @@ MIGRATIONS = [
         CREATE INDEX IF NOT EXISTS idx_book_relationships_target_read
             ON book_relationships(target_read_id)
             WHERE target_read_id IS NOT NULL;
+        """,
+    ),
+    (
+        BOOK_HOLDS_MIGRATION_VERSION,
+        """
+        CREATE TABLE book_loans_v75 (
+            id INTEGER PRIMARY KEY,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            direction TEXT NOT NULL CHECK(direction IN ('lent', 'borrowed', 'hold')),
+            counterparty TEXT NOT NULL,
+            loaned_at TEXT NOT NULL,
+            due_at TEXT,
+            returned_at TEXT,
+            note TEXT NOT NULL DEFAULT '',
+            hold_status TEXT CHECK(hold_status IS NULL OR hold_status IN ('waiting', 'ready', 'suspended')),
+            queue_position INTEGER,
+            estimated_wait_days INTEGER,
+            pickup_expires_at TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO book_loans_v75 (
+            id, candidate_id, read_id, direction, counterparty,
+            loaned_at, due_at, returned_at, note, created_at, updated_at
+        )
+        SELECT
+            id, candidate_id, read_id, direction, counterparty,
+            loaned_at, due_at, returned_at, note, created_at, updated_at
+        FROM book_loans;
+        DROP TABLE book_loans;
+        ALTER TABLE book_loans_v75 RENAME TO book_loans;
+        CREATE INDEX IF NOT EXISTS idx_book_loans_candidate_id
+            ON book_loans(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_book_loans_read_id
+            ON book_loans(read_id);
+        CREATE INDEX IF NOT EXISTS idx_book_loans_returned_at
+            ON book_loans(returned_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_loans_active_candidate
+            ON book_loans(candidate_id)
+            WHERE returned_at IS NULL AND candidate_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_loans_active_read
+            ON book_loans(read_id)
+            WHERE returned_at IS NULL AND read_id IS NOT NULL;
         """,
     ),
 ]

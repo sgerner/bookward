@@ -336,7 +336,7 @@ describe("Remove Read reloads reading challenges and preserves hydrated challeng
                 return new Response(
                   JSON.stringify({
                     detail:
-                      "Cannot return to shortlist: both the reading history entry and the matching shortlisted book have different active loans (Sam and City Library). Return or clear one of the active loans and try again.",
+                      "Cannot return to shortlist: both the reading history entry and the matching shortlisted book have different active loans or holds (Sam and City Library). Return the loan or cancel the hold on one of them and try again.",
                   }),
                   { status: 409, headers: { "content-type": "application/json" } },
                 );

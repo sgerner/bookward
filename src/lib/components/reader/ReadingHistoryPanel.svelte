@@ -302,7 +302,10 @@
     type ShelfAcquisitionMetadata,
   } from "#lib/shelf-acquisition.js";
   import {
+    isBorrowedOrLentLoan,
+    isLibraryHold,
     normalizeBookLoan,
+    type BookHoldCheckoutInput,
     type BookLoan,
     type BookLoanInput,
   } from "#lib/book-loans.js";
@@ -784,6 +787,7 @@
   let readingHistoryAcquisitionSourceFilter = $state("");
   let readingHistoryRecommendedByFilter = $state("");
   let readingHistoryOnLoanOnly = $state(false);
+  let readingHistoryOnHoldOnly = $state(false);
   let readingHistoryPaceFilter = $state<BookPaceFilter>("");
   let readingHistoryMoodFilters = $state<BookMood[]>([]);
   let pendingReadMetadataIds = $state<Set<number>>(new Set());
@@ -2928,9 +2932,11 @@
         active_loan: persistedLoan,
       });
       announceActionSuccess(
-        input.direction === "borrowed"
-          ? `Recorded borrowed copy of ${item.title} from ${input.counterparty}.`
-          : `Recorded ${item.title} as lent to ${input.counterparty}.`,
+        input.direction === "hold"
+          ? `Recorded library hold for ${item.title} at ${input.counterparty}.`
+          : input.direction === "borrowed"
+            ? `Recorded borrowed copy of ${item.title} from ${input.counterparty}.`
+            : `Recorded ${item.title} as lent to ${input.counterparty}.`,
       );
       return true;
     } catch (error) {
@@ -2992,13 +2998,88 @@
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         active_loan: null,
       });
-      announceActionSuccess(`Marked ${item.title} as returned.`);
+      announceActionSuccess(
+        isLibraryHold(item.active_loan)
+          ? `Canceled library hold for ${item.title}.`
+          : `Marked ${item.title} as returned.`,
+      );
       return true;
     } catch (error) {
       if (isStale()) return false;
       const errorMessage = clientFetchErrorMessage(
         error,
         "Book loan could not be marked returned.",
+      );
+      readLoanErrors = { ...readLoanErrors, [item.id]: errorMessage };
+      announceActionError(errorMessage);
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingReadLoanIds);
+        remaining.delete(item.id);
+        pendingReadLoanIds = remaining;
+      }
+    }
+  }
+
+  async function checkoutReadHold(
+    item: ReadingHistoryItem,
+    input?: BookHoldCheckoutInput,
+  ): Promise<boolean> {
+    if (pendingReadLoanIds.has(item.id)) return false;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const nextPending = new Set(pendingReadLoanIds);
+    nextPending.add(item.id);
+    pendingReadLoanIds = nextPending;
+    if (item.id in readLoanErrors) {
+      const nextErrors = { ...readLoanErrors };
+      delete nextErrors[item.id];
+      readLoanErrors = nextErrors;
+    }
+    try {
+      const hasInput = Boolean(input && Object.keys(input).length > 0);
+      const response = await fetch(
+        `/api/reading-history/${item.id}/loan/checkout`,
+        {
+          method: "POST",
+          headers: {
+            ...(hasInput ? { "content-type": "application/json" } : {}),
+            ...profileHeaders,
+          },
+          ...(hasInput ? { body: JSON.stringify(input) } : {}),
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        active_loan?: BookLoan | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Library hold could not be checked out.",
+          ),
+        );
+      }
+      const persistedLoan = normalizeBookLoan(payload.active_loan);
+      markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
+        active_loan: persistedLoan,
+      });
+      announceActionSuccess(
+        `Checked out library hold for ${item.title} as a borrowed loan.`,
+      );
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Library hold could not be checked out.",
       );
       readLoanErrors = { ...readLoanErrors, [item.id]: errorMessage };
       announceActionError(errorMessage);
@@ -3764,7 +3845,16 @@
           item.recommended_by,
           readingHistoryRecommendedByFilter,
         ) &&
-        (!readingHistoryOnLoanOnly || Boolean(item.active_loan)) &&
+        ((!readingHistoryOnLoanOnly && !readingHistoryOnHoldOnly) ||
+          (readingHistoryOnLoanOnly &&
+            readingHistoryOnHoldOnly &&
+            Boolean(item.active_loan)) ||
+          (readingHistoryOnHoldOnly &&
+            !readingHistoryOnLoanOnly &&
+            isLibraryHold(item.active_loan)) ||
+          (readingHistoryOnLoanOnly &&
+            !readingHistoryOnHoldOnly &&
+            isBorrowedOrLentLoan(item.active_loan))) &&
         matchesMoodsAndPaceFilter(
           item,
           readingHistoryMoodFilters,
@@ -4261,6 +4351,7 @@
           Boolean(readingHistoryAcquisitionSourceFilter.trim()) ||
           Boolean(readingHistoryRecommendedByFilter.trim()) ||
           readingHistoryOnLoanOnly ||
+          readingHistoryOnHoldOnly ||
           Boolean(readingHistoryPaceFilter) ||
           readingHistoryMoodFilters.length > 0 ||
           activeReadingHistorySourceFilter !== "all" ||
@@ -4858,6 +4949,7 @@
       readingHistoryAcquisitionSourceFilter = "";
       readingHistoryRecommendedByFilter = "";
       readingHistoryOnLoanOnly = false;
+      readingHistoryOnHoldOnly = false;
       readingHistoryPaceFilter = "";
       readingHistoryMoodFilters = [];
       pendingReadMetadataIds = new Set();
@@ -6068,6 +6160,22 @@
         On loan / Due soon
       </button>
       <button
+        type="button"
+        data-reading-history-on-hold-only
+        aria-pressed={readingHistoryOnHoldOnly}
+        class={`btn btn-sm btn-reflow min-h-10 border ${
+          readingHistoryOnHoldOnly
+            ? "border-primary-500/60 preset-tonal-primary"
+            : "border-surface-400-600/40 preset-tonal-surface"
+        }`}
+        onclick={() => {
+          readingHistoryOnHoldOnly = !readingHistoryOnHoldOnly;
+          immediate = false;
+        }}
+      >
+        On hold
+      </button>
+      <button
         bind:this={duplicateReviewOpenerEl}
         type="button"
         data-reading-history-find-duplicates
@@ -6136,7 +6244,7 @@
           <option value={recommender}></option>
         {/each}
       </datalist>
-      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0}
+      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0}
         <button
           type="button"
           data-clear-reading-history-owned-format
@@ -6148,6 +6256,7 @@
             readingHistoryAcquisitionSourceFilter = "";
             readingHistoryRecommendedByFilter = "";
             readingHistoryOnLoanOnly = false;
+            readingHistoryOnHoldOnly = false;
             readingHistoryPaceFilter = "";
             readingHistoryMoodFilters = [];
             immediate = false;
@@ -7182,6 +7291,7 @@
                 error={readLoanErrors[item.id] ?? ""}
                 onSave={(input) => persistReadLoan(item, input)}
                 onReturn={() => returnReadLoan(item)}
+                onCheckoutHold={(input) => checkoutReadHold(item, input)}
               />
               <BookShelfAcquisitionControls
                 itemId={item.id}
@@ -8497,8 +8607,8 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, format, shelf, acquisition, recommender, mood, pace, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, hold, format, shelf, acquisition, recommender, mood, pace, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
         {#if hasActiveTasteFilters}
           <button
             type="button"
