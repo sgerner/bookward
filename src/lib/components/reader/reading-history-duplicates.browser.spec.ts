@@ -15,12 +15,15 @@ describe("ReadingHistoryPanel duplicate review and merge in Chromium", () => {
           <script lang="ts">
             import ReadingHistoryPanel from './ReadingHistoryPanel.svelte';
             import type { ReadingGoalsMap } from '#lib/reading-goals.js';
+            import type { MergeReadResponse } from '#lib/reading-history-duplicates.js';
 
             const cacheKey = {};
             const sessionKey = {};
             let readingGoals = $state<ReadingGoalsMap>({
               '2026': { books_target: 10, pages_target: 3000 },
             });
+            const mergedPayloads: MergeReadResponse[] = [];
+            (window as unknown as Record<string, unknown>).__mergedPayloads = mergedPayloads;
           </script>
 
           <main>
@@ -35,6 +38,9 @@ describe("ReadingHistoryPanel duplicate review and merge in Chromium", () => {
               onRefreshToday={() => '2026-06-15'}
               profileHeaders={{}}
               {readingGoals}
+              onDuplicatesMerged={(result) => {
+                mergedPayloads.push(result);
+              }}
               announceActionSuccess={() => {}}
               announceActionError={() => {}}
             />
@@ -475,6 +481,11 @@ describe("ReadingHistoryPanel duplicate review and merge in Chromium", () => {
       groupRemoved: boolean;
       booksLabel: string;
       mergeReq: { keeper_id: number; absorbed_ids: number[] } | null;
+      mergedPayloads: Array<{
+        merged: { id: number; title: string; rating: number | null };
+        absorbed_ids: number[];
+        job_id: string | null;
+      }>;
     }>(`(async () => {
       const radio = document.querySelector('[data-duplicate-candidate="10"] input[type="radio"]');
       radio?.click();
@@ -483,13 +494,15 @@ describe("ReadingHistoryPanel duplicate review and merge in Chromium", () => {
       for (let i = 0; i < 80; i++) {
         const gone = !document.querySelector('[data-duplicate-group="dup-10-11"]');
         const label = document.querySelector('[data-reading-goal-books-label]')?.textContent?.trim() ?? '';
-        if (gone && label.includes('3 / 10 books')) {
+        const payloads = window.__mergedPayloads || [];
+        if (gone && label.includes('3 / 10 books') && payloads.length > 0) {
           const reqs = window.__requests || [];
           const found = reqs.find((r) => r.url === '/api/reading-history/merge' && r.method === 'POST');
           return {
             groupRemoved: gone,
             booksLabel: label,
             mergeReq: found ? found.body : null,
+            mergedPayloads: payloads,
           };
         }
         await new Promise((r) => setTimeout(r, 50));
@@ -500,6 +513,7 @@ describe("ReadingHistoryPanel duplicate review and merge in Chromium", () => {
         groupRemoved: !document.querySelector('[data-duplicate-group="dup-10-11"]'),
         booksLabel: document.querySelector('[data-reading-goal-books-label]')?.textContent?.trim() ?? '',
         mergeReq: found ? found.body : null,
+        mergedPayloads: window.__mergedPayloads || [],
       };
     })()`);
     expect(mergedResult.groupRemoved).toBe(true);
@@ -507,6 +521,16 @@ describe("ReadingHistoryPanel duplicate review and merge in Chromium", () => {
     expect(mergedResult.mergeReq).toMatchObject({
       keeper_id: 10,
       absorbed_ids: [11],
+    });
+    expect(mergedResult.mergedPayloads).toHaveLength(1);
+    expect(mergedResult.mergedPayloads[0]).toMatchObject({
+      merged: {
+        id: 10,
+        title: "The Name of the Wind",
+        rating: 5,
+      },
+      absorbed_ids: [11],
+      job_id: "job-score-1",
     });
   });
 });

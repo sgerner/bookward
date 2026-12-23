@@ -401,6 +401,7 @@
     announceActionError,
     onHistoryItemRated,
     onHistoryItemDateChanged,
+    onDuplicatesMerged = undefined,
     onRequestRemoveRead,
     onFindSimilar,
     onFindSimilarList = undefined,
@@ -456,6 +457,7 @@
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
     onHistoryItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
+    onDuplicatesMerged?: (result: MergeReadResponse) => void;
     onRequestRemoveRead?: (request: {
       item: RemoveReadBookItem;
       surface: "history";
@@ -540,8 +542,10 @@
   });
 
   async function handleDuplicatesMerged(result: MergeReadResponse) {
-    const absorbedSet = new Set(result.absorbed_ids);
     const mergedRow = result.merged;
+    const absorbedSet = new Set(
+      result.absorbed_ids.filter((id) => id !== mergedRow.id),
+    );
     const entry = getOrCreateReadingHistoryCacheEntry(cacheKey);
     const updateList = (items: ReadingHistoryItem[]) =>
       items
@@ -571,6 +575,7 @@
     entry.items = updateList(entry.items);
     readingHistory = updateList(readingHistory);
     notifyCachedReadingHistoryItems(cacheKey);
+    onDuplicatesMerged?.(result);
     if (result.job_id) {
       onScoreJobQueued?.("reading-history-merge", { job_id: result.job_id });
     }

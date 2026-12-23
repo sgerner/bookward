@@ -4,6 +4,7 @@ import {
   appendPagedBooks,
   applyBookStatusDeltas,
   applyCandidateEligibilityToBookSlices,
+  applyMergedReadHistory,
   applyReadHistoryDelta,
   applyReadingHistoryScores,
   applySourceEnabledToBookSlices,
@@ -1719,6 +1720,100 @@ describe("action state deltas across initial, paginated, and filtered slices", (
       "owned",
       "reread",
     ]);
+  });
+
+  it("prunes absorbed reads, updates keeper metadata in place, handles missing keepers, and clamps readCount in applyMergedReadHistory", () => {
+    const initial = [
+      {
+        id: 10,
+        title: "The Name of the Wind",
+        author: "Patrick Rothfuss",
+        rating: 4 as number | null,
+        read_at: "2026-02-10" as string | null,
+        source: "manual",
+        created_at: "2026-02-10T12:00:00Z",
+      },
+      {
+        id: 11,
+        title: "The Name of the Wind: 10th Anniversary Edition",
+        author: "Patrick Rothfuss",
+        rating: 5 as number | null,
+        read_at: "2026-03-15" as string | null,
+        source: "goodreads",
+        created_at: "2026-03-15T12:00:00Z",
+      },
+      {
+        id: 20,
+        title: "Mistborn: The Final Empire",
+        author: "Brandon Sanderson",
+        rating: 5 as number | null,
+        read_at: "2026-04-01" as string | null,
+        source: "manual",
+        created_at: "2026-04-01T12:00:00Z",
+      },
+    ];
+
+    const merged = applyMergedReadHistory({
+      history: initial,
+      readCount: 12,
+      merged: {
+        id: 10,
+        title: "The Name of the Wind (Updated)",
+        author: "Patrick Rothfuss",
+        rating: 5,
+        read_at: "2026-03-15",
+        source: "goodreads",
+        created_at: "2026-02-01T00:00:00Z",
+      },
+      absorbedIds: [11],
+    });
+    expect(merged.readCount).toBe(11);
+    expect(merged.history.map((h) => h.id)).toEqual([10, 20]);
+    expect(merged.history[0]).toEqual({
+      id: 10,
+      title: "The Name of the Wind (Updated)",
+      author: "Patrick Rothfuss",
+      rating: 5,
+      read_at: "2026-03-15",
+      source: "goodreads",
+      created_at: "2026-02-01T00:00:00Z",
+    });
+
+    // Preserves ordering when keeper is not the first entry and deduplicates absorbedIds (ignoring keeper id)
+    const middleKeeper = applyMergedReadHistory({
+      history: initial,
+      readCount: 5,
+      merged: {
+        id: 20,
+        title: "Mistborn",
+        author: "Brandon Sanderson",
+        rating: 4.5,
+        read_at: "2026-04-02",
+        source: "manual",
+        created_at: "2026-04-01T12:00:00Z",
+      },
+      absorbedIds: [20, 11, 11],
+    });
+    expect(middleKeeper.readCount).toBe(4);
+    expect(middleKeeper.history.map((h) => h.id)).toEqual([10, 20]);
+    expect(middleKeeper.history[1].title).toBe("Mistborn");
+    expect(middleKeeper.history[1].rating).toBe(4.5);
+
+    // Handles missing keeper rows without inserting a new entry and clamps readCount at zero
+    const missingKeeper = applyMergedReadHistory({
+      history: initial,
+      readCount: 1,
+      merged: {
+        id: 999,
+        title: "Older Keeper Outside Recent Window",
+        author: "Ursula K. Le Guin",
+        rating: 5,
+        read_at: "2024-01-01",
+      },
+      absorbedIds: [10, 11],
+    });
+    expect(missingKeeper.readCount).toBe(0);
+    expect(missingKeeper.history.map((h) => h.id)).toEqual([20]);
   });
 
   it("polls catalog quality only on settings while audit is active and reloads once on completion", () => {

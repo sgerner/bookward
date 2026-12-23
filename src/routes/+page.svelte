@@ -359,6 +359,7 @@
     buildDiscoverExcludeKey,
     buildDiscoverFilterKey,
     applyCandidateEligibilityToBookSlices,
+    applyMergedReadHistory,
     applyReadHistoryDelta,
     applySourceEnabledToBookSlices,
     buildActiveWorkspaceReloadUrl,
@@ -420,6 +421,7 @@
     ReadingHistoryDeleteTarget,
     RestoredCandidateSummary,
   } from "#lib/reading-history-delete.js";
+  import type { MergeReadResponse } from "#lib/reading-history-duplicates.js";
   import {
     getSharedRatingSession,
     removeCachedReadingHistoryItem,
@@ -10186,6 +10188,25 @@
       });
   }
 
+  function handleDuplicatesMerged(result: MergeReadResponse) {
+    const absorbedIds = new Set(
+      result.absorbed_ids.filter((id) => id !== result.merged.id),
+    );
+    const applied = applyMergedReadHistory({
+      history: workspaceHistory,
+      readCount: workspaceReadCount,
+      merged: result.merged,
+      absorbedIds: [...absorbedIds],
+    });
+    workspaceHistory = applied.history;
+    workspaceReadCount = applied.readCount;
+    const ratingSession = getSharedRatingSession(sessionKey);
+    for (const id of absorbedIds) {
+      ratingSession.notifyItemRemoved(id);
+    }
+    void hydrateReadingChallengesIfNeeded({ force: true });
+  }
+
   function refreshLocalToday(): string {
     const nextToday = formatLocalIsoDate();
     if (todayIsoDate !== nextToday) todayIsoDate = nextToday;
@@ -18556,6 +18577,7 @@
             {announceActionError}
             onHistoryItemRated={handleHistoryItemRated}
             onHistoryItemDateChanged={handleHistoryItemDateChanged}
+            onDuplicatesMerged={handleDuplicatesMerged}
             onRequestRemoveRead={openRemoveRead}
             onFindSimilar={(book) =>
               selectDiscoverSimilar({
