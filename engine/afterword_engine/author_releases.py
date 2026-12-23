@@ -13,6 +13,7 @@ import re
 from typing import Any
 from urllib.parse import urlencode
 
+from .catalog_guards import catalog_language_codes
 from .database import rows
 from .identity import folded_author_matches
 from .isbn import canonical_isbn
@@ -131,8 +132,9 @@ async def collect_author_releases(
     releases = []
     for document in found.values():
         isbns = _english_isbns(document)
-        # Most new records have no language, so an English-group ISBN also counts.
-        if isbns or "eng" in (document.get("language") or []):
+        languages = catalog_language_codes(document.get("language"))
+        # Fall back to English-group ISBNs only when language metadata is absent.
+        if "en" in languages or (not languages and isbns):
             average = max(
                 averages.get(key, 0.0) for key in document.get("author_key") or [""]
             )
