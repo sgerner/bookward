@@ -13771,24 +13771,41 @@ def _finalize_scanned_source_items(
             normalize_key(item["title"], item.get("author", "Unknown author"))
             for item in items
         ]
-        if seen:
+        allow_empty_scan = (
+            source.get("url") == AUTHOR_RELEASES_URL and raw_count == 0
+        )
+        if seen or allow_empty_scan:
             unique_seen = list(dict.fromkeys(seen))
-            placeholders = ",".join("?" for _ in unique_seen)
-            stale_ids = [
-                int(item["id"])
-                for item in con.execute(
-                    f"""SELECT c.id FROM candidates c
-                    WHERE (
-                        EXISTS (
+            if unique_seen:
+                placeholders = ",".join("?" for _ in unique_seen)
+                stale_ids = [
+                    int(item["id"])
+                    for item in con.execute(
+                        f"""SELECT c.id FROM candidates c
+                        WHERE (
+                            EXISTS (
+                                SELECT 1 FROM candidate_sources cs
+                                WHERE cs.candidate_id=c.id AND cs.source_id=?
+                            )
+                            OR c.source_id=?
+                        )
+                        AND c.normalized_key NOT IN ({placeholders})""",
+                        (source["id"], source["id"], *unique_seen),
+                    ).fetchall()
+                ]
+            else:
+                stale_ids = [
+                    int(item["id"])
+                    for item in con.execute(
+                        """SELECT c.id FROM candidates c
+                        WHERE EXISTS (
                             SELECT 1 FROM candidate_sources cs
                             WHERE cs.candidate_id=c.id AND cs.source_id=?
                         )
-                        OR c.source_id=?
-                    )
-                    AND c.normalized_key NOT IN ({placeholders})""",
-                    (source["id"], source["id"], *unique_seen),
-                ).fetchall()
-            ]
+                        OR c.source_id=?""",
+                        (source["id"], source["id"]),
+                    ).fetchall()
+                ]
             if stale_ids:
                 for start in range(0, len(stale_ids), 500):
                     batch = stale_ids[start : start + 500]
