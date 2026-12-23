@@ -8771,6 +8771,7 @@ _LEGACY_PERSONAL_TABLES = (
     "reading_challenges",
     "book_loans",
     "book_quotes",
+    "book_awards",
     "predicted_ratings",
     "read_completions",
     "reads",
