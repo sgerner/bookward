@@ -330,7 +330,7 @@ def _detect_readwise_csv_headers(text: str) -> dict[str, int] | None:
     reader = csv.reader(io.StringIO(text))
     try:
         header = next(reader)
-    except StopIteration:
+    except (StopIteration, csv.Error):
         return None
     if not header:
         return None
@@ -391,7 +391,6 @@ def _map_readwise_location(
 
 def _parse_readwise_csv(text: str, col_map: dict[str, int]) -> ParsedImportFile:
     reader = csv.reader(io.StringIO(text))
-    next(reader, None)  # skip header
 
     highlight_idx = col_map["highlight"]
     title_idx = col_map["book title"]
@@ -409,34 +408,39 @@ def _parse_readwise_csv(text: str, col_map: dict[str, int]) -> ParsedImportFile:
     skipped_invalid = 0
     total_entries = 0
 
-    for row in reader:
-        if not any(cell.strip() for cell in row):
-            continue
-        total_entries += 1
-        title = _cell(row, title_idx).strip()
-        author = _cell(row, author_idx).strip()
-        raw_highlight = normalize_quote_text(_cell(row, highlight_idx))
-        raw_note = _cell(row, note_idx)
-        raw_loc = _cell(row, loc_idx)
-        raw_loc_type = _cell(row, loc_type_idx)
+    try:
+        next(reader, None)  # skip header
 
-        if not title or not raw_highlight:
-            skipped_invalid += 1
-            continue
+        for row in reader:
+            if not any(cell.strip() for cell in row):
+                continue
+            total_entries += 1
+            title = _cell(row, title_idx).strip()
+            author = _cell(row, author_idx).strip()
+            raw_highlight = normalize_quote_text(_cell(row, highlight_idx))
+            raw_note = _cell(row, note_idx)
+            raw_loc = _cell(row, loc_idx)
+            raw_loc_type = _cell(row, loc_type_idx)
 
-        loc_type, loc_val, final_note = _map_readwise_location(
-            raw_loc_type, raw_loc, raw_note
-        )
-        candidates.append(
-            ParsedQuoteCandidate(
-                book_title=title,
-                book_author=author,
-                quote_text=raw_highlight,
-                location_type=loc_type,
-                location_value=loc_val,
-                note=final_note,
+            if not title or not raw_highlight:
+                skipped_invalid += 1
+                continue
+
+            loc_type, loc_val, final_note = _map_readwise_location(
+                raw_loc_type, raw_loc, raw_note
             )
-        )
+            candidates.append(
+                ParsedQuoteCandidate(
+                    book_title=title,
+                    book_author=author,
+                    quote_text=raw_highlight,
+                    location_type=loc_type,
+                    location_value=loc_val,
+                    note=final_note,
+                )
+            )
+    except csv.Error as exc:
+        raise ValueError("CSV is malformed") from exc
 
     return ParsedImportFile(
         source="readwise_csv",
