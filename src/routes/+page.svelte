@@ -95,7 +95,10 @@
     normalizeContributorCredit,
   } from "#lib/reading-history-metadata.js";
   import {
+    isBorrowedOrLentLoan,
+    isLibraryHold,
     normalizeBookLoan,
+    type BookHoldCheckoutInput,
     type BookLoan,
     type BookLoanInput,
   } from "#lib/book-loans.js";
@@ -998,6 +1001,13 @@
     untrack(() =>
       initialUrlState.view === "saved"
         ? Boolean(initialUrlState.onLoanOnly ?? initialUrlState.savedOnLoanOnly)
+        : false,
+    ),
+  );
+  let savedOnHoldOnly = $state(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? Boolean(initialUrlState.onHoldOnly ?? initialUrlState.savedOnHoldOnly)
         : false,
     ),
   );
@@ -2060,6 +2070,7 @@
       ownedOnly?: boolean;
       bookFormat?: BookFormatFilter;
       onLoanOnly?: boolean;
+      onHoldOnly?: boolean;
       moods?: readonly BookMood[];
       pace?: BookPaceFilter;
     },
@@ -2166,6 +2177,12 @@
         : targetView === "saved"
           ? savedOnLoanOnly
           : false;
+    const nextOnHoldOnly =
+      overrides && "onHoldOnly" in overrides && overrides.onHoldOnly !== undefined
+        ? Boolean(overrides.onHoldOnly)
+        : targetView === "saved"
+          ? savedOnHoldOnly
+          : false;
     const nextMoods =
       overrides && "moods" in overrides && overrides.moods !== undefined
         ? normalizeMoods(overrides.moods)
@@ -2203,6 +2220,7 @@
       ownedOnly: targetView === "saved" ? nextOwnedOnly : false,
       bookFormat: targetView === "saved" ? nextBookFormat : "",
       onLoanOnly: targetView === "saved" ? nextOnLoanOnly : false,
+      onHoldOnly: targetView === "saved" ? nextOnHoldOnly : false,
       moods: targetView === "saved" ? nextMoods : [],
       pace: targetView === "saved" ? nextPace : "",
       clearDigestPeriod: !digestMode,
@@ -2385,6 +2403,10 @@
     savedOnLoanOnly = value;
     syncViewFilterUrl("saved", { onLoanOnly: value });
   }
+  function setSavedOnHoldOnly(value: boolean) {
+    savedOnHoldOnly = value;
+    syncViewFilterUrl("saved", { onHoldOnly: value });
+  }
   function setSavedPace(value: BookPaceFilter) {
     const normalized = normalizePaceFilter(value);
     savedPace = normalized;
@@ -2547,6 +2569,7 @@
     ownedOnly = false,
     selectedBookFormat: BookFormatFilter = "",
     onLoanOnly = false,
+    onHoldOnly = false,
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
@@ -2613,7 +2636,10 @@
       (!ownedOnly || book.owned === true) &&
       (!selectedBookFormat ||
         normalizeBookFormat(book.book_format) === selectedBookFormat) &&
-      (!onLoanOnly || Boolean(book.active_loan)) &&
+      ((!onLoanOnly && !onHoldOnly) ||
+        (onLoanOnly && onHoldOnly && Boolean(book.active_loan)) ||
+        (onHoldOnly && !onLoanOnly && isLibraryHold(book.active_loan)) ||
+        (onLoanOnly && !onHoldOnly && isBorrowedOrLentLoan(book.active_loan))) &&
       (!excluded ||
         excluded.size === 0 ||
         !book.genres.some((item) => excluded.has(item.trim().toLowerCase()))) &&
@@ -4283,6 +4309,7 @@
             savedOwnedOnly,
             savedBookFormat,
             savedOnLoanOnly,
+            savedOnHoldOnly,
           ) &&
           matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
           matchesMetadataFilter(
@@ -4716,6 +4743,70 @@
       const message = clientFetchErrorMessage(
         error,
         "Book loan could not be marked returned.",
+      );
+      bookLoanErrors = { ...bookLoanErrors, [book.id]: message };
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookLoanIds);
+        remaining.delete(book.id);
+        pendingBookLoanIds = remaining;
+      }
+    }
+  }
+
+  async function checkoutBookHold(
+    book: PageBook,
+    input?: BookHoldCheckoutInput,
+  ): Promise<boolean> {
+    if (pendingBookLoanIds.has(book.id)) return false;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookLoanIds);
+    nextPending.add(book.id);
+    pendingBookLoanIds = nextPending;
+    if (book.id in bookLoanErrors) {
+      const nextErrors = { ...bookLoanErrors };
+      delete nextErrors[book.id];
+      bookLoanErrors = nextErrors;
+    }
+    try {
+      const hasInput = Boolean(input && Object.keys(input).length > 0);
+      const response = await fetch(
+        `/api/recommendations/${book.id}/loan/checkout`,
+        {
+          method: "POST",
+          headers: {
+            ...(hasInput ? { "content-type": "application/json" } : {}),
+            ...profileHeaders,
+          },
+          ...(hasInput ? { body: JSON.stringify(input) } : {}),
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        active_loan?: BookLoan | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Library hold could not be checked out."),
+        );
+      }
+      bookLoanOverrides = {
+        ...bookLoanOverrides,
+        [book.id]: normalizeBookLoan(payload.active_loan),
+      };
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const message = clientFetchErrorMessage(
+        error,
+        "Library hold could not be checked out.",
       );
       bookLoanErrors = { ...bookLoanErrors, [book.id]: message };
       return false;
@@ -5432,6 +5523,7 @@
         savedOwnedOnly ||
         savedBookFormat !== "" ||
         savedOnLoanOnly ||
+        savedOnHoldOnly ||
         savedMoods.length > 0 ||
         savedPace !== "" ||
         savedLength !== "";
@@ -5448,6 +5540,7 @@
       savedOwnedOnly = false;
       savedBookFormat = "";
       savedOnLoanOnly = false;
+      savedOnHoldOnly = false;
       savedMoods = [];
       savedPace = "";
       savedShelfLocationFilter = "";
@@ -5469,6 +5562,7 @@
           ownedOnly: false,
           bookFormat: "",
           onLoanOnly: false,
+          onHoldOnly: false,
           moods: [],
           pace: "",
         });
@@ -5889,6 +5983,7 @@
       ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
       bookFormat: activeView === "saved" ? savedBookFormat : "",
       onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
+      onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
       moods: activeView === "saved" ? savedMoods : [],
       pace: activeView === "saved" ? savedPace : "",
       preserveDigestPeriod,
@@ -6306,6 +6401,8 @@
         bookFormat: activeView === "saved" ? savedBookFormat : "",
         savedOnLoanOnly,
         onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
+        savedOnHoldOnly,
+        onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
         savedMoods,
         moods: activeView === "saved" ? savedMoods : [],
         savedPace,
@@ -6366,6 +6463,11 @@
         savedOnLoanOnly = Boolean(patch.savedOnLoanOnly);
       } else if (patch.onLoanOnly !== undefined) {
         savedOnLoanOnly = Boolean(patch.onLoanOnly);
+      }
+      if (patch.savedOnHoldOnly !== undefined) {
+        savedOnHoldOnly = Boolean(patch.savedOnHoldOnly);
+      } else if (patch.onHoldOnly !== undefined) {
+        savedOnHoldOnly = Boolean(patch.onHoldOnly);
       }
       if (patch.savedMoods !== undefined) {
         savedMoods = normalizeMoods(patch.savedMoods);
@@ -13437,6 +13539,7 @@
             savedOwnedOnly ||
             savedBookFormat !== "" ||
             savedOnLoanOnly ||
+            savedOnHoldOnly ||
             savedMoods.length > 0 ||
             savedPace !== "" ||
             savedShelfLocationFilter.trim() ||
@@ -14471,6 +14574,19 @@
                   onclick={() => setSavedOnLoanOnly(!savedOnLoanOnly)}
                 >
                   On loan / Due soon
+                </button>
+                <button
+                  type="button"
+                  data-shortlist-on-hold-only
+                  aria-pressed={savedOnHoldOnly}
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                    savedOnHoldOnly
+                      ? "border-primary-500/60 preset-tonal-primary"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => setSavedOnHoldOnly(!savedOnHoldOnly)}
+                >
+                  On hold
                 </button>
                 <input
                   type="search"
@@ -15958,6 +16074,7 @@
                       error={bookLoanErrors[book.id] ?? ""}
                       onSave={(input) => saveBookLoan(book, input)}
                       onReturn={() => returnBookLoan(book)}
+                      onCheckoutHold={(input) => checkoutBookHold(book, input)}
                     />
                     <BookShelfAcquisitionControls
                       itemId={book.id}

@@ -326,6 +326,7 @@ def _matches_recommendation_filter(
     narrator: str | None = None,
     translator: str | None = None,
     on_loan_only: bool = False,
+    on_hold_only: bool = False,
     today: date | None = None,
 ) -> bool:
     clean_search_mode = str(search_mode or "literal").strip().casefold()
@@ -363,6 +364,7 @@ def _matches_recommendation_filter(
         and not narrator_norm
         and not translator_norm
         and not on_loan_only
+        and not on_hold_only
     ):
         return True
     if owned_only and not bool(item.get("owned")):
@@ -380,8 +382,20 @@ def _matches_recommendation_filter(
         ).casefold()
         if translator_norm not in item_translator:
             return False
-    if on_loan_only and not item.get("active_loan"):
-        return False
+    if on_loan_only or on_hold_only:
+        active_loan = item.get("active_loan")
+        if not isinstance(active_loan, Mapping):
+            return False
+        loan_direction = str(active_loan.get("direction") or "").strip().lower()
+        if on_loan_only and on_hold_only:
+            if loan_direction not in ("lent", "borrowed", "hold"):
+                return False
+        elif on_hold_only:
+            if loan_direction != "hold":
+                return False
+        else:
+            if loan_direction not in ("lent", "borrowed"):
+                return False
     if published_after is not None or published_before is not None:
         release_year = _parse_publication_year(
             item.get("release_date"),

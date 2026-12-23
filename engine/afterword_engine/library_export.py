@@ -77,6 +77,10 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Loaned At",
     "Loan Due At",
     "Loan Note",
+    "Hold Status",
+    "Hold Queue Position",
+    "Hold Estimated Wait Days",
+    "Hold Pickup Expires At",
     "Shelf Location",
     "Acquisition Source",
     "Acquired At",
@@ -144,24 +148,48 @@ def _format_number(value: int | float | None) -> str:
 def _format_export_active_loan(loan: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if not loan:
         return None
-    return {
-        "direction": str(loan.get("direction") or ""),
+    direction = str(loan.get("direction") or "")
+    exported: dict[str, Any] = {
+        "direction": direction,
         "counterparty": str(loan.get("counterparty") or ""),
         "loaned_at": str(loan.get("loaned_at") or ""),
         "due_at": _clean_optional_str(loan.get("due_at")),
         "note": str(loan.get("note") or ""),
     }
+    if (
+        direction == "hold"
+        or loan.get("hold_status") is not None
+        or loan.get("queue_position") is not None
+        or loan.get("estimated_wait_days") is not None
+        or loan.get("pickup_expires_at") is not None
+    ):
+        exported["hold_status"] = _clean_optional_str(loan.get("hold_status"))
+        exported["queue_position"] = _normalize_positive_int(loan.get("queue_position"))
+        wait_days = loan.get("estimated_wait_days")
+        exported["estimated_wait_days"] = (
+            int(wait_days)
+            if isinstance(wait_days, int) and not isinstance(wait_days, bool) and wait_days >= 0
+            else None
+        )
+        exported["pickup_expires_at"] = _clean_optional_str(loan.get("pickup_expires_at"))
+    return exported
 
 
-def _csv_loan_cells(loan: Mapping[str, Any] | None) -> tuple[str, str, str, str, str]:
+def _csv_loan_cells(
+    loan: Mapping[str, Any] | None,
+) -> tuple[str, str, str, str, str, str, str, str, str]:
     if not loan:
-        return ("", "", "", "", "")
+        return ("", "", "", "", "", "", "", "", "")
     return (
         neutralize_csv_cell(str(loan.get("direction") or "")),
         neutralize_csv_cell(str(loan.get("counterparty") or "")),
         neutralize_csv_cell(str(loan.get("loaned_at") or "")),
         neutralize_csv_cell(str(loan.get("due_at") or "")),
         neutralize_csv_cell(str(loan.get("note") or "")),
+        neutralize_csv_cell(str(loan.get("hold_status") or "")),
+        _format_number(loan.get("queue_position")),
+        _format_number(loan.get("estimated_wait_days")),
+        neutralize_csv_cell(str(loan.get("pickup_expires_at") or "")),
     )
 
 
@@ -654,7 +682,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 else ("true" if raw_affects_taste else "false"),
                 lists_cell,
                 list_notes_cell,
-                "", "", "", "", "",
+                *_csv_loan_cells(None),
                 neutralize_csv_cell(str(item.get("shelf_location") or "")),
                 neutralize_csv_cell(str(item.get("acquisition_source") or "")),
                 neutralize_csv_cell(str(item.get("acquired_at") or "")),

@@ -157,6 +157,23 @@ const querySchema = z
       },
       z.boolean({ message: "on_loan_only must be a boolean." }).optional(),
     ),
+    on_hold_only: z.preprocess(
+      (value) => {
+        if (value === undefined || value === null || value === "") return undefined;
+        if (typeof value === "boolean") return value;
+        if (typeof value === "string") {
+          const cleaned = value.trim().toLowerCase();
+          if (cleaned === "1" || cleaned === "true" || cleaned === "yes" || cleaned === "on") {
+            return true;
+          }
+          if (cleaned === "0" || cleaned === "false" || cleaned === "no" || cleaned === "off") {
+            return false;
+          }
+        }
+        return value;
+      },
+      z.boolean({ message: "on_hold_only must be a boolean." }).optional(),
+    ),
     sort: z.preprocess(
       (value) =>
         typeof value === "string"
@@ -224,6 +241,7 @@ export const GET: RequestHandler = async ({ url }) => {
         issue.path[0] === "owned_only" ||
         issue.path[0] === "book_format" ||
         issue.path[0] === "on_loan_only" ||
+        issue.path[0] === "on_hold_only" ||
         issue.path[0] === "sort",
     );
     return Response.json(
@@ -293,6 +311,9 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.on_loan_only) {
     params.set("on_loan_only", "true");
+  }
+  if (parsed.data.on_hold_only) {
+    params.set("on_hold_only", "true");
   }
   if (parsed.data.sort && parsed.data.sort !== "score") {
     params.set("sort", parsed.data.sort);

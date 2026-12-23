@@ -98,13 +98,17 @@ from .personal_tags import (
     remove_personal_tag,
 )
 from .book_loans import (
+    checkout_active_hold,
     fetch_active_loans_by_candidate_ids,
     fetch_active_loans_by_read_ids,
     mark_active_loan_returned,
+    normalize_estimated_wait_days,
+    normalize_hold_status,
     normalize_loan_counterparty,
     normalize_loan_date,
     normalize_loan_direction,
     normalize_loan_note,
+    normalize_queue_position,
     today_utc_iso_date,
     upsert_active_loan,
 )
@@ -4842,6 +4846,10 @@ class BookLoanIn(BaseModel):
     loaned_at: str | None = None
     due_at: str | None = None
     note: str | None = ""
+    hold_status: str | None = None
+    queue_position: int | None = None
+    estimated_wait_days: int | None = None
+    pickup_expires_at: str | None = None
 
     @field_validator("direction", mode="before")
     @classmethod
@@ -4884,6 +4892,74 @@ class BookLoanIn(BaseModel):
     @field_validator("note", mode="before")
     @classmethod
     def validate_note(cls, value: Any) -> str:
+        try:
+            return normalize_loan_note(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("hold_status", mode="before")
+    @classmethod
+    def validate_hold_status(cls, value: Any) -> str | None:
+        try:
+            return normalize_hold_status(value, required=False)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("queue_position", mode="before")
+    @classmethod
+    def validate_queue_position(cls, value: Any) -> int | None:
+        try:
+            return normalize_queue_position(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("estimated_wait_days", mode="before")
+    @classmethod
+    def validate_estimated_wait_days(cls, value: Any) -> int | None:
+        try:
+            return normalize_estimated_wait_days(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("pickup_expires_at", mode="before")
+    @classmethod
+    def validate_pickup_expires_at(cls, value: Any) -> str | None:
+        try:
+            return normalize_loan_date(
+                value, field_name="pickup_expires_at", required=False
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+class BookHoldCheckoutIn(BaseModel):
+    loaned_at: str | None = None
+    due_at: str | None = None
+    note: str | None = None
+
+    @field_validator("loaned_at", mode="before")
+    @classmethod
+    def validate_loaned_at(cls, value: Any) -> str | None:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        try:
+            return normalize_loan_date(value, field_name="loaned_at", required=True)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("due_at", mode="before")
+    @classmethod
+    def validate_due_at(cls, value: Any) -> str | None:
+        try:
+            return normalize_loan_date(value, field_name="due_at", required=False)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def validate_note(cls, value: Any) -> str | None:
+        if value is None:
+            return None
         try:
             return normalize_loan_note(value)
         except ValueError as exc:
@@ -7150,6 +7226,7 @@ def _prepare_tracked_recommendations(
     narrator: str | None = None,
     translator: str | None = None,
     on_loan_only: bool = False,
+    on_hold_only: bool = False,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -7223,6 +7300,7 @@ def _prepare_tracked_recommendations(
     clean_narrator = normalize_contributor_credit(narrator)
     clean_translator = normalize_contributor_credit(translator)
     clean_on_loan_only = bool(on_loan_only)
+    clean_on_hold_only = bool(on_hold_only)
     is_filtered = bool(
         (search and search.strip())
         or (genre and genre.strip())
@@ -7240,6 +7318,7 @@ def _prepare_tracked_recommendations(
         or clean_narrator is not None
         or clean_translator is not None
         or clean_on_loan_only
+        or clean_on_hold_only
         or clean_sort != "score"
     )
     base_pool = personalized_pool = None
@@ -7650,6 +7729,7 @@ def _prepare_tracked_recommendations(
             narrator=clean_narrator,
             translator=clean_translator,
             on_loan_only=clean_on_loan_only,
+            on_hold_only=clean_on_hold_only,
             sort=clean_sort,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -7707,6 +7787,7 @@ def _prepare_tracked_recommendations(
         "narrator": clean_narrator,
         "translator": clean_translator,
         "on_loan_only": clean_on_loan_only,
+        "on_hold_only": clean_on_hold_only,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
         "page_summary": page_summary,
@@ -7795,6 +7876,7 @@ def _complete_tracked_recommendations(
     narrator = prepared.get("narrator")
     translator = prepared.get("translator")
     on_loan_only = bool(prepared.get("on_loan_only"))
+    on_hold_only = bool(prepared.get("on_hold_only"))
     is_filtered = prepared["is_filtered"]
     identity_context = prepared.get("identity_context")
     pool_summary = prepared["pool_summary"]
@@ -7902,6 +7984,7 @@ def _complete_tracked_recommendations(
                 or narrator is not None
                 or translator is not None
                 or on_loan_only
+                or on_hold_only
             ):
                 fallback_recommended = [
                     item
@@ -7917,6 +8000,7 @@ def _complete_tracked_recommendations(
                         narrator=narrator,
                         translator=translator,
                         on_loan_only=on_loan_only,
+                        on_hold_only=on_hold_only,
                     )
                 ]
                 fallback_other = [
@@ -7933,6 +8017,7 @@ def _complete_tracked_recommendations(
                         narrator=narrator,
                         translator=translator,
                         on_loan_only=on_loan_only,
+                        on_hold_only=on_hold_only,
                     )
                 ]
             if series_mode or (search and search.strip()):
@@ -8208,6 +8293,7 @@ def _complete_tracked_recommendations(
                     or narrator is not None
                     or translator is not None
                     or on_loan_only
+                    or on_hold_only
                 ):
                     recommended = [
                         item
@@ -8223,6 +8309,7 @@ def _complete_tracked_recommendations(
                             narrator=narrator,
                             translator=translator,
                             on_loan_only=on_loan_only,
+                            on_hold_only=on_hold_only,
                         )
                     ]
                     non_recommended = [
@@ -8239,6 +8326,7 @@ def _complete_tracked_recommendations(
                             narrator=narrator,
                             translator=translator,
                             on_loan_only=on_loan_only,
+                            on_hold_only=on_hold_only,
                         )
                     ]
                 if series_mode or (search and search.strip()):
@@ -8737,6 +8825,7 @@ def tracked_recommendations_page(
     narrator: str | None = None,
     translator: str | None = None,
     on_loan_only: bool = False,
+    on_hold_only: bool = False,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -8778,6 +8867,7 @@ def tracked_recommendations_page(
         narrator=narrator,
         translator=translator,
         on_loan_only=on_loan_only,
+        on_hold_only=on_hold_only,
         sort=sort,
         connection=connection,
         recommended_limit=recommended_limit,
@@ -8824,6 +8914,7 @@ def tracked_recommendations(
     narrator: str | None = None,
     translator: str | None = None,
     on_loan_only: bool = False,
+    on_hold_only: bool = False,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -8868,6 +8959,7 @@ def tracked_recommendations(
             narrator=narrator,
             translator=translator,
             on_loan_only=on_loan_only,
+            on_hold_only=on_hold_only,
             sort=sort,
             connection=connection,
             recommended_limit=recommended_limit,
@@ -8918,6 +9010,7 @@ def tracked_recommendations(
             narrator=narrator,
             translator=translator,
             on_loan_only=on_loan_only,
+            on_hold_only=on_hold_only,
             sort=sort,
             connection=read_con,
             recommended_limit=recommended_limit,
@@ -10409,7 +10502,42 @@ def upsert_reading_history_loan(read_id: int, payload: BookLoanIn):
             loaned_at=payload.loaned_at,
             due_at=payload.due_at,
             note=payload.note or "",
+            hold_status=payload.hold_status,
+            queue_position=payload.queue_position,
+            estimated_wait_days=payload.estimated_wait_days,
+            pickup_expires_at=payload.pickup_expires_at,
         )
+    return {
+        "id": read_id,
+        "active_loan": loan,
+        "job_id": None,
+    }
+
+
+@app.post("/api/reading-history/{read_id}/loan/checkout")
+def checkout_reading_history_hold(
+    read_id: int,
+    payload: BookHoldCheckoutIn | None = Body(default=None),
+):
+    """Convert an active library hold on a read entry into a borrowed loan."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        loan = checkout_active_hold(
+            con,
+            read_id=read_id,
+            loaned_at=payload.loaned_at if payload else None,
+            due_at=payload.due_at if payload else None,
+            note=payload.note if payload else None,
+        )
+        if loan is None:
+            raise HTTPException(404, "No active library hold found for this read entry")
     return {
         "id": read_id,
         "active_loan": loan,
@@ -15012,6 +15140,7 @@ def _recommendation_rows(
     narrator: str | None = None,
     translator: str | None = None,
     on_loan_only: bool = False,
+    on_hold_only: bool = False,
     sort: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
@@ -15208,6 +15337,7 @@ def _recommendation_rows(
     clean_narrator = normalize_contributor_credit(narrator)
     clean_translator = normalize_contributor_credit(translator)
     clean_on_loan_only = bool(on_loan_only)
+    clean_on_hold_only = bool(on_hold_only)
     raw_started_series = (
         getattr(read_identity_index, "started_series", None)
         or StartedSeriesIndex.empty()
@@ -15241,6 +15371,7 @@ def _recommendation_rows(
         or clean_narrator is not None
         or clean_translator is not None
         or clean_on_loan_only
+        or clean_on_hold_only
     )
     if muted_series and not is_decision_archive and not is_shortlist_only:
         mute_candidates = [
@@ -15414,6 +15545,7 @@ def _recommendation_rows(
                 narrator=clean_narrator,
                 translator=clean_translator,
                 on_loan_only=clean_on_loan_only,
+                on_hold_only=clean_on_hold_only,
             )
         ]
     if (
@@ -15637,6 +15769,7 @@ def recommendation_list(
     narrator: str | None = None,
     translator: str | None = None,
     on_loan_only: bool = False,
+    on_hold_only: bool = False,
     sort: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -15688,6 +15821,7 @@ def recommendation_list(
             narrator=narrator,
             translator=translator,
             on_loan_only=on_loan_only,
+            on_hold_only=on_hold_only,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -15719,6 +15853,7 @@ def recommendation_list(
                 narrator=narrator,
                 translator=translator,
                 on_loan_only=on_loan_only,
+                on_hold_only=on_hold_only,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 suppressed_shelf_index=suppressed_shelf_index,
@@ -15763,6 +15898,7 @@ def recommendation_list(
             narrator=narrator,
             translator=translator,
             on_loan_only=on_loan_only,
+            on_hold_only=on_hold_only,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -15844,6 +15980,7 @@ def recommendations(
     narrator: Annotated[str | None, Query(max_length=300)] = None,
     translator: Annotated[str | None, Query(max_length=300)] = None,
     on_loan_only: Annotated[bool, Query()] = False,
+    on_hold_only: Annotated[bool, Query()] = False,
     sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
@@ -15914,6 +16051,7 @@ def recommendations(
         narrator=clean_narrator,
         translator=clean_translator,
         on_loan_only=on_loan_only,
+        on_hold_only=on_hold_only,
         sort=clean_sort,
         include_imported=status in {"saved", "imported", "all"},
         page_summary=page_summary,
@@ -17122,7 +17260,44 @@ def upsert_candidate_loan(candidate_id: int, payload: BookLoanIn):
             loaned_at=payload.loaned_at,
             due_at=payload.due_at,
             note=payload.note or "",
+            hold_status=payload.hold_status,
+            queue_position=payload.queue_position,
+            estimated_wait_days=payload.estimated_wait_days,
+            pickup_expires_at=payload.pickup_expires_at,
         )
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "active_loan": loan,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.post("/api/recommendations/{candidate_id}/loan/checkout")
+def checkout_candidate_hold(
+    candidate_id: int,
+    payload: BookHoldCheckoutIn | None = Body(default=None),
+):
+    """Convert an active library hold on a candidate into a borrowed loan."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        loan = checkout_active_hold(
+            con,
+            candidate_id=candidate_id,
+            loaned_at=payload.loaned_at if payload else None,
+            due_at=payload.due_at if payload else None,
+            note=payload.note if payload else None,
+        )
+        if loan is None:
+            raise HTTPException(404, "No active library hold found for this book")
         status = str(existing["status"] or "")
     return {
         "id": candidate_id,
@@ -23895,6 +24070,7 @@ def api_recommendations(
     narrator: Annotated[str | None, Query(max_length=300)] = None,
     translator: Annotated[str | None, Query(max_length=300)] = None,
     on_loan_only: Annotated[bool, Query()] = False,
+    on_hold_only: Annotated[bool, Query()] = False,
     sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
@@ -23929,6 +24105,7 @@ def api_recommendations(
         narrator=narrator,
         translator=translator,
         on_loan_only=on_loan_only,
+        on_hold_only=on_hold_only,
         sort=sort,
         seed_run_id=seed_run_id,
     )
