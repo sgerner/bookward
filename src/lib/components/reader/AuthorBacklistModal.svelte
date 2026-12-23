@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { enhance, type SubmitFunction } from "$app/forms";
   import {
     BookOpen,
@@ -94,6 +95,84 @@
   let retrySeq = $state(0);
   let modalInstanceOpen = false;
   let modalSessionEpoch = 0;
+  let modalContentEl = $state<HTMLDivElement | null>(null);
+  let closeButton = $state<HTMLButtonElement | null>(null);
+
+  type AuthorActionBucket = "shortlist" | "discover" | "past_decisions";
+
+  function findCandidateBucket(
+    current: AuthorSummaryResponse,
+    candidateId: number,
+  ): { bucket: AuthorActionBucket; index: number } | null {
+    const shortlistIndex = current.shortlist.findIndex(
+      (item) => item.id === candidateId,
+    );
+    if (shortlistIndex !== -1) {
+      return { bucket: "shortlist", index: shortlistIndex };
+    }
+    const discoverIndex = current.discover.findIndex(
+      (item) => item.id === candidateId,
+    );
+    if (discoverIndex !== -1) {
+      return { bucket: "discover", index: discoverIndex };
+    }
+    const pastIndex = current.past_decisions.findIndex(
+      (item) => item.id === candidateId,
+    );
+    if (pastIndex !== -1) {
+      return { bucket: "past_decisions", index: pastIndex };
+    }
+    return null;
+  }
+
+  async function restoreFocusAfterBucketChange(
+    bucket: AuthorActionBucket | null,
+    preferredIndex: number,
+    expectedEpoch: number,
+  ) {
+    await tick();
+    if (
+      !open ||
+      expectedEpoch !== modalSessionEpoch ||
+      typeof document === "undefined"
+    ) {
+      return;
+    }
+    const active = document.activeElement;
+    const dialogEl = modalContentEl?.closest("dialog");
+    const activeIsDisabled =
+      active instanceof HTMLElement && active.matches(":disabled");
+    const focusInsideDialog = Boolean(
+      active &&
+        !activeIsDisabled &&
+        (dialogEl
+          ? dialogEl.contains(active) && active !== dialogEl
+          : modalContentEl?.contains(active)),
+    );
+    if (focusInsideDialog) return;
+
+    if (bucket && summary && modalContentEl) {
+      const remaining = summary[bucket];
+      const nextBook =
+        remaining[preferredIndex] ?? remaining[preferredIndex - 1] ?? null;
+      if (nextBook) {
+        const bucketEl = modalContentEl.querySelector<HTMLElement>(
+          `[data-author-bucket="${bucket}"]`,
+        );
+        const rowEl = bucketEl?.querySelector<HTMLElement>(
+          `[data-author-book-id="${nextBook.id}"]`,
+        );
+        const nextButton = rowEl?.querySelector<HTMLButtonElement>(
+          "button:not(:disabled)",
+        );
+        if (nextButton) {
+          nextButton.focus({ preventScroll: true });
+          return;
+        }
+      }
+    }
+    closeButton?.focus({ preventScroll: true });
+  }
 
   const resolvedName = $derived(
     summary?.display_name?.trim() ||
@@ -307,13 +386,32 @@
     const id = Number(formData.get("id"));
     const status = String(formData.get("status") ?? "");
     const previousSummary = summary;
+    const epoch = modalSessionEpoch;
+    const sourceLocation =
+      summary && Number.isInteger(id) && status
+        ? findCandidateBucket(summary, id)
+        : null;
     if (summary && Number.isInteger(id) && status) {
       summary = moveCandidateInSummary(summary, id, status);
+      if (sourceLocation) {
+        void restoreFocusAfterBucketChange(
+          sourceLocation.bucket,
+          sourceLocation.index,
+          epoch,
+        );
+      }
     }
     return {
       rollback() {
         if (previousSummary) {
           summary = previousSummary;
+          if (sourceLocation) {
+            void restoreFocusAfterBucketChange(
+              sourceLocation.bucket,
+              sourceLocation.index,
+              epoch,
+            );
+          }
         }
         parentChange?.rollback?.();
       },
@@ -390,7 +488,7 @@
   {onClose}
   class="card w-[min(46rem,calc(100vw-1.5rem))] preset-filled-surface-100-900 p-5 shadow-2xl sm:p-6"
 >
-  <div data-author-backlist-modal class="flex flex-col gap-4">
+  <div bind:this={modalContentEl} data-author-backlist-modal class="flex flex-col gap-4">
     <div class="flex items-start justify-between gap-3">
       <div class="min-w-0">
         <p class="text-xs font-semibold uppercase tracking-[0.16em] text-surface-600-400">
@@ -432,6 +530,7 @@
       </div>
       <button
         type="button"
+        bind:this={closeButton}
         data-author-modal-close
         class="btn btn-icon btn-sm focus-ring min-h-10 min-w-10 shrink-0 preset-tonal-surface"
         aria-label="Close author backlist"

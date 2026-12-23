@@ -1900,7 +1900,9 @@
               onclick={() => selectStatusFilter(chip.value)}
             >
               <span>{chip.label}</span>
-              <span class="rounded-full bg-current/15 px-1.5 py-0.5 text-xs leading-none tabular-nums">{chip.count}</span>
+              <span
+                class={`rounded-full px-1.5 py-0.5 text-xs leading-none tabular-nums ${statusFilter === chip.value ? "preset-tonal-primary" : "border border-surface-300-700/60"}`}
+              >{chip.count}</span>
             </button>
           {/each}
         </div>
