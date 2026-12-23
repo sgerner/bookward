@@ -914,3 +914,261 @@ def test_sources_overview_opt_in_recommendation_genres_is_lightweight_and_filter
     assert len(connections) == 2  # One connection per /api/overview request
     assert _table_counts() == before_counts
 
+
+def test_sources_overview_opt_in_recommendation_genres_matches_discover_parity_and_skips_enrichments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_workspace(tmp_path, monkeypatch)
+    headers = authenticated_headers()
+
+    with transaction() as con:
+        enabled_source_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,is_default) "
+                "VALUES('Secondary Active Feed','https://example.org/secondary.xml','rss',1,0)"
+            ).lastrowid
+        )
+        disabled_source_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,is_default) "
+                "VALUES('Primary Paused Feed','https://example.org/paused-primary.xml','rss',0,0)"
+            ).lastrowid
+        )
+
+        # 1. Eligible multi-source candidate: primary source disabled, secondary source enabled.
+        multi_source_id = _seed_candidate(
+            con,
+            title="Multi Source Gem",
+            author="Multi Source Author",
+            score=93.0,
+            source_id=disabled_source_id,
+            status="recommended",
+            genres=["Solarpunk"],
+        )
+        con.execute(
+            "INSERT INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+            (multi_source_id, enabled_source_id, "https://example.org/secondary/multi-source-gem"),
+        )
+
+        # 2. Read overlap -> suppressed.
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            (
+                "Already Read Novel",
+                "Read Overlap Author",
+                5,
+                "2026-01-20",
+                "goodreads_csv",
+            ),
+        )
+        _seed_candidate(
+            con,
+            title="Already Read Novel",
+            author="Read Overlap Author",
+            score=92.0,
+            source_id=enabled_source_id,
+            status="recommended",
+            genres=["Leaked Read Genre"],
+        )
+
+        # 3. Shortlist overlap -> suppressed (matches "Saved Book One" / "Saved Author").
+        _seed_candidate(
+            con,
+            title="Saved Book One: A Novel",
+            author="Saved Author",
+            score=91.5,
+            source_id=enabled_source_id,
+            status="recommended",
+            genres=["Leaked Shortlist Genre"],
+        )
+
+        # 4. Active decision overlap -> suppressed (matches "Rejected Book One" / "Rejected Author One").
+        _seed_candidate(
+            con,
+            title="Rejected Book One: A Novel",
+            author="Rejected Author One",
+            score=90.5,
+            source_id=enabled_source_id,
+            status="recommended",
+            genres=["Leaked Decision Genre"],
+        )
+
+        # 5. Suppressed shelf overlap -> suppressed.
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,title,author) VALUES('currently-reading',?,?)",
+            ("Currently Reading Epic", "Shelf Author"),
+        )
+        _seed_candidate(
+            con,
+            title="Currently Reading Epic",
+            author="Shelf Author",
+            score=90.0,
+            source_id=enabled_source_id,
+            status="recommended",
+            genres=["Leaked Shelf Genre"],
+        )
+
+        # 6. Muted author -> suppressed.
+        _seed_candidate(
+            con,
+            title="Muted Author Work",
+            author="Blocked Writer",
+            score=89.5,
+            source_id=enabled_source_id,
+            status="recommended",
+            genres=["Leaked Muted Author Genre"],
+        )
+
+        # 7. Muted series -> suppressed.
+        _seed_candidate(
+            con,
+            title="The Shadow Tower (Shadow Cycle, #2)",
+            author="Series Writer",
+            score=89.0,
+            source_id=enabled_source_id,
+            status="recommended",
+            genres=["Leaked Muted Series Genre"],
+        )
+
+        # 8. Muted genre -> suppressed.
+        _seed_candidate(
+            con,
+            title="Muted Genre Book",
+            author="Genre Writer",
+            score=88.5,
+            source_id=enabled_source_id,
+            status="recommended",
+            genres=["Banned Cozy", "Leaked Companion Genre"],
+        )
+
+        # 9. Hide-mode content warning -> suppressed.
+        cw_cid = _seed_candidate(
+            con,
+            title="Hidden Warning Book",
+            author="Warning Writer",
+            score=88.0,
+            source_id=enabled_source_id,
+            status="recommended",
+            genres=["Leaked Warning Genre"],
+        )
+        con.execute(
+            "UPDATE candidates SET content_warnings=? WHERE id=?",
+            (json.dumps(["graphic violence"]), cw_cid),
+        )
+
+        upsert_settings(
+            {
+                "llm_rerank_enabled": "0",
+                "muted_authors": json.dumps([{"key": "blocked writer", "name": "Blocked Writer"}]),
+                "muted_series": json.dumps([{"key": "shadow cycle", "name": "Shadow Cycle"}]),
+                "muted_genres": json.dumps([{"key": "banned cozy", "name": "Banned Cozy"}]),
+                "content_warning_terms": json.dumps(
+                    [{"key": "graphic violence", "name": "Graphic Violence"}]
+                ),
+                "content_warning_mode": "hide",
+            },
+            connection=con,
+        )
+
+    llm_calls: list[Any] = []
+    enrichment_calls: list[str] = []
+
+    def fail_llm(*args, **kwargs):
+        llm_calls.append((args, kwargs))
+        raise AssertionError("view=sources overview must never call LLM reranking")
+
+    def track_pub_years(*args, **kwargs):
+        enrichment_calls.append("attach_publication_years")
+        return original_attach_publication_years(*args, **kwargs)
+
+    def track_loans(*args, **kwargs):
+        enrichment_calls.append("fetch_active_loans_by_candidate_ids")
+        return original_fetch_active_loans(*args, **kwargs)
+
+    def track_awards(*args, **kwargs):
+        enrichment_calls.append("fetch_awards_by_candidate_ids")
+        return original_fetch_awards(*args, **kwargs)
+
+    original_attach_publication_years = main_module.attach_publication_years
+    original_fetch_active_loans = main_module.fetch_active_loans_by_candidate_ids
+    original_fetch_awards = main_module.fetch_awards_by_candidate_ids
+
+    monkeypatch.setattr(main_module, "rerank_with_llm_sync", fail_llm)
+    monkeypatch.setattr(llm_reranker, "rerank_with_llm_sync", fail_llm)
+
+    connections = []
+    original_connect = main_module.connect
+    write_transactions = 0
+    original_transaction = engine_database.transaction
+
+    def tracking_connect():
+        con = original_connect()
+        connections.append(con)
+        return con
+
+    def tracking_transaction(*args, **kwargs):
+        nonlocal write_transactions
+        write_transactions += 1
+        return original_transaction(*args, **kwargs)
+
+    monkeypatch.setattr(main_module, "connect", tracking_connect)
+    monkeypatch.setattr(engine_database, "transaction", tracking_transaction)
+    monkeypatch.setattr(main_module, "transaction", tracking_transaction)
+
+    before_counts = _table_counts()
+    with TestClient(app, headers=headers) as client:
+        discover_res = client.get(
+            "/api/overview",
+            params={
+                "view": "discover",
+                "track_impressions": "false",
+            },
+        )
+        assert discover_res.status_code == 200
+        discover_genres = discover_res.json()["recommendation_genres"]
+
+        # Track enrichments, connections, and writes strictly on the view=sources requests.
+        monkeypatch.setattr(main_module, "attach_publication_years", track_pub_years)
+        monkeypatch.setattr(
+            main_module, "fetch_active_loans_by_candidate_ids", track_loans
+        )
+        monkeypatch.setattr(main_module, "fetch_awards_by_candidate_ids", track_awards)
+        connections.clear()
+        write_transactions = 0
+        enrichment_calls.clear()
+
+        opt_in_res = client.get(
+            "/api/overview",
+            params={
+                "view": "sources",
+                "track_impressions": "false",
+                "include_recommendation_genres": "true",
+            },
+        )
+        default_res = client.get(
+            "/api/overview",
+            params={
+                "view": "sources",
+                "track_impressions": "false",
+            },
+        )
+
+    assert opt_in_res.status_code == 200
+    opt_in_genres = opt_in_res.json()["recommendation_genres"]
+    assert opt_in_genres == discover_genres
+    assert opt_in_genres == [
+        "Fantasy",
+        "Science Fiction",
+        "Solarpunk",
+        "Space Opera",
+    ]
+    assert default_res.status_code == 200
+    assert default_res.json()["recommendation_genres"] == []
+
+    assert enrichment_calls == []
+    assert llm_calls == []
+    assert write_transactions == 0
+    assert len(connections) == 2  # One connection per /api/overview request
+    assert _table_counts() == before_counts
+
+

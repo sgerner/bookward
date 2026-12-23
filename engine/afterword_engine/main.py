@@ -6503,19 +6503,21 @@ def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
     return sorted(seen.values(), key=lambda value: (value.casefold(), value))
 
 
-def _overview_recommendation_genres(connection: sqlite3.Connection) -> list[str]:
-    rows = connection.execute(
-        """
-        SELECT c.genres
-        FROM candidates c
-        JOIN candidate_quality q ON q.candidate_id = c.id
-        JOIN sources s ON s.id = c.source_id
-        WHERE c.status = 'recommended'
-          AND q.quality_status = 'accepted'
-          AND s.enabled = 1
-        """
-    ).fetchall()
-    return _distinct_genres([{"genres": row["genres"]} for row in rows])
+def _overview_recommendation_genres(
+    connection: sqlite3.Connection,
+    *,
+    private: dict[str, str] | None = None,
+) -> list[str]:
+    eligible_rows = _eligible_recommendation_rows(
+        connection=connection,
+        statuses=("recommended",),
+        include_imported=False,
+        include_content_warnings=True,
+        private=private,
+        include_enrichments=False,
+        include_feedback_order=False,
+    )
+    return _distinct_genres(eligible_rows)
 
 
 MAX_EXCLUDE_GENRES = 20
@@ -9939,7 +9941,8 @@ def overview_payload(
             counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
             if view == "sources" and include_recommendation_genres:
                 pool_summary["recommendation_genres"] = _overview_recommendation_genres(
-                    connection
+                    connection,
+                    private=private,
                 )
         if not slice_only:
             sources_list = [
@@ -15802,45 +15805,15 @@ def _resolve_candidate_saved_at_in_connection(con, candidate_id: int) -> str | N
     return _normalize_saved_at_iso(resolved["saved_at"])
 
 
-def _recommendation_rows(
+def _eligible_recommendation_rows(
     connection=None,
     *,
     statuses: tuple[str, ...] | None = None,
-    limit: int | None = 100,
-    offset: int = 0,
-    search: str | None = None,
-    search_mode: str = "literal",
-    semantic_query_vector: Any | None = None,
-    semantic_target_fence: EmbeddingTargetFence | None = None,
-    genre: str | None = None,
-    exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
-    length: str | None = None,
-    series_mode: str | None = None,
-    author_familiarity: str | None = None,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
-    similar_to_list: int | None = None,
-    published_after: int | None = None,
-    published_before: int | None = None,
-    release_status: str | None = None,
-    owned_only: bool = False,
-    book_format: str | None = None,
-    narrator: str | None = None,
-    translator: str | None = None,
-    translated_only: bool = False,
-    original_language: str | None = None,
-    country: str | None = None,
-    on_loan_only: bool = False,
-    on_hold_only: bool = False,
-    award: str | None = None,
-    honor_level: str | None = None,
-    sort: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
     suppressed_shelf_index: WorkIdentityIndex | None = None,
     include_imported: bool = False,
-    page_summary: dict[str, Any] | None = None,
     candidate_match_keys: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
@@ -15849,12 +15822,10 @@ def _recommendation_rows(
     retain_digest_duplicates: bool = False,
     include_content_warnings: bool = True,
     private: dict[str, str] | None = None,
-):
-    _validate_similarity_anchor_params(
-        similar_to_read=similar_to_read,
-        similar_to_candidate=similar_to_candidate,
-        similar_to_list=similar_to_list,
-    )
+    include_enrichments: bool = True,
+    include_feedback_order: bool = True,
+    eligibility_context: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     if candidate_ids is not None:
         clean_candidate_ids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
         if not clean_candidate_ids:
@@ -15930,6 +15901,8 @@ def _recommendation_rows(
     projection = _candidate_quality_identity_projection(connection)
     saved_at_projection = (
         f"{_saved_at_projection_sql('c', include_librarr_imports=_has_librarr_imports_table(connection))} saved_at"
+        if include_enrichments
+        else "NULL saved_at"
     )
     select_fields = (
         f"c.*,s.name source_name,s.url _source_feed_url,COALESCE(s.enabled, 0) source_enabled,"
@@ -15943,6 +15916,16 @@ def _recommendation_rows(
             source_id=source_id,
         )
     else:
+        order_by_clause = (
+            " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, "
+            "c.score DESC, "
+            "COALESCE((SELECT f.id FROM feedback f WHERE f.candidate_id=c.id ORDER BY f.id DESC LIMIT 1), 0) DESC, "
+            "c.id DESC"
+            if include_feedback_order
+            else " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, "
+            "c.score DESC, "
+            "c.id DESC"
+        )
         query = (
             f"SELECT {select_fields} "
             "FROM candidates c "
@@ -15950,10 +15933,7 @@ def _recommendation_rows(
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE "
             + " AND ".join(clauses)
-            + " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, "
-            "c.score DESC, "
-            "COALESCE((SELECT f.id FROM feedback f WHERE f.candidate_id=c.id ORDER BY f.id DESC LIMIT 1), 0) DESC, "
-            "c.id DESC"
+            + order_by_clause
         )
     result = (
         [dict(item) for item in connection.execute(query, params).fetchall()]
@@ -15995,17 +15975,17 @@ def _recommendation_rows(
     muted_keys = (
         frozenset()
         if is_decision_archive or is_shortlist_only
-        else muted_author_keys(connection=connection)
+        else muted_author_keys(connection=connection, private=private)
     )
     muted_series = (
         ()
         if is_decision_archive or is_shortlist_only
-        else muted_series_list(connection=connection)
+        else muted_series_list(connection=connection, private=private)
     )
     muted_genres = (
         frozenset()
         if is_decision_archive or is_shortlist_only
-        else muted_genre_keys(connection=connection)
+        else muted_genre_keys(connection=connection, private=private)
     )
     cw_terms = (
         ()
@@ -16015,28 +15995,8 @@ def _recommendation_rows(
     cw_mode = (
         "flag"
         if is_decision_archive or is_shortlist_only
-        else content_warning_mode(connection=connection)
+        else content_warning_mode(connection=connection, private=private)
     )
-    clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
-    clean_published_after, clean_published_before = _validate_publication_year_bounds(
-        published_after, published_before
-    )
-    clean_release_status = _validate_release_status_query(release_status)
-    clean_sort = _validate_sort_query(sort)
-    clean_length = _validate_length_query(length)
-    clean_series_mode = _normalize_series_mode(series_mode)
-    clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
-    clean_owned_only = bool(owned_only)
-    clean_book_format = _validate_book_format_query(book_format)
-    clean_narrator = normalize_contributor_credit(narrator)
-    clean_translator = normalize_contributor_credit(translator)
-    clean_translated_only = bool(translated_only)
-    clean_original_language = normalize_original_language(original_language)
-    clean_country = normalize_country(country)
-    clean_on_loan_only = bool(on_loan_only)
-    clean_on_hold_only = bool(on_hold_only)
-    clean_award = _validate_award_query(award)
-    clean_honor_level = _validate_honor_level_query(honor_level)
     raw_started_series = (
         getattr(read_identity_index, "started_series", None)
         or StartedSeriesIndex.empty()
@@ -16046,37 +16006,11 @@ def _recommendation_rows(
         if muted_series
         else raw_started_series
     )
-    read_author_keys = (
-        getattr(read_identity_index, "read_author_keys", None) or frozenset()
-    )
-    followed_keys = (
-        followed_author_keys(connection=connection)
-        if clean_author_familiarity == "followed_authors"
-        else None
-    )
-    has_filters = bool(
-        (search and search.strip())
-        or (genre and genre.strip())
-        or clean_exclude_genres
-        or source_id is not None
-        or clean_published_after is not None
-        or clean_published_before is not None
-        or clean_release_status is not None
-        or clean_length is not None
-        or clean_series_mode is not None
-        or clean_author_familiarity is not None
-        or clean_owned_only
-        or clean_book_format is not None
-        or clean_narrator is not None
-        or clean_translator is not None
-        or clean_translated_only
-        or clean_original_language is not None
-        or clean_country is not None
-        or clean_on_loan_only
-        or clean_on_hold_only
-        or clean_award is not None
-        or clean_honor_level is not None
-    )
+    if eligibility_context is not None:
+        eligibility_context["read_identity_index"] = read_identity_index
+        eligibility_context["started_series"] = started_series
+        eligibility_context["is_decision_archive"] = is_decision_archive
+        eligibility_context["is_shortlist_only"] = is_shortlist_only
     if muted_series and not is_decision_archive and not is_shortlist_only:
         mute_candidates = [
             item
@@ -16175,39 +16109,182 @@ def _recommendation_rows(
         if candidate_match_keys is not None and item.get("id") is not None:
             candidate_match_keys[int(item["id"])] = (exact_keys, prefix_keys)
         visible.append(item)
-    for item in visible:
-        item["known_author"] = (
-            read_identity_index.has_read_author(item)
-            if read_identity_index is not None
-            else False
-        )
-    if visible:
-        visible_ids = [
-            int(item["id"]) for item in visible if item.get("id") is not None
-        ]
-        if connection is not None:
-            attach_publication_years(connection, [], visible)
-            active_loans_by_cid = fetch_active_loans_by_candidate_ids(
-                connection, visible_ids
+    if include_enrichments:
+        for item in visible:
+            item["known_author"] = (
+                read_identity_index.has_read_author(item)
+                if read_identity_index is not None
+                else False
             )
-            awards_by_cid = fetch_awards_by_candidate_ids(
-                connection, visible_ids
-            )
-        else:
-            with connect() as pub_con:
-                attach_publication_years(pub_con, [], visible)
+        if visible:
+            visible_ids = [
+                int(item["id"]) for item in visible if item.get("id") is not None
+            ]
+            if connection is not None:
+                attach_publication_years(connection, [], visible)
                 active_loans_by_cid = fetch_active_loans_by_candidate_ids(
-                    pub_con, visible_ids
+                    connection, visible_ids
                 )
                 awards_by_cid = fetch_awards_by_candidate_ids(
-                    pub_con, visible_ids
+                    connection, visible_ids
                 )
-        for item in visible:
-            cid = int(item["id"]) if item.get("id") is not None else None
-            item["active_loan"] = (
-                active_loans_by_cid.get(cid) if cid is not None else None
-            )
-            item["awards"] = awards_by_cid.get(cid, []) if cid is not None else []
+            else:
+                with connect() as pub_con:
+                    attach_publication_years(pub_con, [], visible)
+                    active_loans_by_cid = fetch_active_loans_by_candidate_ids(
+                        pub_con, visible_ids
+                    )
+                    awards_by_cid = fetch_awards_by_candidate_ids(
+                        pub_con, visible_ids
+                    )
+            for item in visible:
+                cid = int(item["id"]) if item.get("id") is not None else None
+                item["active_loan"] = (
+                    active_loans_by_cid.get(cid) if cid is not None else None
+                )
+                item["awards"] = awards_by_cid.get(cid, []) if cid is not None else []
+    return visible
+
+
+def _recommendation_rows(
+    connection=None,
+    *,
+    statuses: tuple[str, ...] | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+    search: str | None = None,
+    search_mode: str = "literal",
+    semantic_query_vector: Any | None = None,
+    semantic_target_fence: EmbeddingTargetFence | None = None,
+    genre: str | None = None,
+    exclude_genres: Sequence[str] | None = None,
+    source_id: int | None = None,
+    length: str | None = None,
+    series_mode: str | None = None,
+    author_familiarity: str | None = None,
+    similar_to_read: int | None = None,
+    similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
+    published_after: int | None = None,
+    published_before: int | None = None,
+    release_status: str | None = None,
+    owned_only: bool = False,
+    book_format: str | None = None,
+    narrator: str | None = None,
+    translator: str | None = None,
+    translated_only: bool = False,
+    original_language: str | None = None,
+    country: str | None = None,
+    on_loan_only: bool = False,
+    on_hold_only: bool = False,
+    award: str | None = None,
+    honor_level: str | None = None,
+    sort: str | None = None,
+    identity_context=None,
+    decision_index: WorkIdentityIndex | None = None,
+    suppressed_shelf_index: WorkIdentityIndex | None = None,
+    include_imported: bool = False,
+    page_summary: dict[str, Any] | None = None,
+    candidate_match_keys: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ]
+    | None = None,
+    candidate_ids: Sequence[int] | None = None,
+    retain_digest_duplicates: bool = False,
+    include_content_warnings: bool = True,
+    private: dict[str, str] | None = None,
+):
+    _validate_similarity_anchor_params(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+    )
+    if candidate_ids is not None:
+        clean_candidate_ids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
+        if not clean_candidate_ids:
+            return []
+    else:
+        clean_candidate_ids = None
+
+    if statuses is not None:
+        statuses = tuple(status_name for status_name in statuses if status_name != "hidden")
+        if not statuses:
+            return []
+
+    eligibility_context: dict[str, Any] = {}
+    visible = _eligible_recommendation_rows(
+        connection=connection,
+        statuses=statuses,
+        source_id=source_id,
+        identity_context=identity_context,
+        decision_index=decision_index,
+        suppressed_shelf_index=suppressed_shelf_index,
+        include_imported=include_imported,
+        candidate_match_keys=candidate_match_keys,
+        candidate_ids=clean_candidate_ids,
+        retain_digest_duplicates=retain_digest_duplicates,
+        include_content_warnings=include_content_warnings,
+        private=private,
+        include_enrichments=True,
+        include_feedback_order=True,
+        eligibility_context=eligibility_context,
+    )
+    read_identity_index = eligibility_context["read_identity_index"]
+    started_series = eligibility_context["started_series"]
+    is_decision_archive = bool(eligibility_context["is_decision_archive"])
+    is_shortlist_only = bool(eligibility_context["is_shortlist_only"])
+
+    clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
+    clean_published_after, clean_published_before = _validate_publication_year_bounds(
+        published_after, published_before
+    )
+    clean_release_status = _validate_release_status_query(release_status)
+    clean_sort = _validate_sort_query(sort)
+    clean_length = _validate_length_query(length)
+    clean_series_mode = _normalize_series_mode(series_mode)
+    clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
+    clean_owned_only = bool(owned_only)
+    clean_book_format = _validate_book_format_query(book_format)
+    clean_narrator = normalize_contributor_credit(narrator)
+    clean_translator = normalize_contributor_credit(translator)
+    clean_translated_only = bool(translated_only)
+    clean_original_language = normalize_original_language(original_language)
+    clean_country = normalize_country(country)
+    clean_on_loan_only = bool(on_loan_only)
+    clean_on_hold_only = bool(on_hold_only)
+    clean_award = _validate_award_query(award)
+    clean_honor_level = _validate_honor_level_query(honor_level)
+    read_author_keys = (
+        getattr(read_identity_index, "read_author_keys", None) or frozenset()
+    )
+    followed_keys = (
+        followed_author_keys(connection=connection)
+        if clean_author_familiarity == "followed_authors"
+        else None
+    )
+    has_filters = bool(
+        (search and search.strip())
+        or (genre and genre.strip())
+        or clean_exclude_genres
+        or source_id is not None
+        or clean_published_after is not None
+        or clean_published_before is not None
+        or clean_release_status is not None
+        or clean_length is not None
+        or clean_series_mode is not None
+        or clean_author_familiarity is not None
+        or clean_owned_only
+        or clean_book_format is not None
+        or clean_narrator is not None
+        or clean_translator is not None
+        or clean_translated_only
+        or clean_original_language is not None
+        or clean_country is not None
+        or clean_on_loan_only
+        or clean_on_hold_only
+        or clean_award is not None
+        or clean_honor_level is not None
+    )
     if has_filters:
         if clean_series_mode is not None or (search and search.strip()):
             unhydrated_visible = [
