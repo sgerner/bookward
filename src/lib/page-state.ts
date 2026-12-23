@@ -4,6 +4,7 @@ import {
   payloadErrorMessage,
 } from "./client-errors.js";
 import {
+  compareRecentReadsOrder,
   parseCalendarDateParts,
   parsePartialCalendarDate,
 } from "./reading-history-dates.js";
@@ -4544,6 +4545,73 @@ export function applyReadHistoryDelta<
   return {
     history: nextHistory,
     readCount: nextReadCount,
+  };
+}
+
+export type MergedReadHistoryEntry = {
+  id: number;
+  title: string;
+  author: string;
+  rating: number | null;
+  read_at: string | null;
+  source?: string;
+  created_at?: string;
+};
+
+export function applyMergedReadHistory<THistory extends MergedReadHistoryEntry>(params: {
+  history: readonly THistory[];
+  readCount: number;
+  merged: THistory;
+  absorbedIds: readonly number[];
+  maxRecent?: number;
+}): { history: THistory[]; readCount: number } {
+  const absorbedSet = new Set<number>();
+  for (const id of params.absorbedIds) {
+    if (id !== params.merged.id) {
+      absorbedSet.add(id);
+    }
+  }
+
+  let keeperFound = false;
+  let absorbedFound = false;
+  const nextHistory: THistory[] = [];
+  for (const item of params.history) {
+    if (absorbedSet.has(item.id)) {
+      absorbedFound = true;
+      continue;
+    }
+    if (item.id === params.merged.id) {
+      keeperFound = true;
+      nextHistory.push({
+        ...item,
+        title: params.merged.title,
+        author: params.merged.author,
+        rating: params.merged.rating,
+        read_at: params.merged.read_at,
+        ...(params.merged.source !== undefined
+          ? { source: params.merged.source }
+          : {}),
+        ...(params.merged.created_at !== undefined
+          ? { created_at: params.merged.created_at }
+          : {}),
+      });
+    } else {
+      nextHistory.push(item);
+    }
+  }
+
+  if (!keeperFound && absorbedFound) {
+    nextHistory.push(params.merged);
+  }
+
+  return {
+    history:
+      keeperFound || absorbedFound
+        ? nextHistory
+            .sort(compareRecentReadsOrder)
+            .slice(0, params.maxRecent ?? 12)
+        : nextHistory,
+    readCount: Math.max(0, params.readCount - absorbedSet.size),
   };
 }
 

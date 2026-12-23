@@ -478,6 +478,7 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 			expect(contrastRatio(secondaryContrast500, secondary500)).toBeGreaterThanOrEqual(4.5);
 			expect(contrastRatio(primaryContrast500, primary500)).toBeGreaterThanOrEqual(4.5);
 			expect(contrastRatio(primaryTonalFg, primaryTonalBg)).toBeGreaterThanOrEqual(4.5);
+			expect(contrastRatio(primaryTonalBg, primary500)).toBeGreaterThanOrEqual(3);
 			expect(contrastRatio(secondaryTonalFg, secondaryTonalBg)).toBeGreaterThanOrEqual(4.5);
 			expect(contrastRatio(surfaceTonalFg, surfaceBg)).toBeGreaterThanOrEqual(4.5);
 			expect(contrastRatio(surfaceMutedFg, surfaceBg)).toBeGreaterThanOrEqual(4.5);
@@ -518,4 +519,18 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 			}
 		},
 	);
+
+	it('forbids translucent bg-current/ overlays on SourcesView status filter chips', () => {
+		const sourcesViewPath = resolve(
+			process.cwd(),
+			'src/lib/components/reader/SourcesView.svelte',
+		);
+		const source = readFileSync(sourcesViewPath, 'utf8');
+		const statusGroupMatch = source.match(
+			/aria-label="Filter sources by status"[\s\S]*?<\/div>/,
+		);
+		expect(statusGroupMatch).not.toBeNull();
+		expect(statusGroupMatch?.[0]).not.toMatch(/\bbg-current\//);
+		expect(statusGroupMatch?.[0]).toContain('preset-tonal-primary');
+	});
 });

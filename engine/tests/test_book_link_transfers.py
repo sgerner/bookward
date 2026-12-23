@@ -1893,4 +1893,3 @@ def test_transfer_book_links_discover_scope_skips_prompts_and_validates_scope(
         ).fetchone()
         assert award_row["candidate_id"] == cand_id
         assert award_row["read_id"] is None
-

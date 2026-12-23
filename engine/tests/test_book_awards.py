@@ -35,7 +35,11 @@ from afterword_engine.database import (
     transaction,
 )
 from afterword_engine.digest import digest_preview
-from afterword_engine.ingestion import import_csv
+from afterword_engine.ingestion import (
+    _upsert_goodreads_shelf_items,
+    import_csv,
+    preview_csv,
+)
 from afterword_engine.library_export import (
     LIBRARY_CSV_HEADERS,
     export_library_csv,
@@ -573,3 +577,204 @@ def test_csv_awards_round_trip_exactly(database):
     import_csv(exported.encode() if isinstance(exported, str) else exported)
 
     assert [item[1:] for item in _award_rows()] == awards
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Awards and Honors",
+        "awards_and_honors",
+        "Award",
+        "Honors",
+    ],
+)
+def test_non_librarything_csv_parses_all_award_header_aliases_in_preview_and_import(
+    database, header: str
+):
+    csv_content = (
+        f"Title,Author,Rating,Date Read,{header}\n"
+        'Piranesi,Susanna Clarke,5,2024-05-01,"Women\'s Prize for Fiction (2021, Winner, Fiction)"\n'
+    ).encode("utf-8")
+
+    preview = preview_csv(csv_content)
+    assert preview["ready_to_import"] == 1
+    assert preview["items"][0]["awards"] == [
+        {
+            "award_name": "Women's Prize for Fiction",
+            "award_year": 2021,
+            "honor_level": "winner",
+            "category": "Fiction",
+        }
+    ]
+
+    summary = import_csv(csv_content)
+    assert summary["imported"] == 1
+    assert summary["source"] != "librarything_tsv"
+
+    read_row = row("SELECT id FROM reads WHERE title='Piranesi'")
+    assert read_row is not None
+    imported_awards = rows(
+        "SELECT award_name, award_year, honor_level, category FROM book_awards WHERE read_id=?",
+        (int(read_row["id"]),),
+    )
+    assert [dict(item) for item in imported_awards] == [
+        {
+            "award_name": "Women's Prize for Fiction",
+            "award_year": 2021,
+            "honor_level": "winner",
+            "category": "Fiction",
+        }
+    ]
+
+
+def test_shortlist_csv_round_trip_restores_candidate_awards_without_duplicates(database):
+    _source_id, candidate_id = _seed_source_and_candidate(
+        "Orbital", "Samantha Harvey", status="saved"
+    )
+    _add_award(
+        candidate_id=candidate_id,
+        award_name="Booker Prize",
+        award_year=2024,
+        category="Fiction",
+    )
+    exported = export_library_csv()
+
+    with transaction() as con:
+        con.execute("DELETE FROM book_awards WHERE candidate_id=?", (candidate_id,))
+
+    payload = exported.encode("utf-8") if isinstance(exported, str) else exported
+    import_csv(payload)
+    # Re-importing the same CSV must remain idempotent.
+    import_csv(payload)
+
+    restored = rows(
+        "SELECT award_name, award_year, honor_level, category FROM book_awards WHERE candidate_id=?",
+        (candidate_id,),
+    )
+    assert [dict(item) for item in restored] == [
+        {
+            "award_name": "Booker Prize",
+            "award_year": 2024,
+            "honor_level": "winner",
+            "category": "Fiction",
+        }
+    ]
+
+
+def test_shelf_awards_propagate_to_matching_candidates_across_shelves_and_sources(
+    database,
+):
+    _source_id, to_read_cand = _seed_source_and_candidate(
+        "Prophet Song", "Paul Lynch", status="recommended"
+    )
+    _source_id, reading_cand = _seed_source_and_candidate(
+        "James", "Percival Everett", status="saved"
+    )
+
+    custom_csv = (
+        "Title,Author,Exclusive Shelf,Awards and Honors\n"
+        'Prophet Song,Paul Lynch,to-read,"Booker Prize (2023, Winner, Fiction)"\n'
+        'James,Percival Everett,currently-reading,"Pulitzer Prize (2025, Winner, Fiction)"\n'
+        'Unmatched Book,Some Author,to-read,"Hugo Award (2024, Finalist, Best Novel)"\n'
+    ).encode("utf-8")
+    import_csv(custom_csv)
+    import_csv(custom_csv)
+
+    to_read_awards = rows(
+        "SELECT award_name, award_year, honor_level, category FROM book_awards WHERE candidate_id=?",
+        (to_read_cand,),
+    )
+    assert [dict(item) for item in to_read_awards] == [
+        {
+            "award_name": "Booker Prize",
+            "award_year": 2023,
+            "honor_level": "winner",
+            "category": "Fiction",
+        }
+    ]
+
+    reading_awards = rows(
+        "SELECT award_name, award_year, honor_level, category FROM book_awards WHERE candidate_id=?",
+        (reading_cand,),
+    )
+    assert [dict(item) for item in reading_awards] == [
+        {
+            "award_name": "Pulitzer Prize",
+            "award_year": 2025,
+            "honor_level": "winner",
+            "category": "Fiction",
+        }
+    ]
+
+    # Unmatched shelf row is still stored in goodreads_shelf_items without error.
+    unmatched = row(
+        "SELECT shelf, title FROM goodreads_shelf_items WHERE title='Unmatched Book'"
+    )
+    assert unmatched is not None
+    assert unmatched["shelf"] == "to-read"
+
+    # LibraryThing TSV unread shelf row also propagates awards.
+    _source_id, lt_cand = _seed_source_and_candidate(
+        "A Memory Called Empire", "Arkady Martine", status="recommended"
+    )
+    lt_tsv = (
+        "Book Id\tTitle\tPrimary Author\tCollections\tAwards and honors\n"
+        "202\tA Memory Called Empire\tArkady Martine\tTo Read\tHugo Award (2020, Winner, Best Novel)\n"
+    ).encode("utf-8")
+    import_csv(lt_tsv)
+    lt_awards = rows(
+        "SELECT award_name, award_year, honor_level, category FROM book_awards WHERE candidate_id=?",
+        (lt_cand,),
+    )
+    assert [dict(item) for item in lt_awards] == [
+        {
+            "award_name": "Hugo Award",
+            "award_year": 2020,
+            "honor_level": "winner",
+            "category": "Best Novel",
+        }
+    ]
+
+
+def test_shelf_award_propagation_skips_cleanly_when_book_awards_table_absent(database):
+    _source_id, _candidate_id = _seed_source_and_candidate(
+        "Legacy Candidate", "Legacy Author", status="recommended"
+    )
+    with transaction() as con:
+        con.execute("DROP TABLE book_awards")
+        _upsert_goodreads_shelf_items(
+            con,
+            [
+                (
+                    "to-read",
+                    "Legacy Candidate",
+                    "Legacy Author",
+                    "",
+                    None,
+                    None,
+                    None,
+                    0,
+                    None,
+                    None,
+                    None,
+                    [],
+                    None,
+                    None,
+                    None,
+                    [
+                        {
+                            "award_name": "Booker Prize",
+                            "award_year": 2024,
+                            "honor_level": "winner",
+                            "category": "Fiction",
+                        }
+                    ],
+                )
+            ],
+            source="goodreads_csv",
+        )
+        shelf_row = con.execute(
+            "SELECT shelf, title FROM goodreads_shelf_items WHERE title='Legacy Candidate'"
+        ).fetchone()
+        assert shelf_row is not None
+        assert shelf_row["shelf"] == "to-read"

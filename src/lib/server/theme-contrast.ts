@@ -424,12 +424,18 @@ function calibrateFilledPairForMode(
 	surfaceBg: OklchColor,
 	mode: 'light' | 'dark',
 	requireSwitchBoundary: boolean,
+	requireTonalBoundary = false,
 ): { c500: OklchColor; contrast500: OklchColor } {
 	let c500 = parseCssColor(formatOklch(orig500));
-	if (requireSwitchBoundary && contrastRatio(c500, surfaceBg) < SWITCH_TARGET_RATIO) {
+	const tonalBg = mode === 'light' ? role50 : role950;
+	const boundaryBackgrounds = requireTonalBoundary ? [surfaceBg, tonalBg] : [surfaceBg];
+	if (
+		requireSwitchBoundary &&
+		boundaryBackgrounds.some((bg) => contrastRatio(c500, bg) < SWITCH_TARGET_RATIO)
+	) {
 		c500 = calibrateLightnessForContrast(
 			c500,
-			[surfaceBg],
+			boundaryBackgrounds,
 			SWITCH_TARGET_RATIO,
 			mode === 'light' ? 'darker' : 'lighter',
 		);
@@ -712,6 +718,7 @@ export function calibrateThemeTokens(
 		const orig500 = role === 'surface' ? calibratedSurface['500'] : colorOf(`--color-${role}-500`);
 		const origContrast500 = colorOf(`--color-${role}-contrast-500`);
 		const needsSwitchContrast = switchRoles.has(role);
+		const needsTonalBoundary = role === 'primary';
 
 		roleFilled[role] = {
 			light: calibrateFilledPairForMode(
@@ -722,6 +729,7 @@ export function calibrateThemeTokens(
 				surface50,
 				'light',
 				needsSwitchContrast,
+				needsTonalBoundary,
 			),
 			dark: calibrateFilledPairForMode(
 				orig500,
@@ -731,6 +739,7 @@ export function calibrateThemeTokens(
 				surface950,
 				'dark',
 				needsSwitchContrast,
+				needsTonalBoundary,
 			),
 		};
 	}

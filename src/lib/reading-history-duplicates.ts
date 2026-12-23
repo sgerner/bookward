@@ -13,6 +13,7 @@ export type DuplicateReadCounts = {
   custom_lists: number;
   loans: number;
   active_loans: number;
+  active_holds?: number;
   challenge_prompts: number;
   recommendation_outcomes: number;
 };

@@ -7,13 +7,15 @@ namesakes, and one batched search finds their recent and upcoming books.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 import re
 from typing import Any
 from urllib.parse import urlencode
 
+from .catalog_guards import catalog_language_codes
 from .database import rows
+from .identity import folded_author_matches
 from .isbn import canonical_isbn
 
 AUTHOR_RELEASES_URL = "https://openlibrary.org/authors?new=from-your-reading"
@@ -28,10 +30,6 @@ MAX_PAGES = 5
 _FIELDS = (
     "key,title,author_key,author_name,first_publish_year,language,cover_i,isbn,subject"
 )
-
-
-def _name_key(name: object) -> str:
-    return "".join(character for character in str(name).casefold() if character.isalnum())
 
 
 def _english_isbns(document: dict[str, Any]) -> list[str]:
@@ -61,23 +59,28 @@ def has_rated_reads() -> bool:
     return bool(rows(f"SELECT 1 FROM reads r WHERE {_RATED_READS} LIMIT 1"))
 
 
-def load_rated_works() -> dict[str, list[tuple[str, float]]]:
-    works: dict[str, list[tuple[str, float]]] = {}
+def load_rated_works() -> dict[str, list[tuple[tuple[str, str], float]]]:
+    works: dict[str, list[tuple[tuple[str, str], float]]] = {}
     for read in rows(
-        "SELECT r.author,r.rating,COALESCE(NULLIF(r.openlibrary_work_id,''),"
+        "SELECT r.author,COALESCE(r.additional_authors,'') AS additional_authors,"
+        "r.rating,COALESCE(NULLIF(r.openlibrary_work_id,''),"
         "m.verified_work_id,'') AS work_id FROM reads r "
         "LEFT JOIN read_metadata m ON m.read_id=r.id "
         f"WHERE {_RATED_READS} ORDER BY r.id"
     ):
         if re.fullmatch(r"/works/OL\d+W", read["work_id"]):
             works.setdefault(read["work_id"], []).append(
-                (_name_key(read["author"]), float(read["rating"]))
+                (
+                    (str(read["author"] or ""), str(read["additional_authors"] or "")),
+                    float(read["rating"]),
+                )
             )
     return works
 
 
 async def collect_author_releases(
-    fetch: Callable[[str], Awaitable[Any]], works: dict[str, list[tuple[str, float]]]
+    fetch: Callable[[str], Awaitable[Any]],
+    works: Mapping[str, Sequence[tuple[str | tuple[str, ...], float]]],
 ) -> list[dict[str, Any]]:
     """Return Open Library documents, best-rated authors first."""
     ratings: dict[str, list[float]] = {}
@@ -92,9 +95,9 @@ async def collect_author_releases(
             for author_key, name in zip(
                 document.get("author_key") or [], document.get("author_name") or []
             ):
-                for read_author, rating in works.get(document.get("key"), []):
+                for read_author, rating in works.get(document.get("key"), ()):
                     # Skip translators and narrators the read does not credit.
-                    if _name_key(name) and _name_key(name) in read_author:
+                    if folded_author_matches(read_author, name):
                         ratings.setdefault(author_key, []).append(rating)
     # An outage can answer with nothing, which must not read as "no authors".
     if works and not matched_a_read:
@@ -129,8 +132,9 @@ async def collect_author_releases(
     releases = []
     for document in found.values():
         isbns = _english_isbns(document)
-        # Most new records have no language, so an English-group ISBN also counts.
-        if isbns or "eng" in (document.get("language") or []):
+        languages = catalog_language_codes(document.get("language"))
+        # Fall back to English-group ISBNs only when language metadata is absent.
+        if "en" in languages or (not languages and isbns):
             average = max(
                 averages.get(key, 0.0) for key in document.get("author_key") or [""]
             )

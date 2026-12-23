@@ -576,8 +576,12 @@ describe("SourcesView triage counts and list-panel toolbar layout", () => {
 
     // 2 permanent custom sources + 1 Bookward demo books = 3
     expect(body).not.toContain("segmented-tab-count");
+    expect(body).not.toContain("bg-current/15");
     expect(body).toMatch(
-      /aria-label="Filter sources by status"[\s\S]*?<span>All<\/span>\s*<span[^>]*>3<\/span>/,
+      /aria-label="Filter sources by status"[\s\S]*?aria-pressed="true"[\s\S]*?<span>All<\/span>\s*<span[^>]*class="[^"]*preset-tonal-primary[^"]*"[^>]*>3<\/span>/,
+    );
+    expect(body).toMatch(
+      /aria-label="Filter sources by status"[\s\S]*?aria-pressed="false"[\s\S]*?<span>Active<\/span>\s*<span[^>]*class="[^"]*border border-surface-300-700\/60[^"]*"[^>]*>2<\/span>/,
     );
   });
 
