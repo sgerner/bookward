@@ -19,6 +19,7 @@ import {
 import type { BookFormat } from "#lib/book-format.js";
 import type { BookLoan } from "#lib/book-loans.js";
 import type { CopyCondition, InventoryStatus } from "#lib/shelf-acquisition.js";
+import { normalizeBookAwards, type BookAward } from "#lib/book-awards.js";
 import { normalizeMoods, normalizePace, type BookMood, type BookPace } from "#lib/mood-pace.js";
 import {
   areReviewDimensionsEqual,
@@ -376,6 +377,7 @@ export function markCachedReadingHistoryMetadata(
     pace?: BookPace | null;
     review_dimensions?: ReviewDimensions;
     active_loan?: BookLoan | null;
+    awards?: BookAward[];
     content_warnings?: string | null;
   },
 ) {
@@ -457,6 +459,21 @@ export function markCachedReadingHistoryMetadata(
       patch.active_loan !== undefined
         ? patch.active_loan
         : (item.active_loan ?? null);
+    const existingAwards = normalizeBookAwards(item.awards);
+    const nextAwards =
+      patch.awards !== undefined
+        ? normalizeBookAwards(patch.awards)
+        : existingAwards;
+    const awardsUnchanged =
+      existingAwards.length === nextAwards.length &&
+      existingAwards.every(
+        (award, index) =>
+          award.id === nextAwards[index]?.id &&
+          award.award_name === nextAwards[index]?.award_name &&
+          award.award_year === nextAwards[index]?.award_year &&
+          award.honor_level === nextAwards[index]?.honor_level &&
+          award.category === nextAwards[index]?.category,
+      );
     const nextContentWarnings =
       patch.content_warnings !== undefined
         ? patch.content_warnings
@@ -479,6 +496,7 @@ export function markCachedReadingHistoryMetadata(
       existingPace === nextPace &&
       reviewDimensionsUnchanged &&
       (item.active_loan ?? null) === nextActiveLoan &&
+      awardsUnchanged &&
       (item.content_warnings ?? null) === nextContentWarnings
     ) {
       continue;
@@ -505,6 +523,7 @@ export function markCachedReadingHistoryMetadata(
       pace: nextPace,
       review_dimensions: nextReviewDimensions,
       active_loan: nextActiveLoan,
+      awards: nextAwards,
       content_warnings: nextContentWarnings,
     };
   }

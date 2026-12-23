@@ -4,6 +4,11 @@ import {
   toRecommendationsPage,
   type UpstreamRecommendationsPage,
 } from "#lib/server/recommendations.js";
+import {
+  AWARD_HONOR_LEVEL_VALIDATION_MESSAGE,
+  MAX_AWARD_NAME_LENGTH,
+  VALID_HONOR_LEVELS,
+} from "#lib/book-awards.js";
 import { z } from "zod";
 
 const positiveIdSchema = z
@@ -140,6 +145,18 @@ const querySchema = z
     ),
     narrator: z.string().trim().max(300).optional(),
     translator: z.string().trim().max(300).optional(),
+    award: z.string().trim().max(MAX_AWARD_NAME_LENGTH).optional(),
+    honor_level: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.trim().toLowerCase() || undefined
+          : value,
+      z
+        .enum(VALID_HONOR_LEVELS, {
+          message: AWARD_HONOR_LEVEL_VALIDATION_MESSAGE,
+        })
+        .optional(),
+    ),
     on_loan_only: z.preprocess(
       (value) => {
         if (value === undefined || value === null || value === "") return undefined;
@@ -242,6 +259,8 @@ export const GET: RequestHandler = async ({ url }) => {
         issue.path[0] === "book_format" ||
         issue.path[0] === "on_loan_only" ||
         issue.path[0] === "on_hold_only" ||
+        issue.path[0] === "award" ||
+        issue.path[0] === "honor_level" ||
         issue.path[0] === "sort",
     );
     return Response.json(
@@ -308,6 +327,12 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.translator) {
     params.set("translator", parsed.data.translator);
+  }
+  if (parsed.data.award) {
+    params.set("award", parsed.data.award);
+  }
+  if (parsed.data.honor_level) {
+    params.set("honor_level", parsed.data.honor_level);
   }
   if (parsed.data.on_loan_only) {
     params.set("on_loan_only", "true");

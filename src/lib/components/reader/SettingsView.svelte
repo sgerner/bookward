@@ -2973,7 +2973,7 @@
             <span class="badge preset-tonal-surface">CSV, JSON, Markdown &amp; ICS</span>
           </div>
           <p class="mt-1 text-sm leading-6 text-surface-700-300">
-            Download your active profile&rsquo;s reading history, shortlist, and past decisions in open formats. CSV opens in spreadsheets. Bookward can re-import reading history from CSV, but skips shortlist and decision rows. JSON preserves full reread history, shortlist positions, tags, and notes. Download a Markdown vault (.zip) for one YAML-frontmatter note per book in Obsidian or plain-text folders. Export upcoming releases as an iCalendar (.ics) file to import release dates into Google Calendar, Apple Calendar, or any calendar app.
+            Download your active profile&rsquo;s reading history, shortlist, and past decisions in open formats. CSV opens in spreadsheets. Bookward can re-import reading history from CSV, but skips shortlist and decision rows, so their awards are export-only. JSON preserves full reread history, shortlist positions, tags, and notes. Download a Markdown vault (.zip) for one YAML-frontmatter note per book in Obsidian or plain-text folders. Export upcoming releases as an iCalendar (.ics) file to import release dates into Google Calendar, Apple Calendar, or any calendar app.
           </p>
         </div>
       </div>

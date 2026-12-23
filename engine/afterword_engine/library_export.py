@@ -12,6 +12,12 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from .book_awards import (
+    fetch_awards_by_candidate_ids,
+    fetch_awards_by_read_ids,
+    format_award_display,
+    format_awards_for_csv,
+)
 from .book_format import normalize_book_format
 from .book_quotes import format_quote_location, format_quotes_for_csv
 from .database import (
@@ -94,6 +100,7 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Last Verified At",
     "Moods",
     "Pace",
+    "Awards",
 )
 
 _FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
@@ -179,6 +186,35 @@ def _format_export_active_loan(loan: Mapping[str, Any] | None) -> dict[str, Any]
         )
         exported["pickup_expires_at"] = _clean_optional_str(loan.get("pickup_expires_at"))
     return exported
+
+
+def _format_export_awards(
+    awards: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+) -> list[dict[str, Any]]:
+    if not awards:
+        return []
+    formatted: list[dict[str, Any]] = []
+    for award in awards:
+        if not isinstance(award, Mapping):
+            continue
+        name = _clean_optional_str(award.get("award_name"))
+        if not name:
+            continue
+        raw_year = award.get("award_year")
+        year = (
+            int(raw_year)
+            if isinstance(raw_year, int) and not isinstance(raw_year, bool)
+            else None
+        )
+        formatted.append(
+            {
+                "award_name": name,
+                "award_year": year,
+                "honor_level": str(award.get("honor_level") or ""),
+                "category": str(award.get("category") or ""),
+            }
+        )
+    return formatted
 
 
 def _csv_loan_cells(
@@ -320,6 +356,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         read_loans_map = (
             fetch_active_loans_by_read_ids(con, read_ids) if read_ids else {}
         )
+        read_awards_map = (
+            fetch_awards_by_read_ids(con, read_ids) if read_ids else {}
+        )
 
         reads_payload: list[dict[str, Any]] = []
         for item in read_rows:
@@ -393,6 +432,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "active_loan": _format_export_active_loan(
                         read_loans_map.get(read_id)
                     ),
+                    "awards": _format_export_awards(read_awards_map.get(read_id)),
                 }
             )
 
@@ -414,6 +454,11 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         shortlist_ids = [int(item["id"]) for item in shortlist_rows]
         shortlist_loans_map = (
             fetch_active_loans_by_candidate_ids(con, shortlist_ids)
+            if shortlist_ids
+            else {}
+        )
+        shortlist_awards_map = (
+            fetch_awards_by_candidate_ids(con, shortlist_ids)
             if shortlist_ids
             else {}
         )
@@ -455,6 +500,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 "active_loan": _format_export_active_loan(
                     shortlist_loans_map.get(int(item["id"]))
                 ),
+                "awards": _format_export_awards(
+                    shortlist_awards_map.get(int(item["id"]))
+                ),
             }
             for item in shortlist_rows
         ]
@@ -494,6 +542,10 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             "decision_at DESC, active_decision_id DESC, c.id DESC"
         )
         decision_rows = con.execute(decision_query).fetchall()
+        decision_ids = [int(item["id"]) for item in decision_rows]
+        decision_awards_map = (
+            fetch_awards_by_candidate_ids(con, decision_ids) if decision_ids else {}
+        )
 
         decisions_payload: list[dict[str, Any]] = []
         for item in decision_rows:
@@ -539,6 +591,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                         normalize_stored_affects_taste(item["affects_taste"])
                         if is_dnf
                         else None
+                    ),
+                    "awards": _format_export_awards(
+                        decision_awards_map.get(int(item["id"]))
                     ),
                 }
             )
@@ -724,6 +779,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("last_verified_at") or "")),
                 neutralize_csv_cell(", ".join(item.get("moods") or ())),
                 neutralize_csv_cell(str(item.get("pace") or "")),
+                neutralize_csv_cell(format_awards_for_csv(item.get("awards"))),
             )
         )
 
@@ -769,6 +825,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("last_verified_at") or "")),
                 neutralize_csv_cell(", ".join(item.get("moods") or ())),
                 neutralize_csv_cell(str(item.get("pace") or "")),
+                neutralize_csv_cell(format_awards_for_csv(item.get("awards"))),
             )
         )
 
@@ -819,6 +876,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("last_verified_at") or "")),
                 neutralize_csv_cell(", ".join(item.get("moods") or ())),
                 neutralize_csv_cell(str(item.get("pace") or "")),
+                neutralize_csv_cell(format_awards_for_csv(item.get("awards"))),
             )
         )
 
@@ -1011,6 +1069,14 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
     list_names, list_notes = _extract_list_names_and_notes(item.get("lists"))
     _append_yaml_string_list(frontmatter, "lists", list_names)
 
+    raw_awards = item.get("awards")
+    award_labels = [
+        formatted
+        for entry in (raw_awards if isinstance(raw_awards, (list, tuple)) else ())
+        if isinstance(entry, Mapping) and (formatted := format_award_display(entry))
+    ]
+    _append_yaml_string_list(frontmatter, "awards", award_labels)
+
     for optional_key in (
         "recommended_by",
         "pace",
@@ -1138,6 +1204,10 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
             body_sections.append(
                 "## Reading History\n\n" + "\n".join(completion_lines)
             )
+
+    if award_labels:
+        award_lines = [f"- {label}" for label in award_labels]
+        body_sections.append("## Awards\n\n" + "\n".join(award_lines))
 
     if list_notes:
         list_note_lines = [

@@ -106,6 +106,19 @@ from .personal_tags import (
     parse_stored_personal_tags,
     remove_personal_tag,
 )
+from .book_awards import (
+    VALID_HONOR_LEVELS,
+    create_book_award,
+    delete_book_award,
+    fetch_awards_by_candidate_ids,
+    fetch_awards_by_read_ids,
+    list_book_awards,
+    normalize_award_category,
+    normalize_award_name,
+    normalize_award_year,
+    normalize_honor_level,
+    update_book_award,
+)
 from .book_loans import (
     checkout_active_hold,
     fetch_active_loans_by_candidate_ids,
@@ -4686,6 +4699,34 @@ def _validate_book_format_query(value: str | None) -> str | None:
     return cleaned
 
 
+def _validate_award_query(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 200:
+        raise HTTPException(
+            status_code=400,
+            detail="Award filter must be 200 characters or fewer.",
+        )
+    return cleaned
+
+
+def _validate_honor_level_query(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip().casefold()
+    if not cleaned or cleaned == "all":
+        return None
+    if cleaned not in VALID_HONOR_LEVELS:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid honor_level filter. Choose all, winner, shortlist, finalist, longlist, nominee, or honor.",
+        )
+    return cleaned
+
+
 def _validate_shelf_location_http(value: Any) -> str | None:
     try:
         return validate_shelf_location_input(value)
@@ -4895,6 +4936,45 @@ class CandidateMetadataIn(BaseModel):
                 "Provide owned, book_format, moods, pace, narrator, translator, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, copy_condition, inventory_status, or last_verified_at to update",
             )
         return self
+
+
+class BookAwardIn(BaseModel):
+    award_name: str
+    award_year: int | str | None = None
+    honor_level: str
+    category: str | None = ""
+
+    @field_validator("award_name", mode="before")
+    @classmethod
+    def validate_award_name(cls, value: Any) -> str:
+        try:
+            return normalize_award_name(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("award_year", mode="before")
+    @classmethod
+    def validate_award_year(cls, value: Any) -> int | None:
+        try:
+            return normalize_award_year(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("honor_level", mode="before")
+    @classmethod
+    def validate_honor_level(cls, value: Any) -> str:
+        try:
+            return normalize_honor_level(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def validate_category(cls, value: Any) -> str:
+        try:
+            return normalize_award_category(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 class BookLoanIn(BaseModel):
@@ -6568,6 +6648,7 @@ def _format_recommendation_item(
         else None
     )
     formatted.setdefault("active_loan", None)
+    formatted.setdefault("awards", [])
     formatted["first_publication_year"] = _normalize_first_publication_year(
         formatted.get("first_publication_year")
     )
@@ -7339,6 +7420,8 @@ def _prepare_tracked_recommendations(
     translator: str | None = None,
     on_loan_only: bool = False,
     on_hold_only: bool = False,
+    award: str | None = None,
+    honor_level: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -7413,6 +7496,8 @@ def _prepare_tracked_recommendations(
     clean_translator = normalize_contributor_credit(translator)
     clean_on_loan_only = bool(on_loan_only)
     clean_on_hold_only = bool(on_hold_only)
+    clean_award = _validate_award_query(award)
+    clean_honor_level = _validate_honor_level_query(honor_level)
     is_filtered = bool(
         (search and search.strip())
         or (genre and genre.strip())
@@ -7431,6 +7516,8 @@ def _prepare_tracked_recommendations(
         or clean_translator is not None
         or clean_on_loan_only
         or clean_on_hold_only
+        or clean_award is not None
+        or clean_honor_level is not None
         or clean_sort != "score"
     )
     base_pool = personalized_pool = None
@@ -7842,6 +7929,8 @@ def _prepare_tracked_recommendations(
             translator=clean_translator,
             on_loan_only=clean_on_loan_only,
             on_hold_only=clean_on_hold_only,
+            award=clean_award,
+            honor_level=clean_honor_level,
             sort=clean_sort,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -7900,6 +7989,8 @@ def _prepare_tracked_recommendations(
         "translator": clean_translator,
         "on_loan_only": clean_on_loan_only,
         "on_hold_only": clean_on_hold_only,
+        "award": clean_award,
+        "honor_level": clean_honor_level,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
         "page_summary": page_summary,
@@ -7989,6 +8080,8 @@ def _complete_tracked_recommendations(
     translator = prepared.get("translator")
     on_loan_only = bool(prepared.get("on_loan_only"))
     on_hold_only = bool(prepared.get("on_hold_only"))
+    award = prepared.get("award")
+    honor_level = prepared.get("honor_level")
     is_filtered = prepared["is_filtered"]
     identity_context = prepared.get("identity_context")
     pool_summary = prepared["pool_summary"]
@@ -8097,6 +8190,8 @@ def _complete_tracked_recommendations(
                 or translator is not None
                 or on_loan_only
                 or on_hold_only
+                or award is not None
+                or honor_level is not None
             ):
                 fallback_recommended = [
                     item
@@ -8113,6 +8208,8 @@ def _complete_tracked_recommendations(
                         translator=translator,
                         on_loan_only=on_loan_only,
                         on_hold_only=on_hold_only,
+                        award=award,
+                        honor_level=honor_level,
                     )
                 ]
                 fallback_other = [
@@ -8130,6 +8227,8 @@ def _complete_tracked_recommendations(
                         translator=translator,
                         on_loan_only=on_loan_only,
                         on_hold_only=on_hold_only,
+                        award=award,
+                        honor_level=honor_level,
                     )
                 ]
             if series_mode or (search and search.strip()):
@@ -8406,6 +8505,8 @@ def _complete_tracked_recommendations(
                     or translator is not None
                     or on_loan_only
                     or on_hold_only
+                    or award is not None
+                    or honor_level is not None
                 ):
                     recommended = [
                         item
@@ -8422,6 +8523,8 @@ def _complete_tracked_recommendations(
                             translator=translator,
                             on_loan_only=on_loan_only,
                             on_hold_only=on_hold_only,
+                            award=award,
+                            honor_level=honor_level,
                         )
                     ]
                     non_recommended = [
@@ -8439,6 +8542,8 @@ def _complete_tracked_recommendations(
                             translator=translator,
                             on_loan_only=on_loan_only,
                             on_hold_only=on_hold_only,
+                            award=award,
+                            honor_level=honor_level,
                         )
                     ]
                 if series_mode or (search and search.strip()):
@@ -8938,6 +9043,8 @@ def tracked_recommendations_page(
     translator: str | None = None,
     on_loan_only: bool = False,
     on_hold_only: bool = False,
+    award: str | None = None,
+    honor_level: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -8980,6 +9087,8 @@ def tracked_recommendations_page(
         translator=translator,
         on_loan_only=on_loan_only,
         on_hold_only=on_hold_only,
+        award=award,
+        honor_level=honor_level,
         sort=sort,
         connection=connection,
         recommended_limit=recommended_limit,
@@ -9027,6 +9136,8 @@ def tracked_recommendations(
     translator: str | None = None,
     on_loan_only: bool = False,
     on_hold_only: bool = False,
+    award: str | None = None,
+    honor_level: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -9072,6 +9183,8 @@ def tracked_recommendations(
             translator=translator,
             on_loan_only=on_loan_only,
             on_hold_only=on_hold_only,
+            award=award,
+            honor_level=honor_level,
             sort=sort,
             connection=connection,
             recommended_limit=recommended_limit,
@@ -9123,6 +9236,8 @@ def tracked_recommendations(
             translator=translator,
             on_loan_only=on_loan_only,
             on_hold_only=on_hold_only,
+            award=award,
+            honor_level=honor_level,
             sort=sort,
             connection=read_con,
             recommended_limit=recommended_limit,
@@ -10021,6 +10136,10 @@ def reading_history():
             connection,
             [int(raw["id"]) for raw in raw_reads],
         )
+        awards_by_read_id = fetch_awards_by_read_ids(
+            connection,
+            [int(raw["id"]) for raw in raw_reads],
+        )
         preceding_impression_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
         items = []
         for raw in raw_reads:
@@ -10126,6 +10245,7 @@ def reading_history():
                         raw.get("last_verified_at")
                     ),
                     "active_loan": active_loans_by_read_id.get(read_id),
+                    "awards": awards_by_read_id.get(read_id, []),
                     "content_warnings": _normalize_content_warnings_note(
                         raw.get("content_warnings")
                     ),
@@ -10687,6 +10807,114 @@ def return_reading_history_loan(read_id: int):
         "id": read_id,
         "active_loan": None,
         "returned_loan": returned_loan,
+        "job_id": None,
+    }
+
+
+@app.get("/api/reading-history/{read_id}/awards")
+def list_reading_history_awards(read_id: int):
+    """List structured literary awards attached to a read entry."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with connect() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        awards = list_book_awards(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "awards": awards,
+    }
+
+
+@app.post("/api/reading-history/{read_id}/awards")
+def create_reading_history_award(read_id: int, payload: BookAwardIn):
+    """Add a structured literary award to a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        award = create_book_award(
+            con,
+            read_id=read_id,
+            award_name=payload.award_name,
+            award_year=payload.award_year,
+            honor_level=payload.honor_level,
+            category=payload.category or "",
+        )
+        awards = list_book_awards(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "award": award,
+        "awards": awards,
+        "job_id": None,
+    }
+
+
+@app.put("/api/reading-history/{read_id}/awards/{award_id}")
+def update_reading_history_award(read_id: int, award_id: int, payload: BookAwardIn):
+    """Update an existing structured literary award on a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    if award_id <= 0:
+        raise HTTPException(404, "Award not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        updated = update_book_award(
+            con,
+            award_id,
+            read_id=read_id,
+            award_name=payload.award_name,
+            award_year=payload.award_year,
+            honor_level=payload.honor_level,
+            category=payload.category or "",
+        )
+        if updated is None:
+            raise HTTPException(404, "Award not found")
+        awards = list_book_awards(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "award": updated,
+        "awards": awards,
+        "job_id": None,
+    }
+
+
+@app.delete("/api/reading-history/{read_id}/awards/{award_id}")
+def delete_reading_history_award(read_id: int, award_id: int):
+    """Delete a structured literary award from a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    if award_id <= 0:
+        raise HTTPException(404, "Award not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        deleted = delete_book_award(con, award_id, read_id=read_id)
+        if not deleted:
+            raise HTTPException(404, "Award not found")
+        awards = list_book_awards(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "deleted_id": award_id,
+        "awards": awards,
         "job_id": None,
     }
 
@@ -15333,6 +15561,8 @@ def _recommendation_rows(
     translator: str | None = None,
     on_loan_only: bool = False,
     on_hold_only: bool = False,
+    award: str | None = None,
+    honor_level: str | None = None,
     sort: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
@@ -15530,6 +15760,8 @@ def _recommendation_rows(
     clean_translator = normalize_contributor_credit(translator)
     clean_on_loan_only = bool(on_loan_only)
     clean_on_hold_only = bool(on_hold_only)
+    clean_award = _validate_award_query(award)
+    clean_honor_level = _validate_honor_level_query(honor_level)
     raw_started_series = (
         getattr(read_identity_index, "started_series", None)
         or StartedSeriesIndex.empty()
@@ -15564,6 +15796,8 @@ def _recommendation_rows(
         or clean_translator is not None
         or clean_on_loan_only
         or clean_on_hold_only
+        or clean_award is not None
+        or clean_honor_level is not None
     )
     if muted_series and not is_decision_archive and not is_shortlist_only:
         mute_candidates = [
@@ -15678,10 +15912,16 @@ def _recommendation_rows(
             active_loans_by_cid = fetch_active_loans_by_candidate_ids(
                 connection, visible_ids
             )
+            awards_by_cid = fetch_awards_by_candidate_ids(
+                connection, visible_ids
+            )
         else:
             with connect() as pub_con:
                 attach_publication_years(pub_con, [], visible)
                 active_loans_by_cid = fetch_active_loans_by_candidate_ids(
+                    pub_con, visible_ids
+                )
+                awards_by_cid = fetch_awards_by_candidate_ids(
                     pub_con, visible_ids
                 )
         for item in visible:
@@ -15689,6 +15929,7 @@ def _recommendation_rows(
             item["active_loan"] = (
                 active_loans_by_cid.get(cid) if cid is not None else None
             )
+            item["awards"] = awards_by_cid.get(cid, []) if cid is not None else []
     if has_filters:
         if clean_series_mode is not None or (search and search.strip()):
             unhydrated_visible = [
@@ -15738,6 +15979,8 @@ def _recommendation_rows(
                 translator=clean_translator,
                 on_loan_only=clean_on_loan_only,
                 on_hold_only=clean_on_hold_only,
+                award=clean_award,
+                honor_level=clean_honor_level,
             )
         ]
     if (
@@ -15962,6 +16205,8 @@ def recommendation_list(
     translator: str | None = None,
     on_loan_only: bool = False,
     on_hold_only: bool = False,
+    award: str | None = None,
+    honor_level: str | None = None,
     sort: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -16014,6 +16259,8 @@ def recommendation_list(
             translator=translator,
             on_loan_only=on_loan_only,
             on_hold_only=on_hold_only,
+            award=award,
+            honor_level=honor_level,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -16046,6 +16293,8 @@ def recommendation_list(
                 translator=translator,
                 on_loan_only=on_loan_only,
                 on_hold_only=on_hold_only,
+                award=award,
+                honor_level=honor_level,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 suppressed_shelf_index=suppressed_shelf_index,
@@ -16091,6 +16340,8 @@ def recommendation_list(
             translator=translator,
             on_loan_only=on_loan_only,
             on_hold_only=on_hold_only,
+            award=award,
+            honor_level=honor_level,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -16133,6 +16384,7 @@ def recommendation_list(
             item.get("last_verified_at")
         )
         item.setdefault("active_loan", None)
+        item.setdefault("awards", [])
         item["explanation"] = normalize_explanation_items(
             _parse_json_list(item.get("explanation")),
             genres=item["genres"],
@@ -16180,6 +16432,8 @@ def recommendations(
     translator: Annotated[str | None, Query(max_length=300)] = None,
     on_loan_only: Annotated[bool, Query()] = False,
     on_hold_only: Annotated[bool, Query()] = False,
+    award: Annotated[str | None, Query(max_length=200)] = None,
+    honor_level: Annotated[str | None, Query(max_length=32)] = None,
     sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
@@ -16214,6 +16468,8 @@ def recommendations(
     clean_book_format = _validate_book_format_query(book_format)
     clean_narrator = normalize_contributor_credit(narrator)
     clean_translator = normalize_contributor_credit(translator)
+    clean_award = _validate_award_query(award)
+    clean_honor_level = _validate_honor_level_query(honor_level)
     page_summary: dict[str, Any] = {}
     effective_search_mode: Literal["literal", "semantic"] = "literal"
     semantic_query_vector: np.ndarray | None = None
@@ -16251,6 +16507,8 @@ def recommendations(
         translator=clean_translator,
         on_loan_only=on_loan_only,
         on_hold_only=on_hold_only,
+        award=clean_award,
+        honor_level=clean_honor_level,
         sort=clean_sort,
         include_imported=status in {"saved", "imported", "all"},
         page_summary=page_summary,
@@ -17579,6 +17837,122 @@ def return_candidate_loan(candidate_id: int):
         "id": candidate_id,
         "active_loan": None,
         "returned_loan": returned_loan,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.get("/api/recommendations/{candidate_id}/awards")
+def list_candidate_awards(candidate_id: int):
+    """List structured literary awards attached to a candidate."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with connect() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        awards = list_book_awards(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "awards": awards,
+        "status": status,
+    }
+
+
+@app.post("/api/recommendations/{candidate_id}/awards")
+def create_candidate_award(candidate_id: int, payload: BookAwardIn):
+    """Add a structured literary award to a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        award = create_book_award(
+            con,
+            candidate_id=candidate_id,
+            award_name=payload.award_name,
+            award_year=payload.award_year,
+            honor_level=payload.honor_level,
+            category=payload.category or "",
+        )
+        awards = list_book_awards(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "award": award,
+        "awards": awards,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.put("/api/recommendations/{candidate_id}/awards/{award_id}")
+def update_candidate_award(candidate_id: int, award_id: int, payload: BookAwardIn):
+    """Update a structured literary award on a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    if award_id <= 0:
+        raise HTTPException(404, "Award not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        updated = update_book_award(
+            con,
+            award_id,
+            candidate_id=candidate_id,
+            award_name=payload.award_name,
+            award_year=payload.award_year,
+            honor_level=payload.honor_level,
+            category=payload.category or "",
+        )
+        if updated is None:
+            raise HTTPException(404, "Award not found")
+        awards = list_book_awards(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "award": updated,
+        "awards": awards,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.delete("/api/recommendations/{candidate_id}/awards/{award_id}")
+def delete_candidate_award(candidate_id: int, award_id: int):
+    """Delete a structured literary award from a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    if award_id <= 0:
+        raise HTTPException(404, "Award not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        deleted = delete_book_award(con, award_id, candidate_id=candidate_id)
+        if not deleted:
+            raise HTTPException(404, "Award not found")
+        awards = list_book_awards(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "deleted_id": award_id,
+        "awards": awards,
         "status": status,
         "job_id": None,
     }
@@ -24391,6 +24765,8 @@ def api_recommendations(
     translator: Annotated[str | None, Query(max_length=300)] = None,
     on_loan_only: Annotated[bool, Query()] = False,
     on_hold_only: Annotated[bool, Query()] = False,
+    award: Annotated[str | None, Query(max_length=200)] = None,
+    honor_level: Annotated[str | None, Query(max_length=32)] = None,
     sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
@@ -24426,6 +24802,8 @@ def api_recommendations(
         translator=translator,
         on_loan_only=on_loan_only,
         on_hold_only=on_hold_only,
+        award=award,
+        honor_level=honor_level,
         sort=sort,
         seed_run_id=seed_run_id,
     )
@@ -24454,6 +24832,50 @@ def api_upsert_reading_history_loan(read_id: int, payload: BookLoanIn):
 @api_v1.post("/reading-history/{read_id}/loan/return")
 def api_return_reading_history_loan(read_id: int):
     return return_reading_history_loan(read_id)
+
+
+@api_v1.get("/recommendations/{candidate_id}/awards")
+def api_list_candidate_awards(candidate_id: int):
+    return list_candidate_awards(candidate_id)
+
+
+@api_v1.post("/recommendations/{candidate_id}/awards")
+def api_create_candidate_award(candidate_id: int, payload: BookAwardIn):
+    return create_candidate_award(candidate_id, payload)
+
+
+@api_v1.put("/recommendations/{candidate_id}/awards/{award_id}")
+def api_update_candidate_award(
+    candidate_id: int, award_id: int, payload: BookAwardIn
+):
+    return update_candidate_award(candidate_id, award_id, payload)
+
+
+@api_v1.delete("/recommendations/{candidate_id}/awards/{award_id}")
+def api_delete_candidate_award(candidate_id: int, award_id: int):
+    return delete_candidate_award(candidate_id, award_id)
+
+
+@api_v1.get("/reading-history/{read_id}/awards")
+def api_list_reading_history_awards(read_id: int):
+    return list_reading_history_awards(read_id)
+
+
+@api_v1.post("/reading-history/{read_id}/awards")
+def api_create_reading_history_award(read_id: int, payload: BookAwardIn):
+    return create_reading_history_award(read_id, payload)
+
+
+@api_v1.put("/reading-history/{read_id}/awards/{award_id}")
+def api_update_reading_history_award(
+    read_id: int, award_id: int, payload: BookAwardIn
+):
+    return update_reading_history_award(read_id, award_id, payload)
+
+
+@api_v1.delete("/reading-history/{read_id}/awards/{award_id}")
+def api_delete_reading_history_award(read_id: int, award_id: int):
+    return delete_reading_history_award(read_id, award_id)
 
 
 @api_v1.post("/recommendations/bulk-feedback")

@@ -19,6 +19,7 @@ import {
   type DnfReason,
 } from "#lib/dnf-reasons.js";
 import { normalizeBookLoan, type BookLoan } from "#lib/book-loans.js";
+import { normalizeBookAwards, type BookAward } from "#lib/book-awards.js";
 import {
   normalizeMoods,
   normalizePace,
@@ -80,6 +81,7 @@ export type Recommendation = {
   moods?: BookMood[];
   pace?: BookPace | null;
   active_loan?: BookLoan | null;
+  awards?: BookAward[];
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
   affects_taste?: boolean | null;
@@ -137,6 +139,7 @@ export type PageBook = {
   moods: BookMood[];
   pace: BookPace | null;
   active_loan: BookLoan | null;
+  awards: BookAward[];
   saved_at?: string | null;
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
@@ -597,6 +600,7 @@ export function toPageBook(book: Recommendation): PageBook {
     moods: normalizeMoods(book.moods),
     pace: normalizePace(book.pace),
     active_loan: normalizeBookLoan(book.active_loan),
+    awards: normalizeBookAwards(book.awards),
     ...(book.shortlist_position !== undefined
       ? { shortlist_position: normalizeShortlistPosition(book.shortlist_position) }
       : {}),

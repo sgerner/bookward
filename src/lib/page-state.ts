@@ -25,6 +25,11 @@ import {
   parseOnLoanFlagQuery,
 } from "./book-loans.js";
 import {
+  MAX_AWARD_NAME_LENGTH,
+  normalizeHonorLevelFilter,
+  type HonorLevelFilter,
+} from "./book-awards.js";
+import {
   normalizeMoods,
   normalizePaceFilter,
   type BookMood,
@@ -173,6 +178,12 @@ export type UrlViewState = {
   length?: BookLengthBucket;
   discoverLength?: BookLengthBucket;
   savedLength?: BookLengthBucket;
+  award?: string;
+  discoverAward?: string;
+  savedAward?: string;
+  honorLevel?: HonorLevelFilter;
+  discoverHonorLevel?: HonorLevelFilter;
+  savedHonorLevel?: HonorLevelFilter;
   tag?: string;
   savedTag?: string;
   ownedOnly?: boolean;
@@ -788,6 +799,8 @@ export function buildDiscoverFilterKey(params: {
   seriesKey?: string | null;
   authorFamiliarityKey?: string | null;
   releaseStatusKey?: string | null;
+  awardKey?: string | null;
+  honorLevelKey?: string | null;
   sortKey?: string | null;
   ownedOnly?: boolean | null;
   bookFormat?: BookFormatFilter | string | null;
@@ -812,10 +825,12 @@ export function buildDiscoverFilterKey(params: {
   const seriesKey = params.seriesKey ?? "";
   const authorFamiliarityKey = params.authorFamiliarityKey ?? "";
   const releaseStatusKey = params.releaseStatusKey ?? "";
+  const awardKey = (params.awardKey ?? "").trim().toLowerCase();
+  const honorLevelKey = normalizeHonorLevelFilter(params.honorLevelKey);
   const sortKey = params.sortKey ?? "";
   const ownedKey = params.ownedOnly ? "1" : "";
   const formatKey = normalizeBookFormatFilter(params.bookFormat);
-  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}`;
+  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${awardKey}\u0000${honorLevelKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}`;
   return search && searchMode === "semantic" ? `${baseKey}\u0000semantic` : baseKey;
 }
 
@@ -939,6 +954,12 @@ export function readUrlViewState(
   const length: BookLengthBucket = supportsViewFilters
     ? normalizeBookLength(url.searchParams.get("length"))
     : "";
+  const award = supportsViewFilters
+    ? (url.searchParams.get("award")?.trim() ?? "").slice(0, MAX_AWARD_NAME_LENGTH)
+    : "";
+  const honorLevel: HonorLevelFilter = supportsViewFilters
+    ? normalizeHonorLevelFilter(url.searchParams.get("honor_level"))
+    : "";
   const tag =
     view === "saved"
       ? (url.searchParams.get("tag")?.trim() ?? "").slice(0, MAX_PERSONAL_TAG_LENGTH)
@@ -998,6 +1019,8 @@ export function readUrlViewState(
     ...(seriesMode !== "all" ? { seriesMode } : {}),
     ...(authorFamiliarity !== "all" ? { authorFamiliarity } : {}),
     ...(length ? { length } : {}),
+    ...(award ? { award } : {}),
+    ...(honorLevel ? { honorLevel } : {}),
     ...(tag ? { tag } : {}),
     ...(ownedOnly ? { ownedOnly } : {}),
     ...(bookFormat ? { bookFormat } : {}),
@@ -1030,6 +1053,8 @@ export function buildViewUrl(
     seriesMode?: SeriesMode;
     authorFamiliarity?: AuthorFamiliarity;
     length?: BookLengthBucket;
+    award?: string;
+    honorLevel?: HonorLevelFilter;
     tag?: string;
     ownedOnly?: boolean;
     bookFormat?: BookFormatFilter;
@@ -1140,6 +1165,8 @@ export function buildViewUrl(
   url.searchParams.delete("series");
   url.searchParams.delete("author_familiarity");
   url.searchParams.delete("length");
+  url.searchParams.delete("award");
+  url.searchParams.delete("honor_level");
   url.searchParams.delete("tag");
   url.searchParams.delete("owned_only");
   url.searchParams.delete("book_format");
@@ -1212,6 +1239,16 @@ export function buildViewUrl(
     const normalizedLength = normalizeBookLength(next.length);
     if (normalizedLength) {
       url.searchParams.set("length", normalizedLength);
+    }
+    const normalizedAward = (next.award ?? "")
+      .trim()
+      .slice(0, MAX_AWARD_NAME_LENGTH);
+    if (normalizedAward) {
+      url.searchParams.set("award", normalizedAward);
+    }
+    const normalizedHonorLevel = normalizeHonorLevelFilter(next.honorLevel);
+    if (normalizedHonorLevel) {
+      url.searchParams.set("honor_level", normalizedHonorLevel);
     }
     if (next.view === "saved") {
       const normalizedTag = (next.tag ?? "")
@@ -1320,6 +1357,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
   publishedAfter?: number | null;
   publishedBefore?: number | null;
   releaseStatus?: ReleaseStatus;
+  award?: string;
+  honorLevel?: HonorLevelFilter;
   seriesMode?: SeriesMode;
   authorFamiliarity?: AuthorFamiliarity;
   length?: BookLengthBucket;
@@ -1348,6 +1387,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
     publishedAfter: params.publishedAfter,
     publishedBefore: params.publishedBefore,
     releaseStatus: params.releaseStatus,
+    award: params.award,
+    honorLevel: params.honorLevel,
     seriesMode: params.seriesMode,
     authorFamiliarity: params.authorFamiliarity,
     length: params.length,
@@ -1571,6 +1612,23 @@ export function createUrlNavigationController(
           });
         }
       }
+      const nextAward = nextUrlState.award ?? "";
+      const nextHonorLevel = nextUrlState.honorLevel ?? "";
+      if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
+        if ((previous.discoverAward ?? "") !== nextAward) {
+          options.setState({ discoverAward: nextAward });
+        }
+        if ((previous.discoverHonorLevel ?? "") !== nextHonorLevel) {
+          options.setState({ discoverHonorLevel: nextHonorLevel });
+        }
+      } else if (nextUrlState.view === "saved") {
+        if ((previous.savedAward ?? "") !== nextAward) {
+          options.setState({ savedAward: nextAward });
+        }
+        if ((previous.savedHonorLevel ?? "") !== nextHonorLevel) {
+          options.setState({ savedHonorLevel: nextHonorLevel });
+        }
+      }
       const nextSeriesMode = readSeriesMode(nextUrlState.seriesMode);
       if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
         const previousSeriesMode = readSeriesMode(
@@ -1757,6 +1815,10 @@ export function createUrlNavigationController(
               current.discoverReleaseStatus ?? current.releaseStatus,
             )
           : "all";
+      const preservedAward =
+        !viewChanged && !exitingDigest ? (current.discoverAward ?? "") : "";
+      const preservedHonorLevel =
+        !viewChanged && !exitingDigest ? (current.discoverHonorLevel ?? "") : "";
       const preservedDiscoverSort: DiscoverSort =
         !viewChanged && !exitingDigest
           ? normalizeDiscoverSort(current.discoverSort)
@@ -1814,6 +1876,8 @@ export function createUrlNavigationController(
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
           releaseStatus: preservedReleaseStatus,
+          award: preservedAward,
+          honorLevel: preservedHonorLevel,
           seriesMode: preservedSeriesMode,
           authorFamiliarity: preservedAuthorFamiliarity,
           length: preservedLength,
@@ -1880,6 +1944,10 @@ export function createUrlNavigationController(
               current.discoverReleaseStatus ?? current.releaseStatus,
             )
           : "all";
+      const preservedAward =
+        !viewChanged && !exitingDigest ? (current.discoverAward ?? "") : "";
+      const preservedHonorLevel =
+        !viewChanged && !exitingDigest ? (current.discoverHonorLevel ?? "") : "";
       const preservedDiscoverSort: DiscoverSort =
         !viewChanged && !exitingDigest
           ? normalizeDiscoverSort(current.discoverSort)
@@ -1937,6 +2005,8 @@ export function createUrlNavigationController(
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
           releaseStatus: preservedReleaseStatus,
+          award: preservedAward,
+          honorLevel: preservedHonorLevel,
           seriesMode: preservedSeriesMode,
           authorFamiliarity: preservedAuthorFamiliarity,
           length: preservedLength,
@@ -2077,6 +2147,18 @@ export function createUrlNavigationController(
               : view === "saved"
                 ? readReleaseStatus(current.savedReleaseStatus)
                 : "all",
+          award:
+            view === "discover" && !keepDigestMode
+              ? (current.discoverAward ?? "")
+              : view === "saved"
+                ? (current.savedAward ?? "")
+                : "",
+          honorLevel:
+            view === "discover" && !keepDigestMode
+              ? (current.discoverHonorLevel ?? "")
+              : view === "saved"
+                ? (current.savedHonorLevel ?? "")
+                : "",
           seriesMode:
             view === "discover" && !keepDigestMode
               ? readSeriesMode(current.discoverSeriesMode)
@@ -2159,6 +2241,10 @@ export function createUrlNavigationController(
           : {}),
         ...(current.releaseStatus !== undefined
           ? { releaseStatus: "all" }
+          : {}),
+        ...(current.discoverAward !== undefined ? { discoverAward: "" } : {}),
+        ...(current.discoverHonorLevel !== undefined
+          ? { discoverHonorLevel: "" }
           : {}),
         ...(current.discoverSort !== undefined
           ? { discoverSort: "score" }
@@ -2316,6 +2402,8 @@ export type PagedRecommendationsQuery = {
   releaseStatus?: ReleaseStatus;
   ownedOnly?: boolean;
   bookFormat?: BookFormatFilter | string | null;
+  award?: string;
+  honorLevel?: HonorLevelFilter | string | null;
   sort?: DiscoverSort;
 };
 
@@ -2429,6 +2517,14 @@ export function buildRecommendationsSearchParams(
   const bookFormat = normalizeBookFormatFilter(query.bookFormat);
   if (bookFormat) {
     params.set("book_format", bookFormat);
+  }
+  const award = query.award?.trim().slice(0, MAX_AWARD_NAME_LENGTH);
+  if (award) {
+    params.set("award", award);
+  }
+  const honorLevel = normalizeHonorLevelFilter(query.honorLevel);
+  if (honorLevel) {
+    params.set("honor_level", honorLevel);
   }
   const sort = normalizeDiscoverSort(query.sort);
   if (sort !== "score") {

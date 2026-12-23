@@ -9,6 +9,10 @@ import { isAuthorMuted } from "./muted-authors.js";
 import { isBookGenreMuted } from "./muted-genres.js";
 import { isBookSeriesMuted, type MutedSeries } from "./muted-series.js";
 import {
+  normalizeHonorLevelFilter,
+  type HonorLevelFilter,
+} from "./book-awards.js";
+import {
   appendPagedBooks,
   applyBookStatusDeltas,
   fetchRecommendationsPage,
@@ -958,6 +962,8 @@ export type DiscoverSessionContext = {
   publishedAfter?: number | null;
   publishedBefore?: number | null;
   releaseStatus?: ReleaseStatus;
+  award?: string;
+  honorLevel?: HonorLevelFilter;
   sort?: DiscoverSort;
   digestRequested: boolean;
   digestVisible?: boolean;
@@ -1070,6 +1076,8 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedReleaseStatus?: ReleaseStatus,
     selectedSearchMode?: SearchMode,
     selectedSort?: DiscoverSort,
+    selectedAward?: string,
+    selectedHonorLevel?: HonorLevelFilter,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1681,6 +1689,8 @@ export function createDiscoverSessionController<
     selectedReleaseStatus: ReleaseStatus = "all",
     selectedSearchMode: SearchMode = "literal",
     selectedSort: DiscoverSort = "score",
+    selectedAward = "",
+    selectedHonorLevel: HonorLevelFilter = "",
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1772,6 +1782,10 @@ export function createDiscoverSessionController<
             : {}),
           ...(selectedReleaseStatus && selectedReleaseStatus !== "all"
             ? { releaseStatus: selectedReleaseStatus }
+            : {}),
+          ...(selectedAward.trim() ? { award: selectedAward.trim() } : {}),
+          ...(normalizeHonorLevelFilter(selectedHonorLevel)
+            ? { honorLevel: normalizeHonorLevelFilter(selectedHonorLevel) }
             : {}),
           ...(selectedSort && selectedSort !== "score"
             ? { sort: selectedSort }
@@ -1941,6 +1955,8 @@ export function createDiscoverSessionController<
       ctx.releaseStatus ?? "all",
       ctx.searchMode ?? "literal",
       ctx.sort ?? "score",
+      ctx.award ?? "",
+      ctx.honorLevel ?? "",
     );
   }
 
@@ -2079,6 +2095,10 @@ export function createDiscoverSessionController<
                 : {}),
               ...(ctx.releaseStatus && ctx.releaseStatus !== "all"
                 ? { releaseStatus: ctx.releaseStatus }
+                : {}),
+              ...(ctx.award?.trim() ? { award: ctx.award.trim() } : {}),
+              ...(normalizeHonorLevelFilter(ctx.honorLevel)
+                ? { honorLevel: normalizeHonorLevelFilter(ctx.honorLevel) }
                 : {}),
               ...(ctx.sort && ctx.sort !== "score"
                 ? { sort: ctx.sort }

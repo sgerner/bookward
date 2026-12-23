@@ -28,6 +28,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 
 from .book_quotes import format_quote_location
+from .book_awards import fetch_awards_by_candidate_ids
 from .config import settings
 from .database import (
     SAVED_FILTER_PRESETS_SETTING_KEY,
@@ -863,6 +864,29 @@ def _candidate_rows(
                 attach_publication_years(pub_con, [], result)
         except sqlite3.OperationalError:
             pass
+    if (
+        preset_filters is not None
+        and result
+        and (
+            str(preset_filters.get("award") or "").strip()
+            or str(preset_filters.get("honor_level") or "").strip()
+        )
+    ):
+        try:
+            with connect() as awards_con:
+                awards_by_cid = fetch_awards_by_candidate_ids(
+                    awards_con,
+                    [
+                        int(item["id"])
+                        for item in result
+                        if item.get("id") is not None
+                    ],
+                )
+            for item in result:
+                cid = int(item["id"]) if item.get("id") is not None else None
+                item["awards"] = awards_by_cid.get(cid, []) if cid is not None else []
+        except sqlite3.OperationalError:
+            pass
     shortlist_index = WorkIdentityIndex()
     for srow in rows(
         "SELECT c.*,q.openlibrary_work_id quality_openlibrary_work_id,"
@@ -942,6 +966,8 @@ def _candidate_rows(
                 author_familiarity=str(preset_filters.get("author_familiarity") or "") or None,
                 read_author_keys=read_author_keys,
                 followed_author_keys=followed_keys,
+                award=str(preset_filters.get("award") or "") or None,
+                honor_level=str(preset_filters.get("honor_level") or "") or None,
             ):
                 continue
         selected.append(item)

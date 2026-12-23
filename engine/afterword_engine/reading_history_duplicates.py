@@ -9,6 +9,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .book_awards import award_dedupe_key, fetch_awards_by_read_ids
 from .book_format import normalize_book_format
 from .book_relationships import reparent_book_relationships_in_connection
 from .custom_lists import (
@@ -1232,6 +1233,24 @@ def merge_reading_history_entries(
                 con.execute(
                     "UPDATE custom_lists SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (list_id,),
+                )
+
+    # 2c-bis. Re-parent book_awards (dropping exact duplicates).
+    if _table_exists(con, "book_awards"):
+        awards_by_read = fetch_awards_by_read_ids(con, [keeper_id, *absorbed_ids])
+        seen_awards = {
+            award_dedupe_key(award) for award in awards_by_read.get(keeper_id, [])
+        }
+        for absorbed_id in absorbed_ids:
+            for award in awards_by_read.get(absorbed_id, []):
+                award_key = award_dedupe_key(award)
+                if award_key in seen_awards:
+                    con.execute("DELETE FROM book_awards WHERE id=?", (award["id"],))
+                    continue
+                seen_awards.add(award_key)
+                con.execute(
+                    "UPDATE book_awards SET read_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (keeper_id, award["id"]),
                 )
 
     # 2d. Re-parent book_loans.

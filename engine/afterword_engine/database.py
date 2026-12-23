@@ -185,6 +185,7 @@ RESCORE_PREDICTIONS_MIGRATION_VERSION = 73
 BOOK_RELATIONSHIPS_MIGRATION_VERSION = 74
 BOOK_HOLDS_MIGRATION_VERSION = 75
 SHELF_INVENTORY_MIGRATION_VERSION = 76
+BOOK_AWARDS_MIGRATION_VERSION = 77
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -2940,6 +2941,37 @@ MIGRATIONS = [
         ALTER TABLE candidates ADD COLUMN copy_condition TEXT;
         ALTER TABLE candidates ADD COLUMN inventory_status TEXT;
         ALTER TABLE candidates ADD COLUMN last_verified_at TEXT;
+        """,
+    ),
+    (
+        BOOK_AWARDS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS book_awards (
+            id INTEGER PRIMARY KEY,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            award_name TEXT NOT NULL,
+            award_year INTEGER,
+            honor_level TEXT NOT NULL CHECK(
+                honor_level IN ('winner', 'shortlist', 'finalist', 'longlist', 'nominee', 'honor')
+            ),
+            category TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_book_awards_candidate_id
+            ON book_awards(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_book_awards_read_id
+            ON book_awards(read_id);
+        CREATE INDEX IF NOT EXISTS idx_book_awards_name_honor
+            ON book_awards(award_name COLLATE NOCASE, honor_level);
+        -- Deleting the parent sets its foreign key to NULL; drop unowned rows.
+        CREATE TRIGGER IF NOT EXISTS trg_book_awards_drop_orphans
+        AFTER UPDATE OF candidate_id, read_id ON book_awards
+        WHEN NEW.candidate_id IS NULL AND NEW.read_id IS NULL
+        BEGIN
+            DELETE FROM book_awards WHERE id = NEW.id;
+        END;
         """,
     ),
 ]
@@ -8029,6 +8061,32 @@ def validate_saved_filter_preset(
     else:
         raise ValueError("Search mode must be literal or semantic.")
 
+    award_raw = filters_map.get("award")
+    award = str(award_raw).strip()[:200] if isinstance(award_raw, str) else ""
+
+    honor_level_raw = filters_map.get("honor_level")
+    if honor_level_raw is None or (
+        isinstance(honor_level_raw, str) and not honor_level_raw.strip()
+    ):
+        honor_level = ""
+    elif isinstance(honor_level_raw, str):
+        honor_level = honor_level_raw.strip().lower()
+        if honor_level not in {
+            "winner",
+            "shortlist",
+            "finalist",
+            "longlist",
+            "nominee",
+            "honor",
+        }:
+            raise ValueError(
+                "Honor level filter must be empty, winner, shortlist, finalist, longlist, nominee, or honor."
+            )
+    else:
+        raise ValueError(
+            "Honor level filter must be empty, winner, shortlist, finalist, longlist, nominee, or honor."
+        )
+
     source_id: int | None = None
     sort: str | None = None
     if view == "discover":
@@ -8070,6 +8128,8 @@ def validate_saved_filter_preset(
             "owned_only": owned_only,
             "book_format": book_format,
             "search_mode": search_mode,
+            "award": award,
+            "honor_level": honor_level,
         },
     }
 
@@ -8848,6 +8908,7 @@ _LEGACY_PERSONAL_TABLES = (
     "book_loans",
     "book_quotes",
     "book_relationships",
+    "book_awards",
     "predicted_ratings",
     "read_completions",
     "reads",
