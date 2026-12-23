@@ -20813,48 +20813,49 @@ async def goodreads_csv(
 
 @fenced_async
 async def _sync_goodreads_rss(url: str):
-    async with ingestion.serialize_profile_import():
-        try:
-            async with ingestion._source_client() as client:
-                read_result, shelf_results = await ingestion.gather_draining_on_cancel(
-                    import_goodreads_rss(url, client=client),
-                    ingestion._fetch_goodreads_shelves(url, client=client),
-                    return_exceptions=True,
-                )
-            for outcome in (read_result, shelf_results):
-                if isinstance(
-                    outcome,
-                    (
-                        RestoreEpochError,
-                        ProfileDeletedError,
-                        ingestion.ImportQueueFullError,
-                        asyncio.CancelledError,
-                    ),
-                ):
-                    raise outcome
-            if isinstance(read_result, BaseException):
-                raise read_result
-            if isinstance(shelf_results, BaseException):
-                raise shelf_results
-            count = read_result
+    try:
+        async with ingestion._source_client() as client:
+            read_result, shelf_results = await ingestion.gather_draining_on_cancel(
+                import_goodreads_rss(url, client=client),
+                ingestion._fetch_goodreads_shelves(url, client=client),
+                return_exceptions=True,
+            )
+        for outcome in (read_result, shelf_results):
+            if isinstance(
+                outcome,
+                (
+                    RestoreEpochError,
+                    ProfileDeletedError,
+                    ingestion.ImportQueueFullError,
+                    asyncio.CancelledError,
+                ),
+            ):
+                raise outcome
+        if isinstance(read_result, BaseException):
+            raise read_result
+        if isinstance(shelf_results, BaseException):
+            raise shelf_results
+        count = read_result
+        async with ingestion.serialize_profile_import():
             shelves, synced_at = await ingestion.run_in_import_worker(
                 _complete_goodreads_rss_sync, shelf_results
             )
-        except (
-            RestoreEpochError,
-            ProfileDeletedError,
-            ingestion.ImportQueueFullError,
-            asyncio.CancelledError,
-        ):
-            raise
-        except Exception as exc:
-            attempted_at = datetime.now(UTC).isoformat(timespec="seconds")
-            message = safe_error_message(exc, limit=300)
+    except (
+        RestoreEpochError,
+        ProfileDeletedError,
+        ingestion.ImportQueueFullError,
+        asyncio.CancelledError,
+    ):
+        raise
+    except Exception as exc:
+        attempted_at = datetime.now(UTC).isoformat(timespec="seconds")
+        message = safe_error_message(exc, limit=300)
+        async with ingestion.serialize_profile_import():
             await ingestion.run_in_import_worker(
                 _record_goodreads_rss_sync_failure, attempted_at, message
             )
-            raise
-        return {"imported": count, "shelves": shelves, "synced_at": synced_at}
+        raise
+    return {"imported": count, "shelves": shelves, "synced_at": synced_at}
 
 
 def _record_goodreads_rss_sync_failure(attempted_at: str, message: str) -> None:

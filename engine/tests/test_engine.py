@@ -2932,6 +2932,296 @@ def test_sync_goodreads_rss_read_failure_rolls_back_and_skips_shelf_writes(datab
     assert shelf_items == [("to-read", "Existing Shelf Book", "Existing Author")]
 
 
+def test_sync_goodreads_rss_releases_import_lock_during_http_and_serializes_commits(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    read_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Synced While Unlocked</title>
+        <author_name>Lock Author</author_name>
+        <user_rating>5</user_rating>
+      </item>
+    </channel></rss>"""
+    to_read_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Shelf While Unlocked</title>
+        <author_name>Shelf Author</author_name>
+      </item>
+    </channel></rss>"""
+
+    original_run_in_import_worker = ingestion.run_in_import_worker
+
+    async def scenario():
+        in_flight_shelves: set[str] = set()
+        all_fetches_started = asyncio.Event()
+        release_fetches = asyncio.Event()
+        events: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            shelf = str(request.url.params.get("shelf") or "")
+            in_flight_shelves.add(shelf)
+            if in_flight_shelves == {"read", "to-read", "currently-reading"}:
+                all_fetches_started.set()
+            await release_fetches.wait()
+            if shelf == "read":
+                return httpx.Response(
+                    200, content=read_xml, headers={"content-type": "application/rss+xml"}
+                )
+            if shelf == "to-read":
+                return httpx.Response(
+                    200, content=to_read_xml, headers={"content-type": "application/rss+xml"}
+                )
+            if shelf == "currently-reading":
+                return httpx.Response(
+                    404, content=b"Not Found", headers={"content-type": "text/plain"}
+                )
+            raise AssertionError(f"Unexpected shelf: {shelf}")
+
+        async def spy_run_in_import_worker(func, /, *args, **kwargs):
+            if func.__name__ != "_parse_goodreads_shelf_rows":
+                events.append(f"worker:{func.__name__}")
+            return await original_run_in_import_worker(func, *args, **kwargs)
+
+        monkeypatch.setattr(
+            ingestion,
+            "_source_client",
+            lambda: httpx.AsyncClient(
+                transport=httpx.MockTransport(handler),
+                timeout=settings.source_timeout_seconds,
+                follow_redirects=False,
+                trust_env=False,
+            ),
+        )
+        monkeypatch.setattr(ingestion, "run_in_import_worker", spy_run_in_import_worker)
+
+        sync_task = asyncio.create_task(
+            main._sync_goodreads_rss(
+                "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read"
+            )
+        )
+        await asyncio.wait_for(all_fetches_started.wait(), timeout=2.0)
+
+        # While all Goodreads HTTP fetches are suspended, another profile import
+        # must be able to acquire serialize_profile_import() immediately.
+        async with asyncio.timeout(0.5):
+            async with ingestion.serialize_profile_import():
+                events.append("concurrent_lock:acquired")
+                # Release HTTP fetches while holding the import lock; SQLite worker
+                # commits must wait until this lock is released.
+                release_fetches.set()
+                await asyncio.sleep(0.05)
+                assert events == ["concurrent_lock:acquired"]
+                events.append("concurrent_lock:releasing")
+
+        result = await asyncio.wait_for(sync_task, timeout=2.0)
+        return result, events
+
+    result, events = asyncio.run(scenario())
+    assert result["imported"] == 1
+    assert result["shelves"] == {"to-read": 1, "currently-reading": 0}
+    assert events[:2] == ["concurrent_lock:acquired", "concurrent_lock:releasing"]
+    assert "worker:_apply_goodreads_read_rss" in events[2:]
+    assert "worker:_complete_goodreads_rss_sync" in events[2:]
+    assert (
+        row("SELECT COUNT(*) count FROM reads WHERE title='Synced While Unlocked'")["count"]
+        == 1
+    )
+
+
+def test_import_goodreads_rss_releases_import_lock_during_primary_and_widget_fallback_http(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    read_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Direct RSS Book</title>
+        <author_name>RSS Author</author_name>
+        <user_rating>4</user_rating>
+      </item>
+    </channel></rss>"""
+    widget_js = (
+        b"var widget_code = '<div class=\"gr_custom_each_container_1\">"
+        b"<div class=\"gr_custom_title_1\"><a href=\"/book/show/1\">Widget Fallback Book</a></div>"
+        b"<div class=\"gr_custom_author_1\"><a href=\"/author/show/1\">Widget Author</a></div>"
+        b"<div class=\"gr_custom_rating_1\"><span title=\"it was amazing\"></span></div>"
+        b"</div>';"
+    )
+    original_run_in_import_worker = ingestion.run_in_import_worker
+
+    async def run_case(use_widget_fallback: bool):
+        fetch_started = asyncio.Event()
+        release_fetch = asyncio.Event()
+        events: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if use_widget_fallback and "/review/list_rss/" in request.url.path:
+                return httpx.Response(
+                    404, content=b"Not Found", headers={"content-type": "text/plain"}
+                )
+            fetch_started.set()
+            await release_fetch.wait()
+            if "/review/custom_widget/" in request.url.path:
+                return httpx.Response(
+                    200, content=widget_js, headers={"content-type": "application/javascript"}
+                )
+            return httpx.Response(
+                200, content=read_xml, headers={"content-type": "application/rss+xml"}
+            )
+
+        async def spy_run_in_import_worker(func, /, *args, **kwargs):
+            events.append(f"worker:{func.__name__}")
+            return await original_run_in_import_worker(func, *args, **kwargs)
+
+        monkeypatch.setattr(ingestion, "run_in_import_worker", spy_run_in_import_worker)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            timeout=settings.source_timeout_seconds,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            task = asyncio.create_task(
+                import_goodreads_rss(
+                    "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read",
+                    client=client,
+                )
+            )
+            await asyncio.wait_for(fetch_started.wait(), timeout=2.0)
+
+            async with asyncio.timeout(0.5):
+                async with ingestion.serialize_profile_import():
+                    events.append("concurrent_lock:acquired")
+                    release_fetch.set()
+                    await asyncio.sleep(0.05)
+                    assert events == ["concurrent_lock:acquired"]
+                    events.append("concurrent_lock:releasing")
+
+            imported = await asyncio.wait_for(task, timeout=2.0)
+            return imported, events
+
+    rss_count, rss_events = asyncio.run(run_case(use_widget_fallback=False))
+    assert rss_count == 1
+    assert rss_events == [
+        "concurrent_lock:acquired",
+        "concurrent_lock:releasing",
+        "worker:_apply_goodreads_read_rss",
+    ]
+
+    widget_count, widget_events = asyncio.run(run_case(use_widget_fallback=True))
+    assert widget_count == 1
+    assert widget_events == [
+        "concurrent_lock:acquired",
+        "concurrent_lock:releasing",
+        "worker:_apply_goodreads_read_widget",
+    ]
+    assert (
+        row("SELECT COUNT(*) count FROM reads WHERE title='Widget Fallback Book'")["count"]
+        == 1
+    )
+
+
+def test_import_goodreads_shelves_releases_import_lock_during_http_and_serializes_commits(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    to_read_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Direct Shelf Book</title>
+        <author_name>Direct Shelf Author</author_name>
+      </item>
+    </channel></rss>"""
+    original_run_in_import_worker = ingestion.run_in_import_worker
+
+    async def scenario():
+        seen_shelves: set[str] = set()
+        fetches_started = asyncio.Event()
+        release_fetches = asyncio.Event()
+        events: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            shelf = str(request.url.params.get("shelf") or "")
+            seen_shelves.add(shelf)
+            if seen_shelves == {"to-read", "currently-reading"}:
+                fetches_started.set()
+            await release_fetches.wait()
+            if shelf == "to-read":
+                return httpx.Response(
+                    200, content=to_read_xml, headers={"content-type": "application/rss+xml"}
+                )
+            return httpx.Response(
+                404, content=b"Not Found", headers={"content-type": "text/plain"}
+            )
+
+        async def spy_run_in_import_worker(func, /, *args, **kwargs):
+            if func.__name__ != "_parse_goodreads_shelf_rows":
+                events.append(f"worker:{func.__name__}")
+            return await original_run_in_import_worker(func, *args, **kwargs)
+
+        monkeypatch.setattr(ingestion, "run_in_import_worker", spy_run_in_import_worker)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            timeout=settings.source_timeout_seconds,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            task = asyncio.create_task(
+                ingestion.import_goodreads_shelves(
+                    "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read",
+                    client=client,
+                )
+            )
+            await asyncio.wait_for(fetches_started.wait(), timeout=2.0)
+
+            async with asyncio.timeout(0.5):
+                async with ingestion.serialize_profile_import():
+                    events.append("concurrent_lock:acquired")
+                    release_fetches.set()
+                    await asyncio.sleep(0.05)
+                    assert events == ["concurrent_lock:acquired"]
+                    events.append("concurrent_lock:releasing")
+
+            shelves = await asyncio.wait_for(task, timeout=2.0)
+            return shelves, events
+
+    shelves, events = asyncio.run(scenario())
+    assert shelves == {"to-read": 1, "currently-reading": 0}
+    assert events == [
+        "concurrent_lock:acquired",
+        "concurrent_lock:releasing",
+        "worker:_apply_goodreads_shelves",
+    ]
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM goodreads_shelf_items WHERE title='Direct Shelf Book'"
+        )["count"]
+        == 1
+    )
+
+
 def test_goodreads_csv_import_is_idempotent(database):
     payload = b'Book Id,Title,Author,My Rating,Date Read,ISBN13\n1,"A Book, With Comma",Writer,5,2026/01/02,"=\"9781234567890\""\n'
     assert import_goodreads_csv(payload) == 1
