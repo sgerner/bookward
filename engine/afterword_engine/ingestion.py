@@ -9881,12 +9881,12 @@ async def import_goodreads_shelves(
     """Import Goodreads non-read shelves separately from completed ``reads``."""
     with bind_request_restore_epoch():
         _check_fenced_restore_state(Path(profile_database_path()))
+        fetched_shelves = await _fetch_goodreads_shelves(
+            read_rss_url,
+            shelves=shelves,
+            client=client,
+        )
         async with serialize_profile_import():
-            fetched_shelves = await _fetch_goodreads_shelves(
-                read_rss_url,
-                shelves=shelves,
-                client=client,
-            )
             return await run_in_import_worker(
                 _apply_goodreads_shelves, fetched_shelves, shelves=shelves
             )
@@ -10040,16 +10040,18 @@ async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None
     with bind_request_restore_epoch():
         _check_fenced_restore_state(Path(profile_database_path()))
         url = validate_goodreads_rss_url(url)
+        try:
+            content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in {404, 410}:
+                raise
+            # Goodreads retired its shelf RSS feeds in October 2026.
+            content, _ = await fetch_bytes(goodreads_widget_url(url), client=client)
+            apply_fn = _apply_goodreads_read_widget
+        else:
+            apply_fn = _apply_goodreads_read_rss
         async with serialize_profile_import():
-            try:
-                content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code not in {404, 410}:
-                    raise
-                # Goodreads retired its shelf RSS feeds in October 2026.
-                content, _ = await fetch_bytes(goodreads_widget_url(url), client=client)
-                return await run_in_import_worker(_apply_goodreads_read_widget, content)
-            return await run_in_import_worker(_apply_goodreads_read_rss, content)
+            return await run_in_import_worker(apply_fn, content)
 
 
 def _schema_type_matches(value, *wanted):
