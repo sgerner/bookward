@@ -328,8 +328,14 @@
     isStartedSeriesItemMuted,
     type MutedSeries,
   } from "#lib/muted-series.js";
+  import BookRelationshipsControl from "./BookRelationshipsControl.svelte";
   import CustomListPicker from "./CustomListPicker.svelte";
   import CustomListsPanel from "./CustomListsPanel.svelte";
+  import {
+    normalizeBookRelationships,
+    type BookRelationshipBookRef,
+    type BookRelationshipRecord,
+  } from "#lib/book-relationships.js";
   import {
     normalizeCustomLists,
     type CustomListSummary,
@@ -391,6 +397,12 @@
     onScoreJobQueued,
     customLists = undefined,
     onRefreshCustomLists = undefined,
+    bookRelationships = undefined,
+    onRefreshBookRelationships = undefined,
+    onNavigateToLinkedBook = undefined,
+    onClearSearch = undefined,
+    focusReadId = null,
+    onReadFocused = undefined,
     dnfDecisions = [],
     decisionsHasMore = false,
     shortlistBooks = [],
@@ -468,6 +480,12 @@
     ) => void;
     customLists?: readonly CustomListSummary[];
     onRefreshCustomLists?: () => Promise<void> | void;
+    bookRelationships?: readonly BookRelationshipRecord[];
+    onRefreshBookRelationships?: () => Promise<void> | void;
+    onNavigateToLinkedBook?: (book: BookRelationshipBookRef) => void;
+    focusReadId?: number | null;
+    onReadFocused?: () => void;
+    onClearSearch?: () => void;
     dnfDecisions?: readonly WrapUpDnfDecisionItem[];
     decisionsHasMore?: boolean;
     shortlistBooks?: readonly SpendingSourceItem[];
@@ -528,6 +546,7 @@
       onScoreJobQueued?.("reading-history-merge", { job_id: result.job_id });
     }
     void refreshHistoryCustomLists();
+    void refreshHistoryBookRelationships();
     void loadReadingHistory();
   }
 
@@ -602,6 +621,93 @@
     ) {
       void refreshHistoryCustomLists();
     }
+  });
+
+  let localBookRelationships = $state<BookRelationshipRecord[]>([]);
+  let localBookRelationshipsLoaded = $state(false);
+
+  let effectiveBookRelationships = $derived<readonly BookRelationshipRecord[]>(
+    bookRelationships !== undefined
+      ? bookRelationships
+      : localBookRelationships,
+  );
+
+  async function refreshHistoryBookRelationships() {
+    if (onRefreshBookRelationships) {
+      await onRefreshBookRelationships();
+      return;
+    }
+    try {
+      const response = await fetch("/api/relationships", {
+        headers: { ...profileHeaders },
+      });
+      if (response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as {
+          relationships?: unknown;
+        };
+        localBookRelationships = normalizeBookRelationships(
+          payload.relationships,
+        );
+        localBookRelationshipsLoaded = true;
+      }
+    } catch {
+      // Non-fatal: inline errors are shown on relationship actions.
+    }
+  }
+
+  $effect(() => {
+    if (
+      bookRelationships === undefined &&
+      isOpen &&
+      !localBookRelationshipsLoaded
+    ) {
+      void refreshHistoryBookRelationships();
+    }
+  });
+
+  function handleNavigateToLinkedBook(book: BookRelationshipBookRef) {
+    if (book.book_type === "read" && book.read_id) {
+      void focusLinkedRead(book.read_id);
+      return;
+    }
+    onNavigateToLinkedBook?.(book);
+  }
+
+  async function focusLinkedRead(readId: number) {
+    if (!filteredReadingHistory.some((entry) => entry.id === readId)) {
+      // The linked book is hidden by a filter, so show everything.
+      clearTasteFilters();
+      clearSeriesFilter();
+      readingHistorySourceFilter = "all";
+      readingHistoryExclusionFilter = "all";
+      readingHistoryTagFilter = "all";
+      readingHistoryOwnedOnly = false;
+      readingHistoryFormatFilter = "";
+      readingHistoryShelfFilter = "";
+      readingHistoryAcquisitionSourceFilter = "";
+      readingHistoryRecommendedByFilter = "";
+      readingHistoryOnLoanOnly = false;
+      onClearSearch?.();
+      await tick();
+    }
+    ensureReadHistoryItemVisible(readId);
+    await tick();
+    const targetEl = document.querySelector<HTMLElement>(
+      `[data-book-relationships-toggle="read-${readId}"]`,
+    );
+    targetEl?.scrollIntoView({ block: "center" });
+    targetEl?.focus({ preventScroll: true });
+  }
+
+  // A link followed from the shortlist waits here until history has loaded.
+  $effect(() => {
+    const readId = focusReadId;
+    if (!readId || !isOpen) return;
+    if (!synchronizedReadingHistory.some((entry) => entry.id === readId)) return;
+    untrack(() => {
+      onReadFocused?.();
+      void focusLinkedRead(readId);
+    });
   });
 
   const initialCache = untrack(() =>
@@ -7021,6 +7127,13 @@
                 historyListsPanelOpen = true;
                 void refreshHistoryCustomLists();
               }}
+            />
+            <BookRelationshipsControl
+              target={{ kind: "read", id: item.id, title: item.title, author: item.author }}
+              relationships={effectiveBookRelationships}
+              {profileHeaders}
+              onRelationshipsChanged={refreshHistoryBookRelationships}
+              onNavigateToBook={handleNavigateToLinkedBook}
             />
             <div class="flex flex-wrap items-center gap-2">
               <button

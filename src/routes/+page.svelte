@@ -60,9 +60,16 @@
   import LogoutMenuForm from "#lib/components/LogoutMenuForm.svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import ExternalLookupControl from "#lib/components/reader/ExternalLookupControl.svelte";
+  import BookRelationshipsControl from "#lib/components/reader/BookRelationshipsControl.svelte";
   import CustomListPicker from "#lib/components/reader/CustomListPicker.svelte";
   import CustomListsPanel from "#lib/components/reader/CustomListsPanel.svelte";
   import PrintableChecklistSheet from "#lib/components/reader/PrintableChecklistSheet.svelte";
+  import {
+    normalizeBookRelationships,
+    type BookRelationshipBookRef,
+    type BookRelationshipRecord,
+    showsBookRelationships,
+  } from "#lib/book-relationships.js";
   import SavedViewsBar from "#lib/components/reader/SavedViewsBar.svelte";
   import ShortlistInsightsCard from "#lib/components/reader/ShortlistInsightsCard.svelte";
   import {
@@ -1796,6 +1803,51 @@
     reloadDetail: (id?: number | null) => Promise<void>;
   } | null>(null);
   let customListsFetchSeq = 0;
+  let bookRelationships = $state<BookRelationshipRecord[]>([]);
+  let bookRelationshipsFetchSeq = 0;
+
+  async function loadBookRelationships() {
+    const seq = ++bookRelationshipsFetchSeq;
+    try {
+      const response = await fetch("/api/relationships", {
+        headers: { ...profileHeaders },
+      });
+      if (!response.ok) return;
+      const payload = (await response.json().catch(() => ({}))) as {
+        relationships?: unknown;
+      };
+      if (seq !== bookRelationshipsFetchSeq) return;
+      bookRelationships = normalizeBookRelationships(payload.relationships);
+    } catch {
+      // Non-fatal: relationship controls surface their own inline errors.
+    }
+  }
+
+  let focusReadId = $state<number | null>(null);
+
+  function navigateToLinkedBook(book: BookRelationshipBookRef) {
+    if (book.book_type === "candidate" && book.candidate_id) {
+      const targetId = book.candidate_id;
+      clearFiltersForView("saved");
+      go("saved");
+      void tick().then(() => {
+        if (typeof document === "undefined") return;
+        const card = document.querySelector<HTMLElement>(
+          `article[data-book-card="${targetId}"]`,
+        );
+        if (card) {
+          jumpToSpotlightCard(targetId);
+        } else if (book.title.trim()) {
+          setSearchForView("saved", book.title.trim());
+        }
+      });
+      return;
+    }
+    if (book.book_type === "read" && book.read_id) {
+      focusReadId = book.read_id;
+      go("decisions", "read");
+    }
+  }
 
   async function loadCustomLists(force = false) {
     if (!force && customListsLoaded) return;
@@ -1840,6 +1892,8 @@
     customListsPanelOpen = false;
     selectedCustomListId = null;
     shortlistChecklistAnnouncement = "";
+    bookRelationships = [];
+    bookRelationshipsFetchSeq += 1;
   });
 
   $effect(() => {
@@ -1849,6 +1903,14 @@
       customListsPanelOpen
     ) {
       void loadCustomLists(false);
+    }
+  });
+
+  // Reload on every visit: reads and shortlist books change from other views.
+  $effect(() => {
+    void data.user?.profile_id;
+    if (showsBookRelationships(activeView, decisionFilter)) {
+      untrack(() => void loadBookRelationships());
     }
   });
   const hasUncommittedBookStatusOverrides = $derived(
@@ -7797,6 +7859,7 @@
       if (customListsLoaded || customListsPanelOpen) {
         void loadCustomLists(true);
       }
+      void loadBookRelationships();
     }
     if (delta.books?.length) {
       unknownBookIds = commitBookStatusDeltas(delta.books, fallbackSnapshots, {
@@ -12019,6 +12082,7 @@
 
   async function refreshAfterRemoveRead() {
     await runCoordinatedWorkspaceRefresh({ preserveReadingHistory: true });
+    await loadBookRelationships();
     if (customListsLoaded || customListsPanelOpen) {
       await loadCustomLists(true);
     }
@@ -16123,6 +16187,13 @@
                     onListsChanged={() => loadCustomLists(true)}
                     onOpenList={openCustomListDetail}
                   />
+                  <BookRelationshipsControl
+                    target={{ kind: "candidate", id: book.id, title: book.title, author: book.author }}
+                    relationships={bookRelationships}
+                    {profileHeaders}
+                    onRelationshipsChanged={() => loadBookRelationships()}
+                    onNavigateToBook={navigateToLinkedBook}
+                  />
                   {@const bookOwned = Boolean(book.owned)}
                   {@const bookFormat = normalizeBookFormat(book.book_format) ?? ""}
                   {@const bookMetaPending = pendingBookMetadataIds.has(book.id)}
@@ -17369,6 +17440,12 @@
             onScoreJobQueued={handleReaderScoreJobQueued}
             {customLists}
             onRefreshCustomLists={() => loadCustomLists(true)}
+            {bookRelationships}
+            onRefreshBookRelationships={() => loadBookRelationships()}
+            {focusReadId}
+            onReadFocused={() => (focusReadId = null)}
+            onClearSearch={() => clearFiltersForView("decisions")}
+            onNavigateToLinkedBook={navigateToLinkedBook}
             dnfDecisions={wrapUpDnfDecisions}
             decisionsHasMore={unfilteredDecisionsHasMore}
             shortlistBooks={workspaceShortlistBooks}

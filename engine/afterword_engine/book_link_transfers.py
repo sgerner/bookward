@@ -6,6 +6,7 @@ import sqlite3
 from typing import Any, Literal
 
 from .book_loans import BookLoanTransferConflictError
+from .book_relationships import reparent_book_relationships_in_connection
 from .custom_lists import (
     CUSTOM_LIST_NOTE_MERGE_SEPARATOR,
     MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
@@ -185,6 +186,7 @@ def transfer_book_links_in_connection(
             "custom_list_items": 0,
             "reading_challenge_prompts": 0,
             "book_loans": 0,
+            "book_relationships": 0,
         }
 
     # --- Phase 1: Pre-flight validation (read-only) ---
@@ -328,8 +330,17 @@ def transfer_book_links_in_connection(
             )
             transferred_loans = int(cur.rowcount or 0)
 
+    rel_transfer = reparent_book_relationships_in_connection(
+        con,
+        source_kind=source_kind,
+        source_ids=[clean_source_id],
+        target_kind=target_kind,
+        target_id=clean_target_id,
+    )
+
     return {
         "custom_list_items": transferred_list_items,
         "reading_challenge_prompts": transferred_prompts,
         "book_loans": transferred_loans,
+        "book_relationships": rel_transfer["moved"],
     }
