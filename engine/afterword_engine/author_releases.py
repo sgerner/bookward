@@ -47,7 +47,18 @@ async def _search(
     payload = (await fetch(f"/search.json?{urlencode(parameters)}")).json()
     if not isinstance(payload, dict) or not isinstance(payload.get("docs"), list):
         raise ValueError("Open Library search returned an unexpected response")
+    if page == 1 and not payload["docs"] and int(payload.get("numFound") or 0) > 0:
+        raise ValueError("Open Library search omitted the results it counted")
     return payload
+
+
+_RATED_READS = (
+    "r.rating > 0 AND r.rating <= 5 AND COALESCE(r.exclude_from_recommendations, 0) = 0"
+)
+
+
+def has_rated_reads() -> bool:
+    return bool(rows(f"SELECT 1 FROM reads r WHERE {_RATED_READS} LIMIT 1"))
 
 
 def load_rated_works() -> dict[str, list[tuple[str, float]]]:
@@ -56,8 +67,7 @@ def load_rated_works() -> dict[str, list[tuple[str, float]]]:
         "SELECT r.author,r.rating,COALESCE(NULLIF(r.openlibrary_work_id,''),"
         "m.verified_work_id,'') AS work_id FROM reads r "
         "LEFT JOIN read_metadata m ON m.read_id=r.id "
-        "WHERE r.rating > 0 AND r.rating <= 5 "
-        "AND COALESCE(r.exclude_from_recommendations, 0) = 0 ORDER BY r.id"
+        f"WHERE {_RATED_READS} ORDER BY r.id"
     ):
         if re.fullmatch(r"/works/OL\d+W", read["work_id"]):
             works.setdefault(read["work_id"], []).append(
@@ -72,11 +82,13 @@ async def collect_author_releases(
     """Return Open Library documents, best-rated authors first."""
     ratings: dict[str, list[float]] = {}
     work_ids = list(works)
+    matched_a_read = False
     for start in range(0, len(work_ids), WORKS_PER_REQUEST):
         batch = work_ids[start : start + WORKS_PER_REQUEST]
         query = "key:(" + " OR ".join(f'"{work_id}"' for work_id in batch) + ")"
         payload = await _search(fetch, query, "key,author_key,author_name", len(batch))
         for document in payload["docs"]:
+            matched_a_read = matched_a_read or document.get("key") in works
             for author_key, name in zip(
                 document.get("author_key") or [], document.get("author_name") or []
             ):
@@ -84,6 +96,9 @@ async def collect_author_releases(
                     # Skip translators and narrators the read does not credit.
                     if _name_key(name) and _name_key(name) in read_author:
                         ratings.setdefault(author_key, []).append(rating)
+    # An outage can answer with nothing, which must not read as "no authors".
+    if works and not matched_a_read:
+        raise ValueError("Open Library search found none of the rated books")
     averages = {
         author_key: sum(values) / len(values)
         for author_key, values in ratings.items()
@@ -107,6 +122,9 @@ async def collect_author_releases(
             found.update({str(document.get("key")): document for document in payload["docs"]})
             if page * RESULTS_PER_REQUEST >= int(payload.get("numFound") or 0):
                 break
+
+    if found and not any(str(doc.get("title") or "").strip() for doc in found.values()):
+        raise ValueError("Open Library search returned no readable books")
 
     releases = []
     for document in found.values():

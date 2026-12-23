@@ -41,6 +41,7 @@ from .author_releases import (
     AUTHOR_RELEASES_URL,
     load_rated_works,
     collect_author_releases,
+    has_rated_reads,
 )
 from .book_awards import (
     award_dedupe_key,
@@ -4622,6 +4623,9 @@ _LAST_SOURCE_PARSE_URL: ContextVar[str] = ContextVar(
 _LAST_SOURCE_PARSE_TITLE: ContextVar[str] = ContextVar(
     "bookward_last_source_parse_title", default=""
 )
+_AWAITING_WORK_IDS: ContextVar[bool] = ContextVar(
+    "bookward_awaiting_work_ids", default=False
+)
 
 
 def _source_client():
@@ -8043,6 +8047,8 @@ async def _fetch_and_parse_source(
     effective_lifecycle = "one_time" if lifecycle == "one_time" else "permanent"
     if url == AUTHOR_RELEASES_URL:
         works = await asyncio.to_thread(load_rated_works)
+        if not works:
+            _AWAITING_WORK_IDS.set(await asyncio.to_thread(has_rated_reads))
         async with _shared_or_owned_source_client() as client:
             documents = await collect_author_releases(
                 lambda path: _request_openlibrary_json(client, path), works
@@ -13771,8 +13777,11 @@ def _finalize_scanned_source_items(
             normalize_key(item["title"], item.get("author", "Unknown author"))
             for item in items
         ]
+        is_author_releases = source.get("url") == AUTHOR_RELEASES_URL
+        # Rated books still waiting for a work ID say nothing about new releases.
+        awaiting_work_ids = is_author_releases and _AWAITING_WORK_IDS.get()
         allow_empty_scan = (
-            source.get("url") == AUTHOR_RELEASES_URL and raw_count == 0
+            is_author_releases and raw_count == 0 and not awaiting_work_ids
         )
         if seen or allow_empty_scan:
             unique_seen = list(dict.fromkeys(seen))
@@ -13826,6 +13835,12 @@ def _finalize_scanned_source_items(
                           )
                           AND NOT EXISTS (
                               SELECT 1 FROM librarr_imports li WHERE li.candidate_id=candidates.id
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM custom_list_items i WHERE i.candidate_id=candidates.id
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM book_loans l WHERE l.candidate_id=candidates.id
                           )""",
                         batch,
                     )
@@ -13840,6 +13855,8 @@ def _finalize_scanned_source_items(
             # delete previously discovered candidates or overwrite the age of
             # the last good scan.
             status = "filtered:0" if raw_count else "empty:0"
+            if awaiting_work_ids:
+                status = "deferred:0"
             con.execute(
                 "UPDATE sources SET last_status=?, last_attempted_at=CURRENT_TIMESTAMP WHERE id=?",
                 (status, source["id"]),
@@ -13861,6 +13878,7 @@ def _finalize_scanned_source_items(
 async def scan_source(source):
     _LAST_SOURCE_PARSE_URL.set("")
     _LAST_SOURCE_PARSE_TITLE.set("")
+    _AWAITING_WORK_IDS.set(False)
     source_lifecycle = (
         "one_time" if source.get("lifecycle") == "one_time" else "permanent"
     )

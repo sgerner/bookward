@@ -270,3 +270,107 @@ def test_regular_web_source_zero_items_keeps_empty_zero_and_candidates(library, 
     assert updated["last_attempted_at"] is not None
     assert len(rows("SELECT * FROM candidate_sources WHERE source_id=?", (source_id,))) == 1
     assert rows("SELECT title FROM candidates WHERE id=?", (candidate_id,)) == [{"title": "Existing Book"}]
+
+
+def _scanned(monkeypatch):
+    _stub_enrichment(monkeypatch)
+    catalog(monkeypatch)
+    source = _author_releases_source()
+    assert asyncio.run(ingestion.scan_source(source)) == 2
+    return source
+
+
+def _status(source):
+    return row("SELECT last_status FROM sources WHERE id=?", (source["id"],))["last_status"]
+
+
+def _linked(source):
+    return len(rows("SELECT * FROM candidate_sources WHERE source_id=?", (source["id"],)))
+
+
+@pytest.mark.parametrize(
+    ("lookup", "releases"),
+    [
+        ({"numFound": 0, "docs": []}, None),
+        ({"numFound": 1, "docs": [{"error": "degraded"}]}, None),
+        (None, {"numFound": 500, "docs": []}),
+        (None, {"numFound": 1, "docs": [{"key": "/works/OL50W", "language": ["eng"]}]}),
+    ],
+)
+def test_implausibly_empty_results_fail_the_scan_and_prune_nothing(
+    library, monkeypatch, lookup, releases
+):
+    source = _scanned(monkeypatch)
+    healthy = ingestion._request_openlibrary_json
+
+    async def degraded(client, path):
+        is_lookup = parse_qs(urlsplit(path).query)["q"][0].startswith("key:")
+        payload = lookup if is_lookup else releases
+        if payload is None:
+            return await healthy(client, path)
+        return SimpleNamespace(json=lambda: payload)
+
+    monkeypatch.setattr(ingestion, "_request_openlibrary_json", degraded)
+
+    with pytest.raises(ValueError, match="Open Library search"):
+        asyncio.run(ingestion.scan_source(source))
+    assert _linked(source) == 2
+
+
+@pytest.mark.parametrize(
+    "releases",
+    [[], [release(60, "OL1A", "Buch", language=["ger"], isbn=["9783161484100"])]],
+)
+def test_no_releases_or_only_filtered_ones_stays_healthy(library, monkeypatch, releases):
+    source = _scanned(monkeypatch)
+    monkeypatch.setattr("test_author_releases.RELEASES", releases)
+
+    assert asyncio.run(ingestion.scan_source(source)) == 0
+    assert _status(source) == "ok:0"
+    assert _linked(source) == 0
+
+
+def test_rated_books_waiting_for_work_ids_prune_nothing(library, monkeypatch):
+    source = _scanned(monkeypatch)
+    with transaction() as con:
+        # A title change clears the resolved work ID until it is looked up again.
+        con.execute("UPDATE reads SET title=title || ' (reissue)'")
+
+    assert asyncio.run(ingestion.scan_source(source)) == 0
+    assert _status(source) == "deferred:0"
+    assert _linked(source) == 2
+
+
+@pytest.mark.parametrize("keeps_a_release", [False, True])
+def test_pruning_keeps_listed_and_loaned_candidates(library, monkeypatch, keeps_a_release):
+    source = _scanned(monkeypatch)
+    ids = {c["title"]: c["id"] for c in rows("SELECT id, title FROM candidates")}
+    listed, loaned = ids["Great Book"], ids["Fair Book"]
+    with transaction() as con:
+        list_id = con.execute("INSERT INTO custom_lists(name) VALUES('Later')").lastrowid
+        con.execute(
+            "INSERT INTO custom_list_items(list_id, candidate_id, position) VALUES(?, ?, 1)",
+            (list_id, listed),
+        )
+        con.execute(
+            "INSERT INTO book_loans(candidate_id, direction, counterparty, loaned_at) "
+            "VALUES(?, 'borrowed', 'Sam', '2026-01-01')",
+            (loaned,),
+        )
+        con.execute("UPDATE candidates SET status='recommended' WHERE id=?", (listed,))
+        con.execute("DELETE FROM reads WHERE ?=0", (keeps_a_release,))
+    if keeps_a_release:
+        # Both books drop off a non-empty result.
+        monkeypatch.setattr(
+            "test_author_releases.RELEASES",
+            [release(61, "OL1A", "Newer Book", isbn=["9780306406157"])],
+        )
+
+    asyncio.run(ingestion.scan_source(source))
+
+    for candidate_id in (listed, loaned):
+        assert row(
+            "SELECT status, source_id FROM candidates WHERE id=?", (candidate_id,)
+        ) == {"status": "new", "source_id": None}
+    assert len(rows("SELECT * FROM custom_list_items")) == 1
+    assert row("SELECT candidate_id FROM book_loans") == {"candidate_id": loaned}
