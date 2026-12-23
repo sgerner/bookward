@@ -14722,20 +14722,20 @@
                     data-shortlist-checklist-options
                     class="flex w-full flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 text-xs text-surface-700-300"
                   >
-                    <label class="inline-flex cursor-pointer items-center gap-1.5">
+                    <label class="inline-flex min-h-10 cursor-pointer items-center gap-2">
                       <input
                         type="checkbox"
                         data-shortlist-checklist-exclude-owned
-                        class="checkbox h-3.5 w-3.5"
+                        class="checkbox size-6"
                         bind:checked={shortlistChecklistExcludeOwned}
                       />
                       <span>Exclude owned books</span>
                     </label>
-                    <label class="inline-flex cursor-pointer items-center gap-1.5">
+                    <label class="inline-flex min-h-10 cursor-pointer items-center gap-2">
                       <input
                         type="checkbox"
                         data-shortlist-checklist-include-notes
-                        class="checkbox h-3.5 w-3.5"
+                        class="checkbox size-6"
                         bind:checked={shortlistChecklistIncludeNotes}
                       />
                       <span>Include personal notes</span>

@@ -925,11 +925,11 @@
           </div>
           {#if detail.items.length > 0}
             <div class="mb-3 flex flex-wrap items-center gap-3 text-xs text-surface-700-300">
-              <label class="inline-flex cursor-pointer items-center gap-1.5">
+              <label class="inline-flex min-h-10 cursor-pointer items-center gap-2">
                 <input
                   type="checkbox"
                   data-custom-list-checklist-include-notes
-                  class="checkbox h-3.5 w-3.5"
+                  class="checkbox size-6"
                   bind:checked={checklistIncludeNotes}
                 />
                 <span>Include personal notes in checklist</span>
