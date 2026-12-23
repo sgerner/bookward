@@ -20,7 +20,6 @@ import {
   normalizeAudioPlaybackSpeed,
   normalizePagesPerHour,
   normalizeReadingSpeedPreferences,
-  resetReadingSpeedPreferences,
   saveReadingSpeedPreferences,
 } from "./reading-time.js";
 
@@ -215,51 +214,60 @@ describe("reading-time localStorage persistence and safe fallbacks", () => {
     vi.unstubAllGlobals();
   });
 
-  it("saves, loads, and resets normalized preferences via storage", () => {
+  it("keeps each profile's speeds separate", () => {
     const storage = createMemoryStorage();
-    expect(loadReadingSpeedPreferences(storage)).toEqual(
+    saveReadingSpeedPreferences(
+      { pagesPerHour: 120, audioPlaybackSpeed: 2 },
+      "alice",
+      storage,
+    );
+    expect(loadReadingSpeedPreferences("alice", storage).pagesPerHour).toBe(120);
+    expect(loadReadingSpeedPreferences("bob", storage)).toEqual(
+      DEFAULT_READING_SPEED_PREFERENCES,
+    );
+  });
+  it("saves and loads normalized preferences via storage", () => {
+    const storage = createMemoryStorage();
+    expect(loadReadingSpeedPreferences(undefined, storage)).toEqual(
       DEFAULT_READING_SPEED_PREFERENCES,
     );
 
     const saved = saveReadingSpeedPreferences(
       { pagesPerHour: 65, audioPlaybackSpeed: 1.75 },
+      undefined,
       storage,
     );
     expect(saved).toEqual({ pagesPerHour: 65, audioPlaybackSpeed: 1.75 });
     expect(storage.getItem(READING_SPEED_STORAGE_KEY)).toBe(
       JSON.stringify({ pagesPerHour: 65, audioPlaybackSpeed: 1.75 }),
     );
-    expect(loadReadingSpeedPreferences(storage)).toEqual({
+    expect(loadReadingSpeedPreferences(undefined, storage)).toEqual({
       pagesPerHour: 65,
       audioPlaybackSpeed: 1.75,
     });
-
-    const reset = resetReadingSpeedPreferences(storage);
-    expect(reset).toEqual(DEFAULT_READING_SPEED_PREFERENCES);
-    expect(storage.getItem(READING_SPEED_STORAGE_KEY)).toBeNull();
   });
 
   it("falls back safely on corrupted JSON, SSR (null storage), and throwing private browsing storage", () => {
     const corrupted = createMemoryStorage({
       [READING_SPEED_STORAGE_KEY]: "{not-valid-json",
     });
-    expect(loadReadingSpeedPreferences(corrupted)).toEqual(
+    expect(loadReadingSpeedPreferences(undefined, corrupted)).toEqual(
       DEFAULT_READING_SPEED_PREFERENCES,
     );
 
     const wrongType = createMemoryStorage({
       [READING_SPEED_STORAGE_KEY]: JSON.stringify(["unexpected"]),
     });
-    expect(loadReadingSpeedPreferences(wrongType)).toEqual(
+    expect(loadReadingSpeedPreferences(undefined, wrongType)).toEqual(
       DEFAULT_READING_SPEED_PREFERENCES,
     );
 
     // SSR / unavailable storage
-    expect(loadReadingSpeedPreferences(null)).toEqual(
+    expect(loadReadingSpeedPreferences(undefined, null)).toEqual(
       DEFAULT_READING_SPEED_PREFERENCES,
     );
     expect(
-      saveReadingSpeedPreferences({ pagesPerHour: 50, audioPlaybackSpeed: 1.5 }, null),
+      saveReadingSpeedPreferences({ pagesPerHour: 50, audioPlaybackSpeed: 1.5 }, undefined, null),
     ).toEqual({ pagesPerHour: 50, audioPlaybackSpeed: 1.5 });
 
     // Private browsing SecurityError
@@ -274,18 +282,16 @@ describe("reading-time localStorage persistence and safe fallbacks", () => {
         throw new Error("SecurityError: storage denied");
       },
     };
-    expect(loadReadingSpeedPreferences(throwingStorage)).toEqual(
+    expect(loadReadingSpeedPreferences(undefined, throwingStorage)).toEqual(
       DEFAULT_READING_SPEED_PREFERENCES,
     );
     expect(
       saveReadingSpeedPreferences(
         { pagesPerHour: 55, audioPlaybackSpeed: 1.25 },
+        undefined,
         throwingStorage,
       ),
     ).toEqual({ pagesPerHour: 55, audioPlaybackSpeed: 1.25 });
-    expect(resetReadingSpeedPreferences(throwingStorage)).toEqual(
-      DEFAULT_READING_SPEED_PREFERENCES,
-    );
 
     // Throwing globalThis.localStorage getter
     const originalDescriptor = Object.getOwnPropertyDescriptor(

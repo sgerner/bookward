@@ -540,8 +540,8 @@ describe("Shortlist insights panel and staleness filter pills in Chromium", () =
     );
   });
 
-  it("adjusts local reading/audio speeds, persists to localStorage, filters by time budget, and sorts by quickest finish", async () => {
-    await session.evaluate('localStorage.removeItem("bookward-reading-speed-v1")');
+  it("adjusts local reading/audio speeds, persists to localStorage, and filters by time budget", async () => {
+    await session.evaluate('localStorage.removeItem("bookward-reading-speed-v1:profile-shortlist-insights-1")');
     await mountFresh();
 
     // Expand insights panel
@@ -588,7 +588,7 @@ describe("Shortlist insights panel and staleness filter pills in Chromium", () =
 
     // Verify localStorage persistence
     const storedRaw = await session.evaluate<string>(
-      'localStorage.getItem("bookward-reading-speed-v1") ?? ""',
+      'localStorage.getItem("bookward-reading-speed-v1:profile-shortlist-insights-1") ?? ""',
     );
     expect(JSON.parse(storedRaw)).toEqual({
       pagesPerHour: 60,
@@ -621,32 +621,19 @@ describe("Shortlist insights panel and staleness filter pills in Chromium", () =
       "Cleared time-budget filter restored all 5 books",
     );
 
-    // Sort by Quickest finish:
-    // At 60 p/hr & 2.0x:
-    // 701 Recent Print Short: 220m
-    // 703 Stale Owned Audio Short: 240m
-    // 702 Quarter Ebook Medium: 380m
-    // 704 Year Old Long Fantasy: 620m
-    // 705 Undated Backlog Mystery: null (last)
-    await session.evaluate(`(() => {
-      const selects = [...document.querySelectorAll('select')];
-      const sortSelect = selects.find((el) => el.querySelector('option[value="quickest_finish"]'));
-      if (sortSelect instanceof HTMLSelectElement) {
-        sortSelect.value = 'quickest_finish';
-        sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
-      }
+    // Clearing the field keeps the saved speed; any whole number is valid
+    const field = await session.evaluate<{ value: string; valid: boolean }>(`(() => {
+      const input = document.querySelector('[data-shortlist-pages-per-hour]');
+      input.value = '';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      const value = input.value;
+      input.value = '42';
+      const valid = input.validity.valid;
+      input.value = value;
+      return { value, valid };
     })()`);
-    await waitForCondition(
-      'document.querySelectorAll("article h2")[1]?.textContent?.trim() === "Stale Owned Audio Short"',
-      "Shortlist sorted by quickest finish using saved speed preferences",
-    );
-    expect(await visibleCardTitles()).toEqual([
-      "Recent Print Short",
-      "Stale Owned Audio Short",
-      "Quarter Ebook Medium",
-      "Year Old Long Fantasy",
-      "Undated Backlog Mystery",
-    ]);
+    expect(field).toEqual({ value: "60", valid: true });
 
     // Remount fresh (simulating page reload) and verify localStorage speeds persist
     await mountFresh();
@@ -668,6 +655,6 @@ describe("Shortlist insights panel and staleness filter pills in Chromium", () =
       ),
     ).toBe("2");
 
-    await session.evaluate('localStorage.removeItem("bookward-reading-speed-v1")');
+    await session.evaluate('localStorage.removeItem("bookward-reading-speed-v1:profile-shortlist-insights-1")');
   });
 });

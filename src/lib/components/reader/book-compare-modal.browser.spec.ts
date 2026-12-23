@@ -815,64 +815,30 @@ describe("BookCompareModal in Chromium", () => {
     expect(result.hasHorizontalScrollInsideModal).toBe(true);
   });
 
-  it("updates estimated read and listen finish badges inline while keeping raw length visible", async () => {
+  it("shows estimated finish badges beside raw length, without speed controls", async () => {
     await session.setViewport(1280, 800);
     const result = await session.evaluate<{
-      initialReadBadge: string;
-      initialListenBadge: string;
-      updatedReadBadge: string;
-      updatedListenBadge: string;
-      rawPageTextPresent: boolean;
-      rawAudioTextPresent: boolean;
+      column: string;
+      controls: number;
     }>(`
       (async () => {
         document.getElementById('open-compare-2').click();
         await new Promise((r) => setTimeout(r, 40));
-
-        const initialReadBadge =
-          document.querySelector('[data-compare-est-read="101"]')?.textContent?.trim() ?? '';
-        const initialListenBadge =
-          document.querySelector('[data-compare-est-listen="101"]')?.textContent?.trim() ?? '';
-
-        const pagesInput = document.querySelector('[data-compare-pages-per-hour]');
-        if (pagesInput instanceof HTMLInputElement) {
-          pagesInput.value = '60';
-          pagesInput.dispatchEvent(new Event('input', { bubbles: true }));
-          pagesInput.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-        const audioSelect = document.querySelector('[data-compare-audio-speed]');
-        if (audioSelect instanceof HTMLSelectElement) {
-          audioSelect.value = '1.5';
-          audioSelect.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-        await new Promise((r) => setTimeout(r, 40));
-
-        const piranesiText =
+        const column =
           document.querySelector('[data-compare-book-column="101"]')?.textContent ?? '';
-        const updatedReadBadge =
-          document.querySelector('[data-compare-est-read="101"]')?.textContent?.trim() ?? '';
-        const updatedListenBadge =
-          document.querySelector('[data-compare-est-listen="101"]')?.textContent?.trim() ?? '';
-
+        const controls = document.querySelectorAll(
+          '[data-book-compare-scroll] input, [data-compare-speed-controls]',
+        ).length;
         document.querySelector('[data-book-compare-close]')?.click();
         await new Promise((r) => setTimeout(r, 30));
-
-        return {
-          initialReadBadge,
-          initialListenBadge,
-          updatedReadBadge,
-          updatedListenBadge,
-          rawPageTextPresent: piranesiText.includes('272 pages'),
-          rawAudioTextPresent: piranesiText.includes('6h 58m audio'),
-        };
+        return { column, controls };
       })()
     `);
 
-    expect(result.initialReadBadge).toBe("~6h 48m read");
-    expect(result.initialListenBadge).toBe("~6h 58m at 1.0x");
-    expect(result.updatedReadBadge).toBe("~4h 32m read");
-    expect(result.updatedListenBadge).toBe("~4h 39m at 1.5x");
-    expect(result.rawPageTextPresent).toBe(true);
-    expect(result.rawAudioTextPresent).toBe(true);
+    expect(result.column).toContain("272 pages");
+    expect(result.column).toContain("~6h 48m read");
+    expect(result.column).toContain("6h 58m audio");
+    expect(result.column).toContain("~6h 58m at 1.0x");
+    expect(result.controls).toBe(0);
   });
 });

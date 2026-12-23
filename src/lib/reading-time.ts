@@ -134,13 +134,21 @@ function getDefaultStorage(): Storage | null {
   }
 }
 
+// Each profile on a shared browser keeps its own pace.
+function storageKey(profileId: string | undefined): string {
+  return profileId
+    ? `${READING_SPEED_STORAGE_KEY}:${profileId}`
+    : READING_SPEED_STORAGE_KEY;
+}
+
 export function loadReadingSpeedPreferences(
+  profileId?: string,
   storage?: Pick<Storage, "getItem"> | null,
 ): ReadingSpeedPreferences {
   try {
     const target = storage === undefined ? getDefaultStorage() : storage;
     if (!target) return { ...DEFAULT_READING_SPEED_PREFERENCES };
-    const raw = target.getItem(READING_SPEED_STORAGE_KEY);
+    const raw = target.getItem(storageKey(profileId));
     if (!raw) return { ...DEFAULT_READING_SPEED_PREFERENCES };
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -156,32 +164,19 @@ export function loadReadingSpeedPreferences(
 
 export function saveReadingSpeedPreferences(
   prefs: Partial<ReadingSpeedPreferences>,
+  profileId?: string,
   storage?: Pick<Storage, "setItem"> | null,
 ): ReadingSpeedPreferences {
   const normalized = normalizeReadingSpeedPreferences(prefs);
   try {
     const target = storage === undefined ? getDefaultStorage() : storage;
     if (target) {
-      target.setItem(READING_SPEED_STORAGE_KEY, JSON.stringify(normalized));
+      target.setItem(storageKey(profileId), JSON.stringify(normalized));
     }
   } catch {
     // Ignore storage quota / private-browsing / SSR errors.
   }
   return normalized;
-}
-
-export function resetReadingSpeedPreferences(
-  storage?: Pick<Storage, "removeItem"> | null,
-): ReadingSpeedPreferences {
-  try {
-    const target = storage === undefined ? getDefaultStorage() : storage;
-    if (target) {
-      target.removeItem(READING_SPEED_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage errors.
-  }
-  return { ...DEFAULT_READING_SPEED_PREFERENCES };
 }
 
 function normalizePositivePageCount(

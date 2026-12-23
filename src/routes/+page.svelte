@@ -1033,8 +1033,9 @@
   let readingSpeedPreferences = $state<ReadingSpeedPreferences>({
     ...DEFAULT_READING_SPEED_PREFERENCES,
   });
-  onMount(() => {
-    readingSpeedPreferences = loadReadingSpeedPreferences();
+  const readingSpeedProfileId = $derived(data.user?.profile_id);
+  $effect(() => {
+    readingSpeedPreferences = loadReadingSpeedPreferences(readingSpeedProfileId);
   });
   let savedLength = $state<BookLengthBucket>(
     untrack(() =>
@@ -2441,7 +2442,10 @@
     savedTimeBudget = savedTimeBudget === bucket ? "" : bucket;
   }
   function updateReadingSpeedPreferences(next: ReadingSpeedPreferences) {
-    readingSpeedPreferences = saveReadingSpeedPreferences(next);
+    readingSpeedPreferences = saveReadingSpeedPreferences(
+      next,
+      readingSpeedProfileId,
+    );
   }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
@@ -4293,9 +4297,7 @@
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return reconciled;
       }
-      return sortShortlistBooks(reconciled, shortlistSort, {
-        speedPreferences: readingSpeedPreferences,
-      });
+      return sortShortlistBooks(reconciled, shortlistSort);
     }
     return sortShortlistBooks(
       savedBooks.filter(
@@ -4329,7 +4331,6 @@
           matchesShortlistAgeBucket(book.saved_at, savedAgeBucket),
       ),
       shortlistSort,
-      { speedPreferences: readingSpeedPreferences },
     );
   });
   const shortlistFiltersHideItems = $derived(
@@ -14582,8 +14583,6 @@
                   <option value="author">Author A–Z</option>
                   <option value="shortest">Shortest first</option>
                   <option value="longest">Longest first</option>
-                  <option value="quickest_finish">Quickest finish</option>
-                  <option value="longest_finish">Longest finish</option>
                 </LabeledSelect>
                 <div class="flex w-full flex-wrap items-center gap-2 pt-1">
                   <div
@@ -17520,7 +17519,6 @@
       statusAnnouncementKey={`shortlist-position-${shortlistPositionAnnouncementSeq}`}
       opener={compareModalOpener}
       fallback={resolveShortlistCompareFallback}
-      onChangeSpeedPreferences={updateReadingSpeedPreferences}
       onMoveToTop={handleCompareMoveToTop}
       onMarkRead={handleCompareMarkRead}
       onRemoveBook={removeBookFromCompare}

@@ -128,7 +128,9 @@
 
   function handlePagesCommit(event: Event) {
     const target = event.currentTarget as HTMLInputElement;
-    const next = normalizePagesPerHour(target.value);
+    const next = target.value.trim()
+      ? normalizePagesPerHour(target.value)
+      : normalizedSpeed.pagesPerHour;
     commitSpeed({ pagesPerHour: next });
     target.value = String(next);
   }
@@ -406,7 +408,7 @@
               inputmode="numeric"
               min={MIN_PAGES_PER_HOUR}
               max={MAX_PAGES_PER_HOUR}
-              step="5"
+              step="1"
               value={normalizedSpeed.pagesPerHour}
               oninput={handlePagesInput}
               onchange={handlePagesCommit}
