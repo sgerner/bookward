@@ -1172,3 +1172,106 @@ def test_sources_overview_opt_in_recommendation_genres_matches_discover_parity_a
     assert _table_counts() == before_counts
 
 
+def test_sources_overview_opt_in_recommendation_genres_preserves_duplicate_work_feedback_tie_break(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_workspace(tmp_path, monkeypatch)
+    headers = authenticated_headers()
+
+    with transaction() as con:
+        default_source_id = int(
+            con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        )
+        # Seed two editions of the same work with equal status and score, different genres,
+        # and opposing candidate ID vs latest feedback ID order:
+        # - lower_id has newer feedback -> must win in both Discover and genre-only overview
+        # - higher_id has older feedback -> must be deduplicated away in both paths
+        lower_id = _seed_candidate(
+            con,
+            title="Tie Break Novel",
+            author="Tie Break Author",
+            score=94.0,
+            source_id=default_source_id,
+            status="recommended",
+            genres=["Lower ID Newer Feedback Genre"],
+        )
+        higher_id = _seed_candidate(
+            con,
+            title="Tie Break Novel: A Novel",
+            author="Tie Break Author",
+            score=94.0,
+            source_id=default_source_id,
+            status="recommended",
+            genres=["Higher ID Older Feedback Genre"],
+        )
+        assert lower_id < higher_id
+
+        older_feedback_id = int(
+            con.execute(
+                "INSERT INTO feedback(candidate_id, action) VALUES(?, 'restore')",
+                (higher_id,),
+            ).lastrowid
+        )
+        newer_feedback_id = int(
+            con.execute(
+                "INSERT INTO feedback(candidate_id, action) VALUES(?, 'restore')",
+                (lower_id,),
+            ).lastrowid
+        )
+        assert newer_feedback_id > older_feedback_id
+
+        upsert_settings({"llm_rerank_enabled": "0"}, connection=con)
+
+    enrichment_calls: list[str] = []
+    original_attach_publication_years = main_module.attach_publication_years
+    original_fetch_active_loans = main_module.fetch_active_loans_by_candidate_ids
+    original_fetch_awards = main_module.fetch_awards_by_candidate_ids
+
+    def track_pub_years(*args, **kwargs):
+        enrichment_calls.append("attach_publication_years")
+        return original_attach_publication_years(*args, **kwargs)
+
+    def track_loans(*args, **kwargs):
+        enrichment_calls.append("fetch_active_loans_by_candidate_ids")
+        return original_fetch_active_loans(*args, **kwargs)
+
+    def track_awards(*args, **kwargs):
+        enrichment_calls.append("fetch_awards_by_candidate_ids")
+        return original_fetch_awards(*args, **kwargs)
+
+    with TestClient(app, headers=headers) as client:
+        discover_res = client.get(
+            "/api/overview",
+            params={
+                "view": "discover",
+                "track_impressions": "false",
+            },
+        )
+        assert discover_res.status_code == 200
+        discover_genres = discover_res.json()["recommendation_genres"]
+
+        monkeypatch.setattr(main_module, "attach_publication_years", track_pub_years)
+        monkeypatch.setattr(
+            main_module, "fetch_active_loans_by_candidate_ids", track_loans
+        )
+        monkeypatch.setattr(main_module, "fetch_awards_by_candidate_ids", track_awards)
+        enrichment_calls.clear()
+
+        opt_in_res = client.get(
+            "/api/overview",
+            params={
+                "view": "sources",
+                "track_impressions": "false",
+                "include_recommendation_genres": "true",
+            },
+        )
+
+    assert opt_in_res.status_code == 200
+    opt_in_genres = opt_in_res.json()["recommendation_genres"]
+    assert opt_in_genres == discover_genres
+    assert "Lower ID Newer Feedback Genre" in opt_in_genres
+    assert "Higher ID Older Feedback Genre" not in opt_in_genres
+    assert enrichment_calls == []
+
+
+

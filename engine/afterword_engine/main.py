@@ -6515,7 +6515,6 @@ def _overview_recommendation_genres(
         include_content_warnings=True,
         private=private,
         include_enrichments=False,
-        include_feedback_order=False,
     )
     return _distinct_genres(eligible_rows)
 
@@ -15823,7 +15822,6 @@ def _eligible_recommendation_rows(
     include_content_warnings: bool = True,
     private: dict[str, str] | None = None,
     include_enrichments: bool = True,
-    include_feedback_order: bool = True,
     eligibility_context: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     if candidate_ids is not None:
@@ -15916,16 +15914,6 @@ def _eligible_recommendation_rows(
             source_id=source_id,
         )
     else:
-        order_by_clause = (
-            " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, "
-            "c.score DESC, "
-            "COALESCE((SELECT f.id FROM feedback f WHERE f.candidate_id=c.id ORDER BY f.id DESC LIMIT 1), 0) DESC, "
-            "c.id DESC"
-            if include_feedback_order
-            else " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, "
-            "c.score DESC, "
-            "c.id DESC"
-        )
         query = (
             f"SELECT {select_fields} "
             "FROM candidates c "
@@ -15933,7 +15921,10 @@ def _eligible_recommendation_rows(
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE "
             + " AND ".join(clauses)
-            + order_by_clause
+            + " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, "
+            "c.score DESC, "
+            "COALESCE((SELECT f.id FROM feedback f WHERE f.candidate_id=c.id ORDER BY f.id DESC LIMIT 1), 0) DESC, "
+            "c.id DESC"
         )
     result = (
         [dict(item) for item in connection.execute(query, params).fetchall()]
@@ -16226,7 +16217,6 @@ def _recommendation_rows(
         include_content_warnings=include_content_warnings,
         private=private,
         include_enrichments=True,
-        include_feedback_order=True,
         eligibility_context=eligibility_context,
     )
     read_identity_index = eligibility_context["read_identity_index"]
