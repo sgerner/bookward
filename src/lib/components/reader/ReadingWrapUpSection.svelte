@@ -1188,6 +1188,82 @@
           </div>
         </div>
 
+        <div
+          data-wrap-up-world-coverage
+          class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+        >
+          <div class="mb-2.5 flex flex-wrap items-baseline justify-between gap-2">
+            <h4 class="text-xs font-semibold text-surface-950-50">
+              World &amp; translation coverage
+            </h4>
+            {#if wrapUp.worldCoverage.hasAnyCoverage}
+              <p class="text-[11px] text-surface-700-300 tabular-nums" data-wrap-up-world-coverage-stats>
+                {wrapUp.worldCoverage.translatedCount} translated ({Math.round(wrapUp.worldCoverage.translatedPercentage)}%) · {wrapUp.worldCoverage.distinctLanguageCount} {wrapUp.worldCoverage.distinctLanguageCount === 1 ? "language" : "languages"} · {wrapUp.worldCoverage.distinctCountryCount} {wrapUp.worldCoverage.distinctCountryCount === 1 ? "country" : "countries"} · {wrapUp.worldCoverage.coveredRegionCount}/6 regions
+              </p>
+            {/if}
+          </div>
+          {#if wrapUp.worldCoverage.hasAnyCoverage}
+            <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div class="space-y-2.5">
+                <div>
+                  <p class="mb-1 text-[11px] font-medium text-surface-700-300">Languages</p>
+                  {#if wrapUp.worldCoverage.topLanguages.length > 0}
+                    <div class="flex flex-wrap gap-1.5" data-wrap-up-top-languages>
+                      {#each wrapUp.worldCoverage.topLanguages as lang (lang.name)}
+                        <span class="badge badge-sm preset-tonal-surface tabular-nums">
+                          {lang.name} · {lang.count}
+                        </span>
+                      {/each}
+                    </div>
+                  {:else}
+                    <p class="text-xs text-surface-600-400">No original languages tagged for {wrapUp.year}.</p>
+                  {/if}
+                </div>
+                <div>
+                  <p class="mb-1 text-[11px] font-medium text-surface-700-300">Countries</p>
+                  {#if wrapUp.worldCoverage.topCountries.length > 0}
+                    <div class="flex flex-wrap gap-1.5" data-wrap-up-top-countries>
+                      {#each wrapUp.worldCoverage.topCountries as entry (entry.name)}
+                        <span class="badge badge-sm preset-tonal-surface tabular-nums">
+                          {entry.name} · {entry.count}
+                        </span>
+                      {/each}
+                    </div>
+                  {:else}
+                    <p class="text-xs text-surface-600-400">No countries tagged for {wrapUp.year}.</p>
+                  {/if}
+                </div>
+              </div>
+              <div class="space-y-1.5" data-wrap-up-world-regions>
+                <p class="text-[11px] font-medium text-surface-700-300">Regions covered</p>
+                {#each wrapUp.worldCoverage.regions as region (region.region)}
+                  <div class="space-y-1" data-wrap-up-region={region.region}>
+                    <div class="flex items-center justify-between gap-2 text-xs tabular-nums">
+                      <span class="text-surface-800-200">{region.region}</span>
+                      <span class="text-surface-700-300">
+                        {region.count.toLocaleString("en-US")}{#if region.distinctCountries > 0}{" · "}{region.distinctCountries} {region.distinctCountries === 1 ? "country" : "countries"}{/if}
+                      </span>
+                    </div>
+                    <div
+                      class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                      aria-hidden="true"
+                    >
+                      <div
+                        class={`h-full rounded-full transition-[width] motion-reduce:transition-none ${region.count > 0 ? "bg-primary-500/80" : "bg-surface-500/40"}`}
+                        style={`width: ${region.percentage.toFixed(1)}%`}
+                      ></div>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            </div>
+          {:else}
+            <p data-wrap-up-world-coverage-empty class="text-xs text-surface-700-300">
+              No translation, language, or country metadata recorded for {wrapUp.year}.
+            </p>
+          {/if}
+        </div>
+
         <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
           <div
             data-wrap-up-highlights

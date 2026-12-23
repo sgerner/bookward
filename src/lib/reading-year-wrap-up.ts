@@ -45,6 +45,10 @@ import {
   type TopGenreSummary,
   type YearlyReadingGoalProgress,
 } from "./reading-history-taste-summary.js";
+import {
+  computeWorldCoverageSummary,
+  type WorldCoverageSummary,
+} from "./world-coverage.js";
 
 export type CompletionDatePrecision = "day" | "month" | "year";
 
@@ -172,6 +176,7 @@ export type ReadingYearWrapUp = {
   moods: MoodSummary[];
   paces: PaceSummary[];
   spending: YearScopedSpendingSummary;
+  worldCoverage: WorldCoverageSummary;
 };
 
 export type WrapUpDimensionShift = {
@@ -870,6 +875,7 @@ export function computeReadingYearWrapUp(
   const spending = computeYearScopedSpending(items, year, {
     finishedItemsInYear: finishedSourceItems,
   });
+  const worldCoverage = computeWorldCoverageSummary(finishedSourceItems);
 
   return {
     year,
@@ -904,6 +910,7 @@ export function computeReadingYearWrapUp(
     moods,
     paces,
     spending,
+    worldCoverage,
   };
 }
 

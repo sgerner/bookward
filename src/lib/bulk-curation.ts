@@ -7,6 +7,13 @@ import {
   parsePersonalTagsPayload,
 } from "./personal-tags.js";
 
+import {
+  normalizeCountry,
+  normalizeOriginalLanguage,
+  parseCountryPayload,
+  parseOriginalLanguagePayload,
+} from "./world-coverage.js";
+
 export const MAX_BULK_CURATION_IDS = 100;
 
 export const BULK_CURATION_IDS_VALIDATION_MESSAGE = `Select between 1 and ${MAX_BULK_CURATION_IDS} books at a time.`;
@@ -15,6 +22,10 @@ export type BulkRecommendationItemResult = {
   id: number;
   tags: string[];
   previous_tags: string[];
+  original_language?: string | null;
+  previous_original_language?: string | null;
+  country?: string | null;
+  previous_country?: string | null;
   status: string;
   previous_status: string;
   shortlist_position?: number | null;
@@ -40,6 +51,10 @@ export type BulkReadingHistoryItemResult = {
   previous_tags: string[];
   exclude_from_recommendations: boolean;
   previous_excluded: boolean;
+  original_language?: string | null;
+  previous_original_language?: string | null;
+  country?: string | null;
+  previous_country?: string | null;
   source: string;
   changed: boolean;
   capped_tags: string[];
@@ -57,12 +72,16 @@ export type BulkReadingHistoryEditResponse = {
 export type BulkRecommendationRestoreItem = {
   id: number;
   tags: string[];
+  original_language?: string | null;
+  country?: string | null;
 };
 
 export type BulkReadingHistoryRestoreItem = {
   id: number;
   tags?: string[];
   exclude_from_recommendations?: boolean;
+  original_language?: string | null;
+  country?: string | null;
 };
 
 export function parseBulkTagInput(raw: string): {
@@ -158,9 +177,23 @@ export function parseBulkRecommendationRestoreItems(
     }
     const parsedTags = parsePersonalTagsPayload(record.tags ?? []);
     if (!parsedTags.ok) return parsedTags;
+    const entry: BulkRecommendationRestoreItem = {
+      id: record.id,
+      tags: parsedTags.value,
+    };
+    if (Object.prototype.hasOwnProperty.call(record, "original_language")) {
+      const parsedLang = parseOriginalLanguagePayload(record.original_language);
+      if (!parsedLang.ok) return parsedLang;
+      entry.original_language = parsedLang.value;
+    }
+    if (Object.prototype.hasOwnProperty.call(record, "country")) {
+      const parsedCountry = parseCountryPayload(record.country);
+      if (!parsedCountry.ok) return parsedCountry;
+      entry.country = parsedCountry.value;
+    }
     if (seen.has(record.id)) continue;
     seen.add(record.id);
-    result.push({ id: record.id, tags: parsedTags.value });
+    result.push(entry);
   }
   return { ok: true, value: result };
 }
@@ -209,6 +242,16 @@ export function parseBulkReadingHistoryRestoreItems(
       }
       entry.exclude_from_recommendations = record.exclude_from_recommendations;
     }
+    if (Object.prototype.hasOwnProperty.call(record, "original_language")) {
+      const parsedLang = parseOriginalLanguagePayload(record.original_language);
+      if (!parsedLang.ok) return parsedLang;
+      entry.original_language = parsedLang.value;
+    }
+    if (Object.prototype.hasOwnProperty.call(record, "country")) {
+      const parsedCountry = parseCountryPayload(record.country);
+      if (!parsedCountry.ok) return parsedCountry;
+      entry.country = parsedCountry.value;
+    }
     if (seen.has(record.id)) continue;
     seen.add(record.id);
     result.push(entry);
@@ -227,6 +270,22 @@ export function normalizeBulkRecommendationResponse(
       ...item,
       tags: normalizePersonalTags(item.tags),
       previous_tags: normalizePersonalTags(item.previous_tags),
+      ...(item.original_language !== undefined
+        ? { original_language: normalizeOriginalLanguage(item.original_language) }
+        : {}),
+      ...(item.previous_original_language !== undefined
+        ? {
+            previous_original_language: normalizeOriginalLanguage(
+              item.previous_original_language,
+            ),
+          }
+        : {}),
+      ...(item.country !== undefined
+        ? { country: normalizeCountry(item.country) }
+        : {}),
+      ...(item.previous_country !== undefined
+        ? { previous_country: normalizeCountry(item.previous_country) }
+        : {}),
       capped_tags: normalizePersonalTags(item.capped_tags),
     })),
     decisions: raw.decisions ?? [],

@@ -477,6 +477,12 @@ from .learning import (
     _run_impression,
     _validate_identifier,
 )
+from .world_coverage import (
+    normalize_country,
+    normalize_original_language,
+    validate_country_input,
+    validate_original_language_input,
+)
 from .read_dates import normalized_date_sql, read_day
 from .publication_year_metadata import attach_publication_years
 from .recommendation_filters import (
@@ -4734,6 +4740,20 @@ def _validate_contributor_credit_input(value: Any, field_name: str) -> str | Non
     return normalize_contributor_credit(value)
 
 
+def _validate_original_language_http(value: Any) -> str | None:
+    try:
+        return validate_original_language_input(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _validate_country_http(value: Any) -> str | None:
+    try:
+        return validate_country_input(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 class CandidateMetadataIn(BaseModel):
     owned: bool | None = None
     book_format: str | None = None
@@ -4741,6 +4761,8 @@ class CandidateMetadataIn(BaseModel):
     pace: str | None = None
     narrator: str | None = None
     translator: str | None = None
+    original_language: str | None = None
+    country: str | None = None
     audio_minutes: int | None = None
     shelf_location: str | None = None
     acquisition_source: str | None = None
@@ -4779,6 +4801,16 @@ class CandidateMetadataIn(BaseModel):
     @classmethod
     def validate_translator(cls, value: Any) -> str | None:
         return _validate_contributor_credit_input(value, "translator")
+
+    @field_validator("original_language", mode="before")
+    @classmethod
+    def validate_original_language(cls, value: Any) -> str | None:
+        return _validate_original_language_http(value)
+
+    @field_validator("country", mode="before")
+    @classmethod
+    def validate_country(cls, value: Any) -> str | None:
+        return _validate_country_http(value)
 
     @field_validator("audio_minutes", mode="before")
     @classmethod
@@ -4820,6 +4852,8 @@ class CandidateMetadataIn(BaseModel):
                 "pace",
                 "narrator",
                 "translator",
+                "original_language",
+                "country",
                 "audio_minutes",
                 "shelf_location",
                 "acquisition_source",
@@ -4831,7 +4865,7 @@ class CandidateMetadataIn(BaseModel):
         ):
             raise HTTPException(
                 400,
-                "Provide owned, book_format, moods, pace, narrator, translator, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, or recommended_by to update",
+                "Provide owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, or recommended_by to update",
             )
         return self
 
@@ -5093,6 +5127,8 @@ class MarkReadIn(BaseModel):
     book_format: str | None = None
     narrator: str | None = None
     translator: str | None = None
+    original_language: str | None = None
+    country: str | None = None
     audio_minutes: int | None = None
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     session_id: str | None = Field(
@@ -5146,6 +5182,16 @@ class MarkReadIn(BaseModel):
     def validate_translator(cls, value: Any) -> str | None:
         return _validate_contributor_credit_input(value, "translator")
 
+    @field_validator("original_language", mode="before")
+    @classmethod
+    def validate_original_language(cls, value: Any) -> str | None:
+        return _validate_original_language_http(value)
+
+    @field_validator("country", mode="before")
+    @classmethod
+    def validate_country(cls, value: Any) -> str | None:
+        return _validate_country_http(value)
+
     @field_validator("audio_minutes", mode="before")
     @classmethod
     def validate_audio_minutes(cls, value: Any) -> int | None:
@@ -5166,6 +5212,8 @@ class ReadingHistoryRatingIn(BaseModel):
     pace: str | None = None
     narrator: str | None = None
     translator: str | None = None
+    original_language: str | None = None
+    country: str | None = None
     audio_minutes: int | None = None
     content_warnings: str | None = None
     shelf_location: str | None = None
@@ -5252,6 +5300,16 @@ class ReadingHistoryRatingIn(BaseModel):
     def validate_translator(cls, value: Any) -> str | None:
         return _validate_contributor_credit_input(value, "translator")
 
+    @field_validator("original_language", mode="before")
+    @classmethod
+    def validate_original_language(cls, value: Any) -> str | None:
+        return _validate_original_language_http(value)
+
+    @field_validator("country", mode="before")
+    @classmethod
+    def validate_country(cls, value: Any) -> str | None:
+        return _validate_country_http(value)
+
     @field_validator("audio_minutes", mode="before")
     @classmethod
     def validate_audio_minutes(cls, value: Any) -> int | None:
@@ -5298,6 +5356,8 @@ class ReadingHistoryRatingIn(BaseModel):
                 "pace",
                 "narrator",
                 "translator",
+                "original_language",
+                "country",
                 "audio_minutes",
                 "content_warnings",
                 "shelf_location",
@@ -5309,7 +5369,7 @@ class ReadingHistoryRatingIn(BaseModel):
             & self.model_fields_set
         ):
             raise ValueError(
-                "Provide rating, read_at, review, review_dimensions, exclude_from_recommendations, tags, owned, book_format, moods, pace, narrator, translator, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, purchase_price, or recommended_by to update"
+                "Provide rating, read_at, review, review_dimensions, exclude_from_recommendations, tags, owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, purchase_price, or recommended_by to update"
             )
         return self
 
@@ -5502,11 +5562,23 @@ def _validate_positive_id_list(value: Any, label: str) -> list[int]:
 class BulkRecommendationRestoreItemIn(BaseModel):
     id: int = Field(gt=0)
     tags: list[str] = Field(default_factory=list)
+    original_language: str | None = None
+    country: str | None = None
 
     @field_validator("tags", mode="before")
     @classmethod
     def validate_tags(cls, value: Any) -> list[str]:
         return _validate_personal_tags(value)
+
+    @field_validator("original_language", mode="before")
+    @classmethod
+    def validate_original_language(cls, value: Any) -> str | None:
+        return _validate_original_language_http(value)
+
+    @field_validator("country", mode="before")
+    @classmethod
+    def validate_country(cls, value: Any) -> str | None:
+        return _validate_country_http(value)
 
 
 class BulkRecommendationsEditIn(BaseModel):
@@ -5514,6 +5586,8 @@ class BulkRecommendationsEditIn(BaseModel):
     add_tags: list[str] = Field(default_factory=list)
     remove_tags: list[str] = Field(default_factory=list)
     remove_from_shortlist: bool = False
+    original_language: str | None = None
+    country: str | None = None
     restore_items: list[BulkRecommendationRestoreItemIn] | None = Field(
         default=None, min_length=1, max_length=MAX_BULK_CURATION_IDS
     )
@@ -5532,6 +5606,16 @@ class BulkRecommendationsEditIn(BaseModel):
             return []
         return _validate_personal_tags(value)
 
+    @field_validator("original_language", mode="before")
+    @classmethod
+    def validate_original_language(cls, value: Any) -> str | None:
+        return _validate_original_language_http(value)
+
+    @field_validator("country", mode="before")
+    @classmethod
+    def validate_country(cls, value: Any) -> str | None:
+        return _validate_country_http(value)
+
     @model_validator(mode="after")
     def validate_operation(self) -> "BulkRecommendationsEditIn":
         if self.restore_items is not None:
@@ -5540,10 +5624,16 @@ class BulkRecommendationsEditIn(BaseModel):
             return self
         if not self.ids:
             raise ValueError("Select at least one book to edit")
-        if not self.add_tags and not self.remove_tags and not self.remove_from_shortlist:
+        if (
+            not self.add_tags
+            and not self.remove_tags
+            and not self.remove_from_shortlist
+            and "original_language" not in self.model_fields_set
+            and "country" not in self.model_fields_set
+        ):
             raise HTTPException(
                 400,
-                "Provide add_tags, remove_tags, or remove_from_shortlist to update.",
+                "Provide add_tags, remove_tags, remove_from_shortlist, original_language, or country to update.",
             )
         return self
 
@@ -5552,6 +5642,8 @@ class BulkReadingHistoryRestoreItemIn(BaseModel):
     id: int = Field(gt=0)
     tags: list[str] | None = None
     exclude_from_recommendations: bool | None = None
+    original_language: str | None = None
+    country: str | None = None
 
     @field_validator("tags", mode="before")
     @classmethod
@@ -5560,12 +5652,24 @@ class BulkReadingHistoryRestoreItemIn(BaseModel):
             return None
         return _validate_personal_tags(value)
 
+    @field_validator("original_language", mode="before")
+    @classmethod
+    def validate_original_language(cls, value: Any) -> str | None:
+        return _validate_original_language_http(value)
+
+    @field_validator("country", mode="before")
+    @classmethod
+    def validate_country(cls, value: Any) -> str | None:
+        return _validate_country_http(value)
+
 
 class BulkReadingHistoryEditIn(BaseModel):
     ids: list[int] = Field(default_factory=list, max_length=MAX_BULK_CURATION_IDS)
     add_tags: list[str] = Field(default_factory=list)
     remove_tags: list[str] = Field(default_factory=list)
     exclude_from_recommendations: bool | None = None
+    original_language: str | None = None
+    country: str | None = None
     restore_items: list[BulkReadingHistoryRestoreItemIn] | None = Field(
         default=None, min_length=1, max_length=MAX_BULK_CURATION_IDS
     )
@@ -5584,6 +5688,16 @@ class BulkReadingHistoryEditIn(BaseModel):
             return []
         return _validate_personal_tags(value)
 
+    @field_validator("original_language", mode="before")
+    @classmethod
+    def validate_original_language(cls, value: Any) -> str | None:
+        return _validate_original_language_http(value)
+
+    @field_validator("country", mode="before")
+    @classmethod
+    def validate_country(cls, value: Any) -> str | None:
+        return _validate_country_http(value)
+
     @model_validator(mode="after")
     def validate_operation(self) -> "BulkReadingHistoryEditIn":
         if self.restore_items is not None:
@@ -5596,10 +5710,12 @@ class BulkReadingHistoryEditIn(BaseModel):
             not self.add_tags
             and not self.remove_tags
             and self.exclude_from_recommendations is None
+            and "original_language" not in self.model_fields_set
+            and "country" not in self.model_fields_set
         ):
             raise HTTPException(
                 400,
-                "Provide add_tags, remove_tags, or exclude_from_recommendations to update.",
+                "Provide add_tags, remove_tags, exclude_from_recommendations, original_language, or country to update.",
             )
         return self
 
@@ -6355,6 +6471,10 @@ def _format_recommendation_item(
     formatted["pace"] = normalize_pace(formatted.get("pace"))
     formatted["narrator"] = normalize_contributor_credit(formatted.get("narrator"))
     formatted["translator"] = normalize_contributor_credit(formatted.get("translator"))
+    formatted["original_language"] = normalize_original_language(
+        formatted.get("original_language")
+    )
+    formatted["country"] = normalize_country(formatted.get("country"))
     formatted["audio_minutes"] = normalize_audio_minutes(formatted.get("audio_minutes"))
     formatted["shelf_location"] = normalize_shelf_location(
         formatted.get("shelf_location")
@@ -7149,6 +7269,9 @@ def _prepare_tracked_recommendations(
     book_format: str | None = None,
     narrator: str | None = None,
     translator: str | None = None,
+    translated_only: bool = False,
+    original_language: str | None = None,
+    country: str | None = None,
     on_loan_only: bool = False,
     sort: str | None = None,
     connection=None,
@@ -7222,6 +7345,9 @@ def _prepare_tracked_recommendations(
     clean_book_format = _validate_book_format_query(book_format)
     clean_narrator = normalize_contributor_credit(narrator)
     clean_translator = normalize_contributor_credit(translator)
+    clean_translated_only = bool(translated_only)
+    clean_original_language = normalize_original_language(original_language)
+    clean_country = normalize_country(country)
     clean_on_loan_only = bool(on_loan_only)
     is_filtered = bool(
         (search and search.strip())
@@ -7239,6 +7365,9 @@ def _prepare_tracked_recommendations(
         or clean_book_format is not None
         or clean_narrator is not None
         or clean_translator is not None
+        or clean_translated_only
+        or clean_original_language is not None
+        or clean_country is not None
         or clean_on_loan_only
         or clean_sort != "score"
     )
@@ -7649,6 +7778,9 @@ def _prepare_tracked_recommendations(
             book_format=clean_book_format,
             narrator=clean_narrator,
             translator=clean_translator,
+            translated_only=clean_translated_only,
+            original_language=clean_original_language,
+            country=clean_country,
             on_loan_only=clean_on_loan_only,
             sort=clean_sort,
             recommended_limit=recommended_limit,
@@ -7706,6 +7838,9 @@ def _prepare_tracked_recommendations(
         "book_format": clean_book_format,
         "narrator": clean_narrator,
         "translator": clean_translator,
+        "translated_only": clean_translated_only,
+        "original_language": clean_original_language,
+        "country": clean_country,
         "on_loan_only": clean_on_loan_only,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
@@ -7794,6 +7929,9 @@ def _complete_tracked_recommendations(
     book_format = prepared.get("book_format")
     narrator = prepared.get("narrator")
     translator = prepared.get("translator")
+    translated_only = bool(prepared.get("translated_only"))
+    original_language = prepared.get("original_language")
+    country = prepared.get("country")
     on_loan_only = bool(prepared.get("on_loan_only"))
     is_filtered = prepared["is_filtered"]
     identity_context = prepared.get("identity_context")
@@ -7901,6 +8039,9 @@ def _complete_tracked_recommendations(
                 or book_format is not None
                 or narrator is not None
                 or translator is not None
+                or translated_only
+                or original_language is not None
+                or country is not None
                 or on_loan_only
             ):
                 fallback_recommended = [
@@ -7916,6 +8057,9 @@ def _complete_tracked_recommendations(
                         book_format=book_format,
                         narrator=narrator,
                         translator=translator,
+                        translated_only=translated_only,
+                        original_language=original_language,
+                        country=country,
                         on_loan_only=on_loan_only,
                     )
                 ]
@@ -7932,6 +8076,9 @@ def _complete_tracked_recommendations(
                         book_format=book_format,
                         narrator=narrator,
                         translator=translator,
+                        translated_only=translated_only,
+                        original_language=original_language,
+                        country=country,
                         on_loan_only=on_loan_only,
                     )
                 ]
@@ -8207,6 +8354,9 @@ def _complete_tracked_recommendations(
                     or book_format is not None
                     or narrator is not None
                     or translator is not None
+                    or translated_only
+                    or original_language is not None
+                    or country is not None
                     or on_loan_only
                 ):
                     recommended = [
@@ -8222,6 +8372,9 @@ def _complete_tracked_recommendations(
                             book_format=book_format,
                             narrator=narrator,
                             translator=translator,
+                            translated_only=translated_only,
+                            original_language=original_language,
+                            country=country,
                             on_loan_only=on_loan_only,
                         )
                     ]
@@ -8238,6 +8391,9 @@ def _complete_tracked_recommendations(
                             book_format=book_format,
                             narrator=narrator,
                             translator=translator,
+                            translated_only=translated_only,
+                            original_language=original_language,
+                            country=country,
                             on_loan_only=on_loan_only,
                         )
                     ]
@@ -8736,6 +8892,9 @@ def tracked_recommendations_page(
     book_format: str | None = None,
     narrator: str | None = None,
     translator: str | None = None,
+    translated_only: bool = False,
+    original_language: str | None = None,
+    country: str | None = None,
     on_loan_only: bool = False,
     sort: str | None = None,
     connection=None,
@@ -8777,6 +8936,9 @@ def tracked_recommendations_page(
         book_format=book_format,
         narrator=narrator,
         translator=translator,
+        translated_only=translated_only,
+        original_language=original_language,
+        country=country,
         on_loan_only=on_loan_only,
         sort=sort,
         connection=connection,
@@ -8823,6 +8985,9 @@ def tracked_recommendations(
     book_format: str | None = None,
     narrator: str | None = None,
     translator: str | None = None,
+    translated_only: bool = False,
+    original_language: str | None = None,
+    country: str | None = None,
     on_loan_only: bool = False,
     sort: str | None = None,
     connection=None,
@@ -8867,6 +9032,9 @@ def tracked_recommendations(
             book_format=book_format,
             narrator=narrator,
             translator=translator,
+            translated_only=translated_only,
+            original_language=original_language,
+            country=country,
             on_loan_only=on_loan_only,
             sort=sort,
             connection=connection,
@@ -8917,6 +9085,9 @@ def tracked_recommendations(
             book_format=book_format,
             narrator=narrator,
             translator=translator,
+            translated_only=translated_only,
+            original_language=original_language,
+            country=country,
             on_loan_only=on_loan_only,
             sort=sort,
             connection=read_con,
@@ -9713,7 +9884,7 @@ def reading_history():
                     "r.source,r.created_at,r.openlibrary_work_id,"
                     "r.additional_authors,r.review,r.review_dimensions,"
                     "r.exclude_from_recommendations,r.tags,r.page_count,r.audio_minutes,"
-                    "r.owned,r.book_format,r.narrator,r.translator,r.content_warnings,"
+                    "r.owned,r.book_format,r.narrator,r.translator,r.original_language,r.country,r.content_warnings,"
                     "r.shelf_location,r.acquisition_source,r.acquired_at,r.purchase_price,r.recommended_by,"
                     "r.moods,r.pace,"
                     "m.read_id AS rm_read_id,"
@@ -9736,7 +9907,7 @@ def reading_history():
                 for item in connection.execute(
                     "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
                     "openlibrary_work_id,additional_authors,review,review_dimensions,"
-                    "exclude_from_recommendations,tags,page_count,audio_minutes,owned,book_format,narrator,translator,content_warnings,"
+                    "exclude_from_recommendations,tags,page_count,audio_minutes,owned,book_format,narrator,translator,original_language,country,content_warnings,"
                     "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace FROM reads "
                     f"ORDER BY {READS_RECENT_ORDER_SQL}"
                 ).fetchall()
@@ -9895,6 +10066,10 @@ def reading_history():
                     "pace": normalize_pace(raw.get("pace")),
                     "narrator": normalize_contributor_credit(raw.get("narrator")),
                     "translator": normalize_contributor_credit(raw.get("translator")),
+                    "original_language": normalize_original_language(
+                        raw.get("original_language")
+                    ),
+                    "country": normalize_country(raw.get("country")),
                     "audio_minutes": normalize_audio_minutes(raw.get("audio_minutes")),
                     "shelf_location": normalize_shelf_location(
                         raw.get("shelf_location")
@@ -10457,6 +10632,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     pace_updated = "pace" in payload.model_fields_set
     narrator_updated = "narrator" in payload.model_fields_set
     translator_updated = "translator" in payload.model_fields_set
+    original_language_updated = "original_language" in payload.model_fields_set
+    country_updated = "country" in payload.model_fields_set
     audio_minutes_updated = "audio_minutes" in payload.model_fields_set
     content_warnings_updated = "content_warnings" in payload.model_fields_set
     shelf_location_updated = "shelf_location" in payload.model_fields_set
@@ -10522,6 +10699,16 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             if translator_updated
             else normalize_contributor_credit(existing["translator"])
         )
+        new_original_language = (
+            payload.original_language
+            if original_language_updated
+            else normalize_original_language(existing["original_language"])
+        )
+        new_country = (
+            payload.country
+            if country_updated
+            else normalize_country(existing["country"])
+        )
         new_audio_minutes = (
             payload.audio_minutes
             if audio_minutes_updated
@@ -10576,7 +10763,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, source=?, review=?, review_dimensions=?, "
             "exclude_from_recommendations=?, tags=?, owned=?, book_format=?, "
-            "narrator=?, translator=?, audio_minutes=?, content_warnings=?, shelf_location=?, acquisition_source=?, "
+            "narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, content_warnings=?, shelf_location=?, acquisition_source=?, "
             "acquired_at=?, purchase_price=?, recommended_by=?, moods=?, pace=? WHERE id=?",
             (
                 new_rating,
@@ -10590,6 +10777,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 new_book_format,
                 new_narrator,
                 new_translator,
+                new_original_language,
+                new_country,
                 new_audio_minutes,
                 new_content_warnings,
                 new_shelf_location,
@@ -10717,18 +10906,24 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
     with transaction() as con:
         placeholders = ",".join("?" for _ in ids)
         rows = con.execute(
-            f"SELECT id, title, author, source, tags, exclude_from_recommendations FROM reads WHERE id IN ({placeholders})",
+            f"SELECT id, title, author, source, tags, exclude_from_recommendations, original_language, country FROM reads WHERE id IN ({placeholders})",
             ids,
         ).fetchall()
-        rows_by_id = {int(row["id"]): row for row in rows}
+        rows_by_id = {int(item["id"]): item for item in rows}
         found_ids = [read_id for read_id in ids if read_id in rows_by_id]
         newly_excluded_reads: list[dict[str, Any]] = []
+        bulk_original_language_set = "original_language" in payload.model_fields_set
+        bulk_country_set = "country" in payload.model_fields_set
 
         for read_id in found_ids:
-            row = rows_by_id[read_id]
-            previous_tags = parse_stored_personal_tags(row["tags"])
-            previous_excluded = bool(row["exclude_from_recommendations"])
-            previous_source = str(row["source"] or "manual")
+            item = rows_by_id[read_id]
+            previous_tags = parse_stored_personal_tags(item["tags"])
+            previous_excluded = bool(item["exclude_from_recommendations"])
+            previous_source = str(item["source"] or "manual")
+            previous_original_language = normalize_original_language(
+                item["original_language"]
+            )
+            previous_country = normalize_country(item["country"])
 
             capped_tags: list[str] = []
             if restore_map:
@@ -10743,6 +10938,16 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                     if restore_item.exclude_from_recommendations is not None
                     else previous_excluded
                 )
+                next_original_language = (
+                    restore_item.original_language
+                    if "original_language" in restore_item.model_fields_set
+                    else previous_original_language
+                )
+                next_country = (
+                    restore_item.country
+                    if "country" in restore_item.model_fields_set
+                    else previous_country
+                )
             else:
                 next_tags, capped_tags = _apply_bulk_personal_tag_delta(
                     previous_tags,
@@ -10754,20 +10959,42 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                     if payload.exclude_from_recommendations is not None
                     else previous_excluded
                 )
+                next_original_language = (
+                    payload.original_language
+                    if bulk_original_language_set
+                    else previous_original_language
+                )
+                next_country = (
+                    payload.country
+                    if bulk_country_set
+                    else previous_country
+                )
 
             tags_changed = next_tags != previous_tags
             exclusion_changed = next_excluded != previous_excluded
+            original_language_changed = (
+                next_original_language != previous_original_language
+            )
+            country_changed = next_country != previous_country
+            any_changed = (
+                tags_changed
+                or exclusion_changed
+                or original_language_changed
+                or country_changed
+            )
             next_source = previous_source
             if exclusion_changed and next_source == "demo":
                 next_source = "manual_history"
 
-            if tags_changed or exclusion_changed:
+            if any_changed:
                 con.execute(
-                    "UPDATE reads SET source=?, exclude_from_recommendations=?, tags=? WHERE id=?",
+                    "UPDATE reads SET source=?, exclude_from_recommendations=?, tags=?, original_language=?, country=? WHERE id=?",
                     (
                         next_source,
                         int(next_excluded),
                         json.dumps(next_tags, ensure_ascii=False),
+                        next_original_language,
+                        next_country,
                         read_id,
                     ),
                 )
@@ -10777,8 +11004,8 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                 if not previous_excluded and next_excluded:
                     newly_excluded_reads.append(
                         {
-                            "title": row["title"],
-                            "author": row["author"],
+                            "title": item["title"],
+                            "author": item["author"],
                         }
                     )
             if capped_tags:
@@ -10791,8 +11018,12 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                     "previous_tags": previous_tags,
                     "exclude_from_recommendations": next_excluded,
                     "previous_excluded": previous_excluded,
+                    "original_language": next_original_language,
+                    "previous_original_language": previous_original_language,
+                    "country": next_country,
+                    "previous_country": previous_country,
                     "source": next_source,
-                    "changed": tags_changed or exclusion_changed,
+                    "changed": any_changed,
                     "capped_tags": capped_tags,
                 }
             )
@@ -10953,6 +11184,10 @@ def _serialize_reading_history_read_row(
         "pace": normalize_pace(updated.get("pace")),
         "narrator": normalize_contributor_credit(updated.get("narrator")),
         "translator": normalize_contributor_credit(updated.get("translator")),
+        "original_language": normalize_original_language(
+            updated.get("original_language")
+        ),
+        "country": normalize_country(updated.get("country")),
         "audio_minutes": normalize_audio_minutes(updated.get("audio_minutes")),
         "shelf_location": normalize_shelf_location(updated.get("shelf_location")),
         "acquisition_source": normalize_acquisition_source(
@@ -15011,6 +15246,9 @@ def _recommendation_rows(
     book_format: str | None = None,
     narrator: str | None = None,
     translator: str | None = None,
+    translated_only: bool = False,
+    original_language: str | None = None,
+    country: str | None = None,
     on_loan_only: bool = False,
     sort: str | None = None,
     identity_context=None,
@@ -15207,6 +15445,9 @@ def _recommendation_rows(
     clean_book_format = _validate_book_format_query(book_format)
     clean_narrator = normalize_contributor_credit(narrator)
     clean_translator = normalize_contributor_credit(translator)
+    clean_translated_only = bool(translated_only)
+    clean_original_language = normalize_original_language(original_language)
+    clean_country = normalize_country(country)
     clean_on_loan_only = bool(on_loan_only)
     raw_started_series = (
         getattr(read_identity_index, "started_series", None)
@@ -15240,6 +15481,9 @@ def _recommendation_rows(
         or clean_book_format is not None
         or clean_narrator is not None
         or clean_translator is not None
+        or clean_translated_only
+        or clean_original_language is not None
+        or clean_country is not None
         or clean_on_loan_only
     )
     if muted_series and not is_decision_archive and not is_shortlist_only:
@@ -15413,6 +15657,9 @@ def _recommendation_rows(
                 book_format=clean_book_format,
                 narrator=clean_narrator,
                 translator=clean_translator,
+                translated_only=clean_translated_only,
+                original_language=clean_original_language,
+                country=clean_country,
                 on_loan_only=clean_on_loan_only,
             )
         ]
@@ -15636,6 +15883,9 @@ def recommendation_list(
     book_format: str | None = None,
     narrator: str | None = None,
     translator: str | None = None,
+    translated_only: bool = False,
+    original_language: str | None = None,
+    country: str | None = None,
     on_loan_only: bool = False,
     sort: str | None = None,
     recommended_limit: int | None = None,
@@ -15687,6 +15937,9 @@ def recommendation_list(
             book_format=book_format,
             narrator=narrator,
             translator=translator,
+            translated_only=translated_only,
+            original_language=original_language,
+            country=country,
             on_loan_only=on_loan_only,
             sort=sort,
             identity_context=identity_context,
@@ -15718,6 +15971,9 @@ def recommendation_list(
                 book_format=book_format,
                 narrator=narrator,
                 translator=translator,
+                translated_only=translated_only,
+                original_language=original_language,
+                country=country,
                 on_loan_only=on_loan_only,
                 identity_context=identity_context,
                 decision_index=decision_index,
@@ -15762,6 +16018,9 @@ def recommendation_list(
             book_format=book_format,
             narrator=narrator,
             translator=translator,
+            translated_only=translated_only,
+            original_language=original_language,
+            country=country,
             on_loan_only=on_loan_only,
             sort=sort,
             identity_context=identity_context,
@@ -15789,6 +16048,10 @@ def recommendation_list(
         item["pace"] = normalize_pace(item.get("pace"))
         item["narrator"] = normalize_contributor_credit(item.get("narrator"))
         item["translator"] = normalize_contributor_credit(item.get("translator"))
+        item["original_language"] = normalize_original_language(
+            item.get("original_language")
+        )
+        item["country"] = normalize_country(item.get("country"))
         item["audio_minutes"] = normalize_audio_minutes(item.get("audio_minutes"))
         item["shelf_location"] = normalize_shelf_location(item.get("shelf_location"))
         item["acquisition_source"] = normalize_acquisition_source(
@@ -15843,6 +16106,9 @@ def recommendations(
     book_format: Annotated[str | None, Query()] = None,
     narrator: Annotated[str | None, Query(max_length=300)] = None,
     translator: Annotated[str | None, Query(max_length=300)] = None,
+    translated_only: Annotated[bool, Query()] = False,
+    original_language: Annotated[str | None, Query(max_length=100)] = None,
+    country: Annotated[str | None, Query(max_length=100)] = None,
     on_loan_only: Annotated[bool, Query()] = False,
     sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
@@ -15878,6 +16144,8 @@ def recommendations(
     clean_book_format = _validate_book_format_query(book_format)
     clean_narrator = normalize_contributor_credit(narrator)
     clean_translator = normalize_contributor_credit(translator)
+    clean_original_language = normalize_original_language(original_language)
+    clean_country = normalize_country(country)
     page_summary: dict[str, Any] = {}
     effective_search_mode: Literal["literal", "semantic"] = "literal"
     semantic_query_vector: np.ndarray | None = None
@@ -15913,6 +16181,9 @@ def recommendations(
         book_format=clean_book_format,
         narrator=clean_narrator,
         translator=clean_translator,
+        translated_only=translated_only,
+        original_language=clean_original_language,
+        country=clean_country,
         on_loan_only=on_loan_only,
         sort=clean_sort,
         include_imported=status in {"saved", "imported", "all"},
@@ -15981,6 +16252,10 @@ def _mark_candidate_read_in_connection(
     narrator_provided: bool = False,
     translator: str | None = None,
     translator_provided: bool = False,
+    original_language: str | None = None,
+    original_language_provided: bool = False,
+    country: str | None = None,
+    country_provided: bool = False,
     audio_minutes: int | None = None,
     audio_minutes_provided: bool = False,
     strip_unverified_read_isbn: str = "",
@@ -16023,6 +16298,10 @@ def _mark_candidate_read_in_connection(
     candidate_format = normalize_book_format(candidate_dict.get("book_format"))
     candidate_narrator = normalize_contributor_credit(candidate_dict.get("narrator"))
     candidate_translator = normalize_contributor_credit(candidate_dict.get("translator"))
+    candidate_original_language = normalize_original_language(
+        candidate_dict.get("original_language")
+    )
+    candidate_country = normalize_country(candidate_dict.get("country"))
     candidate_audio_minutes = normalize_audio_minutes(candidate_dict.get("audio_minutes"))
     candidate_content_warnings = _normalize_content_warnings_note(
         candidate_dict.get("content_warnings")
@@ -16068,6 +16347,16 @@ def _mark_candidate_read_in_connection(
             if translator_provided
             else candidate_translator
         )
+        target_original_language = (
+            normalize_original_language(original_language)
+            if original_language_provided
+            else candidate_original_language
+        )
+        target_country = (
+            normalize_country(country)
+            if country_provided
+            else candidate_country
+        )
         target_audio_minutes = (
             normalize_audio_minutes(audio_minutes)
             if audio_minutes_provided
@@ -16075,10 +16364,10 @@ def _mark_candidate_read_in_connection(
         )
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
-            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,review_dimensions,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
+            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,audio_minutes,content_warnings,"
             "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -16097,6 +16386,8 @@ def _mark_candidate_read_in_connection(
                 target_book_format,
                 target_narrator,
                 target_translator,
+                target_original_language,
+                target_country,
                 target_audio_minutes,
                 candidate_content_warnings,
                 candidate_shelf_location,
@@ -16181,6 +16472,20 @@ def _mark_candidate_read_in_connection(
             if translator_provided
             else (existing_translator or candidate_translator)
         )
+        existing_original_language = normalize_original_language(
+            existing.get("original_language")
+        )
+        target_original_language = (
+            normalize_original_language(original_language)
+            if original_language_provided
+            else (existing_original_language or candidate_original_language)
+        )
+        existing_country = normalize_country(existing.get("country"))
+        target_country = (
+            normalize_country(country)
+            if country_provided
+            else (existing_country or candidate_country)
+        )
         existing_audio_minutes = normalize_audio_minutes(existing.get("audio_minutes"))
         target_audio_minutes = (
             normalize_audio_minutes(audio_minutes)
@@ -16217,7 +16522,7 @@ def _mark_candidate_read_in_connection(
         target_moods = merge_moods(existing.get("moods"), candidate_moods)
         target_pace = normalize_pace(existing.get("pace")) or candidate_pace
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, review_dimensions=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, audio_minutes=?, content_warnings=?, "
+            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, review_dimensions=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, content_warnings=?, "
             "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, moods=?, pace=? WHERE id=?",
             (
                 target_rating,
@@ -16231,6 +16536,8 @@ def _mark_candidate_read_in_connection(
                 target_book_format,
                 target_narrator,
                 target_translator,
+                target_original_language,
+                target_country,
                 target_audio_minutes,
                 target_content_warnings,
                 target_shelf_location,
@@ -16261,7 +16568,7 @@ def _mark_candidate_read_in_connection(
     if transfer_summary_out is not None:
         transfer_summary_out.update(transfer_summary)
     read = con.execute(
-        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
+        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,audio_minutes,content_warnings,"
         "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace "
         "FROM reads WHERE id=?",
         (read_row_id,),
@@ -16274,7 +16581,7 @@ def _mark_candidate_read_in_connection(
             (openlibrary_work_id, read["id"]),
         )
         read = con.execute(
-            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
+            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,audio_minutes,content_warnings,"
             "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace "
             "FROM reads WHERE id=?",
             (read["id"],),
@@ -16986,6 +17293,8 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     pace_updated = "pace" in payload.model_fields_set
     narrator_updated = "narrator" in payload.model_fields_set
     translator_updated = "translator" in payload.model_fields_set
+    original_language_updated = "original_language" in payload.model_fields_set
+    country_updated = "country" in payload.model_fields_set
     audio_minutes_updated = "audio_minutes" in payload.model_fields_set
     shelf_location_updated = "shelf_location" in payload.model_fields_set
     acquisition_source_updated = "acquisition_source" in payload.model_fields_set
@@ -16994,7 +17303,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     recommended_by_updated = "recommended_by" in payload.model_fields_set
     with transaction() as con:
         existing = con.execute(
-            "SELECT id, status, owned, book_format, moods, pace, narrator, translator, audio_minutes, "
+            "SELECT id, status, owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, "
             "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by "
             "FROM candidates WHERE id=?",
             (candidate_id,),
@@ -17032,6 +17341,16 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
             if translator_updated
             else normalize_contributor_credit(existing["translator"])
         )
+        next_original_language = (
+            payload.original_language
+            if original_language_updated
+            else normalize_original_language(existing["original_language"])
+        )
+        next_country = (
+            payload.country
+            if country_updated
+            else normalize_country(existing["country"])
+        )
         next_audio_minutes = (
             payload.audio_minutes
             if audio_minutes_updated
@@ -17063,7 +17382,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
             else normalize_recommended_by(existing["recommended_by"])
         )
         con.execute(
-            "UPDATE candidates SET owned=?, book_format=?, moods=?, pace=?, narrator=?, translator=?, audio_minutes=?, "
+            "UPDATE candidates SET owned=?, book_format=?, moods=?, pace=?, narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, "
             "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, "
             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (
@@ -17073,6 +17392,8 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
                 next_pace,
                 next_narrator,
                 next_translator,
+                next_original_language,
+                next_country,
                 next_audio_minutes,
                 next_shelf_location,
                 next_acquisition_source,
@@ -17091,6 +17412,8 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         "pace": next_pace,
         "narrator": next_narrator,
         "translator": next_translator,
+        "original_language": next_original_language,
+        "country": next_country,
         "audio_minutes": next_audio_minutes,
         "shelf_location": next_shelf_location,
         "acquisition_source": next_acquisition_source,
@@ -17859,7 +18182,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             con, exclude_quarantined=True
         )
         candidate = con.execute(
-            f"SELECT c.id,c.status,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.audio_minutes,c.content_warnings,"
+            f"SELECT c.id,c.status,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.original_language,c.country,c.audio_minutes,c.content_warnings,"
             f"c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,c.recommended_by,c.moods,c.pace,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
@@ -17915,6 +18238,11 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                 narrator_provided="narrator" in payload.model_fields_set,
                 translator=payload.translator,
                 translator_provided="translator" in payload.model_fields_set,
+                original_language=payload.original_language,
+                original_language_provided="original_language"
+                in payload.model_fields_set,
+                country=payload.country,
+                country_provided="country" in payload.model_fields_set,
                 audio_minutes=payload.audio_minutes,
                 audio_minutes_provided="audio_minutes" in payload.model_fields_set,
                 strip_unverified_read_isbn=(
@@ -17971,7 +18299,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     raise HTTPException(409, str(exc)) from exc
                 promoted_prompt_count += sibling_summary.get("reading_challenge_prompts", 0)
             refreshed_meta_row = con.execute(
-                "SELECT tags, owned, book_format, narrator, translator, audio_minutes, content_warnings, "
+                "SELECT tags, owned, book_format, narrator, translator, original_language, country, audio_minutes, content_warnings, "
                 "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, moods, pace "
                 "FROM reads WHERE id=?",
                 (read_id,),
@@ -17984,6 +18312,8 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     "book_format": refreshed_meta_row["book_format"],
                     "narrator": refreshed_meta_row["narrator"],
                     "translator": refreshed_meta_row["translator"],
+                    "original_language": refreshed_meta_row["original_language"],
+                    "country": refreshed_meta_row["country"],
                     "audio_minutes": refreshed_meta_row["audio_minutes"],
                     "content_warnings": refreshed_meta_row["content_warnings"],
                     "shelf_location": refreshed_meta_row["shelf_location"],
@@ -18038,6 +18368,8 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "pace": normalize_pace(read["pace"]),
         "narrator": normalize_contributor_credit(read["narrator"]),
         "translator": normalize_contributor_credit(read["translator"]),
+        "original_language": normalize_original_language(read["original_language"]),
+        "country": normalize_country(read["country"]),
         "audio_minutes": normalize_audio_minutes(read["audio_minutes"]),
         "shelf_location": normalize_shelf_location(read["shelf_location"]),
         "acquisition_source": normalize_acquisition_source(read["acquisition_source"]),
@@ -18311,7 +18643,7 @@ def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
         placeholders = ",".join("?" for _ in ids)
         rows_found = con.execute(
             "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, c.tags, "
-            "c.shortlist_position, "
+            "c.original_language, c.country, c.shortlist_position, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(q.flags_json, '[]') AS flags_json "
@@ -18321,22 +18653,39 @@ def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
             f"WHERE c.id IN ({placeholders})",
             ids,
         ).fetchall()
-        rows_by_id = {int(row["id"]): row for row in rows_found}
+        rows_by_id = {int(item["id"]): item for item in rows_found}
         original_shortlist_positions: dict[int, int | None] = {
-            int(row["id"]): _normalize_shortlist_position(row["shortlist_position"])
-            for row in rows_found
+            int(item["id"]): _normalize_shortlist_position(item["shortlist_position"])
+            for item in rows_found
         }
         found_ids = [candidate_id for candidate_id in ids if candidate_id in rows_by_id]
+        bulk_original_language_set = "original_language" in payload.model_fields_set
+        bulk_country_set = "country" in payload.model_fields_set
 
         for candidate_id in found_ids:
-            row = rows_by_id[candidate_id]
-            previous_tags = parse_stored_personal_tags(row["tags"])
-            previous_status = str(row["status"] or "")
+            item = rows_by_id[candidate_id]
+            previous_tags = parse_stored_personal_tags(item["tags"])
+            previous_status = str(item["status"] or "")
             previous_shortlist_position = original_shortlist_positions[candidate_id]
+            previous_original_language = normalize_original_language(
+                item["original_language"]
+            )
+            previous_country = normalize_country(item["country"])
             capped_tags: list[str] = []
 
             if restore_map:
-                next_tags = normalize_personal_tags(restore_map[candidate_id].tags)
+                restore_item = restore_map[candidate_id]
+                next_tags = normalize_personal_tags(restore_item.tags)
+                next_original_language = (
+                    restore_item.original_language
+                    if "original_language" in restore_item.model_fields_set
+                    else previous_original_language
+                )
+                next_country = (
+                    restore_item.country
+                    if "country" in restore_item.model_fields_set
+                    else previous_country
+                )
                 remove_this = False
             else:
                 next_tags, capped_tags = _apply_bulk_personal_tag_delta(
@@ -18344,25 +18693,44 @@ def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
                     add_tags=payload.add_tags,
                     remove_tags=payload.remove_tags,
                 )
+                next_original_language = (
+                    payload.original_language
+                    if bulk_original_language_set
+                    else previous_original_language
+                )
+                next_country = (
+                    payload.country
+                    if bulk_country_set
+                    else previous_country
+                )
                 remove_this = bool(
                     payload.remove_from_shortlist and previous_status in {"saved", "imported"}
                 )
 
             tags_changed = next_tags != previous_tags
+            original_language_changed = (
+                next_original_language != previous_original_language
+            )
+            country_changed = next_country != previous_country
+            metadata_changed = (
+                tags_changed or original_language_changed or country_changed
+            )
             target_status = previous_status
             decision_id: int | None = None
 
             if remove_this:
                 target_status = _resolve_restore_target_status(
-                    row,
+                    item,
                     previous_status=previous_status,
                     con=con,
                 )
                 con.execute(
-                    "UPDATE candidates SET status=?, shortlist_position=NULL, tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    "UPDATE candidates SET status=?, shortlist_position=NULL, tags=?, original_language=?, country=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (
                         target_status,
                         json.dumps(next_tags, ensure_ascii=False),
+                        next_original_language,
+                        next_country,
                         candidate_id,
                     ),
                 )
@@ -18410,10 +18778,15 @@ def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
                     decisions.append({"id": candidate_id, "decision_id": decision_id})
                 removed_ids.append(candidate_id)
                 updated_count += 1
-            elif tags_changed:
+            elif metadata_changed:
                 con.execute(
-                    "UPDATE candidates SET tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (json.dumps(next_tags, ensure_ascii=False), candidate_id),
+                    "UPDATE candidates SET tags=?, original_language=?, country=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (
+                        json.dumps(next_tags, ensure_ascii=False),
+                        next_original_language,
+                        next_country,
+                        candidate_id,
+                    ),
                 )
                 updated_count += 1
 
@@ -18425,12 +18798,16 @@ def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
                     "id": candidate_id,
                     "tags": next_tags,
                     "previous_tags": previous_tags,
+                    "original_language": next_original_language,
+                    "previous_original_language": previous_original_language,
+                    "country": next_country,
+                    "previous_country": previous_country,
                     "status": target_status,
                     "previous_status": previous_status,
                     "shortlist_position": None if remove_this else previous_shortlist_position,
                     "previous_shortlist_position": previous_shortlist_position,
                     "decision_id": decision_id,
-                    "changed": tags_changed or remove_this,
+                    "changed": metadata_changed or remove_this,
                     "capped_tags": capped_tags,
                 }
             )
@@ -23894,6 +24271,9 @@ def api_recommendations(
     book_format: Annotated[str | None, Query()] = None,
     narrator: Annotated[str | None, Query(max_length=300)] = None,
     translator: Annotated[str | None, Query(max_length=300)] = None,
+    translated_only: Annotated[bool, Query()] = False,
+    original_language: Annotated[str | None, Query(max_length=100)] = None,
+    country: Annotated[str | None, Query(max_length=100)] = None,
     on_loan_only: Annotated[bool, Query()] = False,
     sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
@@ -23928,6 +24308,9 @@ def api_recommendations(
         book_format=book_format,
         narrator=narrator,
         translator=translator,
+        translated_only=translated_only,
+        original_language=original_language,
+        country=country,
         on_loan_only=on_loan_only,
         sort=sort,
         seed_run_id=seed_run_id,

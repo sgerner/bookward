@@ -182,6 +182,7 @@ PREDICTED_RATINGS_MIGRATION_VERSION = 70
 FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION = 71
 REVIEW_DIMENSIONS_MIGRATION_VERSION = 72
 RESCORE_PREDICTIONS_MIGRATION_VERSION = 73
+LANGUAGE_COUNTRY_MIGRATION_VERSION = 74
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -2812,6 +2813,15 @@ MIGRATIONS = [
         # Predictions now use genres and descriptions. A size this far off marks the
         # older ones as due while ranking keeps using them until they are replaced.
         "UPDATE predicted_ratings SET history_size=-1000;",
+    ),
+    (
+        LANGUAGE_COUNTRY_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN original_language TEXT;
+        ALTER TABLE reads ADD COLUMN country TEXT;
+        ALTER TABLE candidates ADD COLUMN original_language TEXT;
+        ALTER TABLE candidates ADD COLUMN country TEXT;
+        """,
     ),
 ]
 

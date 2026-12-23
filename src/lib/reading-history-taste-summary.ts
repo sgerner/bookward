@@ -22,6 +22,10 @@ import {
   extractReadContributors,
   normalizeContributorKey,
 } from "./reading-history-metadata.js";
+import {
+  computeWorldCoverageSummary,
+  type WorldCoverageSummary,
+} from "./world-coverage.js";
 
 /** Aligned with engine/afterword_engine/read_profile.py rating tiers. */
 export const POSITIVE_RATING_MIN = 3.5;
@@ -79,6 +83,9 @@ export type TasteSummarySourceItem = {
   moods?: readonly string[] | null;
   pace?: string | null;
   recommended_by?: string | null;
+  translator?: string | null;
+  original_language?: string | null;
+  country?: string | null;
 };
 
 export type RatingBandSummary = {
@@ -180,6 +187,7 @@ export type ReadingHistoryTasteSummary = {
   years: ReadingYearSummary[];
   undatedCount: number;
   undatedPercentage: number;
+  worldCoverage: WorldCoverageSummary;
 };
 
 const MOOD_LABEL_BY_KEY = new Map<BookMood, string>(
@@ -746,6 +754,7 @@ export function computeReadingHistoryTasteSummary(
 
   const undatedPercentage =
     maxYearBucket > 0 ? (undatedCount / maxYearBucket) * 100 : 0;
+  const worldCoverage = computeWorldCoverageSummary(items);
 
   return {
     totalBooks,
@@ -768,6 +777,7 @@ export function computeReadingHistoryTasteSummary(
     years,
     undatedCount,
     undatedPercentage,
+    worldCoverage,
   };
 }
 

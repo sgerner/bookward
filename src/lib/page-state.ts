@@ -786,6 +786,9 @@ export function buildDiscoverFilterKey(params: {
   sortKey?: string | null;
   ownedOnly?: boolean | null;
   bookFormat?: BookFormatFilter | string | null;
+  translatedOnly?: boolean | null;
+  originalLanguage?: string | null;
+  country?: string | null;
 }): string {
   const search = (params.search ?? "").trim().toLowerCase();
   const searchMode = readSearchMode(params.searchMode);
@@ -810,7 +813,14 @@ export function buildDiscoverFilterKey(params: {
   const sortKey = params.sortKey ?? "";
   const ownedKey = params.ownedOnly ? "1" : "";
   const formatKey = normalizeBookFormatFilter(params.bookFormat);
-  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}`;
+  const translatedKey = params.translatedOnly ? "1" : "";
+  const languageKey = (params.originalLanguage ?? "").trim().toLowerCase();
+  const countryKey = (params.country ?? "").trim().toLowerCase();
+  const worldSuffix =
+    translatedKey || languageKey || countryKey
+      ? `\u0000${translatedKey}\u0000${languageKey}\u0000${countryKey}`
+      : "";
+  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}${worldSuffix}`;
   return search && searchMode === "semantic" ? `${baseKey}\u0000semantic` : baseKey;
 }
 
@@ -2287,6 +2297,9 @@ export type PagedRecommendationsQuery = {
   releaseStatus?: ReleaseStatus;
   ownedOnly?: boolean;
   bookFormat?: BookFormatFilter | string | null;
+  translatedOnly?: boolean;
+  originalLanguage?: string | null;
+  country?: string | null;
   sort?: DiscoverSort;
 };
 
@@ -2400,6 +2413,17 @@ export function buildRecommendationsSearchParams(
   const bookFormat = normalizeBookFormatFilter(query.bookFormat);
   if (bookFormat) {
     params.set("book_format", bookFormat);
+  }
+  if (query.translatedOnly === true) {
+    params.set("translated_only", "true");
+  }
+  const originalLanguage = query.originalLanguage?.trim();
+  if (originalLanguage) {
+    params.set("original_language", originalLanguage);
+  }
+  const country = query.country?.trim();
+  if (country) {
+    params.set("country", country);
   }
   const sort = normalizeDiscoverSort(query.sort);
   if (sort !== "score") {

@@ -77,6 +77,12 @@ from .mood_pace import (
     serialize_moods_for_storage,
 )
 from .personal_tags import normalize_personal_tags, parse_stored_personal_tags
+from .world_coverage import (
+    normalize_country,
+    normalize_original_language,
+    parse_csv_country,
+    parse_csv_original_language,
+)
 from . import covers as covers_module
 from .covers import (
     METADATA_GENRE_LIMIT,
@@ -3096,6 +3102,12 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
     existing_translator = normalize_contributor_credit(existing.get("translator"))
     incoming_translator = normalize_contributor_credit(incoming.get("translator"))
     existing["translator"] = existing_translator or incoming_translator
+    existing_lang = normalize_original_language(existing.get("original_language"))
+    incoming_lang = normalize_original_language(incoming.get("original_language"))
+    existing["original_language"] = existing_lang or incoming_lang
+    existing_country = normalize_country(existing.get("country"))
+    incoming_country = normalize_country(incoming.get("country"))
+    existing["country"] = existing_country or incoming_country
 
     existing_completions = list(existing.get("completions") or ())
     incoming_completions = list(incoming.get("completions") or ())
@@ -4152,6 +4164,8 @@ def _parse_csv_import(
             acquired_at = parse_csv_acquired_at(row_map)
             purchase_price = parse_csv_purchase_price(row_map)
             recommended_by = parse_csv_recommended_by(row_map)
+            original_language = parse_csv_original_language(row_map)
+            country = parse_csv_country(row_map)
             direct_narrators = _parse_csv_contributor_list(
                 _first_present(row_map, "narrator", "narrators")
             )
@@ -4190,6 +4204,8 @@ def _parse_csv_import(
                         translator,
                         moods,
                         pace,
+                        original_language,
+                        country,
                     )
                 )
                 shelf_dedupe_key = (shelf, _csv_read_work_key(title, author))
@@ -4295,6 +4311,8 @@ def _parse_csv_import(
                 "pace": pace,
                 "narrator": narrator,
                 "translator": translator,
+                "original_language": original_language,
+                "country": country,
                 "shelf_location": shelf_location,
                 "acquisition_source": acquisition_source,
                 "acquired_at": acquired_at,
@@ -4392,6 +4410,12 @@ def preview_csv(content: bytes) -> dict[str, Any]:
             ),
             **({"narrator": entry["narrator"]} if entry.get("narrator") else {}),
             **({"translator": entry["translator"]} if entry.get("translator") else {}),
+            **(
+                {"original_language": entry["original_language"]}
+                if entry.get("original_language")
+                else {}
+            ),
+            **({"country": entry["country"]} if entry.get("country") else {}),
             **({"moods": list(entry["moods"])} if entry.get("moods") else {}),
             **({"pace": entry["pace"]} if entry.get("pace") else {}),
             **(
@@ -5153,7 +5177,7 @@ def transition_matching_shortlist_candidates_to_read(
         dict(row)
         for row in con.execute(
             f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,"
-            f"c.narrator,c.translator,c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,c.recommended_by,c.moods,c.pace,c.audio_minutes,{quality_projection} "
+            f"c.narrator,c.translator,c.original_language,c.country,c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,c.recommended_by,c.moods,c.pace,c.audio_minutes,{quality_projection} "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.status IN ('saved','imported') "
@@ -5171,6 +5195,8 @@ def transition_matching_shortlist_candidates_to_read(
     content_warnings_by_read_id: dict[int, list[str]] = {}
     narrator_by_read_id: dict[int, str] = {}
     translator_by_read_id: dict[int, str] = {}
+    original_language_by_read_id: dict[int, str] = {}
+    country_by_read_id: dict[int, str] = {}
     shelf_location_by_read_id: dict[int, str] = {}
     acquisition_source_by_read_id: dict[int, str] = {}
     acquired_at_by_read_id: dict[int, str] = {}
@@ -5208,6 +5234,10 @@ def transition_matching_shortlist_candidates_to_read(
         )
         candidate_narrator = normalize_contributor_credit(candidate.get("narrator"))
         candidate_translator = normalize_contributor_credit(candidate.get("translator"))
+        candidate_original_language = normalize_original_language(
+            candidate.get("original_language")
+        )
+        candidate_country = normalize_country(candidate.get("country"))
         candidate_shelf_location = normalize_shelf_location(
             candidate.get("shelf_location")
         )
@@ -5229,6 +5259,8 @@ def transition_matching_shortlist_candidates_to_read(
             and candidate_content_warnings is None
             and candidate_narrator is None
             and candidate_translator is None
+            and candidate_original_language is None
+            and candidate_country is None
             and candidate_shelf_location is None
             and candidate_acquisition_source is None
             and candidate_acquired_at is None
@@ -5254,6 +5286,13 @@ def transition_matching_shortlist_candidates_to_read(
                 narrator_by_read_id[read_id] = candidate_narrator
             if candidate_translator is not None and read_id not in translator_by_read_id:
                 translator_by_read_id[read_id] = candidate_translator
+            if (
+                candidate_original_language is not None
+                and read_id not in original_language_by_read_id
+            ):
+                original_language_by_read_id[read_id] = candidate_original_language
+            if candidate_country is not None and read_id not in country_by_read_id:
+                country_by_read_id[read_id] = candidate_country
             if (
                 candidate_shelf_location is not None
                 and read_id not in shelf_location_by_read_id
@@ -5319,6 +5358,8 @@ def transition_matching_shortlist_candidates_to_read(
                 *content_warnings_by_read_id.keys(),
                 *narrator_by_read_id.keys(),
                 *translator_by_read_id.keys(),
+                *original_language_by_read_id.keys(),
+                *country_by_read_id.keys(),
                 *shelf_location_by_read_id.keys(),
                 *acquisition_source_by_read_id.keys(),
                 *acquired_at_by_read_id.keys(),
@@ -5345,6 +5386,8 @@ def transition_matching_shortlist_candidates_to_read(
                 str | None,
                 str | None,
                 str | None,
+                str | None,
+                str | None,
                 list[str],
                 str | None,
                 int | None,
@@ -5354,7 +5397,7 @@ def transition_matching_shortlist_candidates_to_read(
             chunk = metadata_read_ids[start : start + 400]
             placeholders = ",".join("?" for _ in chunk)
             for read_row in con.execute(
-                f"SELECT id,tags,owned,book_format,content_warnings,narrator,translator,"
+                f"SELECT id,tags,owned,book_format,content_warnings,narrator,translator,original_language,country,"
                 f"shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace,audio_minutes "
                 f"FROM reads WHERE id IN ({placeholders})",
                 chunk,
@@ -5366,6 +5409,8 @@ def transition_matching_shortlist_candidates_to_read(
                     normalize_content_warnings_note(read_row["content_warnings"]),
                     normalize_contributor_credit(read_row["narrator"]),
                     normalize_contributor_credit(read_row["translator"]),
+                    normalize_original_language(read_row["original_language"]),
+                    normalize_country(read_row["country"]),
                     normalize_shelf_location(read_row["shelf_location"]),
                     normalize_acquisition_source(read_row["acquisition_source"]),
                     normalize_acquired_at(read_row["acquired_at"]),
@@ -5385,6 +5430,8 @@ def transition_matching_shortlist_candidates_to_read(
                 existing_content_warnings,
                 existing_narrator,
                 existing_translator,
+                existing_original_language,
+                existing_country,
                 existing_shelf_location,
                 existing_acquisition_source,
                 existing_acquired_at,
@@ -5405,6 +5452,10 @@ def transition_matching_shortlist_candidates_to_read(
             )
             merged_narrator = existing_narrator or narrator_by_read_id.get(read_id)
             merged_translator = existing_translator or translator_by_read_id.get(read_id)
+            merged_original_language = (
+                existing_original_language or original_language_by_read_id.get(read_id)
+            )
+            merged_country = existing_country or country_by_read_id.get(read_id)
             merged_shelf_location = (
                 existing_shelf_location or shelf_location_by_read_id.get(read_id)
             )
@@ -5433,6 +5484,8 @@ def transition_matching_shortlist_candidates_to_read(
                 or merged_content_warnings != existing_content_warnings
                 or merged_narrator != existing_narrator
                 or merged_translator != existing_translator
+                or merged_original_language != existing_original_language
+                or merged_country != existing_country
                 or merged_shelf_location != existing_shelf_location
                 or merged_acquisition_source != existing_acquisition_source
                 or merged_acquired_at != existing_acquired_at
@@ -5444,7 +5497,7 @@ def transition_matching_shortlist_candidates_to_read(
             ):
                 con.execute(
                     "UPDATE reads SET tags=?, owned=?, book_format=?, content_warnings=?, "
-                    "narrator=?, translator=?, "
+                    "narrator=?, translator=?, original_language=?, country=?, "
                     "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, "
                     "recommended_by=?, moods=?, pace=?, audio_minutes=? WHERE id=?",
                     (
@@ -5454,6 +5507,8 @@ def transition_matching_shortlist_candidates_to_read(
                         merged_content_warnings,
                         merged_narrator,
                         merged_translator,
+                        merged_original_language,
+                        merged_country,
                         merged_shelf_location,
                         merged_acquisition_source,
                         merged_acquired_at,
@@ -5597,7 +5652,9 @@ class ExistingReadReconciler:
             raw_recommended_by: object = None
             raw_moods: object = None
             raw_pace: object = None
-            if len(raw_row) in {22, 23, 24}:
+            raw_original_language: object = None
+            raw_country: object = None
+            if len(raw_row) in {22, 23, 24, 26}:
                 (
                     title,
                     author,
@@ -5626,8 +5683,16 @@ class ExistingReadReconciler:
                     raw_recommended_by = optional_metadata[0]
                 elif len(raw_row) == 23:
                     raw_moods, raw_pace = optional_metadata
-                else:
+                elif len(raw_row) == 24:
                     raw_recommended_by, raw_moods, raw_pace = optional_metadata
+                else:
+                    (
+                        raw_recommended_by,
+                        raw_moods,
+                        raw_pace,
+                        raw_original_language,
+                        raw_country,
+                    ) = optional_metadata
                 allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
             elif len(raw_row) == 21:
                 (
@@ -5835,6 +5900,10 @@ class ExistingReadReconciler:
             incoming_moods = parse_stored_moods(raw_moods)
             incoming_moods_json = serialize_moods_for_storage(incoming_moods)
             incoming_pace = normalize_pace(raw_pace)
+            incoming_original_language = normalize_original_language(
+                raw_original_language
+            )
+            incoming_country = normalize_country(raw_country)
             incoming = {
                 "title": title,
                 "author": author,
@@ -5851,6 +5920,8 @@ class ExistingReadReconciler:
                 "book_format": incoming_book_format,
                 "narrator": incoming_narrator,
                 "translator": incoming_translator,
+                "original_language": incoming_original_language,
+                "country": incoming_country,
                 "shelf_location": incoming_shelf_location,
                 "acquisition_source": incoming_acquisition_source,
                 "acquired_at": incoming_acquired_at,
@@ -5870,9 +5941,9 @@ class ExistingReadReconciler:
                     "INSERT INTO reads("
                     "title,author,additional_authors,rating,read_at,isbn,source,"
                     "openlibrary_work_id,openlibrary_lookup_attempted_at,review,page_count,tags,owned,book_format,"
-                    "narrator,translator,shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace"
+                    "narrator,translator,original_language,country,shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace"
                     ") VALUES(?,?,?,?,?,?,?,?,"
-                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         title,
                         author,
@@ -5890,6 +5961,8 @@ class ExistingReadReconciler:
                         incoming_book_format,
                         incoming_narrator,
                         incoming_translator,
+                        incoming_original_language,
+                        incoming_country,
                         incoming_shelf_location,
                         incoming_acquisition_source,
                         incoming_acquired_at,
@@ -5949,6 +6022,8 @@ class ExistingReadReconciler:
                     "book_format": incoming_book_format,
                     "narrator": incoming_narrator,
                     "translator": incoming_translator,
+                    "original_language": incoming_original_language,
+                    "country": incoming_country,
                     "shelf_location": incoming_shelf_location,
                     "acquisition_source": incoming_acquisition_source,
                     "acquired_at": incoming_acquired_at,
@@ -6108,6 +6183,14 @@ class ExistingReadReconciler:
             target_narrator = existing_narrator or incoming_narrator
             existing_translator = normalize_contributor_credit(matched.get("translator"))
             target_translator = existing_translator or incoming_translator
+            existing_original_language = normalize_original_language(
+                matched.get("original_language")
+            )
+            target_original_language = (
+                existing_original_language or incoming_original_language
+            )
+            existing_country = normalize_country(matched.get("country"))
+            target_country = existing_country or incoming_country
             target_shelf_location = _resolve_optional_meta(
                 normalize_shelf_location(matched.get("shelf_location")),
                 incoming_shelf_location,
@@ -6136,7 +6219,7 @@ class ExistingReadReconciler:
             self.con.execute(
                 "UPDATE reads SET additional_authors=?,rating=?,read_at=?,"
                 "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=?,review=?,page_count=?,tags=?,owned=?,book_format=?,"
-                "narrator=?,translator=?,shelf_location=?,acquisition_source=?,acquired_at=?,purchase_price=?,"
+                "narrator=?,translator=?,original_language=?,country=?,shelf_location=?,acquisition_source=?,acquired_at=?,purchase_price=?,"
                 "recommended_by=?,moods=?,pace=? "
                 "WHERE id=?",
                 (
@@ -6153,6 +6236,8 @@ class ExistingReadReconciler:
                     target_book_format,
                     target_narrator,
                     target_translator,
+                    target_original_language,
+                    target_country,
                     target_shelf_location,
                     target_acquisition_source,
                     target_acquired_at,
@@ -6220,6 +6305,8 @@ class ExistingReadReconciler:
                 book_format=target_book_format,
                 narrator=target_narrator,
                 translator=target_translator,
+                original_language=target_original_language,
+                country=target_country,
                 shelf_location=target_shelf_location,
                 acquisition_source=target_acquisition_source,
                 acquired_at=target_acquired_at,
@@ -8253,6 +8340,8 @@ def _upsert_goodreads_shelf_items(
         book_format_val: str | None = None
         narrator_val: str | None = None
         translator_val: str | None = None
+        original_language_val: str | None = None
+        country_val: str | None = None
         moods_val: list[str] = []
         pace_val: str | None = None
         if len(item) == 5:
@@ -8300,7 +8389,7 @@ def _upsert_goodreads_shelf_items(
             book_format_val = normalize_book_format(raw_book_format)
             narrator_val = normalize_contributor_credit(raw_narrator)
             translator_val = normalize_contributor_credit(raw_translator)
-        elif len(item) == 13:
+        elif len(item) in {13, 15}:
             (
                 shelf,
                 title,
@@ -8315,6 +8404,7 @@ def _upsert_goodreads_shelf_items(
                 raw_translator,
                 raw_moods,
                 raw_pace,
+                *extra_world_meta,
             ) = item
             additional_authors = additional_authors or ""
             owned_val = int(bool(raw_owned))
@@ -8323,9 +8413,15 @@ def _upsert_goodreads_shelf_items(
             translator_val = normalize_contributor_credit(raw_translator)
             moods_val = parse_stored_moods(raw_moods)
             pace_val = normalize_pace(raw_pace)
+            if len(extra_world_meta) == 2:
+                original_language_val = normalize_original_language(extra_world_meta[0])
+                country_val = normalize_country(extra_world_meta[1])
+            else:
+                original_language_val = None
+                country_val = None
         else:
             raise ValueError(
-                f"Expected 5-, 6-, 7-, 9-, 11-, or 13-tuple shelf row, got {len(item)} values"
+                f"Expected 5-, 6-, 7-, 9-, 11-, 13-, or 15-tuple shelf row, got {len(item)} values"
             )
         openlibrary_work_id = (
             book_openlibrary_work_id({"openlibrary_work_id": raw_work_id}) or None
@@ -8347,6 +8443,8 @@ def _upsert_goodreads_shelf_items(
             or book_format_val is not None
             or narrator_val is not None
             or translator_val is not None
+            or original_language_val is not None
+            or country_val is not None
             or moods_val
             or pace_val is not None
         ):
@@ -8361,6 +8459,8 @@ def _upsert_goodreads_shelf_items(
                     "book_format": book_format_val,
                     "narrator": narrator_val,
                     "translator": translator_val,
+                    "original_language": original_language_val,
+                    "country": country_val,
                     "moods": moods_val,
                     "pace": pace_val,
                 }
@@ -8405,7 +8505,7 @@ def _propagate_shelf_owned_format_to_candidates(
     candidates = [
         dict(row)
         for row in con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.owned,c.book_format,c.narrator,c.translator,c.moods,c.pace,{quality_projection} "
+            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.owned,c.book_format,c.narrator,c.translator,c.original_language,c.country,c.moods,c.pace,{quality_projection} "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.status != 'read' "
@@ -8415,7 +8515,7 @@ def _propagate_shelf_owned_format_to_candidates(
     if not candidates:
         return
     shelf_index = ReadIdentityIndex.from_reads(list(metadata_rows), retain_rows=True)
-    updates: list[tuple[int, str | None, str | None, str | None, str | None, str | None, int]] = []
+    updates: list[tuple[int, str | None, str | None, str | None, str | None, str | None, str | None, str | None, int]] = []
     for candidate in candidates:
         matched = shelf_index.matching_rows(candidate)
         if not matched:
@@ -8424,12 +8524,18 @@ def _propagate_shelf_owned_format_to_candidates(
         existing_format = normalize_book_format(candidate.get("book_format"))
         existing_narrator = normalize_contributor_credit(candidate.get("narrator"))
         existing_translator = normalize_contributor_credit(candidate.get("translator"))
+        existing_original_language = normalize_original_language(
+            candidate.get("original_language")
+        )
+        existing_country = normalize_country(candidate.get("country"))
         existing_moods = parse_stored_moods(candidate.get("moods"))
         existing_pace = normalize_pace(candidate.get("pace"))
         next_owned = existing_owned
         next_format = existing_format
         next_narrator = existing_narrator
         next_translator = existing_translator
+        next_original_language = existing_original_language
+        next_country = existing_country
         next_moods = list(existing_moods)
         next_pace = existing_pace
         for item in matched:
@@ -8449,6 +8555,16 @@ def _propagate_shelf_owned_format_to_candidates(
                 incoming_trans = normalize_contributor_credit(item.get("translator"))
                 if incoming_trans is not None:
                     next_translator = incoming_trans
+            if next_original_language is None:
+                incoming_lang = normalize_original_language(
+                    item.get("original_language")
+                )
+                if incoming_lang is not None:
+                    next_original_language = incoming_lang
+            if next_country is None:
+                incoming_country = normalize_country(item.get("country"))
+                if incoming_country is not None:
+                    next_country = incoming_country
             incoming_moods = parse_stored_moods(item.get("moods"))
             if incoming_moods:
                 next_moods = merge_moods(next_moods, incoming_moods)
@@ -8461,6 +8577,8 @@ def _propagate_shelf_owned_format_to_candidates(
             or next_format != existing_format
             or next_narrator != existing_narrator
             or next_translator != existing_translator
+            or next_original_language != existing_original_language
+            or next_country != existing_country
             or next_moods != existing_moods
             or next_pace != existing_pace
         ):
@@ -8470,6 +8588,8 @@ def _propagate_shelf_owned_format_to_candidates(
                     next_format,
                     next_narrator,
                     next_translator,
+                    next_original_language,
+                    next_country,
                     serialize_moods_for_storage(next_moods),
                     next_pace,
                     int(candidate["id"]),
@@ -8477,7 +8597,7 @@ def _propagate_shelf_owned_format_to_candidates(
             )
     if updates:
         con.executemany(
-            "UPDATE candidates SET owned=?, book_format=?, narrator=?, translator=?, moods=?, pace=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE candidates SET owned=?, book_format=?, narrator=?, translator=?, original_language=?, country=?, moods=?, pace=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
             updates,
         )
 
@@ -8501,7 +8621,7 @@ def _upsert_imported_reads(
 
     normalized_rows: list[tuple] = []
     for raw_item in read_rows:
-        if len(raw_item) in {22, 23, 24}:
+        if len(raw_item) in {22, 23, 24, 26}:
             (
                 title,
                 author,
@@ -8529,12 +8649,18 @@ def _upsert_imported_reads(
             recommended_by = None
             moods = None
             pace = None
+            original_language = None
+            country = None
             if len(raw_item) == 22:
                 recommended_by = optional_metadata[0]
             elif len(raw_item) == 23:
                 moods, pace = optional_metadata
-            else:
+            elif len(raw_item) == 24:
                 recommended_by, moods, pace = optional_metadata
+            else:
+                recommended_by, moods, pace, original_language, country = (
+                    optional_metadata
+                )
             normalized_rows.append(
                 (
                     title,
@@ -8561,6 +8687,8 @@ def _upsert_imported_reads(
                     normalize_recommended_by(recommended_by),
                     parse_stored_moods(moods),
                     normalize_pace(pace),
+                    normalize_original_language(original_language),
+                    normalize_country(country),
                 )
             )
         elif len(raw_item) == 21:
@@ -9147,6 +9275,8 @@ def _persist_imported_history(
                         normalize_recommended_by(entry.get("recommended_by")),
                         parse_stored_moods(entry.get("moods")),
                         normalize_pace(entry.get("pace")),
+                        normalize_original_language(entry.get("original_language")),
+                        normalize_country(entry.get("country")),
                     )
                     for entry in parsed_read_entries
                 ],

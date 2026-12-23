@@ -140,6 +140,25 @@ const querySchema = z
     ),
     narrator: z.string().trim().max(300).optional(),
     translator: z.string().trim().max(300).optional(),
+    translated_only: z.preprocess(
+      (value) => {
+        if (value === undefined || value === null || value === "") return undefined;
+        if (typeof value === "boolean") return value;
+        if (typeof value === "string") {
+          const cleaned = value.trim().toLowerCase();
+          if (cleaned === "1" || cleaned === "true" || cleaned === "yes" || cleaned === "on") {
+            return true;
+          }
+          if (cleaned === "0" || cleaned === "false" || cleaned === "no" || cleaned === "off") {
+            return false;
+          }
+        }
+        return value;
+      },
+      z.boolean({ message: "translated_only must be a boolean." }).optional(),
+    ),
+    original_language: z.string().trim().max(100).optional(),
+    country: z.string().trim().max(100).optional(),
     on_loan_only: z.preprocess(
       (value) => {
         if (value === undefined || value === null || value === "") return undefined;
@@ -223,6 +242,7 @@ export const GET: RequestHandler = async ({ url }) => {
         issue.path[0] === "release_status" ||
         issue.path[0] === "owned_only" ||
         issue.path[0] === "book_format" ||
+        issue.path[0] === "translated_only" ||
         issue.path[0] === "on_loan_only" ||
         issue.path[0] === "sort",
     );
@@ -290,6 +310,15 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.translator) {
     params.set("translator", parsed.data.translator);
+  }
+  if (parsed.data.translated_only) {
+    params.set("translated_only", "true");
+  }
+  if (parsed.data.original_language) {
+    params.set("original_language", parsed.data.original_language);
+  }
+  if (parsed.data.country) {
+    params.set("country", parsed.data.country);
   }
   if (parsed.data.on_loan_only) {
     params.set("on_loan_only", "true");
