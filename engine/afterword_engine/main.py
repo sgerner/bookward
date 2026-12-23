@@ -20813,6 +20813,14 @@ async def goodreads_csv(
 
 @fenced_async
 async def _sync_goodreads_rss(url: str):
+    # Syncs run one at a time per profile so an older fetch cannot commit over a
+    # newer one. This is a separate key from the import lock, which stays free
+    # while Goodreads is being fetched.
+    async with ingestion.serialize_profile_import(f"{profile_database_path()}#rss"):
+        return await _fetch_and_apply_goodreads_rss(url)
+
+
+async def _fetch_and_apply_goodreads_rss(url: str):
     try:
         async with ingestion._source_client() as client:
             read_result, shelf_results = await ingestion.gather_draining_on_cancel(

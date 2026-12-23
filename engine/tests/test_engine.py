@@ -3222,6 +3222,44 @@ def test_import_goodreads_shelves_releases_import_lock_during_http_and_serialize
     )
 
 
+def test_sync_goodreads_rss_applies_overlapping_syncs_in_start_order(
+    database, monkeypatch
+):
+    applied: list[str] = []
+
+    async def scenario():
+        release_old_fetch = asyncio.Event()
+        old_fetch_started = asyncio.Event()
+
+        async def import_reads(_url, client=None):
+            return 0
+
+        async def fetch_shelves(url, client=None):
+            if url == "old":
+                old_fetch_started.set()
+                await release_old_fetch.wait()
+            return url
+
+        def complete(fetched):
+            applied.append(fetched)
+            return {}, ""
+
+        monkeypatch.setattr(main, "import_goodreads_rss", import_reads)
+        monkeypatch.setattr(ingestion, "_fetch_goodreads_shelves", fetch_shelves)
+        monkeypatch.setattr(main, "_complete_goodreads_rss_sync", complete)
+
+        old = asyncio.create_task(main._sync_goodreads_rss("old"))
+        await asyncio.wait_for(old_fetch_started.wait(), timeout=2.0)
+        new = asyncio.create_task(main._sync_goodreads_rss("new"))
+        # Without the sync lock the newer run finishes while the older one waits.
+        await asyncio.wait([new], timeout=0.5)
+        release_old_fetch.set()
+        await asyncio.wait_for(asyncio.gather(old, new), timeout=2.0)
+
+    asyncio.run(scenario())
+    assert applied == ["old", "new"]
+
+
 def test_goodreads_csv_import_is_idempotent(database):
     payload = b'Book Id,Title,Author,My Rating,Date Read,ISBN13\n1,"A Book, With Comma",Writer,5,2026/01/02,"=\"9781234567890\""\n'
     assert import_goodreads_csv(payload) == 1
