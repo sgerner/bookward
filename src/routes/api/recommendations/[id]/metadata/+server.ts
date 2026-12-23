@@ -33,6 +33,12 @@ import {
   parseContributorCreditPayload,
 } from "#lib/reading-history-metadata.js";
 import {
+  normalizeCountry,
+  normalizeOriginalLanguage,
+  parseCountryPayload,
+  parseOriginalLanguagePayload,
+} from "#lib/world-coverage.js";
+import {
   normalizeMoods,
   normalizePace,
   parseMoodsPayload,
@@ -49,6 +55,8 @@ type CandidateMetadataResponse = {
   book_format: BookFormat | null;
   narrator?: string | null;
   translator?: string | null;
+  original_language?: string | null;
+  country?: string | null;
   audio_minutes?: number | null;
   shelf_location?: string | null;
   acquisition_source?: string | null;
@@ -65,7 +73,7 @@ type CandidateMetadataResponse = {
 };
 
 const METADATA_VALIDATION_MESSAGE =
-  "Provide at least one metadata field (owned, book_format, moods, pace, narrator, translator, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, copy_condition, inventory_status, last_verified_at, or recommended_by).";
+  "Provide at least one metadata field (owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, copy_condition, inventory_status, last_verified_at, or recommended_by).";
 
 const updateErrorMessage = (error: unknown) =>
   error instanceof Error
@@ -105,6 +113,11 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "translator",
   );
+  const hasOriginalLanguage = Object.prototype.hasOwnProperty.call(
+    record,
+    "original_language",
+  );
+  const hasCountry = Object.prototype.hasOwnProperty.call(record, "country");
   const hasAudioMinutes = Object.prototype.hasOwnProperty.call(
     record,
     "audio_minutes",
@@ -148,6 +161,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasBookFormat &&
     !hasNarrator &&
     !hasTranslator &&
+    !hasOriginalLanguage &&
+    !hasCountry &&
     !hasAudioMinutes &&
     !hasShelfLocation &&
     !hasAcquisitionSource &&
@@ -171,6 +186,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     book_format?: BookFormat | null;
     narrator?: string | null;
     translator?: string | null;
+    original_language?: string | null;
+    country?: string | null;
     audio_minutes?: number | null;
     shelf_location?: string | null;
     acquisition_source?: string | null;
@@ -225,6 +242,30 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       );
     }
     payload.translator = parsedTranslator.value;
+  }
+
+  if (hasOriginalLanguage) {
+    const parsedOriginalLanguage = parseOriginalLanguagePayload(
+      record.original_language,
+    );
+    if (!parsedOriginalLanguage.ok) {
+      return Response.json(
+        { message: parsedOriginalLanguage.message },
+        { status: 400 },
+      );
+    }
+    payload.original_language = parsedOriginalLanguage.value;
+  }
+
+  if (hasCountry) {
+    const parsedCountry = parseCountryPayload(record.country);
+    if (!parsedCountry.ok) {
+      return Response.json(
+        { message: parsedCountry.message },
+        { status: 400 },
+      );
+    }
+    payload.country = parsedCountry.value;
   }
 
   if (hasAudioMinutes) {
@@ -347,6 +388,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       book_format: normalizeBookFormat(updated.book_format),
       narrator: normalizeContributorCredit(updated.narrator),
       translator: normalizeContributorCredit(updated.translator),
+      original_language: normalizeOriginalLanguage(updated.original_language),
+      country: normalizeCountry(updated.country),
       audio_minutes: normalizeAudioMinutes(updated.audio_minutes),
       shelf_location: normalizeShelfLocation(updated.shelf_location),
       acquisition_source: normalizeAcquisitionSource(updated.acquisition_source),

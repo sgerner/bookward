@@ -50,6 +50,7 @@ from .shelf_acquisition import (
     normalize_recommended_by,
     normalize_shelf_location,
 )
+from .world_coverage import normalize_country, normalize_original_language
 
 LIBRARY_EXPORT_SCHEMA_VERSION = 1
 
@@ -58,6 +59,8 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Author",
     "Narrator",
     "Translator",
+    "Original Language",
+    "Country",
     "Rating",
     "Status",
     "Date Read",
@@ -249,7 +252,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         read_rows = con.execute(
             "SELECT id, title, author, rating, read_at, isbn, review, review_dimensions, tags, "
             "content_warnings, page_count, audio_minutes, source, exclude_from_recommendations, created_at, "
-            "owned, book_format, narrator, translator, "
+            "owned, book_format, narrator, translator, original_language, country, "
             "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, "
             "copy_condition, inventory_status, last_verified_at, moods, pace "
             "FROM reads "
@@ -392,6 +395,10 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "author": str(item["author"] or ""),
                     "narrator": normalize_contributor_credit(item["narrator"]),
                     "translator": normalize_contributor_credit(item["translator"]),
+                    "original_language": normalize_original_language(
+                        item["original_language"]
+                    ),
+                    "country": normalize_country(item["country"]),
                     "rating": _normalize_rating(item["rating"]),
                     "read_at": _clean_optional_str(item["read_at"]),
                     "isbn": _clean_optional_str(item["isbn"]),
@@ -439,7 +446,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         shortlist_rows = con.execute(
             "SELECT id, title, author, status, note, content_warnings, tags, page_count, audio_minutes, release_date, "
             "source_url, shortlist_position, isbn10, isbn13, updated_at, "
-            "owned, book_format, narrator, translator, "
+            "owned, book_format, narrator, translator, original_language, country, "
             "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, "
             "copy_condition, inventory_status, last_verified_at, moods, pace "
             "FROM candidates "
@@ -469,6 +476,10 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 "author": str(item["author"] or ""),
                 "narrator": normalize_contributor_credit(item["narrator"]),
                 "translator": normalize_contributor_credit(item["translator"]),
+                "original_language": normalize_original_language(
+                    item["original_language"]
+                ),
+                "country": normalize_country(item["country"]),
                 "status": str(item["status"] or ""),
                 "note": str(item["note"] or ""),
                 "content_warnings": _clean_optional_str(item["content_warnings"]),
@@ -510,6 +521,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         decision_query = (
             "SELECT c.id, c.title, c.author, c.status, c.note, c.content_warnings, c.tags, c.page_count, c.audio_minutes, "
             "c.isbn10, c.isbn13, c.owned, c.book_format, c.narrator, c.translator, "
+            "c.original_language, c.country, "
             "c.shelf_location, c.acquisition_source, c.acquired_at, c.purchase_price, c.recommended_by, "
             "c.copy_condition, c.inventory_status, c.last_verified_at, "
             "c.moods, c.pace, "
@@ -557,6 +569,10 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "author": str(item["author"] or ""),
                     "narrator": normalize_contributor_credit(item["narrator"]),
                     "translator": normalize_contributor_credit(item["translator"]),
+                    "original_language": normalize_original_language(
+                        item["original_language"]
+                    ),
+                    "country": normalize_country(item["country"]),
                     "status": decision_status,
                     "note": str(item["note"] or ""),
                     "tags": parse_stored_personal_tags(item["tags"]),
@@ -745,6 +761,8 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("author") or "")),
                 neutralize_csv_cell(str(item.get("narrator") or "")),
                 neutralize_csv_cell(str(item.get("translator") or "")),
+                neutralize_csv_cell(str(item.get("original_language") or "")),
+                neutralize_csv_cell(str(item.get("country") or "")),
                 _format_number(item.get("rating")),
                 "read",
                 neutralize_csv_cell(str(item.get("read_at") or "")),
@@ -791,6 +809,8 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("author") or "")),
                 neutralize_csv_cell(str(item.get("narrator") or "")),
                 neutralize_csv_cell(str(item.get("translator") or "")),
+                neutralize_csv_cell(str(item.get("original_language") or "")),
+                neutralize_csv_cell(str(item.get("country") or "")),
                 "",
                 neutralize_csv_cell(str(item.get("status") or "")),
                 "",
@@ -840,6 +860,8 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("author") or "")),
                 neutralize_csv_cell(str(item.get("narrator") or "")),
                 neutralize_csv_cell(str(item.get("translator") or "")),
+                neutralize_csv_cell(str(item.get("original_language") or "")),
+                neutralize_csv_cell(str(item.get("country") or "")),
                 "",
                 neutralize_csv_cell(str(item.get("status") or "")),
                 "",
@@ -1082,6 +1104,8 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
         "pace",
         "narrator",
         "translator",
+        "original_language",
+        "country",
         "content_warnings",
         "shelf_location",
         "acquisition_source",

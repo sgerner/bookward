@@ -218,6 +218,14 @@
     matchesReadingHistorySearch,
     normalizeContributorCredit,
   } from "#lib/reading-history-metadata.js";
+  import {
+    COMMON_COUNTRY_OPTIONS,
+    COMMON_LANGUAGE_OPTIONS,
+    MAX_COUNTRY_LENGTH,
+    MAX_ORIGINAL_LANGUAGE_LENGTH,
+    normalizeCountry,
+    normalizeOriginalLanguage,
+  } from "#lib/world-coverage.js";
   import type {
     ChallengeShortlistOption,
     ReadingChallenge,
@@ -2676,6 +2684,8 @@
       book_format?: BookFormat | null;
       narrator?: string | null;
       translator?: string | null;
+      original_language?: string | null;
+      country?: string | null;
       audio_minutes?: number | null;
       recommended_by?: string | null;
       shelf_location?: string | null;
@@ -2719,6 +2729,8 @@
           book_format?: BookFormat | null;
           narrator?: string | null;
           translator?: string | null;
+          original_language?: string | null;
+          country?: string | null;
           audio_minutes?: number | null;
           recommended_by?: string | null;
           shelf_location?: string | null;
@@ -2768,6 +2780,18 @@
           : patch.translator !== undefined
             ? normalizeContributorCredit(patch.translator)
             : normalizeContributorCredit(item.translator);
+      const persistedOriginalLanguage =
+        payload.item && "original_language" in payload.item
+          ? normalizeOriginalLanguage(payload.item.original_language)
+          : patch.original_language !== undefined
+            ? normalizeOriginalLanguage(patch.original_language)
+            : normalizeOriginalLanguage(item.original_language);
+      const persistedCountry =
+        payload.item && "country" in payload.item
+          ? normalizeCountry(payload.item.country)
+          : patch.country !== undefined
+            ? normalizeCountry(patch.country)
+            : normalizeCountry(item.country);
       const persistedAudioMinutes =
         payload.item && "audio_minutes" in payload.item
           ? normalizeAudioMinutes(payload.item.audio_minutes)
@@ -2845,6 +2869,8 @@
         book_format: persistedFormat,
         narrator: persistedNarrator,
         translator: persistedTranslator,
+        original_language: persistedOriginalLanguage,
+        country: persistedCountry,
         audio_minutes: persistedAudioMinutes,
         recommended_by: persistedRecommendedBy,
         shelf_location: persistedShelfLocation,
@@ -2908,6 +2934,18 @@
           persistedTranslator
             ? `Updated translator for ${item.title}.`
             : `Cleared translator for ${item.title}.`,
+        );
+      } else if (patch.original_language !== undefined) {
+        announceActionSuccess(
+          persistedOriginalLanguage
+            ? `Updated original language for ${item.title} to ${persistedOriginalLanguage}.`
+            : `Cleared original language for ${item.title}.`,
+        );
+      } else if (patch.country !== undefined) {
+        announceActionSuccess(
+          persistedCountry
+            ? `Updated country for ${item.title} to ${persistedCountry}.`
+            : `Cleared country for ${item.title}.`,
         );
       } else if (patch.audio_minutes !== undefined) {
         announceActionSuccess(
@@ -6078,6 +6116,84 @@
               </div>
             </div>
           </div>
+          <div
+            class="mt-5 border-t border-surface-300-700/40 pt-4"
+            role="group"
+            aria-labelledby="taste-world-coverage-label"
+            data-taste-world-coverage
+          >
+            <div class="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+              <p
+                id="taste-world-coverage-label"
+                class="text-sm font-semibold text-surface-950-50"
+              >
+                World &amp; translation coverage
+              </p>
+              <p class="text-xs text-surface-700-300 tabular-nums" data-taste-world-coverage-stats>
+                {#if tasteSummary.worldCoverage.hasAnyCoverage}
+                  {tasteSummary.worldCoverage.translatedCount} translated ({Math.round(tasteSummary.worldCoverage.translatedPercentage)}%) · {tasteSummary.worldCoverage.distinctLanguageCount} {tasteSummary.worldCoverage.distinctLanguageCount === 1 ? "language" : "languages"} · {tasteSummary.worldCoverage.distinctCountryCount} {tasteSummary.worldCoverage.distinctCountryCount === 1 ? "country" : "countries"} · {tasteSummary.worldCoverage.coveredRegionCount}/6 regions
+                {:else}
+                  Tag original language, translator, or country on reads to track coverage.
+                {/if}
+              </p>
+            </div>
+            {#if tasteSummary.worldCoverage.hasAnyCoverage}
+              <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div class="space-y-3">
+                  <div>
+                    <p class="mb-1.5 text-xs font-medium text-surface-700-300">Top languages</p>
+                    {#if tasteSummary.worldCoverage.topLanguages.length > 0}
+                      <div class="flex flex-wrap gap-1.5" data-taste-top-languages>
+                        {#each tasteSummary.worldCoverage.topLanguages as lang (lang.name)}
+                          <span class="badge badge-sm preset-tonal-surface tabular-nums">
+                            {lang.name} · {lang.count}
+                          </span>
+                        {/each}
+                      </div>
+                    {:else}
+                      <p class="text-xs text-surface-600-400">No original languages tagged yet.</p>
+                    {/if}
+                  </div>
+                  <div>
+                    <p class="mb-1.5 text-xs font-medium text-surface-700-300">Top countries</p>
+                    {#if tasteSummary.worldCoverage.topCountries.length > 0}
+                      <div class="flex flex-wrap gap-1.5" data-taste-top-countries>
+                        {#each tasteSummary.worldCoverage.topCountries as entry (entry.name)}
+                          <span class="badge badge-sm preset-tonal-surface tabular-nums">
+                            {entry.name} · {entry.count}
+                          </span>
+                        {/each}
+                      </div>
+                    {:else}
+                      <p class="text-xs text-surface-600-400">No countries tagged yet.</p>
+                    {/if}
+                  </div>
+                </div>
+                <div class="space-y-2" data-taste-world-regions>
+                  <p class="text-xs font-medium text-surface-700-300">Regions covered</p>
+                  {#each tasteSummary.worldCoverage.regions as region (region.region)}
+                    <div class="space-y-1" data-taste-region={region.region}>
+                      <div class="flex items-center justify-between gap-2 text-xs tabular-nums">
+                        <span class="text-surface-800-200">{region.region}</span>
+                        <span class="text-surface-700-300">
+                          {region.count} {region.count === 1 ? "book" : "books"}{#if region.distinctCountries > 0}{" · "}{region.distinctCountries} {region.distinctCountries === 1 ? "country" : "countries"}{/if}
+                        </span>
+                      </div>
+                      <div
+                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                        aria-hidden="true"
+                      >
+                        <div
+                          class={`h-full rounded-full transition-[width] motion-reduce:transition-none ${region.count > 0 ? "bg-primary-500/80" : "bg-surface-500/40"}`}
+                          style={`width: ${region.percentage.toFixed(1)}%`}
+                        ></div>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          </div>
         {/if}
       </section>
       {#if visibleStartedSeries.length > 0 || startedSeriesState === "error"}
@@ -6571,6 +6687,16 @@
       <datalist id="reading-history-recommenders">
         {#each readingHistoryRecommenders as recommender (recommender)}
           <option value={recommender}></option>
+        {/each}
+      </datalist>
+      <datalist id="reading-history-languages">
+        {#each COMMON_LANGUAGE_OPTIONS as language (language)}
+          <option value={language}></option>
+        {/each}
+      </datalist>
+      <datalist id="reading-history-countries">
+        {#each COMMON_COUNTRY_OPTIONS as country (country)}
+          <option value={country}></option>
         {/each}
       </datalist>
       {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0}
@@ -7438,6 +7564,11 @@
                   {#if item.narrator}<span>Narrated by {item.narrator}</span>{/if}{#if item.narrator && item.translator}<span aria-hidden="true"> · </span>{/if}{#if item.translator}<span>Translated by {item.translator}</span>{/if}
                 </p>
               {/if}
+              {#if item.original_language || item.country}
+                <p class="text-reflow mt-0.5 text-xs text-surface-600-400" data-read-world-origin={item.id}>
+                  {#if item.original_language}<span>{item.original_language}</span>{/if}{#if item.original_language && item.country}<span aria-hidden="true"> · </span>{/if}{#if item.country}<span>{item.country}</span>{/if}
+                </p>
+              {/if}
               {#if item.series_label}
                 <p class="mt-1.5">
                   <span class="badge badge-sm preset-tonal-surface tabular-nums" data-read-series-badge={item.id}>{item.series_label}</span>
@@ -7792,6 +7923,56 @@
                   );
                   if (nextVal === normalizeRecommendedBy(item.recommended_by)) return;
                   void persistReadOwnedAndFormat(item, { recommended_by: nextVal });
+                }}
+                onkeydown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    (event.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+                class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+              />
+            </div>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <input
+                type="text"
+                list="reading-history-languages"
+                data-read-language-input={item.id}
+                aria-label={`Original language for ${item.title}`}
+                placeholder="Original language…"
+                maxlength={MAX_ORIGINAL_LANGUAGE_LENGTH}
+                disabled={readMetaPending}
+                value={item.original_language ?? ""}
+                onchange={(event) => {
+                  const inputEl = event.currentTarget as HTMLInputElement;
+                  const nextVal = normalizeOriginalLanguage(inputEl.value);
+                  inputEl.value = nextVal ?? "";
+                  if (nextVal === normalizeOriginalLanguage(item.original_language)) return;
+                  void persistReadOwnedAndFormat(item, { original_language: nextVal });
+                }}
+                onkeydown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    (event.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+                class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+              />
+              <input
+                type="text"
+                list="reading-history-countries"
+                data-read-country-input={item.id}
+                aria-label={`Country for ${item.title}`}
+                placeholder="Country…"
+                maxlength={MAX_COUNTRY_LENGTH}
+                disabled={readMetaPending}
+                value={item.country ?? ""}
+                onchange={(event) => {
+                  const inputEl = event.currentTarget as HTMLInputElement;
+                  const nextVal = normalizeCountry(inputEl.value);
+                  inputEl.value = nextVal ?? "";
+                  if (nextVal === normalizeCountry(item.country)) return;
+                  void persistReadOwnedAndFormat(item, { country: nextVal });
                 }}
                 onkeydown={(event) => {
                   if (event.key === "Enter") {

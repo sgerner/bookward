@@ -34,6 +34,10 @@ import {
 import { parseContentWarningsPayload } from "#lib/content-warnings.js";
 import { parseContributorCreditPayload } from "#lib/reading-history-metadata.js";
 import {
+  parseCountryPayload,
+  parseOriginalLanguagePayload,
+} from "#lib/world-coverage.js";
+import {
   parseMoodsPayload,
   parsePacePayload,
   type BookMood,
@@ -65,6 +69,8 @@ type ReadingHistoryRatingResponse = {
   book_format?: BookFormat | null;
   narrator?: string | null;
   translator?: string | null;
+  original_language?: string | null;
+  country?: string | null;
   audio_minutes?: number | null;
   shelf_location?: string | null;
   acquisition_source?: string | null;
@@ -173,6 +179,11 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "translator",
   );
+  const hasOriginalLanguage = Object.prototype.hasOwnProperty.call(
+    record,
+    "original_language",
+  );
+  const hasCountry = Object.prototype.hasOwnProperty.call(record, "country");
   const hasAudioMinutes = Object.prototype.hasOwnProperty.call(
     record,
     "audio_minutes",
@@ -199,6 +210,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasContentWarnings &&
     !hasNarrator &&
     !hasTranslator &&
+    !hasOriginalLanguage &&
+    !hasCountry &&
     !hasAudioMinutes &&
     !hasMoods &&
     !hasPace
@@ -226,6 +239,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     content_warnings?: string | null;
     narrator?: string | null;
     translator?: string | null;
+    original_language?: string | null;
+    country?: string | null;
     audio_minutes?: number | null;
     moods?: BookMood[];
     pace?: BookPace | null;
@@ -399,6 +414,28 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       );
     }
     payload.translator = parsedTranslator.value;
+  }
+  if (hasOriginalLanguage) {
+    const parsedOriginalLanguage = parseOriginalLanguagePayload(
+      record.original_language,
+    );
+    if (!parsedOriginalLanguage.ok) {
+      return Response.json(
+        { message: parsedOriginalLanguage.message },
+        { status: 400 },
+      );
+    }
+    payload.original_language = parsedOriginalLanguage.value;
+  }
+  if (hasCountry) {
+    const parsedCountry = parseCountryPayload(record.country);
+    if (!parsedCountry.ok) {
+      return Response.json(
+        { message: parsedCountry.message },
+        { status: 400 },
+      );
+    }
+    payload.country = parsedCountry.value;
   }
   if (hasAudioMinutes) {
     const parsedAudioMinutes = parseAudioMinutesPayload(record.audio_minutes);

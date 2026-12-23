@@ -50,6 +50,7 @@ from .review_dimensions import (
 )
 from .personal_tags import normalize_personal_tags, parse_stored_personal_tags
 from .read_profile import _duplicate_read_sort_key
+from .world_coverage import normalize_country, normalize_original_language
 
 DISMISSED_DUPLICATE_PAIRS_SETTING_KEY = "reading_history_dismissed_duplicate_pairs"
 MAX_CONTENT_WARNINGS_NOTE_LENGTH = 1000
@@ -860,6 +861,13 @@ def merge_reading_history_entries(
             normalize_contributor_credit(overrides[field])
             if field in overrides
             else _merge_contributor_credits([row[field] for row in all_rows])
+        )
+    for field, normalize in (
+        ("original_language", normalize_original_language),
+        ("country", normalize_country),
+    ):
+        metadata[field] = next(
+            (value for row in all_rows if (value := normalize(row.get(field)))), None
         )
 
     has_audio_minutes_col = "audio_minutes" in keeper_row

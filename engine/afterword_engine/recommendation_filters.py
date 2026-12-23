@@ -26,6 +26,11 @@ from .identity import (
 )
 from .ingestion import parse_page_count
 from .ranking import normalize_subjects
+from .world_coverage import (
+    is_translated_book,
+    normalize_country,
+    normalize_original_language,
+)
 
 MIN_PUBLICATION_YEAR = 1000
 MAX_PUBLICATION_YEAR = 2100
@@ -354,6 +359,9 @@ def _matches_recommendation_filter(
     book_format: str | None = None,
     narrator: str | None = None,
     translator: str | None = None,
+    translated_only: bool = False,
+    original_language: str | None = None,
+    country: str | None = None,
     on_loan_only: bool = False,
     on_hold_only: bool = False,
     award: str | None = None,
@@ -376,6 +384,10 @@ def _matches_recommendation_filter(
     translator_norm = (normalize_contributor_credit(translator) or "").casefold()
     award_norm = (award or "").strip().casefold()
     clean_honor_level = normalize_honor_level_filter(honor_level)
+    original_language_norm = (
+        normalize_original_language(original_language) or ""
+    ).casefold()
+    country_norm = (normalize_country(country) or "").casefold()
     excluded_norms = {
         value.strip().casefold()
         for value in (exclude_genres or ())
@@ -396,6 +408,9 @@ def _matches_recommendation_filter(
         and clean_book_format is None
         and not narrator_norm
         and not translator_norm
+        and not translated_only
+        and not original_language_norm
+        and not country_norm
         and not on_loan_only
         and not on_hold_only
         and not award_norm
@@ -437,6 +452,21 @@ def _matches_recommendation_filter(
             award_norm=award_norm,
             honor_level=clean_honor_level,
         ):
+            return False
+    if translated_only and not is_translated_book(
+        translator=item.get("translator"),
+        original_language=item.get("original_language"),
+    ):
+        return False
+    if original_language_norm:
+        item_language = (
+            normalize_original_language(item.get("original_language")) or ""
+        ).casefold()
+        if item_language != original_language_norm:
+            return False
+    if country_norm:
+        item_country = (normalize_country(item.get("country")) or "").casefold()
+        if item_country != country_norm:
             return False
     if published_after is not None or published_before is not None:
         release_year = _parse_publication_year(
@@ -543,6 +573,7 @@ def _matches_recommendation_filter(
         haystack = (
             f"{item.get('title', '')} {item.get('author', '')} "
             f"{item.get('narrator') or ''} {item.get('translator') or ''} "
+            f"{item.get('original_language') or ''} {item.get('country') or ''} "
             f"{series_label} {series_name} "
             f"{' '.join(genres)} {item.get('description', '')} {item.get('note', '')}"
         ).casefold()

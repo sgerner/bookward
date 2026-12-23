@@ -285,6 +285,15 @@
     payloadErrorMessage,
   } from "#lib/client-errors.js";
   import {
+    COMMON_COUNTRY_OPTIONS,
+    COMMON_LANGUAGE_OPTIONS,
+    MAX_COUNTRY_LENGTH,
+    MAX_ORIGINAL_LANGUAGE_LENGTH,
+    matchesWorldCoverageFilter,
+    normalizeCountry,
+    normalizeOriginalLanguage,
+  } from "#lib/world-coverage.js";
+  import {
     createNotificationChannels,
     type TransientNotice,
     type UndoBanner,
@@ -1083,6 +1092,26 @@
         : [],
     ),
   );
+  const initialWorldFilters = (view: "discover" | "saved") =>
+    untrack(() =>
+      initialUrlState.view === view && !initialUrlState.digestMode
+        ? initialUrlState
+        : null,
+    );
+  let discoverTranslatedOnly = $state(
+    Boolean(initialWorldFilters("discover")?.translatedOnly),
+  );
+  let discoverOriginalLanguage = $state(
+    initialWorldFilters("discover")?.originalLanguage ?? "",
+  );
+  let discoverCountry = $state(initialWorldFilters("discover")?.country ?? "");
+  let savedTranslatedOnly = $state(
+    Boolean(initialWorldFilters("saved")?.translatedOnly),
+  );
+  let savedOriginalLanguage = $state(
+    initialWorldFilters("saved")?.originalLanguage ?? "",
+  );
+  let savedCountry = $state(initialWorldFilters("saved")?.country ?? "");
   let savedPace = $state<BookPaceFilter>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -1530,6 +1559,13 @@
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? normalizeDiscoverSort(initialUrlState.discoverSort)
       : "score";
+  let previousDiscoverFilterTranslatedOnly = untrack(
+    () => discoverTranslatedOnly,
+  );
+  let previousDiscoverFilterOriginalLanguage = untrack(() =>
+    discoverOriginalLanguage.trim(),
+  );
+  let previousDiscoverFilterCountry = untrack(() => discoverCountry.trim());
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   const initialDecisionApiStatus =
@@ -1840,6 +1876,8 @@
   let bookFormatOverrides = $state<Record<number, BookFormat | null>>({});
   let bookNarratorOverrides = $state<Record<number, string | null>>({});
   let bookTranslatorOverrides = $state<Record<number, string | null>>({});
+  let bookOriginalLanguageOverrides = $state<Record<number, string | null>>({});
+  let bookCountryOverrides = $state<Record<number, string | null>>({});
   let bookAudioMinutesOverrides = $state<Record<number, number | null>>({});
   let bookRecommendedByOverrides = $state<Record<number, string | null>>({});
   let bookShelfAcquisitionOverrides = $state<
@@ -2406,6 +2444,11 @@
       onHoldOnly: targetView === "saved" ? nextOnHoldOnly : false,
       moods: targetView === "saved" ? nextMoods : [],
       pace: targetView === "saved" ? nextPace : "",
+      translatedOnly:
+        targetView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
+      originalLanguage:
+        targetView === "saved" ? savedOriginalLanguage : discoverOriginalLanguage,
+      country: targetView === "saved" ? savedCountry : discoverCountry,
       clearDigestPeriod: !digestMode,
     });
     if (nextUrl.href !== currentLocation.href) {
@@ -2849,7 +2892,7 @@
       matchesSeriesMode &&
       matchesAuthorFamiliarity &&
       (!query ||
-        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.recommended_by ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
+        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.original_language ?? ""} ${book.country ?? ""} ${book.recommended_by ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
@@ -2896,6 +2939,14 @@
       book.id in bookTranslatorOverrides
         ? bookTranslatorOverrides[book.id]
         : undefined;
+    const originalLanguageOverride =
+      book.id in bookOriginalLanguageOverrides
+        ? bookOriginalLanguageOverrides[book.id]
+        : undefined;
+    const countryOverride =
+      book.id in bookCountryOverrides
+        ? bookCountryOverrides[book.id]
+        : undefined;
     const audioMinutesOverride =
       book.id in bookAudioMinutesOverrides
         ? bookAudioMinutesOverrides[book.id]
@@ -2932,6 +2983,8 @@
       formatOverride === undefined &&
       narratorOverride === undefined &&
       translatorOverride === undefined &&
+      originalLanguageOverride === undefined &&
+      countryOverride === undefined &&
       audioMinutesOverride === undefined &&
       recommendedByOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
@@ -2960,6 +3013,12 @@
               : {}),
             ...(translatorOverride !== undefined
               ? { translator: translatorOverride }
+              : {}),
+            ...(originalLanguageOverride !== undefined
+              ? { original_language: originalLanguageOverride }
+              : {}),
+            ...(countryOverride !== undefined
+              ? { country: countryOverride }
               : {}),
             ...(audioMinutesOverride !== undefined
               ? { audio_minutes: audioMinutesOverride }
@@ -3004,9 +3063,17 @@
       book.id in bookNarratorOverrides
         ? bookNarratorOverrides[book.id]
         : undefined;
-    const translatorOverride =
+    const sliceTranslatorOverride =
       book.id in bookTranslatorOverrides
         ? bookTranslatorOverrides[book.id]
+        : undefined;
+    const sliceOriginalLanguageOverride =
+      book.id in bookOriginalLanguageOverrides
+        ? bookOriginalLanguageOverrides[book.id]
+        : undefined;
+    const sliceCountryOverride =
+      book.id in bookCountryOverrides
+        ? bookCountryOverrides[book.id]
         : undefined;
     const audioMinutesOverride =
       book.id in bookAudioMinutesOverrides
@@ -3043,7 +3110,9 @@
       ownedOverride === undefined &&
       formatOverride === undefined &&
       narratorOverride === undefined &&
-      translatorOverride === undefined &&
+      sliceTranslatorOverride === undefined &&
+      sliceOriginalLanguageOverride === undefined &&
+      sliceCountryOverride === undefined &&
       audioMinutesOverride === undefined &&
       recommendedByOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
@@ -3070,8 +3139,14 @@
             ...(narratorOverride !== undefined
               ? { narrator: narratorOverride }
               : {}),
-            ...(translatorOverride !== undefined
-              ? { translator: translatorOverride }
+            ...(sliceTranslatorOverride !== undefined
+              ? { translator: sliceTranslatorOverride }
+              : {}),
+            ...(sliceOriginalLanguageOverride !== undefined
+              ? { original_language: sliceOriginalLanguageOverride }
+              : {}),
+            ...(sliceCountryOverride !== undefined
+              ? { country: sliceCountryOverride }
               : {}),
             ...(audioMinutesOverride !== undefined
               ? { audio_minutes: audioMinutesOverride }
@@ -3162,6 +3237,8 @@
     bookFormatOverrides = {};
     bookNarratorOverrides = {};
     bookTranslatorOverrides = {};
+    bookOriginalLanguageOverrides = {};
+    bookCountryOverrides = {};
     bookAudioMinutesOverrides = {};
     bookRecommendedByOverrides = {};
     bookShelfAcquisitionOverrides = {};
@@ -4230,7 +4307,10 @@
           effectiveDiscoverSourceId !== null ||
           activeDiscoverSimilarKey !== "" ||
           discoverPublishedAfter !== null ||
-          discoverPublishedBefore !== null,
+          discoverPublishedBefore !== null ||
+          discoverTranslatedOnly ||
+          discoverOriginalLanguage.trim() !== "" ||
+          discoverCountry.trim() !== "",
       ),
   );
   const activeDiscoverFilterKey = $derived(
@@ -4250,6 +4330,9 @@
         discoverReleaseStatus !== "all" ? discoverReleaseStatus : "",
       awardKey: discoverAward,
       honorLevelKey: discoverHonorLevel,
+      translatedOnly: discoverTranslatedOnly,
+      originalLanguage: discoverOriginalLanguage,
+      country: discoverCountry,
       sortKey: discoverSort !== "score" ? discoverSort : "",
     }),
   );
@@ -4538,7 +4621,12 @@
           matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
           matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
           matchesShortlistAgeBucket(book.saved_at, savedAgeBucket) &&
-          matchesTimeBudgetBucket(book, savedTimeBudget, readingSpeedPreferences),
+          matchesTimeBudgetBucket(book, savedTimeBudget, readingSpeedPreferences) &&
+          matchesWorldCoverageFilter(book, {
+            translatedOnly: savedTranslatedOnly,
+            originalLanguage: savedOriginalLanguage,
+            country: savedCountry,
+          }),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return reconciled;
@@ -4581,7 +4669,12 @@
           ) &&
           matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
           matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
-          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket),
+          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket) &&
+          matchesWorldCoverageFilter(book, {
+            translatedOnly: savedTranslatedOnly,
+            originalLanguage: savedOriginalLanguage,
+            country: savedCountry,
+          }),
       ),
       shortlistSort,
     );
@@ -4693,6 +4786,8 @@
       book_format?: BookFormat | null;
       narrator?: string | null;
       translator?: string | null;
+      original_language?: string | null;
+      country?: string | null;
       audio_minutes?: number | null;
       recommended_by?: string | null;
       shelf_location?: string | null;
@@ -4720,6 +4815,10 @@
     const prevNarratorOverride = bookNarratorOverrides[book.id];
     const hadTranslatorOverride = book.id in bookTranslatorOverrides;
     const prevTranslatorOverride = bookTranslatorOverrides[book.id];
+    const hadOriginalLanguageOverride = book.id in bookOriginalLanguageOverrides;
+    const prevOriginalLanguageOverride = bookOriginalLanguageOverrides[book.id];
+    const hadCountryOverride = book.id in bookCountryOverrides;
+    const prevCountryOverride = bookCountryOverrides[book.id];
     const hadAudioMinutesOverride = book.id in bookAudioMinutesOverrides;
     const prevAudioMinutesOverride = bookAudioMinutesOverrides[book.id];
     const hadRecommendedByOverride = book.id in bookRecommendedByOverrides;
@@ -4766,6 +4865,18 @@
       bookTranslatorOverrides = {
         ...bookTranslatorOverrides,
         [book.id]: patch.translator,
+      };
+    }
+    if (patch.original_language !== undefined) {
+      bookOriginalLanguageOverrides = {
+        ...bookOriginalLanguageOverrides,
+        [book.id]: patch.original_language,
+      };
+    }
+    if (patch.country !== undefined) {
+      bookCountryOverrides = {
+        ...bookCountryOverrides,
+        [book.id]: patch.country,
       };
     }
     if (patch.audio_minutes !== undefined) {
@@ -4836,6 +4947,8 @@
         book_format?: BookFormat | null;
         narrator?: string | null;
         translator?: string | null;
+        original_language?: string | null;
+        country?: string | null;
         audio_minutes?: number | null;
         recommended_by?: string | null;
         shelf_location?: string | null;
@@ -4881,6 +4994,18 @@
         bookTranslatorOverrides = {
           ...bookTranslatorOverrides,
           [book.id]: normalizeContributorCredit(payload.translator),
+        };
+      }
+      if ("original_language" in payload) {
+        bookOriginalLanguageOverrides = {
+          ...bookOriginalLanguageOverrides,
+          [book.id]: normalizeOriginalLanguage(payload.original_language),
+        };
+      }
+      if ("country" in payload) {
+        bookCountryOverrides = {
+          ...bookCountryOverrides,
+          [book.id]: normalizeCountry(payload.country),
         };
       }
       if ("audio_minutes" in payload) {
@@ -4992,6 +5117,21 @@
         if (hadTranslatorOverride) rolledBack[book.id] = prevTranslatorOverride;
         else delete rolledBack[book.id];
         bookTranslatorOverrides = rolledBack;
+      }
+      if (patch.original_language !== undefined) {
+        const rolledBack = { ...bookOriginalLanguageOverrides };
+        if (hadOriginalLanguageOverride) {
+          rolledBack[book.id] = prevOriginalLanguageOverride;
+        } else {
+          delete rolledBack[book.id];
+        }
+        bookOriginalLanguageOverrides = rolledBack;
+      }
+      if (patch.country !== undefined) {
+        const rolledBack = { ...bookCountryOverrides };
+        if (hadCountryOverride) rolledBack[book.id] = prevCountryOverride;
+        else delete rolledBack[book.id];
+        bookCountryOverrides = rolledBack;
       }
       if (patch.audio_minutes !== undefined) {
         const rolledBack = { ...bookAudioMinutesOverrides };
@@ -6105,6 +6245,9 @@
     discoverReleaseStatus = "all";
     discoverAward = "";
     discoverHonorLevel = "";
+    discoverTranslatedOnly = false;
+    discoverOriginalLanguage = "";
+    discoverCountry = "";
     discoverSort = "score";
     discoverSourceId = null;
     similarToRead = null;
@@ -6149,7 +6292,10 @@
         savedOnHoldOnly ||
         savedMoods.length > 0 ||
         savedPace !== "" ||
-        savedLength !== "";
+        savedLength !== "" ||
+        savedTranslatedOnly ||
+        savedOriginalLanguage !== "" ||
+        savedCountry !== "";
       savedSearch = "";
       savedGenre = "";
       savedLength = "";
@@ -6175,6 +6321,9 @@
       savedRecommendedByFilter = "";
       savedAgeBucket = "";
       savedTimeBudget = "";
+      savedTranslatedOnly = false;
+      savedOriginalLanguage = "";
+      savedCountry = "";
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -6212,6 +6361,13 @@
     const hadGenre = Boolean(discoverGenre.trim());
     discoverSearch = "";
     discoverGenre = "";
+    const hadWorld =
+      discoverTranslatedOnly ||
+      discoverOriginalLanguage !== "" ||
+      discoverCountry !== "";
+    discoverTranslatedOnly = false;
+    discoverOriginalLanguage = "";
+    discoverCountry = "";
     const hadLength = discoverLength !== "";
     discoverLength = "";
     const hadExcluded = discoverExcludedGenres.length > 0;
@@ -6266,7 +6422,8 @@
       hadReleaseStatus ||
       hadAward ||
       hadHonorLevel ||
-      hadLength
+      hadLength ||
+      hadWorld
     ) {
       syncViewFilterUrl("discover", {
         searchQuery: "",
@@ -6631,6 +6788,11 @@
       onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
       moods: activeView === "saved" ? savedMoods : [],
       pace: activeView === "saved" ? savedPace : "",
+      translatedOnly:
+        activeView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
+      originalLanguage:
+        activeView === "saved" ? savedOriginalLanguage : discoverOriginalLanguage,
+      country: activeView === "saved" ? savedCountry : discoverCountry,
       preserveDigestPeriod,
     });
     if (
@@ -7056,6 +7218,12 @@
         moods: activeView === "saved" ? savedMoods : [],
         savedPace,
         pace: activeView === "saved" ? savedPace : "",
+        discoverTranslatedOnly,
+        savedTranslatedOnly,
+        discoverOriginalLanguage,
+        savedOriginalLanguage,
+        discoverCountry,
+        savedCountry,
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -7128,6 +7296,22 @@
       } else if (patch.pace !== undefined) {
         savedPace = normalizePaceFilter(patch.pace);
       }
+      if (patch.discoverTranslatedOnly !== undefined) {
+        discoverTranslatedOnly = patch.discoverTranslatedOnly;
+      }
+      if (patch.savedTranslatedOnly !== undefined) {
+        savedTranslatedOnly = patch.savedTranslatedOnly;
+      }
+      if (patch.discoverOriginalLanguage !== undefined) {
+        discoverOriginalLanguage = patch.discoverOriginalLanguage;
+      }
+      if (patch.savedOriginalLanguage !== undefined) {
+        savedOriginalLanguage = patch.savedOriginalLanguage;
+      }
+      if (patch.discoverCountry !== undefined) {
+        discoverCountry = patch.discoverCountry;
+      }
+      if (patch.savedCountry !== undefined) savedCountry = patch.savedCountry;
       if (patch.discoverSort !== undefined) {
         discoverSort = normalizeDiscoverSort(patch.discoverSort);
       }
@@ -11044,6 +11228,9 @@
       releaseStatus: discoverReleaseStatus,
       award: discoverAward,
       honorLevel: discoverHonorLevel,
+      translatedOnly: discoverTranslatedOnly,
+      originalLanguage: discoverOriginalLanguage,
+      country: discoverCountry,
       sort: discoverSort,
       digestRequested,
       digestVisible,
@@ -11088,7 +11275,12 @@
           discoverSeriesMode,
           discoverAuthorFamiliarity,
           discoverReleaseStatus,
-        ),
+        ) &&
+        matchesWorldCoverageFilter(candidate, {
+          translatedOnly: discoverTranslatedOnly,
+          originalLanguage: discoverOriginalLanguage,
+          country: discoverCountry,
+        }),
       queriedDecisionApiStatus: activeDecisionApiStatus,
       hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
       queriedDecisionMatcher: (candidate) =>
@@ -11170,6 +11362,9 @@
     selectedSort: DiscoverSort = "score",
     selectedAward = "",
     selectedHonorLevel: HonorLevelFilter = "",
+    selectedTranslatedOnly = false,
+    selectedOriginalLanguage = "",
+    selectedCountry = "",
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -11190,6 +11385,9 @@
       selectedSort,
       selectedAward,
       selectedHonorLevel,
+      selectedTranslatedOnly,
+      selectedOriginalLanguage,
+      selectedCountry,
     );
   }
 
@@ -13545,6 +13743,9 @@
     const selectedSeriesMode = discoverSeriesMode;
     const selectedAuthorFamiliarity = discoverAuthorFamiliarity;
     const selectedReleaseStatus = discoverReleaseStatus;
+    const selectedTranslatedOnly = discoverTranslatedOnly;
+    const selectedOriginalLanguage = discoverOriginalLanguage.trim();
+    const selectedCountry = discoverCountry.trim();
     const selectedSort = discoverSort;
     const selectedAward = discoverAward;
     const selectedHonorLevel = discoverHonorLevel;
@@ -13578,6 +13779,9 @@
       previousDiscoverFilterReleaseStatus = selectedReleaseStatus;
       previousDiscoverFilterSearchMode = selectedSearchMode;
       previousDiscoverFilterSort = selectedSort;
+      previousDiscoverFilterTranslatedOnly = selectedTranslatedOnly;
+      previousDiscoverFilterOriginalLanguage = selectedOriginalLanguage;
+      previousDiscoverFilterCountry = selectedCountry;
       if (!inDiscover && untrack(() => discoverRunRetryMode) === "pagination") {
         discoverLoading = false;
         discoverLoadError = "";
@@ -13639,6 +13843,11 @@
     const searchModeChanged =
       previousDiscoverFilterSearchMode !== selectedSearchMode;
     const sortChanged = previousDiscoverFilterSort !== selectedSort;
+    const translatedOnlyChanged =
+      previousDiscoverFilterTranslatedOnly !== selectedTranslatedOnly;
+    const originalLanguageChanged =
+      previousDiscoverFilterOriginalLanguage !== selectedOriginalLanguage;
+    const countryChanged = previousDiscoverFilterCountry !== selectedCountry;
     previousDiscoverFilterSourceId = selectedSourceId;
     previousDiscoverFilterSimilarKey = selectedSimilarKey;
     previousDiscoverFilterExcludeKey = selectedExcludeKey;
@@ -13647,6 +13856,9 @@
     previousDiscoverFilterReleaseStatus = selectedReleaseStatus;
     previousDiscoverFilterSearchMode = selectedSearchMode;
     previousDiscoverFilterSort = selectedSort;
+    previousDiscoverFilterTranslatedOnly = selectedTranslatedOnly;
+    previousDiscoverFilterOriginalLanguage = selectedOriginalLanguage;
+    previousDiscoverFilterCountry = selectedCountry;
     if (discoverSession.getInFlightFilterKey() === key) return;
     if (loadedKey === key) {
       filteredDiscoverPending = false;
@@ -13664,9 +13876,12 @@
       releaseStatusChanged ||
       searchModeChanged ||
       sortChanged ||
+      translatedOnlyChanged ||
       (loadedKey === "" &&
         !searchQuery &&
         !selectedGenre &&
+        !originalLanguageChanged &&
+        !countryChanged &&
         (selectedSourceId !== null ||
           selectedSimilarKey !== "" ||
           selectedExcludeKey !== "" ||
@@ -13676,6 +13891,9 @@
           selectedSeriesMode !== "all" ||
           selectedAuthorFamiliarity !== "all" ||
           selectedReleaseStatus !== "all" ||
+          selectedTranslatedOnly ||
+          selectedOriginalLanguage !== "" ||
+          selectedCountry !== "" ||
           selectedSort !== "score"))
         ? 0
         : yearChanged
@@ -13701,6 +13919,9 @@
         selectedSort,
         selectedAward,
         selectedHonorLevel,
+        selectedTranslatedOnly,
+        selectedOriginalLanguage,
+        selectedCountry,
       );
       return;
     }
@@ -13725,6 +13946,9 @@
         selectedSort,
         selectedAward,
         selectedHonorLevel,
+        selectedTranslatedOnly,
+        selectedOriginalLanguage,
+        selectedCountry,
       );
     }, delay);
     return () => {
@@ -14235,7 +14459,10 @@
             savedAcquisitionSourceFilter.trim() ||
             savedRecommendedByFilter.trim() ||
             savedAgeBucket !== "" ||
-            savedTimeBudget !== "")) ||
+            savedTimeBudget !== "" ||
+            savedTranslatedOnly ||
+            savedOriginalLanguage.trim() !== "" ||
+            savedCountry.trim() !== "")) ||
         (view === "decisions" &&
           decisionFilter === "dnf" &&
           dnfRevisitLaterOnly) ||
@@ -14249,7 +14476,11 @@
             awardForView(view).trim() !== "" ||
             honorLevelForView(view) !== "")) ||
         (view === "discover" &&
-          (effectiveDiscoverSourceId !== null || hasActiveDiscoverSimilar)),
+          (effectiveDiscoverSourceId !== null ||
+            hasActiveDiscoverSimilar ||
+            discoverTranslatedOnly ||
+            discoverOriginalLanguage.trim() !== "" ||
+            discoverCountry.trim() !== "")),
     );
   }
 
@@ -15226,6 +15457,83 @@
                     {/if}
                   </button>
                 {/if}
+              {/if}
+              {#if (view === "discover" && !digestVisible) || view === "saved"}
+                {@const viewTranslatedOnly = view === "saved" ? savedTranslatedOnly : discoverTranslatedOnly}
+                <button
+                  type="button"
+                  data-translated-only-filter
+                  aria-pressed={viewTranslatedOnly}
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                    viewTranslatedOnly
+                      ? "border-primary-500/60 preset-tonal-primary"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => {
+                    if (view === "saved") {
+                      savedTranslatedOnly = !savedTranslatedOnly;
+                    } else {
+                      discoverTranslatedOnly = !discoverTranslatedOnly;
+                    }
+                    syncViewFilterUrl(view);
+                  }}
+                >
+                  Translated
+                </button>
+                <input
+                  type="search"
+                  data-language-filter
+                  list="bookward-languages"
+                  aria-label={view === "saved" ? "Filter shortlist by original language" : "Filter recommendations by original language"}
+                  placeholder="Language…"
+                  value={view === "saved" ? savedOriginalLanguage : discoverOriginalLanguage}
+                  oninput={(event) => {
+                    const nextVal = (event.currentTarget as HTMLInputElement).value;
+                    if (view === "saved") {
+                      savedOriginalLanguage = nextVal;
+                    } else {
+                      discoverOriginalLanguage = nextVal;
+                    }
+                    syncViewFilterUrl(view);
+                  }}
+                  class={`input min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
+                    (view === "saved" ? savedOriginalLanguage : discoverOriginalLanguage).trim()
+                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                      : "preset-tonal-surface"
+                  }`}
+                />
+                <input
+                  type="search"
+                  data-country-filter
+                  list="bookward-countries"
+                  aria-label={view === "saved" ? "Filter shortlist by country" : "Filter recommendations by country"}
+                  placeholder="Country…"
+                  value={view === "saved" ? savedCountry : discoverCountry}
+                  oninput={(event) => {
+                    const nextVal = (event.currentTarget as HTMLInputElement).value;
+                    if (view === "saved") {
+                      savedCountry = nextVal;
+                    } else {
+                      discoverCountry = nextVal;
+                    }
+                    syncViewFilterUrl(view);
+                  }}
+                  class={`input min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
+                    (view === "saved" ? savedCountry : discoverCountry).trim()
+                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                      : "preset-tonal-surface"
+                  }`}
+                />
+                <datalist id="bookward-languages">
+                  {#each COMMON_LANGUAGE_OPTIONS as language (language)}
+                    <option value={language}></option>
+                  {/each}
+                </datalist>
+                <datalist id="bookward-countries">
+                  {#each COMMON_COUNTRY_OPTIONS as country (country)}
+                    <option value={country}></option>
+                  {/each}
+                </datalist>
               {/if}
               {#if view === "discover" && !digestVisible}
                 <LabeledSelect
@@ -16667,6 +16975,11 @@
                       {/if}
                     </div>
                   {/if}
+                  {#if book.original_language || book.country}
+                    <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-600-400" data-book-world-origin={book.id}>
+                      {#if book.original_language}<span>{book.original_language}</span>{/if}{#if book.original_language && book.country}<span aria-hidden="true"> · </span>{/if}{#if book.country}<span>{book.country}</span>{/if}
+                    </div>
+                  {/if}
                 </div>
                 {#if (view === "discover" || view === "saved")}
                   {@const matchedWarnings = getBookMatchedContentWarnings(book)}
@@ -17105,6 +17418,56 @@
                         );
                         if (nextVal === normalizeRecommendedBy(book.recommended_by)) return;
                         void updateBookOwnedAndFormat(book, { recommended_by: nextVal });
+                      }}
+                      onkeydown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          (event.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                      class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                    />
+                  </div>
+                  <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      list="bookward-languages"
+                      data-book-language-input={book.id}
+                      aria-label={`Original language for ${book.title}`}
+                      placeholder="Original language…"
+                      maxlength={MAX_ORIGINAL_LANGUAGE_LENGTH}
+                      disabled={bookMetaPending}
+                      value={book.original_language ?? ""}
+                      onchange={(event) => {
+                        const inputEl = event.currentTarget as HTMLInputElement;
+                        const nextVal = normalizeOriginalLanguage(inputEl.value);
+                        inputEl.value = nextVal ?? "";
+                        if (nextVal === normalizeOriginalLanguage(book.original_language)) return;
+                        void updateBookOwnedAndFormat(book, { original_language: nextVal });
+                      }}
+                      onkeydown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          (event.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                      class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                    />
+                    <input
+                      type="text"
+                      list="bookward-countries"
+                      data-book-country-input={book.id}
+                      aria-label={`Country for ${book.title}`}
+                      placeholder="Country…"
+                      maxlength={MAX_COUNTRY_LENGTH}
+                      disabled={bookMetaPending}
+                      value={book.country ?? ""}
+                      onchange={(event) => {
+                        const inputEl = event.currentTarget as HTMLInputElement;
+                        const nextVal = normalizeCountry(inputEl.value);
+                        inputEl.value = nextVal ?? "";
+                        if (nextVal === normalizeCountry(book.country)) return;
+                        void updateBookOwnedAndFormat(book, { country: nextVal });
                       }}
                       onkeydown={(event) => {
                         if (event.key === "Enter") {
