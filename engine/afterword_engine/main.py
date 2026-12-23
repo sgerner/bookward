@@ -1531,29 +1531,40 @@ def queue_goodreads_rss_if_due(current_time=None):
 
     sync_date = now.date().isoformat()
     with transaction() as con:
-        scheduled = con.execute(
-            "SELECT id,status,attempts FROM jobs WHERE kind='goodreads_rss' "
-            "AND date(created_at)=? ORDER BY created_at DESC LIMIT 1",
-            (sync_date,),
-        ).fetchone()
-        if scheduled:
-            if scheduled["status"] in {"queued", "running", "complete"}:
-                return scheduled["id"] if scheduled["status"] != "complete" else None
-            if scheduled["status"] == "failed":
-                if int(scheduled["attempts"] or 0) >= GOODREADS_RSS_MAX_ATTEMPTS:
-                    return None
-                updated = con.execute(
-                    "UPDATE jobs SET status='queued',error=NULL,finished_at=NULL "
-                    "WHERE id=? AND status='failed' AND attempts<?",
-                    (scheduled["id"], GOODREADS_RSS_MAX_ATTEMPTS),
-                ).rowcount
-                return scheduled["id"] if updated else None
         active = con.execute(
             "SELECT id FROM jobs WHERE kind='goodreads_rss' "
             "AND status IN ('queued','running') LIMIT 1"
         ).fetchone()
         if active:
             return active["id"]
+        last_scheduled_row = con.execute(
+            "SELECT value FROM settings WHERE key='goodreads_rss_last_scheduled_date'"
+        ).fetchone()
+        last_scheduled_date = (
+            str(last_scheduled_row["value"]).strip()
+            if last_scheduled_row and last_scheduled_row["value"]
+            else ""
+        )
+        if last_scheduled_date == sync_date:
+            scheduled = con.execute(
+                "SELECT id,status,attempts FROM jobs WHERE kind='goodreads_rss' "
+                "AND date(created_at)=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (sync_date,),
+            ).fetchone()
+            if scheduled:
+                if scheduled["status"] in {"queued", "running", "complete"}:
+                    return (
+                        scheduled["id"] if scheduled["status"] != "complete" else None
+                    )
+                if scheduled["status"] == "failed":
+                    if int(scheduled["attempts"] or 0) >= GOODREADS_RSS_MAX_ATTEMPTS:
+                        return None
+                    updated = con.execute(
+                        "UPDATE jobs SET status='queued',error=NULL,finished_at=NULL "
+                        "WHERE id=? AND status='failed' AND attempts<?",
+                        (scheduled["id"], GOODREADS_RSS_MAX_ATTEMPTS),
+                    ).rowcount
+                    return scheduled["id"] if updated else None
         job_id = str(uuid.uuid4())
         con.execute(
             "INSERT INTO jobs(id,kind,status) VALUES(?,'goodreads_rss','queued')",
