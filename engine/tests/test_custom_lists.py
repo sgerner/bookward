@@ -24,6 +24,7 @@ from afterword_engine.database import (
     MIGRATIONS,
     connect,
     initialize,
+    purge_demo_reads,
     reset_profile_history,
     transaction,
 )
@@ -933,6 +934,116 @@ def test_reset_profile_history_compacts_custom_lists_and_updates_exports(
 
     summary_no_table = reset_profile_history()
     assert summary_no_table["reset"] is True
+
+
+def test_purge_demo_reads_compacts_affected_custom_lists_and_updates_timestamp(
+    database,
+) -> None:
+    headers = authenticated_headers()
+    books = _seed_books()
+
+    with transaction() as con:
+        demo_read_1 = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, source) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("Demo Book One", "Demo Author One", 5.0, "2026-01-05", "demo"),
+            ).lastrowid
+        )
+        demo_read_2 = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, source) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("Demo Book Two", "Demo Author Two", 4.5, "2026-01-06", "demo"),
+            ).lastrowid
+        )
+
+    with TestClient(app) as client:
+        mixed = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Demo Mixed", "description": "Contains demo and real books"},
+        ).json()
+        demo_only = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Demo Only", "description": "Becomes empty after purge"},
+        ).json()
+        unaffected = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Unaffected List", "description": "Only real reads and candidates"},
+        ).json()
+
+        client.post(
+            f"/api/lists/{mixed['id']}/items",
+            headers=headers,
+            json={"read_id": demo_read_1, "note": "Demo removed 1"},
+        )
+        client.post(
+            f"/api/lists/{mixed['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_1"], "note": "Real preserved 1"},
+        )
+        client.post(
+            f"/api/lists/{mixed['id']}/items",
+            headers=headers,
+            json={"read_id": demo_read_2, "note": "Demo removed 2"},
+        )
+        client.post(
+            f"/api/lists/{mixed['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_1"], "note": "Candidate preserved 2"},
+        )
+        client.post(
+            f"/api/lists/{demo_only['id']}/items",
+            headers=headers,
+            json={"read_id": demo_read_1, "note": "Only demo item"},
+        )
+        client.post(
+            f"/api/lists/{unaffected['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_2"], "note": "Real untouched"},
+        )
+        client.post(
+            f"/api/lists/{unaffected['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_2"], "note": "Candidate untouched"},
+        )
+
+        with transaction() as con:
+            con.execute("UPDATE custom_lists SET updated_at='2020-01-01 00:00:00'")
+            purged = purge_demo_reads(con)
+            assert purged == 2
+
+        mixed_detail = client.get(f"/api/lists/{mixed['id']}", headers=headers).json()
+        assert mixed_detail["updated_at"] != "2020-01-01 00:00:00"
+        assert [item["position"] for item in mixed_detail["items"]] == [1, 2]
+        assert [item["note"] for item in mixed_detail["items"]] == [
+            "Real preserved 1",
+            "Candidate preserved 2",
+        ]
+
+        demo_only_detail = client.get(f"/api/lists/{demo_only['id']}", headers=headers).json()
+        assert demo_only_detail["updated_at"] != "2020-01-01 00:00:00"
+        assert demo_only_detail["item_count"] == 0
+        assert demo_only_detail["items"] == []
+
+        unaffected_detail = client.get(f"/api/lists/{unaffected['id']}", headers=headers).json()
+        assert unaffected_detail["updated_at"] == "2020-01-01 00:00:00"
+        assert [item["position"] for item in unaffected_detail["items"]] == [1, 2]
+        assert [item["note"] for item in unaffected_detail["items"]] == [
+            "Real untouched",
+            "Candidate untouched",
+        ]
+
+    with transaction() as con:
+        con.execute("DROP TABLE custom_list_items")
+        con.execute(
+            "INSERT INTO reads (title, author, rating, read_at, source) "
+            "VALUES ('Demo Without Custom Lists Table', 'Demo Author', 4.0, '2026-01-15', 'demo')"
+        )
+        assert purge_demo_reads(con) == 1
 
 
 def test_custom_list_detail_projects_isbns_and_book_formats(database) -> None:
