@@ -184,6 +184,7 @@ REVIEW_DIMENSIONS_MIGRATION_VERSION = 72
 RESCORE_PREDICTIONS_MIGRATION_VERSION = 73
 BOOK_RELATIONSHIPS_MIGRATION_VERSION = 74
 BOOK_HOLDS_MIGRATION_VERSION = 75
+SHELF_INVENTORY_MIGRATION_VERSION = 76
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -2928,6 +2929,17 @@ MIGRATIONS = [
         CREATE UNIQUE INDEX IF NOT EXISTS idx_book_loans_active_read
             ON book_loans(read_id)
             WHERE returned_at IS NULL AND read_id IS NOT NULL;
+        """,
+    ),
+    (
+        SHELF_INVENTORY_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN copy_condition TEXT;
+        ALTER TABLE reads ADD COLUMN inventory_status TEXT;
+        ALTER TABLE reads ADD COLUMN last_verified_at TEXT;
+        ALTER TABLE candidates ADD COLUMN copy_condition TEXT;
+        ALTER TABLE candidates ADD COLUMN inventory_status TEXT;
+        ALTER TABLE candidates ADD COLUMN last_verified_at TEXT;
         """,
     ),
 ]

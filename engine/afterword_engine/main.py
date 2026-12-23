@@ -144,11 +144,17 @@ from .review_dimensions import (
 from .shelf_acquisition import (
     normalize_acquired_at,
     normalize_acquisition_source,
+    normalize_copy_condition,
+    normalize_inventory_status,
+    normalize_last_verified_at,
     normalize_purchase_price,
     normalize_recommended_by,
     normalize_shelf_location,
     validate_acquired_at_input,
     validate_acquisition_source_input,
+    validate_copy_condition_input,
+    validate_inventory_status_input,
+    validate_last_verified_at_input,
     validate_purchase_price_input,
     validate_recommended_by_input,
     validate_shelf_location_input,
@@ -4715,6 +4721,27 @@ def _validate_recommended_by_http(value: Any) -> str | None:
         raise HTTPException(400, str(exc)) from exc
 
 
+def _validate_copy_condition_http(value: Any) -> str | None:
+    try:
+        return validate_copy_condition_input(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _validate_inventory_status_http(value: Any) -> str | None:
+    try:
+        return validate_inventory_status_input(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _validate_last_verified_at_http(value: Any) -> str | None:
+    try:
+        return validate_last_verified_at_input(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 def _validate_moods_http(value: Any) -> list[str]:
     try:
         return validate_moods_input(value)
@@ -4760,6 +4787,9 @@ class CandidateMetadataIn(BaseModel):
     acquired_at: str | None = None
     purchase_price: str | None = None
     recommended_by: str | None = None
+    copy_condition: str | None = None
+    inventory_status: str | None = None
+    last_verified_at: str | None = None
 
     @field_validator("owned", mode="before")
     @classmethod
@@ -4823,6 +4853,21 @@ class CandidateMetadataIn(BaseModel):
     def validate_recommended_by(cls, value: Any) -> str | None:
         return _validate_recommended_by_http(value)
 
+    @field_validator("copy_condition", mode="before")
+    @classmethod
+    def validate_copy_condition(cls, value: Any) -> str | None:
+        return _validate_copy_condition_http(value)
+
+    @field_validator("inventory_status", mode="before")
+    @classmethod
+    def validate_inventory_status(cls, value: Any) -> str | None:
+        return _validate_inventory_status_http(value)
+
+    @field_validator("last_verified_at", mode="before")
+    @classmethod
+    def validate_last_verified_at(cls, value: Any) -> str | None:
+        return _validate_last_verified_at_http(value)
+
     @model_validator(mode="after")
     def require_metadata_field(self) -> "CandidateMetadataIn":
         if not (
@@ -4839,12 +4884,15 @@ class CandidateMetadataIn(BaseModel):
                 "acquired_at",
                 "purchase_price",
                 "recommended_by",
+                "copy_condition",
+                "inventory_status",
+                "last_verified_at",
             }
             & self.model_fields_set
         ):
             raise HTTPException(
                 400,
-                "Provide owned, book_format, moods, pace, narrator, translator, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, or recommended_by to update",
+                "Provide owned, book_format, moods, pace, narrator, translator, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, copy_condition, inventory_status, or last_verified_at to update",
             )
         return self
 
@@ -5283,6 +5331,9 @@ class ReadingHistoryRatingIn(BaseModel):
     acquired_at: str | None = None
     purchase_price: str | None = None
     recommended_by: str | None = None
+    copy_condition: str | None = None
+    inventory_status: str | None = None
+    last_verified_at: str | None = None
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -5392,6 +5443,21 @@ class ReadingHistoryRatingIn(BaseModel):
     def validate_recommended_by(cls, value: Any) -> str | None:
         return _validate_recommended_by_http(value)
 
+    @field_validator("copy_condition", mode="before")
+    @classmethod
+    def validate_copy_condition(cls, value: Any) -> str | None:
+        return _validate_copy_condition_http(value)
+
+    @field_validator("inventory_status", mode="before")
+    @classmethod
+    def validate_inventory_status(cls, value: Any) -> str | None:
+        return _validate_inventory_status_http(value)
+
+    @field_validator("last_verified_at", mode="before")
+    @classmethod
+    def validate_last_verified_at(cls, value: Any) -> str | None:
+        return _validate_last_verified_at_http(value)
+
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadingHistoryRatingIn":
         if not (
@@ -5415,11 +5481,14 @@ class ReadingHistoryRatingIn(BaseModel):
                 "acquired_at",
                 "purchase_price",
                 "recommended_by",
+                "copy_condition",
+                "inventory_status",
+                "last_verified_at",
             }
             & self.model_fields_set
         ):
             raise ValueError(
-                "Provide rating, read_at, review, review_dimensions, exclude_from_recommendations, tags, owned, book_format, moods, pace, narrator, translator, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, purchase_price, or recommended_by to update"
+                "Provide rating, read_at, review, review_dimensions, exclude_from_recommendations, tags, owned, book_format, moods, pace, narrator, translator, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, copy_condition, inventory_status, or last_verified_at to update"
             )
         return self
 
@@ -6478,6 +6547,15 @@ def _format_recommendation_item(
     )
     formatted["recommended_by"] = normalize_recommended_by(
         formatted.get("recommended_by")
+    )
+    formatted["copy_condition"] = normalize_copy_condition(
+        formatted.get("copy_condition")
+    )
+    formatted["inventory_status"] = normalize_inventory_status(
+        formatted.get("inventory_status")
+    )
+    formatted["last_verified_at"] = normalize_last_verified_at(
+        formatted.get("last_verified_at")
     )
     formatted["dnf_reason"] = (
         normalize_dnf_reason(formatted.get("dnf_reason"))
@@ -9842,6 +9920,7 @@ def reading_history():
                     "r.exclude_from_recommendations,r.tags,r.page_count,r.audio_minutes,"
                     "r.owned,r.book_format,r.narrator,r.translator,r.content_warnings,"
                     "r.shelf_location,r.acquisition_source,r.acquired_at,r.purchase_price,r.recommended_by,"
+                    "r.copy_condition,r.inventory_status,r.last_verified_at,"
                     "r.moods,r.pace,"
                     "m.read_id AS rm_read_id,"
                     "m.verified_work_id AS rm_verified_work_id,"
@@ -9864,7 +9943,8 @@ def reading_history():
                     "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
                     "openlibrary_work_id,additional_authors,review,review_dimensions,"
                     "exclude_from_recommendations,tags,page_count,audio_minutes,owned,book_format,narrator,translator,content_warnings,"
-                    "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace FROM reads "
+                    "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,"
+                    "copy_condition,inventory_status,last_verified_at,moods,pace FROM reads "
                     f"ORDER BY {READS_RECENT_ORDER_SQL}"
                 ).fetchall()
             ]
@@ -10035,6 +10115,15 @@ def reading_history():
                     ),
                     "recommended_by": normalize_recommended_by(
                         raw.get("recommended_by")
+                    ),
+                    "copy_condition": normalize_copy_condition(
+                        raw.get("copy_condition")
+                    ),
+                    "inventory_status": normalize_inventory_status(
+                        raw.get("inventory_status")
+                    ),
+                    "last_verified_at": normalize_last_verified_at(
+                        raw.get("last_verified_at")
                     ),
                     "active_loan": active_loans_by_read_id.get(read_id),
                     "content_warnings": _normalize_content_warnings_note(
@@ -10626,6 +10715,9 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     acquired_at_updated = "acquired_at" in payload.model_fields_set
     purchase_price_updated = "purchase_price" in payload.model_fields_set
     recommended_by_updated = "recommended_by" in payload.model_fields_set
+    copy_condition_updated = "copy_condition" in payload.model_fields_set
+    inventory_status_updated = "inventory_status" in payload.model_fields_set
+    last_verified_at_updated = "last_verified_at" in payload.model_fields_set
     affects_scoring = rating_updated or read_at_updated or exclude_updated
     normalized_read_at = (
         _normalize_read_at_input(payload.read_at, payload.timezone)
@@ -10719,6 +10811,21 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             if recommended_by_updated
             else normalize_recommended_by(existing["recommended_by"])
         )
+        new_copy_condition = (
+            payload.copy_condition
+            if copy_condition_updated
+            else normalize_copy_condition(existing["copy_condition"])
+        )
+        new_inventory_status = (
+            payload.inventory_status
+            if inventory_status_updated
+            else normalize_inventory_status(existing["inventory_status"])
+        )
+        new_last_verified_at = (
+            payload.last_verified_at
+            if last_verified_at_updated
+            else normalize_last_verified_at(existing["last_verified_at"])
+        )
         new_moods = (
             list(payload.moods or [])
             if moods_updated
@@ -10739,7 +10846,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             "UPDATE reads SET rating=?, read_at=?, source=?, review=?, review_dimensions=?, "
             "exclude_from_recommendations=?, tags=?, owned=?, book_format=?, "
             "narrator=?, translator=?, audio_minutes=?, content_warnings=?, shelf_location=?, acquisition_source=?, "
-            "acquired_at=?, purchase_price=?, recommended_by=?, moods=?, pace=? WHERE id=?",
+            "acquired_at=?, purchase_price=?, recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, moods=?, pace=? WHERE id=?",
             (
                 new_rating,
                 new_read_at,
@@ -10759,6 +10866,9 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 new_acquired_at,
                 new_purchase_price,
                 new_recommended_by,
+                new_copy_condition,
+                new_inventory_status,
+                new_last_verified_at,
                 new_moods_json,
                 new_pace,
                 read_id,
@@ -11123,6 +11233,9 @@ def _serialize_reading_history_read_row(
         "acquired_at": normalize_acquired_at(updated.get("acquired_at")),
         "purchase_price": normalize_purchase_price(updated.get("purchase_price")),
         "recommended_by": normalize_recommended_by(updated.get("recommended_by")),
+        "copy_condition": normalize_copy_condition(updated.get("copy_condition")),
+        "inventory_status": normalize_inventory_status(updated.get("inventory_status")),
+        "last_verified_at": normalize_last_verified_at(updated.get("last_verified_at")),
         "content_warnings": _normalize_content_warnings_note(
             updated.get("content_warnings")
         ),
@@ -12173,6 +12286,15 @@ def delete_reading_history_entry(
         deleted_read_recommended_by = normalize_recommended_by(
             deleted_read.get("recommended_by")
         )
+        deleted_read_copy_condition = normalize_copy_condition(
+            deleted_read.get("copy_condition")
+        )
+        deleted_read_inventory_status = normalize_inventory_status(
+            deleted_read.get("inventory_status")
+        )
+        deleted_read_last_verified_at = normalize_last_verified_at(
+            deleted_read.get("last_verified_at")
+        )
         deleted_read_moods = parse_stored_moods(deleted_read.get("moods"))
         deleted_read_moods_json = serialize_moods_for_storage(deleted_read_moods)
         deleted_read_pace = normalize_pace(deleted_read.get("pace"))
@@ -12189,6 +12311,9 @@ def delete_reading_history_entry(
             deleted_read_purchase_price,
             deleted_read_audio_minutes,
             deleted_read_recommended_by,
+            deleted_read_copy_condition,
+            deleted_read_inventory_status,
+            deleted_read_last_verified_at,
             deleted_read_moods_json,
             deleted_read_pace,
         )
@@ -12429,6 +12554,9 @@ def delete_reading_history_entry(
                         "purchase_price": cand.get("purchase_price"),
                         "audio_minutes": cand.get("audio_minutes"),
                         "recommended_by": cand.get("recommended_by"),
+                        "copy_condition": cand.get("copy_condition"),
+                        "inventory_status": cand.get("inventory_status"),
+                        "last_verified_at": cand.get("last_verified_at"),
                         "moods": cand.get("moods"),
                         "pace": cand.get("pace"),
                     }
@@ -12796,6 +12924,24 @@ def delete_reading_history_entry(
             merged_shortlist_recommended_by = (
                 existing_shortlist_recommended_by or deleted_read_recommended_by
             )
+            existing_shortlist_copy_condition = normalize_copy_condition(
+                existing_meta.get("copy_condition")
+            )
+            merged_shortlist_copy_condition = (
+                existing_shortlist_copy_condition or deleted_read_copy_condition
+            )
+            existing_shortlist_inventory_status = normalize_inventory_status(
+                existing_meta.get("inventory_status")
+            )
+            merged_shortlist_inventory_status = (
+                existing_shortlist_inventory_status or deleted_read_inventory_status
+            )
+            existing_shortlist_last_verified_at = normalize_last_verified_at(
+                existing_meta.get("last_verified_at")
+            )
+            merged_shortlist_last_verified_at = (
+                existing_shortlist_last_verified_at or deleted_read_last_verified_at
+            )
             existing_shortlist_moods = parse_stored_moods(existing_meta.get("moods"))
             merged_shortlist_moods = merge_moods(
                 existing_shortlist_moods,
@@ -12817,6 +12963,9 @@ def delete_reading_history_entry(
                 or merged_shortlist_purchase_price != existing_shortlist_purchase_price
                 or merged_shortlist_audio_minutes != existing_shortlist_audio_minutes
                 or merged_shortlist_recommended_by != existing_shortlist_recommended_by
+                or merged_shortlist_copy_condition != existing_shortlist_copy_condition
+                or merged_shortlist_inventory_status != existing_shortlist_inventory_status
+                or merged_shortlist_last_verified_at != existing_shortlist_last_verified_at
                 or merged_shortlist_moods != existing_shortlist_moods
                 or merged_shortlist_pace != existing_shortlist_pace
             ):
@@ -12824,7 +12973,8 @@ def delete_reading_history_entry(
                     "UPDATE candidates SET tags=?, owned=?, book_format=?, narrator=?, "
                     "translator=?, content_warnings=?, shelf_location=?, "
                     "acquisition_source=?, acquired_at=?, purchase_price=?, "
-                    "audio_minutes=?, recommended_by=?, moods=?, pace=?, "
+                    "audio_minutes=?, recommended_by=?, copy_condition=?, "
+                    "inventory_status=?, last_verified_at=?, moods=?, pace=?, "
                     "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (
                         json.dumps(merged_shortlist_tags, ensure_ascii=False),
@@ -12839,6 +12989,9 @@ def delete_reading_history_entry(
                         merged_shortlist_purchase_price,
                         merged_shortlist_audio_minutes,
                         merged_shortlist_recommended_by,
+                        merged_shortlist_copy_condition,
+                        merged_shortlist_inventory_status,
+                        merged_shortlist_last_verified_at,
                         serialize_moods_for_storage(merged_shortlist_moods),
                         merged_shortlist_pace,
                         scid,
@@ -12865,6 +13018,7 @@ def delete_reading_history_entry(
                         "book_format=?, narrator=?, translator=?, content_warnings=?, "
                         "shelf_location=?, acquisition_source=?, acquired_at=?, "
                         "purchase_price=?, audio_minutes=?, recommended_by=?, "
+                        "copy_condition=?, inventory_status=?, last_verified_at=?, "
                         "moods=?, pace=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         (*deleted_read_metadata_params, cid),
@@ -12925,6 +13079,7 @@ def delete_reading_history_entry(
                         "book_format=?, narrator=?, translator=?, content_warnings=?, "
                         "shelf_location=?, acquisition_source=?, acquired_at=?, "
                         "purchase_price=?, audio_minutes=?, recommended_by=?, "
+                        "copy_condition=?, inventory_status=?, last_verified_at=?, "
                         "moods=?, pace=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         (*deleted_read_metadata_params, cid),
@@ -12992,6 +13147,7 @@ def delete_reading_history_entry(
                         "book_format=?, narrator=?, translator=?, content_warnings=?, "
                         "shelf_location=?, acquisition_source=?, acquired_at=?, "
                         "purchase_price=?, audio_minutes=?, recommended_by=?, "
+                        "copy_condition=?, inventory_status=?, last_verified_at=?, "
                         "moods=?, pace=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         (*deleted_read_metadata_params, cid),
@@ -13003,6 +13159,7 @@ def delete_reading_history_entry(
                         "book_format=?, narrator=?, translator=?, content_warnings=?, "
                         "shelf_location=?, acquisition_source=?, acquired_at=?, "
                         "purchase_price=?, audio_minutes=?, recommended_by=?, "
+                        "copy_condition=?, inventory_status=?, last_verified_at=?, "
                         "moods=?, pace=?, score=0, explanation='[]', "
                         "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         (*deleted_read_metadata_params, cid),
@@ -13082,7 +13239,8 @@ def delete_reading_history_entry(
                             "UPDATE candidates SET tags=?, owned=?, book_format=?, "
                             "narrator=?, translator=?, content_warnings=?, shelf_location=?, "
                             "acquisition_source=?, acquired_at=?, purchase_price=?, "
-                            "audio_minutes=?, recommended_by=?, moods=?, pace=?, "
+                            "audio_minutes=?, recommended_by=?, copy_condition=?, "
+                            "inventory_status=?, last_verified_at=?, moods=?, pace=?, "
                             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                             (*deleted_read_metadata_params, cid),
                         )
@@ -15967,6 +16125,13 @@ def recommendation_list(
         item["acquired_at"] = normalize_acquired_at(item.get("acquired_at"))
         item["purchase_price"] = normalize_purchase_price(item.get("purchase_price"))
         item["recommended_by"] = normalize_recommended_by(item.get("recommended_by"))
+        item["copy_condition"] = normalize_copy_condition(item.get("copy_condition"))
+        item["inventory_status"] = normalize_inventory_status(
+            item.get("inventory_status")
+        )
+        item["last_verified_at"] = normalize_last_verified_at(
+            item.get("last_verified_at")
+        )
         item.setdefault("active_loan", None)
         item["explanation"] = normalize_explanation_items(
             _parse_json_list(item.get("explanation")),
@@ -16210,6 +16375,15 @@ def _mark_candidate_read_in_connection(
         candidate_dict.get("purchase_price")
     )
     candidate_recommended_by = normalize_recommended_by(candidate_dict.get("recommended_by"))
+    candidate_copy_condition = normalize_copy_condition(
+        candidate_dict.get("copy_condition")
+    )
+    candidate_inventory_status = normalize_inventory_status(
+        candidate_dict.get("inventory_status")
+    )
+    candidate_last_verified_at = normalize_last_verified_at(
+        candidate_dict.get("last_verified_at")
+    )
     candidate_moods = parse_stored_moods(candidate_dict.get("moods"))
     candidate_pace = normalize_pace(candidate_dict.get("pace"))
     if not existing_is_real:
@@ -16248,9 +16422,9 @@ def _mark_candidate_read_in_connection(
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
             "openlibrary_work_id,openlibrary_lookup_attempted_at,review,review_dimensions,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
-            "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace) "
+            "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -16276,6 +16450,9 @@ def _mark_candidate_read_in_connection(
                 candidate_acquired_at,
                 candidate_purchase_price,
                 candidate_recommended_by,
+                candidate_copy_condition,
+                candidate_inventory_status,
+                candidate_last_verified_at,
                 serialize_moods_for_storage(candidate_moods),
                 candidate_pace,
             ),
@@ -16386,11 +16563,23 @@ def _mark_candidate_read_in_connection(
             normalize_recommended_by(existing.get("recommended_by"))
             or candidate_recommended_by
         )
+        target_copy_condition = (
+            normalize_copy_condition(existing.get("copy_condition"))
+            or candidate_copy_condition
+        )
+        target_inventory_status = (
+            normalize_inventory_status(existing.get("inventory_status"))
+            or candidate_inventory_status
+        )
+        target_last_verified_at = (
+            normalize_last_verified_at(existing.get("last_verified_at"))
+            or candidate_last_verified_at
+        )
         target_moods = merge_moods(existing.get("moods"), candidate_moods)
         target_pace = normalize_pace(existing.get("pace")) or candidate_pace
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, review_dimensions=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, audio_minutes=?, content_warnings=?, "
-            "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, moods=?, pace=? WHERE id=?",
+            "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, moods=?, pace=? WHERE id=?",
             (
                 target_rating,
                 target_read_at,
@@ -16410,6 +16599,9 @@ def _mark_candidate_read_in_connection(
                 target_acquired_at,
                 target_purchase_price,
                 target_recommended_by,
+                target_copy_condition,
+                target_inventory_status,
+                target_last_verified_at,
                 serialize_moods_for_storage(target_moods),
                 target_pace,
                 read_row_id,
@@ -16434,7 +16626,7 @@ def _mark_candidate_read_in_connection(
         transfer_summary_out.update(transfer_summary)
     read = con.execute(
         "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
-        "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace "
+        "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace "
         "FROM reads WHERE id=?",
         (read_row_id,),
     ).fetchone()
@@ -16447,7 +16639,7 @@ def _mark_candidate_read_in_connection(
         )
         read = con.execute(
             "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,audio_minutes,content_warnings,"
-            "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,moods,pace "
+            "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace "
             "FROM reads WHERE id=?",
             (read["id"],),
         ).fetchone()
@@ -17164,10 +17356,14 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     acquired_at_updated = "acquired_at" in payload.model_fields_set
     purchase_price_updated = "purchase_price" in payload.model_fields_set
     recommended_by_updated = "recommended_by" in payload.model_fields_set
+    copy_condition_updated = "copy_condition" in payload.model_fields_set
+    inventory_status_updated = "inventory_status" in payload.model_fields_set
+    last_verified_at_updated = "last_verified_at" in payload.model_fields_set
     with transaction() as con:
         existing = con.execute(
             "SELECT id, status, owned, book_format, moods, pace, narrator, translator, audio_minutes, "
-            "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by "
+            "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, "
+            "copy_condition, inventory_status, last_verified_at "
             "FROM candidates WHERE id=?",
             (candidate_id,),
         ).fetchone()
@@ -17234,9 +17430,25 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
             if recommended_by_updated
             else normalize_recommended_by(existing["recommended_by"])
         )
+        next_copy_condition = (
+            payload.copy_condition
+            if copy_condition_updated
+            else normalize_copy_condition(existing["copy_condition"])
+        )
+        next_inventory_status = (
+            payload.inventory_status
+            if inventory_status_updated
+            else normalize_inventory_status(existing["inventory_status"])
+        )
+        next_last_verified_at = (
+            payload.last_verified_at
+            if last_verified_at_updated
+            else normalize_last_verified_at(existing["last_verified_at"])
+        )
         con.execute(
             "UPDATE candidates SET owned=?, book_format=?, moods=?, pace=?, narrator=?, translator=?, audio_minutes=?, "
             "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, "
+            "copy_condition=?, inventory_status=?, last_verified_at=?, "
             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (
                 next_owned,
@@ -17251,6 +17463,9 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
                 next_acquired_at,
                 next_purchase_price,
                 next_recommended_by,
+                next_copy_condition,
+                next_inventory_status,
+                next_last_verified_at,
                 candidate_id,
             ),
         )
@@ -17269,6 +17484,9 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         "acquired_at": next_acquired_at,
         "purchase_price": next_purchase_price,
         "recommended_by": next_recommended_by,
+        "copy_condition": next_copy_condition,
+        "inventory_status": next_inventory_status,
+        "last_verified_at": next_last_verified_at,
         "status": status,
         "job_id": None,
     }
@@ -18129,7 +18347,8 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         )
         candidate = con.execute(
             f"SELECT c.id,c.status,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.audio_minutes,c.content_warnings,"
-            f"c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,c.recommended_by,c.moods,c.pace,{quality_projection} "
+            f"c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,c.recommended_by,"
+            f"c.copy_condition,c.inventory_status,c.last_verified_at,c.moods,c.pace,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
             (candidate_id,),
@@ -18241,7 +18460,8 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                 promoted_prompt_count += sibling_summary.get("reading_challenge_prompts", 0)
             refreshed_meta_row = con.execute(
                 "SELECT tags, owned, book_format, narrator, translator, audio_minutes, content_warnings, "
-                "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, moods, pace "
+                "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, "
+                "copy_condition, inventory_status, last_verified_at, moods, pace "
                 "FROM reads WHERE id=?",
                 (read_id,),
             ).fetchone()
@@ -18260,6 +18480,9 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     "acquired_at": refreshed_meta_row["acquired_at"],
                     "purchase_price": refreshed_meta_row["purchase_price"],
                     "recommended_by": refreshed_meta_row["recommended_by"],
+                    "copy_condition": refreshed_meta_row["copy_condition"],
+                    "inventory_status": refreshed_meta_row["inventory_status"],
+                    "last_verified_at": refreshed_meta_row["last_verified_at"],
                     "moods": refreshed_meta_row["moods"],
                     "pace": refreshed_meta_row["pace"],
                 }
@@ -18313,6 +18536,9 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "acquired_at": normalize_acquired_at(read["acquired_at"]),
         "purchase_price": normalize_purchase_price(read["purchase_price"]),
         "recommended_by": normalize_recommended_by(read["recommended_by"]),
+        "copy_condition": normalize_copy_condition(read["copy_condition"]),
+        "inventory_status": normalize_inventory_status(read["inventory_status"]),
+        "last_verified_at": normalize_last_verified_at(read["last_verified_at"]),
         "content_warnings": _normalize_content_warnings_note(read["content_warnings"]),
         "job_id": job_id,
         "read_work_identities_job_id": read_work_identities_job_id,

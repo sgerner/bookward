@@ -2,6 +2,7 @@ import type { SubmitFunction } from "$app/forms";
 import type { BackupStatus } from "#lib/backup-status.js";
 import type { BookFormat } from "#lib/book-format.js";
 import type { BookLoan } from "#lib/book-loans.js";
+import type { CopyCondition, InventoryStatus } from "#lib/shelf-acquisition.js";
 import type { BookMood, BookPace } from "#lib/mood-pace.js";
 import type { ReviewDimensions } from "#lib/review-dimensions.js";
 import type { ExternalLinkTemplate } from "#lib/external-links.js";
@@ -477,6 +478,9 @@ export type ReadingHistoryItem = {
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  copy_condition?: CopyCondition | null;
+  inventory_status?: InventoryStatus | null;
+  last_verified_at?: string | null;
   recommended_by?: string | null;
   moods?: BookMood[];
   pace?: BookPace | null;

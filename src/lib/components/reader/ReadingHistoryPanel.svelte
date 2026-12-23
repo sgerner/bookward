@@ -291,14 +291,25 @@
   } from "#lib/review-dimensions.js";
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
+    COPY_CONDITION_LABELS,
+    COPY_CONDITION_VALUES,
     MAX_RECOMMENDED_BY_LENGTH,
     collectDistinctMetadataValues,
+    computeShelfAuditSummary,
+    matchesCopyConditionFilter,
+    matchesInventoryStatusFilter,
     matchesMetadataFilter,
     normalizeAcquiredAt,
     normalizeAcquisitionSource,
+    normalizeCopyCondition,
+    normalizeInventoryStatus,
+    normalizeLastVerifiedAt,
     normalizePurchasePrice,
     normalizeRecommendedBy,
     normalizeShelfLocation,
+    type CopyCondition,
+    type InventoryStatus,
+    type InventoryStatusFilter,
     type ShelfAcquisitionMetadata,
   } from "#lib/shelf-acquisition.js";
   import {
@@ -784,6 +795,8 @@
   let readingHistoryOwnedOnly = $state(false);
   let readingHistoryFormatFilter = $state<BookFormatFilter>("");
   let readingHistoryShelfFilter = $state("");
+  let readingHistoryInventoryFilter = $state<InventoryStatusFilter>("all");
+  let readingHistoryConditionFilter = $state("");
   let readingHistoryAcquisitionSourceFilter = $state("");
   let readingHistoryRecommendedByFilter = $state("");
   let readingHistoryOnLoanOnly = $state(false);
@@ -1770,6 +1783,8 @@
       readingHistoryOwnedOnly = false;
       readingHistoryFormatFilter = "";
       readingHistoryShelfFilter = "";
+      readingHistoryInventoryFilter = "all";
+      readingHistoryConditionFilter = "";
       readingHistoryAcquisitionSourceFilter = "";
       readingHistoryRecommendedByFilter = "";
       readingHistoryPaceFilter = "";
@@ -2658,6 +2673,9 @@
       acquisition_source?: string | null;
       acquired_at?: string | null;
       purchase_price?: string | null;
+      copy_condition?: CopyCondition | null;
+      inventory_status?: InventoryStatus | null;
+      last_verified_at?: string | null;
       moods?: BookMood[];
       pace?: BookPace | null;
       review_dimensions?: ReviewDimensions;
@@ -2698,6 +2716,9 @@
           acquisition_source?: string | null;
           acquired_at?: string | null;
           purchase_price?: string | null;
+          copy_condition?: CopyCondition | null;
+          inventory_status?: InventoryStatus | null;
+          last_verified_at?: string | null;
           moods?: BookMood[];
           pace?: BookPace | null;
           review_dimensions?: ReviewDimensions;
@@ -2774,6 +2795,24 @@
           : patch.purchase_price !== undefined
             ? patch.purchase_price
             : normalizePurchasePrice(item.purchase_price);
+      const persistedCopyCondition =
+        payload.item && "copy_condition" in payload.item
+          ? normalizeCopyCondition(payload.item.copy_condition)
+          : patch.copy_condition !== undefined
+            ? patch.copy_condition
+            : normalizeCopyCondition(item.copy_condition);
+      const persistedInventoryStatus =
+        payload.item && "inventory_status" in payload.item
+          ? normalizeInventoryStatus(payload.item.inventory_status)
+          : patch.inventory_status !== undefined
+            ? patch.inventory_status
+            : normalizeInventoryStatus(item.inventory_status);
+      const persistedLastVerifiedAt =
+        payload.item && "last_verified_at" in payload.item
+          ? normalizeLastVerifiedAt(payload.item.last_verified_at)
+          : patch.last_verified_at !== undefined
+            ? patch.last_verified_at
+            : normalizeLastVerifiedAt(item.last_verified_at);
       const persistedMoods =
         payload.item && "moods" in payload.item
           ? normalizeMoods(payload.item.moods)
@@ -2803,6 +2842,9 @@
         acquisition_source: persistedAcquisitionSource,
         acquired_at: persistedAcquiredAt,
         purchase_price: persistedPurchasePrice,
+        copy_condition: persistedCopyCondition,
+        inventory_status: persistedInventoryStatus,
+        last_verified_at: persistedLastVerifiedAt,
         moods: persistedMoods,
         pace: persistedPace,
         review_dimensions: persistedReviewDimensions,
@@ -2820,16 +2862,29 @@
             : `Cleared format for ${item.title}.`,
         );
       } else if (
+        patch.inventory_status !== undefined ||
+        patch.last_verified_at !== undefined
+      ) {
+        announceActionSuccess(
+          persistedInventoryStatus === "present"
+            ? `Verified ${item.title} present on shelf.`
+            : persistedInventoryStatus === "missing"
+              ? `Marked ${item.title} missing from shelf.`
+              : `Cleared shelf verification for ${item.title}.`,
+        );
+      } else if (
         patch.shelf_location !== undefined ||
         patch.acquisition_source !== undefined ||
         patch.acquired_at !== undefined ||
-        patch.purchase_price !== undefined
+        patch.purchase_price !== undefined ||
+        patch.copy_condition !== undefined
       ) {
         announceActionSuccess(
           persistedShelfLocation ||
             persistedAcquisitionSource ||
             persistedAcquiredAt ||
-            persistedPurchasePrice
+            persistedPurchasePrice ||
+            persistedCopyCondition
             ? `Saved shelf and acquisition details for ${item.title}.`
             : `Cleared shelf and acquisition details for ${item.title}.`,
         );
@@ -3817,7 +3872,7 @@
     ),
   );
 
-  const matchingReadingHistory = $derived.by(() => {
+  const matchingReadingHistoryBeforeInventory = $derived.by(() => {
     return synchronizedReadingHistory.filter((item) => {
       const excluded = Boolean(item.exclude_from_recommendations);
       const matchesExclusion =
@@ -3837,6 +3892,10 @@
         (!readingHistoryFormatFilter ||
           normalizeBookFormat(item.book_format) === readingHistoryFormatFilter) &&
         matchesMetadataFilter(item.shelf_location, readingHistoryShelfFilter) &&
+        matchesCopyConditionFilter(
+          item.copy_condition,
+          readingHistoryConditionFilter,
+        ) &&
         matchesMetadataFilter(
           item.acquisition_source,
           readingHistoryAcquisitionSourceFilter,
@@ -3866,6 +3925,24 @@
           hasPersonalTag(item.tags, activeReadingHistoryTagFilter))
       );
     });
+  });
+
+  const readingHistoryShelfAuditSummary = $derived(
+    readingHistoryShelfFilter.trim()
+      ? computeShelfAuditSummary(matchingReadingHistoryBeforeInventory)
+      : null,
+  );
+
+  const matchingReadingHistory = $derived.by(() => {
+    if (readingHistoryInventoryFilter === "all") {
+      return matchingReadingHistoryBeforeInventory;
+    }
+    return matchingReadingHistoryBeforeInventory.filter((item) =>
+      matchesInventoryStatusFilter(
+        item.inventory_status,
+        readingHistoryInventoryFilter,
+      ),
+    );
   });
 
   const readingHistoryScoresPending = $derived.by(() => {
@@ -4348,6 +4425,8 @@
           readingHistoryOwnedOnly ||
           Boolean(readingHistoryFormatFilter) ||
           Boolean(readingHistoryShelfFilter.trim()) ||
+          readingHistoryInventoryFilter !== "all" ||
+          Boolean(readingHistoryConditionFilter) ||
           Boolean(readingHistoryAcquisitionSourceFilter.trim()) ||
           Boolean(readingHistoryRecommendedByFilter.trim()) ||
           readingHistoryOnLoanOnly ||
@@ -4946,6 +5025,8 @@
       readingHistoryOwnedOnly = false;
       readingHistoryFormatFilter = "";
       readingHistoryShelfFilter = "";
+      readingHistoryInventoryFilter = "all";
+      readingHistoryConditionFilter = "";
       readingHistoryAcquisitionSourceFilter = "";
       readingHistoryRecommendedByFilter = "";
       readingHistoryOnLoanOnly = false;
@@ -6201,6 +6282,38 @@
             : "preset-tonal-surface"
         }`}
       />
+      <select
+        data-reading-history-inventory-filter
+        aria-label="Filter read books by shelf verification status"
+        bind:value={readingHistoryInventoryFilter}
+        onchange={() => (immediate = false)}
+        class={`select min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+          readingHistoryInventoryFilter !== "all"
+            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+            : "preset-tonal-surface"
+        }`}
+      >
+        <option value="all">Verification: All</option>
+        <option value="unverified">Unverified</option>
+        <option value="present">Verified present</option>
+        <option value="missing">Marked missing</option>
+      </select>
+      <select
+        data-reading-history-condition-filter
+        aria-label="Filter read books by copy condition"
+        bind:value={readingHistoryConditionFilter}
+        onchange={() => (immediate = false)}
+        class={`select min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+          readingHistoryConditionFilter
+            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+            : "preset-tonal-surface"
+        }`}
+      >
+        <option value="">Condition: All</option>
+        {#each COPY_CONDITION_VALUES as condition (condition)}
+          <option value={condition}>{COPY_CONDITION_LABELS[condition]}</option>
+        {/each}
+      </select>
       <input
         type="search"
         data-reading-history-acquisition-source-filter
@@ -6244,7 +6357,7 @@
           <option value={recommender}></option>
         {/each}
       </datalist>
-      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0}
+      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0}
         <button
           type="button"
           data-clear-reading-history-owned-format
@@ -6253,6 +6366,8 @@
             readingHistoryOwnedOnly = false;
             readingHistoryFormatFilter = "";
             readingHistoryShelfFilter = "";
+            readingHistoryInventoryFilter = "all";
+            readingHistoryConditionFilter = "";
             readingHistoryAcquisitionSourceFilter = "";
             readingHistoryRecommendedByFilter = "";
             readingHistoryOnLoanOnly = false;
@@ -6264,6 +6379,28 @@
         >
           Clear library filters
         </button>
+      {/if}
+      {#if readingHistoryShelfAuditSummary}
+        <div
+          data-reading-history-shelf-audit-summary
+          class="flex w-full flex-wrap items-center gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 px-3 py-1.5 text-xs text-surface-700-300"
+        >
+          <span class="font-semibold text-surface-900-100">
+            Shelf audit ({readingHistoryShelfFilter.trim()}):
+          </span>
+          <span class="font-medium text-success-700-300">
+            {readingHistoryShelfAuditSummary.present} verified
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>{readingHistoryShelfAuditSummary.unverified} unverified</span>
+          <span aria-hidden="true">·</span>
+          <span class="font-medium text-warning-700-300">
+            {readingHistoryShelfAuditSummary.missing} missing
+          </span>
+          <span class="opacity-75">
+            ({readingHistoryShelfAuditSummary.total} total)
+          </span>
+        </div>
       {/if}
       <div class="flex w-full flex-wrap items-center gap-2 pt-1">
         <div
@@ -7301,6 +7438,10 @@
                 acquisitionSource={item.acquisition_source ?? null}
                 acquiredAt={item.acquired_at ?? null}
                 purchasePrice={item.purchase_price ?? null}
+                copyCondition={item.copy_condition ?? null}
+                inventoryStatus={item.inventory_status ?? null}
+                lastVerifiedAt={item.last_verified_at ?? null}
+                activeLoan={item.active_loan ?? null}
                 shelfDatalistId="reading-history-shelf-locations"
                 sourceDatalistId="reading-history-acquisition-sources"
                 pending={readMetaPending}
@@ -8607,8 +8748,8 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, hold, format, shelf, acquisition, recommender, mood, pace, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, hold, format, shelf, verification, condition, acquisition, recommender, mood, pace, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
         {#if hasActiveTasteFilters}
           <button
             type="button"
