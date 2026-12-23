@@ -37,7 +37,8 @@ from .security import (
 LOGGER = logging.getLogger(__name__)
 
 OIDC_JSON_CONTENT_TYPES: tuple[str, ...] = ("json",)
-ALLOWED_ID_TOKEN_ALGORITHMS: tuple[str, ...] = ("RS256", "ES256", "PS256", "EdDSA")
+ID_TOKEN_KEY_TYPES = {"RS256": "RSA", "ES256": "EC", "PS256": "RSA", "EdDSA": "OKP"}
+ALLOWED_ID_TOKEN_ALGORITHMS: tuple[str, ...] = tuple(ID_TOKEN_KEY_TYPES)
 DISCOVERY_TIMEOUT_SECONDS = 10.0
 TOKEN_TIMEOUT_SECONDS = 15.0
 JWKS_TIMEOUT_SECONDS = 15.0
@@ -585,6 +586,8 @@ class OidcClient:
                 not isinstance(key_ops, list) or "verify" not in key_ops
             ):
                 continue
+            if alg is not None and entry.get("kty") != ID_TOKEN_KEY_TYPES[alg]:
+                continue
             entry_alg = entry.get("alg")
             if alg is not None and entry_alg is not None and entry_alg != alg:
                 continue
@@ -794,6 +797,10 @@ class OidcClient:
             if not isinstance(subject, str) or not subject or len(subject) > 255:
                 raise ValueError("Invalid subject")
         except Exception as exc:
+            # Without a kid, a rotated key can't be detected before verification;
+            # refetch the keys on the next sign-in.
+            if raw_kid is None and isinstance(exc, jwt.InvalidSignatureError):
+                self._jwks_cache.pop(self._active_cache_key(config.issuer), None)
             LOGGER.info("Rejected OIDC callback: %s", type(exc).__name__)
             raise CodedHTTPException(
                 401,

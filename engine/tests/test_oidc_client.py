@@ -2470,3 +2470,69 @@ def test_oidc_exchange_single_signing_key_fallback_and_multi_key_rejection_witho
         )
     assert exc_info.value.status_code == 401
     assert exc_info.value.code == "oidc_verification_failed"
+
+
+def test_match_jwk_filters_by_key_type_for_token_alg() -> None:
+    keys: tuple[dict[str, Any], ...] = (
+        {"kty": "RSA"},
+        {"kty": "EC", "kid": "ec"},
+        {"kty": "OKP", "kid": "okp"},
+    )
+
+    for alg, expected in (("RS256", 0), ("PS256", 0), ("ES256", 1), ("EdDSA", 2)):
+        assert OidcClient._match_jwk(keys, None, alg=alg) == keys[expected]
+
+
+@respx.mock
+def test_oidc_exchange_refetches_after_signature_failure_without_kid(
+    oidc_env: Path,
+) -> None:
+    issuer = settings.oidc_issuer
+    client = OidcClient()
+    old_private, old_jwk = _make_rsa_jwk("old")
+    new_private, new_jwk = _make_rsa_jwk("new")
+    active_jwks: list[dict[str, Any]] = [old_jwk]
+    active_token = [_sign_id_token(old_private, kid=None, nonce="nonce")]
+
+    respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+            },
+        )
+    )
+    jwks_route = respx.get(f"{issuer}/jwks").mock(
+        side_effect=lambda _req: httpx.Response(200, json={"keys": list(active_jwks)})
+    )
+    respx.post(f"{issuer}/token").mock(
+        side_effect=lambda _req: httpx.Response(200, json={"id_token": active_token[0]})
+    )
+
+    def sign_in(expected_nonce: str = "nonce") -> None:
+        asyncio.run(
+            client.exchange_code_and_verify(
+                code="code",
+                code_verifier="verifier",
+                expected_nonce=expected_nonce,
+                purpose="login",
+            )
+        )
+
+    sign_in()
+    # A non-signature failure keeps the cached keys.
+    with pytest.raises(CodedHTTPException):
+        sign_in("other-nonce")
+    sign_in()
+    assert jwks_route.call_count == 1
+
+    active_jwks[:] = [new_jwk]
+    active_token[0] = _sign_id_token(new_private, kid=None, nonce="nonce")
+    with pytest.raises(CodedHTTPException) as exc_info:
+        sign_in()
+    assert exc_info.value.status_code == 401
+    sign_in()
+    assert jwks_route.call_count == 2
