@@ -88,10 +88,61 @@
     editorOpen = true;
   }
 
-  function closeEditor() {
+  function captureToggleIndex() {
+    const key = `${scope}-${itemId}`;
+    const toggles = [
+      ...document.querySelectorAll<HTMLElement>(
+        `[data-shelf-acquisition-toggle^="${scope}-"]`,
+      ),
+    ];
+    return toggles.findIndex((el) => el.dataset.shelfAcquisitionToggle === key);
+  }
+
+  async function restoreToggleFocus(previousIndex?: number) {
+    await tick();
+    if (document.activeElement && document.activeElement !== document.body) {
+      return;
+    }
+    const key = `${scope}-${itemId}`;
+    const filter =
+      scope === "shortlist"
+        ? "[data-shortlist-inventory-filter]"
+        : "[data-reading-history-inventory-filter]";
+    const remaining = [
+      ...document.querySelectorAll<HTMLElement>(
+        `[data-shelf-acquisition-toggle^="${scope}-"]`,
+      ),
+    ];
+    const fallbackIndex =
+      previousIndex !== undefined && previousIndex >= 0
+        ? Math.min(previousIndex, remaining.length - 1)
+        : 0;
+    const target =
+      remaining.find((el) => el.dataset.shelfAcquisitionToggle === key) ??
+      remaining[fallbackIndex] ??
+      document.querySelector<HTMLElement>(filter);
+    target?.focus();
+  }
+
+  async function closeEditor() {
     if (pending) return;
     localError = "";
     editorOpen = false;
+    await restoreToggleFocus();
+  }
+
+  function handleFormKeydown(event: KeyboardEvent) {
+    if (
+      event.key !== "Escape" ||
+      event.isComposing ||
+      event.defaultPrevented ||
+      pending
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    void closeEditor();
   }
 
   // A filtered list can drop this card (or this button) once it is saved. If
@@ -170,6 +221,7 @@
       return;
     }
 
+    const previousIndex = captureToggleIndex();
     const saved = await onSave({
       shelf_location: parsedShelf.value,
       acquisition_source: parsedSource.value,
@@ -180,12 +232,14 @@
     if (saved) {
       editorOpen = false;
       localError = "";
+      await restoreToggleFocus(previousIndex);
     }
   }
 
   async function handleClear() {
     if (pending) return;
     localError = "";
+    const previousIndex = captureToggleIndex();
     const saved = await onSave({
       shelf_location: null,
       acquisition_source: null,
@@ -200,6 +254,7 @@
       draftPurchasePrice = "";
       draftCopyCondition = "";
       editorOpen = false;
+      await restoreToggleFocus(previousIndex);
     }
   }
 </script>
@@ -338,7 +393,7 @@
         ? "border-primary-500/60 preset-tonal-primary"
         : "border-surface-400-600/40 preset-tonal-surface"
     }`}
-    onclick={() => (editorOpen ? closeEditor() : openEditor())}
+    onclick={() => (editorOpen ? void closeEditor() : openEditor())}
   >
     {editorOpen
       ? "Close"
@@ -349,10 +404,12 @@
 </div>
 
 {#if editorOpen}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <form
     novalidate
     data-shelf-acquisition-form={`${scope}-${itemId}`}
     class="mt-2 grid w-full gap-2.5 rounded-xl border border-surface-300-700/50 bg-surface-100-900/60 p-3 text-xs"
+    onkeydown={handleFormKeydown}
     onsubmit={(event) => void handleSubmit(event)}
   >
     <div class="grid gap-2 sm:grid-cols-2">
@@ -443,8 +500,15 @@
         <select
           id={`copy-condition-${scope}-${itemId}`}
           data-copy-condition-select={`${scope}-${itemId}`}
-          bind:value={draftCopyCondition}
-          disabled={pending}
+          value={draftCopyCondition}
+          aria-disabled={pending}
+          onchange={(event) => {
+            if (pending) {
+              event.currentTarget.value = draftCopyCondition;
+              return;
+            }
+            draftCopyCondition = event.currentTarget.value;
+          }}
           class="select min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
         >
           <option value="">Not set</option>
@@ -478,7 +542,7 @@
         type="button"
         aria-disabled={pending}
         class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
-        onclick={closeEditor}
+        onclick={() => void closeEditor()}
       >
         Cancel
       </button>

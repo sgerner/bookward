@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import {
     formatLoanBadgeText,
     formatLoanDueText,
@@ -71,6 +72,7 @@
   );
 
   function openEditor() {
+    if (pending) return;
     localError = "";
     if (activeLoan) {
       direction = activeLoan.direction;
@@ -104,9 +106,37 @@
     editorOpen = true;
   }
 
-  function closeEditor() {
+  async function restoreTriggerFocus() {
+    await tick();
+    if (document.activeElement && document.activeElement !== document.body) {
+      return;
+    }
+    const key = `${scope}-${itemId}`;
+    const target =
+      document.querySelector<HTMLElement>(`[data-book-loan-edit="${key}"]`) ??
+      document.querySelector<HTMLElement>(`[data-book-loan-open="${key}"]`);
+    target?.focus();
+  }
+
+  async function closeEditor() {
+    if (pending) return;
     localError = "";
     editorOpen = false;
+    await restoreTriggerFocus();
+  }
+
+  function handleFormKeydown(event: KeyboardEvent) {
+    if (
+      event.key !== "Escape" ||
+      event.isComposing ||
+      event.defaultPrevented ||
+      pending
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    void closeEditor();
   }
 
   async function handleSubmit(event: SubmitEvent) {
@@ -142,6 +172,7 @@
     if (saved) {
       editorOpen = false;
       localError = "";
+      await restoreTriggerFocus();
     }
   }
 
@@ -151,6 +182,7 @@
     const ok = await onReturn();
     if (ok) {
       editorOpen = false;
+      await restoreTriggerFocus();
     }
   }
 
@@ -160,6 +192,7 @@
     const ok = await onCheckoutHold({ loaned_at: todayIsoDate() });
     if (ok) {
       editorOpen = false;
+      await restoreTriggerFocus();
     }
   }
 </script>
@@ -181,13 +214,13 @@
     <button
       type="button"
       data-book-loan-edit={`${scope}-${itemId}`}
-      disabled={pending}
+      aria-disabled={pending}
       aria-expanded={editorOpen}
       aria-label={activeIsHold
         ? `Edit library hold for ${bookTitle}`
         : `Edit loan for ${bookTitle}`}
       class="btn btn-xs btn-reflow min-h-9 border border-surface-400-600/40 preset-tonal-surface"
-      onclick={() => (editorOpen ? closeEditor() : openEditor())}
+      onclick={() => (editorOpen ? void closeEditor() : openEditor())}
     >
       {editorOpen ? "Close" : activeIsHold ? "Edit hold" : "Edit loan"}
     </button>
@@ -195,7 +228,7 @@
       <button
         type="button"
         data-book-loan-checkout={`${scope}-${itemId}`}
-        disabled={pending}
+        aria-disabled={pending}
         aria-busy={pending}
         aria-label={`Check out library hold for ${bookTitle}`}
         class="btn btn-xs btn-reflow min-h-9 border border-primary-500/50 preset-tonal-primary"
@@ -207,7 +240,7 @@
     <button
       type="button"
       data-book-loan-return={`${scope}-${itemId}`}
-      disabled={pending}
+      aria-disabled={pending}
       aria-busy={pending}
       aria-label={activeIsHold
         ? `Cancel library hold for ${bookTitle}`
@@ -225,7 +258,7 @@
     <button
       type="button"
       data-book-loan-open={`${scope}-${itemId}`}
-      disabled={pending}
+      aria-disabled={pending}
       aria-expanded={editorOpen}
       aria-label={`Record lent copy, borrowed copy, or library hold for ${bookTitle}`}
       class={`btn btn-xs btn-reflow min-h-9 border ${
@@ -233,7 +266,7 @@
           ? "border-primary-500/60 preset-tonal-primary"
           : "border-surface-400-600/40 preset-tonal-surface"
       }`}
-      onclick={() => (editorOpen ? closeEditor() : openEditor())}
+      onclick={() => (editorOpen ? void closeEditor() : openEditor())}
     >
       {editorOpen ? "Cancel loan" : "Lend / Borrow / Hold"}
     </button>
@@ -241,10 +274,12 @@
 </div>
 
 {#if editorOpen}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <form
     novalidate
     data-book-loan-form={`${scope}-${itemId}`}
     class="mt-2 grid w-full gap-2.5 rounded-xl border border-surface-300-700/50 bg-surface-100-900/60 p-3 text-xs"
+    onkeydown={handleFormKeydown}
     onsubmit={(event) => void handleSubmit(event)}
   >
     <div class="flex flex-wrap items-center gap-2">
@@ -258,8 +293,15 @@
         <select
           id={`loan-direction-${scope}-${itemId}`}
           data-book-loan-direction={`${scope}-${itemId}`}
-          bind:value={direction}
-          disabled={pending}
+          value={direction}
+          aria-disabled={pending}
+          onchange={(event) => {
+            if (pending) {
+              event.currentTarget.value = direction;
+              return;
+            }
+            direction = event.currentTarget.value as LoanDirection;
+          }}
           class="select min-h-9 w-full rounded-lg px-2 py-1 text-xs preset-tonal-surface"
         >
           <option value="borrowed">Borrowed</option>
@@ -290,7 +332,7 @@
               ? "Library, Libby, or friend"
               : "Friend or family member"}
           bind:value={counterparty}
-          disabled={pending}
+          readonly={pending}
           class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
         />
       </div>
@@ -309,7 +351,7 @@
           type="date"
           required
           bind:value={loanedAt}
-          disabled={pending}
+          readonly={pending}
           class="input min-h-9 w-full rounded-lg px-2 py-1 text-xs"
         />
       </div>
@@ -324,8 +366,15 @@
           <select
             id={`hold-status-${scope}-${itemId}`}
             data-book-hold-status={`${scope}-${itemId}`}
-            bind:value={holdStatus}
-            disabled={pending}
+            value={holdStatus}
+            aria-disabled={pending}
+            onchange={(event) => {
+              if (pending) {
+                event.currentTarget.value = holdStatus;
+                return;
+              }
+              holdStatus = event.currentTarget.value as HoldStatus;
+            }}
             class="select min-h-9 w-full rounded-lg px-2 py-1 text-xs preset-tonal-surface"
           >
             <option value="waiting">Waiting</option>
@@ -346,7 +395,7 @@
             data-book-loan-due={`${scope}-${itemId}`}
             type="date"
             bind:value={dueAt}
-            disabled={pending}
+            readonly={pending}
             class="input min-h-9 w-full rounded-lg px-2 py-1 text-xs"
           />
         </div>
@@ -370,7 +419,7 @@
             inputmode="numeric"
             placeholder="e.g. 4"
             bind:value={queuePosition}
-            disabled={pending}
+            readonly={pending}
             class="input min-h-9 w-full rounded-lg px-2 py-1 text-xs"
           />
         </div>
@@ -390,7 +439,7 @@
             inputmode="numeric"
             placeholder="e.g. 14"
             bind:value={estimatedWaitDays}
-            disabled={pending}
+            readonly={pending}
             class="input min-h-9 w-full rounded-lg px-2 py-1 text-xs"
           />
         </div>
@@ -406,7 +455,7 @@
             data-book-hold-pickup={`${scope}-${itemId}`}
             type="date"
             bind:value={pickupExpiresAt}
-            disabled={pending}
+            readonly={pending}
             class="input min-h-9 w-full rounded-lg px-2 py-1 text-xs"
           />
         </div>
@@ -428,7 +477,7 @@
           ? "Format, branch, or hold notes"
           : "Edition, checkout details, or reminder"}
         bind:value={note}
-        disabled={pending}
+        readonly={pending}
         class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
       />
     </div>
@@ -444,15 +493,15 @@
       <button
         type="button"
         class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
-        disabled={pending}
-        onclick={closeEditor}
+        aria-disabled={pending}
+        onclick={() => void closeEditor()}
       >
         Cancel
       </button>
       <button
         type="submit"
         data-book-loan-save={`${scope}-${itemId}`}
-        disabled={pending}
+        aria-disabled={pending}
         aria-busy={pending}
         class="btn btn-xs btn-reflow min-h-9 preset-filled-primary-500"
       >
