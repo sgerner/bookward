@@ -41,6 +41,7 @@ from .decision_evidence import (
     archive_recommendation_event,
     archive_recommendation_outcome,
     archive_served_exposures,
+    next_recommendation_evidence_revision,
     persist_run_evidence,
 )
 from .identity import (
@@ -838,6 +839,70 @@ def record_event_in_connection(
             attributed_at=outcome_at or utc_now(),
         )
     return {"id": event_id, "duplicate": duplicate, "outcome": outcome_status}
+
+
+def restore_event_outcome_in_connection(
+    con,
+    *,
+    event_id: int,
+    event_key: str,
+    candidate_id: int,
+    event_type: str,
+    run_id: str | None = None,
+    label: float,
+    label_kind: str,
+    confidence: float,
+) -> str:
+    """Re-materialize a live and archived outcome under an existing event key without inserting an event.
+
+    Requires provable original Discover attribution via ``run_id``; when ``run_id`` is missing
+    or does not resolve to a Discover impression for ``candidate_id``, skips restoration
+    rather than falling through to a later impression.
+    """
+
+    _validate_event_key(event_key)
+    _validate_event_type(event_type)
+    candidate_id = int(candidate_id)
+    if candidate_id <= 0 or not _candidate_exists(con, candidate_id):
+        raise ValueError("Recommendation not found")
+    validated_label = _validate_value(label)
+    if validated_label is None:
+        raise ValueError("Outcome label is required")
+    validated_confidence = float(confidence)
+    if not 0 <= validated_confidence <= 1:
+        raise ValueError("Outcome confidence must be between 0 and 1")
+    effective_run_id = run_id.strip() or None if isinstance(run_id, str) else run_id
+    if effective_run_id is None:
+        return "none"
+    _validate_identifier(effective_run_id, "recommendation run")
+    impression = _run_impression(con, effective_run_id, candidate_id)
+    if impression is None or int(impression["is_discover"]) != 1:
+        return "none"
+    outcome_at = utc_now()
+    outcome_status = _record_outcome(
+        con,
+        impression_id=int(impression["id"]),
+        event_id=int(event_id),
+        read_id=None,
+        label=float(validated_label),
+        label_kind=str(label_kind),
+        confidence=validated_confidence,
+        attributed_at=outcome_at,
+    )
+    if outcome_status in {"created", "updated"}:
+        next_revision = next_recommendation_evidence_revision(con, event_key)
+        archive_recommendation_outcome(
+            con,
+            event_key=event_key,
+            event_revision=next_revision,
+            candidate_id=candidate_id,
+            impression=impression,
+            label=float(validated_label),
+            label_kind=str(label_kind),
+            confidence=validated_confidence,
+            attributed_at=outcome_at,
+        )
+    return outcome_status
 
 
 def record_events(events: Iterable[dict[str, Any]]) -> dict[str, Any]:

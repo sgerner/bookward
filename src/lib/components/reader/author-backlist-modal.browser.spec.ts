@@ -805,4 +805,176 @@ describe("AuthorBacklistModal in Chromium", () => {
     expect(result.closedFallbackAnnouncedErrors).toEqual(["Delayed failure after close."]);
     expect(result.closedModalAlertPresent).toBe(false);
   });
+
+  it("keeps focus inside the dialog across Shortlist, Discover, Past Decisions bucket moves, empty-bucket fallback, and failed rollback", async () => {
+    const result = await session.evaluate<{
+      afterShortlistEmpty: {
+        insideDialog: boolean;
+        focusedClose: boolean;
+      };
+      afterDiscoverMaybeLater: {
+        insideDialog: boolean;
+        focusedBucket: string | null;
+        focusedBookId: string | null;
+      };
+      afterDiscoverEmpty: {
+        insideDialog: boolean;
+        focusedClose: boolean;
+      };
+      afterPastRestore: {
+        insideDialog: boolean;
+        focusedBucket: string | null;
+        focusedBookId: string | null;
+      };
+      afterRollback: {
+        insideDialog: boolean;
+        notBody: boolean;
+        focusedBucket: string | null;
+        focusedBookId: string | null;
+      };
+    }>(`(async () => {
+      window.__setAuthorPrefs([], []);
+      window.__resetWorkspaceState();
+      window.__setActionBehavior("success");
+      document.getElementById("opener-muir").click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-bucket="shortlist"] [data-author-book-id="201"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      const dialog = document.querySelector("dialog[open]");
+      const isInsideDialog = () =>
+        Boolean(dialog && document.activeElement && dialog.contains(document.activeElement) && document.activeElement !== dialog);
+
+      // 1. Shortlist removal empties Shortlist -> falls back to close button; book 201 moves to Discover ([201, 301])
+      const shortlistRemoveBtn = document.querySelector(
+        '[data-author-bucket="shortlist"] [data-author-book-id="201"] button[type="submit"]',
+      );
+      shortlistRemoveBtn.focus();
+      shortlistRemoveBtn.click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-bucket="discover"] [data-author-book-id="201"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      const afterShortlistEmpty = {
+        insideDialog: isInsideDialog(),
+        focusedClose: Boolean(document.activeElement?.hasAttribute("data-author-modal-close")),
+      };
+
+      // 2. Discover action ("Maybe later") on 201 when 301 remains -> focuses remaining Discover row 301
+      const discoverMaybeLaterBtn = document.querySelector(
+        '[data-author-bucket="discover"] [data-author-book-id="201"] button[title="Maybe later"]',
+      );
+      discoverMaybeLaterBtn.focus();
+      discoverMaybeLaterBtn.click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-bucket="past_decisions"] [data-author-book-id="201"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      const afterDiscoverMaybeLater = {
+        insideDialog: isInsideDialog(),
+        focusedBucket: document.activeElement?.closest("[data-author-bucket]")?.getAttribute("data-author-bucket") ?? null,
+        focusedBookId: document.activeElement?.closest("[data-author-book-id]")?.getAttribute("data-author-book-id") ?? null,
+      };
+
+      // 3. Discover action ("Pass") on last Discover book 301 -> empties Discover, falls back to close button
+      const discoverPassBtn = document.querySelector(
+        '[data-author-bucket="discover"] [data-author-book-id="301"] button[title="Pass"]',
+      );
+      discoverPassBtn.focus();
+      discoverPassBtn.click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-bucket="past_decisions"] [data-author-book-id="301"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      const afterDiscoverEmpty = {
+        insideDialog: isInsideDialog(),
+        focusedClose: Boolean(document.activeElement?.hasAttribute("data-author-modal-close")),
+      };
+
+      // 4. Past Decisions action ("Restore") on 301 when 201 & 401 remain -> focuses remaining Past Decisions row 201
+      const pastRestoreBtn = document.querySelector(
+        '[data-author-bucket="past_decisions"] [data-author-book-id="301"] button[aria-label^="Restore"]',
+      );
+      pastRestoreBtn.focus();
+      pastRestoreBtn.click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-bucket="discover"] [data-author-book-id="301"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      const afterPastRestore = {
+        insideDialog: isInsideDialog(),
+        focusedBucket: document.activeElement?.closest("[data-author-bucket]")?.getAttribute("data-author-bucket") ?? null,
+        focusedBookId: document.activeElement?.closest("[data-author-book-id]")?.getAttribute("data-author-book-id") ?? null,
+      };
+
+      // 5. Failed optimistic rollback restores focus instead of dropping to document.body
+      window.__setActionBehavior("deferred-failure", "Rollback focus test failure.");
+      const discoverShortlistBtn = document.querySelector(
+        '[data-author-bucket="discover"] [data-author-book-id="301"] [data-author-modal-shortlist="301"]',
+      );
+      discoverShortlistBtn.focus();
+      discoverShortlistBtn.click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-bucket="shortlist"] [data-author-book-id="301"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      // Move focus onto the optimistically moved row in Shortlist before rollback unmounts it
+      const movedRowBtn = document.querySelector(
+        '[data-author-bucket="shortlist"] [data-author-book-id="301"] button[type="submit"]',
+      );
+      movedRowBtn.focus();
+      window.__releaseDeferredAction();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-bucket="discover"] [data-author-book-id="301"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      const afterRollback = {
+        insideDialog: isInsideDialog(),
+        notBody: document.activeElement !== document.body,
+        focusedBucket: document.activeElement?.closest("[data-author-bucket]")?.getAttribute("data-author-bucket") ?? null,
+        focusedBookId: document.activeElement?.closest("[data-author-book-id]")?.getAttribute("data-author-book-id") ?? null,
+      };
+
+      document.querySelector('[data-author-modal-close]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      return {
+        afterShortlistEmpty,
+        afterDiscoverMaybeLater,
+        afterDiscoverEmpty,
+        afterPastRestore,
+        afterRollback,
+      };
+    })()`);
+
+    expect(result.afterShortlistEmpty).toEqual({
+      insideDialog: true,
+      focusedClose: true,
+    });
+    expect(result.afterDiscoverMaybeLater).toEqual({
+      insideDialog: true,
+      focusedBucket: "discover",
+      focusedBookId: "301",
+    });
+    expect(result.afterDiscoverEmpty).toEqual({
+      insideDialog: true,
+      focusedClose: true,
+    });
+    expect(result.afterPastRestore).toEqual({
+      insideDialog: true,
+      focusedBucket: "past_decisions",
+      focusedBookId: "201",
+    });
+    expect(result.afterRollback).toEqual({
+      insideDialog: true,
+      notBody: true,
+      focusedBucket: "discover",
+      focusedBookId: "301",
+    });
+  });
 });

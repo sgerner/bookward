@@ -549,6 +549,51 @@ def test_merge_rejects_conflicting_active_loans_with_409(database):
         assert con.execute("SELECT COUNT(*) FROM book_loans WHERE returned_at IS NULL").fetchone()[0] == 2
 
 
+def test_duplicate_scan_counts_active_holds_separately_and_preserves_conflict(database):
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+    with transaction() as con:
+        r1 = _insert_read(con, title="Dune", author="Frank Herbert", rating=5)
+        r2 = _insert_read(
+            con, title="Dune: Deluxe Edition", author="Frank Herbert", rating=5
+        )
+        con.execute(
+            "INSERT INTO book_loans(read_id, direction, counterparty, loaned_at, returned_at) "
+            "VALUES(?,?,?,?,NULL)",
+            (r1, "hold", "Seattle Public Library", "2026-01-01"),
+        )
+        con.execute(
+            "INSERT INTO book_loans(read_id, direction, counterparty, loaned_at, returned_at) "
+            "VALUES(?,?,?,?,?)",
+            (r1, "hold", "Previous Library", "2025-11-01", "2025-12-01"),
+        )
+        con.execute(
+            "INSERT INTO book_loans(read_id, direction, counterparty, loaned_at, returned_at) "
+            "VALUES(?,?,?,?,NULL)",
+            (r2, "borrowed", "Central Library", "2026-01-02"),
+        )
+
+    scan = client.get("/api/reading-history/duplicates")
+    assert scan.status_code == 200
+    group = scan.json()["groups"][0]
+    assert group["has_active_loan_conflict"] is True
+
+    by_id = {entry["id"]: entry for entry in group["reads"]}
+    assert by_id[r1]["counts"]["loans"] == 2
+    assert by_id[r1]["counts"]["active_loans"] == 1
+    assert by_id[r1]["counts"]["active_holds"] == 1
+    assert by_id[r2]["counts"]["loans"] == 1
+    assert by_id[r2]["counts"]["active_loans"] == 1
+    assert by_id[r2]["counts"]["active_holds"] == 0
+
+    resp = client.post(
+        "/api/reading-history/merge",
+        json={"keeper_id": r1, "absorbed_ids": [r2]},
+    )
+    assert resp.status_code == 409
+    assert "active" in resp.json()["detail"].lower()
+
+
 def test_merge_override_title_triggers_metadata_clear_and_rollback_on_failure(database):
     headers = authenticated_headers()
     client = TestClient(app, headers=headers)

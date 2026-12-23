@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { Link2, Plus, X } from "@lucide/svelte";
   import {
     BOOK_RELATIONSHIP_OPTIONS,
@@ -84,7 +85,47 @@
     return busyKey !== null;
   }
 
+  async function handleRetryLoadLinkableBooks() {
+    const controlKey = `${target.kind}-${target.id}`;
+    const searchInput = document.querySelector<HTMLElement>(
+      `[data-book-relationship-search="${controlKey}"]`,
+    );
+    const loadPromise = loadLinkableBooks();
+    await tick();
+    let parkedOnSearch = false;
+    if (
+      open &&
+      searchInput &&
+      (!document.activeElement || document.activeElement === document.body)
+    ) {
+      searchInput.focus();
+      parkedOnSearch = true;
+    }
+    await loadPromise;
+    await tick();
+    if (!open) return;
+    const canRestore =
+      !document.activeElement ||
+      document.activeElement === document.body ||
+      (parkedOnSearch && document.activeElement === searchInput);
+    if (!canRestore) return;
+    if (booksState === "failed") {
+      document
+        .querySelector<HTMLElement>(
+          `[data-book-relationships-retry="${controlKey}"]`,
+        )
+        ?.focus();
+      return;
+    }
+    const nextTarget =
+      document.querySelector<HTMLElement>(
+        `[data-book-relationships-panel="${controlKey}"] [data-book-relationship-option]`,
+      ) ?? searchInput;
+    nextTarget?.focus();
+  }
+
   function toggleOpen() {
+    if (isBusy()) return;
     open = !open;
     errorMessage = "";
     if (open) {
@@ -96,12 +137,35 @@
     }
   }
 
-  function closePanel() {
+  async function closePanel() {
     open = false;
     errorMessage = "";
     searchQuery = "";
     selectedBook = null;
     note = "";
+    await tick();
+    if (document.activeElement && document.activeElement !== document.body) {
+      return;
+    }
+    document
+      .querySelector<HTMLElement>(
+        `[data-book-relationships-toggle="${target.kind}-${target.id}"]`,
+      )
+      ?.focus();
+  }
+
+  function handlePanelKeydown(event: KeyboardEvent) {
+    if (
+      event.key !== "Escape" ||
+      event.isComposing ||
+      event.defaultPrevented ||
+      isBusy()
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    void closePanel();
   }
 
   async function handleAddRelationship(event: SubmitEvent) {
@@ -151,7 +215,7 @@
         return;
       }
       await onRelationshipsChanged();
-      closePanel();
+      await closePanel();
     } catch (error) {
       errorMessage = clientFetchErrorMessage(
         error,
@@ -167,6 +231,15 @@
     relatedTitle: string,
   ) {
     if (isBusy()) return;
+    const controlKey = `${target.kind}-${target.id}`;
+    const getDeleteButtons = () => [
+      ...document.querySelectorAll<HTMLElement>(
+        `[data-book-relationships-control="${controlKey}"] [data-book-relationship-delete]`,
+      ),
+    ];
+    const index = getDeleteButtons().findIndex(
+      (el) => el.dataset.bookRelationshipDelete === String(relId),
+    );
     busyKey = `delete-${relId}`;
     errorMessage = "";
     try {
@@ -186,6 +259,21 @@
         return;
       }
       await onRelationshipsChanged();
+      await tick();
+      if (!document.activeElement || document.activeElement === document.body) {
+        const remaining = getDeleteButtons();
+        const nextTarget =
+          (index >= 0
+            ? remaining[Math.min(index, remaining.length - 1)]
+            : remaining[0]) ??
+          document.querySelector<HTMLElement>(
+            `[data-book-relationship-search="${controlKey}"]`,
+          ) ??
+          document.querySelector<HTMLElement>(
+            `[data-book-relationships-toggle="${controlKey}"]`,
+          );
+        nextTarget?.focus();
+      }
     } catch (error) {
       errorMessage = clientFetchErrorMessage(
         error,
@@ -270,10 +358,12 @@
   {/if}
 
   {#if open}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <form
       aria-label={`Add book link for ${target.title}`}
       data-book-relationships-panel={`${target.kind}-${target.id}`}
       class="mt-1 flex flex-col gap-2 rounded-xl border border-surface-400-600/40 preset-tonal-surface p-3 text-xs"
+      onkeydown={handlePanelKeydown}
       onsubmit={handleAddRelationship}
     >
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -282,9 +372,12 @@
         </span>
         <button
           type="button"
+          aria-disabled={isBusy()}
           aria-label={`Close book link editor for ${target.title}`}
           class="btn btn-xs min-h-8 preset-tonal-surface"
-          onclick={closePanel}
+          onclick={() => {
+            if (!isBusy()) void closePanel();
+          }}
         >
           <X size={12} aria-hidden="true" />
           <span>Close</span>
@@ -328,12 +421,25 @@
         aria-label={`Matching books to link with ${target.title}`}
         class="flex max-h-36 flex-col gap-1 overflow-y-auto rounded-lg border border-surface-400-600/30 p-1.5"
       >
-        {#if booksState !== "ready"}
+        {#if booksState === "loading"}
           <p role="status" class="px-2 py-1 text-[11px] text-surface-600-400">
-            {booksState === "loading"
-              ? "Loading books…"
-              : "Books could not be loaded. Close and try again."}
+            Loading books…
           </p>
+        {:else if booksState === "failed"}
+          <div class="flex flex-wrap items-center justify-between gap-2 px-2 py-1">
+            <p role="alert" class="text-[11px] font-medium text-error-600-400">
+              Books could not be loaded.
+            </p>
+            <button
+              type="button"
+              data-book-relationships-retry={`${target.kind}-${target.id}`}
+              aria-label={`Retry loading books to link with ${target.title}`}
+              class="btn btn-xs min-h-8 border border-surface-400-600/40 preset-tonal-surface"
+              onclick={() => void handleRetryLoadLinkableBooks()}
+            >
+              Retry
+            </button>
+          </div>
         {:else if filteredBooks.length === 0}
           <p class="px-2 py-1 text-[11px] text-surface-600-400">
             No matching books in your library or shortlist.
@@ -395,9 +501,12 @@
       <div class="flex flex-wrap items-center justify-end gap-2">
         <button
           type="button"
+          aria-disabled={isBusy()}
           aria-label={`Cancel adding book link for ${target.title}`}
           class="btn btn-xs min-h-9 preset-tonal-surface"
-          onclick={closePanel}
+          onclick={() => {
+            if (!isBusy()) void closePanel();
+          }}
         >
           Cancel
         </button>
