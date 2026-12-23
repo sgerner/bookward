@@ -14659,7 +14659,6 @@
                 {#if shortlistShelfAuditSummary}
                   <div
                     data-shortlist-shelf-audit-summary
-                    role="status"
                     class="flex w-full flex-wrap items-center gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 px-3 py-1.5 text-xs text-surface-700-300"
                   >
                     <span class="font-semibold text-surface-900-100">
