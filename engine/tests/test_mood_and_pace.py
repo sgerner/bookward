@@ -379,7 +379,8 @@ def test_api_metadata_updates_mark_read_merge_and_score_invariance(database) -> 
         # 6. Export CSV & JSON include Moods and Pace and round-trip cleanly
         csv_res = client.get("/api/export/library?format=csv", headers=headers)
         assert csv_res.status_code == 200
-        assert LIBRARY_CSV_HEADERS[-2:] == ("Moods", "Pace")
+        assert "Moods" in LIBRARY_CSV_HEADERS
+        assert "Pace" in LIBRARY_CSV_HEADERS
         csv_by_title = {
             row["Title"]: row for row in csv.DictReader(io.StringIO(csv_res.text))
         }

@@ -42,6 +42,11 @@ from .author_releases import (
     load_rated_works,
     collect_author_releases,
 )
+from .book_awards import (
+    award_dedupe_key,
+    create_book_award,
+    parse_librarything_awards,
+)
 from .book_format import (
     normalize_book_format,
     parse_csv_book_format,
@@ -3048,6 +3053,20 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
         [*(existing.get("tags") or ()), *(incoming.get("tags") or ())]
     )
     existing["moods"] = merge_moods(existing.get("moods"), incoming.get("moods"))
+    merged_awards: list[dict[str, Any]] = []
+    seen_award_keys: set[tuple[str, int | None, str, str]] = set()
+    for award_item in (
+        *(existing.get("awards") or ()),
+        *(incoming.get("awards") or ()),
+    ):
+        if not isinstance(award_item, Mapping):
+            continue
+        key = award_dedupe_key(award_item)
+        if key in seen_award_keys:
+            continue
+        seen_award_keys.add(key)
+        merged_awards.append(dict(award_item))
+    existing["awards"] = merged_awards
     existing["owned"] = int(bool(existing.get("owned")) or bool(incoming.get("owned")))
     incoming_pace = normalize_pace(incoming.get("pace"))
     existing_pace = normalize_pace(existing.get("pace"))
@@ -4152,6 +4171,20 @@ def _parse_csv_import(
             acquired_at = parse_csv_acquired_at(row_map)
             purchase_price = parse_csv_purchase_price(row_map)
             recommended_by = parse_csv_recommended_by(row_map)
+            awards = (
+                parse_librarything_awards(
+                    _first_present(
+                        row_map,
+                        "awards",
+                        "awards and honors",
+                        "awards_and_honors",
+                        "award",
+                        "honors",
+                    )
+                )
+                if source == "librarything_tsv" or row_map.get("awards")
+                else []
+            )
             direct_narrators = _parse_csv_contributor_list(
                 _first_present(row_map, "narrator", "narrators")
             )
@@ -4300,6 +4333,7 @@ def _parse_csv_import(
                 "acquired_at": acquired_at,
                 "purchase_price": purchase_price,
                 "recommended_by": recommended_by,
+                "awards": awards,
                 "completions": _build_row_completions(
                     row_read_dates,
                     read_at=read_at,
@@ -4419,6 +4453,7 @@ def preview_csv(content: bytes) -> dict[str, Any]:
                 if entry.get("recommended_by")
                 else {}
             ),
+            **({"awards": list(entry["awards"])} if entry.get("awards") else {}),
         }
         for entry in list(parsed_reads.values())[:MAX_CSV_PREVIEW_ITEMS]
     ]
@@ -5597,7 +5632,8 @@ class ExistingReadReconciler:
             raw_recommended_by: object = None
             raw_moods: object = None
             raw_pace: object = None
-            if len(raw_row) in {22, 23, 24}:
+            raw_awards: Sequence[Mapping[str, Any]] | None = None
+            if len(raw_row) in {22, 23, 24, 25}:
                 (
                     title,
                     author,
@@ -5626,8 +5662,12 @@ class ExistingReadReconciler:
                     raw_recommended_by = optional_metadata[0]
                 elif len(raw_row) == 23:
                     raw_moods, raw_pace = optional_metadata
-                else:
+                elif len(raw_row) == 24:
                     raw_recommended_by, raw_moods, raw_pace = optional_metadata
+                else:
+                    raw_recommended_by, raw_moods, raw_pace, raw_awards = (
+                        optional_metadata
+                    )
                 allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
             elif len(raw_row) == 21:
                 (
@@ -5928,6 +5968,16 @@ class ExistingReadReconciler:
                         read_at = synced.get("read_at")
                         rating = synced.get("rating")
                         review = str(synced.get("review") or "")
+                for award_item in raw_awards or ():
+                    if isinstance(award_item, Mapping) and award_item.get("award_name"):
+                        create_book_award(
+                            self.con,
+                            read_id=inserted_read_id,
+                            award_name=str(award_item["award_name"]),
+                            award_year=award_item.get("award_year"),
+                            honor_level=str(award_item.get("honor_level") or "honor"),
+                            category=str(award_item.get("category") or ""),
+                        )
                 inserted = {
                     "id": inserted_read_id,
                     "title": title,
@@ -6242,6 +6292,16 @@ class ExistingReadReconciler:
                 self._matcher._items[match_idx] = projected
             if read_id not in self._batch_recency_by_read_id:
                 self._batch_recency_by_read_id[read_id] = read_recency_key(updated)
+            for award_item in raw_awards or ():
+                if isinstance(award_item, Mapping) and award_item.get("award_name"):
+                    create_book_award(
+                        self.con,
+                        read_id=read_id,
+                        award_name=str(award_item["award_name"]),
+                        award_year=award_item.get("award_year"),
+                        honor_level=str(award_item.get("honor_level") or "honor"),
+                        category=str(award_item.get("category") or ""),
+                    )
         return shelf_delete_keys
 
     def touched_rows(self) -> list[dict]:
@@ -8501,7 +8561,7 @@ def _upsert_imported_reads(
 
     normalized_rows: list[tuple] = []
     for raw_item in read_rows:
-        if len(raw_item) in {22, 23, 24}:
+        if len(raw_item) in {22, 23, 24, 25}:
             (
                 title,
                 author,
@@ -8529,12 +8589,15 @@ def _upsert_imported_reads(
             recommended_by = None
             moods = None
             pace = None
+            awards = ()
             if len(raw_item) == 22:
                 recommended_by = optional_metadata[0]
             elif len(raw_item) == 23:
                 moods, pace = optional_metadata
-            else:
+            elif len(raw_item) == 24:
                 recommended_by, moods, pace = optional_metadata
+            else:
+                recommended_by, moods, pace, awards = optional_metadata
             normalized_rows.append(
                 (
                     title,
@@ -8561,6 +8624,7 @@ def _upsert_imported_reads(
                     normalize_recommended_by(recommended_by),
                     parse_stored_moods(moods),
                     normalize_pace(pace),
+                    tuple(awards or ()),
                 )
             )
         elif len(raw_item) == 21:
@@ -9147,6 +9211,7 @@ def _persist_imported_history(
                         normalize_recommended_by(entry.get("recommended_by")),
                         parse_stored_moods(entry.get("moods")),
                         normalize_pace(entry.get("pace")),
+                        tuple(entry.get("awards") or ()),
                     )
                     for entry in parsed_read_entries
                 ],

@@ -1,0 +1,511 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+import sqlite3
+import zipfile
+
+import pytest
+from fastapi.testclient import TestClient
+
+from auth_helpers import authenticated_headers
+
+from afterword_engine.book_awards import (
+    format_award_display,
+    format_awards_for_csv,
+    normalize_award_year,
+    normalize_honor_level,
+    parse_librarything_awards,
+)
+from afterword_engine.book_link_transfers import (
+    transfer_book_links_in_connection,
+)
+from afterword_engine.config import settings
+from afterword_engine.database import (
+    BOOK_AWARDS_MIGRATION_VERSION,
+    connect,
+    initialize,
+    mutate_saved_filter_presets,
+    private_settings,
+    row,
+    rows,
+    transaction,
+)
+from afterword_engine.digest import digest_preview
+from afterword_engine.ingestion import import_csv
+from afterword_engine.library_export import (
+    LIBRARY_CSV_HEADERS,
+    export_library_csv,
+    export_library_json,
+    export_library_markdown_zip,
+)
+from afterword_engine.main import app
+
+
+@pytest.fixture
+def database():
+    initialize(seed_demo=False)
+
+
+def _seed_source_and_candidate(
+    title: str = "Orbital",
+    author: str = "Samantha Harvey",
+    status: str = "recommended",
+) -> tuple[int, int]:
+    with transaction() as con:
+        existing_source = con.execute(
+            "SELECT id FROM sources WHERE url='https://awards.example.test/feed.xml'"
+        ).fetchone()
+        if existing_source is not None:
+            source_id = int(existing_source["id"])
+        else:
+            source_id = int(
+                con.execute(
+                    "INSERT INTO sources(name, url, kind, enabled, is_default) "
+                    "VALUES('Awards Test Feed', 'https://awards.example.test/feed.xml', 'rss', 1, 0)"
+                ).lastrowid
+            )
+        source_url = f"https://awards.example.test/{title.lower().replace(' ', '-')}"
+        candidate_id = int(
+            con.execute(
+                "INSERT INTO candidates(title, author, description, genres, source_url, source_id, normalized_key, status, score) "
+                "VALUES(?, ?, 'Award-winning speculative novel.', '[\"Science fiction\"]', ?, ?, ?, ?, 85.0)",
+                (
+                    title,
+                    author,
+                    source_url,
+                    source_id,
+                    f"{title.lower()}::{author.lower()}",
+                    status,
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status) VALUES(?, 'accepted')",
+            (candidate_id,),
+        )
+    return source_id, candidate_id
+
+
+def _seed_read(title: str = "Piranesi", author: str = "Susanna Clarke") -> int:
+    with transaction() as con:
+        return int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, 5.0, 'manual')",
+                (title, author),
+            ).lastrowid
+        )
+
+
+def test_book_awards_migration_74_fresh_and_upgrade(tmp_path, monkeypatch):
+    db_path = tmp_path / "awards_upgrade.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        version = int(
+            con.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()["v"]
+        )
+        assert version >= BOOK_AWARDS_MIGRATION_VERSION
+        tables = {
+            item["name"]
+            for item in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "book_awards" in tables
+
+    # Simulate an upgrade from version 73 by dropping book_awards and deleting migration 74.
+    with sqlite3.connect(db_path) as raw:
+        raw.execute("DROP TABLE book_awards")
+        raw.execute(
+            "DELETE FROM schema_migrations WHERE version >= ?",
+            (BOOK_AWARDS_MIGRATION_VERSION,),
+        )
+        raw.commit()
+
+    initialize(seed_demo=False)
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='book_awards'"
+            ).fetchone()
+            is not None
+        )
+        indexes = {
+            item["name"]
+            for item in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='book_awards'"
+            ).fetchall()
+        }
+        assert {
+            "idx_book_awards_candidate_id",
+            "idx_book_awards_read_id",
+            "idx_book_awards_name_honor",
+        }.issubset(indexes)
+
+
+def test_book_award_validation_and_librarything_parsing():
+    assert normalize_award_year(None) is None
+    assert normalize_award_year("") is None
+    assert normalize_award_year(2024) == 2024
+    assert normalize_award_year("1985") == 1985
+
+    for invalid_year in (True, False, 999, 10000, "24", "20245", "٢٠٢٤", "abc"):
+        try:
+            normalize_award_year(invalid_year)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for {invalid_year!r}")
+
+    assert normalize_honor_level("Winner") == "winner"
+    assert normalize_honor_level("  shortlist ") == "shortlist"
+    try:
+        normalize_honor_level("gold_medal")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected ValueError for invalid honor level")
+
+    parsed = parse_librarything_awards(
+        "Hugo Award (2024, Winner, Best Novel); Booker Prize 2023 Shortlist | Pulitzer Prize Finalist"
+    )
+    assert len(parsed) == 3
+    assert parsed[0] == {
+        "award_name": "Hugo Award",
+        "award_year": 2024,
+        "honor_level": "winner",
+        "category": "Best Novel",
+    }
+    assert parsed[1]["award_name"] == "Booker Prize"
+    assert parsed[1]["award_year"] == 2023
+    assert parsed[1]["honor_level"] == "shortlist"
+    assert parsed[2]["award_name"] == "Pulitzer Prize"
+    assert parsed[2]["honor_level"] == "finalist"
+
+    assert (
+        format_award_display(parsed[0])
+        == "Hugo Award (2024, Winner, Best Novel)"
+    )
+    assert "Hugo Award (2024, Winner, Best Novel)" in format_awards_for_csv(parsed)
+
+
+def test_book_awards_crud_endpoints_and_v1_mirror(database):
+    _source_id, candidate_id = _seed_source_and_candidate()
+    read_id = _seed_read()
+    headers = authenticated_headers()
+
+    with TestClient(app) as client:
+        # Create on reading history
+        create_read = client.post(
+            f"/api/reading-history/{read_id}/awards",
+            json={
+                "award_name": "Women's Prize for Fiction",
+                "award_year": 2021,
+                "honor_level": "winner",
+                "category": "Fiction",
+            },
+            headers=headers,
+        )
+        assert create_read.status_code == 200
+        read_award = create_read.json()["award"]
+        assert read_award["read_id"] == read_id
+        assert read_award["candidate_id"] is None
+        assert read_award["award_name"] == "Women's Prize for Fiction"
+        assert read_award["award_year"] == 2021
+        assert read_award["honor_level"] == "winner"
+
+        # Invalid year and invalid honor level rejected
+        bad_year = client.post(
+            f"/api/reading-history/{read_id}/awards",
+            json={
+                "award_name": "Hugo Award",
+                "award_year": "24",
+                "honor_level": "winner",
+            },
+            headers=headers,
+        )
+        assert bad_year.status_code in {400, 422}
+
+        bad_honor = client.post(
+            f"/api/reading-history/{read_id}/awards",
+            json={"award_name": "Hugo Award", "honor_level": "gold"},
+            headers=headers,
+        )
+        assert bad_honor.status_code in {400, 422}
+
+        # List reading history includes awards
+        history_res = client.get("/api/reading-history", headers=headers)
+        assert history_res.status_code == 200
+        read_entry = next(item for item in history_res.json() if item["id"] == read_id)
+        assert len(read_entry["awards"]) == 1
+        assert read_entry["awards"][0]["id"] == read_award["id"]
+
+        # Update & delete on reading history
+        upd_read = client.put(
+            f"/api/reading-history/{read_id}/awards/{read_award['id']}",
+            json={
+                "award_name": "Women's Prize for Fiction",
+                "award_year": 2021,
+                "honor_level": "shortlist",
+                "category": "Novel",
+            },
+            headers=headers,
+        )
+        assert upd_read.status_code == 200
+        assert upd_read.json()["award"]["honor_level"] == "shortlist"
+        assert upd_read.json()["award"]["category"] == "Novel"
+
+        # Create on candidate via /api/v1 using read_write API token
+        token_resp = client.post(
+            "/api/settings/api-tokens",
+            json={"name": "Awards API", "scope": "read_write"},
+            headers=headers,
+        )
+        assert token_resp.status_code == 200
+        v1_headers = {"Authorization": f"Bearer {token_resp.json()['token']}"}
+
+        create_cand = client.post(
+            f"/api/v1/recommendations/{candidate_id}/awards",
+            json={
+                "award_name": "Booker Prize",
+                "award_year": 2024,
+                "honor_level": "winner",
+                "category": "Fiction",
+            },
+            headers=v1_headers,
+        )
+        assert create_cand.status_code == 200
+        cand_award = create_cand.json()["award"]
+        assert cand_award["candidate_id"] == candidate_id
+
+        list_cand = client.get(
+            f"/api/v1/recommendations/{candidate_id}/awards",
+            headers=v1_headers,
+        )
+        assert list_cand.status_code == 200
+        assert len(list_cand.json()["awards"]) == 1
+
+        del_read = client.delete(
+            f"/api/reading-history/{read_id}/awards/{read_award['id']}",
+            headers=headers,
+        )
+        assert del_read.status_code == 200
+        assert (
+            client.get(
+                f"/api/reading-history/{read_id}/awards", headers=headers
+            ).json()["awards"]
+            == []
+        )
+
+
+def test_book_awards_transfer_bidirectionally_without_duplicates(database):
+    _source_id, candidate_id = _seed_source_and_candidate(status="saved")
+    read_id = _seed_read("Orbital", "Samantha Harvey")
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO book_awards(candidate_id, read_id, award_name, award_year, honor_level, category) "
+            "VALUES(?, NULL, 'Booker Prize', 2024, 'winner', 'Fiction')",
+            (candidate_id,),
+        )
+        con.execute(
+            "INSERT INTO book_awards(candidate_id, read_id, award_name, award_year, honor_level, category) "
+            "VALUES(?, NULL, 'Orwell Prize', 2024, 'shortlist', 'Political Fiction')",
+            (candidate_id,),
+        )
+        # Seed a duplicate award already on the read row to test dedupe
+        con.execute(
+            "INSERT INTO book_awards(candidate_id, read_id, award_name, award_year, honor_level, category) "
+            "VALUES(NULL, ?, 'booker prize', 2024, 'winner', 'fiction')",
+            (read_id,),
+        )
+        summary = transfer_book_links_in_connection(
+            con,
+            source_kind="candidate",
+            source_id=candidate_id,
+            target_kind="read",
+            target_id=read_id,
+        )
+        assert summary["book_awards"] == 1
+
+    read_awards = rows(
+        "SELECT award_name, honor_level FROM book_awards WHERE read_id=? ORDER BY award_name",
+        (read_id,),
+    )
+    assert len(read_awards) == 2
+    assert (
+        row("SELECT COUNT(*) AS c FROM book_awards WHERE candidate_id=?", (candidate_id,))["c"]
+        == 0
+    )
+
+    # Transfer back from read to candidate
+    with transaction() as con:
+        back_summary = transfer_book_links_in_connection(
+            con,
+            source_kind="read",
+            source_id=read_id,
+            target_kind="candidate",
+            target_id=candidate_id,
+        )
+        assert back_summary["book_awards"] == 2
+
+    cand_awards = rows(
+        "SELECT award_name FROM book_awards WHERE candidate_id=?",
+        (candidate_id,),
+    )
+    assert len(cand_awards) == 2
+    assert (
+        row("SELECT COUNT(*) AS c FROM book_awards WHERE read_id=?", (read_id,))["c"]
+        == 0
+    )
+
+
+def test_recommendation_and_digest_award_filtering(database):
+    _source_id, cand_hugo = _seed_source_and_candidate(
+        "A Memory Called Empire", "Arkady Martine"
+    )
+    _source_id, cand_booker = _seed_source_and_candidate(
+        "Prophet Song", "Paul Lynch"
+    )
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO book_awards(candidate_id, read_id, award_name, award_year, honor_level, category) "
+            "VALUES(?, NULL, 'Hugo Award', 2020, 'winner', 'Best Novel')",
+            (cand_hugo,),
+        )
+        con.execute(
+            "INSERT INTO book_awards(candidate_id, read_id, award_name, award_year, honor_level, category) "
+            "VALUES(?, NULL, 'Nebula Award', 2020, 'finalist', 'Best Novel')",
+            (cand_hugo,),
+        )
+        con.execute(
+            "INSERT INTO book_awards(candidate_id, read_id, award_name, award_year, honor_level, category) "
+            "VALUES(?, NULL, 'Booker Prize', 2023, 'winner', 'Fiction')",
+            (cand_booker,),
+        )
+
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        hugo_only = client.get(
+            "/api/recommendations?status=recommended&award=Hugo",
+            headers=headers,
+        )
+        assert hugo_only.status_code == 200
+        assert [item["id"] for item in hugo_only.json()] == [cand_hugo]
+
+        # Combined award + honor_level must match on the same award entry
+        mismatch = client.get(
+            "/api/recommendations?status=recommended&award=Hugo&honor_level=finalist",
+            headers=headers,
+        )
+        assert mismatch.status_code == 200
+        assert mismatch.json() == []
+
+        winners = client.get(
+            "/api/recommendations?status=recommended&honor_level=winner",
+            headers=headers,
+        )
+        assert winners.status_code == 200
+        assert {item["id"] for item in winners.json()} == {cand_hugo, cand_booker}
+
+        invalid_honor = client.get(
+            "/api/recommendations?status=recommended&honor_level=platinum",
+            headers=headers,
+        )
+        assert invalid_honor.status_code == 400
+
+    # Weekly digest using a saved filter preset with award + honor_level
+    preset, _, _ = mutate_saved_filter_presets(
+        "add",
+        name="Hugo Winners",
+        view="discover",
+        filters={
+            "award": "Hugo",
+            "honor_level": "winner",
+        },
+    )
+    assert preset is not None
+    digest = digest_preview(
+        {
+            **private_settings(),
+            "digest_minimum_score": "0",
+            "digest_maximum_books": "10",
+            "digest_only_new": "0",
+            "digest_filter_preset_id": str(preset["id"]),
+        }
+    )
+    assert [item["id"] for item in digest["items"]] == [cand_hugo]
+
+
+def test_library_export_includes_awards_with_csv_neutralization(database):
+    read_id = _seed_read("Formula Novel", "Test Author")
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO book_awards(candidate_id, read_id, award_name, award_year, honor_level, category) "
+            "VALUES(NULL, ?, '=CMD|Award', 2024, 'winner', 'Best Novel')",
+            (read_id,),
+        )
+
+    assert "Awards" in LIBRARY_CSV_HEADERS
+
+    csv_text = export_library_csv()
+    reader = csv.DictReader(io.StringIO(csv_text))
+    exported_rows = list(reader)
+    assert len(exported_rows) == 1
+    assert exported_rows[0]["Awards"].startswith("'=CMD|Award")
+
+    json_payload = json.loads(export_library_json())
+    assert json_payload["reads"][0]["awards"] == [
+        {
+            "award_name": "=CMD|Award",
+            "award_year": 2024,
+            "honor_level": "winner",
+            "category": "Best Novel",
+        }
+    ]
+
+    zip_bytes = export_library_markdown_zip()
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        md_names = [name for name in zf.namelist() if name.endswith(".md") and "formula" in name.lower()]
+        assert len(md_names) == 1
+        md_content = zf.read(md_names[0]).decode("utf-8")
+        assert "awards:" in md_content
+        assert "## Awards" in md_content
+        assert "=CMD|Award (2024, Winner, Best Novel)" in md_content
+
+
+def test_librarything_tsv_import_persists_structured_awards(database):
+    tsv_content = (
+        "Book Id\tTitle\tPrimary Author\tRating\tDate Read\tAwards and honors\n"
+        "101\tThe Left Hand of Darkness\tUrsula K. Le Guin\t5\t2024-03-10\t"
+        "Hugo Award (1970, Winner, Best Novel); Nebula Award (1969, Winner, Best Novel)\n"
+    )
+    summary = import_csv(tsv_content.encode("utf-8"))
+    assert summary["imported"] == 1
+    assert summary["source"] == "librarything_tsv"
+
+    read_row = row(
+        "SELECT id FROM reads WHERE title='The Left Hand of Darkness'"
+    )
+    assert read_row is not None
+    imported_awards = rows(
+        "SELECT award_name, award_year, honor_level, category FROM book_awards WHERE read_id=? ORDER BY award_name",
+        (int(read_row["id"]),),
+    )
+    assert [dict(item) for item in imported_awards] == [
+        {
+            "award_name": "Hugo Award",
+            "award_year": 1970,
+            "honor_level": "winner",
+            "category": "Best Novel",
+        },
+        {
+            "award_name": "Nebula Award",
+            "award_year": 1969,
+            "honor_level": "winner",
+            "category": "Best Novel",
+        },
+    ]

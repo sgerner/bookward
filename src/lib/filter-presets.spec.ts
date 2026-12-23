@@ -118,6 +118,8 @@ describe("filter-presets helpers", () => {
       tag: "staff-picks",
       owned_only: false,
       book_format: "",
+      award: "",
+      honor_level: "",
       search_mode: "literal",
     });
 

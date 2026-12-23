@@ -270,8 +270,15 @@
   } from "#lib/muted-authors.js";
   import ExternalLookupControl from "./ExternalLookupControl.svelte";
   import BookLoanControls from "./BookLoanControls.svelte";
+  import BookAwardControls from "./BookAwardControls.svelte";
   import BookShelfAcquisitionControls from "./BookShelfAcquisitionControls.svelte";
   import BookMoodPaceControls from "./BookMoodPaceControls.svelte";
+  import {
+    normalizeBookAward,
+    normalizeBookAwards,
+    type BookAward,
+    type BookAwardInput,
+  } from "#lib/book-awards.js";
   import BookReviewDimensionsControls from "./BookReviewDimensionsControls.svelte";
   import {
     MOOD_OPTIONS,
@@ -684,6 +691,8 @@
   let readMetadataErrors = $state<Record<number, string>>({});
   let pendingReadLoanIds = $state<Set<number>>(new Set());
   let readLoanErrors = $state<Record<number, string>>({});
+  let pendingReadAwardIds = $state<Set<number>>(new Set());
+  let readAwardErrors = $state<Record<number, string>>({});
   let readingHistorySort = $state<ReadingHistorySort>("recent");
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
@@ -2906,6 +2915,211 @@
     }
   }
 
+  async function createReadAward(
+    item: ReadingHistoryItem,
+    input: BookAwardInput,
+  ): Promise<boolean> {
+    if (pendingReadAwardIds.has(item.id)) return false;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const nextPending = new Set(pendingReadAwardIds);
+    nextPending.add(item.id);
+    pendingReadAwardIds = nextPending;
+    if (item.id in readAwardErrors) {
+      const nextErrors = { ...readAwardErrors };
+      delete nextErrors[item.id];
+      readAwardErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}/awards`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify(input),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        award?: BookAward | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Book award could not be saved."),
+        );
+      }
+      const created = normalizeBookAward(payload.award);
+      if (created) {
+        const currentAwards = normalizeBookAwards(item.awards);
+        const nextAwards = [
+          created,
+          ...currentAwards.filter((entry) => entry.id !== created.id),
+        ];
+        markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
+          awards: nextAwards,
+        });
+      }
+      announceActionSuccess(`Added ${input.award_name} award to ${item.title}.`);
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Book award could not be saved.",
+      );
+      readAwardErrors = { ...readAwardErrors, [item.id]: errorMessage };
+      announceActionError(errorMessage);
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingReadAwardIds);
+        remaining.delete(item.id);
+        pendingReadAwardIds = remaining;
+      }
+    }
+  }
+
+  async function updateReadAward(
+    item: ReadingHistoryItem,
+    awardId: number,
+    input: BookAwardInput,
+  ): Promise<boolean> {
+    if (pendingReadAwardIds.has(item.id)) return false;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const nextPending = new Set(pendingReadAwardIds);
+    nextPending.add(item.id);
+    pendingReadAwardIds = nextPending;
+    if (item.id in readAwardErrors) {
+      const nextErrors = { ...readAwardErrors };
+      delete nextErrors[item.id];
+      readAwardErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(
+        `/api/reading-history/${item.id}/awards/${awardId}`,
+        {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify(input),
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        award?: BookAward | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Book award could not be updated."),
+        );
+      }
+      const updated = normalizeBookAward(payload.award);
+      if (updated) {
+        const currentAwards = normalizeBookAwards(item.awards);
+        const nextAwards = currentAwards.map((entry) =>
+          entry.id === updated.id ? updated : entry,
+        );
+        markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
+          awards: nextAwards,
+        });
+      }
+      announceActionSuccess(`Updated ${input.award_name} award for ${item.title}.`);
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Book award could not be updated.",
+      );
+      readAwardErrors = { ...readAwardErrors, [item.id]: errorMessage };
+      announceActionError(errorMessage);
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingReadAwardIds);
+        remaining.delete(item.id);
+        pendingReadAwardIds = remaining;
+      }
+    }
+  }
+
+  async function deleteReadAward(
+    item: ReadingHistoryItem,
+    awardId: number,
+  ): Promise<boolean> {
+    if (pendingReadAwardIds.has(item.id)) return false;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const nextPending = new Set(pendingReadAwardIds);
+    nextPending.add(item.id);
+    pendingReadAwardIds = nextPending;
+    if (item.id in readAwardErrors) {
+      const nextErrors = { ...readAwardErrors };
+      delete nextErrors[item.id];
+      readAwardErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(
+        `/api/reading-history/${item.id}/awards/${awardId}`,
+        {
+          method: "DELETE",
+          headers: {
+            ...profileHeaders,
+          },
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Book award could not be removed."),
+        );
+      }
+      const nextAwards = normalizeBookAwards(item.awards).filter(
+        (entry) => entry.id !== awardId,
+      );
+      markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
+        awards: nextAwards,
+      });
+      announceActionSuccess(`Removed award from ${item.title}.`);
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Book award could not be removed.",
+      );
+      readAwardErrors = { ...readAwardErrors, [item.id]: errorMessage };
+      announceActionError(errorMessage);
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingReadAwardIds);
+        remaining.delete(item.id);
+        pendingReadAwardIds = remaining;
+      }
+    }
+  }
+
   async function submitReadTagAdd(item: ReadingHistoryItem) {
     const generation = readingHistoryGeneration;
     const requestCacheKey = activeCacheKey;
@@ -4790,6 +5004,8 @@
       resurfacedQuoteError = "";
       pendingReadLoanIds = new Set();
       readLoanErrors = {};
+      pendingReadAwardIds = new Set();
+      readAwardErrors = {};
       expandedReadingDetails = [];
       unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
         nextCacheKey,
@@ -7093,6 +7309,17 @@
                 pending={readMetaPending}
                 onSave={(input: BookMoodPaceMetadata) =>
                   persistReadOwnedAndFormat(item, input)}
+              />
+              <BookAwardControls
+                itemId={item.id}
+                scope="history"
+                bookTitle={item.title}
+                awards={item.awards ?? []}
+                pending={pendingReadAwardIds.has(item.id)}
+                error={readAwardErrors[item.id] ?? ""}
+                onCreate={(input) => createReadAward(item, input)}
+                onUpdate={(awardId, input) => updateReadAward(item, awardId, input)}
+                onDelete={(awardId) => deleteReadAward(item, awardId)}
               />
             </div>
             <div

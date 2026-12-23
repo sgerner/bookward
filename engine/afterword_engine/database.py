@@ -182,6 +182,7 @@ PREDICTED_RATINGS_MIGRATION_VERSION = 70
 FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION = 71
 REVIEW_DIMENSIONS_MIGRATION_VERSION = 72
 RESCORE_PREDICTIONS_MIGRATION_VERSION = 73
+BOOK_AWARDS_MIGRATION_VERSION = 74
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -2812,6 +2813,30 @@ MIGRATIONS = [
         # Predictions now use genres and descriptions. A size this far off marks the
         # older ones as due while ranking keeps using them until they are replaced.
         "UPDATE predicted_ratings SET history_size=-1000;",
+    ),
+    (
+        BOOK_AWARDS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS book_awards (
+            id INTEGER PRIMARY KEY,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            award_name TEXT NOT NULL,
+            award_year INTEGER,
+            honor_level TEXT NOT NULL CHECK(
+                honor_level IN ('winner', 'shortlist', 'finalist', 'longlist', 'nominee', 'honor')
+            ),
+            category TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_book_awards_candidate_id
+            ON book_awards(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_book_awards_read_id
+            ON book_awards(read_id);
+        CREATE INDEX IF NOT EXISTS idx_book_awards_name_honor
+            ON book_awards(award_name COLLATE NOCASE, honor_level);
+        """,
     ),
 ]
 
@@ -7900,6 +7925,32 @@ def validate_saved_filter_preset(
     else:
         raise ValueError("Search mode must be literal or semantic.")
 
+    award_raw = filters_map.get("award")
+    award = str(award_raw).strip()[:200] if isinstance(award_raw, str) else ""
+
+    honor_level_raw = filters_map.get("honor_level")
+    if honor_level_raw is None or (
+        isinstance(honor_level_raw, str) and not honor_level_raw.strip()
+    ):
+        honor_level = ""
+    elif isinstance(honor_level_raw, str):
+        honor_level = honor_level_raw.strip().lower()
+        if honor_level not in {
+            "winner",
+            "shortlist",
+            "finalist",
+            "longlist",
+            "nominee",
+            "honor",
+        }:
+            raise ValueError(
+                "Honor level filter must be empty, winner, shortlist, finalist, longlist, nominee, or honor."
+            )
+    else:
+        raise ValueError(
+            "Honor level filter must be empty, winner, shortlist, finalist, longlist, nominee, or honor."
+        )
+
     source_id: int | None = None
     sort: str | None = None
     if view == "discover":
@@ -7941,6 +7992,8 @@ def validate_saved_filter_preset(
             "owned_only": owned_only,
             "book_format": book_format,
             "search_mode": search_mode,
+            "award": award,
+            "honor_level": honor_level,
         },
     }
 

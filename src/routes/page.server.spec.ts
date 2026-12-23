@@ -192,6 +192,7 @@ describe("page actions", () => {
       "active_loan",
       "audio_minutes",
       "author",
+      "awards",
       "book_format",
       "content_warnings",
       "cover_url",
@@ -374,6 +375,7 @@ describe("page actions", () => {
           moods: [],
           pace: null,
         active_loan: null,
+        awards: [],
       },
     ]);
     expect(Object.keys(result.decisions[0]).sort()).toEqual(pageBookKeys);
@@ -426,6 +428,7 @@ describe("page actions", () => {
           moods: [],
           pace: null,
         active_loan: null,
+        awards: [],
       },
     ]);
     expect(fetchMock.mock.calls[0][0]).toContain("/api/overview?recommendation_limit=24");

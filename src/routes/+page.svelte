@@ -100,8 +100,21 @@
     type BookLoanInput,
   } from "#lib/book-loans.js";
   import BookLoanControls from "#lib/components/reader/BookLoanControls.svelte";
+  import BookAwardControls from "#lib/components/reader/BookAwardControls.svelte";
   import BookShelfAcquisitionControls from "#lib/components/reader/BookShelfAcquisitionControls.svelte";
   import BookMoodPaceControls from "#lib/components/reader/BookMoodPaceControls.svelte";
+  import {
+    formatAwardBadgeText,
+    HONOR_LEVEL_OPTIONS,
+    matchesBookAwardFilter,
+    MAX_AWARD_NAME_LENGTH,
+    normalizeBookAward,
+    normalizeBookAwards,
+    normalizeHonorLevelFilter,
+    type BookAward,
+    type BookAwardInput,
+    type HonorLevelFilter,
+  } from "#lib/book-awards.js";
   import {
     MOOD_OPTIONS,
     PACE_OPTIONS,
@@ -947,6 +960,20 @@
         : "all",
     ),
   );
+  let discoverAward = $state(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? (initialUrlState.award ?? "")
+        : "",
+    ),
+  );
+  let discoverHonorLevel = $state<HonorLevelFilter>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizeHonorLevelFilter(initialUrlState.honorLevel)
+        : "",
+    ),
+  );
   let discoverSort = $state<DiscoverSort>(
     untrack(() =>
       initialUrlState.view === "discover" && !initialUrlState.digestMode
@@ -1066,6 +1093,18 @@
       initialUrlState.view === "saved"
         ? readReleaseStatus(initialUrlState.releaseStatus)
         : "all",
+    ),
+  );
+  let savedAward = $state(
+    untrack(() =>
+      initialUrlState.view === "saved" ? (initialUrlState.award ?? "") : "",
+    ),
+  );
+  let savedHonorLevel = $state<HonorLevelFilter>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizeHonorLevelFilter(initialUrlState.honorLevel)
+        : "",
     ),
   );
   let decisionsGenre = $state("");
@@ -1749,10 +1788,13 @@
   let dnfDraftAffectsTaste = $state<boolean>(true);
   let dnfRevisitLaterOnly = $state(false);
   let bookLoanOverrides = $state<Record<number, BookLoan | null>>({});
+  let bookAwardOverrides = $state<Record<number, BookAward[]>>({});
   let pendingBookMetadataIds = $state<Set<number>>(new Set());
   let bookMetadataErrors = $state<Record<number, string>>({});
   let pendingBookLoanIds = $state<Set<number>>(new Set());
   let bookLoanErrors = $state<Record<number, string>>({});
+  let pendingBookAwardIds = $state<Set<number>>(new Set());
+  let bookAwardErrors = $state<Record<number, string>>({});
   let bookMetadataEpoch = 0;
   let shortlistPositionDrafts = $state<Record<number, string>>({});
   let shortlistPositionErrors = $state<Record<number, string>>({});
@@ -1977,6 +2019,16 @@
     if (view === "discover") return discoverReleaseStatus;
     return "all";
   }
+  function awardForView(view: FilterableView): string {
+    if (view === "saved") return savedAward;
+    if (view === "discover") return discoverAward;
+    return "";
+  }
+  function honorLevelForView(view: FilterableView): HonorLevelFilter {
+    if (view === "saved") return savedHonorLevel;
+    if (view === "discover") return discoverHonorLevel;
+    return "";
+  }
   function excludeGenreSelectValue(view: FilterableView): string {
     // Track reactive exclusions so Svelte resets the select back to its placeholder after each pick.
     void excludedGenresForView(view).length;
@@ -2053,6 +2105,8 @@
       publishedAfter?: number | null;
       publishedBefore?: number | null;
       releaseStatus?: ReleaseStatus;
+      award?: string;
+      honorLevel?: HonorLevelFilter;
       seriesMode?: SeriesMode;
       authorFamiliarity?: AuthorFamiliarity;
       length?: BookLengthBucket;
@@ -2122,6 +2176,20 @@
         : targetView === "saved"
           ? savedReleaseStatus
           : discoverReleaseStatus;
+    const nextAward =
+      overrides && "award" in overrides && overrides.award !== undefined
+        ? overrides.award.trim().slice(0, MAX_AWARD_NAME_LENGTH)
+        : targetView === "saved"
+          ? savedAward
+          : discoverAward;
+    const nextHonorLevel =
+      overrides &&
+      "honorLevel" in overrides &&
+      overrides.honorLevel !== undefined
+        ? normalizeHonorLevelFilter(overrides.honorLevel)
+        : targetView === "saved"
+          ? savedHonorLevel
+          : discoverHonorLevel;
     const nextSeriesMode =
       overrides && "seriesMode" in overrides && overrides.seriesMode !== undefined
         ? readSeriesMode(overrides.seriesMode)
@@ -2196,6 +2264,8 @@
       publishedAfter: nextPublishedAfter,
       publishedBefore: nextPublishedBefore,
       releaseStatus: nextReleaseStatus,
+      award: nextAward,
+      honorLevel: nextHonorLevel,
       seriesMode: nextSeriesMode,
       authorFamiliarity: nextAuthorFamiliarity,
       length: nextLength,
@@ -2367,6 +2437,32 @@
     if (discoverReleaseStatus === nextStatus) return;
     discoverReleaseStatus = nextStatus;
     syncViewFilterUrl("discover", { releaseStatus: nextStatus });
+  }
+  function setAwardForView(view: FilterableView, value: string) {
+    if (view !== "discover" && view !== "saved") return;
+    const nextAward = value.slice(0, MAX_AWARD_NAME_LENGTH);
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      savedAward = nextAward;
+      syncViewFilterUrl("saved", { award: nextAward });
+      return;
+    }
+    discoverAward = nextAward;
+    syncViewFilterUrl("discover", { award: nextAward });
+  }
+  function setHonorLevelForView(view: FilterableView, value: string) {
+    if (view !== "discover" && view !== "saved") return;
+    const nextHonor = normalizeHonorLevelFilter(value);
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      if (savedHonorLevel === nextHonor) return;
+      savedHonorLevel = nextHonor;
+      syncViewFilterUrl("saved", { honorLevel: nextHonor });
+      return;
+    }
+    if (discoverHonorLevel === nextHonor) return;
+    discoverHonorLevel = nextHonor;
+    syncViewFilterUrl("discover", { honorLevel: nextHonor });
   }
   function setSavedTag(value: string) {
     savedTag = value;
@@ -2547,6 +2643,8 @@
     ownedOnly = false,
     selectedBookFormat: BookFormatFilter = "",
     onLoanOnly = false,
+    selectedAward = "",
+    selectedHonorLevel: HonorLevelFilter = "",
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
@@ -2614,6 +2712,10 @@
       (!selectedBookFormat ||
         normalizeBookFormat(book.book_format) === selectedBookFormat) &&
       (!onLoanOnly || Boolean(book.active_loan)) &&
+      matchesBookAwardFilter(book.awards, {
+        award: selectedAward,
+        honorLevel: selectedHonorLevel,
+      }) &&
       (!excluded ||
         excluded.size === 0 ||
         !book.genres.some((item) => excluded.has(item.trim().toLowerCase()))) &&
@@ -2663,6 +2765,8 @@
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
     const loanOverride =
       book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
+    const awardOverride =
+      book.id in bookAwardOverrides ? bookAwardOverrides[book.id] : undefined;
     const contentWarningsOverride =
       book.id in bookContentWarningsOverrides
         ? bookContentWarningsOverrides[book.id]
@@ -2684,6 +2788,7 @@
       paceOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
+      awardOverride === undefined &&
       contentWarningsOverride === undefined
         ? book
         : {
@@ -2723,6 +2828,7 @@
                 }
               : {}),
             ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
+            ...(awardOverride !== undefined ? { awards: awardOverride } : {}),
             ...(contentWarningsOverride !== undefined
               ? { content_warnings: contentWarningsOverride }
               : {}),
@@ -2771,6 +2877,8 @@
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
     const loanOverride =
       book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
+    const awardOverride =
+      book.id in bookAwardOverrides ? bookAwardOverrides[book.id] : undefined;
     const contentWarningsOverride =
       book.id in bookContentWarningsOverrides
         ? bookContentWarningsOverrides[book.id]
@@ -2792,6 +2900,7 @@
       paceOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
+      awardOverride === undefined &&
       contentWarningsOverride === undefined
         ? book
         : {
@@ -2831,6 +2940,7 @@
                 }
               : {}),
             ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
+            ...(awardOverride !== undefined ? { awards: awardOverride } : {}),
             ...(contentWarningsOverride !== undefined
               ? { content_warnings: contentWarningsOverride }
               : {}),
@@ -2912,10 +3022,13 @@
     dnfDraftAffectsTaste = true;
     dnfRevisitLaterOnly = false;
     bookLoanOverrides = {};
+    bookAwardOverrides = {};
     pendingBookMetadataIds = new Set();
     bookMetadataErrors = {};
     pendingBookLoanIds = new Set();
     bookLoanErrors = {};
+    pendingBookAwardIds = new Set();
+    bookAwardErrors = {};
     shortlistSelectMode = false;
     selectedShortlistIds = new Set();
     shortlistBulkTagInput = "";
@@ -3960,6 +4073,8 @@
           discoverSeriesMode !== "all" ||
           discoverAuthorFamiliarity !== "all" ||
           discoverReleaseStatus !== "all" ||
+          discoverAward.trim() !== "" ||
+          discoverHonorLevel !== "" ||
           discoverSort !== "score" ||
           effectiveDiscoverSourceId !== null ||
           activeDiscoverSimilarKey !== "" ||
@@ -3982,6 +4097,8 @@
         discoverAuthorFamiliarity !== "all" ? discoverAuthorFamiliarity : "",
       releaseStatusKey:
         discoverReleaseStatus !== "all" ? discoverReleaseStatus : "",
+      awardKey: discoverAward,
+      honorLevelKey: discoverHonorLevel,
       sortKey: discoverSort !== "score" ? discoverSort : "",
     }),
   );
@@ -4210,6 +4327,8 @@
         savedAuthorFamiliarity !== "all" ? savedAuthorFamiliarity : "",
       releaseStatusKey:
         savedReleaseStatus !== "all" ? savedReleaseStatus : "",
+      awardKey: savedAward,
+      honorLevelKey: savedHonorLevel,
       ownedOnly: savedOwnedOnly,
       bookFormat: savedBookFormat,
     });
@@ -4283,6 +4402,8 @@
             savedOwnedOnly,
             savedBookFormat,
             savedOnLoanOnly,
+            savedAward,
+            savedHonorLevel,
           ) &&
           matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
           matchesMetadataFilter(
@@ -4724,6 +4845,207 @@
         const remaining = new Set(pendingBookLoanIds);
         remaining.delete(book.id);
         pendingBookLoanIds = remaining;
+      }
+    }
+  }
+
+  async function createBookAward(
+    book: PageBook,
+    input: BookAwardInput,
+  ): Promise<boolean> {
+    if (pendingBookAwardIds.has(book.id)) return false;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookAwardIds);
+    nextPending.add(book.id);
+    pendingBookAwardIds = nextPending;
+    if (book.id in bookAwardErrors) {
+      const nextErrors = { ...bookAwardErrors };
+      delete nextErrors[book.id];
+      bookAwardErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(`/api/recommendations/${book.id}/awards`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify(input),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        award?: BookAward | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Book award could not be saved."),
+        );
+      }
+      const created = normalizeBookAward(payload.award);
+      if (created) {
+        const existing = normalizeBookAwards(
+          book.id in bookAwardOverrides ? bookAwardOverrides[book.id] : book.awards,
+        );
+        bookAwardOverrides = {
+          ...bookAwardOverrides,
+          [book.id]: [created, ...existing.filter((entry) => entry.id !== created.id)],
+        };
+      }
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const message = clientFetchErrorMessage(
+        error,
+        "Book award could not be saved.",
+      );
+      bookAwardErrors = { ...bookAwardErrors, [book.id]: message };
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookAwardIds);
+        remaining.delete(book.id);
+        pendingBookAwardIds = remaining;
+      }
+    }
+  }
+
+  async function updateBookAward(
+    book: PageBook,
+    awardId: number,
+    input: BookAwardInput,
+  ): Promise<boolean> {
+    if (pendingBookAwardIds.has(book.id)) return false;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookAwardIds);
+    nextPending.add(book.id);
+    pendingBookAwardIds = nextPending;
+    if (book.id in bookAwardErrors) {
+      const nextErrors = { ...bookAwardErrors };
+      delete nextErrors[book.id];
+      bookAwardErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(
+        `/api/recommendations/${book.id}/awards/${awardId}`,
+        {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify(input),
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        award?: BookAward | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Book award could not be updated."),
+        );
+      }
+      const updated = normalizeBookAward(payload.award);
+      if (updated) {
+        const existing = normalizeBookAwards(
+          book.id in bookAwardOverrides ? bookAwardOverrides[book.id] : book.awards,
+        );
+        bookAwardOverrides = {
+          ...bookAwardOverrides,
+          [book.id]: existing.map((entry) =>
+            entry.id === updated.id ? updated : entry,
+          ),
+        };
+      }
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const message = clientFetchErrorMessage(
+        error,
+        "Book award could not be updated.",
+      );
+      bookAwardErrors = { ...bookAwardErrors, [book.id]: message };
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookAwardIds);
+        remaining.delete(book.id);
+        pendingBookAwardIds = remaining;
+      }
+    }
+  }
+
+  async function deleteBookAward(
+    book: PageBook,
+    awardId: number,
+  ): Promise<boolean> {
+    if (pendingBookAwardIds.has(book.id)) return false;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookAwardIds);
+    nextPending.add(book.id);
+    pendingBookAwardIds = nextPending;
+    if (book.id in bookAwardErrors) {
+      const nextErrors = { ...bookAwardErrors };
+      delete nextErrors[book.id];
+      bookAwardErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(
+        `/api/recommendations/${book.id}/awards/${awardId}`,
+        {
+          method: "DELETE",
+          headers: {
+            ...profileHeaders,
+          },
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Book award could not be removed."),
+        );
+      }
+      const existing = normalizeBookAwards(
+        book.id in bookAwardOverrides ? bookAwardOverrides[book.id] : book.awards,
+      );
+      bookAwardOverrides = {
+        ...bookAwardOverrides,
+        [book.id]: existing.filter((entry) => entry.id !== awardId),
+      };
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const message = clientFetchErrorMessage(
+        error,
+        "Book award could not be removed.",
+      );
+      bookAwardErrors = { ...bookAwardErrors, [book.id]: message };
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookAwardIds);
+        remaining.delete(book.id);
+        pendingBookAwardIds = remaining;
       }
     }
   }
@@ -5233,6 +5555,8 @@
         tag: savedTag.trim(),
         owned_only: savedOwnedOnly,
         book_format: savedBookFormat,
+        award: savedAward.trim(),
+        honor_level: savedHonorLevel,
         search_mode: savedSearchMode,
       };
     }
@@ -5251,6 +5575,8 @@
       tag: "",
       owned_only: false,
       book_format: "",
+      award: discoverAward.trim(),
+      honor_level: discoverHonorLevel,
       search_mode: discoverSearchMode,
     };
   }
@@ -5275,6 +5601,8 @@
       savedSeriesMode = readSeriesMode(f.series_mode);
       savedAuthorFamiliarity = readAuthorFamiliarity(f.author_familiarity);
       savedReleaseStatus = readReleaseStatus(f.release_status);
+      savedAward = (f.award ?? "").trim().slice(0, MAX_AWARD_NAME_LENGTH);
+      savedHonorLevel = normalizeHonorLevelFilter(f.honor_level);
       savedTag = f.tag ?? "";
       savedOwnedOnly = Boolean(f.owned_only);
       savedBookFormat = normalizeBookFormatFilter(f.book_format);
@@ -5290,6 +5618,8 @@
         seriesMode: f.series_mode,
         authorFamiliarity: savedAuthorFamiliarity,
         releaseStatus: savedReleaseStatus,
+        award: savedAward,
+        honorLevel: savedHonorLevel,
         tag: savedTag,
         ownedOnly: savedOwnedOnly,
         bookFormat: savedBookFormat,
@@ -5321,6 +5651,8 @@
     discoverSeriesMode = readSeriesMode(f.series_mode);
     discoverAuthorFamiliarity = readAuthorFamiliarity(f.author_familiarity);
     discoverReleaseStatus = readReleaseStatus(f.release_status);
+    discoverAward = (f.award ?? "").trim().slice(0, MAX_AWARD_NAME_LENGTH);
+    discoverHonorLevel = normalizeHonorLevelFilter(f.honor_level);
     discoverSort = normalizeDiscoverSort(f.sort);
     discoverSourceId = f.source_id;
     if (
@@ -5347,6 +5679,8 @@
       seriesMode: f.series_mode,
       authorFamiliarity: discoverAuthorFamiliarity,
       releaseStatus: discoverReleaseStatus,
+      award: discoverAward,
+      honorLevel: discoverHonorLevel,
       discoverSort,
       discoverSourceId: f.source_id,
     });
@@ -5393,6 +5727,8 @@
     discoverSeriesMode = "all";
     discoverAuthorFamiliarity = "all";
     discoverReleaseStatus = "all";
+    discoverAward = "";
+    discoverHonorLevel = "";
     discoverSort = "score";
     discoverSourceId = null;
     similarToRead = null;
@@ -5428,6 +5764,8 @@
         savedSeriesMode !== "all" ||
         savedAuthorFamiliarity !== "all" ||
         savedReleaseStatus !== "all" ||
+        Boolean(savedAward.trim()) ||
+        savedHonorLevel !== "" ||
         Boolean(savedTag.trim()) ||
         savedOwnedOnly ||
         savedBookFormat !== "" ||
@@ -5444,6 +5782,8 @@
       savedSeriesMode = "all";
       savedAuthorFamiliarity = "all";
       savedReleaseStatus = "all";
+      savedAward = "";
+      savedHonorLevel = "";
       savedTag = "";
       savedOwnedOnly = false;
       savedBookFormat = "";
@@ -5462,6 +5802,8 @@
           publishedAfter: null,
           publishedBefore: null,
           releaseStatus: "all",
+          award: "",
+          honorLevel: "",
           seriesMode: "all",
           authorFamiliarity: "all",
           length: "",
@@ -5497,6 +5839,8 @@
     const hadSeriesMode = discoverSeriesMode !== "all";
     const hadAuthorFamiliarity = discoverAuthorFamiliarity !== "all";
     const hadReleaseStatus = discoverReleaseStatus !== "all";
+    const hadAward = Boolean(discoverAward.trim());
+    const hadHonorLevel = discoverHonorLevel !== "";
     if (hadExcluded) {
       discoverExcludedGenres = [];
     }
@@ -5512,6 +5856,12 @@
     }
     if (hadReleaseStatus) {
       discoverReleaseStatus = "all";
+    }
+    if (hadAward) {
+      discoverAward = "";
+    }
+    if (hadHonorLevel) {
+      discoverHonorLevel = "";
     }
     discoverLoadError = "";
     if (discoverSourceId !== null) {
@@ -5532,6 +5882,8 @@
       hadSeriesMode ||
       hadAuthorFamiliarity ||
       hadReleaseStatus ||
+      hadAward ||
+      hadHonorLevel ||
       hadLength
     ) {
       syncViewFilterUrl("discover", {
@@ -5541,6 +5893,8 @@
         publishedAfter: null,
         publishedBefore: null,
         releaseStatus: "all",
+        award: "",
+        honorLevel: "",
         seriesMode: "all",
         authorFamiliarity: "all",
         length: "",
@@ -10277,6 +10631,8 @@
       publishedAfter: discoverPublishedAfter,
       publishedBefore: discoverPublishedBefore,
       releaseStatus: discoverReleaseStatus,
+      award: discoverAward,
+      honorLevel: discoverHonorLevel,
       sort: discoverSort,
       digestRequested,
       digestVisible,
@@ -13452,7 +13808,9 @@
             hasYearFilter ||
             seriesModeForView(view) !== "all" ||
             authorFamiliarityForView(view) !== "all" ||
-            releaseStatusForView(view) !== "all")) ||
+            releaseStatusForView(view) !== "all" ||
+            awardForView(view).trim() !== "" ||
+            honorLevelForView(view) !== "")) ||
         (view === "discover" &&
           (effectiveDiscoverSourceId !== null || hasActiveDiscoverSimilar)),
     );
@@ -14079,6 +14437,10 @@
         {@const viewReleaseStatus = viewSupportsReleaseFilter
           ? releaseStatusForView(view)
           : "all"}
+        {@const viewAward = viewSupportsReleaseFilter ? awardForView(view) : ""}
+        {@const viewHonorLevel = viewSupportsReleaseFilter
+          ? honorLevelForView(view)
+          : ""}
         {@const viewHasFilter = hasActiveFilterForView(view)}
         {@const viewSliceHydrated =
           view === "discover"
@@ -14380,6 +14742,32 @@
                   <option value="all">All releases</option>
                   <option value="published">Published now</option>
                   <option value="upcoming">Upcoming</option>
+                </LabeledSelect>
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
+                  <span>Award</span>
+                  <span class="sr-only">{view === "saved" ? " for shortlist" : " for books"}</span>
+                  <input
+                    type="search"
+                    data-award-filter={view}
+                    maxlength={MAX_AWARD_NAME_LENGTH}
+                    placeholder="Booker, Hugo, Pulitzer…"
+                    value={viewAward}
+                    oninput={(event) =>
+                      setAwardForView(view, (event.currentTarget as HTMLInputElement).value)}
+                    class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${viewAward.trim() ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                  />
+                </label>
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-40"
+                  selectClass={`select mt-1 min-h-11 w-full ${viewHonorLevel ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                  label="Honor"
+                  srLabel={view === "saved" ? "for shortlist" : "for books"}
+                  bind:value={() => viewHonorLevel, (next) => setHonorLevelForView(view, next)}
+                >
+                  <option value="">All honors</option>
+                  {#each HONOR_LEVEL_OPTIONS as opt (opt.value)}
+                    <option value={opt.value}>{opt.label}</option>
+                  {/each}
                 </LabeledSelect>
                 {#if viewReleaseStatus === "upcoming"}
                   <button
@@ -15899,6 +16287,19 @@
                     {/if}
                   </div>
                 {/if}
+                {#if view === "discover" && (book.awards?.length ?? 0) > 0}
+                  <div class="flex flex-wrap items-center gap-1.5 pt-1" data-discover-book-awards={book.id}>
+                    {#each book.awards as award (award.id)}
+                      <span
+                        data-book-award-badge={`discover-${book.id}-${award.id}`}
+                        data-award-honor-level={award.honor_level}
+                        class="inline-flex min-h-8 max-w-full items-center rounded-lg border border-warning-500/45 px-2.5 py-0.5 text-xs font-medium preset-tonal-warning text-warning-950-50"
+                      >
+                        <span class="truncate max-w-56">{formatAwardBadgeText(award)}</span>
+                      </span>
+                    {/each}
+                  </div>
+                {/if}
                 {#if view === "saved"}
                   <CustomListPicker
                     target={{ kind: "candidate", id: book.id, title: book.title }}
@@ -15982,6 +16383,17 @@
                       pending={bookMetaPending}
                       onSave={(input: BookMoodPaceMetadata) =>
                         updateBookOwnedAndFormat(book, input)}
+                    />
+                    <BookAwardControls
+                      itemId={book.id}
+                      scope="shortlist"
+                      bookTitle={book.title}
+                      awards={book.awards ?? []}
+                      pending={pendingBookAwardIds.has(book.id)}
+                      error={bookAwardErrors[book.id] ?? ""}
+                      onCreate={(input) => createBookAward(book, input)}
+                      onUpdate={(awardId, input) => updateBookAward(book, awardId, input)}
+                      onDelete={(awardId) => deleteBookAward(book, awardId)}
                     />
                   </div>
                   {@const showBookAudioDuration =
