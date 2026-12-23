@@ -70,6 +70,16 @@
     type ShortlistAgeBucketKey,
   } from "#lib/shortlist-insights.js";
   import {
+    DEFAULT_READING_SPEED_PREFERENCES,
+    formatTimeBudgetBucketLabel,
+    loadReadingSpeedPreferences,
+    matchesTimeBudgetBucket,
+    saveReadingSpeedPreferences,
+    type ReadingSpeedPreferences,
+    type ShortlistTimeBudgetFilter,
+    type ShortlistTimeBudgetKey,
+  } from "#lib/reading-time.js";
+  import {
     normalizeCustomLists,
     type CustomListSummary,
   } from "#lib/custom-lists.js";
@@ -1019,6 +1029,13 @@
   let savedAcquisitionSourceFilter = $state("");
   let savedRecommendedByFilter = $state("");
   let savedAgeBucket = $state<ShortlistAgeBucketFilter>("");
+  let savedTimeBudget = $state<ShortlistTimeBudgetFilter>("");
+  let readingSpeedPreferences = $state<ReadingSpeedPreferences>({
+    ...DEFAULT_READING_SPEED_PREFERENCES,
+  });
+  onMount(() => {
+    readingSpeedPreferences = loadReadingSpeedPreferences();
+  });
   let savedLength = $state<BookLengthBucket>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -2420,6 +2437,12 @@
   function toggleSavedAgeBucket(bucket: ShortlistAgeBucketKey) {
     savedAgeBucket = savedAgeBucket === bucket ? "" : bucket;
   }
+  function toggleSavedTimeBudget(bucket: ShortlistTimeBudgetKey) {
+    savedTimeBudget = savedTimeBudget === bucket ? "" : bucket;
+  }
+  function updateReadingSpeedPreferences(next: ReadingSpeedPreferences) {
+    readingSpeedPreferences = saveReadingSpeedPreferences(next);
+  }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
     const targetNorm = value.trim().toLowerCase();
@@ -2547,6 +2570,8 @@
     ownedOnly = false,
     selectedBookFormat: BookFormatFilter = "",
     onLoanOnly = false,
+    selectedTimeBudget: ShortlistTimeBudgetFilter = "",
+    speedPreferences: ReadingSpeedPreferences = DEFAULT_READING_SPEED_PREFERENCES,
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
@@ -2618,7 +2643,8 @@
         excluded.size === 0 ||
         !book.genres.some((item) => excluded.has(item.trim().toLowerCase()))) &&
       (selectedSourceId === null || book.source_id === selectedSourceId) &&
-      matchesBookLength(book.page_count, selectedLength)
+      matchesBookLength(book.page_count, selectedLength) &&
+      matchesTimeBudgetBucket(book, selectedTimeBudget, speedPreferences)
     );
   }
   function normalizeBookProvenance(book: PageBook): PageBook {
@@ -4227,7 +4253,11 @@
       savedBooks.map((book) => book.recommended_by),
     ),
   );
-  const shortlistInsights = $derived(computeShortlistInsights(savedBooks));
+  const shortlistInsights = $derived(
+    computeShortlistInsights(savedBooks, {
+      speedPreferences: readingSpeedPreferences,
+    }),
+  );
   const shortlistBooks = $derived.by(() => {
     if (activeSavedSemanticKey !== "") {
       if (savedSemanticLoadedKey !== activeSavedSemanticKey) {
@@ -4257,12 +4287,15 @@
         .filter((book) =>
           matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
           matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
-          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket),
+          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket) &&
+          matchesTimeBudgetBucket(book, savedTimeBudget, readingSpeedPreferences),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return reconciled;
       }
-      return sortShortlistBooks(reconciled, shortlistSort);
+      return sortShortlistBooks(reconciled, shortlistSort, {
+        speedPreferences: readingSpeedPreferences,
+      });
     }
     return sortShortlistBooks(
       savedBooks.filter(
@@ -4283,6 +4316,8 @@
             savedOwnedOnly,
             savedBookFormat,
             savedOnLoanOnly,
+            savedTimeBudget,
+            readingSpeedPreferences,
           ) &&
           matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
           matchesMetadataFilter(
@@ -4294,6 +4329,7 @@
           matchesShortlistAgeBucket(book.saved_at, savedAgeBucket),
       ),
       shortlistSort,
+      { speedPreferences: readingSpeedPreferences },
     );
   });
   const shortlistFiltersHideItems = $derived(
@@ -5454,6 +5490,7 @@
       savedAcquisitionSourceFilter = "";
       savedRecommendedByFilter = "";
       savedAgeBucket = "";
+      savedTimeBudget = "";
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -13442,7 +13479,8 @@
             savedShelfLocationFilter.trim() ||
             savedAcquisitionSourceFilter.trim() ||
             savedRecommendedByFilter.trim() ||
-            savedAgeBucket !== "")) ||
+            savedAgeBucket !== "" ||
+            savedTimeBudget !== "")) ||
         (view === "decisions" &&
           decisionFilter === "dnf" &&
           dnfRevisitLaterOnly) ||
@@ -14544,6 +14582,8 @@
                   <option value="author">Author A–Z</option>
                   <option value="shortest">Shortest first</option>
                   <option value="longest">Longest first</option>
+                  <option value="quickest_finish">Quickest finish</option>
+                  <option value="longest_finish">Longest finish</option>
                 </LabeledSelect>
                 <div class="flex w-full flex-wrap items-center gap-2 pt-1">
                   <div
@@ -14709,6 +14749,22 @@
             >Clear age filter</button>
           </div>
         {/if}
+        {#if view === "saved" && savedTimeBudget}
+          <div
+            data-shortlist-active-time-budget-bar
+            class="mb-4 flex flex-wrap items-center gap-3 px-1 text-sm text-surface-700-300 sm:px-0"
+          >
+            <p>
+              Showing {shortlistBooks.length} {shortlistBooks.length === 1 ? "book" : "books"} estimated <span class="font-semibold text-surface-950-50">{formatTimeBudgetBucketLabel(savedTimeBudget)}</span>
+            </p>
+            <button
+              type="button"
+              data-clear-shortlist-time-budget
+              class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-600-400 hover:underline"
+              onclick={() => (savedTimeBudget = "")}
+            >Clear time filter</button>
+          </div>
+        {/if}
         {#if view === "saved" && savedBooks.length > 0}
           <ShortlistInsightsCard
             summary={shortlistInsights}
@@ -14719,6 +14775,8 @@
             {savedMoods}
             {savedPace}
             {savedAgeBucket}
+            {savedTimeBudget}
+            speedPreferences={readingSpeedPreferences}
             hasActiveFilters={viewHasFilter}
             onToggleOwnedOnly={() => setSavedOwnedOnly(!savedOwnedOnly)}
             onToggleFormat={toggleSavedBookFormat}
@@ -14727,6 +14785,8 @@
             onTogglePace={toggleSavedPace}
             onToggleMood={toggleSavedMood}
             onToggleAgeBucket={toggleSavedAgeBucket}
+            onToggleTimeBudget={toggleSavedTimeBudget}
+            onChangeSpeedPreferences={updateReadingSpeedPreferences}
             onClearFilters={() => clearFiltersForView("saved")}
           />
         {/if}
@@ -17453,12 +17513,14 @@
       books={comparedBooks}
       shortlistPositionsById={globalShortlistPositionById}
       today={todayIsoDate}
+      speedPreferences={readingSpeedPreferences}
       pendingPosition={pendingShortlistPosition}
       actionError={compareModalError}
       statusAnnouncement={shortlistPositionAnnouncement}
       statusAnnouncementKey={`shortlist-position-${shortlistPositionAnnouncementSeq}`}
       opener={compareModalOpener}
       fallback={resolveShortlistCompareFallback}
+      onChangeSpeedPreferences={updateReadingSpeedPreferences}
       onMoveToTop={handleCompareMoveToTop}
       onMarkRead={handleCompareMarkRead}
       onRemoveBook={removeBookFromCompare}

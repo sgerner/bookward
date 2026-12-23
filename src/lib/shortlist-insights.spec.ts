@@ -209,4 +209,46 @@ describe("computeShortlistInsights", () => {
     expect(summary.topGenres).toHaveLength(2);
     expect(summary.topMoods).toHaveLength(2);
   });
+
+  it("computes playback-adjusted audio totals and personal time-budget buckets", () => {
+    const books: ShortlistInsightsSourceBook[] = [
+      // 240p print: 6h at 40 pph (4_to_8h), 3h at 80 pph (under_4h)
+      { book_format: "print", page_count: 240 },
+      // 600m audiobook: 10h at 1.0x (8_to_15h), 6h 40m at 1.5x (4_to_8h)
+      { book_format: "audiobook", audio_minutes: 600 },
+      // 900p print: 22.5h at 40 pph (over_15h), 11.25h at 80 pph (8_to_15h)
+      { book_format: "print", page_count: 900 },
+      // Unknown length
+      { book_format: null, page_count: null, audio_minutes: null },
+    ];
+
+    const defaultSummary = computeShortlistInsights(books, { nowMs: NOW_MS });
+    expect(defaultSummary.totalAudioMinutes).toBe(600);
+    expect(defaultSummary.adjustedAudioMinutes).toBe(600);
+    expect(defaultSummary.timeBudgetBuckets.map((b) => [b.key, b.count])).toEqual([
+      ["under_4h", 0],
+      ["4_to_8h", 1],
+      ["8_to_15h", 1],
+      ["over_15h", 1],
+      ["unknown", 1],
+    ]);
+
+    const fastSummary = computeShortlistInsights(books, {
+      nowMs: NOW_MS,
+      speedPreferences: { pagesPerHour: 80, audioPlaybackSpeed: 1.5 },
+    });
+    expect(fastSummary.totalAudioMinutes).toBe(600);
+    expect(fastSummary.adjustedAudioMinutes).toBe(400);
+    expect(fastSummary.speedPreferences).toEqual({
+      pagesPerHour: 80,
+      audioPlaybackSpeed: 1.5,
+    });
+    expect(fastSummary.timeBudgetBuckets.map((b) => [b.key, b.count])).toEqual([
+      ["under_4h", 1],
+      ["4_to_8h", 1],
+      ["8_to_15h", 1],
+      ["over_15h", 0],
+      ["unknown", 1],
+    ]);
+  });
 });

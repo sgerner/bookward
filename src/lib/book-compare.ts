@@ -15,6 +15,13 @@ import {
   type BookMood,
   type BookPace,
 } from "./mood-pace.js";
+import {
+  estimateBookFinishTime,
+  formatEstimatedDuration,
+  formatPlaybackSpeed,
+  normalizeReadingSpeedPreferences,
+  type ReadingSpeedPreferences,
+} from "./reading-time.js";
 
 export const MIN_COMPARE_BOOKS = 2;
 export const MAX_COMPARE_BOOKS = 4;
@@ -60,6 +67,9 @@ export type BookComparisonEntry = {
   explanationFallback: string | null;
   pageCountLabel: string | null;
   audioDurationLabel: string | null;
+  estimatedReadTimeLabel: string | null;
+  estimatedListenTimeLabel: string | null;
+  estimatedFinishMinutes: number | null;
   formatLabel: string | null;
   lengthFallback: string | null;
   moodLabels: string[];
@@ -154,12 +164,18 @@ export function formatMatchExplanation(
 
 export function formatLengthAndFormat(
   book: Pick<ComparableBook, "page_count" | "audio_minutes" | "book_format">,
+  speedPreferences?: Partial<ReadingSpeedPreferences> | null,
 ): {
   pageCountLabel: string | null;
   audioDurationLabel: string | null;
+  estimatedReadTimeLabel: string | null;
+  estimatedListenTimeLabel: string | null;
+  estimatedFinishMinutes: number | null;
   formatLabel: string | null;
   fallback: string | null;
 } {
+  const normalizedSpeed = normalizeReadingSpeedPreferences(speedPreferences);
+  const estimate = estimateBookFinishTime(book, normalizedSpeed);
   const pageCount =
     typeof book.page_count === "number" &&
     Number.isFinite(book.page_count) &&
@@ -172,6 +188,18 @@ export function formatLengthAndFormat(
       : null;
   const audioFormatted = formatAudioDuration(book.audio_minutes);
   const audioDurationLabel = audioFormatted ? `${audioFormatted} audio` : null;
+  const estimatedReadFormatted = formatEstimatedDuration(
+    estimate.readingMinutes,
+  );
+  const estimatedReadTimeLabel = estimatedReadFormatted
+    ? `~${estimatedReadFormatted} read`
+    : null;
+  const estimatedListenFormatted = formatEstimatedDuration(
+    estimate.listeningMinutes,
+  );
+  const estimatedListenTimeLabel = estimatedListenFormatted
+    ? `~${estimatedListenFormatted} at ${formatPlaybackSpeed(normalizedSpeed.audioPlaybackSpeed)}`
+    : null;
   const formatFormatted = formatBookFormatLabel(book.book_format);
   const formatLabel = formatFormatted || null;
   const fallback =
@@ -181,6 +209,9 @@ export function formatLengthAndFormat(
   return {
     pageCountLabel,
     audioDurationLabel,
+    estimatedReadTimeLabel,
+    estimatedListenTimeLabel,
+    estimatedFinishMinutes: estimate.effectiveMinutes,
     formatLabel,
     fallback,
   };
@@ -340,11 +371,12 @@ export function formatBookComparison(
   options: {
     shortlistPosition?: number | null;
     today?: string;
+    speedPreferences?: Partial<ReadingSpeedPreferences> | null;
   } = {},
 ): BookComparisonEntry {
   const score = formatFitScore(book.score);
   const explanation = formatMatchExplanation(book.explanation, book.reason);
-  const length = formatLengthAndFormat(book);
+  const length = formatLengthAndFormat(book, options.speedPreferences);
   const moodPace = formatMoodsAndPace(book);
   const genres = formatGenres(book.genres);
   const warnings = formatContentWarnings(book);
@@ -378,6 +410,9 @@ export function formatBookComparison(
     explanationFallback: explanation.fallback,
     pageCountLabel: length.pageCountLabel,
     audioDurationLabel: length.audioDurationLabel,
+    estimatedReadTimeLabel: length.estimatedReadTimeLabel,
+    estimatedListenTimeLabel: length.estimatedListenTimeLabel,
+    estimatedFinishMinutes: length.estimatedFinishMinutes,
     formatLabel: length.formatLabel,
     lengthFallback: length.fallback,
     moodLabels: moodPace.moodLabels,

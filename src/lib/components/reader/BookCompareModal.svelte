@@ -13,6 +13,16 @@
     formatBookComparison,
     type ComparableBook,
   } from "#lib/book-compare.js";
+  import {
+    AUDIO_PLAYBACK_SPEED_PRESETS,
+    DEFAULT_READING_SPEED_PREFERENCES,
+    MAX_PAGES_PER_HOUR,
+    MIN_PAGES_PER_HOUR,
+    formatPlaybackSpeed,
+    normalizePagesPerHour,
+    normalizeReadingSpeedPreferences,
+    type ReadingSpeedPreferences,
+  } from "#lib/reading-time.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import ModalDialog from "#lib/components/ModalDialog.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
@@ -22,12 +32,14 @@
     books = [],
     shortlistPositionsById = undefined,
     today = undefined,
+    speedPreferences = DEFAULT_READING_SPEED_PREFERENCES,
     pendingPosition = false,
     actionError = "",
     statusAnnouncement = "",
     statusAnnouncementKey = undefined,
     opener = undefined,
     fallback = undefined,
+    onChangeSpeedPreferences = undefined,
     onMoveToTop = undefined,
     onMarkRead = undefined,
     onRemoveBook = undefined,
@@ -37,17 +49,75 @@
     books: readonly ComparableBook[];
     shortlistPositionsById?: ReadonlyMap<number, number>;
     today?: string;
+    speedPreferences?: ReadingSpeedPreferences;
     pendingPosition?: boolean;
     actionError?: string | null;
     statusAnnouncement?: string | null;
     statusAnnouncementKey?: string;
     opener?: Element | null;
     fallback?: FocusTarget | readonly FocusTarget[];
+    onChangeSpeedPreferences?: (next: ReadingSpeedPreferences) => void;
     onMoveToTop?: (book: ComparableBook) => void | Promise<void>;
     onMarkRead?: (book: ComparableBook) => void;
     onRemoveBook?: (bookId: number) => void;
     onClose: () => void;
   } = $props();
+
+  const controlIdPrefix = $props.id();
+  const pagesInputId = $derived(`${controlIdPrefix}-compare-pages-per-hour`);
+  const audioSelectId = $derived(`${controlIdPrefix}-compare-audio-speed`);
+
+  let localSpeedOverride = $state<ReadingSpeedPreferences | null>(null);
+
+  const effectiveSpeed = $derived(
+    onChangeSpeedPreferences
+      ? normalizeReadingSpeedPreferences(speedPreferences)
+      : (localSpeedOverride ?? normalizeReadingSpeedPreferences(speedPreferences)),
+  );
+
+  const audioSpeedOptions = $derived.by(() => {
+    const speeds = new Set<number>(AUDIO_PLAYBACK_SPEED_PRESETS);
+    speeds.add(effectiveSpeed.audioPlaybackSpeed);
+    return [...speeds].sort((a, b) => a - b);
+  });
+
+  function commitSpeed(patch: Partial<ReadingSpeedPreferences>) {
+    const next = normalizeReadingSpeedPreferences({
+      ...effectiveSpeed,
+      ...patch,
+    });
+    if (onChangeSpeedPreferences) {
+      onChangeSpeedPreferences(next);
+    } else {
+      localSpeedOverride = next;
+    }
+  }
+
+  function handlePagesInput(event: Event) {
+    const target = event.currentTarget as HTMLInputElement;
+    const raw = target.value.trim();
+    if (!raw) return;
+    const parsed = Number(raw);
+    if (
+      Number.isFinite(parsed) &&
+      parsed >= MIN_PAGES_PER_HOUR &&
+      parsed <= MAX_PAGES_PER_HOUR
+    ) {
+      commitSpeed({ pagesPerHour: parsed });
+    }
+  }
+
+  function handlePagesCommit(event: Event) {
+    const target = event.currentTarget as HTMLInputElement;
+    const next = normalizePagesPerHour(target.value);
+    commitSpeed({ pagesPerHour: next });
+    target.value = String(next);
+  }
+
+  function handleAudioSpeedChange(event: Event) {
+    const target = event.currentTarget as HTMLSelectElement;
+    commitSpeed({ audioPlaybackSpeed: Number(target.value) });
+  }
 
   const entries = $derived(
     books.map((book) => ({
@@ -55,6 +125,7 @@
       formatted: formatBookComparison(book, {
         shortlistPosition: shortlistPositionsById?.get(book.id) ?? null,
         today,
+        speedPreferences: effectiveSpeed,
       }),
     })),
   );
@@ -165,6 +236,47 @@
         <InlineAlert message={actionError} size="sm" />
       </div>
     {/if}
+
+    <div
+      data-compare-speed-controls
+      role="group"
+      aria-label="Estimated finish-time speed controls"
+      class="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-surface-300-700/50 preset-tonal-surface px-3 py-2 text-xs"
+    >
+      <span class="font-semibold text-surface-900-100">Estimate pace</span>
+      <div class="flex items-center gap-1.5">
+        <label for={pagesInputId} class="text-surface-700-300">Reading</label>
+        <input
+          id={pagesInputId}
+          data-compare-pages-per-hour
+          type="number"
+          inputmode="numeric"
+          min={MIN_PAGES_PER_HOUR}
+          max={MAX_PAGES_PER_HOUR}
+          step="5"
+          value={effectiveSpeed.pagesPerHour}
+          oninput={handlePagesInput}
+          onchange={handlePagesCommit}
+          onblur={handlePagesCommit}
+          class="input min-h-9 w-20 px-2 py-1 text-xs tabular-nums preset-filled-surface-50-950"
+        />
+        <span class="text-surface-600-400">p/hr</span>
+      </div>
+      <div class="flex items-center gap-1.5">
+        <label for={audioSelectId} class="text-surface-700-300">Audio</label>
+        <select
+          id={audioSelectId}
+          data-compare-audio-speed
+          value={String(effectiveSpeed.audioPlaybackSpeed)}
+          onchange={handleAudioSpeedChange}
+          class="select min-h-9 w-24 px-2 py-1 text-xs tabular-nums preset-filled-surface-50-950"
+        >
+          {#each audioSpeedOptions as speed (speed)}
+            <option value={String(speed)}>{formatPlaybackSpeed(speed)}</option>
+          {/each}
+        </select>
+      </div>
+    </div>
 
     <div
       data-book-compare-scroll
@@ -292,9 +404,25 @@
                           {formatted.pageCountLabel}
                         </span>
                       {/if}
+                      {#if formatted.estimatedReadTimeLabel}
+                        <span
+                          data-compare-est-read={formatted.id}
+                          class="badge badge-sm preset-tonal-primary tabular-nums"
+                        >
+                          {formatted.estimatedReadTimeLabel}
+                        </span>
+                      {/if}
                       {#if formatted.audioDurationLabel}
                         <span class="badge badge-sm preset-tonal-surface tabular-nums">
                           {formatted.audioDurationLabel}
+                        </span>
+                      {/if}
+                      {#if formatted.estimatedListenTimeLabel}
+                        <span
+                          data-compare-est-listen={formatted.id}
+                          class="badge badge-sm preset-tonal-primary tabular-nums"
+                        >
+                          {formatted.estimatedListenTimeLabel}
                         </span>
                       {/if}
                       {#if formatted.formatLabel}

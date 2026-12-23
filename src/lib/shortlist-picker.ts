@@ -1,3 +1,9 @@
+import type { BookFormat } from "./book-format.js";
+import {
+  estimateBookFinishTime,
+  type ReadingSpeedPreferences,
+} from "./reading-time.js";
+
 export type DiscoverSort = "score" | "release_asc";
 
 export const VALID_DISCOVER_SORTS: readonly DiscoverSort[] = [
@@ -25,6 +31,8 @@ export type ShortlistSort =
   | "published_oldest"
   | "shortest"
   | "longest"
+  | "quickest_finish"
+  | "longest_finish"
   | "title"
   | "author";
 
@@ -38,6 +46,8 @@ export const VALID_SHORTLIST_SORTS: readonly ShortlistSort[] = [
   "published_oldest",
   "shortest",
   "longest",
+  "quickest_finish",
+  "longest_finish",
   "title",
   "author",
 ] as const;
@@ -60,7 +70,13 @@ export type ShortlistSortableBook = {
   published_on?: string | null;
   published_kind?: string | null;
   page_count?: number | null;
+  audio_minutes?: number | null;
+  book_format?: BookFormat | string | null;
   shortlist_position?: number | null;
+};
+
+export type SortShortlistBooksOptions = {
+  speedPreferences?: Partial<ReadingSpeedPreferences> | null;
 };
 
 export function normalizeShortlistPosition(value: unknown): number | null {
@@ -281,6 +297,7 @@ export function groupBooksByReleaseMonth<
 export function sortShortlistBooks<T extends ShortlistSortableBook>(
   books: readonly T[],
   sort: ShortlistSort,
+  options: SortShortlistBooksOptions = {},
 ): T[] {
   return [...books].sort((left, right) => {
     if (sort === "release_asc") {
@@ -337,6 +354,28 @@ export function sortShortlistBooks<T extends ShortlistSortableBook>(
       }
       if (leftPages !== null && rightPages === null) return -1;
       if (leftPages === null && rightPages !== null) return 1;
+      return right.score - left.score || left.title.localeCompare(right.title);
+    }
+    if (sort === "quickest_finish" || sort === "longest_finish") {
+      const leftMinutes = estimateBookFinishTime(
+        left,
+        options.speedPreferences,
+      ).effectiveMinutes;
+      const rightMinutes = estimateBookFinishTime(
+        right,
+        options.speedPreferences,
+      ).effectiveMinutes;
+      if (
+        leftMinutes !== null &&
+        rightMinutes !== null &&
+        leftMinutes !== rightMinutes
+      ) {
+        return sort === "quickest_finish"
+          ? leftMinutes - rightMinutes
+          : rightMinutes - leftMinutes;
+      }
+      if (leftMinutes !== null && rightMinutes === null) return -1;
+      if (leftMinutes === null && rightMinutes !== null) return 1;
       return right.score - left.score || left.title.localeCompare(right.title);
     }
     return right.score - left.score || left.title.localeCompare(right.title);
