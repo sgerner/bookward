@@ -35,20 +35,26 @@ const PAGE_BOOK_KEYS = [
   "active_loan",
   "audio_minutes",
   "author",
+  "awards",
   "book_format",
   "content_warnings",
+  "copy_condition",
+  "country",
   "cover_url",
   "explanation",
   "first_publication_year",
   "genres",
   "id",
+  "inventory_status",
   "is_standalone",
   "known_author",
+  "last_verified_at",
   "matched_content_warnings",
   "metadata_confidence",
   "moods",
   "narrator",
   "note",
+  "original_language",
   "owned",
   "pace",
   "page_count",
@@ -173,14 +179,20 @@ describe("recommendations endpoint", () => {
           audio_minutes: null,
           narrator: null,
           translator: null,
+          original_language: null,
+          country: null,
           shelf_location: null,
           acquisition_source: null,
           acquired_at: null,
           purchase_price: null,
+          copy_condition: null,
+          inventory_status: null,
+          last_verified_at: null,
           recommended_by: null,
           moods: [],
           pace: null,
           active_loan: null,
+          awards: [],
         },
       ],
       has_more: false,
@@ -260,15 +272,45 @@ describe("recommendations endpoint", () => {
       audio_minutes: null,
       narrator: null,
       translator: null,
+      original_language: null,
+      country: null,
       shelf_location: null,
       acquisition_source: null,
       acquired_at: null,
       purchase_price: null,
+      copy_condition: null,
+      inventory_status: null,
+      last_verified_at: null,
           recommended_by: null,
           moods: [],
           pace: null,
       active_loan: null,
+      awards: [],
     });
+  });
+
+  it("forwards award and honor_level filters and rejects invalid honor_level", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
+
+    const okRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&award=Hugo&honor_level=winner",
+      ),
+    } as never);
+    expect(okRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0&award=Hugo&honor_level=winner",
+    );
+
+    const badRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&honor_level=gold",
+      ),
+    } as never);
+    expect(badRes.status).toBe(400);
   });
 
   it("rejects oversized browser pages before contacting the engine", async () => {

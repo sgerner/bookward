@@ -2,11 +2,20 @@ import { normalizeAudioMinutes } from "#lib/audio-duration.js";
 import { normalizeBookFormat, type BookFormat } from "#lib/book-format.js";
 import { normalizeContributorCredit } from "#lib/reading-history-metadata.js";
 import {
+  normalizeCountry,
+  normalizeOriginalLanguage,
+} from "#lib/world-coverage.js";
+import {
   normalizeAcquiredAt,
   normalizeAcquisitionSource,
+  normalizeCopyCondition,
+  normalizeInventoryStatus,
+  normalizeLastVerifiedAt,
   normalizePurchasePrice,
   normalizeRecommendedBy,
   normalizeShelfLocation,
+  type CopyCondition,
+  type InventoryStatus,
 } from "#lib/shelf-acquisition.js";
 import {
   normalizeDnfAffectsTaste,
@@ -14,6 +23,7 @@ import {
   type DnfReason,
 } from "#lib/dnf-reasons.js";
 import { normalizeBookLoan, type BookLoan } from "#lib/book-loans.js";
+import { normalizeBookAwards, type BookAward } from "#lib/book-awards.js";
 import {
   normalizeMoods,
   normalizePace,
@@ -63,15 +73,21 @@ export type Recommendation = {
   book_format?: BookFormat | null;
   narrator?: string | null;
   translator?: string | null;
+  original_language?: string | null;
+  country?: string | null;
   audio_minutes?: number | null;
   shelf_location?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  copy_condition?: CopyCondition | null;
+  inventory_status?: InventoryStatus | null;
+  last_verified_at?: string | null;
   recommended_by?: string | null;
   moods?: BookMood[];
   pace?: BookPace | null;
   active_loan?: BookLoan | null;
+  awards?: BookAward[];
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
   affects_taste?: boolean | null;
@@ -117,15 +133,21 @@ export type PageBook = {
   book_format: BookFormat | null;
   narrator: string | null;
   translator: string | null;
+  original_language: string | null;
+  country: string | null;
   audio_minutes: number | null;
   shelf_location: string | null;
   acquisition_source: string | null;
   acquired_at: string | null;
   purchase_price: string | null;
+  copy_condition: CopyCondition | null;
+  inventory_status: InventoryStatus | null;
+  last_verified_at: string | null;
   recommended_by: string | null;
   moods: BookMood[];
   pace: BookPace | null;
   active_loan: BookLoan | null;
+  awards: BookAward[];
   saved_at?: string | null;
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
@@ -574,15 +596,21 @@ export function toPageBook(book: Recommendation): PageBook {
     book_format: normalizeBookFormat(book.book_format),
     narrator: normalizeContributorCredit(book.narrator),
     translator: normalizeContributorCredit(book.translator),
+    original_language: normalizeOriginalLanguage(book.original_language),
+    country: normalizeCountry(book.country),
     audio_minutes: normalizeAudioMinutes(book.audio_minutes),
     shelf_location: normalizeShelfLocation(book.shelf_location),
     acquisition_source: normalizeAcquisitionSource(book.acquisition_source),
     acquired_at: normalizeAcquiredAt(book.acquired_at),
     purchase_price: normalizePurchasePrice(book.purchase_price),
+    copy_condition: normalizeCopyCondition(book.copy_condition),
+    inventory_status: normalizeInventoryStatus(book.inventory_status),
+    last_verified_at: normalizeLastVerifiedAt(book.last_verified_at),
     recommended_by: normalizeRecommendedBy(book.recommended_by),
     moods: normalizeMoods(book.moods),
     pace: normalizePace(book.pace),
     active_loan: normalizeBookLoan(book.active_loan),
+    awards: normalizeBookAwards(book.awards),
     ...(book.shortlist_position !== undefined
       ? { shortlist_position: normalizeShortlistPosition(book.shortlist_position) }
       : {}),

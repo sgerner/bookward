@@ -15,6 +15,12 @@ import {
   validateNewFilterPreset,
   type SavedFilterPreset,
 } from "#lib/filter-presets.js";
+import { MAX_COUNTRY_LENGTH, MAX_ORIGINAL_LANGUAGE_LENGTH } from "#lib/world-coverage.js";
+import {
+  MAX_AWARD_NAME_LENGTH,
+  normalizeHonorLevelFilter,
+  type HonorLevelFilter,
+} from "#lib/book-awards.js";
 import {
   normalizeReadingGoals,
   validateReadingGoalInput,
@@ -660,6 +666,24 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedDiscoverReleaseStatus: ReleaseStatus = isDiscoverFilterEligible
     ? readReleaseStatus(url.searchParams.get("release_status"))
     : "all";
+  const requestedDiscoverAward = isDiscoverFilterEligible
+    ? (url.searchParams.get("award")?.trim() ?? "").slice(0, MAX_AWARD_NAME_LENGTH)
+    : "";
+  const requestedDiscoverHonorLevel: HonorLevelFilter = isDiscoverFilterEligible
+    ? normalizeHonorLevelFilter(url.searchParams.get("honor_level"))
+    : "";
+  const requestedDiscoverTranslatedOnly =
+    isDiscoverFilterEligible &&
+    url.searchParams.get("translated_only") === "true";
+  const requestedDiscoverOriginalLanguage = isDiscoverFilterEligible
+    ? (url.searchParams.get("original_language")?.trim() ?? "").slice(
+        0,
+        MAX_ORIGINAL_LANGUAGE_LENGTH,
+      )
+    : "";
+  const requestedDiscoverCountry = isDiscoverFilterEligible
+    ? (url.searchParams.get("country")?.trim() ?? "").slice(0, MAX_COUNTRY_LENGTH)
+    : "";
   const requestedDiscoverSort: DiscoverSort = isDiscoverFilterEligible
     ? readDiscoverSort(url.searchParams.get("sort"))
     : "score";
@@ -675,6 +699,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     requestedDiscoverSeriesMode !== "all" ||
     requestedDiscoverAuthorFamiliarity !== "all" ||
     requestedDiscoverReleaseStatus !== "all" ||
+    requestedDiscoverAward !== "" ||
+    requestedDiscoverHonorLevel !== "" ||
+    requestedDiscoverTranslatedOnly ||
+    requestedDiscoverOriginalLanguage !== "" ||
+    requestedDiscoverCountry !== "" ||
     requestedDiscoverSort !== "score";
   const discoverFilteredSliceRequest = hasRequestedDiscoverUrlFilter
     ? (() => {
@@ -736,6 +765,21 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         }
         if (requestedDiscoverReleaseStatus !== "all") {
           params.set("release_status", requestedDiscoverReleaseStatus);
+        }
+        if (requestedDiscoverAward) {
+          params.set("award", requestedDiscoverAward);
+        }
+        if (requestedDiscoverHonorLevel) {
+          params.set("honor_level", requestedDiscoverHonorLevel);
+        }
+        if (requestedDiscoverTranslatedOnly) {
+          params.set("translated_only", "true");
+        }
+        if (requestedDiscoverOriginalLanguage) {
+          params.set("original_language", requestedDiscoverOriginalLanguage);
+        }
+        if (requestedDiscoverCountry) {
+          params.set("country", requestedDiscoverCountry);
         }
         if (requestedDiscoverSort !== "score") {
           params.set("sort", requestedDiscoverSort);
@@ -989,6 +1033,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     series_mode: SeriesMode;
     author_familiarity: AuthorFamiliarity;
     release_status: ReleaseStatus;
+    award: string;
+    honor_level: HonorLevelFilter;
+    translated_only: boolean;
+    original_language: string;
+    country: string;
     sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
@@ -1022,6 +1071,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             series_mode: requestedDiscoverSeriesMode,
             author_familiarity: requestedDiscoverAuthorFamiliarity,
             release_status: requestedDiscoverReleaseStatus,
+            award: requestedDiscoverAward,
+            honor_level: requestedDiscoverHonorLevel,
+            translated_only: requestedDiscoverTranslatedOnly,
+            original_language: requestedDiscoverOriginalLanguage,
+            country: requestedDiscoverCountry,
             sort: requestedDiscoverSort,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
@@ -1054,6 +1108,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             series_mode: requestedDiscoverSeriesMode,
             author_familiarity: requestedDiscoverAuthorFamiliarity,
             release_status: requestedDiscoverReleaseStatus,
+            award: requestedDiscoverAward,
+            honor_level: requestedDiscoverHonorLevel,
+            translated_only: requestedDiscoverTranslatedOnly,
+            original_language: requestedDiscoverOriginalLanguage,
+            country: requestedDiscoverCountry,
             sort: requestedDiscoverSort,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
@@ -1089,6 +1148,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     series_mode: SeriesMode;
     author_familiarity: AuthorFamiliarity;
     release_status: ReleaseStatus;
+    award: string;
+    honor_level: HonorLevelFilter;
+    translated_only: boolean;
+    original_language: string;
+    country: string;
     sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
@@ -1114,6 +1178,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       series_mode: requestedDiscoverSeriesMode,
       author_familiarity: requestedDiscoverAuthorFamiliarity,
       release_status: requestedDiscoverReleaseStatus,
+      award: requestedDiscoverAward,
+      honor_level: requestedDiscoverHonorLevel,
+      translated_only: requestedDiscoverTranslatedOnly,
+      original_language: requestedDiscoverOriginalLanguage,
+      country: requestedDiscoverCountry,
       sort: requestedDiscoverSort,
       items: mappedSimilarSlice.items,
       has_more: mappedSimilarSlice.has_more,
@@ -1132,6 +1201,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     series_mode: SeriesMode;
     author_familiarity: AuthorFamiliarity;
     release_status: ReleaseStatus;
+    award: string;
+    honor_level: HonorLevelFilter;
+    translated_only: boolean;
+    original_language: string;
+    country: string;
     sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
@@ -1164,6 +1238,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       series_mode: requestedDiscoverSeriesMode,
       author_familiarity: requestedDiscoverAuthorFamiliarity,
       release_status: requestedDiscoverReleaseStatus,
+      award: requestedDiscoverAward,
+      honor_level: requestedDiscoverHonorLevel,
+      translated_only: requestedDiscoverTranslatedOnly,
+      original_language: requestedDiscoverOriginalLanguage,
+      country: requestedDiscoverCountry,
       sort: requestedDiscoverSort,
       items: mappedFilteredSlice.items,
       has_more: mappedFilteredSlice.has_more,
@@ -1180,6 +1259,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     series_mode?: SeriesMode;
     author_familiarity?: AuthorFamiliarity;
     release_status?: ReleaseStatus;
+    award?: string;
+    honor_level?: HonorLevelFilter;
+    translated_only?: boolean;
+    original_language?: string;
+    country?: string;
     sort?: DiscoverSort;
     items: typeof books;
     has_more: boolean;

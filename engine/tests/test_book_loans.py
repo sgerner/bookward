@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+import zipfile
 import sqlite3
 from pathlib import Path
 
@@ -14,10 +15,12 @@ from afterword_engine import database as db_module, profiles
 from afterword_engine.config import settings
 from afterword_engine.book_loans import fetch_active_loans_by_candidate_ids
 from afterword_engine.database import (
+    BOOK_HOLDS_MIGRATION_VERSION,
     BOOK_LOANS_MIGRATION_VERSION,
     BOOK_QUOTES_MIGRATION_VERSION,
     MIGRATIONS,
     OWNED_FORMAT_MIGRATION_VERSION,
+    RESCORE_PREDICTIONS_MIGRATION_VERSION,
     connect,
     fetch_book_quotes_map,
     initialize,
@@ -202,6 +205,10 @@ def test_migration_from_preceding_schema_creates_book_loans_and_preserves_owned_
             "due_at",
             "returned_at",
             "note",
+            "hold_status",
+            "queue_position",
+            "estimated_wait_days",
+            "pickup_expires_at",
             "created_at",
             "updated_at",
         }
@@ -823,3 +830,367 @@ def test_reset_profile_history_cleans_read_only_and_orphaned_loans_while_preserv
     summary_no_table = reset_profile_history()
     assert summary_no_table["reset"] is True
 
+
+def test_migration_v73_to_v75_preserves_existing_loans_and_enforces_hold_constraints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert BOOK_HOLDS_MIGRATION_VERSION == 75
+    assert BOOK_HOLDS_MIGRATION_VERSION == RESCORE_PREDICTIONS_MIGRATION_VERSION + 2
+
+    db_path = tmp_path / "upgrade-v73-to-v75.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    full_migrations = list(MIGRATIONS)
+    v73_migrations = [
+        entry for entry in full_migrations if entry[0] <= RESCORE_PREDICTIONS_MIGRATION_VERSION
+    ]
+    assert v73_migrations[-1][0] == RESCORE_PREDICTIONS_MIGRATION_VERSION
+    monkeypatch.setattr(db_module, "MIGRATIONS", v73_migrations)
+    initialize(seed_demo=False)
+
+    with transaction() as before_con:
+        cand_id = int(
+            before_con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key) "
+                "VALUES ('Hyperion', 'Dan Simmons', 'saved', 'hyperion::dan simmons')"
+            ).lastrowid
+        )
+        read_id = int(
+            before_con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, source) "
+                "VALUES ('Piranesi', 'Susanna Clarke', 5.0, '2026-01-10', 'manual')"
+            ).lastrowid
+        )
+        before_con.execute(
+            "INSERT INTO book_loans (candidate_id, direction, counterparty, loaned_at, due_at, note) "
+            "VALUES (?, 'borrowed', 'Central Library', '2026-12-01', '2026-12-15', 'Libby copy')",
+            (cand_id,),
+        )
+        before_con.execute(
+            "INSERT INTO book_loans (read_id, direction, counterparty, loaned_at, note) "
+            "VALUES (?, 'lent', 'Maya', '2026-12-02', 'Hardcover')",
+            (read_id,),
+        )
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    initialize(seed_demo=False)
+    # Re-run initialize to confirm idempotency
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+
+        rows = {
+            row["counterparty"]: dict(row)
+            for row in con.execute("SELECT * FROM book_loans").fetchall()
+        }
+        assert set(rows) == {"Central Library", "Maya"}
+        assert rows["Central Library"]["direction"] == "borrowed"
+        assert rows["Central Library"]["due_at"] == "2026-12-15"
+        assert rows["Central Library"]["hold_status"] is None
+        assert rows["Maya"]["direction"] == "lent"
+        assert rows["Maya"]["note"] == "Hardcover"
+
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO book_loans (direction, counterparty, loaned_at) "
+                "VALUES ('invalid_dir', 'Test', '2026-12-10')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO book_loans (direction, counterparty, loaned_at, hold_status) "
+                "VALUES ('hold', 'Libby', '2026-12-10', 'bogus_status')"
+            )
+
+
+def test_library_hold_lifecycle_checkout_cancel_and_filters(database: str) -> None:
+    hold_cand_id = _insert_candidate(title="The Left Hand of Darkness", author="Ursula K. Le Guin")
+    borrowed_cand_id = _insert_candidate(title="Ancillary Justice", author="Ann Leckie")
+    plain_cand_id = _insert_candidate(title="A Memory Called Empire", author="Arkady Martine")
+    read_id = _insert_read(title="The Goblin Emperor", author="Katherine Addison")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        # Validation errors on bad hold fields
+        for bad_payload in (
+            {"direction": "hold", "counterparty": "Libby", "hold_status": "expired"},
+            {"direction": "hold", "counterparty": "Libby", "queue_position": 0},
+            {"direction": "hold", "counterparty": "Libby", "queue_position": -2},
+            {"direction": "hold", "counterparty": "Libby", "estimated_wait_days": -1},
+            {"direction": "hold", "counterparty": "Libby", "pickup_expires_at": "2026-02-30"},
+        ):
+            bad_res = client.put(
+                f"/api/recommendations/{hold_cand_id}/loan",
+                json=bad_payload,
+                headers=headers,
+            )
+            assert bad_res.status_code in (400, 422)
+
+        # Save a library hold on shortlist candidate
+        hold_res = client.put(
+            f"/api/recommendations/{hold_cand_id}/loan",
+            json={
+                "direction": "hold",
+                "counterparty": "Seattle Public Library",
+                "loaned_at": "2026-12-18",
+                "hold_status": "waiting",
+                "queue_position": 4,
+                "estimated_wait_days": 14,
+                "pickup_expires_at": None,
+                "note": "Libby audiobook",
+            },
+            headers=headers,
+        )
+        assert hold_res.status_code == 200
+        hold_loan = hold_res.json()["active_loan"]
+        assert hold_loan["direction"] == "hold"
+        assert hold_loan["counterparty"] == "Seattle Public Library"
+        assert hold_loan["hold_status"] == "waiting"
+        assert hold_loan["queue_position"] == 4
+        assert hold_loan["estimated_wait_days"] == 14
+        assert hold_loan["pickup_expires_at"] is None
+        assert hold_loan["due_at"] is None
+
+        # Save a borrowed loan on another candidate
+        borrowed_res = client.put(
+            f"/api/recommendations/{borrowed_cand_id}/loan",
+            json={
+                "direction": "borrowed",
+                "counterparty": "King County Library",
+                "loaned_at": "2026-12-15",
+                "due_at": "2026-12-29",
+            },
+            headers=headers,
+        )
+        assert borrowed_res.status_code == 200
+
+        # on_hold_only returns only the hold candidate
+        holds_only = client.get(
+            "/api/recommendations?status=saved&on_hold_only=true",
+            headers=headers,
+        )
+        assert holds_only.status_code == 200
+        assert [item["id"] for item in holds_only.json()] == [hold_cand_id]
+
+        # on_loan_only returns only borrowed/lent candidates (excludes holds)
+        loans_only = client.get(
+            "/api/recommendations?status=saved&on_loan_only=true",
+            headers=headers,
+        )
+        assert loans_only.status_code == 200
+        assert [item["id"] for item in loans_only.json()] == [borrowed_cand_id]
+
+        # Both flags together return both active holds and active loans
+        both = client.get(
+            "/api/recommendations?status=saved&on_loan_only=true&on_hold_only=true",
+            headers=headers,
+        )
+        assert both.status_code == 200
+        assert {item["id"] for item in both.json()} == {hold_cand_id, borrowed_cand_id}
+
+        # Checkout on a candidate without an active hold returns 404
+        missing_checkout = client.post(
+            f"/api/recommendations/{borrowed_cand_id}/loan/checkout",
+            headers=headers,
+        )
+        assert missing_checkout.status_code == 404
+        plain_checkout = client.post(
+            f"/api/recommendations/{plain_cand_id}/loan/checkout",
+            headers=headers,
+        )
+        assert plain_checkout.status_code == 404
+
+        # Update hold to ready with pickup window, then check it out
+        ready_res = client.put(
+            f"/api/recommendations/{hold_cand_id}/loan",
+            json={
+                "direction": "hold",
+                "counterparty": "Seattle Public Library",
+                "loaned_at": "2026-12-18",
+                "hold_status": "ready",
+                "pickup_expires_at": "2026-12-25",
+                "note": "Libby audiobook",
+            },
+            headers=headers,
+        )
+        assert ready_res.status_code == 200
+        assert ready_res.json()["active_loan"]["hold_status"] == "ready"
+        assert ready_res.json()["active_loan"]["pickup_expires_at"] == "2026-12-25"
+
+        checkout_res = client.post(
+            f"/api/recommendations/{hold_cand_id}/loan/checkout",
+            json={"loaned_at": "2026-12-22", "due_at": "2027-01-05"},
+            headers=headers,
+        )
+        assert checkout_res.status_code == 200
+        checked_out = checkout_res.json()["active_loan"]
+        assert checked_out["id"] == hold_loan["id"]
+        assert checked_out["direction"] == "borrowed"
+        assert checked_out["counterparty"] == "Seattle Public Library"
+        assert checked_out["loaned_at"] == "2026-12-22"
+        assert checked_out["due_at"] == "2027-01-05"
+        assert checked_out["note"] == "Libby audiobook"
+        assert checked_out["hold_status"] is None
+        assert checked_out["queue_position"] is None
+        assert checked_out["estimated_wait_days"] is None
+        assert checked_out["pickup_expires_at"] is None
+
+        # Reading history hold: save, suspend, checkout, and cancel via /return
+        read_hold_res = client.put(
+            f"/api/reading-history/{read_id}/loan",
+            json={
+                "direction": "hold",
+                "counterparty": "Libby",
+                "loaned_at": "2026-12-19",
+                "hold_status": "suspended",
+                "queue_position": 2,
+                "estimated_wait_days": 7,
+                "note": "Re-read hold",
+            },
+            headers=headers,
+        )
+        assert read_hold_res.status_code == 200
+        assert read_hold_res.json()["active_loan"]["hold_status"] == "suspended"
+
+        # Cancel hold via /return
+        cancel_res = client.post(
+            f"/api/reading-history/{read_id}/loan/return",
+            headers=headers,
+        )
+        assert cancel_res.status_code == 200
+        assert cancel_res.json()["active_loan"] is None
+        assert cancel_res.json()["returned_loan"]["direction"] == "hold"
+        assert cancel_res.json()["returned_loan"]["returned_at"] is not None
+
+        # Checkout on reading history without active hold returns 404
+        assert (
+            client.post(
+                f"/api/reading-history/{read_id}/loan/checkout",
+                headers=headers,
+            ).status_code
+            == 404
+        )
+
+
+def test_library_hold_survives_promotion_and_exports(database: str) -> None:
+    cand_id = _insert_candidate(title="The City & The City", author="China Mieville")
+    read_id = _insert_read(title="Embassytown", author="China Mieville")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        hold_res = client.put(
+            f"/api/recommendations/{cand_id}/loan",
+            json={
+                "direction": "hold",
+                "counterparty": "Brooklyn Public Library",
+                "loaned_at": "2026-12-18",
+                "hold_status": "ready",
+                "queue_position": 1,
+                "estimated_wait_days": 0,
+                "pickup_expires_at": "2026-12-24",
+                "note": "Branch pickup",
+            },
+            headers=headers,
+        )
+        assert hold_res.status_code == 200
+
+        read_hold_res = client.put(
+            f"/api/reading-history/{read_id}/loan",
+            json={
+                "direction": "hold",
+                "counterparty": "Libby",
+                "loaned_at": "2026-12-19",
+                "hold_status": "waiting",
+                "queue_position": 5,
+                "estimated_wait_days": 21,
+                "note": "Ebook hold",
+            },
+            headers=headers,
+        )
+        assert read_hold_res.status_code == 200
+
+        # JSON and CSV exports include hold metadata
+        export_payload = build_library_export_payload()
+        shortlist_by_title = {item["title"]: item for item in export_payload["shortlist"]}
+        reads_by_title = {item["title"]: item for item in export_payload["reads"]}
+
+        assert shortlist_by_title["The City & The City"]["active_loan"] == {
+            "direction": "hold",
+            "counterparty": "Brooklyn Public Library",
+            "loaned_at": "2026-12-18",
+            "due_at": None,
+            "note": "Branch pickup",
+            "hold_status": "ready",
+            "queue_position": 1,
+            "estimated_wait_days": 0,
+            "pickup_expires_at": "2026-12-24",
+        }
+        assert reads_by_title["Embassytown"]["active_loan"]["hold_status"] == "waiting"
+        assert reads_by_title["Embassytown"]["active_loan"]["queue_position"] == 5
+
+        csv_text = export_library_csv(export_payload)
+        rows = list(csv.reader(io.StringIO(csv_text)))
+        assert tuple(rows[0]) == LIBRARY_CSV_HEADERS
+        for row in rows[1:]:
+            assert len(row) == len(LIBRARY_CSV_HEADERS)
+        by_title = {row["Title"]: row for row in csv.DictReader(io.StringIO(csv_text))}
+        assert by_title["The City & The City"]["Loan Direction"] == "hold"
+        assert by_title["The City & The City"]["Hold Status"] == "ready"
+        assert by_title["The City & The City"]["Hold Queue Position"] == "1"
+        assert by_title["The City & The City"]["Hold Estimated Wait Days"] == "0"
+        assert by_title["The City & The City"]["Hold Pickup Expires At"] == "2026-12-24"
+
+        # Promoting shortlist candidate to read preserves the active hold and its metadata
+        promote_res = client.post(
+            f"/api/recommendations/{cand_id}/read",
+            json={"rating": 5.0},
+            headers=headers,
+        )
+        assert promote_res.status_code == 200
+        history_items = client.get("/api/reading-history", headers=headers).json()
+        promoted = next(item for item in history_items if item["title"] == "The City & The City")
+        assert promoted["active_loan"] is not None
+        assert promoted["active_loan"]["direction"] == "hold"
+        assert promoted["active_loan"]["hold_status"] == "ready"
+        assert promoted["active_loan"]["pickup_expires_at"] == "2026-12-24"
+
+
+
+
+def test_hold_numbers_are_bounded_and_markdown_export_keeps_hold_fields(database: str) -> None:
+    cand_id = _insert_candidate(title="Piranesi", author="Susanna Clarke")
+    url = f"/api/recommendations/{cand_id}/loan"
+    hold = {"direction": "hold", "counterparty": "Libby"}
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        for field in ("queue_position", "estimated_wait_days"):
+            res = client.put(url, json={**hold, field: 10**20}, headers=headers)
+            assert res.status_code == 400
+        res = client.put(
+            url,
+            json={
+                **hold,
+                "hold_status": "ready",
+                "queue_position": 4,
+                "estimated_wait_days": 0,
+                "pickup_expires_at": "2030-01-01",
+            },
+            headers=headers,
+        )
+        assert res.status_code == 200
+        export = client.get("/api/export/library?format=markdown_zip", headers=headers)
+
+    with zipfile.ZipFile(io.BytesIO(export.content)) as archive:
+        text = "".join(archive.read(name).decode() for name in archive.namelist())
+    for key in (
+        "hold_status",
+        "hold_queue_position",
+        "hold_estimated_wait_days",
+        "hold_pickup_expires_at",
+    ):
+        assert f"\n{key}: " in text

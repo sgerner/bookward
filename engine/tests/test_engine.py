@@ -10602,10 +10602,10 @@ def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_a
             else:
                 mutating_routes.append((method, route.path))
 
-    assert len(get_routes) == 15
-    assert len(mutating_routes) == 28
+    assert len(get_routes) == 17
+    assert len(mutating_routes) == 34
 
-    # Seed a candidate, a reading-history entry, a custom source, and a completed job so real IDs exist.
+    # Seed a candidate, a reading-history entry, a custom source, a book award, and a completed job so real IDs exist.
     with transaction() as con:
         source_id = con.execute(
             "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
@@ -10625,6 +10625,11 @@ def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_a
         read_id = con.execute(
             "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, 4.0, 'manual')",
             ("Scope Read Entry", "Test Author"),
+        ).lastrowid
+        award_id = con.execute(
+            "INSERT INTO book_awards(candidate_id, read_id, award_name, award_year, honor_level, category) "
+            "VALUES(?, NULL, 'Hugo Award', 2024, 'winner', 'Best Novel')",
+            (candidate_id,),
         ).lastrowid
         con.execute(
             "INSERT INTO jobs(id, kind, status, created_at) VALUES('scope-job-1', 'score', 'complete', CURRENT_TIMESTAMP)"
@@ -10656,6 +10661,7 @@ def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_a
             resolved = (
                 template.replace("{candidate_id}", str(candidate_id))
                 .replace("{read_id}", str(read_id))
+                .replace("{award_id}", str(award_id))
                 .replace("{source_id}", str(source_id))
                 .replace("{job_id}", "scope-job-1")
                 .replace("{provider}", "nytimes")

@@ -18,6 +18,8 @@ import {
 } from "#lib/reading-history-ratings.js";
 import type { BookFormat } from "#lib/book-format.js";
 import type { BookLoan } from "#lib/book-loans.js";
+import type { CopyCondition, InventoryStatus } from "#lib/shelf-acquisition.js";
+import { normalizeBookAwards, type BookAward } from "#lib/book-awards.js";
 import { normalizeMoods, normalizePace, type BookMood, type BookPace } from "#lib/mood-pace.js";
 import {
   areReviewDimensionsEqual,
@@ -362,16 +364,22 @@ export function markCachedReadingHistoryMetadata(
     book_format?: BookFormat | null;
     narrator?: string | null;
     translator?: string | null;
+    original_language?: string | null;
+    country?: string | null;
     audio_minutes?: number | null;
     shelf_location?: string | null;
     acquisition_source?: string | null;
     acquired_at?: string | null;
     purchase_price?: string | null;
+    copy_condition?: CopyCondition | null;
+    inventory_status?: InventoryStatus | null;
+    last_verified_at?: string | null;
     recommended_by?: string | null;
     moods?: BookMood[];
     pace?: BookPace | null;
     review_dimensions?: ReviewDimensions;
     active_loan?: BookLoan | null;
+    awards?: BookAward[];
     content_warnings?: string | null;
   },
 ) {
@@ -393,6 +401,12 @@ export function markCachedReadingHistoryMetadata(
       patch.translator !== undefined
         ? patch.translator
         : (item.translator ?? null);
+    const nextOriginalLanguage =
+      patch.original_language !== undefined
+        ? patch.original_language
+        : (item.original_language ?? null);
+    const nextCountry =
+      patch.country !== undefined ? patch.country : (item.country ?? null);
     const nextAudioMinutes =
       patch.audio_minutes !== undefined
         ? patch.audio_minutes
@@ -413,6 +427,18 @@ export function markCachedReadingHistoryMetadata(
       patch.purchase_price !== undefined
         ? patch.purchase_price
         : (item.purchase_price ?? null);
+    const nextCopyCondition =
+      patch.copy_condition !== undefined
+        ? patch.copy_condition
+        : (item.copy_condition ?? null);
+    const nextInventoryStatus =
+      patch.inventory_status !== undefined
+        ? patch.inventory_status
+        : (item.inventory_status ?? null);
+    const nextLastVerifiedAt =
+      patch.last_verified_at !== undefined
+        ? patch.last_verified_at
+        : (item.last_verified_at ?? null);
     const nextRecommendedBy =
       patch.recommended_by !== undefined
         ? patch.recommended_by
@@ -441,6 +467,21 @@ export function markCachedReadingHistoryMetadata(
       patch.active_loan !== undefined
         ? patch.active_loan
         : (item.active_loan ?? null);
+    const existingAwards = normalizeBookAwards(item.awards);
+    const nextAwards =
+      patch.awards !== undefined
+        ? normalizeBookAwards(patch.awards)
+        : existingAwards;
+    const awardsUnchanged =
+      existingAwards.length === nextAwards.length &&
+      existingAwards.every(
+        (award, index) =>
+          award.id === nextAwards[index]?.id &&
+          award.award_name === nextAwards[index]?.award_name &&
+          award.award_year === nextAwards[index]?.award_year &&
+          award.honor_level === nextAwards[index]?.honor_level &&
+          award.category === nextAwards[index]?.category,
+      );
     const nextContentWarnings =
       patch.content_warnings !== undefined
         ? patch.content_warnings
@@ -450,16 +491,22 @@ export function markCachedReadingHistoryMetadata(
       (item.book_format ?? null) === nextFormat &&
       (item.narrator ?? null) === nextNarrator &&
       (item.translator ?? null) === nextTranslator &&
+      (item.original_language ?? null) === nextOriginalLanguage &&
+      (item.country ?? null) === nextCountry &&
       (item.audio_minutes ?? null) === nextAudioMinutes &&
       (item.shelf_location ?? null) === nextShelfLocation &&
       (item.acquisition_source ?? null) === nextAcquisitionSource &&
       (item.acquired_at ?? null) === nextAcquiredAt &&
       (item.purchase_price ?? null) === nextPurchasePrice &&
+      (item.copy_condition ?? null) === nextCopyCondition &&
+      (item.inventory_status ?? null) === nextInventoryStatus &&
+      (item.last_verified_at ?? null) === nextLastVerifiedAt &&
       (item.recommended_by ?? null) === nextRecommendedBy &&
       moodsUnchanged &&
       existingPace === nextPace &&
       reviewDimensionsUnchanged &&
       (item.active_loan ?? null) === nextActiveLoan &&
+      awardsUnchanged &&
       (item.content_warnings ?? null) === nextContentWarnings
     ) {
       continue;
@@ -473,16 +520,22 @@ export function markCachedReadingHistoryMetadata(
       book_format: nextFormat,
       narrator: nextNarrator,
       translator: nextTranslator,
+      original_language: nextOriginalLanguage,
+      country: nextCountry,
       audio_minutes: nextAudioMinutes,
       shelf_location: nextShelfLocation,
       acquisition_source: nextAcquisitionSource,
       acquired_at: nextAcquiredAt,
       purchase_price: nextPurchasePrice,
+      copy_condition: nextCopyCondition,
+      inventory_status: nextInventoryStatus,
+      last_verified_at: nextLastVerifiedAt,
       recommended_by: nextRecommendedBy,
       moods: nextMoods,
       pace: nextPace,
       review_dimensions: nextReviewDimensions,
       active_loan: nextActiveLoan,
+      awards: nextAwards,
       content_warnings: nextContentWarnings,
     };
   }

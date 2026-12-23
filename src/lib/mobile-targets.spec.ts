@@ -207,7 +207,7 @@ describe("mobile target sizes and modal bounds", () => {
     const visibleCheckboxes = checkboxes.filter(
       ({ element }) => !getRawAttrSlice(source, element, "class").includes("sr-only"),
     );
-    expect(visibleCheckboxes.length).toBe(14);
+    expect(visibleCheckboxes.length).toBe(16);
 
     for (const { element, ancestors } of visibleCheckboxes) {
       const cls = getRawAttrSlice(source, element, "class");
@@ -222,6 +222,14 @@ describe("mobile target sizes and modal bounds", () => {
         expect(
           /\bmin-h-(10|11|12)\b/.test(labelClass),
           `Settings checkbox label must be at least 40px tall: ${labelClass}`,
+        ).toBe(true);
+      } else if (
+        getStaticAttr(element, "data-shortlist-checklist-exclude-owned") ||
+        getStaticAttr(element, "data-shortlist-checklist-include-notes")
+      ) {
+        expect(
+          /\bmin-h-(10|11|12)\b/.test(labelClass),
+          `Shortlist checklist option checkbox label must be at least 40px tall: ${labelClass}`,
         ).toBe(true);
       } else if (getRawAttrSlice(source, element, "data-history-select-checkbox")) {
         // Reading History bulk-selection checkbox label: in-flow touch-friendly box (>=32px)

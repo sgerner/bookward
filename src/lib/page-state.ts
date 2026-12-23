@@ -1,3 +1,4 @@
+import { MAX_COUNTRY_LENGTH, MAX_ORIGINAL_LANGUAGE_LENGTH } from "./world-coverage.js";
 import {
   clientFetchErrorMessage,
   payloadErrorMessage,
@@ -20,7 +21,15 @@ import {
   type BookFormatFilter,
 } from "./book-format.js";
 import { type DnfReason } from "./dnf-reasons.js";
-import { parseOnLoanFlagQuery } from "./book-loans.js";
+import {
+  parseOnHoldFlagQuery,
+  parseOnLoanFlagQuery,
+} from "./book-loans.js";
+import {
+  MAX_AWARD_NAME_LENGTH,
+  normalizeHonorLevelFilter,
+  type HonorLevelFilter,
+} from "./book-awards.js";
 import {
   normalizeMoods,
   normalizePaceFilter,
@@ -170,18 +179,35 @@ export type UrlViewState = {
   length?: BookLengthBucket;
   discoverLength?: BookLengthBucket;
   savedLength?: BookLengthBucket;
+  award?: string;
+  discoverAward?: string;
+  savedAward?: string;
+  honorLevel?: HonorLevelFilter;
+  discoverHonorLevel?: HonorLevelFilter;
+  savedHonorLevel?: HonorLevelFilter;
   tag?: string;
   savedTag?: string;
   ownedOnly?: boolean;
   savedOwnedOnly?: boolean;
   onLoanOnly?: boolean;
   savedOnLoanOnly?: boolean;
+  onHoldOnly?: boolean;
+  savedOnHoldOnly?: boolean;
   bookFormat?: BookFormatFilter;
   savedBookFormat?: BookFormatFilter;
   moods?: BookMood[];
   savedMoods?: BookMood[];
   pace?: BookPaceFilter;
   savedPace?: BookPaceFilter;
+  translatedOnly?: boolean;
+  discoverTranslatedOnly?: boolean;
+  savedTranslatedOnly?: boolean;
+  originalLanguage?: string;
+  discoverOriginalLanguage?: string;
+  savedOriginalLanguage?: string;
+  country?: string;
+  discoverCountry?: string;
+  savedCountry?: string;
 };
 
 export type UrlLike = {
@@ -783,9 +809,16 @@ export function buildDiscoverFilterKey(params: {
   seriesKey?: string | null;
   authorFamiliarityKey?: string | null;
   releaseStatusKey?: string | null;
+  awardKey?: string | null;
+  honorLevelKey?: string | null;
   sortKey?: string | null;
   ownedOnly?: boolean | null;
   bookFormat?: BookFormatFilter | string | null;
+  onLoanOnly?: boolean | null;
+  onHoldOnly?: boolean | null;
+  translatedOnly?: boolean | null;
+  originalLanguage?: string | null;
+  country?: string | null;
 }): string {
   const search = (params.search ?? "").trim().toLowerCase();
   const searchMode = readSearchMode(params.searchMode);
@@ -807,11 +840,23 @@ export function buildDiscoverFilterKey(params: {
   const seriesKey = params.seriesKey ?? "";
   const authorFamiliarityKey = params.authorFamiliarityKey ?? "";
   const releaseStatusKey = params.releaseStatusKey ?? "";
+  const awardKey = (params.awardKey ?? "").trim().toLowerCase();
+  const honorLevelKey = normalizeHonorLevelFilter(params.honorLevelKey);
   const sortKey = params.sortKey ?? "";
   const ownedKey = params.ownedOnly ? "1" : "";
   const formatKey = normalizeBookFormatFilter(params.bookFormat);
-  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}`;
-  return search && searchMode === "semantic" ? `${baseKey}\u0000semantic` : baseKey;
+  const translatedKey = params.translatedOnly ? "1" : "";
+  const languageKey = (params.originalLanguage ?? "").trim().toLowerCase();
+  const countryKey = (params.country ?? "").trim().toLowerCase();
+  const worldSuffix =
+    translatedKey || languageKey || countryKey
+      ? `\u0000${translatedKey}\u0000${languageKey}\u0000${countryKey}`
+      : "";
+  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${awardKey}\u0000${honorLevelKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}${worldSuffix}`;
+  const loanSuffix = `${params.onLoanOnly ? "\u0000loan" : ""}${params.onHoldOnly ? "\u0000hold" : ""}`;
+  return search && searchMode === "semantic"
+    ? `${baseKey}${loanSuffix}\u0000semantic`
+    : `${baseKey}${loanSuffix}`;
 }
 
 function areGenreListsEqual(
@@ -934,6 +979,12 @@ export function readUrlViewState(
   const length: BookLengthBucket = supportsViewFilters
     ? normalizeBookLength(url.searchParams.get("length"))
     : "";
+  const award = supportsViewFilters
+    ? (url.searchParams.get("award")?.trim() ?? "").slice(0, MAX_AWARD_NAME_LENGTH)
+    : "";
+  const honorLevel: HonorLevelFilter = supportsViewFilters
+    ? normalizeHonorLevelFilter(url.searchParams.get("honor_level"))
+    : "";
   const tag =
     view === "saved"
       ? (url.searchParams.get("tag")?.trim() ?? "").slice(0, MAX_PERSONAL_TAG_LENGTH)
@@ -949,6 +1000,10 @@ export function readUrlViewState(
   const onLoanOnly =
     view === "saved"
       ? parseOnLoanFlagQuery(url.searchParams.get("on_loan_only"))
+      : false;
+  const onHoldOnly =
+    view === "saved"
+      ? parseOnHoldFlagQuery(url.searchParams.get("on_hold_only"))
       : false;
   const rawMoodValues =
     view === "saved"
@@ -969,6 +1024,18 @@ export function readUrlViewState(
     view === "saved"
       ? normalizePaceFilter(url.searchParams.get("pace"))
       : "";
+  const translatedOnly =
+    supportsViewFilters &&
+    url.searchParams.get("translated_only") === "true";
+  const originalLanguage = supportsViewFilters
+    ? (url.searchParams.get("original_language")?.trim() ?? "").slice(
+        0,
+        MAX_ORIGINAL_LANGUAGE_LENGTH,
+      )
+    : "";
+  const country = supportsViewFilters
+    ? (url.searchParams.get("country")?.trim() ?? "").slice(0, MAX_COUNTRY_LENGTH)
+    : "";
   return {
     view,
     decisionFilter,
@@ -989,12 +1056,18 @@ export function readUrlViewState(
     ...(seriesMode !== "all" ? { seriesMode } : {}),
     ...(authorFamiliarity !== "all" ? { authorFamiliarity } : {}),
     ...(length ? { length } : {}),
+    ...(award ? { award } : {}),
+    ...(honorLevel ? { honorLevel } : {}),
     ...(tag ? { tag } : {}),
     ...(ownedOnly ? { ownedOnly } : {}),
     ...(bookFormat ? { bookFormat } : {}),
     ...(onLoanOnly ? { onLoanOnly } : {}),
+    ...(onHoldOnly ? { onHoldOnly } : {}),
     ...(moods.length > 0 ? { moods } : {}),
     ...(pace ? { pace } : {}),
+    ...(translatedOnly ? { translatedOnly } : {}),
+    ...(originalLanguage ? { originalLanguage } : {}),
+    ...(country ? { country } : {}),
   };
 }
 
@@ -1020,12 +1093,18 @@ export function buildViewUrl(
     seriesMode?: SeriesMode;
     authorFamiliarity?: AuthorFamiliarity;
     length?: BookLengthBucket;
+    award?: string;
+    honorLevel?: HonorLevelFilter;
     tag?: string;
     ownedOnly?: boolean;
     bookFormat?: BookFormatFilter;
     onLoanOnly?: boolean;
+    onHoldOnly?: boolean;
     moods?: readonly BookMood[];
     pace?: BookPaceFilter;
+    translatedOnly?: boolean;
+    originalLanguage?: string;
+    country?: string;
     clearDigestPeriod?: boolean;
   },
 ): URL {
@@ -1129,10 +1208,13 @@ export function buildViewUrl(
   url.searchParams.delete("series");
   url.searchParams.delete("author_familiarity");
   url.searchParams.delete("length");
+  url.searchParams.delete("award");
+  url.searchParams.delete("honor_level");
   url.searchParams.delete("tag");
   url.searchParams.delete("owned_only");
   url.searchParams.delete("book_format");
   url.searchParams.delete("on_loan_only");
+  url.searchParams.delete("on_hold_only");
   url.searchParams.delete("mood");
   url.searchParams.delete("pace");
   url.searchParams.delete("check_isbn");
@@ -1201,6 +1283,16 @@ export function buildViewUrl(
     if (normalizedLength) {
       url.searchParams.set("length", normalizedLength);
     }
+    const normalizedAward = (next.award ?? "")
+      .trim()
+      .slice(0, MAX_AWARD_NAME_LENGTH);
+    if (normalizedAward) {
+      url.searchParams.set("award", normalizedAward);
+    }
+    const normalizedHonorLevel = normalizeHonorLevelFilter(next.honorLevel);
+    if (normalizedHonorLevel) {
+      url.searchParams.set("honor_level", normalizedHonorLevel);
+    }
     if (next.view === "saved") {
       const normalizedTag = (next.tag ?? "")
         .trim()
@@ -1218,6 +1310,9 @@ export function buildViewUrl(
       if (next.onLoanOnly) {
         url.searchParams.set("on_loan_only", "1");
       }
+      if (next.onHoldOnly) {
+        url.searchParams.set("on_hold_only", "1");
+      }
       for (const mood of normalizeMoods(next.moods)) {
         url.searchParams.append("mood", mood);
       }
@@ -1226,6 +1321,18 @@ export function buildViewUrl(
         url.searchParams.set("pace", normalizedPace);
       }
     }
+  }
+  for (const name of ["translated_only", "original_language", "country"]) {
+    url.searchParams.delete(name);
+  }
+  if (next.view === "saved" || (next.view === "discover" && !digestMode)) {
+    if (next.translatedOnly) url.searchParams.set("translated_only", "true");
+    const originalLanguage = next.originalLanguage?.trim();
+    if (originalLanguage) {
+      url.searchParams.set("original_language", originalLanguage);
+    }
+    const country = next.country?.trim();
+    if (country) url.searchParams.set("country", country);
   }
   return url;
 }
@@ -1305,6 +1412,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
   publishedAfter?: number | null;
   publishedBefore?: number | null;
   releaseStatus?: ReleaseStatus;
+  award?: string;
+  honorLevel?: HonorLevelFilter;
   seriesMode?: SeriesMode;
   authorFamiliarity?: AuthorFamiliarity;
   length?: BookLengthBucket;
@@ -1312,8 +1421,12 @@ export function buildActiveWorkspaceReloadUrl(params: {
   ownedOnly?: boolean;
   bookFormat?: BookFormatFilter;
   onLoanOnly?: boolean;
+  onHoldOnly?: boolean;
   moods?: readonly BookMood[];
   pace?: BookPaceFilter;
+  translatedOnly?: boolean;
+  originalLanguage?: string;
+  country?: string;
   preserveDigestPeriod?: boolean;
 }): URL {
   return buildViewUrl(params.baseUrl, {
@@ -1332,6 +1445,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
     publishedAfter: params.publishedAfter,
     publishedBefore: params.publishedBefore,
     releaseStatus: params.releaseStatus,
+    award: params.award,
+    honorLevel: params.honorLevel,
     seriesMode: params.seriesMode,
     authorFamiliarity: params.authorFamiliarity,
     length: params.length,
@@ -1339,8 +1454,12 @@ export function buildActiveWorkspaceReloadUrl(params: {
     ownedOnly: params.ownedOnly,
     bookFormat: params.bookFormat,
     onLoanOnly: params.onLoanOnly,
+    onHoldOnly: params.onHoldOnly,
     moods: params.moods,
     pace: params.pace,
+    translatedOnly: params.translatedOnly,
+    originalLanguage: params.originalLanguage,
+    country: params.country,
     clearDigestPeriod: !params.preserveDigestPeriod,
   });
 }
@@ -1532,6 +1651,30 @@ export function createUrlNavigationController(
           });
         }
       }
+      const worldPrefix =
+        nextUrlState.view === "saved"
+          ? "saved"
+          : nextUrlState.view === "discover" && !nextUrlState.digestMode
+            ? "discover"
+            : null;
+      if (worldPrefix) {
+        const translatedKey = `${worldPrefix}TranslatedOnly` as const;
+        const languageKey = `${worldPrefix}OriginalLanguage` as const;
+        const countryKey = `${worldPrefix}Country` as const;
+        const nextTranslatedOnly = Boolean(nextUrlState.translatedOnly);
+        if (Boolean(previous[translatedKey]) !== nextTranslatedOnly) {
+          options.setState({ [translatedKey]: nextTranslatedOnly });
+        }
+        // Compare trimmed so a trailing space survives while typing.
+        const nextLanguage = nextUrlState.originalLanguage ?? "";
+        if ((previous[languageKey] ?? "").trim() !== nextLanguage) {
+          options.setState({ [languageKey]: nextLanguage });
+        }
+        const nextCountry = nextUrlState.country ?? "";
+        if ((previous[countryKey] ?? "").trim() !== nextCountry) {
+          options.setState({ [countryKey]: nextCountry });
+        }
+      }
       const nextReleaseStatus = readReleaseStatus(nextUrlState.releaseStatus);
       if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
         const previousReleaseStatus = readReleaseStatus(
@@ -1552,6 +1695,23 @@ export function createUrlNavigationController(
             savedReleaseStatus: nextReleaseStatus,
             releaseStatus: nextReleaseStatus,
           });
+        }
+      }
+      const nextAward = nextUrlState.award ?? "";
+      const nextHonorLevel = nextUrlState.honorLevel ?? "";
+      if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
+        if ((previous.discoverAward ?? "") !== nextAward) {
+          options.setState({ discoverAward: nextAward });
+        }
+        if ((previous.discoverHonorLevel ?? "") !== nextHonorLevel) {
+          options.setState({ discoverHonorLevel: nextHonorLevel });
+        }
+      } else if (nextUrlState.view === "saved") {
+        if ((previous.savedAward ?? "") !== nextAward) {
+          options.setState({ savedAward: nextAward });
+        }
+        if ((previous.savedHonorLevel ?? "") !== nextHonorLevel) {
+          options.setState({ savedHonorLevel: nextHonorLevel });
         }
       }
       const nextSeriesMode = readSeriesMode(nextUrlState.seriesMode);
@@ -1654,6 +1814,16 @@ export function createUrlNavigationController(
             onLoanOnly: nextOnLoanOnly,
           });
         }
+        const nextOnHoldOnly = Boolean(nextUrlState.onHoldOnly);
+        const previousOnHoldOnly = Boolean(
+          previous.savedOnHoldOnly ?? previous.onHoldOnly,
+        );
+        if (previousOnHoldOnly !== nextOnHoldOnly) {
+          options.setState({
+            savedOnHoldOnly: nextOnHoldOnly,
+            onHoldOnly: nextOnHoldOnly,
+          });
+        }
         const nextMoods = normalizeMoods(nextUrlState.moods);
         const previousMoods = normalizeMoods(
           previous.savedMoods ?? previous.moods,
@@ -1730,6 +1900,11 @@ export function createUrlNavigationController(
               current.discoverReleaseStatus ?? current.releaseStatus,
             )
           : "all";
+      const preservedAward =
+        !viewChanged && !exitingDigest ? (current.discoverAward ?? "") : "";
+      const preservedHonorLevel =
+        !viewChanged && !exitingDigest ? (current.discoverHonorLevel ?? "") : "";
+      const keepWorld = !viewChanged && !exitingDigest;
       const preservedDiscoverSort: DiscoverSort =
         !viewChanged && !exitingDigest
           ? normalizeDiscoverSort(current.discoverSort)
@@ -1787,9 +1962,14 @@ export function createUrlNavigationController(
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
           releaseStatus: preservedReleaseStatus,
+          award: preservedAward,
+          honorLevel: preservedHonorLevel,
           seriesMode: preservedSeriesMode,
           authorFamiliarity: preservedAuthorFamiliarity,
           length: preservedLength,
+          translatedOnly: keepWorld && Boolean(current.discoverTranslatedOnly),
+          originalLanguage: keepWorld ? current.discoverOriginalLanguage : "",
+          country: keepWorld ? current.discoverCountry : "",
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -1853,6 +2033,11 @@ export function createUrlNavigationController(
               current.discoverReleaseStatus ?? current.releaseStatus,
             )
           : "all";
+      const preservedAward =
+        !viewChanged && !exitingDigest ? (current.discoverAward ?? "") : "";
+      const preservedHonorLevel =
+        !viewChanged && !exitingDigest ? (current.discoverHonorLevel ?? "") : "";
+      const keepWorld = !viewChanged && !exitingDigest;
       const preservedDiscoverSort: DiscoverSort =
         !viewChanged && !exitingDigest
           ? normalizeDiscoverSort(current.discoverSort)
@@ -1910,9 +2095,14 @@ export function createUrlNavigationController(
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
           releaseStatus: preservedReleaseStatus,
+          award: preservedAward,
+          honorLevel: preservedHonorLevel,
           seriesMode: preservedSeriesMode,
           authorFamiliarity: preservedAuthorFamiliarity,
           length: preservedLength,
+          translatedOnly: keepWorld && Boolean(current.discoverTranslatedOnly),
+          originalLanguage: keepWorld ? current.discoverOriginalLanguage : "",
+          country: keepWorld ? current.discoverCountry : "",
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -2050,6 +2240,18 @@ export function createUrlNavigationController(
               : view === "saved"
                 ? readReleaseStatus(current.savedReleaseStatus)
                 : "all",
+          award:
+            view === "discover" && !keepDigestMode
+              ? (current.discoverAward ?? "")
+              : view === "saved"
+                ? (current.savedAward ?? "")
+                : "",
+          honorLevel:
+            view === "discover" && !keepDigestMode
+              ? (current.discoverHonorLevel ?? "")
+              : view === "saved"
+                ? (current.savedHonorLevel ?? "")
+                : "",
           seriesMode:
             view === "discover" && !keepDigestMode
               ? readSeriesMode(current.discoverSeriesMode)
@@ -2076,9 +2278,22 @@ export function createUrlNavigationController(
               : "",
           onLoanOnly:
             view === "saved" ? Boolean(current.savedOnLoanOnly) : false,
+          onHoldOnly:
+            view === "saved" ? Boolean(current.savedOnHoldOnly) : false,
           moods: view === "saved" ? normalizeMoods(current.savedMoods) : [],
           pace:
             view === "saved" ? normalizePaceFilter(current.savedPace) : "",
+          translatedOnly: Boolean(
+            view === "saved"
+              ? current.savedTranslatedOnly
+              : current.discoverTranslatedOnly,
+          ),
+          originalLanguage:
+            view === "saved"
+              ? current.savedOriginalLanguage
+              : current.discoverOriginalLanguage,
+          country:
+            view === "saved" ? current.savedCountry : current.discoverCountry,
           clearDigestPeriod: !keepDigestMode,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -2131,6 +2346,10 @@ export function createUrlNavigationController(
         ...(current.releaseStatus !== undefined
           ? { releaseStatus: "all" }
           : {}),
+        ...(current.discoverAward !== undefined ? { discoverAward: "" } : {}),
+        ...(current.discoverHonorLevel !== undefined
+          ? { discoverHonorLevel: "" }
+          : {}),
         ...(current.discoverSort !== undefined
           ? { discoverSort: "score" }
           : {}),
@@ -2146,6 +2365,13 @@ export function createUrlNavigationController(
           : {}),
         ...(current.discoverLength !== undefined ? { discoverLength: "" } : {}),
         ...(current.length !== undefined ? { length: "" } : {}),
+        ...(current.discoverTranslatedOnly !== undefined
+          ? { discoverTranslatedOnly: false }
+          : {}),
+        ...(current.discoverOriginalLanguage !== undefined
+          ? { discoverOriginalLanguage: "" }
+          : {}),
+        ...(current.discoverCountry !== undefined ? { discoverCountry: "" } : {}),
       });
       options.onResetDiscoverFilters?.();
       if (viewChanged) {
@@ -2287,6 +2513,13 @@ export type PagedRecommendationsQuery = {
   releaseStatus?: ReleaseStatus;
   ownedOnly?: boolean;
   bookFormat?: BookFormatFilter | string | null;
+  award?: string;
+  honorLevel?: HonorLevelFilter | string | null;
+  translatedOnly?: boolean;
+  originalLanguage?: string | null;
+  country?: string | null;
+  onLoanOnly?: boolean;
+  onHoldOnly?: boolean;
   sort?: DiscoverSort;
 };
 
@@ -2400,6 +2633,31 @@ export function buildRecommendationsSearchParams(
   const bookFormat = normalizeBookFormatFilter(query.bookFormat);
   if (bookFormat) {
     params.set("book_format", bookFormat);
+  }
+  const award = query.award?.trim().slice(0, MAX_AWARD_NAME_LENGTH);
+  if (award) {
+    params.set("award", award);
+  }
+  const honorLevel = normalizeHonorLevelFilter(query.honorLevel);
+  if (honorLevel) {
+    params.set("honor_level", honorLevel);
+  }
+  if (query.onLoanOnly === true) {
+    params.set("on_loan_only", "true");
+  }
+  if (query.onHoldOnly === true) {
+    params.set("on_hold_only", "true");
+  }
+  if (query.translatedOnly === true) {
+    params.set("translated_only", "true");
+  }
+  const originalLanguage = query.originalLanguage?.trim();
+  if (originalLanguage) {
+    params.set("original_language", originalLanguage);
+  }
+  const country = query.country?.trim();
+  if (country) {
+    params.set("country", country);
   }
   const sort = normalizeDiscoverSort(query.sort);
   if (sort !== "score") {

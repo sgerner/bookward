@@ -84,6 +84,8 @@ def test_filter_presets_add_get_and_delete_round_trip():
             "owned_only": False,
             "book_format": "",
             "search_mode": "literal",
+            "award": "",
+            "honor_level": "",
         }
 
         added_saved = client.post(
@@ -111,6 +113,8 @@ def test_filter_presets_add_get_and_delete_round_trip():
             "owned_only": False,
             "book_format": "",
             "search_mode": "literal",
+            "award": "",
+            "honor_level": "",
         }
 
         reloaded = client.get("/api/settings", headers=headers)

@@ -452,7 +452,7 @@ describe("ReadingHistoryPanel duplicate review and merge in Chromium", () => {
       const banner = document.querySelector('[data-duplicate-loan-conflict="dup-30-31"]');
       const mergeBtn = document.querySelector('[data-duplicate-merge="dup-30-31"]');
       return {
-        hasBanner: Boolean(banner && banner.textContent && banner.textContent.includes('Return one loan first')),
+        hasBanner: Boolean(banner && banner.textContent && banner.textContent.includes('Return one loan or cancel one hold first')),
         mergeDisabled: Boolean(mergeBtn && mergeBtn.disabled),
       };
     })()`);

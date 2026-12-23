@@ -12,6 +12,12 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from .book_awards import (
+    fetch_awards_by_candidate_ids,
+    fetch_awards_by_read_ids,
+    format_award_display,
+    format_awards_for_csv,
+)
 from .book_format import normalize_book_format
 from .book_quotes import format_quote_location, format_quotes_for_csv
 from .database import (
@@ -37,10 +43,14 @@ from .reading_challenges import build_challenges_export_payload
 from .shelf_acquisition import (
     normalize_acquired_at,
     normalize_acquisition_source,
+    normalize_copy_condition,
+    normalize_inventory_status,
+    normalize_last_verified_at,
     normalize_purchase_price,
     normalize_recommended_by,
     normalize_shelf_location,
 )
+from .world_coverage import normalize_country, normalize_original_language
 
 LIBRARY_EXPORT_SCHEMA_VERSION = 1
 
@@ -49,6 +59,8 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Author",
     "Narrator",
     "Translator",
+    "Original Language",
+    "Country",
     "Rating",
     "Status",
     "Date Read",
@@ -77,13 +89,21 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Loaned At",
     "Loan Due At",
     "Loan Note",
+    "Hold Status",
+    "Hold Queue Position",
+    "Hold Estimated Wait Days",
+    "Hold Pickup Expires At",
     "Shelf Location",
     "Acquisition Source",
     "Acquired At",
     "Purchase Price",
     "Recommended By",
+    "Copy Condition",
+    "Inventory Status",
+    "Last Verified At",
     "Moods",
     "Pace",
+    "Awards",
 )
 
 _FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
@@ -144,24 +164,77 @@ def _format_number(value: int | float | None) -> str:
 def _format_export_active_loan(loan: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if not loan:
         return None
-    return {
-        "direction": str(loan.get("direction") or ""),
+    direction = str(loan.get("direction") or "")
+    exported: dict[str, Any] = {
+        "direction": direction,
         "counterparty": str(loan.get("counterparty") or ""),
         "loaned_at": str(loan.get("loaned_at") or ""),
         "due_at": _clean_optional_str(loan.get("due_at")),
         "note": str(loan.get("note") or ""),
     }
+    if (
+        direction == "hold"
+        or loan.get("hold_status") is not None
+        or loan.get("queue_position") is not None
+        or loan.get("estimated_wait_days") is not None
+        or loan.get("pickup_expires_at") is not None
+    ):
+        exported["hold_status"] = _clean_optional_str(loan.get("hold_status"))
+        exported["queue_position"] = _normalize_positive_int(loan.get("queue_position"))
+        wait_days = loan.get("estimated_wait_days")
+        exported["estimated_wait_days"] = (
+            int(wait_days)
+            if isinstance(wait_days, int) and not isinstance(wait_days, bool) and wait_days >= 0
+            else None
+        )
+        exported["pickup_expires_at"] = _clean_optional_str(loan.get("pickup_expires_at"))
+    return exported
 
 
-def _csv_loan_cells(loan: Mapping[str, Any] | None) -> tuple[str, str, str, str, str]:
+def _format_export_awards(
+    awards: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+) -> list[dict[str, Any]]:
+    if not awards:
+        return []
+    formatted: list[dict[str, Any]] = []
+    for award in awards:
+        if not isinstance(award, Mapping):
+            continue
+        name = _clean_optional_str(award.get("award_name"))
+        if not name:
+            continue
+        raw_year = award.get("award_year")
+        year = (
+            int(raw_year)
+            if isinstance(raw_year, int) and not isinstance(raw_year, bool)
+            else None
+        )
+        formatted.append(
+            {
+                "award_name": name,
+                "award_year": year,
+                "honor_level": str(award.get("honor_level") or ""),
+                "category": str(award.get("category") or ""),
+            }
+        )
+    return formatted
+
+
+def _csv_loan_cells(
+    loan: Mapping[str, Any] | None,
+) -> tuple[str, str, str, str, str, str, str, str, str]:
     if not loan:
-        return ("", "", "", "", "")
+        return ("", "", "", "", "", "", "", "", "")
     return (
         neutralize_csv_cell(str(loan.get("direction") or "")),
         neutralize_csv_cell(str(loan.get("counterparty") or "")),
         neutralize_csv_cell(str(loan.get("loaned_at") or "")),
         neutralize_csv_cell(str(loan.get("due_at") or "")),
         neutralize_csv_cell(str(loan.get("note") or "")),
+        neutralize_csv_cell(str(loan.get("hold_status") or "")),
+        _format_number(loan.get("queue_position")),
+        _format_number(loan.get("estimated_wait_days")),
+        neutralize_csv_cell(str(loan.get("pickup_expires_at") or "")),
     )
 
 
@@ -179,8 +252,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         read_rows = con.execute(
             "SELECT id, title, author, rating, read_at, isbn, review, review_dimensions, tags, "
             "content_warnings, page_count, audio_minutes, source, exclude_from_recommendations, created_at, "
-            "owned, book_format, narrator, translator, "
-            "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, moods, pace "
+            "owned, book_format, narrator, translator, original_language, country, "
+            "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, "
+            "copy_condition, inventory_status, last_verified_at, moods, pace "
             "FROM reads "
             "ORDER BY "
             "CASE WHEN read_at IS NULL OR TRIM(read_at) = '' THEN 1 ELSE 0 END ASC, "
@@ -285,6 +359,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         read_loans_map = (
             fetch_active_loans_by_read_ids(con, read_ids) if read_ids else {}
         )
+        read_awards_map = (
+            fetch_awards_by_read_ids(con, read_ids) if read_ids else {}
+        )
 
         reads_payload: list[dict[str, Any]] = []
         for item in read_rows:
@@ -318,6 +395,10 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "author": str(item["author"] or ""),
                     "narrator": normalize_contributor_credit(item["narrator"]),
                     "translator": normalize_contributor_credit(item["translator"]),
+                    "original_language": normalize_original_language(
+                        item["original_language"]
+                    ),
+                    "country": normalize_country(item["country"]),
                     "rating": _normalize_rating(item["rating"]),
                     "read_at": _clean_optional_str(item["read_at"]),
                     "isbn": _clean_optional_str(item["isbn"]),
@@ -344,6 +425,13 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "acquired_at": normalize_acquired_at(item["acquired_at"]),
                     "purchase_price": normalize_purchase_price(item["purchase_price"]),
                     "recommended_by": normalize_recommended_by(item["recommended_by"]),
+                    "copy_condition": normalize_copy_condition(item["copy_condition"]),
+                    "inventory_status": normalize_inventory_status(
+                        item["inventory_status"]
+                    ),
+                    "last_verified_at": normalize_last_verified_at(
+                        item["last_verified_at"]
+                    ),
                     "created_at": str(item["created_at"] or ""),
                     "completions": completions,
                     "quotes": quotes,
@@ -351,14 +439,16 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "active_loan": _format_export_active_loan(
                         read_loans_map.get(read_id)
                     ),
+                    "awards": _format_export_awards(read_awards_map.get(read_id)),
                 }
             )
 
         shortlist_rows = con.execute(
             "SELECT id, title, author, status, note, content_warnings, tags, page_count, audio_minutes, release_date, "
             "source_url, shortlist_position, isbn10, isbn13, updated_at, "
-            "owned, book_format, narrator, translator, "
-            "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, moods, pace "
+            "owned, book_format, narrator, translator, original_language, country, "
+            "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, "
+            "copy_condition, inventory_status, last_verified_at, moods, pace "
             "FROM candidates "
             "WHERE status IN ('saved', 'imported') "
             "ORDER BY "
@@ -374,6 +464,11 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             if shortlist_ids
             else {}
         )
+        shortlist_awards_map = (
+            fetch_awards_by_candidate_ids(con, shortlist_ids)
+            if shortlist_ids
+            else {}
+        )
 
         shortlist_payload: list[dict[str, Any]] = [
             {
@@ -381,6 +476,10 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 "author": str(item["author"] or ""),
                 "narrator": normalize_contributor_credit(item["narrator"]),
                 "translator": normalize_contributor_credit(item["translator"]),
+                "original_language": normalize_original_language(
+                    item["original_language"]
+                ),
+                "country": normalize_country(item["country"]),
                 "status": str(item["status"] or ""),
                 "note": str(item["note"] or ""),
                 "content_warnings": _clean_optional_str(item["content_warnings"]),
@@ -404,10 +503,16 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 "acquired_at": normalize_acquired_at(item["acquired_at"]),
                 "purchase_price": normalize_purchase_price(item["purchase_price"]),
                 "recommended_by": normalize_recommended_by(item["recommended_by"]),
+                "copy_condition": normalize_copy_condition(item["copy_condition"]),
+                "inventory_status": normalize_inventory_status(item["inventory_status"]),
+                "last_verified_at": normalize_last_verified_at(item["last_verified_at"]),
                 "updated_at": str(item["updated_at"] or ""),
                 "lists": candidate_list_memberships.get(int(item["id"]), []),
                 "active_loan": _format_export_active_loan(
                     shortlist_loans_map.get(int(item["id"]))
+                ),
+                "awards": _format_export_awards(
+                    shortlist_awards_map.get(int(item["id"]))
                 ),
             }
             for item in shortlist_rows
@@ -416,7 +521,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         decision_query = (
             "SELECT c.id, c.title, c.author, c.status, c.note, c.content_warnings, c.tags, c.page_count, c.audio_minutes, "
             "c.isbn10, c.isbn13, c.owned, c.book_format, c.narrator, c.translator, "
+            "c.original_language, c.country, "
             "c.shelf_location, c.acquisition_source, c.acquired_at, c.purchase_price, c.recommended_by, "
+            "c.copy_condition, c.inventory_status, c.last_verified_at, "
             "c.moods, c.pace, "
             "c.dnf_reason, c.affects_taste, "
             "COALESCE("
@@ -447,6 +554,10 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             "decision_at DESC, active_decision_id DESC, c.id DESC"
         )
         decision_rows = con.execute(decision_query).fetchall()
+        decision_ids = [int(item["id"]) for item in decision_rows]
+        decision_awards_map = (
+            fetch_awards_by_candidate_ids(con, decision_ids) if decision_ids else {}
+        )
 
         decisions_payload: list[dict[str, Any]] = []
         for item in decision_rows:
@@ -458,6 +569,10 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "author": str(item["author"] or ""),
                     "narrator": normalize_contributor_credit(item["narrator"]),
                     "translator": normalize_contributor_credit(item["translator"]),
+                    "original_language": normalize_original_language(
+                        item["original_language"]
+                    ),
+                    "country": normalize_country(item["country"]),
                     "status": decision_status,
                     "note": str(item["note"] or ""),
                     "tags": parse_stored_personal_tags(item["tags"]),
@@ -475,6 +590,13 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "acquired_at": normalize_acquired_at(item["acquired_at"]),
                     "purchase_price": normalize_purchase_price(item["purchase_price"]),
                     "recommended_by": normalize_recommended_by(item["recommended_by"]),
+                    "copy_condition": normalize_copy_condition(item["copy_condition"]),
+                    "inventory_status": normalize_inventory_status(
+                        item["inventory_status"]
+                    ),
+                    "last_verified_at": normalize_last_verified_at(
+                        item["last_verified_at"]
+                    ),
                     "decision_at": str(item["decision_at"] or ""),
                     "lists": candidate_list_memberships.get(int(item["id"]), []),
                     "content_warnings": _clean_optional_str(item["content_warnings"]),
@@ -486,10 +608,106 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                         if is_dnf
                         else None
                     ),
+                    "awards": _format_export_awards(
+                        decision_awards_map.get(int(item["id"]))
+                    ),
                 }
             )
 
         challenges_payload = build_challenges_export_payload(con)
+
+        book_relationships_payload: list[dict[str, Any]] = []
+        has_book_relationships = (
+            con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='book_relationships'"
+            ).fetchone()
+            is not None
+        )
+        if has_book_relationships:
+            rel_rows = con.execute(
+                "SELECT br.source_candidate_id, br.source_read_id, "
+                "br.target_candidate_id, br.target_read_id, "
+                "br.relationship_type, br.note, br.created_at, br.updated_at, "
+                "sc.title AS source_candidate_title, sc.author AS source_candidate_author, "
+                "sc.status AS source_candidate_status, sc.isbn13 AS source_candidate_isbn13, "
+                "sc.isbn10 AS source_candidate_isbn10, "
+                "sr.title AS source_read_title, sr.author AS source_read_author, "
+                "sr.isbn AS source_read_isbn, "
+                "tc.title AS target_candidate_title, tc.author AS target_candidate_author, "
+                "tc.status AS target_candidate_status, tc.isbn13 AS target_candidate_isbn13, "
+                "tc.isbn10 AS target_candidate_isbn10, "
+                "tr.title AS target_read_title, tr.author AS target_read_author, "
+                "tr.isbn AS target_read_isbn "
+                "FROM book_relationships br "
+                "LEFT JOIN candidates sc ON sc.id = br.source_candidate_id "
+                "LEFT JOIN reads sr ON sr.id = br.source_read_id "
+                "LEFT JOIN candidates tc ON tc.id = br.target_candidate_id "
+                "LEFT JOIN reads tr ON tr.id = br.target_read_id "
+                "ORDER BY br.created_at ASC, br.id ASC"
+            ).fetchall()
+            for ritem in rel_rows:
+                source_is_read = ritem["source_read_id"] is not None
+                target_is_read = ritem["target_read_id"] is not None
+                book_relationships_payload.append(
+                    {
+                        "source": {
+                            "book_type": "read" if source_is_read else "candidate",
+                            "title": str(
+                                ritem["source_read_title"]
+                                if source_is_read
+                                else ritem["source_candidate_title"] or ""
+                            ),
+                            "author": str(
+                                ritem["source_read_author"]
+                                if source_is_read
+                                else ritem["source_candidate_author"] or ""
+                            ),
+                            "status": (
+                                "read"
+                                if source_is_read
+                                else str(ritem["source_candidate_status"] or "")
+                            ),
+                            "isbn": (
+                                _clean_optional_str(ritem["source_read_isbn"])
+                                if source_is_read
+                                else _preferred_isbn(
+                                    ritem["source_candidate_isbn13"],
+                                    ritem["source_candidate_isbn10"],
+                                )
+                            ),
+                        },
+                        "target": {
+                            "book_type": "read" if target_is_read else "candidate",
+                            "title": str(
+                                ritem["target_read_title"]
+                                if target_is_read
+                                else ritem["target_candidate_title"] or ""
+                            ),
+                            "author": str(
+                                ritem["target_read_author"]
+                                if target_is_read
+                                else ritem["target_candidate_author"] or ""
+                            ),
+                            "status": (
+                                "read"
+                                if target_is_read
+                                else str(ritem["target_candidate_status"] or "")
+                            ),
+                            "isbn": (
+                                _clean_optional_str(ritem["target_read_isbn"])
+                                if target_is_read
+                                else _preferred_isbn(
+                                    ritem["target_candidate_isbn13"],
+                                    ritem["target_candidate_isbn10"],
+                                )
+                            ),
+                        },
+                        "relationship_type": str(ritem["relationship_type"] or ""),
+                        "note": str(ritem["note"] or ""),
+                        "created_at": str(ritem["created_at"] or ""),
+                        "updated_at": str(ritem["updated_at"] or ""),
+                    }
+                )
 
     return {
         "schema_version": LIBRARY_EXPORT_SCHEMA_VERSION,
@@ -499,6 +717,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         "decisions": decisions_payload,
         "challenges": challenges_payload,
         "lists": lists_payload,
+        "book_relationships": book_relationships_payload,
     }
 
 
@@ -542,6 +761,8 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("author") or "")),
                 neutralize_csv_cell(str(item.get("narrator") or "")),
                 neutralize_csv_cell(str(item.get("translator") or "")),
+                neutralize_csv_cell(str(item.get("original_language") or "")),
+                neutralize_csv_cell(str(item.get("country") or "")),
                 _format_number(item.get("rating")),
                 "read",
                 neutralize_csv_cell(str(item.get("read_at") or "")),
@@ -571,8 +792,12 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("acquired_at") or "")),
                 neutralize_csv_cell(str(item.get("purchase_price") or "")),
                 neutralize_csv_cell(str(item.get("recommended_by") or "")),
+                neutralize_csv_cell(str(item.get("copy_condition") or "")),
+                neutralize_csv_cell(str(item.get("inventory_status") or "")),
+                neutralize_csv_cell(str(item.get("last_verified_at") or "")),
                 neutralize_csv_cell(", ".join(item.get("moods") or ())),
                 neutralize_csv_cell(str(item.get("pace") or "")),
+                neutralize_csv_cell(format_awards_for_csv(item.get("awards"))),
             )
         )
 
@@ -584,6 +809,8 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("author") or "")),
                 neutralize_csv_cell(str(item.get("narrator") or "")),
                 neutralize_csv_cell(str(item.get("translator") or "")),
+                neutralize_csv_cell(str(item.get("original_language") or "")),
+                neutralize_csv_cell(str(item.get("country") or "")),
                 "",
                 neutralize_csv_cell(str(item.get("status") or "")),
                 "",
@@ -613,8 +840,12 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("acquired_at") or "")),
                 neutralize_csv_cell(str(item.get("purchase_price") or "")),
                 neutralize_csv_cell(str(item.get("recommended_by") or "")),
+                neutralize_csv_cell(str(item.get("copy_condition") or "")),
+                neutralize_csv_cell(str(item.get("inventory_status") or "")),
+                neutralize_csv_cell(str(item.get("last_verified_at") or "")),
                 neutralize_csv_cell(", ".join(item.get("moods") or ())),
                 neutralize_csv_cell(str(item.get("pace") or "")),
+                neutralize_csv_cell(format_awards_for_csv(item.get("awards"))),
             )
         )
 
@@ -629,6 +860,8 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("author") or "")),
                 neutralize_csv_cell(str(item.get("narrator") or "")),
                 neutralize_csv_cell(str(item.get("translator") or "")),
+                neutralize_csv_cell(str(item.get("original_language") or "")),
+                neutralize_csv_cell(str(item.get("country") or "")),
                 "",
                 neutralize_csv_cell(str(item.get("status") or "")),
                 "",
@@ -654,14 +887,18 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 else ("true" if raw_affects_taste else "false"),
                 lists_cell,
                 list_notes_cell,
-                "", "", "", "", "",
+                *_csv_loan_cells(None),
                 neutralize_csv_cell(str(item.get("shelf_location") or "")),
                 neutralize_csv_cell(str(item.get("acquisition_source") or "")),
                 neutralize_csv_cell(str(item.get("acquired_at") or "")),
                 neutralize_csv_cell(str(item.get("purchase_price") or "")),
                 neutralize_csv_cell(str(item.get("recommended_by") or "")),
+                neutralize_csv_cell(str(item.get("copy_condition") or "")),
+                neutralize_csv_cell(str(item.get("inventory_status") or "")),
+                neutralize_csv_cell(str(item.get("last_verified_at") or "")),
                 neutralize_csv_cell(", ".join(item.get("moods") or ())),
                 neutralize_csv_cell(str(item.get("pace") or "")),
+                neutralize_csv_cell(format_awards_for_csv(item.get("awards"))),
             )
         )
 
@@ -854,16 +1091,29 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
     list_names, list_notes = _extract_list_names_and_notes(item.get("lists"))
     _append_yaml_string_list(frontmatter, "lists", list_names)
 
+    raw_awards = item.get("awards")
+    award_labels = [
+        formatted
+        for entry in (raw_awards if isinstance(raw_awards, (list, tuple)) else ())
+        if isinstance(entry, Mapping) and (formatted := format_award_display(entry))
+    ]
+    _append_yaml_string_list(frontmatter, "awards", award_labels)
+
     for optional_key in (
         "recommended_by",
         "pace",
         "narrator",
         "translator",
+        "original_language",
+        "country",
         "content_warnings",
         "shelf_location",
         "acquisition_source",
         "acquired_at",
         "purchase_price",
+        "copy_condition",
+        "inventory_status",
+        "last_verified_at",
     ):
         val = _clean_optional_str(item.get(optional_key))
         if val:
@@ -914,6 +1164,15 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
             _append_yaml_scalar(frontmatter, "loan_due_at", loan_due_at)
         if loan_note:
             _append_yaml_scalar(frontmatter, "loan_note", loan_note)
+        for hold_key, export_key in (
+            ("hold_status", "hold_status"),
+            ("queue_position", "hold_queue_position"),
+            ("estimated_wait_days", "hold_estimated_wait_days"),
+            ("pickup_expires_at", "hold_pickup_expires_at"),
+        ):
+            hold_value = active_loan.get(hold_key)
+            if hold_value is not None:
+                _append_yaml_scalar(frontmatter, export_key, hold_value)
 
     frontmatter.append("---")
 
@@ -969,6 +1228,10 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
             body_sections.append(
                 "## Reading History\n\n" + "\n".join(completion_lines)
             )
+
+    if award_labels:
+        award_lines = [f"- {label}" for label in award_labels]
+        body_sections.append("## Awards\n\n" + "\n".join(award_lines))
 
     if list_notes:
         list_note_lines = [

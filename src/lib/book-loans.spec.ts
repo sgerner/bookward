@@ -5,7 +5,9 @@ import {
   getLoanUrgency,
   isValidIsoDate,
   normalizeBookLoan,
+  parseBookHoldCheckoutPayload,
   parseBookLoanPayload,
+  parseOnHoldFlagQuery,
   parseOnLoanFlagQuery,
 } from "./book-loans.js";
 import { buildViewUrl, readUrlViewState } from "./page-state.js";
@@ -139,5 +141,207 @@ describe("book-loans helpers", () => {
       onLoanOnly: true,
     });
     expect(discoverUrl.searchParams.has("on_loan_only")).toBe(false);
+  });
+
+  it("validates and normalizes library hold payloads and rejects invalid hold inputs", () => {
+    const parsed = parseBookLoanPayload({
+      direction: "hold",
+      counterparty: "  Seattle Public Library  ",
+      loaned_at: "2026-12-10",
+      hold_status: "ready",
+      queue_position: 1,
+      estimated_wait_days: 0,
+      pickup_expires_at: "2026-12-21",
+      note: "  Libby pickup  ",
+    });
+    expect(parsed).toEqual({
+      ok: true,
+      value: {
+        direction: "hold",
+        counterparty: "Seattle Public Library",
+        loaned_at: "2026-12-10",
+        due_at: null,
+        note: "Libby pickup",
+        hold_status: "ready",
+        queue_position: 1,
+        estimated_wait_days: 0,
+        pickup_expires_at: "2026-12-21",
+      },
+    });
+
+    const normalized = normalizeBookLoan({
+      id: 21,
+      candidate_id: 14,
+      read_id: null,
+      direction: "hold",
+      counterparty: "Seattle Public Library",
+      loaned_at: "2026-12-10",
+      due_at: null,
+      returned_at: null,
+      note: "Libby pickup",
+      hold_status: "ready",
+      queue_position: 1,
+      estimated_wait_days: 0,
+      pickup_expires_at: "2026-12-21",
+    });
+    expect(normalized).toMatchObject({
+      direction: "hold",
+      hold_status: "ready",
+      queue_position: 1,
+      estimated_wait_days: 0,
+      pickup_expires_at: "2026-12-21",
+    });
+
+    expect(
+      parseBookLoanPayload({
+        direction: "hold",
+        counterparty: "Seattle Public Library",
+        hold_status: "invalid_status",
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      parseBookLoanPayload({
+        direction: "hold",
+        counterparty: "Seattle Public Library",
+        queue_position: 0,
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      parseBookLoanPayload({
+        direction: "hold",
+        counterparty: "Seattle Public Library",
+        pickup_expires_at: "12/21/2026",
+      }).ok,
+    ).toBe(false);
+
+    const borrowedIgnoresHold = parseBookLoanPayload({
+      direction: "borrowed",
+      counterparty: "Seattle Public Library",
+      loaned_at: "2026-12-10",
+      hold_status: "waiting",
+      queue_position: 3,
+    });
+    expect(borrowedIgnoresHold).toEqual({
+      ok: true,
+      value: {
+        direction: "borrowed",
+        counterparty: "Seattle Public Library",
+        loaned_at: "2026-12-10",
+        due_at: null,
+        note: "",
+      },
+    });
+  });
+
+  it("computes hold pickup urgency and suppresses alerts for suspended holds", () => {
+    const today = "2026-12-18";
+    const baseHold = {
+      id: 30,
+      candidate_id: 14,
+      read_id: null,
+      direction: "hold" as const,
+      counterparty: "Central Library",
+      loaned_at: "2026-12-10",
+      due_at: null,
+      returned_at: null,
+      note: "",
+      hold_status: "ready" as const,
+      queue_position: null,
+      estimated_wait_days: null,
+      pickup_expires_at: "2026-12-21",
+    };
+
+    expect(getLoanUrgency(baseHold, today)).toBe("due_soon");
+    expect(formatLoanBadgeText(baseHold)).toBe("Hold · Central Library · Ready");
+    expect(formatLoanDueText(baseHold, today)).toBe("Pickup in 3d (2026-12-21)");
+
+    expect(
+      getLoanUrgency({ ...baseHold, pickup_expires_at: "2026-12-22" }, today),
+    ).toBe("normal");
+
+    expect(
+      getLoanUrgency({ ...baseHold, pickup_expires_at: "2026-12-16" }, today),
+    ).toBe("overdue");
+    expect(
+      formatLoanDueText({ ...baseHold, pickup_expires_at: "2026-12-16" }, today),
+    ).toBe("Pickup overdue 2d (2026-12-16)");
+
+    expect(
+      getLoanUrgency(
+        {
+          ...baseHold,
+          hold_status: "suspended",
+          pickup_expires_at: "2026-12-16",
+        },
+        today,
+      ),
+    ).toBe("normal");
+    expect(
+      formatLoanBadgeText({ ...baseHold, hold_status: "suspended" }),
+    ).toBe("Hold · Central Library · Suspended");
+
+    const waitingHold = {
+      ...baseHold,
+      hold_status: "waiting" as const,
+      queue_position: 4,
+      estimated_wait_days: 14,
+      pickup_expires_at: null,
+    };
+    expect(getLoanUrgency(waitingHold, today)).toBe("normal");
+    expect(formatLoanBadgeText(waitingHold)).toBe(
+      "Hold · Central Library · Waiting · #4",
+    );
+    expect(formatLoanDueText(waitingHold, today)).toBe("Est. wait 14d");
+
+    // A deadline left over from "ready" no longer alerts.
+    for (const hold_status of ["waiting", "suspended"] as const) {
+      const stale = { ...waitingHold, hold_status, pickup_expires_at: "2026-12-16" };
+      expect(getLoanUrgency(stale, today)).toBe("normal");
+      expect(formatLoanDueText(stale, today)).toBe("Est. wait 14d");
+    }
+  });
+
+  it("validates hold checkout payloads and round-trips on_hold_only URL state", () => {
+    expect(parseBookHoldCheckoutPayload(null)).toEqual({ ok: true, value: {} });
+    expect(
+      parseBookHoldCheckoutPayload({
+        loaned_at: "2026-12-19",
+        due_at: "2027-01-02",
+        note: "  Picked up  ",
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        loaned_at: "2026-12-19",
+        due_at: "2027-01-02",
+        note: "Picked up",
+      },
+    });
+    expect(parseBookHoldCheckoutPayload({ due_at: "not-a-date" }).ok).toBe(
+      false,
+    );
+
+    expect(parseOnHoldFlagQuery("1")).toBe(true);
+    expect(parseOnHoldFlagQuery("false")).toBe(false);
+
+    const base = new URL("https://bookward.test/");
+    const savedUrl = buildViewUrl(base, {
+      view: "saved",
+      onHoldOnly: true,
+    });
+    expect(savedUrl.searchParams.get("on_hold_only")).toBe("1");
+
+    const parsed = readUrlViewState(savedUrl);
+    expect(parsed.view).toBe("saved");
+    expect(parsed.onHoldOnly).toBe(true);
+    expect(parsed.onLoanOnly).toBeUndefined();
+
+    const discoverUrl = buildViewUrl(base, {
+      view: "discover",
+      onHoldOnly: true,
+    });
+    expect(discoverUrl.searchParams.has("on_hold_only")).toBe(false);
   });
 });

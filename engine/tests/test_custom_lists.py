@@ -934,3 +934,122 @@ def test_reset_profile_history_compacts_custom_lists_and_updates_exports(
     summary_no_table = reset_profile_history()
     assert summary_no_table["reset"] is True
 
+
+def test_custom_list_detail_projects_isbns_and_book_formats(database) -> None:
+    with transaction() as con:
+        r_isbn13 = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, isbn, book_format, source) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "The Left Hand of Darkness",
+                    "Ursula K. Le Guin",
+                    5.0,
+                    "2026-01-10",
+                    "978-0-441-47812-5",
+                    "print",
+                    "manual",
+                ),
+            ).lastrowid
+        )
+        r_isbn10 = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, isbn, book_format, source) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "Piranesi",
+                    "Susanna Clarke",
+                    4.5,
+                    "2026-02-01",
+                    "163557563X",
+                    "ebook",
+                    "manual",
+                ),
+            ).lastrowid
+        )
+        c_both = int(
+            con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key, isbn13, isbn10, book_format) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "The Dispossessed",
+                    "Ursula K. Le Guin",
+                    "saved",
+                    "the dispossessed::ursula k le guin",
+                    "9780061054884",
+                    "0061054887",
+                    "print",
+                ),
+            ).lastrowid
+        )
+        c_none = int(
+            con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    "A Memory Called Empire",
+                    "Arkady Martine",
+                    "saved",
+                    "a memory called empire::arkady martine",
+                ),
+            ).lastrowid
+        )
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        created = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Bookstore Trip", "description": "Paperbacks to look up"},
+        ).json()
+        list_id = created["id"]
+
+        client.post(
+            f"/api/lists/{list_id}/items",
+            headers=headers,
+            json={"candidate_id": c_both, "note": "Check trade paperback"},
+        )
+        client.post(
+            f"/api/lists/{list_id}/items",
+            headers=headers,
+            json={"read_id": r_isbn13, "note": "Gift copy"},
+        )
+        client.post(
+            f"/api/lists/{list_id}/items",
+            headers=headers,
+            json={"read_id": r_isbn10},
+        )
+        client.post(
+            f"/api/lists/{list_id}/items",
+            headers=headers,
+            json={"candidate_id": c_none},
+        )
+
+        res = client.get(f"/api/lists/{list_id}", headers=headers)
+        assert res.status_code == 200
+        items = res.json()["items"]
+        assert [item["position"] for item in items] == [1, 2, 3, 4]
+
+        assert items[0]["title"] == "The Dispossessed"
+        assert items[0]["isbn13"] == "9780061054884"
+        assert items[0]["isbn10"] == "0061054887"
+        assert items[0]["isbn"] == "9780061054884"
+        assert items[0]["book_format"] == "print"
+
+        assert items[1]["title"] == "The Left Hand of Darkness"
+        assert items[1]["isbn13"] == "9780441478125"
+        assert items[1]["isbn"] == "9780441478125"
+        assert items[1]["book_format"] == "print"
+
+        assert items[2]["title"] == "Piranesi"
+        assert items[2]["isbn10"] == "163557563X"
+        assert items[2]["isbn"] == "9781635575637"
+        assert items[2]["book_format"] == "ebook"
+
+        assert items[3]["title"] == "A Memory Called Empire"
+        assert items[3]["isbn13"] is None
+        assert items[3]["isbn10"] is None
+        assert items[3]["isbn"] is None
+        assert items[3]["book_format"] is None
+
+

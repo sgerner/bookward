@@ -5,7 +5,9 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Literal
 
+from .book_awards import award_dedupe_key
 from .book_loans import BookLoanTransferConflictError
+from .book_relationships import reparent_book_relationships_in_connection
 from .custom_lists import (
     CUSTOM_LIST_NOTE_MERGE_SEPARATOR,
     MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
@@ -141,9 +143,9 @@ def _validate_book_loan_transfer(
         else:
             subject = "the shortlisted book and the matching reading history entry"
         message = (
-            f"Cannot {action}: both {subject} have different active loans "
+            f"Cannot {action}: both {subject} have different active loans or holds "
             f"({source_active['counterparty']} and {target_active['counterparty']}). "
-            f"Return or clear one of the active loans and try again."
+            f"Return the loan or cancel the hold on one of them and try again."
         )
         raise BookLoanTransferConflictError(
             message,
@@ -185,6 +187,7 @@ def transfer_book_links_in_connection(
             "custom_list_items": 0,
             "reading_challenge_prompts": 0,
             "book_loans": 0,
+            "book_relationships": 0,
         }
 
     # --- Phase 1: Pre-flight validation (read-only) ---
@@ -221,6 +224,7 @@ def transfer_book_links_in_connection(
         target_kind=target_kind,
         target_id=clean_target_id,
     )
+    has_awards_table = _table_exists(con, "book_awards")
 
     has_challenge_tables = _table_exists(con, "reading_challenge_prompts") and _table_exists(
         con, "reading_challenges"
@@ -328,8 +332,89 @@ def transfer_book_links_in_connection(
             )
             transferred_loans = int(cur.rowcount or 0)
 
+    rel_transfer = reparent_book_relationships_in_connection(
+        con,
+        source_kind=source_kind,
+        source_ids=[clean_source_id],
+        target_kind=target_kind,
+        target_id=clean_target_id,
+    )
+    transferred_awards = 0
+    if has_awards_table:
+        if source_kind == "candidate":
+            existing_target_rows = con.execute(
+                "SELECT id, award_name, award_year, honor_level, category "
+                "FROM book_awards WHERE read_id = ?",
+                (clean_target_id,),
+            ).fetchall()
+            target_keys = {award_dedupe_key(dict(row)) for row in existing_target_rows}
+            source_award_rows = con.execute(
+                "SELECT id, award_name, award_year, honor_level, category "
+                "FROM book_awards "
+                "WHERE candidate_id = ? AND (read_id IS NULL OR read_id != ?) "
+                "ORDER BY id ASC",
+                (clean_source_id, clean_target_id),
+            ).fetchall()
+            for award_row in source_award_rows:
+                award_id = int(award_row["id"])
+                key = award_dedupe_key(dict(award_row))
+                if key in target_keys:
+                    con.execute(
+                        "DELETE FROM book_awards WHERE id = ?",
+                        (award_id,),
+                    )
+                else:
+                    con.execute(
+                        "UPDATE book_awards "
+                        "SET candidate_id = NULL, read_id = ?, updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = ?",
+                        (clean_target_id, award_id),
+                    )
+                    target_keys.add(key)
+                    transferred_awards += 1
+        else:
+            existing_target_rows = con.execute(
+                "SELECT id, award_name, award_year, honor_level, category "
+                "FROM book_awards WHERE candidate_id = ?",
+                (clean_target_id,),
+            ).fetchall()
+            target_keys_by_id = {
+                int(row["id"]): award_dedupe_key(dict(row))
+                for row in existing_target_rows
+            }
+            target_keys = set(target_keys_by_id.values())
+            source_award_rows = con.execute(
+                "SELECT id, candidate_id, award_name, award_year, honor_level, category "
+                "FROM book_awards WHERE read_id = ? ORDER BY id ASC",
+                (clean_source_id,),
+            ).fetchall()
+            for award_row in source_award_rows:
+                award_id = int(award_row["id"])
+                key = award_dedupe_key(dict(award_row))
+                already_on_target_other_row = (
+                    key in target_keys
+                    and target_keys_by_id.get(award_id) != key
+                )
+                if already_on_target_other_row:
+                    con.execute(
+                        "DELETE FROM book_awards WHERE id = ?",
+                        (award_id,),
+                    )
+                else:
+                    con.execute(
+                        "UPDATE book_awards "
+                        "SET candidate_id = ?, read_id = NULL, updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = ?",
+                        (clean_target_id, award_id),
+                    )
+                    target_keys.add(key)
+                    target_keys_by_id[award_id] = key
+                    transferred_awards += 1
+
     return {
         "custom_list_items": transferred_list_items,
         "reading_challenge_prompts": transferred_prompts,
         "book_loans": transferred_loans,
+        "book_relationships": rel_transfer["moved"],
+        "book_awards": transferred_awards,
     }

@@ -4777,7 +4777,12 @@ describe("+page.svelte URL state & Read history initial render", () => {
       makeSavedBook(8102, "Plain Ebook Two"),
     ];
 
-    for (const query of ["owned_only=1", "book_format=audiobook", "on_loan_only=1"]) {
+    for (const query of [
+      "owned_only=1",
+      "book_format=audiobook",
+      "on_loan_only=1",
+      "on_hold_only=1",
+    ]) {
       mockPage.url = new URL(`http://bookward.test/?view=saved&${query}`);
       mockPage.shallow = null;
       const zeroMatchData = await load({

@@ -5,6 +5,8 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
+from .isbn import isbn_parts, normalize_isbn_identifier
+
 MAX_CUSTOM_LIST_NAME_LENGTH = 80
 MAX_CUSTOM_LIST_DESCRIPTION_LENGTH = 500
 MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH = 500
@@ -170,6 +172,28 @@ def list_custom_lists_in_connection(con: sqlite3.Connection) -> list[dict[str, A
     ]
 
 
+def _extract_item_isbns(
+    row: sqlite3.Row, *, is_read: bool
+) -> tuple[str | None, str | None, str | None]:
+    if is_read:
+        raw = str(row["read_isbn"] or "").strip()
+        if not raw:
+            return None, None, None
+        isbn13, isbn10 = isbn_parts(raw)
+        if not isbn13 and not isbn10:
+            compact = normalize_isbn_identifier(raw)
+            if len(compact) == 13:
+                isbn13 = compact
+            elif len(compact) == 10:
+                isbn10 = compact
+        primary = isbn13 or isbn10 or raw
+        return isbn13 or None, isbn10 or None, primary or None
+    isbn13 = str(row["candidate_isbn13"] or "").strip()
+    isbn10 = str(row["candidate_isbn10"] or "").strip()
+    primary = isbn13 or isbn10
+    return isbn13 or None, isbn10 or None, primary or None
+
+
 def _serialize_item_row(row: sqlite3.Row) -> dict[str, Any]:
     is_read = row["read_id"] is not None
     raw_rating = row["read_rating"]
@@ -181,6 +205,11 @@ def _serialize_item_row(row: sqlite3.Row) -> dict[str, Any]:
                 rating = int(numeric) if numeric.is_integer() else numeric
         except (TypeError, ValueError):
             rating = None
+    isbn13, isbn10, isbn = _extract_item_isbns(row, is_read=is_read)
+    raw_format = (
+        row["read_book_format"] if is_read else row["candidate_book_format"]
+    )
+    book_format = str(raw_format or "").strip().lower() or None
     return {
         "id": int(row["id"]),
         "list_id": int(row["list_id"]),
@@ -197,6 +226,10 @@ def _serialize_item_row(row: sqlite3.Row) -> dict[str, Any]:
         "rating": rating if is_read else None,
         "read_at": str(row["read_at"] or "") or None if is_read else None,
         "cover_url": str(row["candidate_cover_url"] or "") if not is_read else "",
+        "isbn13": isbn13,
+        "isbn10": isbn10,
+        "isbn": isbn,
+        "book_format": book_format,
         "created_at": str(row["created_at"] or ""),
         "updated_at": str(row["updated_at"] or ""),
     }
@@ -218,8 +251,11 @@ def get_custom_list_detail_in_connection(
         "i.created_at, i.updated_at, "
         "c.title AS candidate_title, c.author AS candidate_author, "
         "c.status AS candidate_status, c.cover_url AS candidate_cover_url, "
+        "c.isbn13 AS candidate_isbn13, c.isbn10 AS candidate_isbn10, "
+        "c.book_format AS candidate_book_format, "
         "r.title AS read_title, r.author AS read_author, "
-        "r.rating AS read_rating, r.read_at AS read_at "
+        "r.rating AS read_rating, r.read_at AS read_at, "
+        "r.isbn AS read_isbn, r.book_format AS read_book_format "
         "FROM custom_list_items i "
         "LEFT JOIN candidates c ON c.id = i.candidate_id "
         "LEFT JOIN reads r ON r.id = i.read_id "

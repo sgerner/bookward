@@ -14,6 +14,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import date
 from typing import Any, Literal
 
+from .book_awards import format_award_display, normalize_honor_level_filter
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
 from .database import normalize_contributor_credit, rows
 from .identity import (
@@ -25,6 +26,11 @@ from .identity import (
 )
 from .ingestion import parse_page_count
 from .ranking import normalize_subjects
+from .world_coverage import (
+    is_translated_book,
+    normalize_country,
+    normalize_original_language,
+)
 
 MIN_PUBLICATION_YEAR = 1000
 MAX_PUBLICATION_YEAR = 2100
@@ -304,6 +310,34 @@ def _normalize_author_familiarity(author_familiarity: str | None) -> str | None:
     return None
 
 
+def _matches_book_awards(
+    raw_awards: Any,
+    *,
+    award_norm: str,
+    honor_level: str | None,
+) -> bool:
+    if not isinstance(raw_awards, Sequence) or isinstance(raw_awards, (str, bytes)):
+        return False
+    for entry in raw_awards:
+        if not isinstance(entry, Mapping):
+            continue
+        if honor_level is not None:
+            entry_honor = str(entry.get("honor_level") or "").strip().lower()
+            if entry_honor != honor_level:
+                continue
+        if award_norm:
+            haystacks = (
+                str(entry.get("award_name") or "").casefold(),
+                str(entry.get("category") or "").casefold(),
+                str(entry.get("award_year") or "").casefold(),
+                format_award_display(entry).casefold(),
+            )
+            if not any(award_norm in text for text in haystacks):
+                continue
+        return True
+    return False
+
+
 def _matches_recommendation_filter(
     item: dict[str, Any],
     *,
@@ -325,7 +359,13 @@ def _matches_recommendation_filter(
     book_format: str | None = None,
     narrator: str | None = None,
     translator: str | None = None,
+    translated_only: bool = False,
+    original_language: str | None = None,
+    country: str | None = None,
     on_loan_only: bool = False,
+    on_hold_only: bool = False,
+    award: str | None = None,
+    honor_level: str | None = None,
     today: date | None = None,
 ) -> bool:
     clean_search_mode = str(search_mode or "literal").strip().casefold()
@@ -342,6 +382,12 @@ def _matches_recommendation_filter(
     clean_book_format = _normalize_book_format_filter(book_format)
     narrator_norm = (normalize_contributor_credit(narrator) or "").casefold()
     translator_norm = (normalize_contributor_credit(translator) or "").casefold()
+    award_norm = (award or "").strip().casefold()
+    clean_honor_level = normalize_honor_level_filter(honor_level)
+    original_language_norm = (
+        normalize_original_language(original_language) or ""
+    ).casefold()
+    country_norm = (normalize_country(country) or "").casefold()
     excluded_norms = {
         value.strip().casefold()
         for value in (exclude_genres or ())
@@ -362,7 +408,13 @@ def _matches_recommendation_filter(
         and clean_book_format is None
         and not narrator_norm
         and not translator_norm
+        and not translated_only
+        and not original_language_norm
+        and not country_norm
         and not on_loan_only
+        and not on_hold_only
+        and not award_norm
+        and clean_honor_level is None
     ):
         return True
     if owned_only and not bool(item.get("owned")):
@@ -380,8 +432,42 @@ def _matches_recommendation_filter(
         ).casefold()
         if translator_norm not in item_translator:
             return False
-    if on_loan_only and not item.get("active_loan"):
+    if on_loan_only or on_hold_only:
+        active_loan = item.get("active_loan")
+        if not isinstance(active_loan, Mapping):
+            return False
+        loan_direction = str(active_loan.get("direction") or "").strip().lower()
+        if on_loan_only and on_hold_only:
+            if loan_direction not in ("lent", "borrowed", "hold"):
+                return False
+        elif on_hold_only:
+            if loan_direction != "hold":
+                return False
+        else:
+            if loan_direction not in ("lent", "borrowed"):
+                return False
+    if award_norm or clean_honor_level is not None:
+        if not _matches_book_awards(
+            item.get("awards"),
+            award_norm=award_norm,
+            honor_level=clean_honor_level,
+        ):
+            return False
+    if translated_only and not is_translated_book(
+        translator=item.get("translator"),
+        original_language=item.get("original_language"),
+    ):
         return False
+    if original_language_norm:
+        item_language = (
+            normalize_original_language(item.get("original_language")) or ""
+        ).casefold()
+        if item_language != original_language_norm:
+            return False
+    if country_norm:
+        item_country = (normalize_country(item.get("country")) or "").casefold()
+        if item_country != country_norm:
+            return False
     if published_after is not None or published_before is not None:
         release_year = _parse_publication_year(
             item.get("release_date"),
@@ -487,6 +573,7 @@ def _matches_recommendation_filter(
         haystack = (
             f"{item.get('title', '')} {item.get('author', '')} "
             f"{item.get('narrator') or ''} {item.get('translator') or ''} "
+            f"{item.get('original_language') or ''} {item.get('country') or ''} "
             f"{series_label} {series_name} "
             f"{' '.join(genres)} {item.get('description', '')} {item.get('note', '')}"
         ).casefold()

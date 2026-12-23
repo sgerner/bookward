@@ -53,10 +53,15 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       audio_minutes: null,
       narrator: null,
       translator: null,
+      original_language: null,
+      country: null,
       shelf_location: null,
       acquisition_source: null,
       acquired_at: null,
       purchase_price: null,
+      copy_condition: null,
+      inventory_status: null,
+      last_verified_at: null,
       recommended_by: null,
       moods: [],
       pace: null,
@@ -99,10 +104,15 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       audio_minutes: null,
       narrator: "Moira Quirk",
       translator: "Ken Liu",
+      original_language: null,
+      country: null,
       shelf_location: null,
       acquisition_source: null,
       acquired_at: null,
       purchase_price: null,
+      copy_condition: null,
+      inventory_status: null,
+      last_verified_at: null,
       recommended_by: null,
       moods: [],
       pace: null,
@@ -153,10 +163,15 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       audio_minutes: null,
       narrator: null,
       translator: null,
+      original_language: null,
+      country: null,
       shelf_location: "Living Room – Shelf B",
       acquisition_source: "Powell's",
       acquired_at: "2025-11",
       purchase_price: "$18.50",
+      copy_condition: null,
+      inventory_status: null,
+      last_verified_at: null,
       recommended_by: null,
       moods: [],
       pace: null,
@@ -246,7 +261,90 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       400,
     );
     expect((await PUT(makeEvent("14", { moods: "dark" }))).status).toBe(400);
+    expect((await PUT(makeEvent("14", { copy_condition: "mint" }))).status).toBe(
+      400,
+    );
+    expect(
+      (await PUT(makeEvent("14", { inventory_status: "lost" }))).status,
+    ).toBe(400);
+    expect(
+      (await PUT(makeEvent("14", { last_verified_at: "2026-04" }))).status,
+    ).toBe(400);
+    expect(
+      (await PUT(makeEvent("14", { last_verified_at: "2026-02-30" }))).status,
+    ).toBe(400);
     expect(mockedEngine).not.toHaveBeenCalled();
+  });
+
+  it("forwards copy_condition, inventory_status, and last_verified_at updates and clears to null", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 14,
+      owned: true,
+      book_format: "print",
+      copy_condition: "fine",
+      inventory_status: "present",
+      last_verified_at: "2026-12-22",
+      status: "saved",
+      job_id: null,
+    });
+
+    const response = await PUT(
+      makeEvent("14", {
+        copy_condition: " Fine ",
+        inventory_status: "PRESENT",
+        last_verified_at: "2026-12-22",
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngine).toHaveBeenCalledWith(
+      "/api/recommendations/14/metadata",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          copy_condition: "fine",
+          inventory_status: "present",
+          last_verified_at: "2026-12-22",
+        }),
+      },
+    );
+    expect(await response.json()).toMatchObject({
+      id: 14,
+      copy_condition: "fine",
+      inventory_status: "present",
+      last_verified_at: "2026-12-22",
+      job_id: null,
+    });
+
+    mockedEngine.mockResolvedValueOnce({
+      id: 14,
+      owned: true,
+      book_format: "print",
+      copy_condition: null,
+      inventory_status: null,
+      last_verified_at: null,
+      status: "saved",
+      job_id: null,
+    });
+    const clearResp = await PUT(
+      makeEvent("14", {
+        copy_condition: "",
+        inventory_status: null,
+        last_verified_at: null,
+      }),
+    );
+    expect(clearResp.status).toBe(200);
+    expect(mockedEngine).toHaveBeenLastCalledWith(
+      "/api/recommendations/14/metadata",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          copy_condition: null,
+          inventory_status: null,
+          last_verified_at: null,
+        }),
+      },
+    );
   });
 
   it("forwards valid audio_minutes updates and null clears to the engine", async () => {

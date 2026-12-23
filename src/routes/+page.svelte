@@ -3,7 +3,7 @@
   import { fallbackBackupStatus } from "#lib/backup-status.js";
   import { goto, refreshAll } from "$app/navigation";
   import { page } from "$app/state";
-  import { onMount, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { flip } from "svelte/animate";
   import { SvelteMap } from "svelte/reactivity";
   import { Tween } from "svelte/motion";
@@ -24,6 +24,7 @@
     Clock,
     Columns2,
     Compass,
+    Copy,
     Download,
     EllipsisVertical,
     ExternalLink,
@@ -33,6 +34,7 @@
     ListOrdered,
     NotebookPen,
     Plus,
+    Printer,
     RefreshCw,
     RotateCcwClock,
     Search,
@@ -58,10 +60,25 @@
   import LogoutMenuForm from "#lib/components/LogoutMenuForm.svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import ExternalLookupControl from "#lib/components/reader/ExternalLookupControl.svelte";
+  import BookRelationshipsControl from "#lib/components/reader/BookRelationshipsControl.svelte";
   import CustomListPicker from "#lib/components/reader/CustomListPicker.svelte";
   import CustomListsPanel from "#lib/components/reader/CustomListsPanel.svelte";
+  import PrintableChecklistSheet from "#lib/components/reader/PrintableChecklistSheet.svelte";
+  import {
+    normalizeBookRelationships,
+    type BookRelationshipBookRef,
+    type BookRelationshipRecord,
+    showsBookRelationships,
+  } from "#lib/book-relationships.js";
   import SavedViewsBar from "#lib/components/reader/SavedViewsBar.svelte";
   import ShortlistInsightsCard from "#lib/components/reader/ShortlistInsightsCard.svelte";
+  import {
+    buildShortlistChecklistItems,
+    copyChecklistMarkdown,
+    createChecklistPrintController,
+    formatChecklistMarkdown,
+    formatShortlistFilterSummary,
+  } from "#lib/printable-checklist.js";
   import {
     computeShortlistInsights,
     formatShortlistAgeBucketLabel,
@@ -69,6 +86,16 @@
     type ShortlistAgeBucketFilter,
     type ShortlistAgeBucketKey,
   } from "#lib/shortlist-insights.js";
+  import {
+    DEFAULT_READING_SPEED_PREFERENCES,
+    formatTimeBudgetBucketLabel,
+    loadReadingSpeedPreferences,
+    matchesTimeBudgetBucket,
+    saveReadingSpeedPreferences,
+    type ReadingSpeedPreferences,
+    type ShortlistTimeBudgetFilter,
+    type ShortlistTimeBudgetKey,
+  } from "#lib/reading-time.js";
   import {
     normalizeCustomLists,
     type CustomListSummary,
@@ -95,13 +122,29 @@
     normalizeContributorCredit,
   } from "#lib/reading-history-metadata.js";
   import {
+    isBorrowedOrLentLoan,
+    isLibraryHold,
     normalizeBookLoan,
+    type BookHoldCheckoutInput,
     type BookLoan,
     type BookLoanInput,
   } from "#lib/book-loans.js";
   import BookLoanControls from "#lib/components/reader/BookLoanControls.svelte";
+  import BookAwardControls from "#lib/components/reader/BookAwardControls.svelte";
   import BookShelfAcquisitionControls from "#lib/components/reader/BookShelfAcquisitionControls.svelte";
   import BookMoodPaceControls from "#lib/components/reader/BookMoodPaceControls.svelte";
+  import {
+    formatAwardBadgeText,
+    HONOR_LEVEL_OPTIONS,
+    matchesBookAwardFilter,
+    MAX_AWARD_NAME_LENGTH,
+    normalizeBookAward,
+    normalizeBookAwards,
+    normalizeHonorLevelFilter,
+    type BookAward,
+    type BookAwardInput,
+    type HonorLevelFilter,
+  } from "#lib/book-awards.js";
   import {
     MOOD_OPTIONS,
     PACE_OPTIONS,
@@ -115,14 +158,25 @@
     type BookPaceFilter,
   } from "#lib/mood-pace.js";
   import {
+    COPY_CONDITION_LABELS,
+    COPY_CONDITION_VALUES,
     MAX_RECOMMENDED_BY_LENGTH,
     collectDistinctMetadataValues,
+    computeShelfAuditSummary,
+    matchesCopyConditionFilter,
+    matchesInventoryStatusFilter,
     matchesMetadataFilter,
     normalizeAcquiredAt,
     normalizeAcquisitionSource,
+    normalizeCopyCondition,
+    normalizeInventoryStatus,
+    normalizeLastVerifiedAt,
     normalizePurchasePrice,
     normalizeRecommendedBy,
     normalizeShelfLocation,
+    type CopyCondition,
+    type InventoryStatus,
+    type InventoryStatusFilter,
     type ShelfAcquisitionMetadata,
   } from "#lib/shelf-acquisition.js";
   import {
@@ -230,6 +284,15 @@
     clientFetchErrorMessage,
     payloadErrorMessage,
   } from "#lib/client-errors.js";
+  import {
+    COMMON_COUNTRY_OPTIONS,
+    COMMON_LANGUAGE_OPTIONS,
+    MAX_COUNTRY_LENGTH,
+    MAX_ORIGINAL_LANGUAGE_LENGTH,
+    matchesWorldCoverageFilter,
+    normalizeCountry,
+    normalizeOriginalLanguage,
+  } from "#lib/world-coverage.js";
   import {
     createNotificationChannels,
     type TransientNotice,
@@ -947,6 +1010,20 @@
         : "all",
     ),
   );
+  let discoverAward = $state(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? (initialUrlState.award ?? "")
+        : "",
+    ),
+  );
+  let discoverHonorLevel = $state<HonorLevelFilter>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizeHonorLevelFilter(initialUrlState.honorLevel)
+        : "",
+    ),
+  );
   let discoverSort = $state<DiscoverSort>(
     untrack(() =>
       initialUrlState.view === "discover" && !initialUrlState.digestMode
@@ -1001,6 +1078,13 @@
         : false,
     ),
   );
+  let savedOnHoldOnly = $state(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? Boolean(initialUrlState.onHoldOnly ?? initialUrlState.savedOnHoldOnly)
+        : false,
+    ),
+  );
   let savedMoods = $state<BookMood[]>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -1008,6 +1092,26 @@
         : [],
     ),
   );
+  const initialWorldFilters = (view: "discover" | "saved") =>
+    untrack(() =>
+      initialUrlState.view === view && !initialUrlState.digestMode
+        ? initialUrlState
+        : null,
+    );
+  let discoverTranslatedOnly = $state(
+    Boolean(initialWorldFilters("discover")?.translatedOnly),
+  );
+  let discoverOriginalLanguage = $state(
+    initialWorldFilters("discover")?.originalLanguage ?? "",
+  );
+  let discoverCountry = $state(initialWorldFilters("discover")?.country ?? "");
+  let savedTranslatedOnly = $state(
+    Boolean(initialWorldFilters("saved")?.translatedOnly),
+  );
+  let savedOriginalLanguage = $state(
+    initialWorldFilters("saved")?.originalLanguage ?? "",
+  );
+  let savedCountry = $state(initialWorldFilters("saved")?.country ?? "");
   let savedPace = $state<BookPaceFilter>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -1016,9 +1120,19 @@
     ),
   );
   let savedShelfLocationFilter = $state("");
+  let savedInventoryStatusFilter = $state<InventoryStatusFilter>("all");
+  let savedCopyConditionFilter = $state("");
   let savedAcquisitionSourceFilter = $state("");
   let savedRecommendedByFilter = $state("");
   let savedAgeBucket = $state<ShortlistAgeBucketFilter>("");
+  let savedTimeBudget = $state<ShortlistTimeBudgetFilter>("");
+  let readingSpeedPreferences = $state<ReadingSpeedPreferences>({
+    ...DEFAULT_READING_SPEED_PREFERENCES,
+  });
+  const readingSpeedProfileId = $derived(data.user?.profile_id);
+  $effect(() => {
+    readingSpeedPreferences = loadReadingSpeedPreferences(readingSpeedProfileId);
+  });
   let savedLength = $state<BookLengthBucket>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -1066,6 +1180,18 @@
       initialUrlState.view === "saved"
         ? readReleaseStatus(initialUrlState.releaseStatus)
         : "all",
+    ),
+  );
+  let savedAward = $state(
+    untrack(() =>
+      initialUrlState.view === "saved" ? (initialUrlState.award ?? "") : "",
+    ),
+  );
+  let savedHonorLevel = $state<HonorLevelFilter>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizeHonorLevelFilter(initialUrlState.honorLevel)
+        : "",
     ),
   );
   let decisionsGenre = $state("");
@@ -1188,6 +1314,7 @@
     initialDiscoverSeriesKey !== "" ||
     initialDiscoverAuthorFamiliarityKey !== "" ||
     initialDiscoverReleaseStatusKey !== "" ||
+    Boolean(initialUrlState.award || initialUrlState.honorLevel) ||
     initialDiscoverSortKey !== "";
   type DiscoverSliceFilterFields = {
     q?: string | null;
@@ -1204,6 +1331,11 @@
     series_mode?: SeriesMode | null;
     author_familiarity?: AuthorFamiliarity | null;
     release_status?: ReleaseStatus | null;
+    award?: string | null;
+    honor_level?: HonorLevelFilter | null;
+    translated_only?: boolean | null;
+    original_language?: string | null;
+    country?: string | null;
     sort?: DiscoverSort | null;
   };
   function buildDiscoverSliceFilterKey(slice: DiscoverSliceFilterFields): string {
@@ -1228,6 +1360,11 @@
       authorFamiliarityKey:
         authorFamiliarity !== "all" ? authorFamiliarity : "",
       releaseStatusKey: releaseStatus !== "all" ? releaseStatus : "",
+      awardKey: slice.award ?? "",
+      honorLevelKey: slice.honor_level ?? "",
+      translatedOnly: slice.translated_only ?? false,
+      originalLanguage: slice.original_language ?? "",
+      country: slice.country ?? "",
       sortKey: sort !== "score" ? sort : "",
     });
   }
@@ -1246,6 +1383,11 @@
         seriesKey: initialDiscoverSeriesKey,
         authorFamiliarityKey: initialDiscoverAuthorFamiliarityKey,
         releaseStatusKey: initialDiscoverReleaseStatusKey,
+        awardKey: initialUrlState.award ?? "",
+        honorLevelKey: initialUrlState.honorLevel ?? "",
+        translatedOnly: initialUrlState.translatedOnly ?? false,
+        originalLanguage: initialUrlState.originalLanguage ?? "",
+        country: initialUrlState.country ?? "",
         sortKey: initialDiscoverSortKey,
       })
     : "";
@@ -1266,6 +1408,11 @@
       seriesKey: initialDiscoverSeriesKey,
       authorFamiliarityKey: initialDiscoverAuthorFamiliarityKey,
       releaseStatusKey: initialDiscoverReleaseStatusKey,
+      awardKey: initialUrlState.award ?? "",
+      honorLevelKey: initialUrlState.honorLevel ?? "",
+      translatedOnly: initialUrlState.translatedOnly ?? false,
+      originalLanguage: initialUrlState.originalLanguage ?? "",
+      country: initialUrlState.country ?? "",
       sortKey: initialDiscoverSortKey,
     });
     return buildDiscoverSliceFilterKey(slice) === expectedKey ? slice : null;
@@ -1424,6 +1571,13 @@
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? normalizeDiscoverSort(initialUrlState.discoverSort)
       : "score";
+  let previousDiscoverFilterTranslatedOnly = untrack(
+    () => discoverTranslatedOnly,
+  );
+  let previousDiscoverFilterOriginalLanguage = untrack(() =>
+    discoverOriginalLanguage.trim(),
+  );
+  let previousDiscoverFilterCountry = untrack(() => discoverCountry.trim());
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   const initialDecisionApiStatus =
@@ -1734,6 +1888,8 @@
   let bookFormatOverrides = $state<Record<number, BookFormat | null>>({});
   let bookNarratorOverrides = $state<Record<number, string | null>>({});
   let bookTranslatorOverrides = $state<Record<number, string | null>>({});
+  let bookOriginalLanguageOverrides = $state<Record<number, string | null>>({});
+  let bookCountryOverrides = $state<Record<number, string | null>>({});
   let bookAudioMinutesOverrides = $state<Record<number, number | null>>({});
   let bookRecommendedByOverrides = $state<Record<number, string | null>>({});
   let bookShelfAcquisitionOverrides = $state<
@@ -1749,10 +1905,13 @@
   let dnfDraftAffectsTaste = $state<boolean>(true);
   let dnfRevisitLaterOnly = $state(false);
   let bookLoanOverrides = $state<Record<number, BookLoan | null>>({});
+  let bookAwardOverrides = $state<Record<number, BookAward[]>>({});
   let pendingBookMetadataIds = $state<Set<number>>(new Set());
   let bookMetadataErrors = $state<Record<number, string>>({});
   let pendingBookLoanIds = $state<Set<number>>(new Set());
   let bookLoanErrors = $state<Record<number, string>>({});
+  let pendingBookAwardIds = $state<Set<number>>(new Set());
+  let bookAwardErrors = $state<Record<number, string>>({});
   let bookMetadataEpoch = 0;
   let shortlistPositionDrafts = $state<Record<number, string>>({});
   let shortlistPositionErrors = $state<Record<number, string>>({});
@@ -1768,6 +1927,51 @@
     reloadDetail: (id?: number | null) => Promise<void>;
   } | null>(null);
   let customListsFetchSeq = 0;
+  let bookRelationships = $state<BookRelationshipRecord[]>([]);
+  let bookRelationshipsFetchSeq = 0;
+
+  async function loadBookRelationships() {
+    const seq = ++bookRelationshipsFetchSeq;
+    try {
+      const response = await fetch("/api/relationships", {
+        headers: { ...profileHeaders },
+      });
+      if (!response.ok) return;
+      const payload = (await response.json().catch(() => ({}))) as {
+        relationships?: unknown;
+      };
+      if (seq !== bookRelationshipsFetchSeq) return;
+      bookRelationships = normalizeBookRelationships(payload.relationships);
+    } catch {
+      // Non-fatal: relationship controls surface their own inline errors.
+    }
+  }
+
+  let focusReadId = $state<number | null>(null);
+
+  function navigateToLinkedBook(book: BookRelationshipBookRef) {
+    if (book.book_type === "candidate" && book.candidate_id) {
+      const targetId = book.candidate_id;
+      clearFiltersForView("saved");
+      go("saved");
+      void tick().then(() => {
+        if (typeof document === "undefined") return;
+        const card = document.querySelector<HTMLElement>(
+          `article[data-book-card="${targetId}"]`,
+        );
+        if (card) {
+          jumpToSpotlightCard(targetId);
+        } else if (book.title.trim()) {
+          setSearchForView("saved", book.title.trim());
+        }
+      });
+      return;
+    }
+    if (book.book_type === "read" && book.read_id) {
+      focusReadId = book.read_id;
+      go("decisions", "read");
+    }
+  }
 
   async function loadCustomLists(force = false) {
     if (!force && customListsLoaded) return;
@@ -1811,6 +2015,9 @@
     customListsLoaded = false;
     customListsPanelOpen = false;
     selectedCustomListId = null;
+    shortlistChecklistAnnouncement = "";
+    bookRelationships = [];
+    bookRelationshipsFetchSeq += 1;
   });
 
   $effect(() => {
@@ -1820,6 +2027,14 @@
       customListsPanelOpen
     ) {
       void loadCustomLists(false);
+    }
+  });
+
+  // Reload on every visit: reads and shortlist books change from other views.
+  $effect(() => {
+    void data.user?.profile_id;
+    if (showsBookRelationships(activeView, decisionFilter)) {
+      untrack(() => void loadBookRelationships());
     }
   });
   const hasUncommittedBookStatusOverrides = $derived(
@@ -1977,6 +2192,16 @@
     if (view === "discover") return discoverReleaseStatus;
     return "all";
   }
+  function awardForView(view: FilterableView): string {
+    if (view === "saved") return savedAward;
+    if (view === "discover") return discoverAward;
+    return "";
+  }
+  function honorLevelForView(view: FilterableView): HonorLevelFilter {
+    if (view === "saved") return savedHonorLevel;
+    if (view === "discover") return discoverHonorLevel;
+    return "";
+  }
   function excludeGenreSelectValue(view: FilterableView): string {
     // Track reactive exclusions so Svelte resets the select back to its placeholder after each pick.
     void excludedGenresForView(view).length;
@@ -2053,6 +2278,8 @@
       publishedAfter?: number | null;
       publishedBefore?: number | null;
       releaseStatus?: ReleaseStatus;
+      award?: string;
+      honorLevel?: HonorLevelFilter;
       seriesMode?: SeriesMode;
       authorFamiliarity?: AuthorFamiliarity;
       length?: BookLengthBucket;
@@ -2060,6 +2287,7 @@
       ownedOnly?: boolean;
       bookFormat?: BookFormatFilter;
       onLoanOnly?: boolean;
+      onHoldOnly?: boolean;
       moods?: readonly BookMood[];
       pace?: BookPaceFilter;
     },
@@ -2122,6 +2350,20 @@
         : targetView === "saved"
           ? savedReleaseStatus
           : discoverReleaseStatus;
+    const nextAward =
+      overrides && "award" in overrides && overrides.award !== undefined
+        ? overrides.award.trim().slice(0, MAX_AWARD_NAME_LENGTH)
+        : targetView === "saved"
+          ? savedAward
+          : discoverAward;
+    const nextHonorLevel =
+      overrides &&
+      "honorLevel" in overrides &&
+      overrides.honorLevel !== undefined
+        ? normalizeHonorLevelFilter(overrides.honorLevel)
+        : targetView === "saved"
+          ? savedHonorLevel
+          : discoverHonorLevel;
     const nextSeriesMode =
       overrides && "seriesMode" in overrides && overrides.seriesMode !== undefined
         ? readSeriesMode(overrides.seriesMode)
@@ -2166,6 +2408,12 @@
         : targetView === "saved"
           ? savedOnLoanOnly
           : false;
+    const nextOnHoldOnly =
+      overrides && "onHoldOnly" in overrides && overrides.onHoldOnly !== undefined
+        ? Boolean(overrides.onHoldOnly)
+        : targetView === "saved"
+          ? savedOnHoldOnly
+          : false;
     const nextMoods =
       overrides && "moods" in overrides && overrides.moods !== undefined
         ? normalizeMoods(overrides.moods)
@@ -2196,6 +2444,8 @@
       publishedAfter: nextPublishedAfter,
       publishedBefore: nextPublishedBefore,
       releaseStatus: nextReleaseStatus,
+      award: nextAward,
+      honorLevel: nextHonorLevel,
       seriesMode: nextSeriesMode,
       authorFamiliarity: nextAuthorFamiliarity,
       length: nextLength,
@@ -2203,8 +2453,14 @@
       ownedOnly: targetView === "saved" ? nextOwnedOnly : false,
       bookFormat: targetView === "saved" ? nextBookFormat : "",
       onLoanOnly: targetView === "saved" ? nextOnLoanOnly : false,
+      onHoldOnly: targetView === "saved" ? nextOnHoldOnly : false,
       moods: targetView === "saved" ? nextMoods : [],
       pace: targetView === "saved" ? nextPace : "",
+      translatedOnly:
+        targetView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
+      originalLanguage:
+        targetView === "saved" ? savedOriginalLanguage : discoverOriginalLanguage,
+      country: targetView === "saved" ? savedCountry : discoverCountry,
       clearDigestPeriod: !digestMode,
     });
     if (nextUrl.href !== currentLocation.href) {
@@ -2368,6 +2624,32 @@
     discoverReleaseStatus = nextStatus;
     syncViewFilterUrl("discover", { releaseStatus: nextStatus });
   }
+  function setAwardForView(view: FilterableView, value: string) {
+    if (view !== "discover" && view !== "saved") return;
+    const nextAward = value.slice(0, MAX_AWARD_NAME_LENGTH);
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      savedAward = nextAward;
+      syncViewFilterUrl("saved", { award: nextAward });
+      return;
+    }
+    discoverAward = nextAward;
+    syncViewFilterUrl("discover", { award: nextAward });
+  }
+  function setHonorLevelForView(view: FilterableView, value: string) {
+    if (view !== "discover" && view !== "saved") return;
+    const nextHonor = normalizeHonorLevelFilter(value);
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      if (savedHonorLevel === nextHonor) return;
+      savedHonorLevel = nextHonor;
+      syncViewFilterUrl("saved", { honorLevel: nextHonor });
+      return;
+    }
+    if (discoverHonorLevel === nextHonor) return;
+    discoverHonorLevel = nextHonor;
+    syncViewFilterUrl("discover", { honorLevel: nextHonor });
+  }
   function setSavedTag(value: string) {
     savedTag = value;
     syncViewFilterUrl("saved", { tag: value });
@@ -2384,6 +2666,10 @@
   function setSavedOnLoanOnly(value: boolean) {
     savedOnLoanOnly = value;
     syncViewFilterUrl("saved", { onLoanOnly: value });
+  }
+  function setSavedOnHoldOnly(value: boolean) {
+    savedOnHoldOnly = value;
+    syncViewFilterUrl("saved", { onHoldOnly: value });
   }
   function setSavedPace(value: BookPaceFilter) {
     const normalized = normalizePaceFilter(value);
@@ -2419,6 +2705,15 @@
   }
   function toggleSavedAgeBucket(bucket: ShortlistAgeBucketKey) {
     savedAgeBucket = savedAgeBucket === bucket ? "" : bucket;
+  }
+  function toggleSavedTimeBudget(bucket: ShortlistTimeBudgetKey) {
+    savedTimeBudget = savedTimeBudget === bucket ? "" : bucket;
+  }
+  function updateReadingSpeedPreferences(next: ReadingSpeedPreferences) {
+    readingSpeedPreferences = saveReadingSpeedPreferences(
+      next,
+      readingSpeedProfileId,
+    );
   }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
@@ -2531,6 +2826,16 @@
     }
     return [...seen.values()].sort((left, right) => left.localeCompare(right));
   }
+  function matchesLoanFilters(
+    loan: PageBook["active_loan"],
+    onLoanOnly: boolean,
+    onHoldOnly: boolean,
+  ) {
+    if (onLoanOnly && onHoldOnly) return Boolean(loan);
+    if (onHoldOnly) return isLibraryHold(loan);
+    return !onLoanOnly || isBorrowedOrLentLoan(loan);
+  }
+
   function matchesBookFilter(
     book: PageBook,
     searchQuery: string,
@@ -2547,6 +2852,11 @@
     ownedOnly = false,
     selectedBookFormat: BookFormatFilter = "",
     onLoanOnly = false,
+    selectedTimeBudget: ShortlistTimeBudgetFilter = "",
+    speedPreferences: ReadingSpeedPreferences = DEFAULT_READING_SPEED_PREFERENCES,
+    onHoldOnly = false,
+    selectedAward = "",
+    selectedHonorLevel: HonorLevelFilter = "",
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
@@ -2604,7 +2914,7 @@
       matchesSeriesMode &&
       matchesAuthorFamiliarity &&
       (!query ||
-        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.recommended_by ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
+        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.original_language ?? ""} ${book.country ?? ""} ${book.recommended_by ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
@@ -2613,12 +2923,17 @@
       (!ownedOnly || book.owned === true) &&
       (!selectedBookFormat ||
         normalizeBookFormat(book.book_format) === selectedBookFormat) &&
-      (!onLoanOnly || Boolean(book.active_loan)) &&
+      matchesLoanFilters(book.active_loan, onLoanOnly, onHoldOnly) &&
+      matchesBookAwardFilter(book.awards, {
+        award: selectedAward,
+        honorLevel: selectedHonorLevel,
+      }) &&
       (!excluded ||
         excluded.size === 0 ||
         !book.genres.some((item) => excluded.has(item.trim().toLowerCase()))) &&
       (selectedSourceId === null || book.source_id === selectedSourceId) &&
-      matchesBookLength(book.page_count, selectedLength)
+      matchesBookLength(book.page_count, selectedLength) &&
+      matchesTimeBudgetBucket(book, selectedTimeBudget, speedPreferences)
     );
   }
   function normalizeBookProvenance(book: PageBook): PageBook {
@@ -2643,6 +2958,14 @@
       book.id in bookTranslatorOverrides
         ? bookTranslatorOverrides[book.id]
         : undefined;
+    const originalLanguageOverride =
+      book.id in bookOriginalLanguageOverrides
+        ? bookOriginalLanguageOverrides[book.id]
+        : undefined;
+    const countryOverride =
+      book.id in bookCountryOverrides
+        ? bookCountryOverrides[book.id]
+        : undefined;
     const audioMinutesOverride =
       book.id in bookAudioMinutesOverrides
         ? bookAudioMinutesOverrides[book.id]
@@ -2663,6 +2986,8 @@
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
     const loanOverride =
       book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
+    const awardOverride =
+      book.id in bookAwardOverrides ? bookAwardOverrides[book.id] : undefined;
     const contentWarningsOverride =
       book.id in bookContentWarningsOverrides
         ? bookContentWarningsOverrides[book.id]
@@ -2677,6 +3002,8 @@
       formatOverride === undefined &&
       narratorOverride === undefined &&
       translatorOverride === undefined &&
+      originalLanguageOverride === undefined &&
+      countryOverride === undefined &&
       audioMinutesOverride === undefined &&
       recommendedByOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
@@ -2684,6 +3011,7 @@
       paceOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
+      awardOverride === undefined &&
       contentWarningsOverride === undefined
         ? book
         : {
@@ -2705,6 +3033,12 @@
             ...(translatorOverride !== undefined
               ? { translator: translatorOverride }
               : {}),
+            ...(originalLanguageOverride !== undefined
+              ? { original_language: originalLanguageOverride }
+              : {}),
+            ...(countryOverride !== undefined
+              ? { country: countryOverride }
+              : {}),
             ...(audioMinutesOverride !== undefined
               ? { audio_minutes: audioMinutesOverride }
               : {}),
@@ -2723,6 +3057,7 @@
                 }
               : {}),
             ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
+            ...(awardOverride !== undefined ? { awards: awardOverride } : {}),
             ...(contentWarningsOverride !== undefined
               ? { content_warnings: contentWarningsOverride }
               : {}),
@@ -2747,9 +3082,17 @@
       book.id in bookNarratorOverrides
         ? bookNarratorOverrides[book.id]
         : undefined;
-    const translatorOverride =
+    const sliceTranslatorOverride =
       book.id in bookTranslatorOverrides
         ? bookTranslatorOverrides[book.id]
+        : undefined;
+    const sliceOriginalLanguageOverride =
+      book.id in bookOriginalLanguageOverrides
+        ? bookOriginalLanguageOverrides[book.id]
+        : undefined;
+    const sliceCountryOverride =
+      book.id in bookCountryOverrides
+        ? bookCountryOverrides[book.id]
         : undefined;
     const audioMinutesOverride =
       book.id in bookAudioMinutesOverrides
@@ -2771,6 +3114,8 @@
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
     const loanOverride =
       book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
+    const awardOverride =
+      book.id in bookAwardOverrides ? bookAwardOverrides[book.id] : undefined;
     const contentWarningsOverride =
       book.id in bookContentWarningsOverrides
         ? bookContentWarningsOverrides[book.id]
@@ -2784,7 +3129,9 @@
       ownedOverride === undefined &&
       formatOverride === undefined &&
       narratorOverride === undefined &&
-      translatorOverride === undefined &&
+      sliceTranslatorOverride === undefined &&
+      sliceOriginalLanguageOverride === undefined &&
+      sliceCountryOverride === undefined &&
       audioMinutesOverride === undefined &&
       recommendedByOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
@@ -2792,6 +3139,7 @@
       paceOverride === undefined &&
       dnfOverride === undefined &&
       loanOverride === undefined &&
+      awardOverride === undefined &&
       contentWarningsOverride === undefined
         ? book
         : {
@@ -2810,8 +3158,14 @@
             ...(narratorOverride !== undefined
               ? { narrator: narratorOverride }
               : {}),
-            ...(translatorOverride !== undefined
-              ? { translator: translatorOverride }
+            ...(sliceTranslatorOverride !== undefined
+              ? { translator: sliceTranslatorOverride }
+              : {}),
+            ...(sliceOriginalLanguageOverride !== undefined
+              ? { original_language: sliceOriginalLanguageOverride }
+              : {}),
+            ...(sliceCountryOverride !== undefined
+              ? { country: sliceCountryOverride }
               : {}),
             ...(audioMinutesOverride !== undefined
               ? { audio_minutes: audioMinutesOverride }
@@ -2831,6 +3185,7 @@
                 }
               : {}),
             ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
+            ...(awardOverride !== undefined ? { awards: awardOverride } : {}),
             ...(contentWarningsOverride !== undefined
               ? { content_warnings: contentWarningsOverride }
               : {}),
@@ -2901,6 +3256,8 @@
     bookFormatOverrides = {};
     bookNarratorOverrides = {};
     bookTranslatorOverrides = {};
+    bookOriginalLanguageOverrides = {};
+    bookCountryOverrides = {};
     bookAudioMinutesOverrides = {};
     bookRecommendedByOverrides = {};
     bookShelfAcquisitionOverrides = {};
@@ -2912,10 +3269,13 @@
     dnfDraftAffectsTaste = true;
     dnfRevisitLaterOnly = false;
     bookLoanOverrides = {};
+    bookAwardOverrides = {};
     pendingBookMetadataIds = new Set();
     bookMetadataErrors = {};
     pendingBookLoanIds = new Set();
     bookLoanErrors = {};
+    pendingBookAwardIds = new Set();
+    bookAwardErrors = {};
     shortlistSelectMode = false;
     selectedShortlistIds = new Set();
     shortlistBulkTagInput = "";
@@ -3960,11 +4320,16 @@
           discoverSeriesMode !== "all" ||
           discoverAuthorFamiliarity !== "all" ||
           discoverReleaseStatus !== "all" ||
+          discoverAward.trim() !== "" ||
+          discoverHonorLevel !== "" ||
           discoverSort !== "score" ||
           effectiveDiscoverSourceId !== null ||
           activeDiscoverSimilarKey !== "" ||
           discoverPublishedAfter !== null ||
-          discoverPublishedBefore !== null,
+          discoverPublishedBefore !== null ||
+          discoverTranslatedOnly ||
+          discoverOriginalLanguage.trim() !== "" ||
+          discoverCountry.trim() !== "",
       ),
   );
   const activeDiscoverFilterKey = $derived(
@@ -3982,6 +4347,11 @@
         discoverAuthorFamiliarity !== "all" ? discoverAuthorFamiliarity : "",
       releaseStatusKey:
         discoverReleaseStatus !== "all" ? discoverReleaseStatus : "",
+      awardKey: discoverAward,
+      honorLevelKey: discoverHonorLevel,
+      translatedOnly: discoverTranslatedOnly,
+      originalLanguage: discoverOriginalLanguage,
+      country: discoverCountry,
       sortKey: discoverSort !== "score" ? discoverSort : "",
     }),
   );
@@ -4210,8 +4580,15 @@
         savedAuthorFamiliarity !== "all" ? savedAuthorFamiliarity : "",
       releaseStatusKey:
         savedReleaseStatus !== "all" ? savedReleaseStatus : "",
+      awardKey: savedAward,
+      honorLevelKey: savedHonorLevel,
       ownedOnly: savedOwnedOnly,
       bookFormat: savedBookFormat,
+      onLoanOnly: savedOnLoanOnly,
+      onHoldOnly: savedOnHoldOnly,
+      translatedOnly: savedTranslatedOnly,
+      originalLanguage: savedOriginalLanguage,
+      country: savedCountry,
     });
   });
   const shortlistShelfLocations = $derived(
@@ -4227,8 +4604,12 @@
       savedBooks.map((book) => book.recommended_by),
     ),
   );
-  const shortlistInsights = $derived(computeShortlistInsights(savedBooks));
-  const shortlistBooks = $derived.by(() => {
+  const shortlistInsights = $derived(
+    computeShortlistInsights(savedBooks, {
+      speedPreferences: readingSpeedPreferences,
+    }),
+  );
+  const shortlistBooksBeforeInventory = $derived.by(() => {
     if (activeSavedSemanticKey !== "") {
       if (savedSemanticLoadedKey !== activeSavedSemanticKey) {
         return [];
@@ -4241,12 +4622,27 @@
         )
         .filter((book) => (!savedOwnedOnly ? true : Boolean(book.owned)))
         .filter((book) =>
+          matchesLoanFilters(book.active_loan, savedOnLoanOnly, savedOnHoldOnly),
+        )
+        .filter((book) =>
+          matchesBookAwardFilter(book.awards, {
+            award: savedAward,
+            honorLevel: savedHonorLevel,
+          }),
+        )
+        .filter((book) =>
           !savedBookFormat
             ? true
             : normalizeBookFormat(book.book_format) === savedBookFormat,
         )
         .filter((book) =>
           matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter),
+        )
+        .filter((book) =>
+          matchesCopyConditionFilter(
+            book.copy_condition,
+            savedCopyConditionFilter,
+          ),
         )
         .filter((book) =>
           matchesMetadataFilter(
@@ -4257,7 +4653,13 @@
         .filter((book) =>
           matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
           matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
-          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket),
+          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket) &&
+          matchesTimeBudgetBucket(book, savedTimeBudget, readingSpeedPreferences) &&
+          matchesWorldCoverageFilter(book, {
+            translatedOnly: savedTranslatedOnly,
+            originalLanguage: savedOriginalLanguage,
+            country: savedCountry,
+          }),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return reconciled;
@@ -4283,22 +4685,142 @@
             savedOwnedOnly,
             savedBookFormat,
             savedOnLoanOnly,
+            savedTimeBudget,
+            readingSpeedPreferences,
+            savedOnHoldOnly,
+            savedAward,
+            savedHonorLevel,
           ) &&
           matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
+          matchesCopyConditionFilter(
+            book.copy_condition,
+            savedCopyConditionFilter,
+          ) &&
           matchesMetadataFilter(
             book.acquisition_source,
             savedAcquisitionSourceFilter,
           ) &&
           matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
           matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
-          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket),
+          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket) &&
+          matchesWorldCoverageFilter(book, {
+            translatedOnly: savedTranslatedOnly,
+            originalLanguage: savedOriginalLanguage,
+            country: savedCountry,
+          }),
       ),
       shortlistSort,
+    );
+  });
+  const shortlistShelfAuditSummary = $derived(
+    savedShelfLocationFilter.trim()
+      ? computeShelfAuditSummary(shortlistBooksBeforeInventory)
+      : null,
+  );
+  const shortlistBooks = $derived.by(() => {
+    if (savedInventoryStatusFilter === "all") {
+      return shortlistBooksBeforeInventory;
+    }
+    return shortlistBooksBeforeInventory.filter((book) =>
+      matchesInventoryStatusFilter(
+        book.inventory_status,
+        savedInventoryStatusFilter,
+      ),
     );
   });
   const shortlistFiltersHideItems = $derived(
     shortlistBooks.length < savedBooks.length,
   );
+  let shortlistChecklistExcludeOwned = $state(false);
+  let shortlistChecklistIncludeNotes = $state(false);
+  let shortlistChecklistPrintActive = $state(false);
+  let shortlistChecklistAnnouncement = $state("");
+  let shortlistChecklistAnnouncementSeq = $state(0);
+
+  const shortlistChecklistPrintController = createChecklistPrintController({
+    setActive: (active) => {
+      shortlistChecklistPrintActive = active;
+    },
+  });
+
+  onDestroy(() => {
+    shortlistChecklistPrintController.cleanup();
+  });
+
+  const shortlistChecklistItems = $derived(
+    buildShortlistChecklistItems(shortlistBooks, {
+      excludeOwned: shortlistChecklistExcludeOwned,
+      includeNotes: shortlistChecklistIncludeNotes,
+    }),
+  );
+
+  const shortlistChecklistFilterSummary = $derived(
+    formatShortlistFilterSummary({
+      sort: shortlistSort,
+      search: savedSearch,
+      genre: savedGenre,
+      excludedGenres: savedExcludedGenres,
+      tag: savedTag,
+      ownedOnly: savedOwnedOnly,
+      excludeOwned: shortlistChecklistExcludeOwned,
+      bookFormat: savedBookFormat,
+      length: savedLength,
+      seriesMode: savedSeriesMode,
+      authorFamiliarity: savedAuthorFamiliarity,
+      releaseStatus: savedReleaseStatus,
+      pace: savedPace,
+      moods: savedMoods,
+      ageBucket: savedAgeBucket,
+      onLoanOnly: savedOnLoanOnly,
+      publishedAfter: savedPublishedAfter,
+      publishedBefore: savedPublishedBefore,
+      shelfLocation: savedShelfLocationFilter,
+      acquisitionSource: savedAcquisitionSourceFilter,
+      recommendedBy: savedRecommendedByFilter,
+      onHoldOnly: savedOnHoldOnly,
+      moreFilters:
+        savedTimeBudget !== "" ||
+        savedInventoryStatusFilter !== "all" ||
+        savedCopyConditionFilter !== "" ||
+        savedAward.trim() !== "" ||
+        savedHonorLevel !== "" ||
+        savedTranslatedOnly ||
+        savedOriginalLanguage.trim() !== "" ||
+        savedCountry.trim() !== "",
+    }),
+  );
+  // Semantic search is paged; a checklist of one page would silently omit books.
+  const shortlistChecklistPartial = $derived(
+    activeSavedSemanticKey !== "" && savedSemanticHasMore,
+  );
+
+  function announceShortlistChecklist(message: string) {
+    shortlistChecklistAnnouncement = message;
+    shortlistChecklistAnnouncementSeq += 1;
+  }
+
+  async function handlePrintShortlistChecklist() {
+    if (shortlistChecklistPartial || shortlistChecklistItems.length === 0) return;
+    await shortlistChecklistPrintController.trigger(() => tick());
+  }
+
+  async function handleCopyShortlistChecklist() {
+    if (shortlistChecklistPartial || shortlistChecklistItems.length === 0) return;
+    const markdown = formatChecklistMarkdown({
+      heading: "Bookward Shortlist Checklist",
+      filterSummary: shortlistChecklistFilterSummary,
+      items: shortlistChecklistItems,
+      includeNotes: shortlistChecklistIncludeNotes,
+    });
+    const clipboard =
+      typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    const result = await copyChecklistMarkdown(
+      markdown,
+      shortlistChecklistItems.length,
+      clipboard,
+    );
+    announceShortlistChecklist(result.message);
+  }
 
   async function updateBookOwnedAndFormat(
     book: PageBook,
@@ -4307,12 +4829,17 @@
       book_format?: BookFormat | null;
       narrator?: string | null;
       translator?: string | null;
+      original_language?: string | null;
+      country?: string | null;
       audio_minutes?: number | null;
       recommended_by?: string | null;
       shelf_location?: string | null;
       acquisition_source?: string | null;
       acquired_at?: string | null;
       purchase_price?: string | null;
+      copy_condition?: CopyCondition | null;
+      inventory_status?: InventoryStatus | null;
+      last_verified_at?: string | null;
       moods?: BookMood[];
       pace?: BookPace | null;
     },
@@ -4331,6 +4858,10 @@
     const prevNarratorOverride = bookNarratorOverrides[book.id];
     const hadTranslatorOverride = book.id in bookTranslatorOverrides;
     const prevTranslatorOverride = bookTranslatorOverrides[book.id];
+    const hadOriginalLanguageOverride = book.id in bookOriginalLanguageOverrides;
+    const prevOriginalLanguageOverride = bookOriginalLanguageOverrides[book.id];
+    const hadCountryOverride = book.id in bookCountryOverrides;
+    const prevCountryOverride = bookCountryOverrides[book.id];
     const hadAudioMinutesOverride = book.id in bookAudioMinutesOverrides;
     const prevAudioMinutesOverride = bookAudioMinutesOverrides[book.id];
     const hadRecommendedByOverride = book.id in bookRecommendedByOverrides;
@@ -4345,7 +4876,10 @@
       patch.shelf_location !== undefined ||
       patch.acquisition_source !== undefined ||
       patch.acquired_at !== undefined ||
-      patch.purchase_price !== undefined;
+      patch.purchase_price !== undefined ||
+      patch.copy_condition !== undefined ||
+      patch.inventory_status !== undefined ||
+      patch.last_verified_at !== undefined;
 
     const nextPending = new Set(pendingBookMetadataIds);
     nextPending.add(book.id);
@@ -4374,6 +4908,18 @@
       bookTranslatorOverrides = {
         ...bookTranslatorOverrides,
         [book.id]: patch.translator,
+      };
+    }
+    if (patch.original_language !== undefined) {
+      bookOriginalLanguageOverrides = {
+        ...bookOriginalLanguageOverrides,
+        [book.id]: patch.original_language,
+      };
+    }
+    if (patch.country !== undefined) {
+      bookCountryOverrides = {
+        ...bookCountryOverrides,
+        [book.id]: patch.country,
       };
     }
     if (patch.audio_minutes !== undefined) {
@@ -4405,6 +4951,15 @@
           ...(patch.purchase_price !== undefined
             ? { purchase_price: patch.purchase_price }
             : {}),
+          ...(patch.copy_condition !== undefined
+            ? { copy_condition: patch.copy_condition }
+            : {}),
+          ...(patch.inventory_status !== undefined
+            ? { inventory_status: patch.inventory_status }
+            : {}),
+          ...(patch.last_verified_at !== undefined
+            ? { last_verified_at: patch.last_verified_at }
+            : {}),
         },
       };
     }
@@ -4435,12 +4990,17 @@
         book_format?: BookFormat | null;
         narrator?: string | null;
         translator?: string | null;
+        original_language?: string | null;
+        country?: string | null;
         audio_minutes?: number | null;
         recommended_by?: string | null;
         shelf_location?: string | null;
         acquisition_source?: string | null;
         acquired_at?: string | null;
         purchase_price?: string | null;
+        copy_condition?: CopyCondition | null;
+        inventory_status?: InventoryStatus | null;
+        last_verified_at?: string | null;
         moods?: BookMood[];
         pace?: BookPace | null;
         message?: string;
@@ -4479,6 +5039,18 @@
           [book.id]: normalizeContributorCredit(payload.translator),
         };
       }
+      if ("original_language" in payload) {
+        bookOriginalLanguageOverrides = {
+          ...bookOriginalLanguageOverrides,
+          [book.id]: normalizeOriginalLanguage(payload.original_language),
+        };
+      }
+      if ("country" in payload) {
+        bookCountryOverrides = {
+          ...bookCountryOverrides,
+          [book.id]: normalizeCountry(payload.country),
+        };
+      }
       if ("audio_minutes" in payload) {
         bookAudioMinutesOverrides = {
           ...bookAudioMinutesOverrides,
@@ -4496,7 +5068,10 @@
         "shelf_location" in payload ||
         "acquisition_source" in payload ||
         "acquired_at" in payload ||
-        "purchase_price" in payload
+        "purchase_price" in payload ||
+        "copy_condition" in payload ||
+        "inventory_status" in payload ||
+        "last_verified_at" in payload
       ) {
         bookShelfAcquisitionOverrides = {
           ...bookShelfAcquisitionOverrides,
@@ -4518,6 +5093,23 @@
             ...("purchase_price" in payload
               ? { purchase_price: normalizePurchasePrice(payload.purchase_price) }
               : {}),
+            ...("copy_condition" in payload
+              ? { copy_condition: normalizeCopyCondition(payload.copy_condition) }
+              : {}),
+            ...("inventory_status" in payload
+              ? {
+                  inventory_status: normalizeInventoryStatus(
+                    payload.inventory_status,
+                  ),
+                }
+              : {}),
+            ...("last_verified_at" in payload
+              ? {
+                  last_verified_at: normalizeLastVerifiedAt(
+                    payload.last_verified_at,
+                  ),
+                }
+              : {}),
           },
         };
       }
@@ -4532,6 +5124,15 @@
           ...bookPaceOverrides,
           [book.id]: normalizePace(payload.pace),
         };
+      }
+      if (patch.inventory_status !== undefined) {
+        announceActionSuccess(
+          patch.inventory_status === "present"
+            ? `Verified ${book.title} present on shelf.`
+            : patch.inventory_status === "missing"
+              ? `Marked ${book.title} missing from shelf.`
+              : `Cleared shelf verification for ${book.title}.`,
+        );
       }
       return true;
     } catch (error) {
@@ -4559,6 +5160,21 @@
         if (hadTranslatorOverride) rolledBack[book.id] = prevTranslatorOverride;
         else delete rolledBack[book.id];
         bookTranslatorOverrides = rolledBack;
+      }
+      if (patch.original_language !== undefined) {
+        const rolledBack = { ...bookOriginalLanguageOverrides };
+        if (hadOriginalLanguageOverride) {
+          rolledBack[book.id] = prevOriginalLanguageOverride;
+        } else {
+          delete rolledBack[book.id];
+        }
+        bookOriginalLanguageOverrides = rolledBack;
+      }
+      if (patch.country !== undefined) {
+        const rolledBack = { ...bookCountryOverrides };
+        if (hadCountryOverride) rolledBack[book.id] = prevCountryOverride;
+        else delete rolledBack[book.id];
+        bookCountryOverrides = rolledBack;
       }
       if (patch.audio_minutes !== undefined) {
         const rolledBack = { ...bookAudioMinutesOverrides };
@@ -4724,6 +5340,271 @@
         const remaining = new Set(pendingBookLoanIds);
         remaining.delete(book.id);
         pendingBookLoanIds = remaining;
+      }
+    }
+  }
+
+  async function checkoutBookHold(
+    book: PageBook,
+    input?: BookHoldCheckoutInput,
+  ): Promise<boolean> {
+    if (pendingBookLoanIds.has(book.id)) return false;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookLoanIds);
+    nextPending.add(book.id);
+    pendingBookLoanIds = nextPending;
+    if (book.id in bookLoanErrors) {
+      const nextErrors = { ...bookLoanErrors };
+      delete nextErrors[book.id];
+      bookLoanErrors = nextErrors;
+    }
+    try {
+      const hasInput = Boolean(input && Object.keys(input).length > 0);
+      const response = await fetch(
+        `/api/recommendations/${book.id}/loan/checkout`,
+        {
+          method: "POST",
+          headers: {
+            ...(hasInput ? { "content-type": "application/json" } : {}),
+            ...profileHeaders,
+          },
+          ...(hasInput ? { body: JSON.stringify(input) } : {}),
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        active_loan?: BookLoan | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Library hold could not be checked out."),
+        );
+      }
+      bookLoanOverrides = {
+        ...bookLoanOverrides,
+        [book.id]: normalizeBookLoan(payload.active_loan),
+      };
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const message = clientFetchErrorMessage(
+        error,
+        "Library hold could not be checked out.",
+      );
+      bookLoanErrors = { ...bookLoanErrors, [book.id]: message };
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookLoanIds);
+        remaining.delete(book.id);
+        pendingBookLoanIds = remaining;
+      }
+    }
+  }
+
+  async function createBookAward(
+    book: PageBook,
+    input: BookAwardInput,
+  ): Promise<boolean> {
+    if (pendingBookAwardIds.has(book.id)) return false;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookAwardIds);
+    nextPending.add(book.id);
+    pendingBookAwardIds = nextPending;
+    if (book.id in bookAwardErrors) {
+      const nextErrors = { ...bookAwardErrors };
+      delete nextErrors[book.id];
+      bookAwardErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(`/api/recommendations/${book.id}/awards`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify(input),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        award?: BookAward | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Book award could not be saved."),
+        );
+      }
+      const created = normalizeBookAward(payload.award);
+      if (created) {
+        const existing = normalizeBookAwards(
+          book.id in bookAwardOverrides ? bookAwardOverrides[book.id] : book.awards,
+        );
+        bookAwardOverrides = {
+          ...bookAwardOverrides,
+          [book.id]: [created, ...existing.filter((entry) => entry.id !== created.id)],
+        };
+      }
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const message = clientFetchErrorMessage(
+        error,
+        "Book award could not be saved.",
+      );
+      bookAwardErrors = { ...bookAwardErrors, [book.id]: message };
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookAwardIds);
+        remaining.delete(book.id);
+        pendingBookAwardIds = remaining;
+      }
+    }
+  }
+
+  async function updateBookAward(
+    book: PageBook,
+    awardId: number,
+    input: BookAwardInput,
+  ): Promise<boolean> {
+    if (pendingBookAwardIds.has(book.id)) return false;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookAwardIds);
+    nextPending.add(book.id);
+    pendingBookAwardIds = nextPending;
+    if (book.id in bookAwardErrors) {
+      const nextErrors = { ...bookAwardErrors };
+      delete nextErrors[book.id];
+      bookAwardErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(
+        `/api/recommendations/${book.id}/awards/${awardId}`,
+        {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify(input),
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        award?: BookAward | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Book award could not be updated."),
+        );
+      }
+      const updated = normalizeBookAward(payload.award);
+      if (updated) {
+        const existing = normalizeBookAwards(
+          book.id in bookAwardOverrides ? bookAwardOverrides[book.id] : book.awards,
+        );
+        bookAwardOverrides = {
+          ...bookAwardOverrides,
+          [book.id]: existing.map((entry) =>
+            entry.id === updated.id ? updated : entry,
+          ),
+        };
+      }
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const message = clientFetchErrorMessage(
+        error,
+        "Book award could not be updated.",
+      );
+      bookAwardErrors = { ...bookAwardErrors, [book.id]: message };
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookAwardIds);
+        remaining.delete(book.id);
+        pendingBookAwardIds = remaining;
+      }
+    }
+  }
+
+  async function deleteBookAward(
+    book: PageBook,
+    awardId: number,
+  ): Promise<boolean> {
+    if (pendingBookAwardIds.has(book.id)) return false;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookAwardIds);
+    nextPending.add(book.id);
+    pendingBookAwardIds = nextPending;
+    if (book.id in bookAwardErrors) {
+      const nextErrors = { ...bookAwardErrors };
+      delete nextErrors[book.id];
+      bookAwardErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(
+        `/api/recommendations/${book.id}/awards/${awardId}`,
+        {
+          method: "DELETE",
+          headers: {
+            ...profileHeaders,
+          },
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Book award could not be removed."),
+        );
+      }
+      const existing = normalizeBookAwards(
+        book.id in bookAwardOverrides ? bookAwardOverrides[book.id] : book.awards,
+      );
+      bookAwardOverrides = {
+        ...bookAwardOverrides,
+        [book.id]: existing.filter((entry) => entry.id !== awardId),
+      };
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const message = clientFetchErrorMessage(
+        error,
+        "Book award could not be removed.",
+      );
+      bookAwardErrors = { ...bookAwardErrors, [book.id]: message };
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookAwardIds);
+        remaining.delete(book.id);
+        pendingBookAwardIds = remaining;
       }
     }
   }
@@ -5233,6 +6114,8 @@
         tag: savedTag.trim(),
         owned_only: savedOwnedOnly,
         book_format: savedBookFormat,
+        award: savedAward.trim(),
+        honor_level: savedHonorLevel,
         search_mode: savedSearchMode,
       };
     }
@@ -5251,6 +6134,8 @@
       tag: "",
       owned_only: false,
       book_format: "",
+      award: discoverAward.trim(),
+      honor_level: discoverHonorLevel,
       search_mode: discoverSearchMode,
     };
   }
@@ -5275,6 +6160,8 @@
       savedSeriesMode = readSeriesMode(f.series_mode);
       savedAuthorFamiliarity = readAuthorFamiliarity(f.author_familiarity);
       savedReleaseStatus = readReleaseStatus(f.release_status);
+      savedAward = (f.award ?? "").trim().slice(0, MAX_AWARD_NAME_LENGTH);
+      savedHonorLevel = normalizeHonorLevelFilter(f.honor_level);
       savedTag = f.tag ?? "";
       savedOwnedOnly = Boolean(f.owned_only);
       savedBookFormat = normalizeBookFormatFilter(f.book_format);
@@ -5290,6 +6177,8 @@
         seriesMode: f.series_mode,
         authorFamiliarity: savedAuthorFamiliarity,
         releaseStatus: savedReleaseStatus,
+        award: savedAward,
+        honorLevel: savedHonorLevel,
         tag: savedTag,
         ownedOnly: savedOwnedOnly,
         bookFormat: savedBookFormat,
@@ -5321,6 +6210,8 @@
     discoverSeriesMode = readSeriesMode(f.series_mode);
     discoverAuthorFamiliarity = readAuthorFamiliarity(f.author_familiarity);
     discoverReleaseStatus = readReleaseStatus(f.release_status);
+    discoverAward = (f.award ?? "").trim().slice(0, MAX_AWARD_NAME_LENGTH);
+    discoverHonorLevel = normalizeHonorLevelFilter(f.honor_level);
     discoverSort = normalizeDiscoverSort(f.sort);
     discoverSourceId = f.source_id;
     if (
@@ -5347,6 +6238,8 @@
       seriesMode: f.series_mode,
       authorFamiliarity: discoverAuthorFamiliarity,
       releaseStatus: discoverReleaseStatus,
+      award: discoverAward,
+      honorLevel: discoverHonorLevel,
       discoverSort,
       discoverSourceId: f.source_id,
     });
@@ -5393,6 +6286,11 @@
     discoverSeriesMode = "all";
     discoverAuthorFamiliarity = "all";
     discoverReleaseStatus = "all";
+    discoverAward = "";
+    discoverHonorLevel = "";
+    discoverTranslatedOnly = false;
+    discoverOriginalLanguage = "";
+    discoverCountry = "";
     discoverSort = "score";
     discoverSourceId = null;
     similarToRead = null;
@@ -5428,13 +6326,19 @@
         savedSeriesMode !== "all" ||
         savedAuthorFamiliarity !== "all" ||
         savedReleaseStatus !== "all" ||
+        Boolean(savedAward.trim()) ||
+        savedHonorLevel !== "" ||
         Boolean(savedTag.trim()) ||
         savedOwnedOnly ||
         savedBookFormat !== "" ||
         savedOnLoanOnly ||
+        savedOnHoldOnly ||
         savedMoods.length > 0 ||
         savedPace !== "" ||
-        savedLength !== "";
+        savedLength !== "" ||
+        savedTranslatedOnly ||
+        savedOriginalLanguage !== "" ||
+        savedCountry !== "";
       savedSearch = "";
       savedGenre = "";
       savedLength = "";
@@ -5444,16 +6348,25 @@
       savedSeriesMode = "all";
       savedAuthorFamiliarity = "all";
       savedReleaseStatus = "all";
+      savedAward = "";
+      savedHonorLevel = "";
       savedTag = "";
       savedOwnedOnly = false;
       savedBookFormat = "";
       savedOnLoanOnly = false;
+      savedOnHoldOnly = false;
       savedMoods = [];
       savedPace = "";
       savedShelfLocationFilter = "";
+      savedInventoryStatusFilter = "all";
+      savedCopyConditionFilter = "";
       savedAcquisitionSourceFilter = "";
       savedRecommendedByFilter = "";
       savedAgeBucket = "";
+      savedTimeBudget = "";
+      savedTranslatedOnly = false;
+      savedOriginalLanguage = "";
+      savedCountry = "";
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -5462,6 +6375,8 @@
           publishedAfter: null,
           publishedBefore: null,
           releaseStatus: "all",
+          award: "",
+          honorLevel: "",
           seriesMode: "all",
           authorFamiliarity: "all",
           length: "",
@@ -5469,6 +6384,7 @@
           ownedOnly: false,
           bookFormat: "",
           onLoanOnly: false,
+          onHoldOnly: false,
           moods: [],
           pace: "",
         });
@@ -5488,6 +6404,13 @@
     const hadGenre = Boolean(discoverGenre.trim());
     discoverSearch = "";
     discoverGenre = "";
+    const hadWorld =
+      discoverTranslatedOnly ||
+      discoverOriginalLanguage !== "" ||
+      discoverCountry !== "";
+    discoverTranslatedOnly = false;
+    discoverOriginalLanguage = "";
+    discoverCountry = "";
     const hadLength = discoverLength !== "";
     discoverLength = "";
     const hadExcluded = discoverExcludedGenres.length > 0;
@@ -5497,6 +6420,8 @@
     const hadSeriesMode = discoverSeriesMode !== "all";
     const hadAuthorFamiliarity = discoverAuthorFamiliarity !== "all";
     const hadReleaseStatus = discoverReleaseStatus !== "all";
+    const hadAward = Boolean(discoverAward.trim());
+    const hadHonorLevel = discoverHonorLevel !== "";
     if (hadExcluded) {
       discoverExcludedGenres = [];
     }
@@ -5512,6 +6437,12 @@
     }
     if (hadReleaseStatus) {
       discoverReleaseStatus = "all";
+    }
+    if (hadAward) {
+      discoverAward = "";
+    }
+    if (hadHonorLevel) {
+      discoverHonorLevel = "";
     }
     discoverLoadError = "";
     if (discoverSourceId !== null) {
@@ -5532,7 +6463,10 @@
       hadSeriesMode ||
       hadAuthorFamiliarity ||
       hadReleaseStatus ||
-      hadLength
+      hadAward ||
+      hadHonorLevel ||
+      hadLength ||
+      hadWorld
     ) {
       syncViewFilterUrl("discover", {
         searchQuery: "",
@@ -5541,6 +6475,8 @@
         publishedAfter: null,
         publishedBefore: null,
         releaseStatus: "all",
+        award: "",
+        honorLevel: "",
         seriesMode: "all",
         authorFamiliarity: "all",
         length: "",
@@ -5879,6 +6815,9 @@
         activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
       releaseStatus:
         activeView === "saved" ? savedReleaseStatus : discoverReleaseStatus,
+      award: activeView === "saved" ? savedAward : discoverAward,
+      honorLevel:
+        activeView === "saved" ? savedHonorLevel : discoverHonorLevel,
       seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
       authorFamiliarity:
         activeView === "saved"
@@ -5889,8 +6828,14 @@
       ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
       bookFormat: activeView === "saved" ? savedBookFormat : "",
       onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
+      onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
       moods: activeView === "saved" ? savedMoods : [],
       pace: activeView === "saved" ? savedPace : "",
+      translatedOnly:
+        activeView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
+      originalLanguage:
+        activeView === "saved" ? savedOriginalLanguage : discoverOriginalLanguage,
+      country: activeView === "saved" ? savedCountry : discoverCountry,
       preserveDigestPeriod,
     });
     if (
@@ -6286,6 +7231,10 @@
         savedReleaseStatus,
         releaseStatus:
           activeView === "saved" ? savedReleaseStatus : discoverReleaseStatus,
+        discoverAward,
+        savedAward,
+        discoverHonorLevel,
+        savedHonorLevel,
         discoverSeriesMode,
         savedSeriesMode,
         seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
@@ -6306,10 +7255,18 @@
         bookFormat: activeView === "saved" ? savedBookFormat : "",
         savedOnLoanOnly,
         onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
+        savedOnHoldOnly,
+        onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
         savedMoods,
         moods: activeView === "saved" ? savedMoods : [],
         savedPace,
         pace: activeView === "saved" ? savedPace : "",
+        discoverTranslatedOnly,
+        savedTranslatedOnly,
+        discoverOriginalLanguage,
+        savedOriginalLanguage,
+        discoverCountry,
+        savedCountry,
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -6367,6 +7324,11 @@
       } else if (patch.onLoanOnly !== undefined) {
         savedOnLoanOnly = Boolean(patch.onLoanOnly);
       }
+      if (patch.savedOnHoldOnly !== undefined) {
+        savedOnHoldOnly = Boolean(patch.savedOnHoldOnly);
+      } else if (patch.onHoldOnly !== undefined) {
+        savedOnHoldOnly = Boolean(patch.onHoldOnly);
+      }
       if (patch.savedMoods !== undefined) {
         savedMoods = normalizeMoods(patch.savedMoods);
       } else if (patch.moods !== undefined) {
@@ -6377,6 +7339,22 @@
       } else if (patch.pace !== undefined) {
         savedPace = normalizePaceFilter(patch.pace);
       }
+      if (patch.discoverTranslatedOnly !== undefined) {
+        discoverTranslatedOnly = patch.discoverTranslatedOnly;
+      }
+      if (patch.savedTranslatedOnly !== undefined) {
+        savedTranslatedOnly = patch.savedTranslatedOnly;
+      }
+      if (patch.discoverOriginalLanguage !== undefined) {
+        discoverOriginalLanguage = patch.discoverOriginalLanguage;
+      }
+      if (patch.savedOriginalLanguage !== undefined) {
+        savedOriginalLanguage = patch.savedOriginalLanguage;
+      }
+      if (patch.discoverCountry !== undefined) {
+        discoverCountry = patch.discoverCountry;
+      }
+      if (patch.savedCountry !== undefined) savedCountry = patch.savedCountry;
       if (patch.discoverSort !== undefined) {
         discoverSort = normalizeDiscoverSort(patch.discoverSort);
       }
@@ -6418,6 +7396,16 @@
       }
       if (patch.savedReleaseStatus !== undefined) {
         savedReleaseStatus = readReleaseStatus(patch.savedReleaseStatus);
+      }
+      if (patch.discoverAward !== undefined) {
+        discoverAward = patch.discoverAward;
+      }
+      if (patch.savedAward !== undefined) savedAward = patch.savedAward;
+      if (patch.discoverHonorLevel !== undefined) {
+        discoverHonorLevel = patch.discoverHonorLevel;
+      }
+      if (patch.savedHonorLevel !== undefined) {
+        savedHonorLevel = patch.savedHonorLevel;
       }
       if (patch.discoverSeriesMode !== undefined) {
         discoverSeriesMode = readSeriesMode(patch.discoverSeriesMode);
@@ -6760,6 +7748,9 @@
         activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
       releaseStatus:
         activeView === "saved" ? savedReleaseStatus : discoverReleaseStatus,
+      award: activeView === "saved" ? savedAward : discoverAward,
+      honorLevel:
+        activeView === "saved" ? savedHonorLevel : discoverHonorLevel,
       seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
       authorFamiliarity:
         activeView === "saved"
@@ -7668,6 +8659,7 @@
       if (customListsLoaded || customListsPanelOpen) {
         void loadCustomLists(true);
       }
+      void loadBookRelationships();
     }
     if (delta.books?.length) {
       unknownBookIds = commitBookStatusDeltas(delta.books, fallbackSnapshots, {
@@ -10277,6 +11269,11 @@
       publishedAfter: discoverPublishedAfter,
       publishedBefore: discoverPublishedBefore,
       releaseStatus: discoverReleaseStatus,
+      award: discoverAward,
+      honorLevel: discoverHonorLevel,
+      translatedOnly: discoverTranslatedOnly,
+      originalLanguage: discoverOriginalLanguage,
+      country: discoverCountry,
       sort: discoverSort,
       digestRequested,
       digestVisible,
@@ -10321,7 +11318,16 @@
           discoverSeriesMode,
           discoverAuthorFamiliarity,
           discoverReleaseStatus,
-        ),
+        ) &&
+        matchesBookAwardFilter(candidate.awards, {
+          award: discoverAward,
+          honorLevel: discoverHonorLevel,
+        }) &&
+        matchesWorldCoverageFilter(candidate, {
+          translatedOnly: discoverTranslatedOnly,
+          originalLanguage: discoverOriginalLanguage,
+          country: discoverCountry,
+        }),
       queriedDecisionApiStatus: activeDecisionApiStatus,
       hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
       queriedDecisionMatcher: (candidate) =>
@@ -10401,6 +11407,11 @@
     selectedReleaseStatus: ReleaseStatus = "all",
     selectedSearchMode: SearchMode = "literal",
     selectedSort: DiscoverSort = "score",
+    selectedAward = "",
+    selectedHonorLevel: HonorLevelFilter = "",
+    selectedTranslatedOnly = false,
+    selectedOriginalLanguage = "",
+    selectedCountry = "",
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -10419,6 +11430,11 @@
       selectedReleaseStatus,
       selectedSearchMode,
       selectedSort,
+      selectedAward,
+      selectedHonorLevel,
+      selectedTranslatedOnly,
+      selectedOriginalLanguage,
+      selectedCountry,
     );
   }
 
@@ -10757,6 +11773,13 @@
     releaseStatus: ReleaseStatus;
     ownedOnly: boolean;
     bookFormat: BookFormatFilter;
+    award: string;
+    honorLevel: HonorLevelFilter;
+    onLoanOnly: boolean;
+    onHoldOnly: boolean;
+    translatedOnly: boolean;
+    originalLanguage: string;
+    country: string;
   };
 
   function buildSavedSemanticSnapshot(key = activeSavedSemanticKey): SavedSemanticSnapshot {
@@ -10773,6 +11796,13 @@
       releaseStatus: savedReleaseStatus,
       ownedOnly: savedOwnedOnly,
       bookFormat: savedBookFormat,
+      award: savedAward.trim(),
+      honorLevel: savedHonorLevel,
+      onLoanOnly: savedOnLoanOnly,
+      onHoldOnly: savedOnHoldOnly,
+      translatedOnly: savedTranslatedOnly,
+      originalLanguage: savedOriginalLanguage.trim(),
+      country: savedCountry.trim(),
     };
   }
 
@@ -10809,6 +11839,15 @@
         : {}),
       ...(snapshot.ownedOnly ? { ownedOnly: true } : {}),
       ...(snapshot.bookFormat ? { bookFormat: snapshot.bookFormat } : {}),
+      ...(snapshot.award ? { award: snapshot.award } : {}),
+      ...(snapshot.honorLevel ? { honorLevel: snapshot.honorLevel } : {}),
+      ...(snapshot.onLoanOnly ? { onLoanOnly: true } : {}),
+      ...(snapshot.onHoldOnly ? { onHoldOnly: true } : {}),
+      ...(snapshot.translatedOnly ? { translatedOnly: true } : {}),
+      ...(snapshot.originalLanguage
+        ? { originalLanguage: snapshot.originalLanguage }
+        : {}),
+      ...(snapshot.country ? { country: snapshot.country } : {}),
     };
   }
 
@@ -11584,6 +12623,9 @@
           activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
         releaseStatus:
           activeView === "saved" ? savedReleaseStatus : discoverReleaseStatus,
+        award: activeView === "saved" ? savedAward : discoverAward,
+        honorLevel:
+          activeView === "saved" ? savedHonorLevel : discoverHonorLevel,
         seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
         authorFamiliarity:
           activeView === "saved"
@@ -11890,6 +12932,7 @@
 
   async function refreshAfterRemoveRead() {
     await runCoordinatedWorkspaceRefresh({ preserveReadingHistory: true });
+    await loadBookRelationships();
     if (customListsLoaded || customListsPanelOpen) {
       await loadCustomLists(true);
     }
@@ -12764,7 +13807,12 @@
     const selectedSeriesMode = discoverSeriesMode;
     const selectedAuthorFamiliarity = discoverAuthorFamiliarity;
     const selectedReleaseStatus = discoverReleaseStatus;
+    const selectedTranslatedOnly = discoverTranslatedOnly;
+    const selectedOriginalLanguage = discoverOriginalLanguage.trim();
+    const selectedCountry = discoverCountry.trim();
     const selectedSort = discoverSort;
+    const selectedAward = discoverAward;
+    const selectedHonorLevel = discoverHonorLevel;
     const selectedSourceId = effectiveDiscoverSourceId;
     const selectedSimilarToRead = similarToRead;
     const selectedSimilarToCandidate = similarToCandidate;
@@ -12795,6 +13843,9 @@
       previousDiscoverFilterReleaseStatus = selectedReleaseStatus;
       previousDiscoverFilterSearchMode = selectedSearchMode;
       previousDiscoverFilterSort = selectedSort;
+      previousDiscoverFilterTranslatedOnly = selectedTranslatedOnly;
+      previousDiscoverFilterOriginalLanguage = selectedOriginalLanguage;
+      previousDiscoverFilterCountry = selectedCountry;
       if (!inDiscover && untrack(() => discoverRunRetryMode) === "pagination") {
         discoverLoading = false;
         discoverLoadError = "";
@@ -12856,6 +13907,11 @@
     const searchModeChanged =
       previousDiscoverFilterSearchMode !== selectedSearchMode;
     const sortChanged = previousDiscoverFilterSort !== selectedSort;
+    const translatedOnlyChanged =
+      previousDiscoverFilterTranslatedOnly !== selectedTranslatedOnly;
+    const originalLanguageChanged =
+      previousDiscoverFilterOriginalLanguage !== selectedOriginalLanguage;
+    const countryChanged = previousDiscoverFilterCountry !== selectedCountry;
     previousDiscoverFilterSourceId = selectedSourceId;
     previousDiscoverFilterSimilarKey = selectedSimilarKey;
     previousDiscoverFilterExcludeKey = selectedExcludeKey;
@@ -12864,6 +13920,9 @@
     previousDiscoverFilterReleaseStatus = selectedReleaseStatus;
     previousDiscoverFilterSearchMode = selectedSearchMode;
     previousDiscoverFilterSort = selectedSort;
+    previousDiscoverFilterTranslatedOnly = selectedTranslatedOnly;
+    previousDiscoverFilterOriginalLanguage = selectedOriginalLanguage;
+    previousDiscoverFilterCountry = selectedCountry;
     if (discoverSession.getInFlightFilterKey() === key) return;
     if (loadedKey === key) {
       filteredDiscoverPending = false;
@@ -12881,9 +13940,12 @@
       releaseStatusChanged ||
       searchModeChanged ||
       sortChanged ||
+      translatedOnlyChanged ||
       (loadedKey === "" &&
         !searchQuery &&
         !selectedGenre &&
+        !originalLanguageChanged &&
+        !countryChanged &&
         (selectedSourceId !== null ||
           selectedSimilarKey !== "" ||
           selectedExcludeKey !== "" ||
@@ -12893,6 +13955,9 @@
           selectedSeriesMode !== "all" ||
           selectedAuthorFamiliarity !== "all" ||
           selectedReleaseStatus !== "all" ||
+          selectedTranslatedOnly ||
+          selectedOriginalLanguage !== "" ||
+          selectedCountry !== "" ||
           selectedSort !== "score"))
         ? 0
         : yearChanged
@@ -12916,6 +13981,11 @@
         selectedReleaseStatus,
         selectedSearchMode,
         selectedSort,
+        selectedAward,
+        selectedHonorLevel,
+        selectedTranslatedOnly,
+        selectedOriginalLanguage,
+        selectedCountry,
       );
       return;
     }
@@ -12938,6 +14008,11 @@
         selectedReleaseStatus,
         selectedSearchMode,
         selectedSort,
+        selectedAward,
+        selectedHonorLevel,
+        selectedTranslatedOnly,
+        selectedOriginalLanguage,
+        selectedCountry,
       );
     }, delay);
     return () => {
@@ -13127,6 +14202,8 @@
           publishedBefore: discoverPublishedBefore,
           length: discoverLength,
           releaseStatus: discoverReleaseStatus,
+          award: discoverAward,
+          honorLevel: discoverHonorLevel,
           discoverSort,
           seriesMode: discoverSeriesMode,
           authorFamiliarity: discoverAuthorFamiliarity,
@@ -13437,12 +14514,19 @@
             savedOwnedOnly ||
             savedBookFormat !== "" ||
             savedOnLoanOnly ||
+            savedOnHoldOnly ||
             savedMoods.length > 0 ||
             savedPace !== "" ||
             savedShelfLocationFilter.trim() ||
+            savedInventoryStatusFilter !== "all" ||
+            savedCopyConditionFilter !== "" ||
             savedAcquisitionSourceFilter.trim() ||
             savedRecommendedByFilter.trim() ||
-            savedAgeBucket !== "")) ||
+            savedAgeBucket !== "" ||
+            savedTimeBudget !== "" ||
+            savedTranslatedOnly ||
+            savedOriginalLanguage.trim() !== "" ||
+            savedCountry.trim() !== "")) ||
         (view === "decisions" &&
           decisionFilter === "dnf" &&
           dnfRevisitLaterOnly) ||
@@ -13452,9 +14536,15 @@
             hasYearFilter ||
             seriesModeForView(view) !== "all" ||
             authorFamiliarityForView(view) !== "all" ||
-            releaseStatusForView(view) !== "all")) ||
+            releaseStatusForView(view) !== "all" ||
+            awardForView(view).trim() !== "" ||
+            honorLevelForView(view) !== "")) ||
         (view === "discover" &&
-          (effectiveDiscoverSourceId !== null || hasActiveDiscoverSimilar)),
+          (effectiveDiscoverSourceId !== null ||
+            hasActiveDiscoverSimilar ||
+            discoverTranslatedOnly ||
+            discoverOriginalLanguage.trim() !== "" ||
+            discoverCountry.trim() !== "")),
     );
   }
 
@@ -14079,6 +15169,10 @@
         {@const viewReleaseStatus = viewSupportsReleaseFilter
           ? releaseStatusForView(view)
           : "all"}
+        {@const viewAward = viewSupportsReleaseFilter ? awardForView(view) : ""}
+        {@const viewHonorLevel = viewSupportsReleaseFilter
+          ? honorLevelForView(view)
+          : ""}
         {@const viewHasFilter = hasActiveFilterForView(view)}
         {@const viewSliceHydrated =
           view === "discover"
@@ -14381,6 +15475,32 @@
                   <option value="published">Published now</option>
                   <option value="upcoming">Upcoming</option>
                 </LabeledSelect>
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
+                  <span>Award</span>
+                  <span class="sr-only">{view === "saved" ? " for shortlist" : " for books"}</span>
+                  <input
+                    type="search"
+                    data-award-filter={view}
+                    maxlength={MAX_AWARD_NAME_LENGTH}
+                    placeholder="Booker, Hugo, Pulitzer…"
+                    value={viewAward}
+                    oninput={(event) =>
+                      setAwardForView(view, (event.currentTarget as HTMLInputElement).value)}
+                    class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${viewAward.trim() ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                  />
+                </label>
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-40"
+                  selectClass={`select mt-1 min-h-11 w-full ${viewHonorLevel ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                  label="Honor"
+                  srLabel={view === "saved" ? "for shortlist" : "for books"}
+                  bind:value={() => viewHonorLevel, (next) => setHonorLevelForView(view, next)}
+                >
+                  <option value="">All honors</option>
+                  {#each HONOR_LEVEL_OPTIONS as opt (opt.value)}
+                    <option value={opt.value}>{opt.label}</option>
+                  {/each}
+                </LabeledSelect>
                 {#if viewReleaseStatus === "upcoming"}
                   <button
                     type="button"
@@ -14401,6 +15521,83 @@
                     {/if}
                   </button>
                 {/if}
+              {/if}
+              {#if (view === "discover" && !digestVisible) || view === "saved"}
+                {@const viewTranslatedOnly = view === "saved" ? savedTranslatedOnly : discoverTranslatedOnly}
+                <button
+                  type="button"
+                  data-translated-only-filter
+                  aria-pressed={viewTranslatedOnly}
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                    viewTranslatedOnly
+                      ? "border-primary-500/60 preset-tonal-primary"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => {
+                    if (view === "saved") {
+                      savedTranslatedOnly = !savedTranslatedOnly;
+                    } else {
+                      discoverTranslatedOnly = !discoverTranslatedOnly;
+                    }
+                    syncViewFilterUrl(view);
+                  }}
+                >
+                  Translated
+                </button>
+                <input
+                  type="search"
+                  data-language-filter
+                  list="bookward-languages"
+                  aria-label={view === "saved" ? "Filter shortlist by original language" : "Filter recommendations by original language"}
+                  placeholder="Language…"
+                  value={view === "saved" ? savedOriginalLanguage : discoverOriginalLanguage}
+                  oninput={(event) => {
+                    const nextVal = (event.currentTarget as HTMLInputElement).value;
+                    if (view === "saved") {
+                      savedOriginalLanguage = nextVal;
+                    } else {
+                      discoverOriginalLanguage = nextVal;
+                    }
+                    syncViewFilterUrl(view);
+                  }}
+                  class={`input min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
+                    (view === "saved" ? savedOriginalLanguage : discoverOriginalLanguage).trim()
+                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                      : "preset-tonal-surface"
+                  }`}
+                />
+                <input
+                  type="search"
+                  data-country-filter
+                  list="bookward-countries"
+                  aria-label={view === "saved" ? "Filter shortlist by country" : "Filter recommendations by country"}
+                  placeholder="Country…"
+                  value={view === "saved" ? savedCountry : discoverCountry}
+                  oninput={(event) => {
+                    const nextVal = (event.currentTarget as HTMLInputElement).value;
+                    if (view === "saved") {
+                      savedCountry = nextVal;
+                    } else {
+                      discoverCountry = nextVal;
+                    }
+                    syncViewFilterUrl(view);
+                  }}
+                  class={`input min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
+                    (view === "saved" ? savedCountry : discoverCountry).trim()
+                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                      : "preset-tonal-surface"
+                  }`}
+                />
+                <datalist id="bookward-languages">
+                  {#each COMMON_LANGUAGE_OPTIONS as language (language)}
+                    <option value={language}></option>
+                  {/each}
+                </datalist>
+                <datalist id="bookward-countries">
+                  {#each COMMON_COUNTRY_OPTIONS as country (country)}
+                    <option value={country}></option>
+                  {/each}
+                </datalist>
               {/if}
               {#if view === "discover" && !digestVisible}
                 <LabeledSelect
@@ -14472,6 +15669,19 @@
                 >
                   On loan / Due soon
                 </button>
+                <button
+                  type="button"
+                  data-shortlist-on-hold-only
+                  aria-pressed={savedOnHoldOnly}
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                    savedOnHoldOnly
+                      ? "border-primary-500/60 preset-tonal-primary"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => setSavedOnHoldOnly(!savedOnHoldOnly)}
+                >
+                  On hold
+                </button>
                 <input
                   type="search"
                   data-shortlist-shelf-filter
@@ -14485,6 +15695,36 @@
                       : "preset-tonal-surface"
                   }`}
                 />
+                <select
+                  data-shortlist-inventory-filter
+                  aria-label="Filter shortlist by shelf verification status"
+                  bind:value={savedInventoryStatusFilter}
+                  class={`select min-h-11 w-40 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
+                    savedInventoryStatusFilter !== "all"
+                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                      : "preset-tonal-surface"
+                  }`}
+                >
+                  <option value="all">Verification: All</option>
+                  <option value="unverified">Unverified</option>
+                  <option value="present">Verified present</option>
+                  <option value="missing">Marked missing</option>
+                </select>
+                <select
+                  data-shortlist-condition-filter
+                  aria-label="Filter shortlist by copy condition"
+                  bind:value={savedCopyConditionFilter}
+                  class={`select min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
+                    savedCopyConditionFilter
+                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                      : "preset-tonal-surface"
+                  }`}
+                >
+                  <option value="">Condition: All</option>
+                  {#each COPY_CONDITION_VALUES as condition (condition)}
+                    <option value={condition}>{COPY_CONDITION_LABELS[condition]}</option>
+                  {/each}
+                </select>
                 <input
                   type="search"
                   data-shortlist-acquisition-source-filter
@@ -14545,6 +15785,28 @@
                   <option value="shortest">Shortest first</option>
                   <option value="longest">Longest first</option>
                 </LabeledSelect>
+                {#if shortlistShelfAuditSummary}
+                  <div
+                    data-shortlist-shelf-audit-summary
+                    class="flex w-full flex-wrap items-center gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 px-3 py-1.5 text-xs text-surface-700-300"
+                  >
+                    <span class="font-semibold text-surface-900-100">
+                      Shelf audit ({savedShelfLocationFilter.trim()}):
+                    </span>
+                    <span class="font-medium text-success-700-300">
+                      {shortlistShelfAuditSummary.present} verified
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{shortlistShelfAuditSummary.unverified} unverified</span>
+                    <span aria-hidden="true">·</span>
+                    <span class="font-medium text-warning-700-300">
+                      {shortlistShelfAuditSummary.missing} missing
+                    </span>
+                    <span class="opacity-75">
+                      ({shortlistShelfAuditSummary.total} total)
+                    </span>
+                  </div>
+                {/if}
                 <div class="flex w-full flex-wrap items-center gap-2 pt-1">
                   <div
                     role="group"
@@ -14615,6 +15877,62 @@
                   >
                     <Check size={15} aria-hidden="true" /> {shortlistSelectMode ? "Done selecting" : "Select"}
                   </button>
+                {/if}
+                <button
+                  type="button"
+                  data-shortlist-print-checklist-btn
+                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
+                  disabled={shortlistChecklistPartial || shortlistChecklistItems.length === 0}
+                  onclick={() => void handlePrintShortlistChecklist()}
+                >
+                  <Printer size={15} aria-hidden="true" /> Print checklist
+                </button>
+                <button
+                  type="button"
+                  data-shortlist-copy-checklist-btn
+                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
+                  disabled={shortlistChecklistPartial || shortlistChecklistItems.length === 0}
+                  onclick={() => void handleCopyShortlistChecklist()}
+                >
+                  <Copy size={15} aria-hidden="true" /> Copy checklist
+                </button>
+                {#if shortlistChecklistPartial}
+                  <p data-shortlist-checklist-partial class="w-full text-xs text-surface-700-300">
+                    Load all search results to print or copy the checklist.
+                  </p>
+                {/if}
+                {#if shortlistChecklistAnnouncement}
+                  <!-- Announced by the StatusRegion below; this copy is for sighted readers. -->
+                  <p data-shortlist-checklist-status aria-hidden="true" class="w-full text-xs text-surface-700-300">
+                    {shortlistChecklistAnnouncement}
+                  </p>
+                {/if}
+                {#if shortlistBooks.length > 0}
+                  <div
+                    role="group"
+                    aria-label="Checklist options"
+                    data-shortlist-checklist-options
+                    class="flex w-full flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 text-xs text-surface-700-300"
+                  >
+                    <label class="inline-flex min-h-10 cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        data-shortlist-checklist-exclude-owned
+                        class="checkbox size-6"
+                        bind:checked={shortlistChecklistExcludeOwned}
+                      />
+                      <span>Exclude owned books</span>
+                    </label>
+                    <label class="inline-flex min-h-10 cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        data-shortlist-checklist-include-notes
+                        class="checkbox size-6"
+                        bind:checked={shortlistChecklistIncludeNotes}
+                      />
+                      <span>Include personal notes</span>
+                    </label>
+                  </div>
                 {/if}
               {/if}
           </div>
@@ -14709,6 +16027,22 @@
             >Clear age filter</button>
           </div>
         {/if}
+        {#if view === "saved" && savedTimeBudget}
+          <div
+            data-shortlist-active-time-budget-bar
+            class="mb-4 flex flex-wrap items-center gap-3 px-1 text-sm text-surface-700-300 sm:px-0"
+          >
+            <p>
+              Showing {shortlistBooks.length} {shortlistBooks.length === 1 ? "book" : "books"} estimated <span class="font-semibold text-surface-950-50">{formatTimeBudgetBucketLabel(savedTimeBudget)}</span>
+            </p>
+            <button
+              type="button"
+              data-clear-shortlist-time-budget
+              class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-600-400 hover:underline"
+              onclick={() => (savedTimeBudget = "")}
+            >Clear time filter</button>
+          </div>
+        {/if}
         {#if view === "saved" && savedBooks.length > 0}
           <ShortlistInsightsCard
             summary={shortlistInsights}
@@ -14719,6 +16053,8 @@
             {savedMoods}
             {savedPace}
             {savedAgeBucket}
+            {savedTimeBudget}
+            speedPreferences={readingSpeedPreferences}
             hasActiveFilters={viewHasFilter}
             onToggleOwnedOnly={() => setSavedOwnedOnly(!savedOwnedOnly)}
             onToggleFormat={toggleSavedBookFormat}
@@ -14727,6 +16063,8 @@
             onTogglePace={toggleSavedPace}
             onToggleMood={toggleSavedMood}
             onToggleAgeBucket={toggleSavedAgeBucket}
+            onToggleTimeBudget={toggleSavedTimeBudget}
+            onChangeSpeedPreferences={updateReadingSpeedPreferences}
             onClearFilters={() => clearFiltersForView("saved")}
           />
         {/if}
@@ -14751,6 +16089,16 @@
                   title: list.name,
                 })}
               onClose={() => (customListsPanelOpen = false)}
+            />
+          {/if}
+          {#if shortlistChecklistItems.length > 0}
+            <PrintableChecklistSheet
+              active={shortlistChecklistPrintActive}
+              source="shortlist"
+              heading="Bookward Shortlist Checklist"
+              filterSummary={shortlistChecklistFilterSummary}
+              items={shortlistChecklistItems}
+              includeNotes={shortlistChecklistIncludeNotes}
             />
           {/if}
         {/if}
@@ -15691,6 +17039,11 @@
                       {/if}
                     </div>
                   {/if}
+                  {#if book.original_language || book.country}
+                    <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-600-400" data-book-world-origin={book.id}>
+                      {#if book.original_language}<span>{book.original_language}</span>{/if}{#if book.original_language && book.country}<span aria-hidden="true"> · </span>{/if}{#if book.country}<span>{book.country}</span>{/if}
+                    </div>
+                  {/if}
                 </div>
                 {#if (view === "discover" || view === "saved")}
                   {@const matchedWarnings = getBookMatchedContentWarnings(book)}
@@ -15899,6 +17252,19 @@
                     {/if}
                   </div>
                 {/if}
+                {#if view === "discover" && (book.awards?.length ?? 0) > 0}
+                  <div class="flex flex-wrap items-center gap-1.5 pt-1" data-discover-book-awards={book.id}>
+                    {#each book.awards as award (award.id)}
+                      <span
+                        data-book-award-badge={`discover-${book.id}-${award.id}`}
+                        data-award-honor-level={award.honor_level}
+                        class="inline-flex min-h-8 max-w-full items-center rounded-lg border border-warning-500/45 px-2.5 py-0.5 text-xs font-medium preset-tonal-warning text-warning-950-50"
+                      >
+                        <span class="truncate max-w-56">{formatAwardBadgeText(award)}</span>
+                      </span>
+                    {/each}
+                  </div>
+                {/if}
                 {#if view === "saved"}
                   <CustomListPicker
                     target={{ kind: "candidate", id: book.id, title: book.title }}
@@ -15906,6 +17272,13 @@
                     {profileHeaders}
                     onListsChanged={() => loadCustomLists(true)}
                     onOpenList={openCustomListDetail}
+                  />
+                  <BookRelationshipsControl
+                    target={{ kind: "candidate", id: book.id, title: book.title, author: book.author }}
+                    relationships={bookRelationships}
+                    {profileHeaders}
+                    onRelationshipsChanged={() => loadBookRelationships()}
+                    onNavigateToBook={navigateToLinkedBook}
                   />
                   {@const bookOwned = Boolean(book.owned)}
                   {@const bookFormat = normalizeBookFormat(book.book_format) ?? ""}
@@ -15958,6 +17331,7 @@
                       error={bookLoanErrors[book.id] ?? ""}
                       onSave={(input) => saveBookLoan(book, input)}
                       onReturn={() => returnBookLoan(book)}
+                      onCheckoutHold={(input) => checkoutBookHold(book, input)}
                     />
                     <BookShelfAcquisitionControls
                       itemId={book.id}
@@ -15967,6 +17341,10 @@
                       acquisitionSource={book.acquisition_source}
                       acquiredAt={book.acquired_at}
                       purchasePrice={book.purchase_price}
+                      copyCondition={book.copy_condition}
+                      inventoryStatus={book.inventory_status}
+                      lastVerifiedAt={book.last_verified_at}
+                      activeLoan={book.active_loan}
                       shelfDatalistId="shortlist-shelf-locations"
                       sourceDatalistId="shortlist-acquisition-sources"
                       pending={bookMetaPending}
@@ -15982,6 +17360,17 @@
                       pending={bookMetaPending}
                       onSave={(input: BookMoodPaceMetadata) =>
                         updateBookOwnedAndFormat(book, input)}
+                    />
+                    <BookAwardControls
+                      itemId={book.id}
+                      scope="shortlist"
+                      bookTitle={book.title}
+                      awards={book.awards ?? []}
+                      pending={pendingBookAwardIds.has(book.id)}
+                      error={bookAwardErrors[book.id] ?? ""}
+                      onCreate={(input) => createBookAward(book, input)}
+                      onUpdate={(awardId, input) => updateBookAward(book, awardId, input)}
+                      onDelete={(awardId) => deleteBookAward(book, awardId)}
                     />
                   </div>
                   {@const showBookAudioDuration =
@@ -16093,6 +17482,56 @@
                         );
                         if (nextVal === normalizeRecommendedBy(book.recommended_by)) return;
                         void updateBookOwnedAndFormat(book, { recommended_by: nextVal });
+                      }}
+                      onkeydown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          (event.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                      class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                    />
+                  </div>
+                  <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      list="bookward-languages"
+                      data-book-language-input={book.id}
+                      aria-label={`Original language for ${book.title}`}
+                      placeholder="Original language…"
+                      maxlength={MAX_ORIGINAL_LANGUAGE_LENGTH}
+                      disabled={bookMetaPending}
+                      value={book.original_language ?? ""}
+                      onchange={(event) => {
+                        const inputEl = event.currentTarget as HTMLInputElement;
+                        const nextVal = normalizeOriginalLanguage(inputEl.value);
+                        inputEl.value = nextVal ?? "";
+                        if (nextVal === normalizeOriginalLanguage(book.original_language)) return;
+                        void updateBookOwnedAndFormat(book, { original_language: nextVal });
+                      }}
+                      onkeydown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          (event.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                      class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                    />
+                    <input
+                      type="text"
+                      list="bookward-countries"
+                      data-book-country-input={book.id}
+                      aria-label={`Country for ${book.title}`}
+                      placeholder="Country…"
+                      maxlength={MAX_COUNTRY_LENGTH}
+                      disabled={bookMetaPending}
+                      value={book.country ?? ""}
+                      onchange={(event) => {
+                        const inputEl = event.currentTarget as HTMLInputElement;
+                        const nextVal = normalizeCountry(inputEl.value);
+                        inputEl.value = nextVal ?? "";
+                        if (nextVal === normalizeCountry(book.country)) return;
+                        void updateBookOwnedAndFormat(book, { country: nextVal });
                       }}
                       onkeydown={(event) => {
                         if (event.key === "Enter") {
@@ -17153,6 +18592,12 @@
             onScoreJobQueued={handleReaderScoreJobQueued}
             {customLists}
             onRefreshCustomLists={() => loadCustomLists(true)}
+            {bookRelationships}
+            onRefreshBookRelationships={() => loadBookRelationships()}
+            {focusReadId}
+            onReadFocused={() => (focusReadId = null)}
+            onClearSearch={() => clearFiltersForView("decisions")}
+            onNavigateToLinkedBook={navigateToLinkedBook}
             dnfDecisions={wrapUpDnfDecisions}
             decisionsHasMore={unfilteredDecisionsHasMore}
             shortlistBooks={workspaceShortlistBooks}
@@ -17217,6 +18662,13 @@
         contextKey={`shortlist-position-${shortlistPositionAnnouncementSeq}`}
         announceOnMount={true}
         paused={activeView !== "saved" || compareModalOpen}
+      />
+      <StatusRegion
+        message={shortlistChecklistAnnouncement}
+        immediate={true}
+        contextKey={`shortlist-checklist-${shortlistChecklistAnnouncementSeq}`}
+        announceOnMount={true}
+        paused={activeView !== "saved"}
       />
       <StatusRegion
         message={upcomingCalendarExporting ? "Preparing upcoming releases (.ics) calendar export…" : ""}
@@ -17453,6 +18905,7 @@
       books={comparedBooks}
       shortlistPositionsById={globalShortlistPositionById}
       today={todayIsoDate}
+      speedPreferences={readingSpeedPreferences}
       pendingPosition={pendingShortlistPosition}
       actionError={compareModalError}
       statusAnnouncement={shortlistPositionAnnouncement}

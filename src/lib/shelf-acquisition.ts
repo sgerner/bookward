@@ -5,12 +5,57 @@ export const MAX_RECOMMENDED_BY_LENGTH = 120;
 
 export const ACQUIRED_AT_VALIDATION_MESSAGE =
   "acquired_at must be a valid YYYY, YYYY-MM, or YYYY-MM-DD date, or null.";
+export const COPY_CONDITION_VALIDATION_MESSAGE =
+  "copy_condition must be one of: fine, good, fair, worn, damaged, or null.";
+export const INVENTORY_STATUS_VALIDATION_MESSAGE =
+  "inventory_status must be one of: present, missing, or null.";
+export const LAST_VERIFIED_AT_VALIDATION_MESSAGE =
+  "last_verified_at must be a valid YYYY-MM-DD date, or null.";
+
+export const COPY_CONDITION_VALUES = [
+  "fine",
+  "good",
+  "fair",
+  "worn",
+  "damaged",
+] as const;
+export type CopyCondition = (typeof COPY_CONDITION_VALUES)[number];
+
+export const COPY_CONDITION_LABELS: Record<CopyCondition, string> = {
+  fine: "Fine",
+  good: "Good",
+  fair: "Fair",
+  worn: "Worn",
+  damaged: "Damaged",
+};
+
+export const INVENTORY_STATUS_VALUES = ["present", "missing"] as const;
+export type InventoryStatus = (typeof INVENTORY_STATUS_VALUES)[number];
+export type InventoryStatusFilter = "all" | "unverified" | InventoryStatus;
+
+export const INVENTORY_STATUS_LABELS: Record<InventoryStatus, string> = {
+  present: "Present",
+  missing: "Missing",
+};
+
+const VALID_COPY_CONDITIONS = new Set<string>(COPY_CONDITION_VALUES);
+const VALID_INVENTORY_STATUSES = new Set<string>(INVENTORY_STATUS_VALUES);
 
 export type ShelfAcquisitionMetadata = {
-  shelf_location: string | null;
-  acquisition_source: string | null;
-  acquired_at: string | null;
-  purchase_price: string | null;
+  shelf_location?: string | null;
+  acquisition_source?: string | null;
+  acquired_at?: string | null;
+  purchase_price?: string | null;
+  copy_condition?: CopyCondition | null;
+  inventory_status?: InventoryStatus | null;
+  last_verified_at?: string | null;
+};
+
+export type ShelfAuditSummary = {
+  total: number;
+  present: number;
+  unverified: number;
+  missing: number;
 };
 
 type ParseResult =
@@ -94,6 +139,30 @@ export function normalizeAcquiredAt(value: unknown): string | null {
   const cleaned = value.trim();
   if (!cleaned) return null;
   const parsed = parseAcquiredAtPayload(cleaned);
+  return parsed.ok ? parsed.value : null;
+}
+
+export function normalizeCopyCondition(value: unknown): CopyCondition | null {
+  if (typeof value !== "string") return null;
+  const cleaned = value.trim().toLowerCase();
+  if (!cleaned || !VALID_COPY_CONDITIONS.has(cleaned)) return null;
+  return cleaned as CopyCondition;
+}
+
+export function normalizeInventoryStatus(
+  value: unknown,
+): InventoryStatus | null {
+  if (typeof value !== "string") return null;
+  const cleaned = value.trim().toLowerCase();
+  if (!cleaned || !VALID_INVENTORY_STATUSES.has(cleaned)) return null;
+  return cleaned as InventoryStatus;
+}
+
+export function normalizeLastVerifiedAt(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = value.trim();
+  if (!cleaned) return null;
+  const parsed = parseLastVerifiedAtPayload(cleaned);
   return parsed.ok ? parsed.value : null;
 }
 
@@ -186,6 +255,69 @@ export function parseAcquiredAtPayload(value: unknown): ParseResult {
   return { ok: false, message: ACQUIRED_AT_VALIDATION_MESSAGE };
 }
 
+export function parseCopyConditionPayload(
+  value: unknown,
+): { ok: true; value: CopyCondition | null } | { ok: false; message: string } {
+  if (value === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof value !== "string") {
+    return { ok: false, message: COPY_CONDITION_VALIDATION_MESSAGE };
+  }
+  const cleaned = value.trim().toLowerCase();
+  if (!cleaned) {
+    return { ok: true, value: null };
+  }
+  if (!VALID_COPY_CONDITIONS.has(cleaned)) {
+    return { ok: false, message: COPY_CONDITION_VALIDATION_MESSAGE };
+  }
+  return { ok: true, value: cleaned as CopyCondition };
+}
+
+export function parseInventoryStatusPayload(
+  value: unknown,
+):
+  | { ok: true; value: InventoryStatus | null }
+  | { ok: false; message: string } {
+  if (value === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof value !== "string") {
+    return { ok: false, message: INVENTORY_STATUS_VALIDATION_MESSAGE };
+  }
+  const cleaned = value.trim().toLowerCase();
+  if (!cleaned) {
+    return { ok: true, value: null };
+  }
+  if (!VALID_INVENTORY_STATUSES.has(cleaned)) {
+    return { ok: false, message: INVENTORY_STATUS_VALIDATION_MESSAGE };
+  }
+  return { ok: true, value: cleaned as InventoryStatus };
+}
+
+export function parseLastVerifiedAtPayload(value: unknown): ParseResult {
+  if (value === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof value !== "string") {
+    return { ok: false, message: LAST_VERIFIED_AT_VALIDATION_MESSAGE };
+  }
+  const cleaned = value.trim();
+  if (!cleaned) {
+    return { ok: true, value: null };
+  }
+  const dayMatch = ACQUIRED_AT_DAY_RE.exec(cleaned);
+  if (dayMatch) {
+    const year = Number.parseInt(dayMatch[1], 10);
+    const month = Number.parseInt(dayMatch[2], 10);
+    const day = Number.parseInt(dayMatch[3], 10);
+    if (isValidCalendarDate(year, month, day)) {
+      return { ok: true, value: cleaned };
+    }
+  }
+  return { ok: false, message: LAST_VERIFIED_AT_VALIDATION_MESSAGE };
+}
+
 export function collectDistinctMetadataValues(
   values: Iterable<string | null | undefined>,
 ): string[] {
@@ -212,4 +344,44 @@ export function matchesMetadataFilter(
   if (!needle) return true;
   if (typeof value !== "string") return false;
   return value.trim().toLowerCase().includes(needle);
+}
+
+export function matchesInventoryStatusFilter(
+  status: InventoryStatus | string | null | undefined,
+  filterValue: InventoryStatusFilter,
+): boolean {
+  if (filterValue === "all") return true;
+  const normalized = normalizeInventoryStatus(status);
+  if (filterValue === "unverified") return normalized === null;
+  return normalized === filterValue;
+}
+
+export function matchesCopyConditionFilter(
+  condition: CopyCondition | string | null | undefined,
+  filterValue: string,
+): boolean {
+  const normalizedFilter = normalizeCopyCondition(filterValue);
+  if (!normalizedFilter) return true;
+  return normalizeCopyCondition(condition) === normalizedFilter;
+}
+
+export function computeShelfAuditSummary(
+  items: Iterable<{ inventory_status?: InventoryStatus | string | null | undefined }>,
+): ShelfAuditSummary {
+  let total = 0;
+  let present = 0;
+  let unverified = 0;
+  let missing = 0;
+  for (const item of items) {
+    total += 1;
+    const status = normalizeInventoryStatus(item.inventory_status);
+    if (status === "present") {
+      present += 1;
+    } else if (status === "missing") {
+      missing += 1;
+    } else {
+      unverified += 1;
+    }
+  }
+  return { total, present, unverified, missing };
 }

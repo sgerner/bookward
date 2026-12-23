@@ -6154,3 +6154,40 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(readUrlViewState(discoverReload).view).toBe("discover");
   });
 });
+
+describe("award filter URL state", () => {
+  it("survives a workspace reload and is restored by history navigation", () => {
+    const url = buildActiveWorkspaceReloadUrl({
+      baseUrl: new URL("http://bookward.test/"),
+      activeView: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      award: "Booker",
+      honorLevel: "winner",
+    });
+    expect(url.searchParams.get("award")).toBe("Booker");
+    expect(url.searchParams.get("honor_level")).toBe("winner");
+
+    const patches: Record<string, unknown> = {};
+    const controller = createUrlNavigationController({
+      getState: () => ({
+        view: "discover",
+        decisionFilter: "all",
+        digestMode: false,
+        discoverSourceId: null,
+        similarToRead: null,
+        discoverAward: "",
+        discoverHonorLevel: "",
+      }),
+      setState: (patch) => Object.assign(patches, patch),
+      getCurrentLocationUrl: () => url,
+      pushUrl: () => {},
+      getDigestReviewRequested: () => false,
+    });
+    controller.syncFromUrl(url);
+    expect(patches).toMatchObject({
+      discoverAward: "Booker",
+      discoverHonorLevel: "winner",
+    });
+  });
+});

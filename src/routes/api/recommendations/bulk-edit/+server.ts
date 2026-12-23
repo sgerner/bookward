@@ -6,6 +6,10 @@ import {
   parseBulkRecommendationRestoreItems,
   parseBulkTagDeltaPayload,
 } from "#lib/bulk-curation.js";
+import {
+  parseCountryPayload,
+  parseOriginalLanguagePayload,
+} from "#lib/world-coverage.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 
 const editErrorMessage = (error: unknown) =>
@@ -64,15 +68,38 @@ export const POST: RequestHandler = async ({ request }) => {
       );
     }
     const removeFromShortlist = Boolean(record.remove_from_shortlist);
+    const hasOriginalLanguage = Object.prototype.hasOwnProperty.call(
+      record,
+      "original_language",
+    );
+    const hasCountry = Object.prototype.hasOwnProperty.call(record, "country");
+    let originalLanguage: string | null | undefined;
+    let country: string | null | undefined;
+    if (hasOriginalLanguage) {
+      const parsedLang = parseOriginalLanguagePayload(record.original_language);
+      if (!parsedLang.ok) {
+        return Response.json({ message: parsedLang.message }, { status: 400 });
+      }
+      originalLanguage = parsedLang.value;
+    }
+    if (hasCountry) {
+      const parsedCountry = parseCountryPayload(record.country);
+      if (!parsedCountry.ok) {
+        return Response.json({ message: parsedCountry.message }, { status: 400 });
+      }
+      country = parsedCountry.value;
+    }
     if (
       parsedAdd.value.length === 0 &&
       parsedRemove.value.length === 0 &&
-      !removeFromShortlist
+      !removeFromShortlist &&
+      !hasOriginalLanguage &&
+      !hasCountry
     ) {
       return Response.json(
         {
           message:
-            "Provide add_tags, remove_tags, or remove_from_shortlist to update.",
+            "Provide add_tags, remove_tags, remove_from_shortlist, original_language, or country to update.",
         },
         { status: 400 },
       );
@@ -82,6 +109,8 @@ export const POST: RequestHandler = async ({ request }) => {
       add_tags: parsedAdd.value,
       remove_tags: parsedRemove.value,
       remove_from_shortlist: removeFromShortlist,
+      ...(hasOriginalLanguage ? { original_language: originalLanguage } : {}),
+      ...(hasCountry ? { country } : {}),
     };
   }
 

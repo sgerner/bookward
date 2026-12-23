@@ -9,7 +9,9 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .book_awards import award_dedupe_key, fetch_awards_by_read_ids
 from .book_format import normalize_book_format
+from .book_relationships import reparent_book_relationships_in_connection
 from .custom_lists import (
     MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
     _compact_list_positions_in_connection,
@@ -48,6 +50,7 @@ from .review_dimensions import (
 )
 from .personal_tags import normalize_personal_tags, parse_stored_personal_tags
 from .read_profile import _duplicate_read_sort_key
+from .world_coverage import normalize_country, normalize_original_language
 
 DISMISSED_DUPLICATE_PAIRS_SETTING_KEY = "reading_history_dismissed_duplicate_pairs"
 MAX_CONTENT_WARNINGS_NOTE_LENGTH = 1000
@@ -823,7 +826,10 @@ def merge_reading_history_entries(
         "acquired_at",
         "purchase_price",
         "recommended_by",
+        "copy_condition",
     ):
+        if field not in keeper_row:
+            continue
         values = {row[field] for row in all_rows if row[field] not in (None, "")}
         if len(values) > 1:
             raise DuplicateMergeError(
@@ -833,11 +839,35 @@ def merge_reading_history_entries(
             )
         if values:
             metadata[field] = values.pop()
+    # Verification is one observation: keep the newest (status, date) pair.
+    if "inventory_status" in keeper_row:
+        checks = [row for row in all_rows if row["inventory_status"]] or all_rows
+        newest = max(row["last_verified_at"] or "" for row in checks)
+        statuses = {
+            row["inventory_status"]
+            for row in checks
+            if (row["last_verified_at"] or "") == newest and row["inventory_status"]
+        }
+        if len(statuses) > 1:
+            raise DuplicateMergeError(
+                "These books have different inventory status values. "
+                "Edit them to agree before merging.",
+                status_code=409,
+            )
+        metadata["inventory_status"] = statuses.pop() if statuses else None
+        metadata["last_verified_at"] = newest or None
     for field in ("narrator", "translator"):
         metadata[field] = (
             normalize_contributor_credit(overrides[field])
             if field in overrides
             else _merge_contributor_credits([row[field] for row in all_rows])
+        )
+    for field, normalize in (
+        ("original_language", normalize_original_language),
+        ("country", normalize_country),
+    ):
+        metadata[field] = next(
+            (value for row in all_rows if (value := normalize(row.get(field)))), None
         )
 
     has_audio_minutes_col = "audio_minutes" in keeper_row
@@ -940,8 +970,8 @@ def merge_reading_history_entries(
         ).fetchall()
         if len(active_loans) > 1:
             raise ActiveLoanConflictError(
-                "Cannot merge books because multiple entries have active unreturned loans. "
-                "Return one loan first before merging."
+                "Cannot merge books because multiple entries have active loans or holds. "
+                "Return one loan or cancel one hold first before merging."
             )
 
     abs_placeholders = ",".join("?" for _ in clean_absorbed)
@@ -1100,6 +1130,9 @@ def merge_reading_history_entries(
         "custom_lists_moved": 0,
         "custom_lists_merged": 0,
         "loans_moved": 0,
+        "relationships_moved": 0,
+        "relationships_deduplicated": 0,
+        "relationships_self_links_removed": 0,
         "challenge_prompts_moved": 0,
         "recommendation_outcomes_moved": 0,
         "association_evidence_moved": 0,
@@ -1210,6 +1243,24 @@ def merge_reading_history_entries(
                     (list_id,),
                 )
 
+    # 2c-bis. Re-parent book_awards (dropping exact duplicates).
+    if _table_exists(con, "book_awards"):
+        awards_by_read = fetch_awards_by_read_ids(con, [keeper_id, *absorbed_ids])
+        seen_awards = {
+            award_dedupe_key(award) for award in awards_by_read.get(keeper_id, [])
+        }
+        for absorbed_id in absorbed_ids:
+            for award in awards_by_read.get(absorbed_id, []):
+                award_key = award_dedupe_key(award)
+                if award_key in seen_awards:
+                    con.execute("DELETE FROM book_awards WHERE id=?", (award["id"],))
+                    continue
+                seen_awards.add(award_key)
+                con.execute(
+                    "UPDATE book_awards SET read_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (keeper_id, award["id"]),
+                )
+
     # 2d. Re-parent book_loans.
     if _table_exists(con, "book_loans"):
         cur = con.execute(
@@ -1218,6 +1269,18 @@ def merge_reading_history_entries(
             [keeper_id, *clean_absorbed],
         )
         summary["loans_moved"] = max(0, cur.rowcount)
+
+    # 2d2. Re-parent book_relationships, dropping self-links and deduplicating collisions.
+    rel_merge = reparent_book_relationships_in_connection(
+        con,
+        source_kind="read",
+        source_ids=clean_absorbed,
+        target_kind="read",
+        target_id=keeper_id,
+    )
+    summary["relationships_moved"] = rel_merge["moved"]
+    summary["relationships_deduplicated"] = rel_merge["deduplicated"]
+    summary["relationships_self_links_removed"] = rel_merge["self_links_removed"]
 
     # 2e. Re-point reading_challenge_prompts.
     if _table_exists(con, "reading_challenge_prompts"):

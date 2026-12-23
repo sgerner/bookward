@@ -19,6 +19,11 @@ import {
   type BookFormatFilter,
 } from "./book-format.js";
 import {
+  MAX_AWARD_NAME_LENGTH,
+  normalizeHonorLevelFilter,
+  type HonorLevelFilter,
+} from "./book-awards.js";
+import {
   normalizeDiscoverSort,
   normalizeShortlistSort,
   type ShortlistSort,
@@ -42,6 +47,8 @@ export type SavedFilterPresetFilters = {
   tag: string;
   owned_only: boolean;
   book_format: BookFormatFilter;
+  award?: string;
+  honor_level?: HonorLevelFilter;
   search_mode: SearchMode;
 };
 
@@ -143,6 +150,10 @@ export function normalizeFilterPresetFilters(
   const owned_only = view === "saved" ? input.owned_only === true : false;
   const book_format: BookFormatFilter =
     view === "saved" ? normalizeBookFormatFilter(input.book_format) : "";
+  const award = cleanString(input.award).slice(0, MAX_AWARD_NAME_LENGTH);
+  const honor_level: HonorLevelFilter = normalizeHonorLevelFilter(
+    input.honor_level,
+  );
   const search_mode = readSearchMode(input.search_mode);
 
   return {
@@ -160,6 +171,8 @@ export function normalizeFilterPresetFilters(
     tag,
     owned_only,
     book_format,
+    award,
+    honor_level,
     search_mode,
   };
 }
@@ -289,6 +302,8 @@ export function doesPresetMatchCurrentFilters(
   if (a.series_mode !== b.series_mode) return false;
   if (a.author_familiarity !== b.author_familiarity) return false;
   if (a.release_status !== b.release_status) return false;
+  if ((a.award ?? "").toLowerCase() !== (b.award ?? "").toLowerCase()) return false;
+  if (normalizeHonorLevelFilter(a.honor_level) !== normalizeHonorLevelFilter(b.honor_level)) return false;
   if (a.tag.toLowerCase() !== b.tag.toLowerCase()) return false;
   if (readSearchMode(a.search_mode) !== b.search_mode) return false;
   if (preset.view === "discover") {

@@ -182,6 +182,11 @@ PREDICTED_RATINGS_MIGRATION_VERSION = 70
 FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION = 71
 REVIEW_DIMENSIONS_MIGRATION_VERSION = 72
 RESCORE_PREDICTIONS_MIGRATION_VERSION = 73
+BOOK_RELATIONSHIPS_MIGRATION_VERSION = 74
+BOOK_HOLDS_MIGRATION_VERSION = 75
+SHELF_INVENTORY_MIGRATION_VERSION = 76
+BOOK_AWARDS_MIGRATION_VERSION = 77
+LANGUAGE_COUNTRY_MIGRATION_VERSION = 78
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -2812,6 +2817,172 @@ MIGRATIONS = [
         # Predictions now use genres and descriptions. A size this far off marks the
         # older ones as due while ranking keeps using them until they are replaced.
         "UPDATE predicted_ratings SET history_size=-1000;",
+    ),
+    (
+        BOOK_RELATIONSHIPS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS book_relationships (
+            id INTEGER PRIMARY KEY,
+            source_candidate_id INTEGER REFERENCES candidates(id) ON DELETE CASCADE,
+            source_read_id INTEGER REFERENCES reads(id) ON DELETE CASCADE,
+            target_candidate_id INTEGER REFERENCES candidates(id) ON DELETE CASCADE,
+            target_read_id INTEGER REFERENCES reads(id) ON DELETE CASCADE,
+            relationship_type TEXT NOT NULL CHECK(
+                relationship_type IN (
+                    'contains',
+                    'companion',
+                    'prequel',
+                    'retelling',
+                    'adaptation',
+                    'references'
+                )
+            ),
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CHECK(
+                (source_candidate_id IS NOT NULL AND source_read_id IS NULL)
+                OR (source_candidate_id IS NULL AND source_read_id IS NOT NULL)
+            ),
+            CHECK(
+                (target_candidate_id IS NOT NULL AND target_read_id IS NULL)
+                OR (target_candidate_id IS NULL AND target_read_id IS NOT NULL)
+            ),
+            CHECK(
+                NOT (
+                    source_candidate_id IS NOT NULL
+                    AND target_candidate_id IS NOT NULL
+                    AND source_candidate_id = target_candidate_id
+                )
+            ),
+            CHECK(
+                NOT (
+                    source_read_id IS NOT NULL
+                    AND target_read_id IS NOT NULL
+                    AND source_read_id = target_read_id
+                )
+            )
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_relationships_unique_cand_cand
+            ON book_relationships(source_candidate_id, target_candidate_id, relationship_type)
+            WHERE source_candidate_id IS NOT NULL AND target_candidate_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_relationships_unique_cand_read
+            ON book_relationships(source_candidate_id, target_read_id, relationship_type)
+            WHERE source_candidate_id IS NOT NULL AND target_read_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_relationships_unique_read_cand
+            ON book_relationships(source_read_id, target_candidate_id, relationship_type)
+            WHERE source_read_id IS NOT NULL AND target_candidate_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_relationships_unique_read_read
+            ON book_relationships(source_read_id, target_read_id, relationship_type)
+            WHERE source_read_id IS NOT NULL AND target_read_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_book_relationships_source_candidate
+            ON book_relationships(source_candidate_id)
+            WHERE source_candidate_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_book_relationships_source_read
+            ON book_relationships(source_read_id)
+            WHERE source_read_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_book_relationships_target_candidate
+            ON book_relationships(target_candidate_id)
+            WHERE target_candidate_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_book_relationships_target_read
+            ON book_relationships(target_read_id)
+            WHERE target_read_id IS NOT NULL;
+        """,
+    ),
+    (
+        BOOK_HOLDS_MIGRATION_VERSION,
+        """
+        CREATE TABLE book_loans_v75 (
+            id INTEGER PRIMARY KEY,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            direction TEXT NOT NULL CHECK(direction IN ('lent', 'borrowed', 'hold')),
+            counterparty TEXT NOT NULL,
+            loaned_at TEXT NOT NULL,
+            due_at TEXT,
+            returned_at TEXT,
+            note TEXT NOT NULL DEFAULT '',
+            hold_status TEXT CHECK(hold_status IS NULL OR hold_status IN ('waiting', 'ready', 'suspended')),
+            queue_position INTEGER,
+            estimated_wait_days INTEGER,
+            pickup_expires_at TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO book_loans_v75 (
+            id, candidate_id, read_id, direction, counterparty,
+            loaned_at, due_at, returned_at, note, created_at, updated_at
+        )
+        SELECT
+            id, candidate_id, read_id, direction, counterparty,
+            loaned_at, due_at, returned_at, note, created_at, updated_at
+        FROM book_loans;
+        DROP TABLE book_loans;
+        ALTER TABLE book_loans_v75 RENAME TO book_loans;
+        CREATE INDEX IF NOT EXISTS idx_book_loans_candidate_id
+            ON book_loans(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_book_loans_read_id
+            ON book_loans(read_id);
+        CREATE INDEX IF NOT EXISTS idx_book_loans_returned_at
+            ON book_loans(returned_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_loans_active_candidate
+            ON book_loans(candidate_id)
+            WHERE returned_at IS NULL AND candidate_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_loans_active_read
+            ON book_loans(read_id)
+            WHERE returned_at IS NULL AND read_id IS NOT NULL;
+        """,
+    ),
+    (
+        SHELF_INVENTORY_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN copy_condition TEXT;
+        ALTER TABLE reads ADD COLUMN inventory_status TEXT;
+        ALTER TABLE reads ADD COLUMN last_verified_at TEXT;
+        ALTER TABLE candidates ADD COLUMN copy_condition TEXT;
+        ALTER TABLE candidates ADD COLUMN inventory_status TEXT;
+        ALTER TABLE candidates ADD COLUMN last_verified_at TEXT;
+        """,
+    ),
+    (
+        BOOK_AWARDS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS book_awards (
+            id INTEGER PRIMARY KEY,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            award_name TEXT NOT NULL,
+            award_year INTEGER,
+            honor_level TEXT NOT NULL CHECK(
+                honor_level IN ('winner', 'shortlist', 'finalist', 'longlist', 'nominee', 'honor')
+            ),
+            category TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_book_awards_candidate_id
+            ON book_awards(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_book_awards_read_id
+            ON book_awards(read_id);
+        CREATE INDEX IF NOT EXISTS idx_book_awards_name_honor
+            ON book_awards(award_name COLLATE NOCASE, honor_level);
+        -- Deleting the parent sets its foreign key to NULL; drop unowned rows.
+        CREATE TRIGGER IF NOT EXISTS trg_book_awards_drop_orphans
+        AFTER UPDATE OF candidate_id, read_id ON book_awards
+        WHEN NEW.candidate_id IS NULL AND NEW.read_id IS NULL
+        BEGIN
+            DELETE FROM book_awards WHERE id = NEW.id;
+        END;
+        """,
+    ),
+    (
+        LANGUAGE_COUNTRY_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN original_language TEXT;
+        ALTER TABLE reads ADD COLUMN country TEXT;
+        ALTER TABLE candidates ADD COLUMN original_language TEXT;
+        ALTER TABLE candidates ADD COLUMN country TEXT;
+        """,
     ),
 ]
 
@@ -7900,6 +8071,32 @@ def validate_saved_filter_preset(
     else:
         raise ValueError("Search mode must be literal or semantic.")
 
+    award_raw = filters_map.get("award")
+    award = str(award_raw).strip()[:200] if isinstance(award_raw, str) else ""
+
+    honor_level_raw = filters_map.get("honor_level")
+    if honor_level_raw is None or (
+        isinstance(honor_level_raw, str) and not honor_level_raw.strip()
+    ):
+        honor_level = ""
+    elif isinstance(honor_level_raw, str):
+        honor_level = honor_level_raw.strip().lower()
+        if honor_level not in {
+            "winner",
+            "shortlist",
+            "finalist",
+            "longlist",
+            "nominee",
+            "honor",
+        }:
+            raise ValueError(
+                "Honor level filter must be empty, winner, shortlist, finalist, longlist, nominee, or honor."
+            )
+    else:
+        raise ValueError(
+            "Honor level filter must be empty, winner, shortlist, finalist, longlist, nominee, or honor."
+        )
+
     source_id: int | None = None
     sort: str | None = None
     if view == "discover":
@@ -7941,6 +8138,8 @@ def validate_saved_filter_preset(
             "owned_only": owned_only,
             "book_format": book_format,
             "search_mode": search_mode,
+            "award": award,
+            "honor_level": honor_level,
         },
     }
 
@@ -8718,6 +8917,8 @@ _LEGACY_PERSONAL_TABLES = (
     "reading_challenges",
     "book_loans",
     "book_quotes",
+    "book_relationships",
+    "book_awards",
     "predicted_ratings",
     "read_completions",
     "reads",

@@ -233,4 +233,61 @@ describe("PUT /api/reading-history/[id] proxy tags", () => {
     expect((await PUT(makeEvent("7", { pace: "turbo" }))).status).toBe(400);
     expect(mockedEngine).not.toHaveBeenCalled();
   });
+
+  it("normalizes and forwards copy_condition, inventory_status, and last_verified_at with job_id null", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 7,
+      title: "Dune",
+      author: "Frank Herbert",
+      rating: 5,
+      read_at: "2026-01-02",
+      source: "manual",
+      created_at: "2026-01-02T00:00:00Z",
+      copy_condition: "worn",
+      inventory_status: "missing",
+      last_verified_at: "2026-12-22",
+      job_id: null,
+    });
+
+    const response = await PUT(
+      makeEvent("7", {
+        copy_condition: " Worn ",
+        inventory_status: "MISSING",
+        last_verified_at: "2026-12-22",
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngine).toHaveBeenCalledWith("/api/reading-history/7", {
+      method: "PUT",
+      body: JSON.stringify({
+        copy_condition: "worn",
+        inventory_status: "missing",
+        last_verified_at: "2026-12-22",
+      }),
+    });
+    const body = await response.json();
+    expect(body.job_id).toBeNull();
+    expect(body.item.copy_condition).toBe("worn");
+    expect(body.item.inventory_status).toBe("missing");
+    expect(body.item.last_verified_at).toBe("2026-12-22");
+  });
+
+  it("rejects invalid copy_condition, inventory_status, and last_verified_at payloads with HTTP 400", async () => {
+    mockedEngine.mockReset();
+
+    expect((await PUT(makeEvent("7", { copy_condition: "mint" }))).status).toBe(
+      400,
+    );
+    expect(
+      (await PUT(makeEvent("7", { inventory_status: "checked" }))).status,
+    ).toBe(400);
+    expect(
+      (await PUT(makeEvent("7", { last_verified_at: "2026" }))).status,
+    ).toBe(400);
+    expect(
+      (await PUT(makeEvent("7", { last_verified_at: "2026-02-29" }))).status,
+    ).toBe(400);
+    expect(mockedEngine).not.toHaveBeenCalled();
+  });
 });
