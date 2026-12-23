@@ -374,3 +374,29 @@ def test_pruning_keeps_listed_and_loaned_candidates(library, monkeypatch, keeps_
         ) == {"status": "new", "source_id": None}
     assert len(rows("SELECT * FROM custom_list_items")) == 1
     assert row("SELECT candidate_id FROM book_loans") == {"candidate_id": loaned}
+
+
+def test_isbn_fallback_applies_only_when_language_metadata_is_absent(library, monkeypatch):
+    monkeypatch.setattr(
+        "test_author_releases.RELEASES",
+        [
+            release(70, "OL1A", "El Resplandor", language=["spa"], isbn=["9798891234567"]),
+            release(71, "OL1A", "Le Roman Nouveau", language=["fre"], isbn=["9780306406157"]),
+            release(72, "OL1A", "Bilingual Edition", language=["eng", "spa"]),
+            release(73, "OL1A", "URI English Book", language=["/languages/eng"]),
+            release(74, "OL1A", "Undetermined English ISBN", language=["und"], isbn=["9781402894626"]),
+            release(75, "OL1A", "Undetermined Foreign ISBN", language=["und"], isbn=["9788437604947"]),
+            release(76, "OL3A", "Untagged English ISBN", isbn=["9780306406157"]),
+            release(77, "OL3A", "Untagged Foreign ISBN", isbn=["9788437604947"]),
+        ],
+    )
+    catalog(monkeypatch)
+
+    items = fetch()
+
+    assert [item["title"] for item in items] == [
+        "Bilingual Edition",
+        "URI English Book",
+        "Undetermined English ISBN",
+        "Untagged English ISBN",
+    ]
