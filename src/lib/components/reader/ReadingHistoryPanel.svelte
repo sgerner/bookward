@@ -702,21 +702,28 @@
     onNavigateToLinkedBook?.(book);
   }
 
+  function resetAllReadingHistoryFilters() {
+    clearTasteFilters();
+    clearSeriesFilter();
+    readingHistorySourceFilter = "all";
+    readingHistoryExclusionFilter = "all";
+    readingHistoryTagFilter = "all";
+    readingHistoryOwnedOnly = false;
+    readingHistoryFormatFilter = "";
+    readingHistoryShelfFilter = "";
+    readingHistoryInventoryFilter = "all";
+    readingHistoryConditionFilter = "";
+    readingHistoryAcquisitionSourceFilter = "";
+    readingHistoryRecommendedByFilter = "";
+    readingHistoryOnLoanOnly = false;
+    readingHistoryOnHoldOnly = false;
+    onClearSearch?.();
+  }
+
   async function focusLinkedRead(readId: number) {
     if (!filteredReadingHistory.some((entry) => entry.id === readId)) {
       // The linked book is hidden by a filter, so show everything.
-      clearTasteFilters();
-      clearSeriesFilter();
-      readingHistorySourceFilter = "all";
-      readingHistoryExclusionFilter = "all";
-      readingHistoryTagFilter = "all";
-      readingHistoryOwnedOnly = false;
-      readingHistoryFormatFilter = "";
-      readingHistoryShelfFilter = "";
-      readingHistoryAcquisitionSourceFilter = "";
-      readingHistoryRecommendedByFilter = "";
-      readingHistoryOnLoanOnly = false;
-      onClearSearch?.();
+      resetAllReadingHistoryFilters();
       await tick();
     }
     ensureReadHistoryItemVisible(readId);
@@ -1788,24 +1795,8 @@
     openBookQuotesIds = nextOpen;
 
     if (!filteredReadingHistory.some((entry) => entry.id === readId)) {
-      readingHistoryRatingFilter = "all";
-      readingHistoryLengthFilter = "all";
-      readingHistoryGenreFilter = null;
-      readingHistoryAuthorFilter = null;
-      readingHistoryYearFilter = "all";
-      readingHistorySeriesFilter = null;
-      readingHistoryExclusionFilter = "all";
-      readingHistorySourceFilter = "all";
-      readingHistoryTagFilter = "all";
-      readingHistoryOwnedOnly = false;
-      readingHistoryFormatFilter = "";
-      readingHistoryShelfFilter = "";
-      readingHistoryInventoryFilter = "all";
-      readingHistoryConditionFilter = "";
-      readingHistoryAcquisitionSourceFilter = "";
-      readingHistoryRecommendedByFilter = "";
-      readingHistoryPaceFilter = "";
-      readingHistoryMoodFilters = [];
+      resetAllReadingHistoryFilters();
+      await tick();
     }
     ensureReadHistoryItemVisible(readId);
     await tick();
@@ -5272,6 +5263,7 @@
       readingHistoryAuthorFilter = null;
       readingHistoryYearFilter = "all";
       readingHistorySeriesFilter = null;
+      readingHistorySourceFilter = "all";
       readingHistoryExclusionFilter = "all";
       readingHistoryTagFilter = "all";
       readingHistoryOwnedOnly = false;

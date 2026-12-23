@@ -1948,23 +1948,19 @@
   }
 
   let focusReadId = $state<number | null>(null);
+  let pendingShortlistFocus = $state<{
+    candidateId: number;
+    fallbackTitle: string;
+  } | null>(null);
 
   function navigateToLinkedBook(book: BookRelationshipBookRef) {
     if (book.book_type === "candidate" && book.candidate_id) {
-      const targetId = book.candidate_id;
       clearFiltersForView("saved");
+      pendingShortlistFocus = {
+        candidateId: book.candidate_id,
+        fallbackTitle: book.title.trim(),
+      };
       go("saved");
-      void tick().then(() => {
-        if (typeof document === "undefined") return;
-        const card = document.querySelector<HTMLElement>(
-          `article[data-book-card="${targetId}"]`,
-        );
-        if (card) {
-          jumpToSpotlightCard(targetId);
-        } else if (book.title.trim()) {
-          setSearchForView("saved", book.title.trim());
-        }
-      });
       return;
     }
     if (book.book_type === "read" && book.read_id) {
@@ -1972,6 +1968,37 @@
       go("decisions", "read");
     }
   }
+
+  $effect(() => {
+    const pending = pendingShortlistFocus;
+    if (!pending) return;
+    if (activeView !== "saved" || Boolean(sliceHydrationErrors.saved)) {
+      pendingShortlistFocus = null;
+      return;
+    }
+    if (!hydratedSlices.saved) return;
+    const capturedProfileId = data.user?.profile_id ?? "";
+    untrack(() => {
+      pendingShortlistFocus = null;
+      void tick().then(() => {
+        if (
+          typeof document === "undefined" ||
+          activeView !== "saved" ||
+          (data.user?.profile_id ?? "") !== capturedProfileId
+        ) {
+          return;
+        }
+        const card = document.querySelector<HTMLElement>(
+          `article[data-book-card="${pending.candidateId}"]`,
+        );
+        if (card) {
+          jumpToSpotlightCard(pending.candidateId);
+        } else if (pending.fallbackTitle) {
+          setSearchForView("saved", pending.fallbackTitle);
+        }
+      });
+    });
+  });
 
   async function loadCustomLists(force = false) {
     if (!force && customListsLoaded) return;
@@ -2018,6 +2045,7 @@
     shortlistChecklistAnnouncement = "";
     bookRelationships = [];
     bookRelationshipsFetchSeq += 1;
+    pendingShortlistFocus = null;
   });
 
   $effect(() => {
