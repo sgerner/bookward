@@ -24,6 +24,7 @@ from afterword_engine.database import (
     connect,
     fetch_book_quotes_map,
     initialize,
+    purge_demo_reads,
     reset_profile_history,
     transaction,
 )
@@ -829,6 +830,88 @@ def test_reset_profile_history_cleans_read_only_and_orphaned_loans_while_preserv
 
     summary_no_table = reset_profile_history()
     assert summary_no_table["reset"] is True
+
+
+def test_purge_demo_reads_deletes_read_only_demo_loans_and_preserves_candidate_and_real_loans(
+    database,
+) -> None:
+    real_read_id = _insert_read(title="Real Read", author="Real Author")
+    cand_dual_id = _insert_candidate(title="Demo Dual Book", author="Demo Author Two", status="saved")
+    cand_only_id = _insert_candidate(title="Shortlist Book", author="Shortlist Author", status="imported")
+
+    with transaction() as con:
+        demo_read_1_id = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, source, owned, book_format) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("Demo Read One", "Demo Author One", 5.0, "2026-01-10", "demo", 1, "print"),
+            ).lastrowid
+        )
+        demo_read_2_id = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, source, owned, book_format) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("Demo Dual Book", "Demo Author Two", 4.5, "2026-01-12", "demo", 1, "print"),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO book_loans (read_id, direction, counterparty, loaned_at, note) "
+            "VALUES (?, 'lent', 'Jordan', '2026-11-01', 'Active demo read-only')",
+            (demo_read_1_id,),
+        )
+        con.execute(
+            "INSERT INTO book_loans (read_id, direction, counterparty, loaned_at, returned_at, note) "
+            "VALUES (?, 'borrowed', 'Library', '2026-10-01', '2026-10-12', 'Returned demo read-only')",
+            (demo_read_1_id,),
+        )
+        dual_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans (candidate_id, read_id, direction, counterparty, loaned_at, note) "
+                "VALUES (?, ?, 'lent', 'Morgan', '2026-11-08', 'Demo dual-linked')",
+                (cand_dual_id, demo_read_2_id),
+            ).lastrowid
+        )
+        cand_only_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans (candidate_id, direction, counterparty, loaned_at, note) "
+                "VALUES (?, 'borrowed', 'Friend', '2026-11-09', 'Candidate-only')",
+                (cand_only_id,),
+            ).lastrowid
+        )
+        real_read_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans (read_id, direction, counterparty, loaned_at, note) "
+                "VALUES (?, 'lent', 'Taylor', '2026-11-10', 'Real read loan')",
+                (real_read_id,),
+            ).lastrowid
+        )
+
+        purged = purge_demo_reads(con)
+        assert purged == 2
+
+    with connect() as con:
+        remaining = {
+            int(row["id"]): dict(row)
+            for row in con.execute(
+                "SELECT id, candidate_id, read_id, returned_at, counterparty FROM book_loans"
+            ).fetchall()
+        }
+        assert set(remaining) == {dual_loan_id, cand_only_loan_id, real_read_loan_id}
+        assert remaining[dual_loan_id]["candidate_id"] == cand_dual_id
+        assert remaining[dual_loan_id]["read_id"] is None
+        assert remaining[dual_loan_id]["returned_at"] is None
+        assert remaining[cand_only_loan_id]["candidate_id"] == cand_only_id
+        assert remaining[cand_only_loan_id]["read_id"] is None
+        assert remaining[real_read_loan_id]["candidate_id"] is None
+        assert remaining[real_read_loan_id]["read_id"] == real_read_id
+
+    with transaction() as con:
+        con.execute("DROP TABLE book_loans")
+        con.execute(
+            "INSERT INTO reads (title, author, rating, read_at, source) "
+            "VALUES ('Demo Without Loans Table', 'Demo Author', 4.0, '2026-01-15', 'demo')"
+        )
+        assert purge_demo_reads(con) == 1
 
 
 def test_migration_v73_to_v75_preserves_existing_loans_and_enforces_hold_constraints(

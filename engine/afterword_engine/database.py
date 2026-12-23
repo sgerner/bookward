@@ -5352,6 +5352,10 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
             batch,
         )
 
+    has_custom_list_items = _table_exists(con, "custom_list_items")
+    has_book_loans = _table_exists(con, "book_loans")
+    affected_custom_list_ids: set[int] = set()
+
     for start in range(0, len(demo_ids), 400):
         batch = demo_ids[start : start + 400]
         marks = ",".join("?" for _ in batch)
@@ -5372,8 +5376,31 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
             )
         except sqlite3.OperationalError:
             pass
+        if has_custom_list_items:
+            for list_row in con.execute(
+                "SELECT DISTINCT list_id FROM custom_list_items "
+                f"WHERE read_id IN ({marks})",
+                batch,
+            ).fetchall():
+                affected_custom_list_ids.add(int(list_row["list_id"]))
+        if has_book_loans:
+            con.execute(
+                f"DELETE FROM book_loans WHERE read_id IN ({marks}) AND candidate_id IS NULL",
+                batch,
+            )
 
     deleted = max(0, int(con.execute("DELETE FROM reads WHERE source='demo'").rowcount))
+    if affected_custom_list_ids:
+        from .custom_lists import _compact_list_positions_in_connection
+
+        has_custom_lists = _table_exists(con, "custom_lists")
+        for list_id in sorted(affected_custom_list_ids):
+            _compact_list_positions_in_connection(con, list_id)
+            if has_custom_lists:
+                con.execute(
+                    "UPDATE custom_lists SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (list_id,),
+                )
     reconcile_hidden_candidates(con)
     return deleted or len(orphan_demo_events)
 
