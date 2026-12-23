@@ -2574,6 +2574,198 @@ def test_goodreads_rss_scheduler_retries_failed_daily_job_with_a_cap(database):
     assert row("SELECT status FROM jobs WHERE id=?", (job_id,))["status"] == "failed"
 
 
+def test_goodreads_rss_scheduler_requeues_same_day_after_url_replacement_following_failures(
+    database,
+):
+    first_url = "https://www.goodreads.com/review/list_rss/11111?key=first&shelf=read"
+    second_url = "https://www.goodreads.com/review/list_rss/22222?key=second&shelf=read"
+    now = datetime.now(UTC).replace(hour=3, minute=0, second=0, microsecond=0)
+    sync_date = now.date().isoformat()
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        assert (
+            client.put("/api/settings/goodreads-rss", json={"url": first_url}).status_code
+            == 200
+        )
+        first_job_id = queue_goodreads_rss_if_due(now)
+        assert first_job_id
+        assert (
+            row("SELECT value FROM settings WHERE key='goodreads_rss_last_scheduled_date'")[
+                "value"
+            ]
+            == sync_date
+        )
+
+        with transaction() as con:
+            con.execute(
+                "UPDATE jobs SET status='failed',attempts=? WHERE id=?",
+                (GOODREADS_RSS_MAX_ATTEMPTS, first_job_id),
+            )
+        assert queue_goodreads_rss_if_due(now) is None
+
+        # Re-saving the same URL leaves the daily schedule date intact and stays blocked.
+        assert (
+            client.put("/api/settings/goodreads-rss", json={"url": first_url}).status_code
+            == 200
+        )
+        assert (
+            row("SELECT value FROM settings WHERE key='goodreads_rss_last_scheduled_date'")[
+                "value"
+            ]
+            == sync_date
+        )
+        assert queue_goodreads_rss_if_due(now) is None
+
+        # Replacing the URL clears the daily schedule date and queues a fresh job today.
+        assert (
+            client.put("/api/settings/goodreads-rss", json={"url": second_url}).status_code
+            == 200
+        )
+        assert (
+            row("SELECT value FROM settings WHERE key='goodreads_rss_last_scheduled_date'")[
+                "value"
+            ]
+            == ""
+        )
+        second_job_id = queue_goodreads_rss_if_due(now)
+        assert second_job_id and second_job_id != first_job_id
+        assert (
+            row("SELECT value FROM settings WHERE key='goodreads_rss_last_scheduled_date'")[
+                "value"
+            ]
+            == sync_date
+        )
+
+        # Even with an identical 1-second SQLite created_at timestamp, retries target the
+        # replacement job (via rowid DESC) and still stop at GOODREADS_RSS_MAX_ATTEMPTS.
+        same_second = f"{sync_date} 03:00:00"
+        with transaction() as con:
+            con.execute(
+                "UPDATE jobs SET created_at=? WHERE id IN (?,?)",
+                (same_second, first_job_id, second_job_id),
+            )
+            con.execute(
+                "UPDATE jobs SET status='failed',attempts=1 WHERE id=?",
+                (second_job_id,),
+            )
+
+        assert queue_goodreads_rss_if_due(now) == second_job_id
+        assert row("SELECT status,attempts FROM jobs WHERE id=?", (second_job_id,)) == {
+            "status": "queued",
+            "attempts": 1,
+        }
+
+        with transaction() as con:
+            con.execute(
+                "UPDATE jobs SET status='failed',attempts=? WHERE id=?",
+                (GOODREADS_RSS_MAX_ATTEMPTS, second_job_id),
+            )
+        assert queue_goodreads_rss_if_due(now) is None
+        assert (
+            row("SELECT status FROM jobs WHERE id=?", (second_job_id,))["status"]
+            == "failed"
+        )
+
+
+def test_goodreads_rss_scheduler_requeues_same_day_after_url_replacement_following_completion(
+    database,
+):
+    first_url = "https://www.goodreads.com/review/list_rss/11111?key=first&shelf=read"
+    second_url = "https://www.goodreads.com/review/list_rss/22222?key=second&shelf=read"
+    now = datetime.now(UTC).replace(hour=3, minute=0, second=0, microsecond=0)
+    sync_date = now.date().isoformat()
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        assert (
+            client.put("/api/settings/goodreads-rss", json={"url": first_url}).status_code
+            == 200
+        )
+        first_job_id = queue_goodreads_rss_if_due(now)
+        assert first_job_id
+        with transaction() as con:
+            con.execute("UPDATE jobs SET status='complete' WHERE id=?", (first_job_id,))
+        assert queue_goodreads_rss_if_due(now) is None
+
+        # Same-URL re-save remains blocked after completion.
+        assert (
+            client.put("/api/settings/goodreads-rss", json={"url": first_url}).status_code
+            == 200
+        )
+        assert queue_goodreads_rss_if_due(now) is None
+
+        # Replacing the URL clears the schedule date and queues a fresh job today.
+        assert (
+            client.put("/api/settings/goodreads-rss", json={"url": second_url}).status_code
+            == 200
+        )
+        assert (
+            row("SELECT value FROM settings WHERE key='goodreads_rss_last_scheduled_date'")[
+                "value"
+            ]
+            == ""
+        )
+        second_job_id = queue_goodreads_rss_if_due(now)
+        assert second_job_id and second_job_id != first_job_id
+        assert (
+            row("SELECT value FROM settings WHERE key='goodreads_rss_last_scheduled_date'")[
+                "value"
+            ]
+            == sync_date
+        )
+
+
+def test_goodreads_rss_scheduler_waits_for_running_job_before_queuing_replaced_url(
+    database,
+):
+    first_url = "https://www.goodreads.com/review/list_rss/11111?key=first&shelf=read"
+    second_url = "https://www.goodreads.com/review/list_rss/22222?key=second&shelf=read"
+    now = datetime.now(UTC).replace(hour=3, minute=0, second=0, microsecond=0)
+    sync_date = now.date().isoformat()
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        assert (
+            client.put("/api/settings/goodreads-rss", json={"url": first_url}).status_code
+            == 200
+        )
+        first_job_id = queue_goodreads_rss_if_due(now)
+        assert first_job_id
+        with transaction() as con:
+            con.execute("UPDATE jobs SET status='running' WHERE id=?", (first_job_id,))
+
+        assert (
+            client.put("/api/settings/goodreads-rss", json={"url": second_url}).status_code
+            == 200
+        )
+        assert (
+            row("SELECT value FROM settings WHERE key='goodreads_rss_last_scheduled_date'")[
+                "value"
+            ]
+            == ""
+        )
+
+        # While the older job is still running, return it without queuing a concurrent run
+        # or overwriting the cleared schedule date.
+        assert queue_goodreads_rss_if_due(now) == first_job_id
+        assert (
+            row("SELECT value FROM settings WHERE key='goodreads_rss_last_scheduled_date'")[
+                "value"
+            ]
+            == ""
+        )
+
+        # Once the older job finishes, the next tick queues a fresh sync for the new URL.
+        with transaction() as con:
+            con.execute("UPDATE jobs SET status='complete' WHERE id=?", (first_job_id,))
+        second_job_id = queue_goodreads_rss_if_due(now)
+        assert second_job_id and second_job_id != first_job_id
+        assert (
+            row("SELECT value FROM settings WHERE key='goodreads_rss_last_scheduled_date'")[
+                "value"
+            ]
+            == sync_date
+        )
+
+
 def test_goodreads_rss_failure_is_persisted_for_settings(database, monkeypatch):
     async def fail(_url, client=None):
         raise RuntimeError("feed unavailable")
