@@ -115,14 +115,25 @@
     type BookPaceFilter,
   } from "#lib/mood-pace.js";
   import {
+    COPY_CONDITION_LABELS,
+    COPY_CONDITION_VALUES,
     MAX_RECOMMENDED_BY_LENGTH,
     collectDistinctMetadataValues,
+    computeShelfAuditSummary,
+    matchesCopyConditionFilter,
+    matchesInventoryStatusFilter,
     matchesMetadataFilter,
     normalizeAcquiredAt,
     normalizeAcquisitionSource,
+    normalizeCopyCondition,
+    normalizeInventoryStatus,
+    normalizeLastVerifiedAt,
     normalizePurchasePrice,
     normalizeRecommendedBy,
     normalizeShelfLocation,
+    type CopyCondition,
+    type InventoryStatus,
+    type InventoryStatusFilter,
     type ShelfAcquisitionMetadata,
   } from "#lib/shelf-acquisition.js";
   import {
@@ -1016,6 +1027,8 @@
     ),
   );
   let savedShelfLocationFilter = $state("");
+  let savedInventoryStatusFilter = $state<InventoryStatusFilter>("all");
+  let savedCopyConditionFilter = $state("");
   let savedAcquisitionSourceFilter = $state("");
   let savedRecommendedByFilter = $state("");
   let savedAgeBucket = $state<ShortlistAgeBucketFilter>("");
@@ -4228,7 +4241,7 @@
     ),
   );
   const shortlistInsights = $derived(computeShortlistInsights(savedBooks));
-  const shortlistBooks = $derived.by(() => {
+  const shortlistBooksBeforeInventory = $derived.by(() => {
     if (activeSavedSemanticKey !== "") {
       if (savedSemanticLoadedKey !== activeSavedSemanticKey) {
         return [];
@@ -4247,6 +4260,12 @@
         )
         .filter((book) =>
           matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter),
+        )
+        .filter((book) =>
+          matchesCopyConditionFilter(
+            book.copy_condition,
+            savedCopyConditionFilter,
+          ),
         )
         .filter((book) =>
           matchesMetadataFilter(
@@ -4285,6 +4304,10 @@
             savedOnLoanOnly,
           ) &&
           matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
+          matchesCopyConditionFilter(
+            book.copy_condition,
+            savedCopyConditionFilter,
+          ) &&
           matchesMetadataFilter(
             book.acquisition_source,
             savedAcquisitionSourceFilter,
@@ -4294,6 +4317,22 @@
           matchesShortlistAgeBucket(book.saved_at, savedAgeBucket),
       ),
       shortlistSort,
+    );
+  });
+  const shortlistShelfAuditSummary = $derived(
+    savedShelfLocationFilter.trim()
+      ? computeShelfAuditSummary(shortlistBooksBeforeInventory)
+      : null,
+  );
+  const shortlistBooks = $derived.by(() => {
+    if (savedInventoryStatusFilter === "all") {
+      return shortlistBooksBeforeInventory;
+    }
+    return shortlistBooksBeforeInventory.filter((book) =>
+      matchesInventoryStatusFilter(
+        book.inventory_status,
+        savedInventoryStatusFilter,
+      ),
     );
   });
   const shortlistFiltersHideItems = $derived(
@@ -4313,6 +4352,9 @@
       acquisition_source?: string | null;
       acquired_at?: string | null;
       purchase_price?: string | null;
+      copy_condition?: CopyCondition | null;
+      inventory_status?: InventoryStatus | null;
+      last_verified_at?: string | null;
       moods?: BookMood[];
       pace?: BookPace | null;
     },
@@ -4345,7 +4387,10 @@
       patch.shelf_location !== undefined ||
       patch.acquisition_source !== undefined ||
       patch.acquired_at !== undefined ||
-      patch.purchase_price !== undefined;
+      patch.purchase_price !== undefined ||
+      patch.copy_condition !== undefined ||
+      patch.inventory_status !== undefined ||
+      patch.last_verified_at !== undefined;
 
     const nextPending = new Set(pendingBookMetadataIds);
     nextPending.add(book.id);
@@ -4405,6 +4450,15 @@
           ...(patch.purchase_price !== undefined
             ? { purchase_price: patch.purchase_price }
             : {}),
+          ...(patch.copy_condition !== undefined
+            ? { copy_condition: patch.copy_condition }
+            : {}),
+          ...(patch.inventory_status !== undefined
+            ? { inventory_status: patch.inventory_status }
+            : {}),
+          ...(patch.last_verified_at !== undefined
+            ? { last_verified_at: patch.last_verified_at }
+            : {}),
         },
       };
     }
@@ -4441,6 +4495,9 @@
         acquisition_source?: string | null;
         acquired_at?: string | null;
         purchase_price?: string | null;
+        copy_condition?: CopyCondition | null;
+        inventory_status?: InventoryStatus | null;
+        last_verified_at?: string | null;
         moods?: BookMood[];
         pace?: BookPace | null;
         message?: string;
@@ -4496,7 +4553,10 @@
         "shelf_location" in payload ||
         "acquisition_source" in payload ||
         "acquired_at" in payload ||
-        "purchase_price" in payload
+        "purchase_price" in payload ||
+        "copy_condition" in payload ||
+        "inventory_status" in payload ||
+        "last_verified_at" in payload
       ) {
         bookShelfAcquisitionOverrides = {
           ...bookShelfAcquisitionOverrides,
@@ -4517,6 +4577,23 @@
               : {}),
             ...("purchase_price" in payload
               ? { purchase_price: normalizePurchasePrice(payload.purchase_price) }
+              : {}),
+            ...("copy_condition" in payload
+              ? { copy_condition: normalizeCopyCondition(payload.copy_condition) }
+              : {}),
+            ...("inventory_status" in payload
+              ? {
+                  inventory_status: normalizeInventoryStatus(
+                    payload.inventory_status,
+                  ),
+                }
+              : {}),
+            ...("last_verified_at" in payload
+              ? {
+                  last_verified_at: normalizeLastVerifiedAt(
+                    payload.last_verified_at,
+                  ),
+                }
               : {}),
           },
         };
@@ -5451,6 +5528,8 @@
       savedMoods = [];
       savedPace = "";
       savedShelfLocationFilter = "";
+      savedInventoryStatusFilter = "all";
+      savedCopyConditionFilter = "";
       savedAcquisitionSourceFilter = "";
       savedRecommendedByFilter = "";
       savedAgeBucket = "";
@@ -13440,6 +13519,8 @@
             savedMoods.length > 0 ||
             savedPace !== "" ||
             savedShelfLocationFilter.trim() ||
+            savedInventoryStatusFilter !== "all" ||
+            savedCopyConditionFilter !== "" ||
             savedAcquisitionSourceFilter.trim() ||
             savedRecommendedByFilter.trim() ||
             savedAgeBucket !== "")) ||
@@ -14485,6 +14566,36 @@
                       : "preset-tonal-surface"
                   }`}
                 />
+                <select
+                  data-shortlist-inventory-filter
+                  aria-label="Filter shortlist by shelf verification status"
+                  bind:value={savedInventoryStatusFilter}
+                  class={`select min-h-11 w-40 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
+                    savedInventoryStatusFilter !== "all"
+                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                      : "preset-tonal-surface"
+                  }`}
+                >
+                  <option value="all">Verification: All</option>
+                  <option value="unverified">Unverified</option>
+                  <option value="present">Verified present</option>
+                  <option value="missing">Marked missing</option>
+                </select>
+                <select
+                  data-shortlist-condition-filter
+                  aria-label="Filter shortlist by copy condition"
+                  bind:value={savedCopyConditionFilter}
+                  class={`select min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
+                    savedCopyConditionFilter
+                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                      : "preset-tonal-surface"
+                  }`}
+                >
+                  <option value="">Condition: All</option>
+                  {#each COPY_CONDITION_VALUES as condition (condition)}
+                    <option value={condition}>{COPY_CONDITION_LABELS[condition]}</option>
+                  {/each}
+                </select>
                 <input
                   type="search"
                   data-shortlist-acquisition-source-filter
@@ -14545,6 +14656,29 @@
                   <option value="shortest">Shortest first</option>
                   <option value="longest">Longest first</option>
                 </LabeledSelect>
+                {#if shortlistShelfAuditSummary}
+                  <div
+                    data-shortlist-shelf-audit-summary
+                    role="status"
+                    class="flex w-full flex-wrap items-center gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 px-3 py-1.5 text-xs text-surface-700-300"
+                  >
+                    <span class="font-semibold text-surface-900-100">
+                      Shelf audit ({savedShelfLocationFilter.trim()}):
+                    </span>
+                    <span class="font-medium text-success-700-300">
+                      {shortlistShelfAuditSummary.present} verified
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{shortlistShelfAuditSummary.unverified} unverified</span>
+                    <span aria-hidden="true">·</span>
+                    <span class="font-medium text-warning-700-300">
+                      {shortlistShelfAuditSummary.missing} missing
+                    </span>
+                    <span class="opacity-75">
+                      ({shortlistShelfAuditSummary.total} total)
+                    </span>
+                  </div>
+                {/if}
                 <div class="flex w-full flex-wrap items-center gap-2 pt-1">
                   <div
                     role="group"
@@ -15967,6 +16101,10 @@
                       acquisitionSource={book.acquisition_source}
                       acquiredAt={book.acquired_at}
                       purchasePrice={book.purchase_price}
+                      copyCondition={book.copy_condition}
+                      inventoryStatus={book.inventory_status}
+                      lastVerifiedAt={book.last_verified_at}
+                      activeLoan={book.active_loan}
                       shelfDatalistId="shortlist-shelf-locations"
                       sourceDatalistId="shortlist-acquisition-sources"
                       pending={bookMetaPending}

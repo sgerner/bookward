@@ -823,7 +823,12 @@ def merge_reading_history_entries(
         "acquired_at",
         "purchase_price",
         "recommended_by",
+        "copy_condition",
+        "inventory_status",
+        "last_verified_at",
     ):
+        if field not in keeper_row:
+            continue
         values = {row[field] for row in all_rows if row[field] not in (None, "")}
         if len(values) > 1:
             raise DuplicateMergeError(

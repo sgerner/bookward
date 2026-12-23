@@ -4,9 +4,14 @@ import { normalizeContributorCredit } from "#lib/reading-history-metadata.js";
 import {
   normalizeAcquiredAt,
   normalizeAcquisitionSource,
+  normalizeCopyCondition,
+  normalizeInventoryStatus,
+  normalizeLastVerifiedAt,
   normalizePurchasePrice,
   normalizeRecommendedBy,
   normalizeShelfLocation,
+  type CopyCondition,
+  type InventoryStatus,
 } from "#lib/shelf-acquisition.js";
 import {
   normalizeDnfAffectsTaste,
@@ -68,6 +73,9 @@ export type Recommendation = {
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  copy_condition?: CopyCondition | null;
+  inventory_status?: InventoryStatus | null;
+  last_verified_at?: string | null;
   recommended_by?: string | null;
   moods?: BookMood[];
   pace?: BookPace | null;
@@ -122,6 +130,9 @@ export type PageBook = {
   acquisition_source: string | null;
   acquired_at: string | null;
   purchase_price: string | null;
+  copy_condition: CopyCondition | null;
+  inventory_status: InventoryStatus | null;
+  last_verified_at: string | null;
   recommended_by: string | null;
   moods: BookMood[];
   pace: BookPace | null;
@@ -579,6 +590,9 @@ export function toPageBook(book: Recommendation): PageBook {
     acquisition_source: normalizeAcquisitionSource(book.acquisition_source),
     acquired_at: normalizeAcquiredAt(book.acquired_at),
     purchase_price: normalizePurchasePrice(book.purchase_price),
+    copy_condition: normalizeCopyCondition(book.copy_condition),
+    inventory_status: normalizeInventoryStatus(book.inventory_status),
+    last_verified_at: normalizeLastVerifiedAt(book.last_verified_at),
     recommended_by: normalizeRecommendedBy(book.recommended_by),
     moods: normalizeMoods(book.moods),
     pace: normalizePace(book.pace),

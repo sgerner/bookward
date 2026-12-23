@@ -12,6 +12,18 @@ MAX_ACQUISITION_SOURCE_LENGTH = 120
 MAX_PURCHASE_PRICE_LENGTH = 40
 MAX_RECOMMENDED_BY_LENGTH = 120
 
+VALID_COPY_CONDITIONS: tuple[str, ...] = (
+    "fine",
+    "good",
+    "fair",
+    "worn",
+    "damaged",
+)
+VALID_INVENTORY_STATUSES: tuple[str, ...] = (
+    "present",
+    "missing",
+)
+
 SHELF_LOCATION_TYPE_ERROR = "shelf_location must be a string or null."
 SHELF_LOCATION_LENGTH_ERROR = (
     f"shelf_location must be {MAX_SHELF_LOCATION_LENGTH} characters or fewer."
@@ -34,8 +46,21 @@ RECOMMENDED_BY_TYPE_ERROR = "recommended_by must be a string or null."
 RECOMMENDED_BY_LENGTH_ERROR = (
     f"recommended_by must be {MAX_RECOMMENDED_BY_LENGTH} characters or fewer."
 )
+COPY_CONDITION_ERROR = (
+    "copy_condition must be one of fine, good, fair, worn, damaged, or null."
+)
+INVENTORY_STATUS_ERROR = (
+    "inventory_status must be 'present', 'missing', or null."
+)
+LAST_VERIFIED_AT_TYPE_ERROR = (
+    "last_verified_at must be a YYYY-MM-DD date string or null."
+)
+LAST_VERIFIED_AT_FORMAT_ERROR = (
+    "last_verified_at must use YYYY-MM-DD with a valid calendar date."
+)
 
 _ACQUIRED_AT_RE = re.compile(r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$")
+_LAST_VERIFIED_AT_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _SLASH_DATE_RE = re.compile(r"^(\d{4})/(\d{1,2})(?:/(\d{1,2}))?$")
 _US_SLASH_DATE_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
 _ISO_PREFIX_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$")
@@ -91,6 +116,34 @@ PURCHASE_PRICE_CSV_HEADERS: tuple[str, ...] = (
 RECOMMENDED_BY_CSV_HEADERS: tuple[str, ...] = (
     "recommended by",
     "recommended_by",
+)
+
+COPY_CONDITION_CSV_HEADERS: tuple[str, ...] = (
+    "copy condition",
+    "copy_condition",
+    "condition",
+    "book condition",
+    "book_condition",
+)
+
+INVENTORY_STATUS_CSV_HEADERS: tuple[str, ...] = (
+    "inventory status",
+    "inventory_status",
+    "shelf status",
+    "shelf_status",
+    "verification status",
+    "verification_status",
+)
+
+LAST_VERIFIED_AT_CSV_HEADERS: tuple[str, ...] = (
+    "last verified at",
+    "last_verified_at",
+    "last verified",
+    "last_verified",
+    "verified at",
+    "verified_at",
+    "date verified",
+    "date_verified",
 )
 
 
@@ -191,6 +244,62 @@ def normalize_recommended_by(value: Any) -> str | None:
     return cleaned[:MAX_RECOMMENDED_BY_LENGTH]
 
 
+def normalize_copy_condition(value: Any) -> str | None:
+    """Normalize a stored or imported copy condition into a canonical grade or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    cleaned = _clean_single_line(str(value)).casefold()
+    if cleaned in VALID_COPY_CONDITIONS:
+        return cleaned
+    return None
+
+
+def normalize_inventory_status(value: Any) -> str | None:
+    """Normalize a stored or imported inventory status ('present' or 'missing') or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    cleaned = _clean_single_line(str(value)).casefold()
+    if cleaned in VALID_INVENTORY_STATUSES:
+        return cleaned
+    return None
+
+
+def normalize_last_verified_at(value: Any) -> str | None:
+    """Normalize a stored or imported verification date to ISO YYYY-MM-DD or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    match = _LAST_VERIFIED_AT_RE.match(cleaned)
+    if match:
+        return _validate_calendar_parts(
+            int(match.group(1)), int(match.group(2)), int(match.group(3))
+        )
+    slash_match = _SLASH_DATE_RE.match(cleaned)
+    if slash_match and slash_match.group(3) is not None:
+        return _validate_calendar_parts(
+            int(slash_match.group(1)),
+            int(slash_match.group(2)),
+            int(slash_match.group(3)),
+        )
+    iso_prefix = _ISO_PREFIX_RE.match(cleaned)
+    if iso_prefix:
+        return _validate_calendar_parts(
+            int(iso_prefix.group(1)),
+            int(iso_prefix.group(2)),
+            int(iso_prefix.group(3)),
+        )
+    us_match = _US_SLASH_DATE_RE.match(cleaned)
+    if us_match:
+        return _validate_calendar_parts(
+            int(us_match.group(3)),
+            int(us_match.group(1)),
+            int(us_match.group(2)),
+        )
+    return None
+
+
 def validate_shelf_location_input(value: Any) -> str | None:
     """Strictly validate API input for shelf_location (blank or null clears)."""
     if value is None:
@@ -268,6 +377,54 @@ def validate_recommended_by_input(value: Any) -> str | None:
     return cleaned
 
 
+def validate_copy_condition_input(value: Any) -> str | None:
+    """Strictly validate API input for copy_condition (blank or null clears)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(COPY_CONDITION_ERROR)
+    cleaned = _clean_single_line(value).casefold()
+    if not cleaned:
+        return None
+    if cleaned not in VALID_COPY_CONDITIONS:
+        raise ValueError(COPY_CONDITION_ERROR)
+    return cleaned
+
+
+def validate_inventory_status_input(value: Any) -> str | None:
+    """Strictly validate API input for inventory_status (blank or null clears)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(INVENTORY_STATUS_ERROR)
+    cleaned = _clean_single_line(value).casefold()
+    if not cleaned:
+        return None
+    if cleaned not in VALID_INVENTORY_STATUSES:
+        raise ValueError(INVENTORY_STATUS_ERROR)
+    return cleaned
+
+
+def validate_last_verified_at_input(value: Any) -> str | None:
+    """Strictly validate API input for last_verified_at (YYYY-MM-DD; blank or null clears)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(LAST_VERIFIED_AT_TYPE_ERROR)
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    match = _LAST_VERIFIED_AT_RE.match(cleaned)
+    if not match:
+        raise ValueError(LAST_VERIFIED_AT_FORMAT_ERROR)
+    normalized = _validate_calendar_parts(
+        int(match.group(1)), int(match.group(2)), int(match.group(3))
+    )
+    if normalized is None:
+        raise ValueError(LAST_VERIFIED_AT_FORMAT_ERROR)
+    return normalized
+
+
 def _lookup_csv_header(
     row_map: Mapping[str, str], headers: tuple[str, ...]
 ) -> str | None:
@@ -309,4 +466,25 @@ def parse_csv_recommended_by(row_map: Mapping[str, str]) -> str | None:
     """Extract recommender name from a CSV row map."""
     return normalize_recommended_by(
         _lookup_csv_header(row_map, RECOMMENDED_BY_CSV_HEADERS)
+    )
+
+
+def parse_csv_copy_condition(row_map: Mapping[str, str]) -> str | None:
+    """Extract normalized copy condition from a CSV row map."""
+    return normalize_copy_condition(
+        _lookup_csv_header(row_map, COPY_CONDITION_CSV_HEADERS)
+    )
+
+
+def parse_csv_inventory_status(row_map: Mapping[str, str]) -> str | None:
+    """Extract normalized inventory status from a CSV row map."""
+    return normalize_inventory_status(
+        _lookup_csv_header(row_map, INVENTORY_STATUS_CSV_HEADERS)
+    )
+
+
+def parse_csv_last_verified_at(row_map: Mapping[str, str]) -> str | None:
+    """Extract normalized verification date (YYYY-MM-DD) from a CSV row map."""
+    return normalize_last_verified_at(
+        _lookup_csv_header(row_map, LAST_VERIFIED_AT_CSV_HEADERS)
     )

@@ -1,12 +1,20 @@
 <script lang="ts">
+  import type { BookLoan } from "#lib/book-loans.js";
   import {
+    COPY_CONDITION_LABELS,
+    COPY_CONDITION_VALUES,
+    INVENTORY_STATUS_LABELS,
     MAX_ACQUISITION_SOURCE_LENGTH,
     MAX_PURCHASE_PRICE_LENGTH,
     MAX_SHELF_LOCATION_LENGTH,
     parseAcquiredAtPayload,
     parseAcquisitionSourcePayload,
+    parseCopyConditionPayload,
     parsePurchasePricePayload,
     parseShelfLocationPayload,
+    todayUtcIsoDate,
+    type CopyCondition,
+    type InventoryStatus,
     type ShelfAcquisitionMetadata,
   } from "#lib/shelf-acquisition.js";
 
@@ -18,6 +26,10 @@
     acquisitionSource?: string | null;
     acquiredAt?: string | null;
     purchasePrice?: string | null;
+    copyCondition?: CopyCondition | null;
+    inventoryStatus?: InventoryStatus | null;
+    lastVerifiedAt?: string | null;
+    activeLoan?: BookLoan | null;
     shelfDatalistId?: string;
     sourceDatalistId?: string;
     pending?: boolean;
@@ -33,6 +45,10 @@
     acquisitionSource = null,
     acquiredAt = null,
     purchasePrice = null,
+    copyCondition = null,
+    inventoryStatus = null,
+    lastVerifiedAt = null,
+    activeLoan = null,
     shelfDatalistId = undefined,
     sourceDatalistId = undefined,
     pending = false,
@@ -45,13 +61,19 @@
   let draftAcquisitionSource = $state("");
   let draftAcquiredAt = $state("");
   let draftPurchasePrice = $state("");
+  let draftCopyCondition = $state("");
   let localError = $state("");
 
   const hasMetadata = $derived(
     Boolean(
-      shelfLocation || acquisitionSource || acquiredAt || purchasePrice,
+      shelfLocation ||
+        acquisitionSource ||
+        acquiredAt ||
+        purchasePrice ||
+        copyCondition,
     ),
   );
+  const hasVerification = $derived(Boolean(inventoryStatus || lastVerifiedAt));
   const effectiveError = $derived(localError || error);
 
   function openEditor() {
@@ -61,6 +83,7 @@
     draftAcquisitionSource = acquisitionSource ?? "";
     draftAcquiredAt = acquiredAt ?? "";
     draftPurchasePrice = purchasePrice ?? "";
+    draftCopyCondition = copyCondition ?? "";
     editorOpen = true;
   }
 
@@ -68,6 +91,24 @@
     if (pending) return;
     localError = "";
     editorOpen = false;
+  }
+
+  async function handleQuickVerify(nextStatus: InventoryStatus) {
+    if (pending) return;
+    localError = "";
+    await onSave({
+      inventory_status: nextStatus,
+      last_verified_at: todayUtcIsoDate(),
+    });
+  }
+
+  async function handleClearVerification() {
+    if (pending) return;
+    localError = "";
+    await onSave({
+      inventory_status: null,
+      last_verified_at: null,
+    });
   }
 
   async function handleSubmit(event: SubmitEvent) {
@@ -95,12 +136,18 @@
       localError = parsedPrice.message;
       return;
     }
+    const parsedCondition = parseCopyConditionPayload(draftCopyCondition);
+    if (!parsedCondition.ok) {
+      localError = parsedCondition.message;
+      return;
+    }
 
     const saved = await onSave({
       shelf_location: parsedShelf.value,
       acquisition_source: parsedSource.value,
       acquired_at: parsedAcquiredAt.value,
       purchase_price: parsedPrice.value,
+      copy_condition: parsedCondition.value,
     });
     if (saved) {
       editorOpen = false;
@@ -116,12 +163,14 @@
       acquisition_source: null,
       acquired_at: null,
       purchase_price: null,
+      copy_condition: null,
     });
     if (saved) {
       draftShelfLocation = "";
       draftAcquisitionSource = "";
       draftAcquiredAt = "";
       draftPurchasePrice = "";
+      draftCopyCondition = "";
       editorOpen = false;
     }
   }
@@ -163,6 +212,88 @@
       <span class="opacity-75">Price:</span>
       <span class="max-w-24 truncate">{purchasePrice}</span>
     </span>
+  {/if}
+  {#if copyCondition}
+    <span
+      data-copy-condition-badge={`${scope}-${itemId}`}
+      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-surface-400-600/40 px-2.5 py-1 text-xs font-medium preset-tonal-surface"
+    >
+      <span class="opacity-75">Condition:</span>
+      <span>{COPY_CONDITION_LABELS[copyCondition]}</span>
+    </span>
+  {/if}
+  {#if inventoryStatus}
+    <span
+      data-inventory-status-badge={`${scope}-${itemId}`}
+      class={`inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium ${
+        inventoryStatus === "present"
+          ? "border-success-500/40 preset-tonal-success"
+          : "border-warning-500/50 preset-tonal-warning"
+      }`}
+    >
+      <span>{INVENTORY_STATUS_LABELS[inventoryStatus]}</span>
+      {#if lastVerifiedAt}
+        <span class="opacity-80">· {lastVerifiedAt}</span>
+      {/if}
+    </span>
+  {/if}
+  {#if activeLoan}
+    <span
+      data-shelf-on-loan-indicator={`${scope}-${itemId}`}
+      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-warning-500/40 px-2.5 py-1 text-xs font-medium preset-tonal-warning"
+    >
+      <span class="max-w-44 truncate">
+        {activeLoan.direction === "lent"
+          ? `On loan to ${activeLoan.counterparty}`
+          : `Borrowed from ${activeLoan.counterparty}`}
+      </span>
+    </span>
+  {/if}
+
+  <button
+    type="button"
+    data-verify-present={`${scope}-${itemId}`}
+    aria-disabled={pending}
+    aria-busy={pending}
+    aria-pressed={inventoryStatus === "present"}
+    aria-label={`Verify ${bookTitle} present on shelf`}
+    class={`btn btn-xs btn-reflow min-h-9 border ${
+      inventoryStatus === "present"
+        ? "border-success-500/60 preset-tonal-success"
+        : "border-surface-400-600/40 preset-tonal-surface"
+    }`}
+    onclick={() => void handleQuickVerify("present")}
+  >
+    Verify present
+  </button>
+  <button
+    type="button"
+    data-mark-missing={`${scope}-${itemId}`}
+    aria-disabled={pending}
+    aria-busy={pending}
+    aria-pressed={inventoryStatus === "missing"}
+    aria-label={`Mark ${bookTitle} missing from shelf`}
+    class={`btn btn-xs btn-reflow min-h-9 border ${
+      inventoryStatus === "missing"
+        ? "border-warning-500/60 preset-tonal-warning"
+        : "border-surface-400-600/40 preset-tonal-surface"
+    }`}
+    onclick={() => void handleQuickVerify("missing")}
+  >
+    Mark missing
+  </button>
+  {#if hasVerification}
+    <button
+      type="button"
+      data-clear-verification={`${scope}-${itemId}`}
+      aria-disabled={pending}
+      aria-busy={pending}
+      aria-label={`Clear shelf verification for ${bookTitle}`}
+      class="btn btn-xs btn-reflow min-h-9 border border-surface-400-600/40 preset-tonal-surface"
+      onclick={() => void handleClearVerification()}
+    >
+      Clear verification
+    </button>
   {/if}
 
   <button
@@ -236,7 +367,7 @@
         />
       </div>
     </div>
-    <div class="grid gap-2 sm:grid-cols-2">
+    <div class="grid gap-2 sm:grid-cols-3">
       <div>
         <label
           for={`acquired-at-${scope}-${itemId}`}
@@ -273,6 +404,26 @@
           readonly={pending}
           class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
         />
+      </div>
+      <div>
+        <label
+          for={`copy-condition-${scope}-${itemId}`}
+          class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+        >
+          Copy condition
+        </label>
+        <select
+          id={`copy-condition-${scope}-${itemId}`}
+          data-copy-condition-select={`${scope}-${itemId}`}
+          bind:value={draftCopyCondition}
+          disabled={pending}
+          class="select min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+        >
+          <option value="">Not set</option>
+          {#each COPY_CONDITION_VALUES as condition (condition)}
+            <option value={condition}>{COPY_CONDITION_LABELS[condition]}</option>
+          {/each}
+        </select>
       </div>
     </div>
     {#if effectiveError}

@@ -18,6 +18,7 @@ import {
 } from "#lib/reading-history-ratings.js";
 import type { BookFormat } from "#lib/book-format.js";
 import type { BookLoan } from "#lib/book-loans.js";
+import type { CopyCondition, InventoryStatus } from "#lib/shelf-acquisition.js";
 import { normalizeMoods, normalizePace, type BookMood, type BookPace } from "#lib/mood-pace.js";
 import {
   areReviewDimensionsEqual,
@@ -367,6 +368,9 @@ export function markCachedReadingHistoryMetadata(
     acquisition_source?: string | null;
     acquired_at?: string | null;
     purchase_price?: string | null;
+    copy_condition?: CopyCondition | null;
+    inventory_status?: InventoryStatus | null;
+    last_verified_at?: string | null;
     recommended_by?: string | null;
     moods?: BookMood[];
     pace?: BookPace | null;
@@ -413,6 +417,18 @@ export function markCachedReadingHistoryMetadata(
       patch.purchase_price !== undefined
         ? patch.purchase_price
         : (item.purchase_price ?? null);
+    const nextCopyCondition =
+      patch.copy_condition !== undefined
+        ? patch.copy_condition
+        : (item.copy_condition ?? null);
+    const nextInventoryStatus =
+      patch.inventory_status !== undefined
+        ? patch.inventory_status
+        : (item.inventory_status ?? null);
+    const nextLastVerifiedAt =
+      patch.last_verified_at !== undefined
+        ? patch.last_verified_at
+        : (item.last_verified_at ?? null);
     const nextRecommendedBy =
       patch.recommended_by !== undefined
         ? patch.recommended_by
@@ -455,6 +471,9 @@ export function markCachedReadingHistoryMetadata(
       (item.acquisition_source ?? null) === nextAcquisitionSource &&
       (item.acquired_at ?? null) === nextAcquiredAt &&
       (item.purchase_price ?? null) === nextPurchasePrice &&
+      (item.copy_condition ?? null) === nextCopyCondition &&
+      (item.inventory_status ?? null) === nextInventoryStatus &&
+      (item.last_verified_at ?? null) === nextLastVerifiedAt &&
       (item.recommended_by ?? null) === nextRecommendedBy &&
       moodsUnchanged &&
       existingPace === nextPace &&
@@ -478,6 +497,9 @@ export function markCachedReadingHistoryMetadata(
       acquisition_source: nextAcquisitionSource,
       acquired_at: nextAcquiredAt,
       purchase_price: nextPurchasePrice,
+      copy_condition: nextCopyCondition,
+      inventory_status: nextInventoryStatus,
+      last_verified_at: nextLastVerifiedAt,
       recommended_by: nextRecommendedBy,
       moods: nextMoods,
       pace: nextPace,

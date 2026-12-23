@@ -22,9 +22,14 @@ import {
 import {
   parseAcquiredAtPayload,
   parseAcquisitionSourcePayload,
+  parseCopyConditionPayload,
+  parseInventoryStatusPayload,
+  parseLastVerifiedAtPayload,
   parsePurchasePricePayload,
   parseRecommendedByPayload,
   parseShelfLocationPayload,
+  type CopyCondition,
+  type InventoryStatus,
 } from "#lib/shelf-acquisition.js";
 import { parseContentWarningsPayload } from "#lib/content-warnings.js";
 import { parseContributorCreditPayload } from "#lib/reading-history-metadata.js";
@@ -65,6 +70,9 @@ type ReadingHistoryRatingResponse = {
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  copy_condition?: CopyCondition | null;
+  inventory_status?: InventoryStatus | null;
+  last_verified_at?: string | null;
   recommended_by?: string | null;
   moods?: BookMood[];
   pace?: BookPace | null;
@@ -140,6 +148,18 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "purchase_price",
   );
+  const hasCopyCondition = Object.prototype.hasOwnProperty.call(
+    record,
+    "copy_condition",
+  );
+  const hasInventoryStatus = Object.prototype.hasOwnProperty.call(
+    record,
+    "inventory_status",
+  );
+  const hasLastVerifiedAt = Object.prototype.hasOwnProperty.call(
+    record,
+    "last_verified_at",
+  );
   const hasRecommendedBy = Object.prototype.hasOwnProperty.call(
     record,
     "recommended_by",
@@ -172,6 +192,9 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasAcquisitionSource &&
     !hasAcquiredAt &&
     !hasPurchasePrice &&
+    !hasCopyCondition &&
+    !hasInventoryStatus &&
+    !hasLastVerifiedAt &&
     !hasRecommendedBy &&
     !hasContentWarnings &&
     !hasNarrator &&
@@ -196,6 +219,9 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     acquisition_source?: string | null;
     acquired_at?: string | null;
     purchase_price?: string | null;
+    copy_condition?: CopyCondition | null;
+    inventory_status?: InventoryStatus | null;
+    last_verified_at?: string | null;
     recommended_by?: string | null;
     content_warnings?: string | null;
     narrator?: string | null;
@@ -302,6 +328,35 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       return Response.json({ message: parsedPrice.message }, { status: 400 });
     }
     payload.purchase_price = parsedPrice.value;
+  }
+  if (hasCopyCondition) {
+    const parsedCondition = parseCopyConditionPayload(record.copy_condition);
+    if (!parsedCondition.ok) {
+      return Response.json(
+        { message: parsedCondition.message },
+        { status: 400 },
+      );
+    }
+    payload.copy_condition = parsedCondition.value;
+  }
+  if (hasInventoryStatus) {
+    const parsedStatus = parseInventoryStatusPayload(record.inventory_status);
+    if (!parsedStatus.ok) {
+      return Response.json({ message: parsedStatus.message }, { status: 400 });
+    }
+    payload.inventory_status = parsedStatus.value;
+  }
+  if (hasLastVerifiedAt) {
+    const parsedVerifiedAt = parseLastVerifiedAtPayload(
+      record.last_verified_at,
+    );
+    if (!parsedVerifiedAt.ok) {
+      return Response.json(
+        { message: parsedVerifiedAt.message },
+        { status: 400 },
+      );
+    }
+    payload.last_verified_at = parsedVerifiedAt.value;
   }
   if (hasRecommendedBy) {
     const parsedRecommendedBy = parseRecommendedByPayload(
