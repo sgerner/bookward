@@ -160,7 +160,31 @@ describe("ReadingHistoryPanel duplicate review and merge in Chromium", () => {
           ];
 
           const requests: Array<{ url: string; method: string; body: unknown }> = [];
-          (window as unknown as Record<string, unknown>).__requests = requests;
+          const win = window as unknown as Record<string, unknown>;
+          win.__requests = requests;
+          let dismissMode: 'immediate' | 'deferred' | 'deferred-error' = 'immediate';
+          let mergeMode: 'immediate' | 'deferred' | 'deferred-error' = 'immediate';
+          let resolveDeferredDismiss: (() => void) | null = null;
+          let resolveDeferredMerge: (() => void) | null = null;
+          win.__setDuplicateActionModes = (opts: {
+            dismissMode?: 'immediate' | 'deferred' | 'deferred-error';
+            mergeMode?: 'immediate' | 'deferred' | 'deferred-error';
+          }) => {
+            if (opts.dismissMode) dismissMode = opts.dismissMode;
+            if (opts.mergeMode) mergeMode = opts.mergeMode;
+            resolveDeferredDismiss = null;
+            resolveDeferredMerge = null;
+          };
+          win.__resolveDeferredDismiss = () => {
+            const fn = resolveDeferredDismiss;
+            resolveDeferredDismiss = null;
+            fn?.();
+          };
+          win.__resolveDeferredMerge = () => {
+            const fn = resolveDeferredMerge;
+            resolveDeferredMerge = null;
+            fn?.();
+          };
 
           window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
             const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -351,12 +375,36 @@ describe("ReadingHistoryPanel duplicate review and merge in Chromium", () => {
               );
             }
             if (url === '/api/reading-history/duplicates/dismiss' && method === 'POST') {
+              const mode = dismissMode;
+              if (mode === 'deferred' || mode === 'deferred-error') {
+                await new Promise<void>((resolve) => {
+                  resolveDeferredDismiss = resolve;
+                });
+              }
+              if (mode === 'deferred-error') {
+                return new Response(
+                  JSON.stringify({ message: 'Could not dismiss right now.' }),
+                  { status: 500, headers: { 'content-type': 'application/json' } },
+                );
+              }
               return new Response(
                 JSON.stringify({ dismissed: true, dismissed_pairs_count: 1 }),
                 { status: 200, headers: { 'content-type': 'application/json' } },
               );
             }
             if (url === '/api/reading-history/merge' && method === 'POST') {
+              const mode = mergeMode;
+              if (mode === 'deferred' || mode === 'deferred-error') {
+                await new Promise<void>((resolve) => {
+                  resolveDeferredMerge = resolve;
+                });
+              }
+              if (mode === 'deferred-error') {
+                return new Response(
+                  JSON.stringify({ message: 'Merge failed temporarily.' }),
+                  { status: 500, headers: { 'content-type': 'application/json' } },
+                );
+              }
               const merged = {
                 id: parsedBody.keeper_id,
                 title: 'The Name of the Wind',
@@ -508,5 +556,147 @@ describe("ReadingHistoryPanel duplicate review and merge in Chromium", () => {
       keeper_id: 10,
       absorbed_ids: [11],
     });
+  });
+
+  it("retains focus during pending dismiss/merge, hands off focus on removal, keeps focus on failure, and avoids stealing manual focus", async () => {
+    const result = await session.evaluate<{
+      pendingDismissDisabled: boolean;
+      pendingDismissAriaDisabled: string | null;
+      pendingDismissAriaBusy: string | null;
+      dismissFocusedWhilePending: boolean;
+      dismissRequestsWhilePending: number;
+      focusedAttrAfterDismiss: string | null;
+      pendingMergeDisabled: boolean;
+      pendingMergeAriaDisabled: string | null;
+      pendingMergeAriaBusy: string | null;
+      mergeFocusedWhilePending: boolean;
+      mergeFocusedAfterFailure: boolean;
+      focusedCloseBeforeResolve: boolean;
+      focusedCloseAfterResolve: boolean;
+      emptyStateVisible: boolean;
+      focusedCloseAfterLastRemoval: boolean;
+    }>(`(async () => {
+      // Close and reopen modal to start with all 3 groups
+      document.querySelector('[data-duplicate-review-close]')?.click();
+      await new Promise((r) => setTimeout(r, 30));
+      window.__setDuplicateActionModes({ dismissMode: 'deferred', mergeMode: 'immediate' });
+      document.querySelector('[data-reading-history-find-duplicates]')?.click();
+      for (let i = 0; i < 80; i++) {
+        if (document.querySelectorAll('[data-duplicate-group]').length === 3) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      // 1. Pending dismiss retains focus via aria-disabled and blocks duplicate clicks
+      const dismissReqsBefore = (window.__requests || []).filter(
+        (r) => r.url === '/api/reading-history/duplicates/dismiss',
+      ).length;
+      const dismissBtn = document.querySelector('[data-duplicate-dismiss="dup-20-21"]');
+      dismissBtn.focus();
+      dismissBtn.click();
+      await new Promise((r) => setTimeout(r, 30));
+
+      const pendingDismissDisabled = Boolean(dismissBtn.disabled);
+      const pendingDismissAriaDisabled = dismissBtn.getAttribute('aria-disabled');
+      const pendingDismissAriaBusy = dismissBtn.getAttribute('aria-busy');
+      const dismissFocusedWhilePending = document.activeElement === dismissBtn;
+
+      // Duplicate click while pending should be ignored
+      dismissBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+      const dismissRequestsWhilePending =
+        (window.__requests || []).filter(
+          (r) => r.url === '/api/reading-history/duplicates/dismiss',
+        ).length - dismissReqsBefore;
+
+      // Resolve dismiss -> group dup-20-21 removed, focus moves to next group dup-30-31
+      window.__resolveDeferredDismiss();
+      for (let i = 0; i < 80; i++) {
+        if (!document.querySelector('[data-duplicate-group="dup-20-21"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      const focusedAttrAfterDismiss =
+        document.activeElement?.getAttribute('data-duplicate-dismiss') ?? null;
+
+      // 2. Failed merge retains focus on the active Merge button
+      window.__setDuplicateActionModes({ dismissMode: 'immediate', mergeMode: 'deferred-error' });
+      const mergeBtn = document.querySelector('[data-duplicate-merge="dup-10-11"]');
+      mergeBtn.focus();
+      mergeBtn.click();
+      await new Promise((r) => setTimeout(r, 30));
+
+      const pendingMergeDisabled = Boolean(mergeBtn.disabled);
+      const pendingMergeAriaDisabled = mergeBtn.getAttribute('aria-disabled');
+      const pendingMergeAriaBusy = mergeBtn.getAttribute('aria-busy');
+      const mergeFocusedWhilePending = document.activeElement === mergeBtn;
+
+      window.__resolveDeferredMerge();
+      await new Promise((r) => setTimeout(r, 50));
+      const mergeFocusedAfterFailure = document.activeElement === mergeBtn;
+
+      // 3. Manual focus move during pending merge is not stolen when merge completes
+      window.__setDuplicateActionModes({ dismissMode: 'immediate', mergeMode: 'deferred' });
+      const closeBtn = document.querySelector('[data-duplicate-review-close]');
+      mergeBtn.focus();
+      mergeBtn.click();
+      await new Promise((r) => setTimeout(r, 30));
+
+      closeBtn.focus();
+      const focusedCloseBeforeResolve = document.activeElement === closeBtn;
+
+      window.__resolveDeferredMerge();
+      for (let i = 0; i < 80; i++) {
+        if (!document.querySelector('[data-duplicate-group="dup-10-11"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      const focusedCloseAfterResolve = document.activeElement === closeBtn;
+
+      // 4. Removing the last remaining group falls back to close button
+      const lastDismissBtn = document.querySelector('[data-duplicate-dismiss="dup-30-31"]');
+      lastDismissBtn.focus();
+      lastDismissBtn.click();
+      for (let i = 0; i < 80; i++) {
+        if (document.querySelector('[data-duplicate-review-empty]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      const emptyStateVisible = Boolean(document.querySelector('[data-duplicate-review-empty]'));
+      const focusedCloseAfterLastRemoval = document.activeElement === closeBtn;
+
+      return {
+        pendingDismissDisabled,
+        pendingDismissAriaDisabled,
+        pendingDismissAriaBusy,
+        dismissFocusedWhilePending,
+        dismissRequestsWhilePending,
+        focusedAttrAfterDismiss,
+        pendingMergeDisabled,
+        pendingMergeAriaDisabled,
+        pendingMergeAriaBusy,
+        mergeFocusedWhilePending,
+        mergeFocusedAfterFailure,
+        focusedCloseBeforeResolve,
+        focusedCloseAfterResolve,
+        emptyStateVisible,
+        focusedCloseAfterLastRemoval,
+      };
+    })()`);
+
+    expect(result.pendingDismissDisabled).toBe(false);
+    expect(result.pendingDismissAriaDisabled).toBe("true");
+    expect(result.pendingDismissAriaBusy).toBe("true");
+    expect(result.dismissFocusedWhilePending).toBe(true);
+    expect(result.dismissRequestsWhilePending).toBe(1);
+    expect(result.focusedAttrAfterDismiss).toBe("dup-30-31");
+    expect(result.pendingMergeDisabled).toBe(false);
+    expect(result.pendingMergeAriaDisabled).toBe("true");
+    expect(result.pendingMergeAriaBusy).toBe("true");
+    expect(result.mergeFocusedWhilePending).toBe(true);
+    expect(result.mergeFocusedAfterFailure).toBe(true);
+    expect(result.focusedCloseBeforeResolve).toBe(true);
+    expect(result.focusedCloseAfterResolve).toBe(true);
+    expect(result.emptyStateVisible).toBe(true);
+    expect(result.focusedCloseAfterLastRemoval).toBe(true);
   });
 });

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { Check, RefreshCw, TriangleAlert, X } from "@lucide/svelte";
   import { BOOK_FORMAT_OPTIONS, type BookFormat } from "#lib/book-format.js";
   import {
@@ -56,6 +57,61 @@
   let clusterErrorByCluster = $state<Record<string, string>>({});
   let statusNotice = $state("");
   let scanGeneration = 0;
+  let modalContentEl = $state<HTMLDivElement | null>(null);
+  let closeButton = $state<HTMLButtonElement | null>(null);
+
+  async function restoreFocusAfterGroupRemoval(
+    removedIndex: number,
+    preferredAction: "dismiss" | "merge",
+    expectedGeneration: number,
+  ) {
+    await tick();
+    if (!open || expectedGeneration !== scanGeneration || typeof document === "undefined") {
+      return;
+    }
+    const active = document.activeElement;
+    const dialogEl = modalContentEl?.closest("dialog");
+    const activeIsDisabled =
+      active instanceof HTMLElement && active.matches(":disabled");
+    const focusInsideDialog = Boolean(
+      active &&
+        !activeIsDisabled &&
+        (dialogEl
+          ? dialogEl.contains(active) && active !== dialogEl
+          : modalContentEl?.contains(active)),
+    );
+    if (focusInsideDialog) return;
+
+    const nextGroup = groups[removedIndex] ?? groups[removedIndex - 1] ?? null;
+    if (nextGroup && modalContentEl) {
+      const groupArticles = modalContentEl.querySelectorAll<HTMLElement>(
+        "[data-duplicate-group]",
+      );
+      let nextGroupEl: HTMLElement | null = null;
+      for (const article of groupArticles) {
+        if (article.getAttribute("data-duplicate-group") === nextGroup.cluster_id) {
+          nextGroupEl = article;
+          break;
+        }
+      }
+      if (nextGroupEl) {
+        const preferredSelector =
+          preferredAction === "merge"
+            ? "[data-duplicate-merge]:not(:disabled), [data-duplicate-dismiss]:not(:disabled)"
+            : "[data-duplicate-dismiss]:not(:disabled), [data-duplicate-merge]:not(:disabled)";
+        const target =
+          nextGroupEl.querySelector<HTMLElement>(preferredSelector) ??
+          nextGroupEl.querySelector<HTMLElement>(
+            "button:not(:disabled), input:not(:disabled), select:not(:disabled), summary",
+          );
+        if (target) {
+          target.focus({ preventScroll: true });
+          return;
+        }
+      }
+    }
+    closeButton?.focus({ preventScroll: true });
+  }
 
   function buildOverrideDraft(
     group: DuplicateGroup,
@@ -154,6 +210,11 @@
 
   async function handleDismissGroup(group: DuplicateGroup) {
     if (pendingClusterId !== null) return;
+    const generation = scanGeneration;
+    const removedIndex = groups.findIndex(
+      (item) => item.cluster_id === group.cluster_id,
+    );
+    let didRemoveGroup = false;
     pendingClusterId = group.cluster_id;
     pendingAction = "dismiss";
     const nextErrors = { ...clusterErrorByCluster };
@@ -191,6 +252,7 @@
         return;
       }
       groups = groups.filter((item) => item.cluster_id !== group.cluster_id);
+      didRemoveGroup = true;
       if (typeof payload.dismissed_pairs_count === "number") {
         dismissedPairsCount = payload.dismissed_pairs_count;
       }
@@ -210,6 +272,9 @@
     } finally {
       pendingClusterId = null;
       pendingAction = null;
+      if (didRemoveGroup) {
+        await restoreFocusAfterGroupRemoval(removedIndex, "dismiss", generation);
+      }
     }
   }
 
@@ -223,6 +288,12 @@
     if (absorbedIds.length === 0) return;
 
     const preview = computeCombinedMergePreview(group, keeperId);
+    if (preview.hasActiveLoanConflict) return;
+    const generation = scanGeneration;
+    const removedIndex = groups.findIndex(
+      (item) => item.cluster_id === group.cluster_id,
+    );
+    let didRemoveGroup = false;
     const draft = overridesByCluster[group.cluster_id];
     const requestBody: MergeReadRequest = {
       keeper_id: keeperId,
@@ -313,6 +384,7 @@
         return;
       }
       groups = groups.filter((item) => item.cluster_id !== group.cluster_id);
+      didRemoveGroup = true;
       await onMerged(payload as MergeReadResponse);
       const mergedTitle = payload.merged?.title || preview.title;
       const message = `Merged duplicate entries into "${mergedTitle}".`;
@@ -331,6 +403,9 @@
     } finally {
       pendingClusterId = null;
       pendingAction = null;
+      if (didRemoveGroup) {
+        await restoreFocusAfterGroupRemoval(removedIndex, "merge", generation);
+      }
     }
   }
 </script>
@@ -343,6 +418,7 @@
   onClose={onClose}
   class="w-full max-w-3xl rounded-xl border border-surface-300-700 bg-surface-50-950 p-5 shadow-xl sm:p-6"
 >
+  <div bind:this={modalContentEl} data-duplicate-review-modal>
   <div class="flex items-start justify-between gap-4 border-b border-surface-300-700/60 pb-4">
     <div class="min-w-0">
       <h2
@@ -371,6 +447,8 @@
       </button>
       <button
         type="button"
+        bind:this={closeButton}
+        data-duplicate-review-close
         class="btn-icon min-h-10 min-w-10 preset-tonal-surface"
         aria-label="Close duplicate review dialog"
         onclick={onClose}
@@ -697,8 +775,8 @@
             <button
               type="button"
               data-duplicate-dismiss={group.cluster_id}
-              class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface"
-              disabled={pendingClusterId !== null}
+              class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+              aria-disabled={pendingClusterId !== null || undefined}
               aria-busy={isPendingGroup && pendingAction === "dismiss"}
               onclick={() => void handleDismissGroup(group)}
             >
@@ -709,8 +787,9 @@
             <button
               type="button"
               data-duplicate-merge={group.cluster_id}
-              class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
-              disabled={pendingClusterId !== null || preview.hasActiveLoanConflict}
+              class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+              disabled={preview.hasActiveLoanConflict}
+              aria-disabled={pendingClusterId !== null || undefined}
               aria-busy={isPendingGroup && pendingAction === "merge"}
               onclick={() => void handleMergeGroup(group)}
             >
@@ -722,5 +801,6 @@
         </article>
       {/each}
     {/if}
+  </div>
   </div>
 </ModalDialog>
