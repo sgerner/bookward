@@ -75,8 +75,27 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
           </main>
         `,
         "src/lib/components/reader/__virtual_custom_lists_entry.ts": `
+          import '../../../routes/layout.css';
           import { mount } from 'svelte';
           import Host from './__virtual_CustomListsHost.svelte';
+
+          let printCount = 0;
+          const copiedTexts: string[] = [];
+          window.print = () => {
+            printCount += 1;
+          };
+          Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {
+              writeText: async (text: string) => {
+                copiedTexts.push(text);
+              },
+            },
+          });
+          (window as unknown as Record<string, unknown>).__checklistHarness = {
+            getPrintCount: () => printCount,
+            getCopiedTexts: () => [...copiedTexts],
+          };
 
           type MockItem = {
             id: number;
@@ -92,6 +111,10 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
             rating: number | null;
             read_at: string | null;
             cover_url: string;
+            isbn13?: string | null;
+            isbn10?: string | null;
+            isbn?: string | null;
+            book_format?: string | null;
             created_at: string;
             updated_at: string;
           };
@@ -137,6 +160,10 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
                   rating: 5,
                   read_at: '2026-01-10',
                   cover_url: '',
+                  isbn13: '9780441478125',
+                  isbn10: '0441478123',
+                  isbn: '9780441478125',
+                  book_format: 'print',
                   created_at: '2026-01-01',
                   updated_at: '2026-01-01',
                 },
@@ -154,6 +181,10 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
                   rating: null,
                   read_at: null,
                   cover_url: '',
+                  isbn13: '9780061054884',
+                  isbn10: '0061054887',
+                  isbn: '9780061054884',
+                  book_format: 'print',
                   created_at: '2026-01-01',
                   updated_at: '2026-01-01',
                 },
@@ -546,7 +577,87 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
       { id: 1, name: "2026 Sci-Fi Classics", itemCount: 2 },
     ]);
 
-    // Switch to Winter Favorites, remove its single item so it is empty, and verify Find similar is disabled
+    // 5c. Copy checklist copies clean Markdown without personal notes by default, and announces via StatusRegion
+    await session.evaluate(`
+      document.querySelector('[data-custom-list-copy-checklist-btn]').click()
+    `);
+    await waitForExpr(
+      `window.__checklistHarness.getCopiedTexts().length === 1 && (document.querySelector('[data-custom-lists-panel] [role="status"]')?.textContent ?? '').includes('Copied 2 books')`,
+    );
+    const copiedDefault = await session.evaluate<{
+      text: string;
+      statusText: string;
+    }>(`(() => ({
+      text: window.__checklistHarness.getCopiedTexts()[0] ?? '',
+      statusText: document.querySelector('[data-custom-lists-panel] [role="status"]')?.textContent ?? '',
+    }))()`);
+    expect(copiedDefault.text).toContain("# 2026 Sci-Fi Classics");
+    expect(copiedDefault.text).toContain(
+      "- [ ] The Dispossessed - Ursula K. Le Guin (9780061054884) [Print]",
+    );
+    expect(copiedDefault.text).toContain(
+      "- [ ] The Left Hand of Darkness - Ursula K. Le Guin (9780441478125) [Print]",
+    );
+    expect(copiedDefault.text).not.toContain("Updated note for Le Guin");
+    expect(copiedDefault.text).not.toContain("5★");
+    expect(copiedDefault.statusText).toContain("Copied 2 books as a Markdown checklist.");
+
+    // 5d. Print checklist activates print isolation under @media print, hides non-checklist UI, and clears on afterprint
+    await session.evaluate(`
+      document.querySelector('[data-custom-list-print-checklist-btn]').click()
+    `);
+    await waitForExpr(
+      `window.__checklistHarness.getPrintCount() === 1 && document.querySelector('[data-print-checklist-sheet]')?.getAttribute('data-print-checklist-active') === 'true'`,
+    );
+
+    await session.send("Emulation.setEmulatedMedia", { media: "print" });
+    const printCheck = await session.evaluate<{
+      sheetDisplay: string;
+      shortlistCardDisplay: string;
+      listControlsDisplay: string;
+      rowCount: number;
+      rowBreakInside: string;
+      sheetText: string;
+      noteCount: number;
+    }>(`(() => {
+      const sheet = document.querySelector('[data-print-checklist-sheet]');
+      const shortlistCard = document.querySelector('[data-shortlist-card]');
+      const listItems = document.querySelector('[data-custom-list-items]');
+      const rows = Array.from(document.querySelectorAll('[data-print-checklist-row]'));
+      return {
+        sheetDisplay: sheet ? getComputedStyle(sheet).display : 'missing',
+        shortlistCardDisplay: shortlistCard ? getComputedStyle(shortlistCard).display : 'missing',
+        listControlsDisplay: listItems ? getComputedStyle(listItems).display : 'missing',
+        rowCount: rows.length,
+        rowBreakInside: rows[0] ? getComputedStyle(rows[0]).breakInside : 'missing',
+        sheetText: sheet?.textContent ?? '',
+        noteCount: document.querySelectorAll('[data-print-checklist-note]').length,
+      };
+    })()`);
+    expect(printCheck.sheetDisplay).toBe("block");
+    expect(printCheck.shortlistCardDisplay).toBe("none");
+    expect(printCheck.listControlsDisplay).toBe("none");
+    expect(printCheck.rowCount).toBe(2);
+    expect(printCheck.rowBreakInside).toBe("avoid");
+    expect(printCheck.sheetText).toContain("9780061054884");
+    expect(printCheck.sheetText).toContain("9780441478125");
+    expect(printCheck.noteCount).toBe(0);
+
+    await session.evaluate(`window.dispatchEvent(new Event('afterprint'))`);
+    await waitForExpr(
+      `document.querySelector('[data-print-checklist-sheet]')?.getAttribute('data-print-checklist-active') === 'false'`,
+    );
+    await session.send("Emulation.setEmulatedMedia", { media: "screen" });
+
+    // Opt-in personal notes toggle includes notes in checklist sheet
+    await session.evaluate(`
+      document.querySelector('[data-custom-list-checklist-include-notes]').click()
+    `);
+    await waitForExpr(
+      `document.querySelectorAll('[data-print-checklist-note]').length > 0`,
+    );
+
+    // Switch to Winter Favorites, remove its single item so it is empty, and verify Find similar, Print checklist, and Copy checklist are disabled
     await session.evaluate(`(() => {
       const tabs = Array.from(document.querySelectorAll('[data-custom-list-tab]'));
       const winterTab = tabs.find((el) => el.textContent?.includes('Winter Favorites'));
@@ -559,7 +670,7 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
       document.querySelector('[data-custom-list-item] [data-list-item-remove]').click()
     `);
     await waitForExpr(
-      `document.querySelectorAll('[data-custom-list-item]').length === 0 && document.querySelector('[data-custom-list-find-similar-button]')?.hasAttribute('disabled') === true`,
+      `document.querySelectorAll('[data-custom-list-item]').length === 0 && document.querySelector('[data-custom-list-find-similar-button]')?.hasAttribute('disabled') === true && document.querySelector('[data-custom-list-print-checklist-btn]')?.hasAttribute('disabled') === true && document.querySelector('[data-custom-list-copy-checklist-btn]')?.hasAttribute('disabled') === true`,
     );
 
     // 6. Delete remaining lists until none remain and verify detail clears cleanly

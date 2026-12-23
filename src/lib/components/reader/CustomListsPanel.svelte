@@ -4,15 +4,18 @@
     Check,
     ChevronDown,
     ChevronUp,
+    Copy,
     ListOrdered,
     NotebookPen,
     Pencil,
     Plus,
+    Printer,
     Sparkles,
     Trash2,
     X,
   } from "@lucide/svelte";
-  import { tick } from "svelte";
+  import { onDestroy, tick } from "svelte";
+  import PrintableChecklistSheet from "#lib/components/reader/PrintableChecklistSheet.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import { clientFetchErrorMessage, payloadErrorMessage } from "#lib/client-errors.js";
   import {
@@ -25,6 +28,12 @@
     type CustomListItem,
     type CustomListSummary,
   } from "#lib/custom-lists.js";
+  import {
+    buildCustomListChecklistItems,
+    copyChecklistMarkdown,
+    createChecklistPrintController,
+    formatChecklistMarkdown,
+  } from "#lib/printable-checklist.js";
 
   type Props = {
     lists: readonly CustomListSummary[];
@@ -78,6 +87,55 @@
   let itemNoteDraft = $state("");
   let itemNotePending = $state(false);
   let removingItemId = $state<number | null>(null);
+
+  let checklistIncludeNotes = $state(false);
+  let checklistPrintActive = $state(false);
+
+  const checklistPrintController = createChecklistPrintController({
+    setActive: (active) => {
+      checklistPrintActive = active;
+    },
+  });
+
+  onDestroy(() => {
+    checklistPrintController.cleanup();
+  });
+
+  const checklistItems = $derived(
+    detail
+      ? buildCustomListChecklistItems(detail.items, {
+          includeNotes: checklistIncludeNotes,
+        })
+      : [],
+  );
+
+  async function handlePrintChecklist() {
+    if (!detail || checklistItems.length === 0) return;
+    await checklistPrintController.trigger(() => tick());
+  }
+
+  async function handleCopyChecklist() {
+    if (!detail || checklistItems.length === 0) return;
+    const markdown = formatChecklistMarkdown({
+      heading: detail.name,
+      filterSummary: "Personal list · Manual order",
+      items: checklistItems,
+      includeNotes: checklistIncludeNotes,
+    });
+    const clipboard =
+      typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    const result = await copyChecklistMarkdown(
+      markdown,
+      checklistItems.length,
+      clipboard,
+    );
+    if (result.error) {
+      actionError = result.message;
+    } else {
+      actionError = "";
+    }
+    announce(result.message);
+  }
 
   let detailFetchSeq = 0;
 
@@ -538,6 +596,8 @@
 >
   <StatusRegion
     message={announcement}
+    immediate={true}
+    announceOnMount={true}
     contextKey={`custom-lists-${announcementSeq}`}
     class="sr-only"
   />
@@ -784,6 +844,26 @@
               {/if}
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-custom-list-print-checklist-btn
+                disabled={checklistItems.length === 0}
+                class="btn btn-xs min-h-8 gap-1 preset-tonal-surface"
+                onclick={() => void handlePrintChecklist()}
+              >
+                <Printer size={12} aria-hidden="true" />
+                <span>Print checklist</span>
+              </button>
+              <button
+                type="button"
+                data-custom-list-copy-checklist-btn
+                disabled={checklistItems.length === 0}
+                class="btn btn-xs min-h-8 gap-1 preset-tonal-surface"
+                onclick={() => void handleCopyChecklist()}
+              >
+                <Copy size={12} aria-hidden="true" />
+                <span>Copy checklist</span>
+              </button>
               {#if onFindSimilarList}
                 <button
                   type="button"
@@ -843,6 +923,19 @@
               {/if}
             </div>
           </div>
+          {#if detail.items.length > 0}
+            <div class="mb-3 flex flex-wrap items-center gap-3 text-xs text-surface-700-300">
+              <label class="inline-flex min-h-10 cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  data-custom-list-checklist-include-notes
+                  class="checkbox size-6"
+                  bind:checked={checklistIncludeNotes}
+                />
+                <span>Include personal notes in checklist</span>
+              </label>
+            </div>
+          {/if}
         {/if}
 
         {#if detail.items.length === 0}
@@ -1079,5 +1172,18 @@
         {/if}
       </div>
     {/if}
+  {/if}
+
+  {#if detail && checklistItems.length > 0}
+    <PrintableChecklistSheet
+      active={checklistPrintActive}
+      source="custom-list"
+      heading={detail.name}
+      description={detail.description}
+      filterSummary="Personal list · Manual order"
+      items={checklistItems}
+      numbered={true}
+      includeNotes={checklistIncludeNotes}
+    />
   {/if}
 </section>

@@ -1,3 +1,5 @@
+import { normalizeBookFormat, type BookFormat } from "#lib/book-format.js";
+
 export const MAX_CUSTOM_LIST_NAME_LENGTH = 80;
 export const MAX_CUSTOM_LIST_DESCRIPTION_LENGTH = 500;
 export const MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH = 500;
@@ -38,6 +40,10 @@ export type CustomListItem = {
   rating: number | null;
   read_at: string | null;
   cover_url: string;
+  isbn13?: string | null;
+  isbn10?: string | null;
+  isbn?: string | null;
+  book_format?: BookFormat | null;
   created_at: string;
   updated_at: string;
 };
@@ -160,6 +166,19 @@ export function normalizeCustomListItem(raw: unknown): CustomListItem | null {
     rating,
     read_at: typeof record.read_at === "string" && record.read_at ? record.read_at : null,
     cover_url: typeof record.cover_url === "string" ? record.cover_url : "",
+    isbn13:
+      typeof record.isbn13 === "string" && record.isbn13.trim()
+        ? record.isbn13.trim()
+        : null,
+    isbn10:
+      typeof record.isbn10 === "string" && record.isbn10.trim()
+        ? record.isbn10.trim()
+        : null,
+    isbn:
+      typeof record.isbn === "string" && record.isbn.trim()
+        ? record.isbn.trim()
+        : null,
+    book_format: normalizeBookFormat(record.book_format),
     created_at: typeof record.created_at === "string" ? record.created_at : "",
     updated_at: typeof record.updated_at === "string" ? record.updated_at : "",
   };
