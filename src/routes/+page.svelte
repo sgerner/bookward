@@ -359,6 +359,7 @@
     buildDiscoverExcludeKey,
     buildDiscoverFilterKey,
     applyCandidateEligibilityToBookSlices,
+    applyMergedReadHistory,
     applyReadHistoryDelta,
     applySourceEnabledToBookSlices,
     buildActiveWorkspaceReloadUrl,
@@ -420,6 +421,7 @@
     ReadingHistoryDeleteTarget,
     RestoredCandidateSummary,
   } from "#lib/reading-history-delete.js";
+  import type { MergeReadResponse } from "#lib/reading-history-duplicates.js";
   import {
     getSharedRatingSession,
     removeCachedReadingHistoryItem,
@@ -1948,23 +1950,19 @@
   }
 
   let focusReadId = $state<number | null>(null);
+  let pendingShortlistFocus = $state<{
+    candidateId: number;
+    fallbackTitle: string;
+  } | null>(null);
 
   function navigateToLinkedBook(book: BookRelationshipBookRef) {
     if (book.book_type === "candidate" && book.candidate_id) {
-      const targetId = book.candidate_id;
       clearFiltersForView("saved");
+      pendingShortlistFocus = {
+        candidateId: book.candidate_id,
+        fallbackTitle: book.title.trim(),
+      };
       go("saved");
-      void tick().then(() => {
-        if (typeof document === "undefined") return;
-        const card = document.querySelector<HTMLElement>(
-          `article[data-book-card="${targetId}"]`,
-        );
-        if (card) {
-          jumpToSpotlightCard(targetId);
-        } else if (book.title.trim()) {
-          setSearchForView("saved", book.title.trim());
-        }
-      });
       return;
     }
     if (book.book_type === "read" && book.read_id) {
@@ -1972,6 +1970,37 @@
       go("decisions", "read");
     }
   }
+
+  $effect(() => {
+    const pending = pendingShortlistFocus;
+    if (!pending) return;
+    if (activeView !== "saved" || Boolean(sliceHydrationErrors.saved)) {
+      pendingShortlistFocus = null;
+      return;
+    }
+    if (!hydratedSlices.saved) return;
+    const capturedProfileId = data.user?.profile_id ?? "";
+    untrack(() => {
+      pendingShortlistFocus = null;
+      void tick().then(() => {
+        if (
+          typeof document === "undefined" ||
+          activeView !== "saved" ||
+          (data.user?.profile_id ?? "") !== capturedProfileId
+        ) {
+          return;
+        }
+        const card = document.querySelector<HTMLElement>(
+          `article[data-book-card="${pending.candidateId}"]`,
+        );
+        if (card) {
+          jumpToSpotlightCard(pending.candidateId);
+        } else if (pending.fallbackTitle) {
+          setSearchForView("saved", pending.fallbackTitle);
+        }
+      });
+    });
+  });
 
   async function loadCustomLists(force = false) {
     if (!force && customListsLoaded) return;
@@ -2018,6 +2047,7 @@
     shortlistChecklistAnnouncement = "";
     bookRelationships = [];
     bookRelationshipsFetchSeq += 1;
+    pendingShortlistFocus = null;
   });
 
   $effect(() => {
@@ -10184,6 +10214,25 @@
         if (leftDated) return compareRecentReadsOrder(left, right);
         return (currentOrder.get(left.id) ?? 0) - (currentOrder.get(right.id) ?? 0);
       });
+  }
+
+  function handleDuplicatesMerged(result: MergeReadResponse) {
+    const absorbedIds = new Set(
+      result.absorbed_ids.filter((id) => id !== result.merged.id),
+    );
+    const applied = applyMergedReadHistory({
+      history: workspaceHistory,
+      readCount: workspaceReadCount,
+      merged: result.merged,
+      absorbedIds: [...absorbedIds],
+    });
+    workspaceHistory = applied.history;
+    workspaceReadCount = applied.readCount;
+    const ratingSession = getSharedRatingSession(sessionKey);
+    for (const id of absorbedIds) {
+      ratingSession.notifyItemRemoved(id);
+    }
+    void hydrateReadingChallengesIfNeeded({ force: true });
   }
 
   function refreshLocalToday(): string {
@@ -18556,6 +18605,7 @@
             {announceActionError}
             onHistoryItemRated={handleHistoryItemRated}
             onHistoryItemDateChanged={handleHistoryItemDateChanged}
+            onDuplicatesMerged={handleDuplicatesMerged}
             onRequestRemoveRead={openRemoveRead}
             onFindSimilar={(book) =>
               selectDiscoverSimilar({
