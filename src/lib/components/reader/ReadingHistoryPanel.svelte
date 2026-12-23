@@ -401,6 +401,7 @@
     announceActionError,
     onHistoryItemRated,
     onHistoryItemDateChanged,
+    onDuplicatesMerged = undefined,
     onRequestRemoveRead,
     onFindSimilar,
     onFindSimilarList = undefined,
@@ -456,6 +457,7 @@
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
     onHistoryItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
+    onDuplicatesMerged?: (result: MergeReadResponse) => void;
     onRequestRemoveRead?: (request: {
       item: RemoveReadBookItem;
       surface: "history";
@@ -540,8 +542,10 @@
   });
 
   async function handleDuplicatesMerged(result: MergeReadResponse) {
-    const absorbedSet = new Set(result.absorbed_ids);
     const mergedRow = result.merged;
+    const absorbedSet = new Set(
+      result.absorbed_ids.filter((id) => id !== mergedRow.id),
+    );
     const entry = getOrCreateReadingHistoryCacheEntry(cacheKey);
     const updateList = (items: ReadingHistoryItem[]) =>
       items
@@ -571,6 +575,7 @@
     entry.items = updateList(entry.items);
     readingHistory = updateList(readingHistory);
     notifyCachedReadingHistoryItems(cacheKey);
+    onDuplicatesMerged?.(result);
     if (result.job_id) {
       onScoreJobQueued?.("reading-history-merge", { job_id: result.job_id });
     }
@@ -702,21 +707,28 @@
     onNavigateToLinkedBook?.(book);
   }
 
+  function resetAllReadingHistoryFilters() {
+    clearTasteFilters();
+    clearSeriesFilter();
+    readingHistorySourceFilter = "all";
+    readingHistoryExclusionFilter = "all";
+    readingHistoryTagFilter = "all";
+    readingHistoryOwnedOnly = false;
+    readingHistoryFormatFilter = "";
+    readingHistoryShelfFilter = "";
+    readingHistoryInventoryFilter = "all";
+    readingHistoryConditionFilter = "";
+    readingHistoryAcquisitionSourceFilter = "";
+    readingHistoryRecommendedByFilter = "";
+    readingHistoryOnLoanOnly = false;
+    readingHistoryOnHoldOnly = false;
+    onClearSearch?.();
+  }
+
   async function focusLinkedRead(readId: number) {
     if (!filteredReadingHistory.some((entry) => entry.id === readId)) {
       // The linked book is hidden by a filter, so show everything.
-      clearTasteFilters();
-      clearSeriesFilter();
-      readingHistorySourceFilter = "all";
-      readingHistoryExclusionFilter = "all";
-      readingHistoryTagFilter = "all";
-      readingHistoryOwnedOnly = false;
-      readingHistoryFormatFilter = "";
-      readingHistoryShelfFilter = "";
-      readingHistoryAcquisitionSourceFilter = "";
-      readingHistoryRecommendedByFilter = "";
-      readingHistoryOnLoanOnly = false;
-      onClearSearch?.();
+      resetAllReadingHistoryFilters();
       await tick();
     }
     ensureReadHistoryItemVisible(readId);
@@ -1788,24 +1800,8 @@
     openBookQuotesIds = nextOpen;
 
     if (!filteredReadingHistory.some((entry) => entry.id === readId)) {
-      readingHistoryRatingFilter = "all";
-      readingHistoryLengthFilter = "all";
-      readingHistoryGenreFilter = null;
-      readingHistoryAuthorFilter = null;
-      readingHistoryYearFilter = "all";
-      readingHistorySeriesFilter = null;
-      readingHistoryExclusionFilter = "all";
-      readingHistorySourceFilter = "all";
-      readingHistoryTagFilter = "all";
-      readingHistoryOwnedOnly = false;
-      readingHistoryFormatFilter = "";
-      readingHistoryShelfFilter = "";
-      readingHistoryInventoryFilter = "all";
-      readingHistoryConditionFilter = "";
-      readingHistoryAcquisitionSourceFilter = "";
-      readingHistoryRecommendedByFilter = "";
-      readingHistoryPaceFilter = "";
-      readingHistoryMoodFilters = [];
+      resetAllReadingHistoryFilters();
+      await tick();
     }
     ensureReadHistoryItemVisible(readId);
     await tick();
@@ -5272,6 +5268,7 @@
       readingHistoryAuthorFilter = null;
       readingHistoryYearFilter = "all";
       readingHistorySeriesFilter = null;
+      readingHistorySourceFilter = "all";
       readingHistoryExclusionFilter = "all";
       readingHistoryTagFilter = "all";
       readingHistoryOwnedOnly = false;

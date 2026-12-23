@@ -13191,7 +13191,7 @@ def delete_reading_history_entry(
                 )
             }
 
-        shortlist_transfer_candidate_id: int | None = None
+        link_transfer_candidate_id: int | None = None
         if effective_target == "shortlist":
             if unmatched_candidates:
                 linked_match = next(
@@ -13202,22 +13202,41 @@ def delete_reading_history_entry(
                     ),
                     None,
                 )
-                shortlist_transfer_candidate_id = (
+                link_transfer_candidate_id = (
                     linked_match
                     if linked_match is not None
                     else int(unmatched_candidates[0]["id"])
                 )
             elif already_shortlisted_candidates:
-                shortlist_transfer_candidate_id = int(already_shortlisted_candidates[0]["id"])
+                link_transfer_candidate_id = int(already_shortlisted_candidates[0]["id"])
+        elif (
+            effective_target == "discover"
+            and not still_suppressed_by_other_read
+            and unmatched_candidates
+        ):
+            linked_match = next(
+                (
+                    int(item["id"])
+                    for item in unmatched_candidates
+                    if int(item["id"]) in deleted_linked_candidate_ids
+                ),
+                None,
+            )
+            link_transfer_candidate_id = (
+                linked_match
+                if linked_match is not None
+                else int(unmatched_candidates[0]["id"])
+            )
 
-        if shortlist_transfer_candidate_id is not None:
+        if link_transfer_candidate_id is not None:
             try:
                 transfer_book_links_in_connection(
                     con,
                     source_kind="read",
                     source_id=read_id,
                     target_kind="candidate",
-                    target_id=shortlist_transfer_candidate_id,
+                    target_id=link_transfer_candidate_id,
+                    target_scope=effective_target,
                 )
             except (CustomListNoteMergeConflictError, BookLoanTransferConflictError) as exc:
                 raise HTTPException(409, str(exc)) from exc

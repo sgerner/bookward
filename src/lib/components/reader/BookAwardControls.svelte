@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import {
     formatAwardBadgeText,
     HONOR_LEVEL_OPTIONS,
@@ -73,10 +74,37 @@
     editorOpen = true;
   }
 
-  function closeEditor() {
+  async function restoreToggleFocus() {
+    await tick();
+    if (document.activeElement && document.activeElement !== document.body) {
+      return;
+    }
+    document
+      .querySelector<HTMLElement>(
+        `[data-book-award-toggle="${scope}-${itemId}"]`,
+      )
+      ?.focus();
+  }
+
+  async function closeEditor() {
     if (pending) return;
     resetDraft();
     editorOpen = false;
+    await restoreToggleFocus();
+  }
+
+  function handleFormKeydown(event: KeyboardEvent) {
+    if (
+      event.key !== "Escape" ||
+      event.isComposing ||
+      event.defaultPrevented ||
+      pending
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    void closeEditor();
   }
 
   async function handleSubmit(event: SubmitEvent) {
@@ -100,15 +128,42 @@
     if (saved) {
       resetDraft();
       editorOpen = false;
+      await restoreToggleFocus();
     }
   }
 
   async function handleDelete(awardId: number) {
     if (pending) return;
     localError = "";
+    const key = `${scope}-${itemId}`;
+    const getDeleteButtons = () => [
+      ...document.querySelectorAll<HTMLElement>(
+        `[data-book-award-list="${key}"] [data-book-award-delete]`,
+      ),
+    ];
+    const index = getDeleteButtons().findIndex(
+      (el) => el.dataset.bookAwardDelete === `${key}-${awardId}`,
+    );
     const ok = await onDelete(awardId);
-    if (ok && editingAwardId === awardId) {
-      resetDraft();
+    if (ok) {
+      if (editingAwardId === awardId) {
+        resetDraft();
+      }
+      await tick();
+      if (!document.activeElement || document.activeElement === document.body) {
+        const remaining = getDeleteButtons();
+        const nextTarget =
+          (index >= 0
+            ? remaining[Math.min(index, remaining.length - 1)]
+            : remaining[0]) ??
+          document.querySelector<HTMLElement>(
+            `[data-book-award-name="${key}"]`,
+          ) ??
+          document.querySelector<HTMLElement>(
+            `[data-book-award-toggle="${key}"]`,
+          );
+        nextTarget?.focus();
+      }
     }
   }
 </script>
@@ -138,18 +193,20 @@
         ? "border-primary-500/60 preset-tonal-primary"
         : "border-surface-400-600/40 preset-tonal-surface"
     }`}
-    onclick={() => (editorOpen ? closeEditor() : openEditorForNew())}
+    onclick={() => (editorOpen ? void closeEditor() : openEditorForNew())}
   >
     {editorOpen ? "Close" : hasAwards ? "Edit awards" : "Awards"}
   </button>
 </div>
 
 {#if editorOpen}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <form
     novalidate
     aria-label={`Book awards for ${bookTitle}`}
     data-book-award-form={`${scope}-${itemId}`}
     class="mt-2 grid w-full gap-2.5 rounded-xl border border-surface-300-700/50 bg-surface-100-900/60 p-3 text-xs"
+    onkeydown={handleFormKeydown}
     onsubmit={(event) => void handleSubmit(event)}
   >
     {#if hasAwards}
@@ -290,7 +347,9 @@
           data-book-award-new={`${scope}-${itemId}`}
           aria-disabled={pending}
           class="btn btn-xs btn-reflow min-h-9 border border-surface-400-600/40 preset-tonal-surface"
-          onclick={resetDraft}
+          onclick={() => {
+            if (!pending) resetDraft();
+          }}
         >
           New award
         </button>
@@ -300,7 +359,7 @@
         data-book-award-cancel={`${scope}-${itemId}`}
         aria-disabled={pending}
         class="btn btn-xs btn-reflow min-h-9 border border-surface-400-600/40 preset-tonal-surface"
-        onclick={closeEditor}
+        onclick={() => void closeEditor()}
       >
         Cancel
       </button>
