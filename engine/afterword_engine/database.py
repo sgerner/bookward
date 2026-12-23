@@ -182,6 +182,7 @@ PREDICTED_RATINGS_MIGRATION_VERSION = 70
 FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION = 71
 REVIEW_DIMENSIONS_MIGRATION_VERSION = 72
 RESCORE_PREDICTIONS_MIGRATION_VERSION = 73
+BOOK_RELATIONSHIPS_MIGRATION_VERSION = 74
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -2812,6 +2813,77 @@ MIGRATIONS = [
         # Predictions now use genres and descriptions. A size this far off marks the
         # older ones as due while ranking keeps using them until they are replaced.
         "UPDATE predicted_ratings SET history_size=-1000;",
+    ),
+    (
+        BOOK_RELATIONSHIPS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS book_relationships (
+            id INTEGER PRIMARY KEY,
+            source_candidate_id INTEGER REFERENCES candidates(id) ON DELETE CASCADE,
+            source_read_id INTEGER REFERENCES reads(id) ON DELETE CASCADE,
+            target_candidate_id INTEGER REFERENCES candidates(id) ON DELETE CASCADE,
+            target_read_id INTEGER REFERENCES reads(id) ON DELETE CASCADE,
+            relationship_type TEXT NOT NULL CHECK(
+                relationship_type IN (
+                    'contains',
+                    'companion',
+                    'prequel',
+                    'retelling',
+                    'adaptation',
+                    'references'
+                )
+            ),
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CHECK(
+                (source_candidate_id IS NOT NULL AND source_read_id IS NULL)
+                OR (source_candidate_id IS NULL AND source_read_id IS NOT NULL)
+            ),
+            CHECK(
+                (target_candidate_id IS NOT NULL AND target_read_id IS NULL)
+                OR (target_candidate_id IS NULL AND target_read_id IS NOT NULL)
+            ),
+            CHECK(
+                NOT (
+                    source_candidate_id IS NOT NULL
+                    AND target_candidate_id IS NOT NULL
+                    AND source_candidate_id = target_candidate_id
+                )
+            ),
+            CHECK(
+                NOT (
+                    source_read_id IS NOT NULL
+                    AND target_read_id IS NOT NULL
+                    AND source_read_id = target_read_id
+                )
+            )
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_relationships_unique_cand_cand
+            ON book_relationships(source_candidate_id, target_candidate_id, relationship_type)
+            WHERE source_candidate_id IS NOT NULL AND target_candidate_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_relationships_unique_cand_read
+            ON book_relationships(source_candidate_id, target_read_id, relationship_type)
+            WHERE source_candidate_id IS NOT NULL AND target_read_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_relationships_unique_read_cand
+            ON book_relationships(source_read_id, target_candidate_id, relationship_type)
+            WHERE source_read_id IS NOT NULL AND target_candidate_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_relationships_unique_read_read
+            ON book_relationships(source_read_id, target_read_id, relationship_type)
+            WHERE source_read_id IS NOT NULL AND target_read_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_book_relationships_source_candidate
+            ON book_relationships(source_candidate_id)
+            WHERE source_candidate_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_book_relationships_source_read
+            ON book_relationships(source_read_id)
+            WHERE source_read_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_book_relationships_target_candidate
+            ON book_relationships(target_candidate_id)
+            WHERE target_candidate_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_book_relationships_target_read
+            ON book_relationships(target_read_id)
+            WHERE target_read_id IS NOT NULL;
+        """,
     ),
 ]
 

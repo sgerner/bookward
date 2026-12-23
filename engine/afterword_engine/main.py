@@ -56,6 +56,14 @@ from .book_link_transfers import (
     BookLoanTransferConflictError,
     transfer_book_links_in_connection,
 )
+from .book_relationships import (
+    BookRelationshipNotFoundError,
+    create_book_relationship_in_connection,
+    delete_book_relationship_in_connection,
+    list_book_relationships_in_connection,
+    validate_relationship_note,
+    validate_relationship_type,
+)
 from .custom_lists import (
     CustomListNotFoundError,
     CustomListNoteMergeConflictError,
@@ -4952,6 +4960,31 @@ class CustomListCreateIn(BaseModel):
     def check_description(cls, value: Any) -> str:
         try:
             return validate_list_description(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+class BookRelationshipCreateIn(BaseModel):
+    source_candidate_id: int | None = None
+    source_read_id: int | None = None
+    target_candidate_id: int | None = None
+    target_read_id: int | None = None
+    relationship_type: str
+    note: str = ""
+
+    @field_validator("relationship_type", mode="before")
+    @classmethod
+    def check_relationship_type(cls, value: Any) -> str:
+        try:
+            return validate_relationship_type(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def check_note(cls, value: Any) -> str:
+        try:
+            return validate_relationship_note(value)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -17350,6 +17383,59 @@ def delete_custom_list_endpoint(list_id: int):
             return delete_custom_list_in_connection(con, list_id)
     except CustomListNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/api/relationships")
+def list_book_relationships_endpoint(
+    candidate_id: int | None = None,
+    read_id: int | None = None,
+):
+    """Return typed book relationships for the active profile or a specific book."""
+    try:
+        with connect() as con:
+            return {
+                "relationships": list_book_relationships_in_connection(
+                    con,
+                    candidate_id=candidate_id,
+                    read_id=read_id,
+                )
+            }
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/relationships", status_code=201)
+def create_book_relationship_endpoint(payload: BookRelationshipCreateIn):
+    """Create a typed directed relationship between two distinct books."""
+    try:
+        with transaction() as con:
+            return create_book_relationship_in_connection(
+                con,
+                source_candidate_id=payload.source_candidate_id,
+                source_read_id=payload.source_read_id,
+                target_candidate_id=payload.target_candidate_id,
+                target_read_id=payload.target_read_id,
+                relationship_type=payload.relationship_type,
+                note=payload.note,
+            )
+    except BookRelationshipNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.delete("/api/relationships/{relationship_id}")
+def delete_book_relationship_endpoint(relationship_id: int):
+    """Delete a typed book relationship edge without affecting either book."""
+    if relationship_id <= 0:
+        raise HTTPException(404, "Book relationship not found.")
+    try:
+        with transaction() as con:
+            return delete_book_relationship_in_connection(con, relationship_id)
+    except BookRelationshipNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.post("/api/lists/{list_id}/items", status_code=201)

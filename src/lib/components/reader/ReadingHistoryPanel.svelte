@@ -328,8 +328,15 @@
     isStartedSeriesItemMuted,
     type MutedSeries,
   } from "#lib/muted-series.js";
+  import BookRelationshipsControl from "./BookRelationshipsControl.svelte";
   import CustomListPicker from "./CustomListPicker.svelte";
   import CustomListsPanel from "./CustomListsPanel.svelte";
+  import {
+    normalizeBookRelationships,
+    type BookRelationshipBookRef,
+    type BookRelationshipRecord,
+    type LinkableBookOption,
+  } from "#lib/book-relationships.js";
   import {
     normalizeCustomLists,
     type CustomListSummary,
@@ -391,6 +398,10 @@
     onScoreJobQueued,
     customLists = undefined,
     onRefreshCustomLists = undefined,
+    bookRelationships = undefined,
+    onRefreshBookRelationships = undefined,
+    linkableBooks = undefined,
+    onNavigateToLinkedBook = undefined,
     dnfDecisions = [],
     decisionsHasMore = false,
     shortlistBooks = [],
@@ -468,6 +479,10 @@
     ) => void;
     customLists?: readonly CustomListSummary[];
     onRefreshCustomLists?: () => Promise<void> | void;
+    bookRelationships?: readonly BookRelationshipRecord[];
+    onRefreshBookRelationships?: () => Promise<void> | void;
+    linkableBooks?: readonly LinkableBookOption[];
+    onNavigateToLinkedBook?: (book: BookRelationshipBookRef) => void;
     dnfDecisions?: readonly WrapUpDnfDecisionItem[];
     decisionsHasMore?: boolean;
     shortlistBooks?: readonly SpendingSourceItem[];
@@ -603,6 +618,83 @@
       void refreshHistoryCustomLists();
     }
   });
+
+  let localBookRelationships = $state<BookRelationshipRecord[]>([]);
+  let localBookRelationshipsLoaded = $state(false);
+
+  let effectiveBookRelationships = $derived<readonly BookRelationshipRecord[]>(
+    bookRelationships !== undefined
+      ? bookRelationships
+      : localBookRelationships,
+  );
+
+  async function refreshHistoryBookRelationships() {
+    if (onRefreshBookRelationships) {
+      await onRefreshBookRelationships();
+      return;
+    }
+    try {
+      const response = await fetch("/api/relationships", {
+        headers: { ...profileHeaders },
+      });
+      if (response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as {
+          relationships?: unknown;
+        };
+        localBookRelationships = normalizeBookRelationships(
+          payload.relationships,
+        );
+        localBookRelationshipsLoaded = true;
+      }
+    } catch {
+      // Non-fatal: inline errors are shown on relationship actions.
+    }
+  }
+
+  $effect(() => {
+    if (
+      bookRelationships === undefined &&
+      isOpen &&
+      !localBookRelationshipsLoaded
+    ) {
+      void refreshHistoryBookRelationships();
+    }
+  });
+
+  const effectiveLinkableBooks = $derived.by((): LinkableBookOption[] => {
+    if (linkableBooks !== undefined) {
+      return [...linkableBooks];
+    }
+    const items: LinkableBookOption[] = [];
+    for (const read of readingHistory) {
+      items.push({
+        kind: "read",
+        id: read.id,
+        title: read.title,
+        author: read.author,
+        status: "read",
+      });
+    }
+    return items;
+  });
+
+  function handleNavigateToLinkedBook(book: BookRelationshipBookRef) {
+    if (onNavigateToLinkedBook) {
+      onNavigateToLinkedBook(book);
+      return;
+    }
+    if (book.book_type === "read" && book.read_id) {
+      ensureReadHistoryItemVisible(book.read_id);
+      void tick().then(() => {
+        if (typeof document === "undefined") return;
+        const targetEl = document.querySelector<HTMLElement>(
+          `[data-book-relationships-toggle="read-${book.read_id}"]`,
+        );
+        targetEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+        targetEl?.focus({ preventScroll: true });
+      });
+    }
+  }
 
   const initialCache = untrack(() =>
     getOrCreateReadingHistoryCacheEntry(cacheKey),
@@ -7021,6 +7113,14 @@
                 historyListsPanelOpen = true;
                 void refreshHistoryCustomLists();
               }}
+            />
+            <BookRelationshipsControl
+              target={{ kind: "read", id: item.id, title: item.title, author: item.author }}
+              relationships={effectiveBookRelationships}
+              availableBooks={effectiveLinkableBooks}
+              {profileHeaders}
+              onRelationshipsChanged={refreshHistoryBookRelationships}
+              onNavigateToBook={handleNavigateToLinkedBook}
             />
             <div class="flex flex-wrap items-center gap-2">
               <button

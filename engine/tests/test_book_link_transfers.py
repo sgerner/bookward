@@ -617,6 +617,7 @@ def test_transfer_book_links_in_connection_validates_arguments_and_returns_count
             "custom_list_items": 0,
             "reading_challenge_prompts": 0,
             "book_loans": 0,
+            "book_relationships": 0,
         }
 
         # Verify CustomListNoteMergeConflictError & BookLoanTransferConflictError types
@@ -1177,3 +1178,92 @@ def test_import_csv_skips_list_note_conflict_transfer_without_aborting_batch(
             (ok_loan_id,),
         ).fetchone()
         assert ok_loan["read_id"] == ok_read_id
+
+
+def test_transfer_book_links_preserves_and_deduplicates_book_relationships(
+    database: str,
+) -> None:
+    cand_id = _insert_candidate(title="The Golden Compass", author="Philip Pullman", status="saved")
+    read_id = _insert_read(title="The Golden Compass", author="Philip Pullman", rating=5.0)
+    omnibus_read_id = _insert_read(title="His Dark Materials Omnibus", author="Philip Pullman", rating=5.0)
+    companion_cand_id = _insert_candidate(title="Lyra's Oxford", author="Philip Pullman", status="saved")
+
+    with transaction() as con:
+        # Incoming link to candidate: omnibus_read -> cand (contains)
+        con.execute(
+            "INSERT INTO book_relationships "
+            "(source_read_id, target_candidate_id, relationship_type, note) "
+            "VALUES (?, ?, 'contains', 'Vol 1')",
+            (omnibus_read_id, cand_id),
+        )
+        # Outgoing link from candidate: cand -> companion_cand (companion)
+        con.execute(
+            "INSERT INTO book_relationships "
+            "(source_candidate_id, target_candidate_id, relationship_type, note) "
+            "VALUES (?, ?, 'companion', 'Short story collection')",
+            (cand_id, companion_cand_id),
+        )
+        # Edge that becomes a self-link when cand transfers to read_id
+        con.execute(
+            "INSERT INTO book_relationships "
+            "(source_candidate_id, target_read_id, relationship_type, note) "
+            "VALUES (?, ?, 'references', 'Self link after transfer')",
+            (cand_id, read_id),
+        )
+        # Colliding edge already on read_id: omnibus_read -> read_id (contains)
+        con.execute(
+            "INSERT INTO book_relationships "
+            "(source_read_id, target_read_id, relationship_type, note) "
+            "VALUES (?, ?, 'contains', '')",
+            (omnibus_read_id, read_id),
+        )
+
+        summary = transfer_book_links_in_connection(
+            con,
+            source_kind="candidate",
+            source_id=cand_id,
+            target_kind="read",
+            target_id=read_id,
+        )
+        assert summary["book_relationships"] == 1
+
+    with connect() as con:
+        rows = con.execute(
+            "SELECT source_candidate_id, source_read_id, target_candidate_id, "
+            "target_read_id, relationship_type, note "
+            "FROM book_relationships ORDER BY id ASC"
+        ).fetchall()
+        assert len(rows) == 2
+        by_type = {str(r["relationship_type"]): dict(r) for r in rows}
+        # Surviving contains edge kept omnibus_read -> read_id and preserved note from transferred duplicate
+        assert by_type["contains"]["source_read_id"] == omnibus_read_id
+        assert by_type["contains"]["target_read_id"] == read_id
+        assert by_type["contains"]["note"] == "Vol 1"
+        # Outgoing companion edge moved from cand_id to read_id
+        assert by_type["companion"]["source_candidate_id"] is None
+        assert by_type["companion"]["source_read_id"] == read_id
+        assert by_type["companion"]["target_candidate_id"] == companion_cand_id
+
+    # Now transfer back from read_id -> cand_id (return to shortlist)
+    with transaction() as con:
+        back_summary = transfer_book_links_in_connection(
+            con,
+            source_kind="read",
+            source_id=read_id,
+            target_kind="candidate",
+            target_id=cand_id,
+        )
+        assert back_summary["book_relationships"] == 2
+
+    with connect() as con:
+        rows_after = con.execute(
+            "SELECT source_candidate_id, source_read_id, target_candidate_id, "
+            "target_read_id, relationship_type "
+            "FROM book_relationships ORDER BY id ASC"
+        ).fetchall()
+        assert len(rows_after) == 2
+        by_type_after = {str(r["relationship_type"]): dict(r) for r in rows_after}
+        assert by_type_after["contains"]["source_read_id"] == omnibus_read_id
+        assert by_type_after["contains"]["target_candidate_id"] == cand_id
+        assert by_type_after["companion"]["source_candidate_id"] == cand_id
+        assert by_type_after["companion"]["target_candidate_id"] == companion_cand_id

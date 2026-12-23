@@ -491,6 +491,99 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
 
         challenges_payload = build_challenges_export_payload(con)
 
+        book_relationships_payload: list[dict[str, Any]] = []
+        has_book_relationships = (
+            con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='book_relationships'"
+            ).fetchone()
+            is not None
+        )
+        if has_book_relationships:
+            rel_rows = con.execute(
+                "SELECT br.source_candidate_id, br.source_read_id, "
+                "br.target_candidate_id, br.target_read_id, "
+                "br.relationship_type, br.note, br.created_at, br.updated_at, "
+                "sc.title AS source_candidate_title, sc.author AS source_candidate_author, "
+                "sc.status AS source_candidate_status, sc.isbn13 AS source_candidate_isbn13, "
+                "sc.isbn10 AS source_candidate_isbn10, "
+                "sr.title AS source_read_title, sr.author AS source_read_author, "
+                "sr.isbn AS source_read_isbn, "
+                "tc.title AS target_candidate_title, tc.author AS target_candidate_author, "
+                "tc.status AS target_candidate_status, tc.isbn13 AS target_candidate_isbn13, "
+                "tc.isbn10 AS target_candidate_isbn10, "
+                "tr.title AS target_read_title, tr.author AS target_read_author, "
+                "tr.isbn AS target_read_isbn "
+                "FROM book_relationships br "
+                "LEFT JOIN candidates sc ON sc.id = br.source_candidate_id "
+                "LEFT JOIN reads sr ON sr.id = br.source_read_id "
+                "LEFT JOIN candidates tc ON tc.id = br.target_candidate_id "
+                "LEFT JOIN reads tr ON tr.id = br.target_read_id "
+                "ORDER BY br.created_at ASC, br.id ASC"
+            ).fetchall()
+            for ritem in rel_rows:
+                source_is_read = ritem["source_read_id"] is not None
+                target_is_read = ritem["target_read_id"] is not None
+                book_relationships_payload.append(
+                    {
+                        "source": {
+                            "book_type": "read" if source_is_read else "candidate",
+                            "title": str(
+                                ritem["source_read_title"]
+                                if source_is_read
+                                else ritem["source_candidate_title"] or ""
+                            ),
+                            "author": str(
+                                ritem["source_read_author"]
+                                if source_is_read
+                                else ritem["source_candidate_author"] or ""
+                            ),
+                            "status": (
+                                "read"
+                                if source_is_read
+                                else str(ritem["source_candidate_status"] or "")
+                            ),
+                            "isbn": (
+                                _clean_optional_str(ritem["source_read_isbn"])
+                                if source_is_read
+                                else _preferred_isbn(
+                                    ritem["source_candidate_isbn13"],
+                                    ritem["source_candidate_isbn10"],
+                                )
+                            ),
+                        },
+                        "target": {
+                            "book_type": "read" if target_is_read else "candidate",
+                            "title": str(
+                                ritem["target_read_title"]
+                                if target_is_read
+                                else ritem["target_candidate_title"] or ""
+                            ),
+                            "author": str(
+                                ritem["target_read_author"]
+                                if target_is_read
+                                else ritem["target_candidate_author"] or ""
+                            ),
+                            "status": (
+                                "read"
+                                if target_is_read
+                                else str(ritem["target_candidate_status"] or "")
+                            ),
+                            "isbn": (
+                                _clean_optional_str(ritem["target_read_isbn"])
+                                if target_is_read
+                                else _preferred_isbn(
+                                    ritem["target_candidate_isbn13"],
+                                    ritem["target_candidate_isbn10"],
+                                )
+                            ),
+                        },
+                        "relationship_type": str(ritem["relationship_type"] or ""),
+                        "note": str(ritem["note"] or ""),
+                        "created_at": str(ritem["created_at"] or ""),
+                        "updated_at": str(ritem["updated_at"] or ""),
+                    }
+                )
+
     return {
         "schema_version": LIBRARY_EXPORT_SCHEMA_VERSION,
         "exported_at": exported_at,
@@ -499,6 +592,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         "decisions": decisions_payload,
         "challenges": challenges_payload,
         "lists": lists_payload,
+        "book_relationships": book_relationships_payload,
     }
 
 

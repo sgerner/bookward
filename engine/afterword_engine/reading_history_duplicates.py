@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .book_format import normalize_book_format
+from .book_relationships import reparent_book_relationships_in_connection
 from .custom_lists import (
     MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
     _compact_list_positions_in_connection,
@@ -1100,6 +1101,9 @@ def merge_reading_history_entries(
         "custom_lists_moved": 0,
         "custom_lists_merged": 0,
         "loans_moved": 0,
+        "relationships_moved": 0,
+        "relationships_deduplicated": 0,
+        "relationships_self_links_removed": 0,
         "challenge_prompts_moved": 0,
         "recommendation_outcomes_moved": 0,
         "association_evidence_moved": 0,
@@ -1218,6 +1222,18 @@ def merge_reading_history_entries(
             [keeper_id, *clean_absorbed],
         )
         summary["loans_moved"] = max(0, cur.rowcount)
+
+    # 2d2. Re-parent book_relationships, dropping self-links and deduplicating collisions.
+    rel_merge = reparent_book_relationships_in_connection(
+        con,
+        source_kind="read",
+        source_ids=clean_absorbed,
+        target_kind="read",
+        target_id=keeper_id,
+    )
+    summary["relationships_moved"] = rel_merge["moved"]
+    summary["relationships_deduplicated"] = rel_merge["deduplicated"]
+    summary["relationships_self_links_removed"] = rel_merge["self_links_removed"]
 
     # 2e. Re-point reading_challenge_prompts.
     if _table_exists(con, "reading_challenge_prompts"):
