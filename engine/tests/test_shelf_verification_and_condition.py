@@ -383,3 +383,64 @@ def test_csv_import_and_json_csv_markdown_exports_round_trip_inventory_fields(
     assert reimported_json["reads"][0]["copy_condition"] == "fine"
     assert reimported_json["reads"][0]["inventory_status"] == "present"
     assert reimported_json["reads"][0]["last_verified_at"] == "2026-12-22"
+
+
+def test_verification_pair_keeps_the_newest_observation(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "pair.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    header = b"Title,Author,My Rating,Date Read,Exclusive Shelf,Inventory Status,Last Verified At\n"
+    row = b"Emma,Jane Austen,5,2025/01/01,read,"
+
+    def stored():
+        with connect() as con:
+            return tuple(
+                con.execute(
+                    "SELECT inventory_status,last_verified_at FROM reads WHERE title='Emma'"
+                ).fetchone()
+            )
+
+    with TestClient(app):
+        import_csv(header + row + b"missing,2026-12-22\n")
+        for stale in (b"present,2025-03-01\n", b"present,\n", b",2026-12-30\n"):
+            import_csv(header + row + stale)
+            assert stored() == ("missing", "2026-12-22")
+        import_csv(header + row + b"present,2026-12-23\n")
+        assert stored() == ("present", "2026-12-23")
+
+
+def test_duplicate_merge_takes_newest_verification(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "newest.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        def merge(*checks):
+            with connect() as con:
+                con.execute("DELETE FROM reads")
+                ids = [
+                    con.execute(
+                        "INSERT INTO reads(title,author,rating,source,inventory_status,last_verified_at) "
+                        "VALUES(?,'Frank Herbert',4,'manual',?,?)",
+                        (f"Dune (Book {index})", *check),
+                    ).lastrowid
+                    for index, check in enumerate(checks)
+                ]
+                con.commit()
+            response = client.post(
+                "/api/reading-history/merge",
+                json={"keeper_id": ids[0], "absorbed_ids": ids[1:]},
+                headers=headers,
+            )
+            with connect() as con:
+                kept = con.execute(
+                    "SELECT inventory_status,last_verified_at FROM reads WHERE id=?",
+                    (ids[0],),
+                ).fetchone()
+            return response.status_code, tuple(kept)
+
+        assert merge(("present", "2026-12-01"), ("missing", "2026-12-20")) == (
+            200,
+            ("missing", "2026-12-20"),
+        )
+        assert merge(("present", "2026-12-20"), ("missing", "2026-12-20"))[0] == 409

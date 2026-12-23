@@ -9,7 +9,6 @@ import {
   parseCopyConditionPayload,
   parseInventoryStatusPayload,
   parseLastVerifiedAtPayload,
-  todayUtcIsoDate,
 } from "./shelf-acquisition.js";
 
 describe("shelf verification and copy condition helpers", () => {
@@ -63,9 +62,6 @@ describe("shelf verification and copy condition helpers", () => {
 
     expect(normalizeLastVerifiedAt("2026-12-22")).toBe("2026-12-22");
     expect(normalizeLastVerifiedAt("2026-12")).toBeNull();
-    expect(todayUtcIsoDate(new Date("2026-12-22T23:59:59.000Z"))).toBe(
-      "2026-12-22",
-    );
   });
 
   it("matches inventory status and copy condition filters and computes shelf audit summaries", () => {

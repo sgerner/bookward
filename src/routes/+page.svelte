@@ -4610,6 +4610,15 @@
           [book.id]: normalizePace(payload.pace),
         };
       }
+      if (patch.inventory_status !== undefined) {
+        announceActionSuccess(
+          patch.inventory_status === "present"
+            ? `Verified ${book.title} present on shelf.`
+            : patch.inventory_status === "missing"
+              ? `Marked ${book.title} missing from shelf.`
+              : `Cleared shelf verification for ${book.title}.`,
+        );
+      }
       return true;
     } catch (error) {
       if (isStale()) return false;

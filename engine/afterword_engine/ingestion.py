@@ -51,6 +51,7 @@ from .book_link_transfers import transfer_book_links_in_connection
 from .book_loans import BookLoanTransferConflictError
 from .custom_lists import CustomListNoteMergeConflictError
 from .shelf_acquisition import (
+    merge_verification,
     normalize_acquired_at,
     normalize_acquisition_source,
     normalize_copy_condition,
@@ -3082,8 +3083,6 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
         ("purchase_price", normalize_purchase_price),
         ("recommended_by", normalize_recommended_by),
         ("copy_condition", normalize_copy_condition),
-        ("inventory_status", normalize_inventory_status),
-        ("last_verified_at", normalize_last_verified_at),
     ):
         incoming_val = normalizer(incoming.get(field_name))
         existing_val = normalizer(existing.get(field_name))
@@ -3099,6 +3098,18 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
             existing[field_name] = incoming_val
         else:
             existing[field_name] = existing_val
+    existing["inventory_status"], existing["last_verified_at"] = merge_verification(
+        (
+            normalize_inventory_status(existing.get("inventory_status")),
+            normalize_last_verified_at(existing.get("last_verified_at")),
+        ),
+        (
+            normalize_inventory_status(incoming.get("inventory_status")),
+            normalize_last_verified_at(incoming.get("last_verified_at")),
+        ),
+        prefer_incoming_undated=incoming_day is not None
+        and (existing_day is None or incoming_day >= existing_day),
+    )
     existing_narrator = normalize_contributor_credit(existing.get("narrator"))
     incoming_narrator = normalize_contributor_credit(incoming.get("narrator"))
     existing["narrator"] = existing_narrator or incoming_narrator
@@ -6247,13 +6258,15 @@ class ExistingReadReconciler:
                 normalize_copy_condition(matched.get("copy_condition")),
                 incoming_copy_condition,
             )
-            target_inventory_status = _resolve_optional_meta(
-                normalize_inventory_status(matched.get("inventory_status")),
-                incoming_inventory_status,
-            )
-            target_last_verified_at = _resolve_optional_meta(
-                normalize_last_verified_at(matched.get("last_verified_at")),
-                incoming_last_verified_at,
+            target_inventory_status, target_last_verified_at = merge_verification(
+                (
+                    normalize_inventory_status(matched.get("inventory_status")),
+                    normalize_last_verified_at(matched.get("last_verified_at")),
+                ),
+                (incoming_inventory_status, incoming_last_verified_at),
+                prefer_incoming_undated=not (
+                    older_than_prior_batch or older_dated_variant
+                ),
             )
             target_moods = merge_moods(matched.get("moods"), incoming_moods)
             target_moods_json = serialize_moods_for_storage(target_moods)

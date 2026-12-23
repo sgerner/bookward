@@ -300,6 +300,25 @@ def normalize_last_verified_at(value: Any) -> str | None:
     return None
 
 
+def merge_verification(
+    existing: tuple[str | None, str | None],
+    incoming: tuple[str | None, str | None],
+    *,
+    prefer_incoming_undated: bool,
+) -> tuple[str | None, str | None]:
+    """Merge (inventory_status, last_verified_at) as a pair; the newer date wins."""
+    if incoming == (None, None):
+        return existing
+    if existing == (None, None):
+        return incoming
+    status, verified_at = incoming
+    if status is None:
+        return existing
+    if existing[1] is None:
+        return incoming if verified_at or prefer_incoming_undated else existing
+    return incoming if verified_at and verified_at >= existing[1] else existing
+
+
 def validate_shelf_location_input(value: Any) -> str | None:
     """Strictly validate API input for shelf_location (blank or null clears)."""
     if value is None:

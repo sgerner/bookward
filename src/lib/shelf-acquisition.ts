@@ -318,10 +318,6 @@ export function parseLastVerifiedAtPayload(value: unknown): ParseResult {
   return { ok: false, message: LAST_VERIFIED_AT_VALIDATION_MESSAGE };
 }
 
-export function todayUtcIsoDate(now: Date = new Date()): string {
-  return now.toISOString().slice(0, 10);
-}
-
 export function collectDistinctMetadataValues(
   values: Iterable<string | null | undefined>,
 ): string[] {

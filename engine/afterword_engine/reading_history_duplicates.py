@@ -824,8 +824,6 @@ def merge_reading_history_entries(
         "purchase_price",
         "recommended_by",
         "copy_condition",
-        "inventory_status",
-        "last_verified_at",
     ):
         if field not in keeper_row:
             continue
@@ -838,6 +836,23 @@ def merge_reading_history_entries(
             )
         if values:
             metadata[field] = values.pop()
+    # Verification is one observation: keep the newest (status, date) pair.
+    if "inventory_status" in keeper_row:
+        checks = [row for row in all_rows if row["inventory_status"]] or all_rows
+        newest = max(row["last_verified_at"] or "" for row in checks)
+        statuses = {
+            row["inventory_status"]
+            for row in checks
+            if (row["last_verified_at"] or "") == newest and row["inventory_status"]
+        }
+        if len(statuses) > 1:
+            raise DuplicateMergeError(
+                "These books have different inventory status values. "
+                "Edit them to agree before merging.",
+                status_code=409,
+            )
+        metadata["inventory_status"] = statuses.pop() if statuses else None
+        metadata["last_verified_at"] = newest or None
     for field in ("narrator", "translator"):
         metadata[field] = (
             normalize_contributor_credit(overrides[field])

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { tick } from "svelte";
+  import { formatLocalIsoDate } from "#lib/reading-history-dates.js";
   import type { BookLoan } from "#lib/book-loans.js";
   import {
     COPY_CONDITION_LABELS,
@@ -12,7 +14,6 @@
     parseCopyConditionPayload,
     parsePurchasePricePayload,
     parseShelfLocationPayload,
-    todayUtcIsoDate,
     type CopyCondition,
     type InventoryStatus,
     type ShelfAcquisitionMetadata,
@@ -93,19 +94,46 @@
     editorOpen = false;
   }
 
+  // A filtered list can drop this card (or this button) once it is saved. If
+  // that loses focus, move it to this card, its neighbour, or the filter.
+  async function saveKeepingFocus(input: ShelfAcquisitionMetadata) {
+    const buttons = () => [
+      ...document.querySelectorAll<HTMLElement>(
+        `[data-verify-present^="${scope}-"]`,
+      ),
+    ];
+    const key = `${scope}-${itemId}`;
+    const filter =
+      scope === "shortlist"
+        ? "[data-shortlist-inventory-filter]"
+        : "[data-reading-history-inventory-filter]";
+    const index = buttons().findIndex((el) => el.dataset.verifyPresent === key);
+    await onSave(input);
+    await tick();
+    if (document.activeElement && document.activeElement !== document.body) {
+      return;
+    }
+    const remaining = buttons();
+    const target =
+      remaining.find((el) => el.dataset.verifyPresent === key) ??
+      remaining[Math.min(index, remaining.length - 1)] ??
+      document.querySelector<HTMLElement>(filter);
+    target?.focus();
+  }
+
   async function handleQuickVerify(nextStatus: InventoryStatus) {
     if (pending) return;
     localError = "";
-    await onSave({
+    await saveKeepingFocus({
       inventory_status: nextStatus,
-      last_verified_at: todayUtcIsoDate(),
+      last_verified_at: formatLocalIsoDate(),
     });
   }
 
   async function handleClearVerification() {
     if (pending) return;
     localError = "";
-    await onSave({
+    await saveKeepingFocus({
       inventory_status: null,
       last_verified_at: null,
     });
@@ -256,7 +284,7 @@
     aria-disabled={pending}
     aria-busy={pending}
     aria-pressed={inventoryStatus === "present"}
-    aria-label={`Verify ${bookTitle} present on shelf`}
+    aria-label={`Verify present: ${bookTitle}`}
     class={`btn btn-xs btn-reflow min-h-9 border ${
       inventoryStatus === "present"
         ? "border-success-500/60 preset-tonal-success"
@@ -272,7 +300,7 @@
     aria-disabled={pending}
     aria-busy={pending}
     aria-pressed={inventoryStatus === "missing"}
-    aria-label={`Mark ${bookTitle} missing from shelf`}
+    aria-label={`Mark missing: ${bookTitle}`}
     class={`btn btn-xs btn-reflow min-h-9 border ${
       inventoryStatus === "missing"
         ? "border-warning-500/60 preset-tonal-warning"
@@ -288,7 +316,7 @@
       data-clear-verification={`${scope}-${itemId}`}
       aria-disabled={pending}
       aria-busy={pending}
-      aria-label={`Clear shelf verification for ${bookTitle}`}
+      aria-label={`Clear verification: ${bookTitle}`}
       class="btn btn-xs btn-reflow min-h-9 border border-surface-400-600/40 preset-tonal-surface"
       onclick={() => void handleClearVerification()}
     >
