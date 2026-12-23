@@ -5689,7 +5689,7 @@
                         aria-hidden="true"
                       >
                         <div
-                          class={`h-full rounded-full transition-[width] ${region.count > 0 ? "bg-primary-500/80" : "bg-surface-500/40"}`}
+                          class={`h-full rounded-full transition-[width] motion-reduce:transition-none ${region.count > 0 ? "bg-primary-500/80" : "bg-surface-500/40"}`}
                           style={`width: ${region.percentage.toFixed(1)}%`}
                         ></div>
                       </div>

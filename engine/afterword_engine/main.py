@@ -12227,6 +12227,10 @@ def delete_reading_history_entry(
         deleted_read_translator = normalize_contributor_credit(
             deleted_read.get("translator")
         )
+        deleted_read_original_language = normalize_original_language(
+            deleted_read.get("original_language")
+        )
+        deleted_read_country = normalize_country(deleted_read.get("country"))
         deleted_read_content_warnings = _normalize_content_warnings_note(
             deleted_read.get("content_warnings")
         )
@@ -12264,6 +12268,8 @@ def delete_reading_history_entry(
             deleted_read_recommended_by,
             deleted_read_moods_json,
             deleted_read_pace,
+            deleted_read_original_language,
+            deleted_read_country,
         )
 
         target_meta_rows = [
@@ -12495,6 +12501,8 @@ def delete_reading_history_entry(
                         "book_format": cand.get("book_format"),
                         "narrator": cand.get("narrator"),
                         "translator": cand.get("translator"),
+                        "original_language": cand.get("original_language"),
+                        "country": cand.get("country"),
                         "content_warnings": cand.get("content_warnings"),
                         "shelf_location": cand.get("shelf_location"),
                         "acquisition_source": cand.get("acquisition_source"),
@@ -12824,6 +12832,16 @@ def delete_reading_history_entry(
             merged_shortlist_translator = (
                 existing_shortlist_translator or deleted_read_translator
             )
+            existing_shortlist_original_language = normalize_original_language(
+                existing_meta.get("original_language")
+            )
+            merged_shortlist_original_language = (
+                existing_shortlist_original_language or deleted_read_original_language
+            )
+            existing_shortlist_country = normalize_country(existing_meta.get("country"))
+            merged_shortlist_country = (
+                existing_shortlist_country or deleted_read_country
+            )
             existing_shortlist_content_warnings = _normalize_content_warnings_note(
                 existing_meta.get("content_warnings")
             )
@@ -12892,12 +12910,16 @@ def delete_reading_history_entry(
                 or merged_shortlist_recommended_by != existing_shortlist_recommended_by
                 or merged_shortlist_moods != existing_shortlist_moods
                 or merged_shortlist_pace != existing_shortlist_pace
+                or merged_shortlist_original_language
+                != existing_shortlist_original_language
+                or merged_shortlist_country != existing_shortlist_country
             ):
                 con.execute(
                     "UPDATE candidates SET tags=?, owned=?, book_format=?, narrator=?, "
                     "translator=?, content_warnings=?, shelf_location=?, "
                     "acquisition_source=?, acquired_at=?, purchase_price=?, "
                     "audio_minutes=?, recommended_by=?, moods=?, pace=?, "
+                    "original_language=?, country=?, "
                     "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (
                         json.dumps(merged_shortlist_tags, ensure_ascii=False),
@@ -12914,6 +12936,8 @@ def delete_reading_history_entry(
                         merged_shortlist_recommended_by,
                         serialize_moods_for_storage(merged_shortlist_moods),
                         merged_shortlist_pace,
+                        merged_shortlist_original_language,
+                        merged_shortlist_country,
                         scid,
                     ),
                 )
@@ -12938,7 +12962,7 @@ def delete_reading_history_entry(
                         "book_format=?, narrator=?, translator=?, content_warnings=?, "
                         "shelf_location=?, acquisition_source=?, acquired_at=?, "
                         "purchase_price=?, audio_minutes=?, recommended_by=?, "
-                        "moods=?, pace=?, score_batch_id=NULL, "
+                        "moods=?, pace=?, original_language=?, country=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         (*deleted_read_metadata_params, cid),
                     )
@@ -12998,7 +13022,7 @@ def delete_reading_history_entry(
                         "book_format=?, narrator=?, translator=?, content_warnings=?, "
                         "shelf_location=?, acquisition_source=?, acquired_at=?, "
                         "purchase_price=?, audio_minutes=?, recommended_by=?, "
-                        "moods=?, pace=?, score_batch_id=NULL, "
+                        "moods=?, pace=?, original_language=?, country=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         (*deleted_read_metadata_params, cid),
                     )
@@ -13065,7 +13089,7 @@ def delete_reading_history_entry(
                         "book_format=?, narrator=?, translator=?, content_warnings=?, "
                         "shelf_location=?, acquisition_source=?, acquired_at=?, "
                         "purchase_price=?, audio_minutes=?, recommended_by=?, "
-                        "moods=?, pace=?, score_batch_id=NULL, "
+                        "moods=?, pace=?, original_language=?, country=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         (*deleted_read_metadata_params, cid),
                     )
@@ -13076,7 +13100,7 @@ def delete_reading_history_entry(
                         "book_format=?, narrator=?, translator=?, content_warnings=?, "
                         "shelf_location=?, acquisition_source=?, acquired_at=?, "
                         "purchase_price=?, audio_minutes=?, recommended_by=?, "
-                        "moods=?, pace=?, score=0, explanation='[]', "
+                        "moods=?, pace=?, original_language=?, country=?, score=0, explanation='[]', "
                         "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         (*deleted_read_metadata_params, cid),
                     )
@@ -13156,6 +13180,7 @@ def delete_reading_history_entry(
                             "narrator=?, translator=?, content_warnings=?, shelf_location=?, "
                             "acquisition_source=?, acquired_at=?, purchase_price=?, "
                             "audio_minutes=?, recommended_by=?, moods=?, pace=?, "
+                            "original_language=?, country=?, "
                             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                             (*deleted_read_metadata_params, cid),
                         )

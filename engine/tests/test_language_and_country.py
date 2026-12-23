@@ -30,6 +30,7 @@ from afterword_engine.world_coverage import (
     is_translated_book,
     normalize_country,
     normalize_original_language,
+    parse_csv_original_language,
 )
 from auth_helpers import authenticated_headers
 
@@ -454,3 +455,59 @@ def test_csv_import_and_library_exports_round_trip_original_language_and_country
             md_content = zf.read(read_files[0]).decode("utf-8")
             assert 'original_language: "Japanese"' in md_content
             assert 'country: "Japan"' in md_content
+
+
+def test_merge_keeps_language_and_country_from_absorbed_read(isolated_db):
+    with connect() as con:
+        keeper = con.execute(
+            "INSERT INTO reads (title, author, source, country) "
+            "VALUES ('Dune', 'F. Herbert', 'manual', 'France')"
+        ).lastrowid
+        absorbed = con.execute(
+            "INSERT INTO reads (title, author, source, original_language, country) "
+            "VALUES ('Dune: A Novel', 'F. Herbert', 'manual', 'Japanese', 'Japan')"
+        ).lastrowid
+
+    response = TestClient(app).post(
+        "/api/reading-history/merge",
+        json={"keeper_id": keeper, "absorbed_ids": [absorbed]},
+        headers=authenticated_headers(),
+    )
+
+    assert response.status_code == 200
+    merged = response.json()["merged"]
+    assert (merged["original_language"], merged["country"]) == ("Japanese", "France")
+
+
+@pytest.mark.parametrize(
+    ("target", "status"),
+    [("shortlist", "saved"), ("shortlist", "hidden"), ("discover", "hidden")],
+)
+def test_delete_read_carries_language_and_country_to_candidate(
+    isolated_db, target, status
+):
+    with connect() as con:
+        candidate_id = _insert_candidate(
+            con, title="Kokoro", author="Soseki", status=status
+        )
+        read_id = con.execute(
+            "INSERT INTO reads (title, author, source, original_language, country) "
+            "VALUES ('Kokoro', 'Soseki', 'manual', 'Japanese', 'Japan')"
+        ).lastrowid
+
+    response = TestClient(app).delete(
+        f"/api/reading-history/{read_id}?target_status={target}",
+        headers=authenticated_headers(),
+    )
+
+    assert response.status_code == 200
+    with connect() as con:
+        row = con.execute(
+            "SELECT original_language, country FROM candidates WHERE id = ?",
+            (candidate_id,),
+        ).fetchone()
+    assert (row["original_language"], row["country"]) == ("Japanese", "Japan")
+
+
+def test_csv_edition_language_column_is_not_the_original_language():
+    assert parse_csv_original_language({"Language": "fre"}) is None

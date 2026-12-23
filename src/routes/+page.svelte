@@ -1017,12 +1017,26 @@
         : [],
     ),
   );
-  let discoverTranslatedOnly = $state(false);
-  let discoverOriginalLanguage = $state("");
-  let discoverCountry = $state("");
-  let savedTranslatedOnly = $state(false);
-  let savedOriginalLanguage = $state("");
-  let savedCountry = $state("");
+  const initialWorldFilters = (view: "discover" | "saved") =>
+    untrack(() =>
+      initialUrlState.view === view && !initialUrlState.digestMode
+        ? initialUrlState
+        : null,
+    );
+  let discoverTranslatedOnly = $state(
+    Boolean(initialWorldFilters("discover")?.translatedOnly),
+  );
+  let discoverOriginalLanguage = $state(
+    initialWorldFilters("discover")?.originalLanguage ?? "",
+  );
+  let discoverCountry = $state(initialWorldFilters("discover")?.country ?? "");
+  let savedTranslatedOnly = $state(
+    Boolean(initialWorldFilters("saved")?.translatedOnly),
+  );
+  let savedOriginalLanguage = $state(
+    initialWorldFilters("saved")?.originalLanguage ?? "",
+  );
+  let savedCountry = $state(initialWorldFilters("saved")?.country ?? "");
   let savedPace = $state<BookPaceFilter>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -1439,9 +1453,13 @@
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? normalizeDiscoverSort(initialUrlState.discoverSort)
       : "score";
-  let previousDiscoverFilterTranslatedOnly = false;
-  let previousDiscoverFilterOriginalLanguage = "";
-  let previousDiscoverFilterCountry = "";
+  let previousDiscoverFilterTranslatedOnly = untrack(
+    () => discoverTranslatedOnly,
+  );
+  let previousDiscoverFilterOriginalLanguage = untrack(() =>
+    discoverOriginalLanguage.trim(),
+  );
+  let previousDiscoverFilterCountry = untrack(() => discoverCountry.trim());
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   const initialDecisionApiStatus =
@@ -2225,6 +2243,11 @@
       onLoanOnly: targetView === "saved" ? nextOnLoanOnly : false,
       moods: targetView === "saved" ? nextMoods : [],
       pace: targetView === "saved" ? nextPace : "",
+      translatedOnly:
+        targetView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
+      originalLanguage:
+        targetView === "saved" ? savedOriginalLanguage : discoverOriginalLanguage,
+      country: targetView === "saved" ? savedCountry : discoverCountry,
       clearDigestPeriod: !digestMode,
     });
     if (nextUrl.href !== currentLocation.href) {
@@ -5554,7 +5577,10 @@
         savedOnLoanOnly ||
         savedMoods.length > 0 ||
         savedPace !== "" ||
-        savedLength !== "";
+        savedLength !== "" ||
+        savedTranslatedOnly ||
+        savedOriginalLanguage !== "" ||
+        savedCountry !== "";
       savedSearch = "";
       savedGenre = "";
       savedLength = "";
@@ -5611,6 +5637,10 @@
     const hadGenre = Boolean(discoverGenre.trim());
     discoverSearch = "";
     discoverGenre = "";
+    const hadWorld =
+      discoverTranslatedOnly ||
+      discoverOriginalLanguage !== "" ||
+      discoverCountry !== "";
     discoverTranslatedOnly = false;
     discoverOriginalLanguage = "";
     discoverCountry = "";
@@ -5658,7 +5688,8 @@
       hadSeriesMode ||
       hadAuthorFamiliarity ||
       hadReleaseStatus ||
-      hadLength
+      hadLength ||
+      hadWorld
     ) {
       syncViewFilterUrl("discover", {
         searchQuery: "",
@@ -6017,6 +6048,11 @@
       onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
       moods: activeView === "saved" ? savedMoods : [],
       pace: activeView === "saved" ? savedPace : "",
+      translatedOnly:
+        activeView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
+      originalLanguage:
+        activeView === "saved" ? savedOriginalLanguage : discoverOriginalLanguage,
+      country: activeView === "saved" ? savedCountry : discoverCountry,
       preserveDigestPeriod,
     });
     if (
@@ -6436,6 +6472,12 @@
         moods: activeView === "saved" ? savedMoods : [],
         savedPace,
         pace: activeView === "saved" ? savedPace : "",
+        discoverTranslatedOnly,
+        savedTranslatedOnly,
+        discoverOriginalLanguage,
+        savedOriginalLanguage,
+        discoverCountry,
+        savedCountry,
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -6503,6 +6545,22 @@
       } else if (patch.pace !== undefined) {
         savedPace = normalizePaceFilter(patch.pace);
       }
+      if (patch.discoverTranslatedOnly !== undefined) {
+        discoverTranslatedOnly = patch.discoverTranslatedOnly;
+      }
+      if (patch.savedTranslatedOnly !== undefined) {
+        savedTranslatedOnly = patch.savedTranslatedOnly;
+      }
+      if (patch.discoverOriginalLanguage !== undefined) {
+        discoverOriginalLanguage = patch.discoverOriginalLanguage;
+      }
+      if (patch.savedOriginalLanguage !== undefined) {
+        savedOriginalLanguage = patch.savedOriginalLanguage;
+      }
+      if (patch.discoverCountry !== undefined) {
+        discoverCountry = patch.discoverCountry;
+      }
+      if (patch.savedCountry !== undefined) savedCountry = patch.savedCountry;
       if (patch.discoverSort !== undefined) {
         discoverSort = normalizeDiscoverSort(patch.discoverSort);
       }
@@ -13051,6 +13109,8 @@
           selectedAuthorFamiliarity !== "all" ||
           selectedReleaseStatus !== "all" ||
           selectedTranslatedOnly ||
+          selectedOriginalLanguage !== "" ||
+          selectedCountry !== "" ||
           selectedSort !== "score"))
         ? 0
         : yearChanged
@@ -14590,6 +14650,7 @@
                     } else {
                       discoverTranslatedOnly = !discoverTranslatedOnly;
                     }
+                    syncViewFilterUrl(view);
                   }}
                 >
                   Translated
@@ -14608,6 +14669,7 @@
                     } else {
                       discoverOriginalLanguage = nextVal;
                     }
+                    syncViewFilterUrl(view);
                   }}
                   class={`input min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
                     (view === "saved" ? savedOriginalLanguage : discoverOriginalLanguage).trim()
@@ -14629,6 +14691,7 @@
                     } else {
                       discoverCountry = nextVal;
                     }
+                    syncViewFilterUrl(view);
                   }}
                   class={`input min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
                     (view === "saved" ? savedCountry : discoverCountry).trim()

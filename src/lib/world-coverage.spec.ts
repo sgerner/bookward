@@ -1,3 +1,4 @@
+import { buildViewUrl, readUrlViewState } from "./page-state.js";
 import { describe, expect, it } from "vitest";
 import {
   WORLD_REGIONS,
@@ -134,5 +135,35 @@ describe("world-coverage helpers", () => {
       distinctCountries: 1,
     });
     expect(summary.hasAnyCoverage).toBe(true);
+  });
+});
+
+describe("world filters in the view URL", () => {
+  const base = new URL("http://localhost/");
+
+  it("round-trips discover and shortlist filters", () => {
+    for (const view of ["discover", "saved"] as const) {
+      const url = buildViewUrl(base, {
+        view,
+        translatedOnly: true,
+        originalLanguage: "Japanese ",
+        country: "Japan",
+      });
+      expect(readUrlViewState(url)).toMatchObject({
+        translatedOnly: true,
+        originalLanguage: "Japanese",
+        country: "Japan",
+      });
+    }
+  });
+
+  it("drops them once cleared or in other views", () => {
+    const filtered = buildViewUrl(base, { view: "discover", country: "Japan" });
+    expect(buildViewUrl(filtered, { view: "discover" }).search).toBe("");
+    expect(
+      buildViewUrl(filtered, { view: "sources", country: "Japan" }).searchParams.has(
+        "country",
+      ),
+    ).toBe(false);
   });
 });

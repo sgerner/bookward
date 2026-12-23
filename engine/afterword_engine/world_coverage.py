@@ -30,7 +30,6 @@ CSV_ORIGINAL_LANGUAGE_HEADERS: tuple[str, ...] = (
     "original_language",
     "orig language",
     "orig_language",
-    "language",
 )
 CSV_COUNTRY_HEADERS: tuple[str, ...] = (
     "country",
