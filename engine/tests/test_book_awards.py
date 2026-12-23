@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from auth_helpers import authenticated_headers
 
 from afterword_engine.book_awards import (
+    create_book_award,
     format_award_display,
     format_awards_for_csv,
     normalize_award_year,
@@ -28,6 +29,7 @@ from afterword_engine.database import (
     initialize,
     mutate_saved_filter_presets,
     private_settings,
+    reset_profile_history,
     row,
     rows,
     transaction,
@@ -189,7 +191,7 @@ def test_book_award_validation_and_librarything_parsing():
         format_award_display(parsed[0])
         == "Hugo Award (2024, Winner, Best Novel)"
     )
-    assert "Hugo Award (2024, Winner, Best Novel)" in format_awards_for_csv(parsed)
+    assert parse_librarything_awards(format_awards_for_csv(parsed)) == parsed
 
 
 def test_book_awards_crud_endpoints_and_v1_mirror(database):
@@ -455,7 +457,8 @@ def test_library_export_includes_awards_with_csv_neutralization(database):
     reader = csv.DictReader(io.StringIO(csv_text))
     exported_rows = list(reader)
     assert len(exported_rows) == 1
-    assert exported_rows[0]["Awards"].startswith("'=CMD|Award")
+    # A JSON array starts with "[", so a spreadsheet never evaluates it.
+    assert json.loads(exported_rows[0]["Awards"])[0]["award_name"] == "=CMD|Award"
 
     json_payload = json.loads(export_library_json())
     assert json_payload["reads"][0]["awards"] == [
@@ -509,3 +512,64 @@ def test_librarything_tsv_import_persists_structured_awards(database):
             "category": "Best Novel",
         },
     ]
+
+
+def _award_rows() -> list[tuple]:
+    with connect() as con:
+        return [
+            (item["read_id"], item["award_name"], item["award_year"], item["category"])
+            for item in con.execute("SELECT * FROM book_awards ORDER BY award_name")
+        ]
+
+
+def _add_award(**fields) -> None:
+    with transaction() as con:
+        create_book_award(con, honor_level="winner", **fields)
+
+
+def test_merging_duplicate_reads_keeps_awards(database):
+    client = TestClient(app, headers=authenticated_headers())
+    keeper = _seed_read("Beloved", "Toni Morrison")
+    absorbed = _seed_read("Beloved: A Novel", "Toni Morrison")
+    _add_award(read_id=keeper, award_name="Shared")
+    _add_award(read_id=absorbed, award_name="Shared")
+    _add_award(read_id=absorbed, award_name="Unique")
+
+    response = client.post(
+        "/api/reading-history/merge",
+        json={"keeper_id": keeper, "absorbed_ids": [absorbed]},
+    )
+    assert response.status_code == 200, response.text
+    assert _award_rows() == [(keeper, "Shared", None, ""), (keeper, "Unique", None, "")]
+
+
+def test_deleting_reads_and_resetting_history_leaves_no_orphan_awards(database):
+    client = TestClient(app, headers=authenticated_headers())
+    deleted = _seed_read("Gilead", "Marilynne Robinson")
+    _add_award(read_id=deleted, award_name="Pulitzer")
+    assert client.delete(f"/api/reading-history/{deleted}").status_code == 200
+    assert _award_rows() == []
+
+    _add_award(read_id=_seed_read(), award_name="Hugo")
+    _, candidate_id = _seed_source_and_candidate(status="saved")
+    _add_award(candidate_id=candidate_id, award_name="Booker")
+    reset_profile_history()
+    assert [item[1] for item in _award_rows()] == ["Booker"]
+
+
+def test_csv_awards_round_trip_exactly(database):
+    read_id = _seed_read("Beloved", "Toni Morrison")
+    awards = [
+        ("1984 Honor Roll", None, ""),
+        ("Booker Prize", None, "Best (Debut) Novel"),
+        ("Hugo Award", 2024, "Fiction; Poetry | \"Other\""),
+    ]
+    for name, year, category in awards:
+        _add_award(read_id=read_id, award_name=name, award_year=year, category=category)
+    exported = export_library_csv()
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+
+    import_csv(exported.encode() if isinstance(exported, str) else exported)
+
+    assert [item[1:] for item in _award_rows()] == awards

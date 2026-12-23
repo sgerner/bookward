@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from collections.abc import Collection, Iterable, Mapping
@@ -193,11 +194,41 @@ def format_award_display(award: Mapping[str, Any]) -> str:
 
 
 def format_awards_for_csv(awards: Iterable[Mapping[str, Any]] | None) -> str:
-    """Format a sequence of book awards as a semicolon-separated string for CSV export."""
-    if not awards:
-        return ""
-    parts = [formatted for item in awards if (formatted := format_award_display(item))]
-    return "; ".join(parts)
+    """Encode awards as a JSON array so CSV export/import round-trips exactly."""
+    items = [
+        {
+            field: award.get(field)
+            for field in ("award_name", "award_year", "honor_level", "category")
+        }
+        for award in awards or ()
+    ]
+    return json.dumps(items, ensure_ascii=False) if items else ""
+
+
+def _parse_json_awards(text: str) -> list[dict[str, Any]] | None:
+    """Parse Bookward's own JSON Awards cell; None when the text is not one."""
+    if not text.startswith("["):
+        return None
+    try:
+        entries = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        return None
+    parsed: list[dict[str, Any]] = []
+    for entry in entries:
+        try:
+            parsed.append(
+                {
+                    "award_name": normalize_award_name(entry.get("award_name")),
+                    "award_year": normalize_award_year(entry.get("award_year")),
+                    "honor_level": normalize_honor_level(entry.get("honor_level")),
+                    "category": normalize_award_category(entry.get("category")),
+                }
+            )
+        except ValueError:
+            continue
+    return parsed
 
 
 def parse_librarything_awards(raw: Any) -> list[dict[str, Any]]:
@@ -214,6 +245,9 @@ def parse_librarything_awards(raw: Any) -> list[dict[str, Any]]:
     text = raw.strip()
     if not text:
         return []
+    from_json = _parse_json_awards(text)
+    if from_json is not None:
+        return from_json
 
     raw_entries = [part.strip() for part in re.split(r"[;\r\n|]+", text) if part.strip()]
     parsed: list[dict[str, Any]] = []

@@ -2836,6 +2836,13 @@ MIGRATIONS = [
             ON book_awards(read_id);
         CREATE INDEX IF NOT EXISTS idx_book_awards_name_honor
             ON book_awards(award_name COLLATE NOCASE, honor_level);
+        -- Deleting the parent sets its foreign key to NULL; drop unowned rows.
+        CREATE TRIGGER IF NOT EXISTS trg_book_awards_drop_orphans
+        AFTER UPDATE OF candidate_id, read_id ON book_awards
+        WHEN NEW.candidate_id IS NULL AND NEW.read_id IS NULL
+        BEGIN
+            DELETE FROM book_awards WHERE id = NEW.id;
+        END;
         """,
     ),
 ]

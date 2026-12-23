@@ -1076,6 +1076,8 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedReleaseStatus?: ReleaseStatus,
     selectedSearchMode?: SearchMode,
     selectedSort?: DiscoverSort,
+    selectedAward?: string,
+    selectedHonorLevel?: HonorLevelFilter,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;

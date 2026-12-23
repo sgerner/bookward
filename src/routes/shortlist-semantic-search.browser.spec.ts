@@ -458,4 +458,28 @@ describe("Shortlist semantic search forwards ownership/format filters, paginates
       "card removed immediately after optimistic format change",
     );
   }, 30_000);
+
+  it("sends the award filter with semantic shortlist requests", async () => {
+    recommendationsRequests.length = 0;
+    failNextInitial = false;
+    holdNextRequest = false;
+
+    await session.evaluate(`window.__mountReader()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('input[data-award-filter="saved"]'))`,
+      "shortlist award filter input",
+    );
+    await session.evaluate(`(() => {
+      const award = document.querySelector('input[data-award-filter="saved"]');
+      award.value = "Zebra";
+      award.dispatchEvent(new Event("input", { bubbles: true }));
+      document.querySelector('[data-semantic-search-toggle]').click();
+      const input = document.querySelector('input[aria-label="Search shortlist"]');
+      input.value = "cozy wintry mood";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await expect
+      .poll(() => new URLSearchParams(recommendationsRequests.at(-1) ?? "").get("award"))
+      .toBe("Zebra");
+  }, 30_000);
 });

@@ -1227,6 +1227,7 @@
     initialDiscoverSeriesKey !== "" ||
     initialDiscoverAuthorFamiliarityKey !== "" ||
     initialDiscoverReleaseStatusKey !== "" ||
+    Boolean(initialUrlState.award || initialUrlState.honorLevel) ||
     initialDiscoverSortKey !== "";
   type DiscoverSliceFilterFields = {
     q?: string | null;
@@ -1243,6 +1244,8 @@
     series_mode?: SeriesMode | null;
     author_familiarity?: AuthorFamiliarity | null;
     release_status?: ReleaseStatus | null;
+    award?: string | null;
+    honor_level?: HonorLevelFilter | null;
     sort?: DiscoverSort | null;
   };
   function buildDiscoverSliceFilterKey(slice: DiscoverSliceFilterFields): string {
@@ -1267,6 +1270,8 @@
       authorFamiliarityKey:
         authorFamiliarity !== "all" ? authorFamiliarity : "",
       releaseStatusKey: releaseStatus !== "all" ? releaseStatus : "",
+      awardKey: slice.award ?? "",
+      honorLevelKey: slice.honor_level ?? "",
       sortKey: sort !== "score" ? sort : "",
     });
   }
@@ -1285,6 +1290,8 @@
         seriesKey: initialDiscoverSeriesKey,
         authorFamiliarityKey: initialDiscoverAuthorFamiliarityKey,
         releaseStatusKey: initialDiscoverReleaseStatusKey,
+        awardKey: initialUrlState.award ?? "",
+        honorLevelKey: initialUrlState.honorLevel ?? "",
         sortKey: initialDiscoverSortKey,
       })
     : "";
@@ -1305,6 +1312,8 @@
       seriesKey: initialDiscoverSeriesKey,
       authorFamiliarityKey: initialDiscoverAuthorFamiliarityKey,
       releaseStatusKey: initialDiscoverReleaseStatusKey,
+      awardKey: initialUrlState.award ?? "",
+      honorLevelKey: initialUrlState.honorLevel ?? "",
       sortKey: initialDiscoverSortKey,
     });
     return buildDiscoverSliceFilterKey(slice) === expectedKey ? slice : null;
@@ -6233,6 +6242,9 @@
         activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
       releaseStatus:
         activeView === "saved" ? savedReleaseStatus : discoverReleaseStatus,
+      award: activeView === "saved" ? savedAward : discoverAward,
+      honorLevel:
+        activeView === "saved" ? savedHonorLevel : discoverHonorLevel,
       seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
       authorFamiliarity:
         activeView === "saved"
@@ -6640,6 +6652,10 @@
         savedReleaseStatus,
         releaseStatus:
           activeView === "saved" ? savedReleaseStatus : discoverReleaseStatus,
+        discoverAward,
+        savedAward,
+        discoverHonorLevel,
+        savedHonorLevel,
         discoverSeriesMode,
         savedSeriesMode,
         seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
@@ -6772,6 +6788,16 @@
       }
       if (patch.savedReleaseStatus !== undefined) {
         savedReleaseStatus = readReleaseStatus(patch.savedReleaseStatus);
+      }
+      if (patch.discoverAward !== undefined) {
+        discoverAward = patch.discoverAward;
+      }
+      if (patch.savedAward !== undefined) savedAward = patch.savedAward;
+      if (patch.discoverHonorLevel !== undefined) {
+        discoverHonorLevel = patch.discoverHonorLevel;
+      }
+      if (patch.savedHonorLevel !== undefined) {
+        savedHonorLevel = patch.savedHonorLevel;
       }
       if (patch.discoverSeriesMode !== undefined) {
         discoverSeriesMode = readSeriesMode(patch.discoverSeriesMode);
@@ -7114,6 +7140,9 @@
         activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
       releaseStatus:
         activeView === "saved" ? savedReleaseStatus : discoverReleaseStatus,
+      award: activeView === "saved" ? savedAward : discoverAward,
+      honorLevel:
+        activeView === "saved" ? savedHonorLevel : discoverHonorLevel,
       seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
       authorFamiliarity:
         activeView === "saved"
@@ -10757,6 +10786,8 @@
     selectedReleaseStatus: ReleaseStatus = "all",
     selectedSearchMode: SearchMode = "literal",
     selectedSort: DiscoverSort = "score",
+    selectedAward = "",
+    selectedHonorLevel: HonorLevelFilter = "",
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -10775,6 +10806,8 @@
       selectedReleaseStatus,
       selectedSearchMode,
       selectedSort,
+      selectedAward,
+      selectedHonorLevel,
     );
   }
 
@@ -11113,6 +11146,8 @@
     releaseStatus: ReleaseStatus;
     ownedOnly: boolean;
     bookFormat: BookFormatFilter;
+    award: string;
+    honorLevel: HonorLevelFilter;
   };
 
   function buildSavedSemanticSnapshot(key = activeSavedSemanticKey): SavedSemanticSnapshot {
@@ -11129,6 +11164,8 @@
       releaseStatus: savedReleaseStatus,
       ownedOnly: savedOwnedOnly,
       bookFormat: savedBookFormat,
+      award: savedAward.trim(),
+      honorLevel: savedHonorLevel,
     };
   }
 
@@ -11165,6 +11202,8 @@
         : {}),
       ...(snapshot.ownedOnly ? { ownedOnly: true } : {}),
       ...(snapshot.bookFormat ? { bookFormat: snapshot.bookFormat } : {}),
+      ...(snapshot.award ? { award: snapshot.award } : {}),
+      ...(snapshot.honorLevel ? { honorLevel: snapshot.honorLevel } : {}),
     };
   }
 
@@ -11940,6 +11979,9 @@
           activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
         releaseStatus:
           activeView === "saved" ? savedReleaseStatus : discoverReleaseStatus,
+        award: activeView === "saved" ? savedAward : discoverAward,
+        honorLevel:
+          activeView === "saved" ? savedHonorLevel : discoverHonorLevel,
         seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
         authorFamiliarity:
           activeView === "saved"
@@ -13121,6 +13163,8 @@
     const selectedAuthorFamiliarity = discoverAuthorFamiliarity;
     const selectedReleaseStatus = discoverReleaseStatus;
     const selectedSort = discoverSort;
+    const selectedAward = discoverAward;
+    const selectedHonorLevel = discoverHonorLevel;
     const selectedSourceId = effectiveDiscoverSourceId;
     const selectedSimilarToRead = similarToRead;
     const selectedSimilarToCandidate = similarToCandidate;
@@ -13272,6 +13316,8 @@
         selectedReleaseStatus,
         selectedSearchMode,
         selectedSort,
+        selectedAward,
+        selectedHonorLevel,
       );
       return;
     }
@@ -13294,6 +13340,8 @@
         selectedReleaseStatus,
         selectedSearchMode,
         selectedSort,
+        selectedAward,
+        selectedHonorLevel,
       );
     }, delay);
     return () => {
@@ -13483,6 +13531,8 @@
           publishedBefore: discoverPublishedBefore,
           length: discoverLength,
           releaseStatus: discoverReleaseStatus,
+          award: discoverAward,
+          honorLevel: discoverHonorLevel,
           discoverSort,
           seriesMode: discoverSeriesMode,
           authorFamiliarity: discoverAuthorFamiliarity,

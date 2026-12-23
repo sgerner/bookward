@@ -1342,6 +1342,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
   publishedAfter?: number | null;
   publishedBefore?: number | null;
   releaseStatus?: ReleaseStatus;
+  award?: string;
+  honorLevel?: HonorLevelFilter;
   seriesMode?: SeriesMode;
   authorFamiliarity?: AuthorFamiliarity;
   length?: BookLengthBucket;
@@ -1369,6 +1371,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
     publishedAfter: params.publishedAfter,
     publishedBefore: params.publishedBefore,
     releaseStatus: params.releaseStatus,
+    award: params.award,
+    honorLevel: params.honorLevel,
     seriesMode: params.seriesMode,
     authorFamiliarity: params.authorFamiliarity,
     length: params.length,
@@ -1591,6 +1595,23 @@ export function createUrlNavigationController(
           });
         }
       }
+      const nextAward = nextUrlState.award ?? "";
+      const nextHonorLevel = nextUrlState.honorLevel ?? "";
+      if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
+        if ((previous.discoverAward ?? "") !== nextAward) {
+          options.setState({ discoverAward: nextAward });
+        }
+        if ((previous.discoverHonorLevel ?? "") !== nextHonorLevel) {
+          options.setState({ discoverHonorLevel: nextHonorLevel });
+        }
+      } else if (nextUrlState.view === "saved") {
+        if ((previous.savedAward ?? "") !== nextAward) {
+          options.setState({ savedAward: nextAward });
+        }
+        if ((previous.savedHonorLevel ?? "") !== nextHonorLevel) {
+          options.setState({ savedHonorLevel: nextHonorLevel });
+        }
+      }
       const nextSeriesMode = readSeriesMode(nextUrlState.seriesMode);
       if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
         const previousSeriesMode = readSeriesMode(
@@ -1767,6 +1788,10 @@ export function createUrlNavigationController(
               current.discoverReleaseStatus ?? current.releaseStatus,
             )
           : "all";
+      const preservedAward =
+        !viewChanged && !exitingDigest ? (current.discoverAward ?? "") : "";
+      const preservedHonorLevel =
+        !viewChanged && !exitingDigest ? (current.discoverHonorLevel ?? "") : "";
       const preservedDiscoverSort: DiscoverSort =
         !viewChanged && !exitingDigest
           ? normalizeDiscoverSort(current.discoverSort)
@@ -1824,6 +1849,8 @@ export function createUrlNavigationController(
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
           releaseStatus: preservedReleaseStatus,
+          award: preservedAward,
+          honorLevel: preservedHonorLevel,
           seriesMode: preservedSeriesMode,
           authorFamiliarity: preservedAuthorFamiliarity,
           length: preservedLength,
@@ -1890,6 +1917,10 @@ export function createUrlNavigationController(
               current.discoverReleaseStatus ?? current.releaseStatus,
             )
           : "all";
+      const preservedAward =
+        !viewChanged && !exitingDigest ? (current.discoverAward ?? "") : "";
+      const preservedHonorLevel =
+        !viewChanged && !exitingDigest ? (current.discoverHonorLevel ?? "") : "";
       const preservedDiscoverSort: DiscoverSort =
         !viewChanged && !exitingDigest
           ? normalizeDiscoverSort(current.discoverSort)
@@ -1947,6 +1978,8 @@ export function createUrlNavigationController(
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
           releaseStatus: preservedReleaseStatus,
+          award: preservedAward,
+          honorLevel: preservedHonorLevel,
           seriesMode: preservedSeriesMode,
           authorFamiliarity: preservedAuthorFamiliarity,
           length: preservedLength,
@@ -2087,6 +2120,18 @@ export function createUrlNavigationController(
               : view === "saved"
                 ? readReleaseStatus(current.savedReleaseStatus)
                 : "all",
+          award:
+            view === "discover" && !keepDigestMode
+              ? (current.discoverAward ?? "")
+              : view === "saved"
+                ? (current.savedAward ?? "")
+                : "",
+          honorLevel:
+            view === "discover" && !keepDigestMode
+              ? (current.discoverHonorLevel ?? "")
+              : view === "saved"
+                ? (current.savedHonorLevel ?? "")
+                : "",
           seriesMode:
             view === "discover" && !keepDigestMode
               ? readSeriesMode(current.discoverSeriesMode)
@@ -2167,6 +2212,10 @@ export function createUrlNavigationController(
           : {}),
         ...(current.releaseStatus !== undefined
           ? { releaseStatus: "all" }
+          : {}),
+        ...(current.discoverAward !== undefined ? { discoverAward: "" } : {}),
+        ...(current.discoverHonorLevel !== undefined
+          ? { discoverHonorLevel: "" }
           : {}),
         ...(current.discoverSort !== undefined
           ? { discoverSort: "score" }
