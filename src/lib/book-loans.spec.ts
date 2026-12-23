@@ -294,6 +294,13 @@ describe("book-loans helpers", () => {
       "Hold · Central Library · Waiting · #4",
     );
     expect(formatLoanDueText(waitingHold, today)).toBe("Est. wait 14d");
+
+    // A deadline left over from "ready" no longer alerts.
+    for (const hold_status of ["waiting", "suspended"] as const) {
+      const stale = { ...waitingHold, hold_status, pickup_expires_at: "2026-12-16" };
+      expect(getLoanUrgency(stale, today)).toBe("normal");
+      expect(formatLoanDueText(stale, today)).toBe("Est. wait 14d");
+    }
   });
 
   it("validates hold checkout payloads and round-trips on_hold_only URL state", () => {

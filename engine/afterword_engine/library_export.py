@@ -942,6 +942,15 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
             _append_yaml_scalar(frontmatter, "loan_due_at", loan_due_at)
         if loan_note:
             _append_yaml_scalar(frontmatter, "loan_note", loan_note)
+        for hold_key, export_key in (
+            ("hold_status", "hold_status"),
+            ("queue_position", "hold_queue_position"),
+            ("estimated_wait_days", "hold_estimated_wait_days"),
+            ("pickup_expires_at", "hold_pickup_expires_at"),
+        ):
+            hold_value = active_loan.get(hold_key)
+            if hold_value is not None:
+                _append_yaml_scalar(frontmatter, export_key, hold_value)
 
     frontmatter.append("---")
 

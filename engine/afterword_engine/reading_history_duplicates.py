@@ -940,8 +940,8 @@ def merge_reading_history_entries(
         ).fetchall()
         if len(active_loans) > 1:
             raise ActiveLoanConflictError(
-                "Cannot merge books because multiple entries have active unreturned loans. "
-                "Return one loan first before merging."
+                "Cannot merge books because multiple entries have active loans or holds. "
+                "Return one loan or cancel one hold first before merging."
             )
 
     abs_placeholders = ",".join("?" for _ in clean_absorbed)

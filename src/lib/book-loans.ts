@@ -483,7 +483,7 @@ export function getLoanUrgency(
 ): LoanUrgency {
   if (!loan) return "normal";
   if (loan.direction === "hold") {
-    if (loan.hold_status === "suspended") return "normal";
+    if (loan.hold_status !== "ready") return "normal";
     const pickupDiff = getHoldPickupDayDiff(loan, today);
     if (pickupDiff === null) return "normal";
     if (pickupDiff < 0) return "overdue";
@@ -537,10 +537,8 @@ export function formatLoanDueText(
   today: string = todayIsoDate(),
 ): string {
   if (loan.direction === "hold") {
-    if (loan.pickup_expires_at) {
-      if (loan.hold_status === "suspended") {
-        return `Pickup by ${loan.pickup_expires_at}`;
-      }
+    // A pickup deadline left over from an earlier "ready" state no longer applies.
+    if (loan.hold_status === "ready" && loan.pickup_expires_at) {
       const diff = getHoldPickupDayDiff(loan, today);
       if (diff === null) return `Pickup by ${loan.pickup_expires_at}`;
       if (diff < 0) {

@@ -16,6 +16,7 @@ _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 MAX_LOAN_COUNTERPARTY_LENGTH = 200
 MAX_LOAN_NOTE_LENGTH = 500
+MAX_HOLD_NUMBER = 1_000_000
 
 _BOOK_LOAN_SELECT_COLUMNS = (
     "id, candidate_id, read_id, direction, counterparty, "
@@ -92,6 +93,8 @@ def normalize_queue_position(value: Any) -> int | None:
         parsed = value
     if parsed < 1:
         raise ValueError("queue_position must be a positive whole number.")
+    if parsed > MAX_HOLD_NUMBER:
+        raise ValueError(f"queue_position must be {MAX_HOLD_NUMBER} or less.")
     return parsed
 
 
@@ -112,6 +115,8 @@ def normalize_estimated_wait_days(value: Any) -> int | None:
         parsed = value
     if parsed < 0:
         raise ValueError("estimated_wait_days must be a non-negative whole number.")
+    if parsed > MAX_HOLD_NUMBER:
+        raise ValueError(f"estimated_wait_days must be {MAX_HOLD_NUMBER} or less.")
     return parsed
 
 

@@ -141,9 +141,9 @@ def _validate_book_loan_transfer(
         else:
             subject = "the shortlisted book and the matching reading history entry"
         message = (
-            f"Cannot {action}: both {subject} have different active loans "
+            f"Cannot {action}: both {subject} have different active loans or holds "
             f"({source_active['counterparty']} and {target_active['counterparty']}). "
-            f"Return or clear one of the active loans and try again."
+            f"Return the loan or cancel the hold on one of them and try again."
         )
         raise BookLoanTransferConflictError(
             message,

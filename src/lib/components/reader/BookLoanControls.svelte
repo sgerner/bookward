@@ -157,7 +157,7 @@
   async function handleCheckoutHold() {
     if (pending || !onCheckoutHold) return;
     localError = "";
-    const ok = await onCheckoutHold();
+    const ok = await onCheckoutHold({ loaned_at: todayIsoDate() });
     if (ok) {
       editorOpen = false;
     }

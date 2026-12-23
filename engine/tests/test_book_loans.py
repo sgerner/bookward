@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+import zipfile
 import sqlite3
 from pathlib import Path
 
@@ -1158,3 +1159,38 @@ def test_library_hold_survives_promotion_and_exports(database: str) -> None:
         assert promoted["active_loan"]["pickup_expires_at"] == "2026-12-24"
 
 
+
+
+def test_hold_numbers_are_bounded_and_markdown_export_keeps_hold_fields(database: str) -> None:
+    cand_id = _insert_candidate(title="Piranesi", author="Susanna Clarke")
+    url = f"/api/recommendations/{cand_id}/loan"
+    hold = {"direction": "hold", "counterparty": "Libby"}
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        for field in ("queue_position", "estimated_wait_days"):
+            res = client.put(url, json={**hold, field: 10**20}, headers=headers)
+            assert res.status_code == 400
+        res = client.put(
+            url,
+            json={
+                **hold,
+                "hold_status": "ready",
+                "queue_position": 4,
+                "estimated_wait_days": 0,
+                "pickup_expires_at": "2030-01-01",
+            },
+            headers=headers,
+        )
+        assert res.status_code == 200
+        export = client.get("/api/export/library?format=markdown_zip", headers=headers)
+
+    with zipfile.ZipFile(io.BytesIO(export.content)) as archive:
+        text = "".join(archive.read(name).decode() for name in archive.namelist())
+    for key in (
+        "hold_status",
+        "hold_queue_position",
+        "hold_estimated_wait_days",
+        "hold_pickup_expires_at",
+    ):
+        assert f"\n{key}: " in text
