@@ -235,6 +235,7 @@ describe("SourcesView triage layout, counts, and focus recovery in Chromium", ()
           </main>
         `,
         "src/lib/components/__sources_triage_browser_entry.ts": `
+          import "../../routes/layout.css";
           import { mount } from "svelte";
           import Harness from "./__SourcesTriageHarness.svelte";
 
@@ -397,5 +398,139 @@ describe("SourcesView triage layout, counts, and focus recovery in Chromium", ()
     expect(result.activeAfterToggleSourceWithRemaining).toMatch(/^switch:/);
     expect(result.activeAfterToggleDefaultToEmpty).toBe("clear-filters");
     expect(result.activeAfterDetachedEdit).toBe("clear-filters");
+  });
+
+  it("maintains >= 4.5:1 computed contrast on active status chip count badges across dark and light modes and chip switches", async () => {
+    const result = await session.evaluate<{
+      modes: Record<
+        "dark" | "light",
+        {
+          allInitial: {
+            ratio: number;
+            bgAlpha: number;
+            hasTonalPrimary: boolean;
+            hasTranslucentOverlay: boolean;
+          };
+          switchedActive: {
+            ratio: number;
+            bgAlpha: number;
+            hasTonalPrimary: boolean;
+            hasTranslucentOverlay: boolean;
+          };
+          allRevertedHasBorder: boolean;
+          allRevertedHasTonalPrimary: boolean;
+        }
+      >;
+    }>(`
+      (async () => {
+        const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+        const canvas = document.createElement("canvas");
+        canvas.width = 1;
+        canvas.height = 1;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+        const toRgba = (cssColor) => {
+          ctx.clearRect(0, 0, 1, 1);
+          ctx.fillStyle = cssColor;
+          ctx.fillRect(0, 0, 1, 1);
+          const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+          return { r, g, b, a: a / 255 };
+        };
+
+        const relativeLuminance = ({ r, g, b }) => {
+          const toLin = (c) => {
+            const s = c / 255;
+            return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          };
+          return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+        };
+
+        const contrastRatio = (c1, c2) => {
+          const l1 = relativeLuminance(c1);
+          const l2 = relativeLuminance(c2);
+          const lighter = Math.max(l1, l2);
+          const darker = Math.min(l1, l2);
+          return (lighter + 0.05) / (darker + 0.05);
+        };
+
+        const chipButtons = () =>
+          Array.from(
+            document.querySelectorAll('[aria-label="Filter sources by status"] button'),
+          );
+        const findChip = (label) =>
+          chipButtons().find((b) => (b.querySelector("span")?.textContent ?? "").trim() === label);
+
+        const measureBadge = (chip) => {
+          const badge = chip.querySelectorAll("span")[1];
+          const style = getComputedStyle(badge);
+          const fg = toRgba(style.color);
+          const bg = toRgba(style.backgroundColor);
+          return {
+            ratio: contrastRatio(fg, bg),
+            bgAlpha: bg.a,
+            hasTonalPrimary: badge.classList.contains("preset-tonal-primary"),
+            hasTranslucentOverlay: badge.className.includes("bg-current/"),
+          };
+        };
+
+        const applyMode = (mode) => {
+          const root = document.documentElement;
+          root.dataset.theme = "cerberus";
+          root.dataset.mode = mode;
+          root.dataset.colorScheme = mode;
+          root.classList.toggle("dark", mode === "dark");
+          root.style.colorScheme = mode;
+        };
+
+        const modes = {};
+        for (const mode of ["dark", "light"]) {
+          applyMode(mode);
+          findChip("All")?.click();
+          await wait(50);
+
+          const allChip = findChip("All");
+          const allInitial = measureBadge(allChip);
+
+          const activeChip = findChip("Active");
+          activeChip?.click();
+          await wait(50);
+
+          const switchedActive = measureBadge(activeChip);
+          const allBadgeAfterSwitch = allChip.querySelectorAll("span")[1];
+          modes[mode] = {
+            allInitial,
+            switchedActive,
+            allRevertedHasBorder:
+              allBadgeAfterSwitch.classList.contains("border") &&
+              allBadgeAfterSwitch.classList.contains("border-surface-300-700/60"),
+            allRevertedHasTonalPrimary:
+              allBadgeAfterSwitch.classList.contains("preset-tonal-primary"),
+          };
+        }
+
+        // Restore default dark mode + All chip
+        applyMode("dark");
+        findChip("All")?.click();
+        await wait(30);
+
+        return { modes };
+      })()
+    `);
+
+    for (const mode of ["dark", "light"] as const) {
+      const m = result.modes[mode];
+      expect(m.allInitial.hasTonalPrimary).toBe(true);
+      expect(m.allInitial.hasTranslucentOverlay).toBe(false);
+      expect(m.allInitial.bgAlpha).toBeCloseTo(1, 2);
+      expect(m.allInitial.ratio).toBeGreaterThanOrEqual(4.5);
+
+      expect(m.switchedActive.hasTonalPrimary).toBe(true);
+      expect(m.switchedActive.hasTranslucentOverlay).toBe(false);
+      expect(m.switchedActive.bgAlpha).toBeCloseTo(1, 2);
+      expect(m.switchedActive.ratio).toBeGreaterThanOrEqual(4.5);
+
+      expect(m.allRevertedHasBorder).toBe(true);
+      expect(m.allRevertedHasTonalPrimary).toBe(false);
+    }
   });
 });
