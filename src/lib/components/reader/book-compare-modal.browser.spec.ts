@@ -814,4 +814,31 @@ describe("BookCompareModal in Chromium", () => {
     expect(result.columnCount).toBe(4);
     expect(result.hasHorizontalScrollInsideModal).toBe(true);
   });
+
+  it("shows estimated finish badges beside raw length, without speed controls", async () => {
+    await session.setViewport(1280, 800);
+    const result = await session.evaluate<{
+      column: string;
+      controls: number;
+    }>(`
+      (async () => {
+        document.getElementById('open-compare-2').click();
+        await new Promise((r) => setTimeout(r, 40));
+        const column =
+          document.querySelector('[data-compare-book-column="101"]')?.textContent ?? '';
+        const controls = document.querySelectorAll(
+          '[data-book-compare-scroll] input, [data-compare-speed-controls]',
+        ).length;
+        document.querySelector('[data-book-compare-close]')?.click();
+        await new Promise((r) => setTimeout(r, 30));
+        return { column, controls };
+      })()
+    `);
+
+    expect(result.column).toContain("272 pages");
+    expect(result.column).toContain("~6h 48m read");
+    expect(result.column).toContain("6h 58m audio");
+    expect(result.column).toContain("~6h 58m at 1.0x");
+    expect(result.controls).toBe(0);
+  });
 });

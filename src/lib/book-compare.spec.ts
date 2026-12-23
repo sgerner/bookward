@@ -214,4 +214,26 @@ describe("formatBookComparison", () => {
     expect(entry.loanDueText).toBe("Overdue 2d (2026-12-19)");
     expect(entry.loanUrgency).toBe("overdue");
   });
+
+  it("renders personalized reading and listening finish estimates alongside raw counts", () => {
+    const defaultEntry = formatBookComparison(makeBook());
+    // Raw counts preserved
+    expect(defaultEntry.pageCountLabel).toBe("272 pages");
+    expect(defaultEntry.audioDurationLabel).toBe("6h 58m audio");
+    // Default speeds: 272p @ 40 pph = 408m (6h 48m); 418m @ 1.0x = 6h 58m
+    expect(defaultEntry.estimatedReadTimeLabel).toBe("~6h 48m read");
+    expect(defaultEntry.estimatedListenTimeLabel).toBe("~6h 58m at 1.0x");
+    expect(defaultEntry.estimatedFinishMinutes).toBe(418);
+
+    const fasterEntry = formatBookComparison(makeBook(), {
+      speedPreferences: { pagesPerHour: 60, audioPlaybackSpeed: 1.5 },
+    });
+    // Raw counts still preserved
+    expect(fasterEntry.pageCountLabel).toBe("272 pages");
+    expect(fasterEntry.audioDurationLabel).toBe("6h 58m audio");
+    // 272p @ 60 pph = 272m (4h 32m); 418m @ 1.5x = 279m (4h 39m)
+    expect(fasterEntry.estimatedReadTimeLabel).toBe("~4h 32m read");
+    expect(fasterEntry.estimatedListenTimeLabel).toBe("~4h 39m at 1.5x");
+    expect(fasterEntry.estimatedFinishMinutes).toBe(279);
+  });
 });

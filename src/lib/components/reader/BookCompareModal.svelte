@@ -13,6 +13,10 @@
     formatBookComparison,
     type ComparableBook,
   } from "#lib/book-compare.js";
+  import {
+    DEFAULT_READING_SPEED_PREFERENCES,
+    type ReadingSpeedPreferences,
+  } from "#lib/reading-time.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import ModalDialog from "#lib/components/ModalDialog.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
@@ -22,6 +26,7 @@
     books = [],
     shortlistPositionsById = undefined,
     today = undefined,
+    speedPreferences = DEFAULT_READING_SPEED_PREFERENCES,
     pendingPosition = false,
     actionError = "",
     statusAnnouncement = "",
@@ -37,6 +42,7 @@
     books: readonly ComparableBook[];
     shortlistPositionsById?: ReadonlyMap<number, number>;
     today?: string;
+    speedPreferences?: ReadingSpeedPreferences;
     pendingPosition?: boolean;
     actionError?: string | null;
     statusAnnouncement?: string | null;
@@ -55,6 +61,7 @@
       formatted: formatBookComparison(book, {
         shortlistPosition: shortlistPositionsById?.get(book.id) ?? null,
         today,
+        speedPreferences,
       }),
     })),
   );
@@ -292,9 +299,25 @@
                           {formatted.pageCountLabel}
                         </span>
                       {/if}
+                      {#if formatted.estimatedReadTimeLabel}
+                        <span
+                          data-compare-est-read={formatted.id}
+                          class="badge badge-sm preset-tonal-primary tabular-nums"
+                        >
+                          {formatted.estimatedReadTimeLabel}
+                        </span>
+                      {/if}
                       {#if formatted.audioDurationLabel}
                         <span class="badge badge-sm preset-tonal-surface tabular-nums">
                           {formatted.audioDurationLabel}
+                        </span>
+                      {/if}
+                      {#if formatted.estimatedListenTimeLabel}
+                        <span
+                          data-compare-est-listen={formatted.id}
+                          class="badge badge-sm preset-tonal-primary tabular-nums"
+                        >
+                          {formatted.estimatedListenTimeLabel}
                         </span>
                       {/if}
                       {#if formatted.formatLabel}

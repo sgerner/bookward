@@ -539,4 +539,122 @@ describe("Shortlist insights panel and staleness filter pills in Chromium", () =
       "Saved-age pill filtered reconciled semantic results",
     );
   });
+
+  it("adjusts local reading/audio speeds, persists to localStorage, and filters by time budget", async () => {
+    await session.evaluate('localStorage.removeItem("bookward-reading-speed-v1:profile-shortlist-insights-1")');
+    await mountFresh();
+
+    // Expand insights panel
+    await session.evaluate(
+      'document.querySelector("[data-shortlist-insights-toggle]")?.click()',
+    );
+    await waitForCondition(
+      'Boolean(document.querySelector("[data-shortlist-speed-controls]"))',
+      "Speed controls visible inside expanded shortlist insights",
+    );
+
+    // Default audio total: 480m = 8h at 1x
+    expect(
+      await session.evaluate<string>(
+        'document.querySelector("[data-shortlist-audio-totals]")?.textContent?.trim() ?? ""',
+      ),
+    ).toContain("8h at 1x");
+
+    // Change reading speed to 60 p/hr and audio speed to 2.0x
+    await session.evaluate(`(() => {
+      const pagesInput = document.querySelector('[data-shortlist-pages-per-hour]');
+      if (pagesInput instanceof HTMLInputElement) {
+        pagesInput.value = '60';
+        pagesInput.dispatchEvent(new Event('input', { bubbles: true }));
+        pagesInput.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      const audioSelect = document.querySelector('[data-shortlist-audio-speed]');
+      if (audioSelect instanceof HTMLSelectElement) {
+        audioSelect.value = '2';
+        audioSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    })()`);
+
+    // Audio total now shows 8h at 1x · 4h at 2.0x
+    await waitForCondition(
+      '(document.querySelector("[data-shortlist-audio-totals]")?.textContent ?? "").includes("4h at 2.0x")',
+      "Playback-adjusted audio hours updated to 4h at 2.0x",
+    );
+    expect(
+      await session.evaluate<string>(
+        'document.querySelector("[data-shortlist-audio-totals]")?.textContent?.trim() ?? ""',
+      ),
+    ).toContain("8h at 1x");
+
+    // Verify localStorage persistence
+    const storedRaw = await session.evaluate<string>(
+      'localStorage.getItem("bookward-reading-speed-v1:profile-shortlist-insights-1") ?? ""',
+    );
+    expect(JSON.parse(storedRaw)).toEqual({
+      pagesPerHour: 60,
+      audioPlaybackSpeed: 2,
+    });
+
+    // Click Under 4h time-budget chip:
+    // At 60 p/hr & 2.0x: Recent Print Short (220p = 220m = 3h 40m -> under_4h),
+    // Stale Owned Audio Short (480m / 2 = 240m = 4h -> 4_to_8h)
+    await session.evaluate(
+      'document.querySelector("[data-shortlist-insight-time-budget=\\"under_4h\\"]")?.click()',
+    );
+    await waitForCondition(
+      'document.querySelectorAll("article h2").length === 1',
+      "Under 4h time-budget chip narrowed shortlist to 1 book",
+    );
+    expect(await visibleCardTitles()).toEqual(["Recent Print Short"]);
+    expect(
+      await session.evaluate<string>(
+        'document.querySelector("[data-shortlist-active-time-budget-bar]")?.textContent?.trim() ?? ""',
+      ),
+    ).toContain("Under 4h");
+
+    // Clear time-budget filter
+    await session.evaluate(
+      'document.querySelector("[data-clear-shortlist-time-budget]")?.click()',
+    );
+    await waitForCondition(
+      'document.querySelectorAll("article h2").length === 5',
+      "Cleared time-budget filter restored all 5 books",
+    );
+
+    // Clearing the field keeps the saved speed; any whole number is valid
+    const field = await session.evaluate<{ value: string; valid: boolean }>(`(() => {
+      const input = document.querySelector('[data-shortlist-pages-per-hour]');
+      input.value = '';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      const value = input.value;
+      input.value = '42';
+      const valid = input.validity.valid;
+      input.value = value;
+      return { value, valid };
+    })()`);
+    expect(field).toEqual({ value: "60", valid: true });
+
+    // Remount fresh (simulating page reload) and verify localStorage speeds persist
+    await mountFresh();
+    await session.evaluate(
+      'document.querySelector("[data-shortlist-insights-toggle]")?.click()',
+    );
+    await waitForCondition(
+      'Boolean(document.querySelector("[data-shortlist-pages-per-hour]"))',
+      "Re-expanded insights after reload",
+    );
+    expect(
+      await session.evaluate<string>(
+        'document.querySelector("[data-shortlist-pages-per-hour]")?.value ?? ""',
+      ),
+    ).toBe("60");
+    expect(
+      await session.evaluate<string>(
+        'document.querySelector("[data-shortlist-audio-speed]")?.value ?? ""',
+      ),
+    ).toBe("2");
+
+    await session.evaluate('localStorage.removeItem("bookward-reading-speed-v1:profile-shortlist-insights-1")');
+  });
 });

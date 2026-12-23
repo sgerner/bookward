@@ -13,6 +13,15 @@ import {
   type BookPace,
 } from "./mood-pace.js";
 import { matchesBookLength } from "./page-state.js";
+import {
+  SHORTLIST_TIME_BUDGET_DEFINITIONS,
+  classifyTimeBudgetBucket,
+  estimateBookFinishTime,
+  estimateListeningMinutes,
+  normalizeReadingSpeedPreferences,
+  type ReadingSpeedPreferences,
+  type ShortlistTimeBudgetKey,
+} from "./reading-time.js";
 import { parseSavedAtMs } from "./shortlist-picker.js";
 
 const DAY_MS = 86_400_000;
@@ -112,10 +121,13 @@ export type ShortlistInsightsSummary = {
   ownedPercentage: number;
   staleCount: number;
   totalAudioMinutes: number;
+  adjustedAudioMinutes: number;
   booksWithAudioDuration: number;
+  speedPreferences: ReadingSpeedPreferences;
   ageBuckets: ShortlistBucketSummary<ShortlistAgeBucketKey>[];
   formatBuckets: ShortlistBucketSummary<ShortlistFormatBucketKey>[];
   lengthBuckets: ShortlistBucketSummary<ShortlistLengthBucketKey>[];
+  timeBudgetBuckets: ShortlistBucketSummary<ShortlistTimeBudgetKey>[];
   topGenres: ShortlistTopGenreSummary[];
   paceBuckets: ShortlistBucketSummary<BookPace>[];
   topMoods: ShortlistBucketSummary<BookMood>[];
@@ -125,6 +137,7 @@ export type ComputeShortlistInsightsOptions = {
   nowMs?: number;
   maxTopGenres?: number;
   maxTopMoods?: number;
+  speedPreferences?: Partial<ReadingSpeedPreferences> | null;
 };
 
 export function classifyShortlistAgeBucket(
@@ -177,10 +190,14 @@ export function computeShortlistInsights(
   const nowMs = options.nowMs ?? Date.now();
   const maxTopGenres = options.maxTopGenres ?? DEFAULT_MAX_TOP_GENRES;
   const maxTopMoods = options.maxTopMoods ?? DEFAULT_MAX_TOP_MOODS;
+  const speedPreferences = normalizeReadingSpeedPreferences(
+    options.speedPreferences,
+  );
   const totalBooks = books.length;
 
   let ownedCount = 0;
   let totalAudioMinutes = 0;
+  let adjustedAudioMinutes = 0;
   let booksWithAudioDuration = 0;
 
   const ageCounts: Record<ShortlistAgeBucketKey, number> = {
@@ -202,6 +219,14 @@ export function computeShortlistInsights(
     short: 0,
     medium: 0,
     long: 0,
+    unknown: 0,
+  };
+
+  const timeBudgetCounts: Record<ShortlistTimeBudgetKey, number> = {
+    under_4h: 0,
+    "4_to_8h": 0,
+    "8_to_15h": 0,
+    over_15h: 0,
     unknown: 0,
   };
 
@@ -231,8 +256,19 @@ export function computeShortlistInsights(
     const audioMinutes = normalizeAudioMinutes(book.audio_minutes);
     if (audioMinutes !== null) {
       totalAudioMinutes += audioMinutes;
+      adjustedAudioMinutes +=
+        estimateListeningMinutes(
+          audioMinutes,
+          speedPreferences.audioPlaybackSpeed,
+        ) ?? 0;
       booksWithAudioDuration += 1;
     }
+
+    const timeEstimate = estimateBookFinishTime(book, speedPreferences);
+    const timeBudgetKey = classifyTimeBudgetBucket(
+      timeEstimate.effectiveMinutes,
+    );
+    timeBudgetCounts[timeBudgetKey] += 1;
 
     const normalizedPace = normalizePace(book.pace);
     if (normalizedPace) {
@@ -290,6 +326,14 @@ export function computeShortlistInsights(
       percentage: toPercentage(lengthCounts[def.key], totalBooks),
     }));
 
+  const timeBudgetBuckets: ShortlistBucketSummary<ShortlistTimeBudgetKey>[] =
+    SHORTLIST_TIME_BUDGET_DEFINITIONS.map((def) => ({
+      key: def.key,
+      label: def.label,
+      count: timeBudgetCounts[def.key],
+      percentage: toPercentage(timeBudgetCounts[def.key], totalBooks),
+    }));
+
   const topGenres: ShortlistTopGenreSummary[] = [...genreMap.entries()]
     .map(([key, entry]) => ({
       key,
@@ -336,10 +380,13 @@ export function computeShortlistInsights(
     ownedPercentage,
     staleCount,
     totalAudioMinutes,
+    adjustedAudioMinutes,
     booksWithAudioDuration,
+    speedPreferences,
     ageBuckets,
     formatBuckets,
     lengthBuckets,
+    timeBudgetBuckets,
     topGenres,
     paceBuckets,
     topMoods,
