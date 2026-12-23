@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -394,3 +395,143 @@ def test_unambiguous_matches_succeed_while_identity_ties_are_unmatched(database)
         assert quotes_map.get(tied_exact_b, []) == []
         assert quotes_map.get(tied_variant_a, []) == []
         assert quotes_map.get(tied_variant_b, []) == []
+
+
+def _build_quoted_first_line_kindle_clippings(*, exceed_csv_limit: bool) -> bytes:
+    header_line = (
+        '"Quoted Opening Title (Susanna Clarke)\r\n'
+        if exceed_csv_limit
+        else '"Quoted Opening Title" (Susanna Clarke)\r\n'
+    )
+    first_entry = (
+        f"{header_line}"
+        "- Your Highlight on page 19 | Location 210-215 | Added on Friday, January 15, 2026 8:30:12 PM\r\n"
+        "\r\n"
+        "The Beauty of the House is immeasurable.\r\n"
+        "==========\r\n"
+    )
+    if not exceed_csv_limit:
+        return first_entry.encode("utf-8")
+
+    # Pad with additional quote-free Kindle entries so csv.reader exceeds
+    # csv.field_size_limit() while scanning the unclosed leading quote.
+    filler_entry = (
+        "Piranesi (Susanna Clarke)\r\n"
+        "- Your Highlight on page 20 | Location 220-225 | Added on Friday, January 15, 2026 8:35:00 PM\r\n"
+        "\r\n"
+        + ("a" * 1000)
+        + "\r\n"
+        "==========\r\n"
+    )
+    repeat_count = (csv.field_size_limit() // len(filler_entry)) + 2
+    return (first_entry + (filler_entry * repeat_count)).encode("utf-8")
+
+
+def test_parse_quote_import_bytes_handles_csv_errors_and_quoted_kindle() -> None:
+    limit = csv.field_size_limit()
+
+    oversized_header = f"Highlight,{'h' * (limit + 10)}\n".encode("utf-8")
+    with pytest.raises(ValueError, match="Unrecognized highlights file"):
+        parse_quote_import_bytes(oversized_header)
+
+    oversized_body_field = (
+        "Highlight,Book Title,Book Author\n"
+        f'"{"x" * (limit + 10)}","Piranesi","Susanna Clarke"\n'
+    ).encode("utf-8")
+    with pytest.raises(ValueError, match="CSV is malformed"):
+        parse_quote_import_bytes(oversized_body_field)
+
+    unclosed_quote_body = (
+        "Highlight,Book Title,Book Author\n"
+        f'"{"u" * (limit + 10)}\n'
+    ).encode("utf-8")
+    with pytest.raises(ValueError, match="CSV is malformed"):
+        parse_quote_import_bytes(unclosed_quote_body)
+
+    short_quoted_kindle = parse_quote_import_bytes(
+        _build_quoted_first_line_kindle_clippings(exceed_csv_limit=False)
+    )
+    assert short_quoted_kindle.source == "kindle_clippings"
+    assert len(short_quoted_kindle.candidates) == 1
+    assert short_quoted_kindle.candidates[0].book_title == '"Quoted Opening Title"'
+    assert short_quoted_kindle.candidates[0].book_author == "Susanna Clarke"
+
+    large_quoted_kindle = parse_quote_import_bytes(
+        _build_quoted_first_line_kindle_clippings(exceed_csv_limit=True)
+    )
+    assert large_quoted_kindle.source == "kindle_clippings"
+    assert len(large_quoted_kindle.candidates) >= 2
+    assert large_quoted_kindle.candidates[0].book_title == '"Quoted Opening Title'
+    assert large_quoted_kindle.candidates[0].book_author == "Susanna Clarke"
+
+
+def test_quotes_import_endpoints_return_400_on_csv_errors(database) -> None:
+    headers = authenticated_headers()
+    piranesi_id = _insert_read("Piranesi", "Susanna Clarke")
+    quoted_title_id = _insert_read('"Quoted Opening Title', "Susanna Clarke")
+    limit = csv.field_size_limit()
+
+    malformed_cases = [
+        (
+            "oversized-header.csv",
+            f"Highlight,{'h' * (limit + 10)}\n".encode("utf-8"),
+            "Unrecognized highlights file",
+        ),
+        (
+            "oversized-field.csv",
+            (
+                "Highlight,Book Title,Book Author\n"
+                '"Valid earlier row.","Piranesi","Susanna Clarke"\n'
+                f'"{"x" * (limit + 10)}","Piranesi","Susanna Clarke"\n'
+            ).encode("utf-8"),
+            "CSV is malformed",
+        ),
+        (
+            "unclosed-quote.csv",
+            (
+                "Highlight,Book Title,Book Author\n"
+                '"Valid earlier row.","Piranesi","Susanna Clarke"\n'
+                f'"{"u" * (limit + 10)}\n'
+            ).encode("utf-8"),
+            "CSV is malformed",
+        ),
+    ]
+
+    with TestClient(app) as client:
+        for endpoint in ("/api/quotes/import/preview", "/api/quotes/import"):
+            for filename, payload, expected_detail in malformed_cases:
+                res = client.post(
+                    endpoint,
+                    headers=headers,
+                    files={"file": (filename, payload, "text/csv")},
+                )
+                assert res.status_code == 400, (endpoint, filename, res.text)
+                assert expected_detail in res.json()["detail"]
+
+        # Malformed body rows must fail before any database writes.
+        with connect() as con:
+            assert fetch_book_quotes_map(con, [piranesi_id]).get(piranesi_id, []) == []
+
+        # A valid Kindle file starting with an unclosed quote above csv.field_size_limit()
+        # must fall through to Kindle parsing and succeed on both endpoints.
+        quoted_kindle = _build_quoted_first_line_kindle_clippings(exceed_csv_limit=True)
+        preview_res = client.post(
+            "/api/quotes/import/preview",
+            headers=headers,
+            files={"file": ("My Clippings.txt", quoted_kindle, "text/plain")},
+        )
+        assert preview_res.status_code == 200, preview_res.text
+        preview_body = preview_res.json()
+        assert preview_body["source"] == "kindle_clippings"
+        assert preview_body["ready_to_import"] == 2
+
+        commit_res = client.post(
+            "/api/quotes/import",
+            headers=headers,
+            files={"file": ("My Clippings.txt", quoted_kindle, "text/plain")},
+        )
+        assert commit_res.status_code == 200, commit_res.text
+        commit_body = commit_res.json()
+        assert commit_body["source"] == "kindle_clippings"
+        assert commit_body["imported"] == 2
+        assert commit_body["updated_read_ids"] == sorted([piranesi_id, quoted_title_id])

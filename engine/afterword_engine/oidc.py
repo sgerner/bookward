@@ -37,7 +37,8 @@ from .security import (
 LOGGER = logging.getLogger(__name__)
 
 OIDC_JSON_CONTENT_TYPES: tuple[str, ...] = ("json",)
-ALLOWED_ID_TOKEN_ALGORITHMS: tuple[str, ...] = ("RS256", "ES256", "PS256", "EdDSA")
+ID_TOKEN_KEY_TYPES = {"RS256": "RSA", "ES256": "EC", "PS256": "RSA", "EdDSA": "OKP"}
+ALLOWED_ID_TOKEN_ALGORITHMS: tuple[str, ...] = tuple(ID_TOKEN_KEY_TYPES)
 DISCOVERY_TIMEOUT_SECONDS = 10.0
 TOKEN_TIMEOUT_SECONDS = 15.0
 JWKS_TIMEOUT_SECONDS = 15.0
@@ -570,8 +571,33 @@ class OidcClient:
             return config, validated
 
     @staticmethod
-    def _match_jwk(keys: tuple[dict[str, Any], ...], kid: str | None) -> dict[str, Any] | None:
-        return next((entry for entry in keys if entry.get("kid") == kid), None)
+    def _match_jwk(
+        keys: tuple[dict[str, Any], ...],
+        kid: str | None,
+        alg: str | None = None,
+    ) -> dict[str, Any] | None:
+        eligible: list[dict[str, Any]] = []
+        for entry in keys:
+            use = entry.get("use")
+            if use is not None and use != "sig":
+                continue
+            key_ops = entry.get("key_ops")
+            if key_ops is not None and (
+                not isinstance(key_ops, list) or "verify" not in key_ops
+            ):
+                continue
+            if alg is not None and entry.get("kty") != ID_TOKEN_KEY_TYPES[alg]:
+                continue
+            entry_alg = entry.get("alg")
+            if alg is not None and entry_alg is not None and entry_alg != alg:
+                continue
+            eligible.append(entry)
+
+        if kid is not None:
+            return next((entry for entry in eligible if entry.get("kid") == kid), None)
+        if len(eligible) == 1:
+            return eligible[0]
+        return None
 
     async def _resolve_jwk(
         self,
@@ -579,13 +605,14 @@ class OidcClient:
         issuer: str,
         jwks_uri: str,
         kid: str | None,
+        alg: str | None = None,
         allow_local_http: bool = False,
     ) -> dict[str, Any]:
         cache_key = self._active_cache_key(issuer)
         now = self._clock()
         entry = self._jwks_cache.get(cache_key)
         if entry is not None and entry.jwks_uri == jwks_uri and now < entry.expires_at:
-            matched = self._match_jwk(entry.keys, kid)
+            matched = self._match_jwk(entry.keys, kid, alg=alg)
             if matched is not None:
                 return matched
 
@@ -596,7 +623,7 @@ class OidcClient:
             entry = self._jwks_cache.get(cache_key)
 
             if entry is not None and entry.jwks_uri == jwks_uri and now < entry.expires_at:
-                matched = self._match_jwk(entry.keys, kid)
+                matched = self._match_jwk(entry.keys, kid, alg=alg)
                 if matched is not None:
                     return matched
 
@@ -649,7 +676,7 @@ class OidcClient:
                         last_forced_refresh_at=None,
                     )
 
-            matched = self._match_jwk(keys, kid)
+            matched = self._match_jwk(keys, kid, alg=alg)
             if matched is None:
                 raise CodedHTTPException(
                     401,
@@ -726,6 +753,7 @@ class OidcClient:
             issuer=config.issuer,
             jwks_uri=metadata["jwks_uri"],
             kid=raw_kid,
+            alg=alg,
             allow_local_http=config.allow_local_http,
         )
 
@@ -769,6 +797,10 @@ class OidcClient:
             if not isinstance(subject, str) or not subject or len(subject) > 255:
                 raise ValueError("Invalid subject")
         except Exception as exc:
+            # Without a kid, a rotated key can't be detected before verification;
+            # refetch the keys on the next sign-in.
+            if raw_kid is None and isinstance(exc, jwt.InvalidSignatureError):
+                self._jwks_cache.pop(self._active_cache_key(config.issuer), None)
             LOGGER.info("Rejected OIDC callback: %s", type(exc).__name__)
             raise CodedHTTPException(
                 401,

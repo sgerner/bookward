@@ -41,6 +41,7 @@ from .author_releases import (
     AUTHOR_RELEASES_URL,
     load_rated_works,
     collect_author_releases,
+    has_rated_reads,
 )
 from .book_awards import (
     award_dedupe_key,
@@ -4622,6 +4623,9 @@ _LAST_SOURCE_PARSE_URL: ContextVar[str] = ContextVar(
 _LAST_SOURCE_PARSE_TITLE: ContextVar[str] = ContextVar(
     "bookward_last_source_parse_title", default=""
 )
+_AWAITING_WORK_IDS: ContextVar[bool] = ContextVar(
+    "bookward_awaiting_work_ids", default=False
+)
 
 
 def _source_client():
@@ -8043,6 +8047,8 @@ async def _fetch_and_parse_source(
     effective_lifecycle = "one_time" if lifecycle == "one_time" else "permanent"
     if url == AUTHOR_RELEASES_URL:
         works = await asyncio.to_thread(load_rated_works)
+        if not works:
+            _AWAITING_WORK_IDS.set(await asyncio.to_thread(has_rated_reads))
         async with _shared_or_owned_source_client() as client:
             documents = await collect_author_releases(
                 lambda path: _request_openlibrary_json(client, path), works
@@ -9881,12 +9887,12 @@ async def import_goodreads_shelves(
     """Import Goodreads non-read shelves separately from completed ``reads``."""
     with bind_request_restore_epoch():
         _check_fenced_restore_state(Path(profile_database_path()))
+        fetched_shelves = await _fetch_goodreads_shelves(
+            read_rss_url,
+            shelves=shelves,
+            client=client,
+        )
         async with serialize_profile_import():
-            fetched_shelves = await _fetch_goodreads_shelves(
-                read_rss_url,
-                shelves=shelves,
-                client=client,
-            )
             return await run_in_import_worker(
                 _apply_goodreads_shelves, fetched_shelves, shelves=shelves
             )
@@ -10040,16 +10046,18 @@ async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None
     with bind_request_restore_epoch():
         _check_fenced_restore_state(Path(profile_database_path()))
         url = validate_goodreads_rss_url(url)
+        try:
+            content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in {404, 410}:
+                raise
+            # Goodreads retired its shelf RSS feeds in October 2026.
+            content, _ = await fetch_bytes(goodreads_widget_url(url), client=client)
+            apply_fn = _apply_goodreads_read_widget
+        else:
+            apply_fn = _apply_goodreads_read_rss
         async with serialize_profile_import():
-            try:
-                content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code not in {404, 410}:
-                    raise
-                # Goodreads retired its shelf RSS feeds in October 2026.
-                content, _ = await fetch_bytes(goodreads_widget_url(url), client=client)
-                return await run_in_import_worker(_apply_goodreads_read_widget, content)
-            return await run_in_import_worker(_apply_goodreads_read_rss, content)
+            return await run_in_import_worker(apply_fn, content)
 
 
 def _schema_type_matches(value, *wanted):
@@ -13769,24 +13777,44 @@ def _finalize_scanned_source_items(
             normalize_key(item["title"], item.get("author", "Unknown author"))
             for item in items
         ]
-        if seen:
+        is_author_releases = source.get("url") == AUTHOR_RELEASES_URL
+        # Rated books still waiting for a work ID say nothing about new releases.
+        awaiting_work_ids = is_author_releases and _AWAITING_WORK_IDS.get()
+        allow_empty_scan = (
+            is_author_releases and raw_count == 0 and not awaiting_work_ids
+        )
+        if seen or allow_empty_scan:
             unique_seen = list(dict.fromkeys(seen))
-            placeholders = ",".join("?" for _ in unique_seen)
-            stale_ids = [
-                int(item["id"])
-                for item in con.execute(
-                    f"""SELECT c.id FROM candidates c
-                    WHERE (
-                        EXISTS (
+            if unique_seen:
+                placeholders = ",".join("?" for _ in unique_seen)
+                stale_ids = [
+                    int(item["id"])
+                    for item in con.execute(
+                        f"""SELECT c.id FROM candidates c
+                        WHERE (
+                            EXISTS (
+                                SELECT 1 FROM candidate_sources cs
+                                WHERE cs.candidate_id=c.id AND cs.source_id=?
+                            )
+                            OR c.source_id=?
+                        )
+                        AND c.normalized_key NOT IN ({placeholders})""",
+                        (source["id"], source["id"], *unique_seen),
+                    ).fetchall()
+                ]
+            else:
+                stale_ids = [
+                    int(item["id"])
+                    for item in con.execute(
+                        """SELECT c.id FROM candidates c
+                        WHERE EXISTS (
                             SELECT 1 FROM candidate_sources cs
                             WHERE cs.candidate_id=c.id AND cs.source_id=?
                         )
-                        OR c.source_id=?
-                    )
-                    AND c.normalized_key NOT IN ({placeholders})""",
-                    (source["id"], source["id"], *unique_seen),
-                ).fetchall()
-            ]
+                        OR c.source_id=?""",
+                        (source["id"], source["id"]),
+                    ).fetchall()
+                ]
             if stale_ids:
                 for start in range(0, len(stale_ids), 500):
                     batch = stale_ids[start : start + 500]
@@ -13807,6 +13835,12 @@ def _finalize_scanned_source_items(
                           )
                           AND NOT EXISTS (
                               SELECT 1 FROM librarr_imports li WHERE li.candidate_id=candidates.id
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM custom_list_items i WHERE i.candidate_id=candidates.id
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM book_loans l WHERE l.candidate_id=candidates.id
                           )""",
                         batch,
                     )
@@ -13821,6 +13855,8 @@ def _finalize_scanned_source_items(
             # delete previously discovered candidates or overwrite the age of
             # the last good scan.
             status = "filtered:0" if raw_count else "empty:0"
+            if awaiting_work_ids:
+                status = "deferred:0"
             con.execute(
                 "UPDATE sources SET last_status=?, last_attempted_at=CURRENT_TIMESTAMP WHERE id=?",
                 (status, source["id"]),
@@ -13842,6 +13878,7 @@ def _finalize_scanned_source_items(
 async def scan_source(source):
     _LAST_SOURCE_PARSE_URL.set("")
     _LAST_SOURCE_PARSE_TITLE.set("")
+    _AWAITING_WORK_IDS.set(False)
     source_lifecycle = (
         "one_time" if source.get("lifecycle") == "one_time" else "permanent"
     )

@@ -1531,29 +1531,40 @@ def queue_goodreads_rss_if_due(current_time=None):
 
     sync_date = now.date().isoformat()
     with transaction() as con:
-        scheduled = con.execute(
-            "SELECT id,status,attempts FROM jobs WHERE kind='goodreads_rss' "
-            "AND date(created_at)=? ORDER BY created_at DESC LIMIT 1",
-            (sync_date,),
-        ).fetchone()
-        if scheduled:
-            if scheduled["status"] in {"queued", "running", "complete"}:
-                return scheduled["id"] if scheduled["status"] != "complete" else None
-            if scheduled["status"] == "failed":
-                if int(scheduled["attempts"] or 0) >= GOODREADS_RSS_MAX_ATTEMPTS:
-                    return None
-                updated = con.execute(
-                    "UPDATE jobs SET status='queued',error=NULL,finished_at=NULL "
-                    "WHERE id=? AND status='failed' AND attempts<?",
-                    (scheduled["id"], GOODREADS_RSS_MAX_ATTEMPTS),
-                ).rowcount
-                return scheduled["id"] if updated else None
         active = con.execute(
             "SELECT id FROM jobs WHERE kind='goodreads_rss' "
             "AND status IN ('queued','running') LIMIT 1"
         ).fetchone()
         if active:
             return active["id"]
+        last_scheduled_row = con.execute(
+            "SELECT value FROM settings WHERE key='goodreads_rss_last_scheduled_date'"
+        ).fetchone()
+        last_scheduled_date = (
+            str(last_scheduled_row["value"]).strip()
+            if last_scheduled_row and last_scheduled_row["value"]
+            else ""
+        )
+        if last_scheduled_date == sync_date:
+            scheduled = con.execute(
+                "SELECT id,status,attempts FROM jobs WHERE kind='goodreads_rss' "
+                "AND date(created_at)=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (sync_date,),
+            ).fetchone()
+            if scheduled:
+                if scheduled["status"] in {"queued", "running", "complete"}:
+                    return (
+                        scheduled["id"] if scheduled["status"] != "complete" else None
+                    )
+                if scheduled["status"] == "failed":
+                    if int(scheduled["attempts"] or 0) >= GOODREADS_RSS_MAX_ATTEMPTS:
+                        return None
+                    updated = con.execute(
+                        "UPDATE jobs SET status='queued',error=NULL,finished_at=NULL "
+                        "WHERE id=? AND status='failed' AND attempts<?",
+                        (scheduled["id"], GOODREADS_RSS_MAX_ATTEMPTS),
+                    ).rowcount
+                    return scheduled["id"] if updated else None
         job_id = str(uuid.uuid4())
         con.execute(
             "INSERT INTO jobs(id,kind,status) VALUES(?,'goodreads_rss','queued')",
@@ -20802,48 +20813,57 @@ async def goodreads_csv(
 
 @fenced_async
 async def _sync_goodreads_rss(url: str):
-    async with ingestion.serialize_profile_import():
-        try:
-            async with ingestion._source_client() as client:
-                read_result, shelf_results = await ingestion.gather_draining_on_cancel(
-                    import_goodreads_rss(url, client=client),
-                    ingestion._fetch_goodreads_shelves(url, client=client),
-                    return_exceptions=True,
-                )
-            for outcome in (read_result, shelf_results):
-                if isinstance(
-                    outcome,
-                    (
-                        RestoreEpochError,
-                        ProfileDeletedError,
-                        ingestion.ImportQueueFullError,
-                        asyncio.CancelledError,
-                    ),
-                ):
-                    raise outcome
-            if isinstance(read_result, BaseException):
-                raise read_result
-            if isinstance(shelf_results, BaseException):
-                raise shelf_results
-            count = read_result
+    # Syncs run one at a time per profile so an older fetch cannot commit over a
+    # newer one. This is a separate key from the import lock, which stays free
+    # while Goodreads is being fetched.
+    async with ingestion.serialize_profile_import(f"{profile_database_path()}#rss"):
+        return await _fetch_and_apply_goodreads_rss(url)
+
+
+async def _fetch_and_apply_goodreads_rss(url: str):
+    try:
+        async with ingestion._source_client() as client:
+            read_result, shelf_results = await ingestion.gather_draining_on_cancel(
+                import_goodreads_rss(url, client=client),
+                ingestion._fetch_goodreads_shelves(url, client=client),
+                return_exceptions=True,
+            )
+        for outcome in (read_result, shelf_results):
+            if isinstance(
+                outcome,
+                (
+                    RestoreEpochError,
+                    ProfileDeletedError,
+                    ingestion.ImportQueueFullError,
+                    asyncio.CancelledError,
+                ),
+            ):
+                raise outcome
+        if isinstance(read_result, BaseException):
+            raise read_result
+        if isinstance(shelf_results, BaseException):
+            raise shelf_results
+        count = read_result
+        async with ingestion.serialize_profile_import():
             shelves, synced_at = await ingestion.run_in_import_worker(
                 _complete_goodreads_rss_sync, shelf_results
             )
-        except (
-            RestoreEpochError,
-            ProfileDeletedError,
-            ingestion.ImportQueueFullError,
-            asyncio.CancelledError,
-        ):
-            raise
-        except Exception as exc:
-            attempted_at = datetime.now(UTC).isoformat(timespec="seconds")
-            message = safe_error_message(exc, limit=300)
+    except (
+        RestoreEpochError,
+        ProfileDeletedError,
+        ingestion.ImportQueueFullError,
+        asyncio.CancelledError,
+    ):
+        raise
+    except Exception as exc:
+        attempted_at = datetime.now(UTC).isoformat(timespec="seconds")
+        message = safe_error_message(exc, limit=300)
+        async with ingestion.serialize_profile_import():
             await ingestion.run_in_import_worker(
                 _record_goodreads_rss_sync_failure, attempted_at, message
             )
-            raise
-        return {"imported": count, "shelves": shelves, "synced_at": synced_at}
+        raise
+    return {"imported": count, "shelves": shelves, "synced_at": synced_at}
 
 
 def _record_goodreads_rss_sync_failure(attempted_at: str, message: str) -> None:
