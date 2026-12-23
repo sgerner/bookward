@@ -3,7 +3,7 @@
   import { fallbackBackupStatus } from "#lib/backup-status.js";
   import { goto, refreshAll } from "$app/navigation";
   import { page } from "$app/state";
-  import { onMount, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { flip } from "svelte/animate";
   import { SvelteMap } from "svelte/reactivity";
   import { Tween } from "svelte/motion";
@@ -24,6 +24,7 @@
     Clock,
     Columns2,
     Compass,
+    Copy,
     Download,
     EllipsisVertical,
     ExternalLink,
@@ -33,6 +34,7 @@
     ListOrdered,
     NotebookPen,
     Plus,
+    Printer,
     RefreshCw,
     RotateCcwClock,
     Search,
@@ -60,8 +62,16 @@
   import ExternalLookupControl from "#lib/components/reader/ExternalLookupControl.svelte";
   import CustomListPicker from "#lib/components/reader/CustomListPicker.svelte";
   import CustomListsPanel from "#lib/components/reader/CustomListsPanel.svelte";
+  import PrintableChecklistSheet from "#lib/components/reader/PrintableChecklistSheet.svelte";
   import SavedViewsBar from "#lib/components/reader/SavedViewsBar.svelte";
   import ShortlistInsightsCard from "#lib/components/reader/ShortlistInsightsCard.svelte";
+  import {
+    buildShortlistChecklistItems,
+    copyChecklistMarkdown,
+    createChecklistPrintController,
+    formatChecklistMarkdown,
+    formatShortlistFilterSummary,
+  } from "#lib/printable-checklist.js";
   import {
     computeShortlistInsights,
     formatShortlistAgeBucketLabel,
@@ -4299,6 +4309,77 @@
   const shortlistFiltersHideItems = $derived(
     shortlistBooks.length < savedBooks.length,
   );
+  let shortlistChecklistExcludeOwned = $state(false);
+  let shortlistChecklistIncludeNotes = $state(false);
+  let shortlistChecklistPrintActive = $state(false);
+  let shortlistChecklistAnnouncement = $state("");
+  let shortlistChecklistAnnouncementSeq = $state(0);
+
+  const shortlistChecklistPrintController = createChecklistPrintController({
+    setActive: (active) => {
+      shortlistChecklistPrintActive = active;
+    },
+  });
+
+  onDestroy(() => {
+    shortlistChecklistPrintController.cleanup();
+  });
+
+  const shortlistChecklistItems = $derived(
+    buildShortlistChecklistItems(shortlistBooks, {
+      excludeOwned: shortlistChecklistExcludeOwned,
+      includeNotes: shortlistChecklistIncludeNotes,
+    }),
+  );
+
+  const shortlistChecklistFilterSummary = $derived(
+    formatShortlistFilterSummary({
+      sort: shortlistSort,
+      search: savedSearch,
+      genre: savedGenre,
+      excludedGenres: savedExcludedGenres,
+      tag: savedTag,
+      ownedOnly: savedOwnedOnly,
+      excludeOwned: shortlistChecklistExcludeOwned,
+      bookFormat: savedBookFormat,
+      length: savedLength,
+      seriesMode: savedSeriesMode,
+      authorFamiliarity: savedAuthorFamiliarity,
+      releaseStatus: savedReleaseStatus,
+      pace: savedPace,
+      moods: savedMoods,
+      ageBucket: savedAgeBucket,
+      onLoanOnly: savedOnLoanOnly,
+    }),
+  );
+
+  function announceShortlistChecklist(message: string) {
+    shortlistChecklistAnnouncement = message;
+    shortlistChecklistAnnouncementSeq += 1;
+  }
+
+  async function handlePrintShortlistChecklist() {
+    if (shortlistChecklistItems.length === 0) return;
+    await shortlistChecklistPrintController.trigger(() => tick());
+  }
+
+  async function handleCopyShortlistChecklist() {
+    if (shortlistChecklistItems.length === 0) return;
+    const markdown = formatChecklistMarkdown({
+      heading: "Bookward Shortlist Checklist",
+      filterSummary: shortlistChecklistFilterSummary,
+      items: shortlistChecklistItems,
+      includeNotes: shortlistChecklistIncludeNotes,
+    });
+    const clipboard =
+      typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    const result = await copyChecklistMarkdown(
+      markdown,
+      shortlistChecklistItems.length,
+      clipboard,
+    );
+    announceShortlistChecklist(result.message);
+  }
 
   async function updateBookOwnedAndFormat(
     book: PageBook,
@@ -14616,6 +14697,51 @@
                     <Check size={15} aria-hidden="true" /> {shortlistSelectMode ? "Done selecting" : "Select"}
                   </button>
                 {/if}
+                <button
+                  type="button"
+                  data-shortlist-print-checklist-btn
+                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
+                  disabled={shortlistChecklistItems.length === 0}
+                  onclick={() => void handlePrintShortlistChecklist()}
+                >
+                  <Printer size={15} aria-hidden="true" /> Print checklist
+                </button>
+                <button
+                  type="button"
+                  data-shortlist-copy-checklist-btn
+                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
+                  disabled={shortlistChecklistItems.length === 0}
+                  onclick={() => void handleCopyShortlistChecklist()}
+                >
+                  <Copy size={15} aria-hidden="true" /> Copy checklist
+                </button>
+                {#if shortlistBooks.length > 0}
+                  <div
+                    role="group"
+                    aria-label="Checklist options"
+                    data-shortlist-checklist-options
+                    class="flex w-full flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 text-xs text-surface-700-300"
+                  >
+                    <label class="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        data-shortlist-checklist-exclude-owned
+                        class="checkbox h-3.5 w-3.5"
+                        bind:checked={shortlistChecklistExcludeOwned}
+                      />
+                      <span>Exclude owned books</span>
+                    </label>
+                    <label class="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        data-shortlist-checklist-include-notes
+                        class="checkbox h-3.5 w-3.5"
+                        bind:checked={shortlistChecklistIncludeNotes}
+                      />
+                      <span>Include personal notes</span>
+                    </label>
+                  </div>
+                {/if}
               {/if}
           </div>
         {/snippet}
@@ -14751,6 +14877,16 @@
                   title: list.name,
                 })}
               onClose={() => (customListsPanelOpen = false)}
+            />
+          {/if}
+          {#if shortlistChecklistItems.length > 0}
+            <PrintableChecklistSheet
+              active={shortlistChecklistPrintActive}
+              source="shortlist"
+              heading="Bookward Shortlist Checklist"
+              filterSummary={shortlistChecklistFilterSummary}
+              items={shortlistChecklistItems}
+              includeNotes={shortlistChecklistIncludeNotes}
             />
           {/if}
         {/if}
@@ -17217,6 +17353,13 @@
         contextKey={`shortlist-position-${shortlistPositionAnnouncementSeq}`}
         announceOnMount={true}
         paused={activeView !== "saved" || compareModalOpen}
+      />
+      <StatusRegion
+        message={shortlistChecklistAnnouncement}
+        immediate={true}
+        contextKey={`shortlist-checklist-${shortlistChecklistAnnouncementSeq}`}
+        announceOnMount={true}
+        paused={activeView !== "saved"}
       />
       <StatusRegion
         message={upcomingCalendarExporting ? "Preparing upcoming releases (.ics) calendar export…" : ""}
