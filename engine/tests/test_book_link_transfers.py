@@ -532,7 +532,9 @@ def test_mark_read_sibling_shortlist_dual_active_loan_conflict_rolls_back_with_4
             assert statuses == {primary_cid: "saved", sibling_cid: "saved"}
 
 
-def test_remove_read_to_discover_preserves_existing_cleanup_behavior(database: str) -> None:
+def test_remove_read_to_discover_transfers_discover_links_and_reverts_prompt(
+    database: str,
+) -> None:
     headers = authenticated_headers()
     cand_id = _insert_candidate(title="Neuromancer", author="William Gibson", status="saved")
 
@@ -563,13 +565,16 @@ def test_remove_read_to_discover_preserves_existing_cleanup_behavior(database: s
         assert mark_res.status_code == 200
         read_id = mark_res.json()["read_id"]
 
-        client.put(
+        loan_res = client.put(
             f"/api/reading-history/{read_id}/loan",
             headers=headers,
             json={"direction": "lent", "counterparty": "Chris", "loaned_at": "2026-03-01"},
         )
+        assert loan_res.status_code == 200
+        loan_id = loan_res.json()["active_loan"]["id"]
 
-        # Delete to discover: should clean up read-side links as before
+        # Delete to discover: transfers Discover-compatible links to restored candidate
+        # while reverting reading challenge prompts to open (shortlist-only).
         del_res = client.request(
             "DELETE",
             f"/api/reading-history/{read_id}",
@@ -579,7 +584,10 @@ def test_remove_read_to_discover_preserves_existing_cleanup_behavior(database: s
         assert del_res.status_code == 200
 
         detail = client.get(f"/api/lists/{lst['id']}", headers=headers).json()
-        assert detail["items"] == []
+        assert len(detail["items"]) == 1
+        assert detail["items"][0]["candidate_id"] == cand_id
+        assert detail["items"][0]["read_id"] is None
+        assert detail["items"][0]["note"] == "Classic"
 
         challenges = client.get("/api/challenges", headers=headers).json()["challenges"]
         assert challenges[0]["prompts"][0]["status"] == "open"
@@ -587,7 +595,14 @@ def test_remove_read_to_discover_preserves_existing_cleanup_behavior(database: s
         assert challenges[0]["prompts"][0]["read_id"] is None
 
         with connect() as con:
-            assert con.execute("SELECT COUNT(*) FROM book_loans").fetchone()[0] == 0
+            loan_row = con.execute(
+                "SELECT id, candidate_id, read_id, counterparty FROM book_loans WHERE id=?",
+                (loan_id,),
+            ).fetchone()
+            assert loan_row is not None
+            assert loan_row["candidate_id"] == cand_id
+            assert loan_row["read_id"] is None
+            assert loan_row["counterparty"] == "Chris"
 
 
 def test_transfer_book_links_in_connection_validates_arguments_and_returns_counts(
@@ -1267,3 +1282,615 @@ def test_transfer_book_links_preserves_and_deduplicates_book_relationships(
         assert by_type_after["contains"]["target_candidate_id"] == cand_id
         assert by_type_after["companion"]["source_candidate_id"] == cand_id
         assert by_type_after["companion"]["target_candidate_id"] == companion_cand_id
+
+
+def _insert_discover_candidate(
+    *,
+    title: str,
+    author: str,
+    status: str = "recommended",
+    isbn13: str = "",
+    normalized_key: str | None = None,
+    score: float = 85.0,
+) -> int:
+    with transaction() as con:
+        existing_source = con.execute(
+            "SELECT id FROM sources WHERE url='https://discover-links.example.test/feed.xml'"
+        ).fetchone()
+        if existing_source is not None:
+            source_id = int(existing_source["id"])
+        else:
+            source_id = int(
+                con.execute(
+                    "INSERT INTO sources(name, url, kind, enabled, is_default) "
+                    "VALUES('Discover Links Feed', 'https://discover-links.example.test/feed.xml', 'rss', 1, 0)"
+                ).lastrowid
+            )
+        slug = (normalized_key or f"{title.lower()}::{author.lower()}").replace(" ", "-")
+        cand_id = int(
+            con.execute(
+                "INSERT INTO candidates "
+                "(title, author, description, genres, source_url, source_id, status, isbn13, normalized_key, score) "
+                "VALUES (?, ?, 'Award-winning speculative novel.', '[\"Science fiction\"]', ?, ?, ?, ?, ?, ?)",
+                (
+                    title,
+                    author,
+                    f"https://discover-links.example.test/{slug}",
+                    source_id,
+                    status,
+                    isbn13,
+                    normalized_key or f"{title.lower()}::{author.lower()}",
+                    score,
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality "
+            "(candidate_id, quality_status, quality_score, flags_json) "
+            "VALUES (?, 'accepted', 0.95, '[]')",
+            (cand_id,),
+        )
+        return cand_id
+
+
+def test_round_trip_mark_read_and_remove_read_to_discover_preserves_discover_links_and_filters(
+    database: str,
+) -> None:
+    headers = authenticated_headers()
+    cand_id = _insert_discover_candidate(
+        title="A Memory Called Empire",
+        author="Arkady Martine",
+        status="recommended",
+        isbn13="9781250186430",
+    )
+    companion_cand_id = _insert_discover_candidate(
+        title="A Desolation Called Peace",
+        author="Arkady Martine",
+        status="recommended",
+        isbn13="9781250186461",
+    )
+    omnibus_read_id = _insert_read(
+        title="Teixcalaan Collected",
+        author="Arkady Martine",
+        rating=5.0,
+    )
+
+    with TestClient(app) as client:
+        # 1. Custom list item on the Discover candidate
+        lst = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Hugo Queue"},
+        ).json()
+        client.post(
+            f"/api/lists/{lst['id']}/items",
+            headers=headers,
+            json={"candidate_id": cand_id, "note": "Space opera diplomacy"},
+        )
+
+        # 2. Book awards, relationships, and returned loan on the Discover candidate
+        with transaction() as con:
+            award_id = int(
+                con.execute(
+                    "INSERT INTO book_awards "
+                    "(candidate_id, award_name, award_year, honor_level, category) "
+                    "VALUES (?, 'Hugo Award', 2020, 'winner', 'Best Novel')",
+                    (cand_id,),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT INTO book_relationships "
+                "(source_read_id, target_candidate_id, relationship_type, note) "
+                "VALUES (?, ?, 'contains', 'Book 1')",
+                (omnibus_read_id, cand_id),
+            )
+            con.execute(
+                "INSERT INTO book_relationships "
+                "(source_candidate_id, target_candidate_id, relationship_type, note) "
+                "VALUES (?, ?, 'companion', 'Direct companion')",
+                (cand_id, companion_cand_id),
+            )
+            returned_loan_id = int(
+                con.execute(
+                    "INSERT INTO book_loans "
+                    "(candidate_id, direction, counterparty, loaned_at, returned_at, note) "
+                    "VALUES (?, 'borrowed', 'Central Library', '2026-01-05', '2026-01-20', 'Prior checkout')",
+                    (cand_id,),
+                ).lastrowid
+            )
+
+        # 3. Active library hold on the Discover candidate
+        hold_res = client.put(
+            f"/api/recommendations/{cand_id}/loan",
+            headers=headers,
+            json={
+                "direction": "hold",
+                "counterparty": "City Public Library",
+                "loaned_at": "2026-02-15",
+                "note": "Ebook hold #3",
+            },
+        )
+        assert hold_res.status_code == 200, hold_res.text
+        active_hold_id = hold_res.json()["active_loan"]["id"]
+
+        # 4. Forward: Mark Discover candidate as read
+        mark_res = client.post(
+            f"/api/recommendations/{cand_id}/read",
+            headers=headers,
+            json={"rating": 5.0, "read_at": "2026-03-01"},
+        )
+        assert mark_res.status_code == 200, mark_res.text
+        read_id = mark_res.json()["read_id"]
+
+        # Add a read-side-only returned loan and complete a reading challenge prompt on the read
+        with transaction() as con:
+            read_only_returned_loan_id = int(
+                con.execute(
+                    "INSERT INTO book_loans "
+                    "(read_id, direction, counterparty, loaned_at, returned_at, note) "
+                    "VALUES (?, 'lent', 'Taylor', '2026-03-02', '2026-03-06', 'Lent hardcover')",
+                    (read_id,),
+                ).lastrowid
+            )
+        challenge = client.post(
+            "/api/challenges",
+            headers=headers,
+            json={"title": "2026 Sci-Fi", "year": "2026", "prompts": ["Hugo winner"]},
+        ).json()["challenge"]
+        prompt_id = challenge["prompts"][0]["id"]
+        assign_res = client.patch(
+            f"/api/challenges/{challenge['id']}/prompts/{prompt_id}",
+            headers=headers,
+            json={"read_id": read_id},
+        )
+        assert assign_res.status_code == 200
+
+        # 5. Reverse: Delete read with default target_status="discover"
+        remove_res = client.delete(
+            f"/api/reading-history/{read_id}",
+            headers=headers,
+        )
+        assert remove_res.status_code == 200, remove_res.text
+        assert remove_res.json()["target_status"] == "discover"
+        assert any(
+            item["id"] == cand_id and item["status"] == "recommended"
+            for item in remove_res.json()["restored_candidates"]
+        )
+
+        # Discover filters for award and on_hold_only return the restored book immediately
+        filtered_res = client.get(
+            "/api/recommendations?award=Hugo&on_hold_only=true",
+            headers=headers,
+        )
+        assert filtered_res.status_code == 200, filtered_res.text
+        filtered_ids = [item["id"] for item in filtered_res.json()]
+        assert cand_id in filtered_ids
+        restored_item = next(item for item in filtered_res.json() if item["id"] == cand_id)
+        assert restored_item["active_loan"] is not None
+        assert restored_item["active_loan"]["id"] == active_hold_id
+        assert restored_item["active_loan"]["direction"] == "hold"
+        assert restored_item["active_loan"]["candidate_id"] == cand_id
+        assert restored_item["active_loan"]["read_id"] is None
+
+        # Custom list item preserved on cand_id
+        list_after = client.get(f"/api/lists/{lst['id']}", headers=headers).json()
+        assert len(list_after["items"]) == 1
+        assert list_after["items"][0]["candidate_id"] == cand_id
+        assert list_after["items"][0]["read_id"] is None
+        assert list_after["items"][0]["note"] == "Space opera diplomacy"
+
+        # Reading challenge prompt reverted cleanly to open with candidate_id=None
+        challenges_after = client.get("/api/challenges", headers=headers).json()["challenges"]
+        prompt_after = challenges_after[0]["prompts"][0]
+        assert prompt_after["status"] == "open"
+        assert prompt_after["completed"] is False
+        assert prompt_after["candidate_id"] is None
+        assert prompt_after["read_id"] is None
+
+        # Verify DB state for awards, relationships, and all 3 loans (active hold + returned)
+        with connect() as con:
+            award_row = con.execute(
+                "SELECT id, candidate_id, read_id, award_name FROM book_awards WHERE id=?",
+                (award_id,),
+            ).fetchone()
+            assert award_row is not None
+            assert award_row["candidate_id"] == cand_id
+            assert award_row["read_id"] is None
+            assert award_row["award_name"] == "Hugo Award"
+
+            rel_rows = con.execute(
+                "SELECT source_candidate_id, source_read_id, target_candidate_id, "
+                "target_read_id, relationship_type FROM book_relationships ORDER BY id ASC"
+            ).fetchall()
+            assert len(rel_rows) == 2
+            by_type = {str(r["relationship_type"]): dict(r) for r in rel_rows}
+            assert by_type["contains"]["source_read_id"] == omnibus_read_id
+            assert by_type["contains"]["target_candidate_id"] == cand_id
+            assert by_type["contains"]["target_read_id"] is None
+            assert by_type["companion"]["source_candidate_id"] == cand_id
+            assert by_type["companion"]["source_read_id"] is None
+            assert by_type["companion"]["target_candidate_id"] == companion_cand_id
+
+            loans = {
+                int(row["id"]): dict(row)
+                for row in con.execute(
+                    "SELECT id, candidate_id, read_id, direction, returned_at FROM book_loans"
+                ).fetchall()
+            }
+            assert set(loans) == {active_hold_id, returned_loan_id, read_only_returned_loan_id}
+            for loan_row in loans.values():
+                assert loan_row["candidate_id"] == cand_id
+                assert loan_row["read_id"] is None
+
+
+def test_remove_read_to_discover_rejects_list_note_overflow_with_409_and_discover_wording(
+    database: str,
+) -> None:
+    headers = authenticated_headers()
+    cand_id = _insert_discover_candidate(
+        title="Hyperion",
+        author="Dan Simmons",
+        status="read",
+    )
+    read_id = _insert_read(title="Hyperion", author="Dan Simmons", rating=4.5)
+
+    long_cand_note = "C" * 300
+    long_read_note = "R" * 300
+    assert (
+        len(f"{long_cand_note}{CUSTOM_LIST_NOTE_MERGE_SEPARATOR}{long_read_note}")
+        > MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH
+    )
+
+    with TestClient(app) as client:
+        lst = client.post("/api/lists", headers=headers, json={"name": "Long Notes"}).json()
+        client.post(
+            f"/api/lists/{lst['id']}/items",
+            headers=headers,
+            json={"candidate_id": cand_id, "note": long_cand_note},
+        )
+        client.post(
+            f"/api/lists/{lst['id']}/items",
+            headers=headers,
+            json={"read_id": read_id, "note": long_read_note},
+        )
+        with transaction() as con:
+            award_id = int(
+                con.execute(
+                    "INSERT INTO book_awards (read_id, award_name, award_year, honor_level) "
+                    "VALUES (?, 'Hugo Award', 1990, 'winner')",
+                    (read_id,),
+                ).lastrowid
+            )
+        loan_res = client.put(
+            f"/api/reading-history/{read_id}/loan",
+            headers=headers,
+            json={"direction": "lent", "counterparty": "Alex", "loaned_at": "2026-03-01"},
+        )
+        assert loan_res.status_code == 200
+        loan_id = loan_res.json()["active_loan"]["id"]
+
+        res = client.delete(f"/api/reading-history/{read_id}", headers=headers)
+        assert res.status_code == 409, res.text
+        detail = res.json()["detail"]
+        assert "restore to Discover" in detail
+        assert "Discover and reading history notes" in detail
+        assert "shortlist" not in detail.lower()
+        assert "Long Notes" in detail
+
+        with connect() as con:
+            assert con.execute("SELECT id FROM reads WHERE id=?", (read_id,)).fetchone() is not None
+            assert (
+                con.execute("SELECT status FROM candidates WHERE id=?", (cand_id,)).fetchone()["status"]
+                == "read"
+            )
+            award_row = con.execute(
+                "SELECT candidate_id, read_id FROM book_awards WHERE id=?", (award_id,)
+            ).fetchone()
+            assert award_row["read_id"] == read_id and award_row["candidate_id"] is None
+            loan_row = con.execute(
+                "SELECT candidate_id, read_id FROM book_loans WHERE id=?", (loan_id,)
+            ).fetchone()
+            assert loan_row["read_id"] == read_id and loan_row["candidate_id"] is None
+
+
+def test_remove_read_to_discover_rejects_dual_active_loan_conflict_with_409_and_discover_wording(
+    database: str,
+) -> None:
+    headers = authenticated_headers()
+    cand_id = _insert_discover_candidate(
+        title="Dune",
+        author="Frank Herbert",
+        status="read",
+    )
+    read_id = _insert_read(title="Dune", author="Frank Herbert", rating=5.0)
+
+    with TestClient(app) as client:
+        lst = client.post("/api/lists", headers=headers, json={"name": "Desert Books"}).json()
+        client.post(
+            f"/api/lists/{lst['id']}/items",
+            headers=headers,
+            json={"read_id": read_id, "note": "Read list item"},
+        )
+        with transaction() as con:
+            cand_loan_id = int(
+                con.execute(
+                    "INSERT INTO book_loans (candidate_id, direction, counterparty, loaned_at) "
+                    "VALUES (?, 'hold', 'City Library', '2026-02-01')",
+                    (cand_id,),
+                ).lastrowid
+            )
+            award_id = int(
+                con.execute(
+                    "INSERT INTO book_awards (read_id, award_name, award_year, honor_level) "
+                    "VALUES (?, 'Hugo Award', 1966, 'winner')",
+                    (read_id,),
+                ).lastrowid
+            )
+        read_loan = client.put(
+            f"/api/reading-history/{read_id}/loan",
+            headers=headers,
+            json={"direction": "lent", "counterparty": "Sam", "loaned_at": "2026-02-15"},
+        ).json()["active_loan"]
+
+        res = client.delete(f"/api/reading-history/{read_id}", headers=headers)
+        assert res.status_code == 409, res.text
+        detail = res.json()["detail"]
+        assert "restore to Discover" in detail
+        assert "the matching Discover book" in detail
+        assert "shortlist" not in detail.lower()
+        assert "Sam" in detail
+        assert "City Library" in detail
+
+        with connect() as con:
+            assert con.execute("SELECT id FROM reads WHERE id=?", (read_id,)).fetchone() is not None
+            assert (
+                con.execute("SELECT status FROM candidates WHERE id=?", (cand_id,)).fetchone()["status"]
+                == "read"
+            )
+            assert (
+                con.execute(
+                    "SELECT read_id, candidate_id FROM book_loans WHERE id=?",
+                    (read_loan["id"],),
+                ).fetchone()["read_id"]
+                == read_id
+            )
+            assert (
+                con.execute(
+                    "SELECT read_id, candidate_id FROM book_loans WHERE id=?",
+                    (cand_loan_id,),
+                ).fetchone()["candidate_id"]
+                == cand_id
+            )
+            li = con.execute(
+                "SELECT read_id, candidate_id FROM custom_list_items WHERE list_id=?",
+                (lst["id"],),
+            ).fetchone()
+            assert li["read_id"] == read_id and li["candidate_id"] is None
+            award_row = con.execute(
+                "SELECT read_id, candidate_id FROM book_awards WHERE id=?",
+                (award_id,),
+            ).fetchone()
+            assert award_row["read_id"] == read_id and award_row["candidate_id"] is None
+
+
+def test_remove_read_to_discover_cleans_up_when_no_candidate_restored_or_still_suppressed(
+    database: str,
+) -> None:
+    headers = authenticated_headers()
+
+    with TestClient(app) as client:
+        # Case A: Manual read with no matching candidate (unmatched_candidates is empty)
+        orphan_read_id = _insert_read(title="Standalone Book", author="Solo Author", rating=4.0)
+        lst = client.post("/api/lists", headers=headers, json={"name": "Orphan List"}).json()
+        client.post(
+            f"/api/lists/{lst['id']}/items",
+            headers=headers,
+            json={"read_id": orphan_read_id, "note": "Orphan note"},
+        )
+        client.put(
+            f"/api/reading-history/{orphan_read_id}/loan",
+            headers=headers,
+            json={"direction": "lent", "counterparty": "Morgan", "loaned_at": "2026-03-01"},
+        )
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO book_awards (read_id, award_name, award_year, honor_level) "
+                "VALUES (?, 'Nebula Award', 2025, 'winner')",
+                (orphan_read_id,),
+            )
+
+        res_a = client.delete(f"/api/reading-history/{orphan_read_id}", headers=headers)
+        assert res_a.status_code == 200, res_a.text
+        assert res_a.json()["restored_candidates"] == []
+
+        assert client.get(f"/api/lists/{lst['id']}", headers=headers).json()["items"] == []
+        with connect() as con:
+            assert con.execute("SELECT COUNT(*) FROM book_loans").fetchone()[0] == 0
+            assert con.execute("SELECT COUNT(*) FROM book_awards").fetchone()[0] == 0
+
+        # Case B: Duplicate read exists -> still_suppressed_by_other_read is true, no transfer runs
+        cand_id = _insert_discover_candidate(
+            title="Left Hand Duplicate",
+            author="Ursula K. Le Guin",
+            status="read",
+            isbn13="9780441478125",
+        )
+        read_1 = _insert_read(
+            title="Left Hand Duplicate",
+            author="Ursula K. Le Guin",
+            rating=5.0,
+            isbn="9780441478125",
+        )
+        read_2 = _insert_read(
+            title="Left Hand Duplicate (Anniversary Edition)",
+            author="Ursula K. Le Guin",
+            rating=4.0,
+            isbn="9780441478125",
+        )
+        client.post(
+            f"/api/lists/{lst['id']}/items",
+            headers=headers,
+            json={"read_id": read_1, "note": "First read note"},
+        )
+        client.put(
+            f"/api/reading-history/{read_1}/loan",
+            headers=headers,
+            json={"direction": "lent", "counterparty": "Pat", "loaned_at": "2026-03-02"},
+        )
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO book_awards (read_id, award_name, award_year, honor_level) "
+                "VALUES (?, 'Hugo Award', 1970, 'winner')",
+                (read_1,),
+            )
+
+        res_b = client.delete(f"/api/reading-history/{read_1}", headers=headers)
+        assert res_b.status_code == 200, res_b.text
+        assert res_b.json()["still_suppressed_by_other_read"] is True
+        assert res_b.json()["restored_candidates"] == []
+
+        with connect() as con:
+            assert (
+                con.execute("SELECT status FROM candidates WHERE id=?", (cand_id,)).fetchone()["status"]
+                == "read"
+            )
+            assert con.execute("SELECT id FROM reads WHERE id=?", (read_2,)).fetchone() is not None
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM custom_list_items WHERE candidate_id=?",
+                    (cand_id,),
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM book_loans WHERE candidate_id=?",
+                    (cand_id,),
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM book_awards WHERE candidate_id=?",
+                    (cand_id,),
+                ).fetchone()[0]
+                == 0
+            )
+
+
+def test_remove_read_to_discover_prefers_deleted_linked_candidate_id(database: str) -> None:
+    headers = authenticated_headers()
+    # Two matching candidates for the same work; mark the second one (higher id) as read
+    first_cand_id = _insert_discover_candidate(
+        title="The Fifth Season",
+        author="N. K. Jemisin",
+        status="recommended",
+        isbn13="9780316229296",
+        normalized_key="the fifth season::n k jemisin::edition-1",
+    )
+    linked_cand_id = _insert_discover_candidate(
+        title="The Fifth Season",
+        author="N. K. Jemisin",
+        status="recommended",
+        isbn13="9780316229296",
+        normalized_key="the fifth season::n k jemisin::edition-2",
+    )
+    assert linked_cand_id > first_cand_id
+
+    with TestClient(app) as client:
+        with transaction() as con:
+            award_id = int(
+                con.execute(
+                    "INSERT INTO book_awards (candidate_id, award_name, award_year, honor_level) "
+                    "VALUES (?, 'Hugo Award', 2016, 'winner')",
+                    (linked_cand_id,),
+                ).lastrowid
+            )
+        mark_res = client.post(
+            f"/api/recommendations/{linked_cand_id}/read",
+            headers=headers,
+            json={"rating": 5.0},
+        )
+        assert mark_res.status_code == 200, mark_res.text
+        read_id = mark_res.json()["read_id"]
+
+        # Ensure first_cand_id is also in status='read' so unmatched_candidates has both
+        with transaction() as con:
+            con.execute("UPDATE candidates SET status='read' WHERE id=?", (first_cand_id,))
+
+        del_res = client.delete(f"/api/reading-history/{read_id}", headers=headers)
+        assert del_res.status_code == 200, del_res.text
+
+        with connect() as con:
+            award_row = con.execute(
+                "SELECT candidate_id, read_id FROM book_awards WHERE id=?",
+                (award_id,),
+            ).fetchone()
+            assert award_row is not None
+            assert award_row["candidate_id"] == linked_cand_id
+            assert award_row["read_id"] is None
+
+
+def test_transfer_book_links_discover_scope_skips_prompts_and_validates_scope(
+    database: str,
+) -> None:
+    cand_id = _insert_candidate(title="Binti", author="Nnedi Okorafor", status="recommended")
+    read_id = _insert_read(title="Binti", author="Nnedi Okorafor", rating=4.5)
+
+    with transaction() as con:
+        with pytest.raises(ValueError, match="target_scope"):
+            transfer_book_links_in_connection(
+                con,
+                source_kind="read",
+                source_id=read_id,
+                target_kind="candidate",
+                target_id=cand_id,
+                target_scope="invalid",  # type: ignore[arg-type]
+            )
+
+        challenge_id = int(
+            con.execute(
+                "INSERT INTO reading_challenges (title, year) VALUES ('2026 Novellas', '2026')"
+            ).lastrowid
+        )
+        prompt_id = int(
+            con.execute(
+                "INSERT INTO reading_challenge_prompts (challenge_id, position, title, read_id) "
+                "VALUES (?, 1, 'Sci-fi novella', ?)",
+                (challenge_id, read_id),
+            ).lastrowid
+        )
+        award_id = int(
+            con.execute(
+                "INSERT INTO book_awards (read_id, award_name, award_year, honor_level) "
+                "VALUES (?, 'Hugo Award', 2016, 'winner')",
+                (read_id,),
+            ).lastrowid
+        )
+
+        summary = transfer_book_links_in_connection(
+            con,
+            source_kind="read",
+            source_id=read_id,
+            target_kind="candidate",
+            target_id=cand_id,
+            target_scope="discover",
+        )
+        assert summary["reading_challenge_prompts"] == 0
+        assert summary["book_awards"] == 1
+
+        # Prompt remains on read_id until DELETE FROM reads triggers ON DELETE SET NULL
+        prompt_row = con.execute(
+            "SELECT candidate_id, read_id FROM reading_challenge_prompts WHERE id=?",
+            (prompt_id,),
+        ).fetchone()
+        assert prompt_row["candidate_id"] is None
+        assert prompt_row["read_id"] == read_id
+
+        award_row = con.execute(
+            "SELECT candidate_id, read_id FROM book_awards WHERE id=?",
+            (award_id,),
+        ).fetchone()
+        assert award_row["candidate_id"] == cand_id
+        assert award_row["read_id"] is None
+

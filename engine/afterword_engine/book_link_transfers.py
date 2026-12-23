@@ -16,7 +16,9 @@ from .custom_lists import (
 )
 
 BookLinkKind = Literal["candidate", "read"]
+BookLinkTargetScope = Literal["shortlist", "discover"]
 _VALID_KINDS: frozenset[str] = frozenset({"candidate", "read"})
+_VALID_TARGET_SCOPES: frozenset[str] = frozenset({"shortlist", "discover"})
 
 
 def _table_exists(con: sqlite3.Connection, table_name: str) -> bool:
@@ -31,9 +33,15 @@ def _column_for_kind(kind: BookLinkKind) -> str:
     return "candidate_id" if kind == "candidate" else "read_id"
 
 
-def _action_label(source_kind: BookLinkKind, target_kind: BookLinkKind) -> str:
+def _action_label(
+    source_kind: BookLinkKind,
+    target_kind: BookLinkKind,
+    target_scope: BookLinkTargetScope = "shortlist",
+) -> str:
     if source_kind == "candidate" and target_kind == "read":
         return "mark as read"
+    if target_scope == "discover":
+        return "restore to Discover"
     return "return to shortlist"
 
 
@@ -115,6 +123,7 @@ def _validate_book_loan_transfer(
     source_id: int,
     target_kind: BookLinkKind,
     target_id: int,
+    target_scope: BookLinkTargetScope = "shortlist",
 ) -> tuple[bool, int | None]:
     """Pre-flight active-loan uniqueness check; returns (table_exists, source_active_loan_id)."""
     if not _table_exists(con, "book_loans"):
@@ -137,9 +146,12 @@ def _validate_book_loan_transfer(
         (target_id, source_loan_id),
     ).fetchone()
     if target_active is not None:
-        action = _action_label(source_kind, target_kind)
+        action = _action_label(source_kind, target_kind, target_scope=target_scope)
         if source_kind == "read":
-            subject = "the reading history entry and the matching shortlisted book"
+            if target_scope == "discover":
+                subject = "the reading history entry and the matching Discover book"
+            else:
+                subject = "the reading history entry and the matching shortlisted book"
         else:
             subject = "the shortlisted book and the matching reading history entry"
         message = (
@@ -169,16 +181,22 @@ def transfer_book_links_in_connection(
     source_id: int,
     target_kind: BookLinkKind,
     target_id: int,
+    target_scope: BookLinkTargetScope = "shortlist",
 ) -> dict[str, int]:
-    """Atomically transfer custom_list_items, reading_challenge_prompts, and book_loans.
+    """Atomically transfer custom_list_items, reading_challenge_prompts, book_loans, relationships, and awards.
 
-    Runs pre-flight validation across all three linked tables before mutating any row.
+    Runs pre-flight validation across linked tables before mutating any row.
+    When transferring from a read back to a Discover candidate (``target_scope="discover"``),
+    ``reading_challenge_prompts`` are intentionally skipped so ``ON DELETE SET NULL``
+    reverts completed prompts to open without attaching a non-shortlisted candidate.
     Raises CustomListNoteMergeConflictError or BookLoanTransferConflictError on conflict.
     """
     if source_kind not in _VALID_KINDS or target_kind not in _VALID_KINDS:
         raise ValueError("source_kind and target_kind must be 'candidate' or 'read'.")
     if source_kind == target_kind:
         raise ValueError("source_kind and target_kind must be different.")
+    if target_scope not in _VALID_TARGET_SCOPES:
+        raise ValueError("target_scope must be 'shortlist' or 'discover'.")
 
     clean_source_id = int(source_id)
     clean_target_id = int(target_id)
@@ -199,11 +217,16 @@ def transfer_book_links_in_connection(
         target_id=clean_target_id,
     )
     if list_conflicts:
-        action = _action_label(source_kind, target_kind)
+        action = _action_label(source_kind, target_kind, target_scope=target_scope)
+        candidate_label = (
+            "Discover"
+            if source_kind == "read" and target_scope == "discover"
+            else "shortlist"
+        )
         if len(list_conflicts) == 1:
             conflict = list_conflicts[0]
             message = (
-                f"Cannot {action}: combining the shortlist and reading history notes in "
+                f"Cannot {action}: combining the {candidate_label} and reading history notes in "
                 f"list '{conflict['list_name']}' would be {conflict['combined_length']} "
                 f"characters (limit is {MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH}). "
                 f"Shorten or combine one of the list notes and try again."
@@ -211,7 +234,7 @@ def transfer_book_links_in_connection(
         else:
             list_names = ", ".join(f"'{c['list_name']}'" for c in list_conflicts)
             message = (
-                f"Cannot {action}: combining the shortlist and reading history notes in "
+                f"Cannot {action}: combining the {candidate_label} and reading history notes in "
                 f"lists {list_names} would exceed the {MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH}-character "
                 f"note limit. Shorten or combine the conflicting list notes and try again."
             )
@@ -223,11 +246,17 @@ def transfer_book_links_in_connection(
         source_id=clean_source_id,
         target_kind=target_kind,
         target_id=clean_target_id,
+        target_scope=target_scope,
     )
     has_awards_table = _table_exists(con, "book_awards")
 
-    has_challenge_tables = _table_exists(con, "reading_challenge_prompts") and _table_exists(
-        con, "reading_challenges"
+    transfer_challenge_prompts = not (
+        source_kind == "read" and target_scope == "discover"
+    )
+    has_challenge_tables = (
+        transfer_challenge_prompts
+        and _table_exists(con, "reading_challenge_prompts")
+        and _table_exists(con, "reading_challenges")
     )
     affected_challenge_ids: list[int] = []
     if has_challenge_tables:
