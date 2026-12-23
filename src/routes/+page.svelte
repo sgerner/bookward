@@ -1333,6 +1333,9 @@
     release_status?: ReleaseStatus | null;
     award?: string | null;
     honor_level?: HonorLevelFilter | null;
+    translated_only?: boolean | null;
+    original_language?: string | null;
+    country?: string | null;
     sort?: DiscoverSort | null;
   };
   function buildDiscoverSliceFilterKey(slice: DiscoverSliceFilterFields): string {
@@ -1359,6 +1362,9 @@
       releaseStatusKey: releaseStatus !== "all" ? releaseStatus : "",
       awardKey: slice.award ?? "",
       honorLevelKey: slice.honor_level ?? "",
+      translatedOnly: slice.translated_only ?? false,
+      originalLanguage: slice.original_language ?? "",
+      country: slice.country ?? "",
       sortKey: sort !== "score" ? sort : "",
     });
   }
@@ -1379,6 +1385,9 @@
         releaseStatusKey: initialDiscoverReleaseStatusKey,
         awardKey: initialUrlState.award ?? "",
         honorLevelKey: initialUrlState.honorLevel ?? "",
+        translatedOnly: initialUrlState.translatedOnly ?? false,
+        originalLanguage: initialUrlState.originalLanguage ?? "",
+        country: initialUrlState.country ?? "",
         sortKey: initialDiscoverSortKey,
       })
     : "";
@@ -1401,6 +1410,9 @@
       releaseStatusKey: initialDiscoverReleaseStatusKey,
       awardKey: initialUrlState.award ?? "",
       honorLevelKey: initialUrlState.honorLevel ?? "",
+      translatedOnly: initialUrlState.translatedOnly ?? false,
+      originalLanguage: initialUrlState.originalLanguage ?? "",
+      country: initialUrlState.country ?? "",
       sortKey: initialDiscoverSortKey,
     });
     return buildDiscoverSliceFilterKey(slice) === expectedKey ? slice : null;
@@ -2814,6 +2826,16 @@
     }
     return [...seen.values()].sort((left, right) => left.localeCompare(right));
   }
+  function matchesLoanFilters(
+    loan: PageBook["active_loan"],
+    onLoanOnly: boolean,
+    onHoldOnly: boolean,
+  ) {
+    if (onLoanOnly && onHoldOnly) return Boolean(loan);
+    if (onHoldOnly) return isLibraryHold(loan);
+    return !onLoanOnly || isBorrowedOrLentLoan(loan);
+  }
+
   function matchesBookFilter(
     book: PageBook,
     searchQuery: string,
@@ -2901,10 +2923,7 @@
       (!ownedOnly || book.owned === true) &&
       (!selectedBookFormat ||
         normalizeBookFormat(book.book_format) === selectedBookFormat) &&
-      ((!onLoanOnly && !onHoldOnly) ||
-        (onLoanOnly && onHoldOnly && Boolean(book.active_loan)) ||
-        (onHoldOnly && !onLoanOnly && isLibraryHold(book.active_loan)) ||
-        (onLoanOnly && !onHoldOnly && isBorrowedOrLentLoan(book.active_loan))) &&
+      matchesLoanFilters(book.active_loan, onLoanOnly, onHoldOnly) &&
       matchesBookAwardFilter(book.awards, {
         award: selectedAward,
         honorLevel: selectedHonorLevel,
@@ -4565,6 +4584,11 @@
       honorLevelKey: savedHonorLevel,
       ownedOnly: savedOwnedOnly,
       bookFormat: savedBookFormat,
+      onLoanOnly: savedOnLoanOnly,
+      onHoldOnly: savedOnHoldOnly,
+      translatedOnly: savedTranslatedOnly,
+      originalLanguage: savedOriginalLanguage,
+      country: savedCountry,
     });
   });
   const shortlistShelfLocations = $derived(
@@ -4597,6 +4621,15 @@
           !savedTag.trim() ? true : hasPersonalTag(book.tags ?? [], savedTag),
         )
         .filter((book) => (!savedOwnedOnly ? true : Boolean(book.owned)))
+        .filter((book) =>
+          matchesLoanFilters(book.active_loan, savedOnLoanOnly, savedOnHoldOnly),
+        )
+        .filter((book) =>
+          matchesBookAwardFilter(book.awards, {
+            award: savedAward,
+            honorLevel: savedHonorLevel,
+          }),
+        )
         .filter((book) =>
           !savedBookFormat
             ? true
@@ -4744,6 +4777,16 @@
       shelfLocation: savedShelfLocationFilter,
       acquisitionSource: savedAcquisitionSourceFilter,
       recommendedBy: savedRecommendedByFilter,
+      onHoldOnly: savedOnHoldOnly,
+      moreFilters:
+        savedTimeBudget !== "" ||
+        savedInventoryStatusFilter !== "all" ||
+        savedCopyConditionFilter !== "" ||
+        savedAward.trim() !== "" ||
+        savedHonorLevel !== "" ||
+        savedTranslatedOnly ||
+        savedOriginalLanguage.trim() !== "" ||
+        savedCountry.trim() !== "",
     }),
   );
   // Semantic search is paged; a checklist of one page would silently omit books.
@@ -11276,6 +11319,10 @@
           discoverAuthorFamiliarity,
           discoverReleaseStatus,
         ) &&
+        matchesBookAwardFilter(candidate.awards, {
+          award: discoverAward,
+          honorLevel: discoverHonorLevel,
+        }) &&
         matchesWorldCoverageFilter(candidate, {
           translatedOnly: discoverTranslatedOnly,
           originalLanguage: discoverOriginalLanguage,
@@ -11728,6 +11775,11 @@
     bookFormat: BookFormatFilter;
     award: string;
     honorLevel: HonorLevelFilter;
+    onLoanOnly: boolean;
+    onHoldOnly: boolean;
+    translatedOnly: boolean;
+    originalLanguage: string;
+    country: string;
   };
 
   function buildSavedSemanticSnapshot(key = activeSavedSemanticKey): SavedSemanticSnapshot {
@@ -11746,6 +11798,11 @@
       bookFormat: savedBookFormat,
       award: savedAward.trim(),
       honorLevel: savedHonorLevel,
+      onLoanOnly: savedOnLoanOnly,
+      onHoldOnly: savedOnHoldOnly,
+      translatedOnly: savedTranslatedOnly,
+      originalLanguage: savedOriginalLanguage.trim(),
+      country: savedCountry.trim(),
     };
   }
 
@@ -11784,6 +11841,13 @@
       ...(snapshot.bookFormat ? { bookFormat: snapshot.bookFormat } : {}),
       ...(snapshot.award ? { award: snapshot.award } : {}),
       ...(snapshot.honorLevel ? { honorLevel: snapshot.honorLevel } : {}),
+      ...(snapshot.onLoanOnly ? { onLoanOnly: true } : {}),
+      ...(snapshot.onHoldOnly ? { onHoldOnly: true } : {}),
+      ...(snapshot.translatedOnly ? { translatedOnly: true } : {}),
+      ...(snapshot.originalLanguage
+        ? { originalLanguage: snapshot.originalLanguage }
+        : {}),
+      ...(snapshot.country ? { country: snapshot.country } : {}),
     };
   }
 

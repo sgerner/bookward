@@ -814,6 +814,8 @@ export function buildDiscoverFilterKey(params: {
   sortKey?: string | null;
   ownedOnly?: boolean | null;
   bookFormat?: BookFormatFilter | string | null;
+  onLoanOnly?: boolean | null;
+  onHoldOnly?: boolean | null;
   translatedOnly?: boolean | null;
   originalLanguage?: string | null;
   country?: string | null;
@@ -851,7 +853,10 @@ export function buildDiscoverFilterKey(params: {
       ? `\u0000${translatedKey}\u0000${languageKey}\u0000${countryKey}`
       : "";
   const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${awardKey}\u0000${honorLevelKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}${worldSuffix}`;
-  return search && searchMode === "semantic" ? `${baseKey}\u0000semantic` : baseKey;
+  const loanSuffix = `${params.onLoanOnly ? "\u0000loan" : ""}${params.onHoldOnly ? "\u0000hold" : ""}`;
+  return search && searchMode === "semantic"
+    ? `${baseKey}${loanSuffix}\u0000semantic`
+    : `${baseKey}${loanSuffix}`;
 }
 
 function areGenreListsEqual(
@@ -1899,6 +1904,7 @@ export function createUrlNavigationController(
         !viewChanged && !exitingDigest ? (current.discoverAward ?? "") : "";
       const preservedHonorLevel =
         !viewChanged && !exitingDigest ? (current.discoverHonorLevel ?? "") : "";
+      const keepWorld = !viewChanged && !exitingDigest;
       const preservedDiscoverSort: DiscoverSort =
         !viewChanged && !exitingDigest
           ? normalizeDiscoverSort(current.discoverSort)
@@ -1961,6 +1967,9 @@ export function createUrlNavigationController(
           seriesMode: preservedSeriesMode,
           authorFamiliarity: preservedAuthorFamiliarity,
           length: preservedLength,
+          translatedOnly: keepWorld && Boolean(current.discoverTranslatedOnly),
+          originalLanguage: keepWorld ? current.discoverOriginalLanguage : "",
+          country: keepWorld ? current.discoverCountry : "",
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -2028,6 +2037,7 @@ export function createUrlNavigationController(
         !viewChanged && !exitingDigest ? (current.discoverAward ?? "") : "";
       const preservedHonorLevel =
         !viewChanged && !exitingDigest ? (current.discoverHonorLevel ?? "") : "";
+      const keepWorld = !viewChanged && !exitingDigest;
       const preservedDiscoverSort: DiscoverSort =
         !viewChanged && !exitingDigest
           ? normalizeDiscoverSort(current.discoverSort)
@@ -2090,6 +2100,9 @@ export function createUrlNavigationController(
           seriesMode: preservedSeriesMode,
           authorFamiliarity: preservedAuthorFamiliarity,
           length: preservedLength,
+          translatedOnly: keepWorld && Boolean(current.discoverTranslatedOnly),
+          originalLanguage: keepWorld ? current.discoverOriginalLanguage : "",
+          country: keepWorld ? current.discoverCountry : "",
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -2505,6 +2518,8 @@ export type PagedRecommendationsQuery = {
   translatedOnly?: boolean;
   originalLanguage?: string | null;
   country?: string | null;
+  onLoanOnly?: boolean;
+  onHoldOnly?: boolean;
   sort?: DiscoverSort;
 };
 
@@ -2626,6 +2641,12 @@ export function buildRecommendationsSearchParams(
   const honorLevel = normalizeHonorLevelFilter(query.honorLevel);
   if (honorLevel) {
     params.set("honor_level", honorLevel);
+  }
+  if (query.onLoanOnly === true) {
+    params.set("on_loan_only", "true");
+  }
+  if (query.onHoldOnly === true) {
+    params.set("on_hold_only", "true");
   }
   if (query.translatedOnly === true) {
     params.set("translated_only", "true");

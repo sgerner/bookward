@@ -216,6 +216,9 @@ export function formatShortlistFilterSummary(filters: {
   shelfLocation?: string;
   acquisitionSource?: string;
   recommendedBy?: string;
+  onHoldOnly?: boolean;
+  /** Set when a filter not named here narrows the list. */
+  moreFilters?: boolean;
 }): string {
   const parts: string[] = [`Sorted by ${formatShortlistSortLabel(filters.sort)}`];
   if (filters.search?.trim()) parts.push(`Search: "${filters.search.trim()}"`);
@@ -245,10 +248,12 @@ export function formatShortlistFilterSummary(filters: {
   }
   if (filters.ageBucket?.trim()) parts.push(`Age: ${filters.ageBucket.trim()}`);
   if (filters.onLoanOnly) parts.push("On loan");
+  if (filters.onHoldOnly) parts.push("On hold");
   if (filters.publishedAfter != null) parts.push(`Published from ${filters.publishedAfter}`);
   if (filters.publishedBefore != null) parts.push(`Published to ${filters.publishedBefore}`);
   // These values are private, so say only that the list is narrowed.
   if (
+    filters.moreFilters ||
     filters.shelfLocation?.trim() ||
     filters.acquisitionSource?.trim() ||
     filters.recommendedBy?.trim()
