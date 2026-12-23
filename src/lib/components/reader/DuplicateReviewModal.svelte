@@ -515,17 +515,23 @@
                       </span>
                     {/if}
                     {#if entry.counts.loans > 0}
-                      <span
-                        class={`badge ${
-                          entry.counts.active_loans > 0
-                            ? "preset-tonal-warning border border-warning-500/50"
-                            : "preset-tonal-surface border border-surface-300-700/50"
-                        }`}
-                      >
-                        {entry.counts.active_loans > 0
-                          ? `${entry.counts.active_loans} active loan`
-                          : `${entry.counts.loans} ${entry.counts.loans === 1 ? "loan" : "loans"}`}
-                      </span>
+                      {@const activeHolds = Math.max(0, entry.counts.active_holds ?? 0)}
+                      {@const activeNonHoldLoans = Math.max(0, entry.counts.active_loans - activeHolds)}
+                      {#if activeHolds > 0}
+                        <span class="badge preset-tonal-warning border border-warning-500/50">
+                          {activeHolds} {activeHolds === 1 ? "active hold" : "active holds"}
+                        </span>
+                      {/if}
+                      {#if activeNonHoldLoans > 0}
+                        <span class="badge preset-tonal-warning border border-warning-500/50">
+                          {activeNonHoldLoans} {activeNonHoldLoans === 1 ? "active loan" : "active loans"}
+                        </span>
+                      {/if}
+                      {#if activeHolds === 0 && activeNonHoldLoans === 0}
+                        <span class="badge preset-tonal-surface border border-surface-300-700/50">
+                          {entry.counts.loans} {entry.counts.loans === 1 ? "loan" : "loans"}
+                        </span>
+                      {/if}
                     {/if}
                     {#if entry.counts.challenge_prompts > 0}
                       <span class="badge preset-tonal-surface border border-surface-300-700/50">

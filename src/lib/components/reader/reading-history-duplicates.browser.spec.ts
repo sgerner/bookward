@@ -318,7 +318,7 @@ describe("ReadingHistoryPanel duplicate review and merge in Chromium", () => {
                           exclude_from_recommendations: false,
                           verified_work_id: null,
                           has_verified_metadata: false,
-                          counts: { completions: 1, quotes: 0, custom_lists: 0, loans: 1, active_loans: 1, challenge_prompts: 0, recommendation_outcomes: 0 },
+                          counts: { completions: 1, quotes: 0, custom_lists: 0, loans: 1, active_loans: 1, active_holds: 1, challenge_prompts: 0, recommendation_outcomes: 0 },
                         },
                         {
                           id: 31,
@@ -444,20 +444,30 @@ describe("ReadingHistoryPanel duplicate review and merge in Chromium", () => {
     })()`);
     expect(scanCount).toBe(3);
 
-    // Verify active loan conflict banner is displayed and merge button is disabled on dup-30-31
+    // Verify active loan conflict banner, active hold vs active loan labels, and disabled merge button on dup-30-31
     const conflictState = await session.evaluate<{
       hasBanner: boolean;
       mergeDisabled: boolean;
+      holdCandidateText: string;
+      loanCandidateText: string;
     }>(`(() => {
       const banner = document.querySelector('[data-duplicate-loan-conflict="dup-30-31"]');
       const mergeBtn = document.querySelector('[data-duplicate-merge="dup-30-31"]');
+      const holdCandidate = document.querySelector('[data-duplicate-candidate="30"]');
+      const loanCandidate = document.querySelector('[data-duplicate-candidate="31"]');
       return {
         hasBanner: Boolean(banner && banner.textContent && banner.textContent.includes('Return one loan or cancel one hold first')),
         mergeDisabled: Boolean(mergeBtn && mergeBtn.disabled),
+        holdCandidateText: holdCandidate?.textContent ?? '',
+        loanCandidateText: loanCandidate?.textContent ?? '',
       };
     })()`);
     expect(conflictState.hasBanner).toBe(true);
     expect(conflictState.mergeDisabled).toBe(true);
+    expect(conflictState.holdCandidateText).toContain("1 active hold");
+    expect(conflictState.holdCandidateText).not.toContain("1 active loan");
+    expect(conflictState.loanCandidateText).toContain("1 active loan");
+    expect(conflictState.loanCandidateText).not.toContain("1 active hold");
 
     // Dismiss the Mistborn box set false-positive pair ("Keep separate")
     const dismissedRemoved = await session.evaluate<boolean>(`(async () => {

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { formatLocalIsoDate } from "#lib/reading-history-dates.js";
-  import type { BookLoan } from "#lib/book-loans.js";
+  import { isBorrowedOrLentLoan, type BookLoan } from "#lib/book-loans.js";
   import {
     COPY_CONDITION_LABELS,
     COPY_CONDITION_VALUES,
@@ -265,7 +265,7 @@
       {/if}
     </span>
   {/if}
-  {#if activeLoan}
+  {#if activeLoan && isBorrowedOrLentLoan(activeLoan)}
     <span
       data-shelf-on-loan-indicator={`${scope}-${itemId}`}
       class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-warning-500/40 px-2.5 py-1 text-xs font-medium preset-tonal-warning"

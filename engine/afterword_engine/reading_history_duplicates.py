@@ -407,6 +407,7 @@ def _serialize_candidate_read(
             "custom_lists": int(counts.get("custom_lists", 0)),
             "loans": int(counts.get("loans", 0)),
             "active_loans": int(counts.get("active_loans", 0)),
+            "active_holds": int(counts.get("active_holds", 0)),
             "challenge_prompts": int(counts.get("challenge_prompts", 0)),
             "recommendation_outcomes": int(counts.get("recommendation_outcomes", 0)),
         },
@@ -587,6 +588,12 @@ def scan_reading_history_duplicates(
         all_candidate_read_ids,
         extra_where="returned_at IS NULL",
     )
+    active_holds_counts = _count_by_read_id(
+        con,
+        "book_loans",
+        all_candidate_read_ids,
+        extra_where="returned_at IS NULL AND direction = 'hold'",
+    )
     challenge_prompts_counts = _count_by_read_id(
         con, "reading_challenge_prompts", all_candidate_read_ids
     )
@@ -614,6 +621,7 @@ def scan_reading_history_duplicates(
                 "custom_lists": custom_lists_counts.get(rid, 0),
                 "loans": loans_counts.get(rid, 0),
                 "active_loans": active_loans_counts.get(rid, 0),
+                "active_holds": active_holds_counts.get(rid, 0),
                 "challenge_prompts": challenge_prompts_counts.get(rid, 0),
                 "recommendation_outcomes": outcomes_counts.get(rid, 0),
             }
