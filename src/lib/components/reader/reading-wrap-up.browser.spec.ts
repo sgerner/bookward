@@ -714,3 +714,472 @@ describe("ReadingWrapUpSection monthly cover calendar in Chromium", () => {
   });
 });
 
+describe("ReadingWrapUpSection Compare Segments mode in Chromium", () => {
+  let session: CdpBrowserSession;
+
+  beforeAll(async () => {
+    const bundle = await compileSvelteClientBundle({
+      entryFile: "src/lib/components/reader/__virtual_segment_compare_entry.ts",
+      files: {
+        "src/lib/components/reader/__virtual_SegmentCompareHost.svelte": `
+          <script lang="ts">
+            import ReadingHistoryPanel from "./ReadingHistoryPanel.svelte";
+            import type { CustomListSummary } from "#lib/custom-lists.js";
+
+            const cacheKey = {};
+            const sessionKey = {};
+            const announcements: string[] = [];
+
+            let shortlistLoaded = $state(true);
+            let decisionsHasMore = $state(false);
+            let shortlistBooks = $state([
+              {
+                id: 10,
+                title: "The Way of Kings",
+                author: "Brandon Sanderson",
+                owned: true,
+                book_format: "print",
+                page_count: 1007,
+                genres: ["Fantasy"],
+                moods: ["dark", "adventurous"],
+                pace: "slow",
+                tags: ["Winter", "Epic"],
+              },
+              {
+                id: 11,
+                title: "Gideon the Ninth",
+                author: "Tamsyn Muir",
+                owned: false,
+                book_format: "ebook",
+                page_count: 448,
+                genres: ["Science Fiction", "Fantasy"],
+                moods: ["dark", "funny"],
+                pace: "fast",
+                tags: ["Buddy Read"],
+              },
+              {
+                id: 12,
+                title: "The Priory of the Orange Tree",
+                author: "Samantha Shannon",
+                owned: true,
+                book_format: "print",
+                page_count: 848,
+                genres: ["Fantasy"],
+                moods: ["adventurous"],
+                pace: "medium",
+                tags: ["Epic"],
+              },
+            ]);
+            let shortlistCount = $state(3);
+            let dnfDecisions = $state([
+              {
+                id: 20,
+                title: "DNF Brick",
+                author: "Long Author",
+                status: "dnf",
+                dnf_reason: "pacing",
+                affects_taste: true,
+                owned: false,
+                book_format: "print",
+                page_count: 720,
+                genres: ["Historical Fiction"],
+                moods: ["dark"],
+                pace: "slow",
+                tags: ["Winter"],
+              },
+            ]);
+            const customLists: CustomListSummary[] = [
+              {
+                id: 50,
+                name: "Winter Picks",
+                description: "Winter reading list",
+                item_count: 3,
+                members: [
+                  { id: 1, read_id: 1, candidate_id: null, position: 1, note: "" },
+                  { id: 2, read_id: null, candidate_id: 10, position: 2, note: "" },
+                  { id: 3, read_id: null, candidate_id: 999, position: 3, note: "" },
+                ],
+                created_at: "2026-01-01T00:00:00Z",
+                updated_at: "2026-01-01T00:00:00Z",
+              },
+              {
+                id: 51,
+                name: "Sci-Fi Vault",
+                description: "",
+                item_count: 2,
+                members: [
+                  { id: 4, read_id: 3, candidate_id: null, position: 1, note: "" },
+                  { id: 5, read_id: null, candidate_id: 11, position: 2, note: "" },
+                ],
+                created_at: "2026-01-02T00:00:00Z",
+                updated_at: "2026-01-02T00:00:00Z",
+              },
+            ];
+
+            function handleSuccess(message: string) {
+              announcements.push(message);
+              (window as unknown as Record<string, unknown>).__segmentAnnouncements = [...announcements];
+            }
+
+            (window as unknown as Record<string, unknown>).__segmentHostControl = {
+              setPartialState: (next: {
+                shortlistLoaded: boolean;
+                shortlistCount: number;
+                clearShortlist?: boolean;
+                decisionsHasMore: boolean;
+              }) => {
+                shortlistLoaded = next.shortlistLoaded;
+                shortlistCount = next.shortlistCount;
+                if (next.clearShortlist) {
+                  shortlistBooks = [];
+                }
+                decisionsHasMore = next.decisionsHasMore;
+              },
+            };
+          </script>
+
+          <div data-sticky-shell class="min-h-screen bg-surface-50-950 text-surface-950-50">
+            <main id="main-content" class="mx-auto max-w-5xl p-6">
+              <ReadingHistoryPanel
+                {cacheKey}
+                {sessionKey}
+                isOpen={true}
+                serverHistory={[]}
+                decisionsSearch=""
+                todayIsoDate="2026-12-19"
+                browserTimeZone="UTC"
+                profileHeaders={{}}
+                {dnfDecisions}
+                {decisionsHasMore}
+                {shortlistBooks}
+                {shortlistCount}
+                {shortlistLoaded}
+                {customLists}
+                announceActionSuccess={handleSuccess}
+                announceActionError={() => {}}
+              />
+            </main>
+          </div>
+        `,
+        "src/lib/components/reader/__virtual_segment_compare_entry.ts": `
+          import "../../../routes/layout.css";
+          import { mount } from "svelte";
+          import Host from "./__virtual_SegmentCompareHost.svelte";
+
+          let fetchCount = 0;
+          let downloadedFilename = "";
+          let downloadedMarkdown = "";
+
+          const items = [
+            {
+              id: 1,
+              title: "The Left Hand of Darkness",
+              author: "Ursula K. Le Guin",
+              additional_authors: "",
+              rating: 5,
+              read_at: "2026-03-14",
+              page_count: 304,
+              genres: ["Science Fiction", "Classics"],
+              book_format: "print",
+              owned: true,
+              moods: ["reflective", "atmospheric"],
+              pace: "slow",
+              tags: ["Favorites", "Winter"],
+              source: "manual",
+              created_at: "2026-03-14T12:00:00Z",
+              rank_score: null,
+              algorithm_score: 96,
+              algorithm_explanation: [],
+              metadata_confidence: 1,
+            },
+            {
+              id: 2,
+              title: "Piranesi",
+              author: "Susanna Clarke",
+              additional_authors: "",
+              rating: 4.5,
+              read_at: "2026-07-01",
+              page_count: 245,
+              genres: ["Fantasy", "Mystery"],
+              book_format: "ebook",
+              owned: false,
+              moods: ["mysterious", "atmospheric"],
+              pace: "medium",
+              tags: ["Favorites"],
+              source: "manual",
+              created_at: "2026-07-01T12:00:00Z",
+              rank_score: null,
+              algorithm_score: 92,
+              algorithm_explanation: [],
+              metadata_confidence: 1,
+            },
+            {
+              id: 3,
+              title: "Project Hail Mary",
+              author: "Andy Weir",
+              additional_authors: "",
+              rating: 4,
+              read_at: "2025-11-10",
+              page_count: 496,
+              genres: ["Science Fiction"],
+              book_format: "audiobook",
+              owned: true,
+              moods: ["adventurous", "funny"],
+              pace: "fast",
+              tags: ["Buddy Read"],
+              source: "manual",
+              created_at: "2025-11-10T12:00:00Z",
+              rank_score: null,
+              algorithm_score: 95,
+              algorithm_explanation: [],
+              metadata_confidence: 1,
+            },
+          ];
+
+          const originalCreateObjectURL = URL.createObjectURL.bind(URL);
+          const blobsByUrl = new Map<string, Blob>();
+          URL.createObjectURL = (blob: Blob | MediaSource) => {
+            const url = originalCreateObjectURL(blob);
+            if (blob instanceof Blob) {
+              blobsByUrl.set(url, blob);
+            }
+            return url;
+          };
+
+          const originalAnchorClick = HTMLAnchorElement.prototype.click;
+          HTMLAnchorElement.prototype.click = function () {
+            if (this.download) {
+              downloadedFilename = this.download;
+              const blob = blobsByUrl.get(this.href);
+              if (blob) {
+                void blob.text().then((text) => {
+                  downloadedMarkdown = text;
+                });
+              }
+              return;
+            }
+            return originalAnchorClick.call(this);
+          };
+
+          (window as unknown as Record<string, unknown>).__segmentHarness = {
+            getFetchCount: () => fetchCount,
+            getDownloadedFilename: () => downloadedFilename,
+            getDownloadedMarkdown: () => downloadedMarkdown,
+          };
+
+          window.fetch = async (input, init) => {
+            fetchCount += 1;
+            const url =
+              typeof input === "string"
+                ? input
+                : input instanceof URL
+                  ? input.href
+                  : input.url;
+            const method = (init?.method ?? "GET").toUpperCase();
+
+            if (url.includes("/api/reading-history/scores")) {
+              return new Response(JSON.stringify({ scores: [] }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            if (url.includes("/api/reading-history") && method === "GET") {
+              return new Response(JSON.stringify({ items }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return new Response(JSON.stringify({}), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          };
+
+          const target = document.createElement("div");
+          document.body.appendChild(target);
+          mount(Host, { target });
+        `,
+      },
+    });
+
+    session = await CdpBrowserSession.launch();
+    await session.loadBundle(bundle);
+  }, 60_000);
+
+  afterAll(async () => {
+    await session?.close();
+  });
+
+  it("switches to Compare segments via keyboard, compares Shortlist vs All Read, swaps segments, and exports Markdown with zero requests", async () => {
+    const compareView = await session.evaluate<{
+      compareTabSelected: string | null;
+      yearTabSelected: string | null;
+      labelAText: string;
+      labelBText: string;
+      valueA: string;
+      valueB: string;
+      booksText: string;
+      pagesText: string;
+      genreCardText: string;
+      lengthCardText: string;
+      formatCardText: string;
+      moodCardText: string;
+      paceCardText: string;
+    }>(`(async () => {
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-reading-wrap-up-toggle]')) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      document.querySelector('[data-reading-wrap-up-toggle]').click();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const yearTab = document.querySelector('[data-wrap-up-mode-tab="year"]');
+      yearTab.focus();
+      yearTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const compareTab = document.querySelector('[data-wrap-up-mode-tab="compare"]');
+      const selectA = document.querySelector('[data-segment-compare-a]');
+      const selectB = document.querySelector('[data-segment-compare-b]');
+      return {
+        compareTabSelected: compareTab?.getAttribute('aria-selected') ?? null,
+        yearTabSelected: yearTab?.getAttribute('aria-selected') ?? null,
+        labelAText: document.querySelector('label[for="segment-compare-a-select"]')?.textContent?.trim() ?? '',
+        labelBText: document.querySelector('label[for="segment-compare-b-select"]')?.textContent?.trim() ?? '',
+        valueA: selectA?.value ?? '',
+        valueB: selectB?.value ?? '',
+        booksText: document.querySelector('[data-segment-summary-stat="books"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        pagesText: document.querySelector('[data-segment-summary-stat="pages"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        genreCardText: document.querySelector('[data-segment-shift-card="genre"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        lengthCardText: document.querySelector('[data-segment-shift-card="length"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        formatCardText: document.querySelector('[data-segment-shift-card="format"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        moodCardText: document.querySelector('[data-segment-shift-card="mood"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        paceCardText: document.querySelector('[data-segment-shift-card="pace"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+      };
+    })()`);
+
+    expect(compareView.compareTabSelected).toBe("true");
+    expect(compareView.yearTabSelected).toBe("false");
+    expect(compareView.labelAText).toBe("Segment A");
+    expect(compareView.labelBText).toBe("Segment B");
+    expect(compareView.valueA).toBe("shortlist");
+    expect(compareView.valueB).toBe("all_read");
+    expect(compareView.booksText).toContain("3 vs 3");
+    expect(compareView.pagesText).toContain("+419 pages");
+    expect(compareView.genreCardText).toContain("Fantasy");
+    expect(compareView.genreCardText).toContain("+66.7 pp");
+    expect(compareView.lengthCardText).toContain("Long (500p+)");
+    expect(compareView.lengthCardText).toContain("+66.7 pp");
+    expect(compareView.formatCardText).toContain("Print");
+    expect(compareView.moodCardText).toContain("Dark");
+    expect(compareView.paceCardText).toContain("Slow");
+
+    const afterSwapAndExport = await session.evaluate<{
+      valueA: string;
+      valueB: string;
+      genreCardText: string;
+      fetchDelta: number;
+      filename: string;
+      markdown: string;
+      announcements: string[];
+    }>(`(async () => {
+      const harness = window.__segmentHarness;
+      const beforeFetch = harness.getFetchCount();
+      document.querySelector('[data-segment-compare-swap]').click();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      document.querySelector('[data-segment-compare-export-md]').click();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      return {
+        valueA: document.querySelector('[data-segment-compare-a]')?.value ?? '',
+        valueB: document.querySelector('[data-segment-compare-b]')?.value ?? '',
+        genreCardText: document.querySelector('[data-segment-shift-card="genre"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        fetchDelta: harness.getFetchCount() - beforeFetch,
+        filename: harness.getDownloadedFilename(),
+        markdown: harness.getDownloadedMarkdown(),
+        announcements: window.__segmentAnnouncements ?? [],
+      };
+    })()`);
+
+    expect(afterSwapAndExport.valueA).toBe("all_read");
+    expect(afterSwapAndExport.valueB).toBe("shortlist");
+    expect(afterSwapAndExport.genreCardText).toContain("-66.7 pp");
+    expect(afterSwapAndExport.fetchDelta).toBe(0);
+    expect(afterSwapAndExport.filename).toBe(
+      "bookward-segment-comparison-all-read-vs-shortlist.md",
+    );
+    expect(afterSwapAndExport.markdown).toContain(
+      "# Segment Comparison: All Read vs Shortlist",
+    );
+    expect(afterSwapAndExport.markdown).toContain("## Genre");
+    expect(afterSwapAndExport.announcements).toContain(
+      "Exported All Read vs Shortlist comparison as Markdown.",
+    );
+  });
+
+  it("compares two Personal Lists and two Tags, and displays partial-data and empty-segment notices", async () => {
+    const listAndTag = await session.evaluate<{
+      listNoticeA: string;
+      listRatingText: string;
+      tagRatingText: string;
+      partialNoticeA: string;
+      partialNoticeB: string;
+      emptyCallout: string;
+    }>(`(async () => {
+      const selectA = document.querySelector('[data-segment-compare-a]');
+      const selectB = document.querySelector('[data-segment-compare-b]');
+
+      selectA.value = 'list:50';
+      selectA.dispatchEvent(new Event('change', { bubbles: true }));
+      selectB.value = 'list:51';
+      selectB.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const listNoticeA = document.querySelector('[data-segment-compare-notice="a"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+      const listRatingText = document.querySelector('[data-segment-summary-stat="rating"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+
+      selectA.value = 'tag:favorites';
+      selectA.dispatchEvent(new Event('change', { bubbles: true }));
+      selectB.value = 'tag:winter';
+      selectB.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const tagRatingText = document.querySelector('[data-segment-summary-stat="rating"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+
+      window.__segmentHostControl.setPartialState({
+        shortlistLoaded: false,
+        shortlistCount: 12,
+        clearShortlist: true,
+        decisionsHasMore: true,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      selectA.value = 'shortlist';
+      selectA.dispatchEvent(new Event('change', { bubbles: true }));
+      selectB.value = 'dnf';
+      selectB.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      return {
+        listNoticeA,
+        listRatingText,
+        tagRatingText,
+        partialNoticeA: document.querySelector('[data-segment-compare-notice="a"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        partialNoticeB: document.querySelector('[data-segment-compare-notice="b"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        emptyCallout: document.querySelector('[data-segment-compare-empty]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+      };
+    })()`);
+
+    expect(listAndTag.listNoticeA).toContain("1 of 3");
+    expect(listAndTag.listRatingText).toContain("+1.00★");
+    expect(listAndTag.tagRatingText).toContain("-0.25★");
+    expect(listAndTag.partialNoticeA).toContain("12 saved books");
+    expect(listAndTag.partialNoticeB).toContain(
+      "Additional decisions are not loaded yet",
+    );
+    expect(listAndTag.emptyCallout).toContain("Shortlist currently has 0 loaded books");
+  });
+});
+
+

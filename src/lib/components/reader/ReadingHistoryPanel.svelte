@@ -233,9 +233,12 @@
   import AssignToPromptControl from "./AssignToPromptControl.svelte";
   import ReadingChallengesSection from "./ReadingChallengesSection.svelte";
   import type { SpendingSourceItem } from "#lib/book-spending.js";
+  import type {
+    SegmentComparisonDnfItem,
+    SegmentComparisonShortlistItem,
+  } from "#lib/segment-stats-comparison.js";
   import BookSpendingSection from "./BookSpendingSection.svelte";
   import ReadingWrapUpSection from "./ReadingWrapUpSection.svelte";
-  import type { WrapUpDnfDecisionItem } from "#lib/reading-year-wrap-up.js";
   import {
     computeReadingHistoryTasteSummary,
     computeYearlyReadingGoalProgress,
@@ -517,9 +520,9 @@
     focusReadId?: number | null;
     onReadFocused?: () => void;
     onClearSearch?: () => void;
-    dnfDecisions?: readonly WrapUpDnfDecisionItem[];
+    dnfDecisions?: readonly SegmentComparisonDnfItem[];
     decisionsHasMore?: boolean;
-    shortlistBooks?: readonly SpendingSourceItem[];
+    shortlistBooks?: readonly (SpendingSourceItem & SegmentComparisonShortlistItem)[];
     shortlistCount?: number;
     shortlistLoaded?: boolean;
     duplicateReviewOpenRequestVersion?: number;
@@ -5713,6 +5716,10 @@
           defaultYear={activeGoalYear}
           {dnfDecisions}
           {decisionsHasMore}
+          {shortlistBooks}
+          {shortlistCount}
+          {shortlistLoaded}
+          customLists={effectiveCustomLists}
           onSuccess={announceActionSuccess}
         />
         <BookSpendingSection
