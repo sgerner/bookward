@@ -672,8 +672,13 @@
   let BookCompareModalComponent = $state<typeof BookCompareModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
-  let authorModalTarget = $state<{ author: string; key?: string | null } | null>(null);
+  type AuthorModalTarget = { author: string; key?: string | null };
+  let authorModalTarget = $state<AuthorModalTarget | null>(null);
   let authorModalOpener = $state<Element | null>(null);
+  let authorModalChunkError = $state("");
+  let authorModalChunkErrorTarget = $state<AuthorModalTarget | null>(null);
+  let authorModalChunkErrorOpener = $state<Element | null>(null);
+  let authorModalOpenRequestId = 0;
 
   let sourcesViewPromise: Promise<typeof SourcesViewType> | null = null;
   let settingsViewPromise: Promise<typeof SettingsViewType> | null = null;
@@ -815,18 +820,57 @@
     const cleanedAuthor = authorName.trim();
     const cleanedKey = key?.trim() ?? "";
     if (!cleanedAuthor && !cleanedKey) return;
-    authorModalOpener =
-      opener ?? (typeof document !== "undefined" ? document.activeElement : null);
-    authorModalTarget = {
+    const target: AuthorModalTarget = {
       author: cleanedAuthor,
       key: cleanedKey || null,
     };
-    if (!AuthorBacklistModalComponent) {
-      void loadAuthorBacklistModal();
+    const resolvedOpener =
+      opener ?? (typeof document !== "undefined" ? document.activeElement : null);
+    authorModalChunkError = "";
+    authorModalChunkErrorTarget = null;
+    authorModalChunkErrorOpener = null;
+    const requestId = ++authorModalOpenRequestId;
+    if (AuthorBacklistModalComponent) {
+      authorModalOpener = resolvedOpener;
+      authorModalTarget = target;
+      return;
     }
+    authorModalTarget = null;
+    authorModalOpener = null;
+    void loadAuthorBacklistModal()
+      .then(() => {
+        if (requestId !== authorModalOpenRequestId) return;
+        authorModalChunkError = "";
+        authorModalChunkErrorTarget = null;
+        authorModalChunkErrorOpener = null;
+        authorModalOpener = resolvedOpener;
+        authorModalTarget = target;
+      })
+      .catch(async () => {
+        if (requestId !== authorModalOpenRequestId) return;
+        authorModalTarget = null;
+        authorModalOpener = null;
+        authorModalChunkErrorTarget = target;
+        authorModalChunkErrorOpener = resolvedOpener;
+        authorModalChunkError = "Author backlist could not be loaded.";
+        announceActionError(authorModalChunkError);
+        await tick();
+        if (requestId !== authorModalOpenRequestId) return;
+        restoreAuthorModalTriggerFocus(resolvedOpener);
+      });
+  }
+
+  function retryAuthorBacklistModal() {
+    if (!authorModalChunkErrorTarget) return;
+    const target = authorModalChunkErrorTarget;
+    const savedOpener = isFocusableTarget(authorModalChunkErrorOpener)
+      ? authorModalChunkErrorOpener
+      : null;
+    openAuthorBacklistModal(target.author, savedOpener, target.key);
   }
 
   function closeAuthorBacklistModal() {
+    authorModalOpenRequestId += 1;
     authorModalTarget = null;
     authorModalOpener = null;
   }
@@ -7496,11 +7540,15 @@
           if (view !== "sources") sourcesChunkError = "";
           if (view !== "settings") settingsChunkError = "";
           if (view !== "decisions") readingHistoryChunkError = "";
+          authorModalOpenRequestId += 1;
         }
         librarrChunkError = "";
         librarrChunkErrorBook = null;
         markReadChunkError = "";
         markReadChunkErrorRequest = null;
+        authorModalChunkError = "";
+        authorModalChunkErrorTarget = null;
+        authorModalChunkErrorOpener = null;
         if (view === "discover") {
           void actionJobCoordinator.flushDiscoverRefresh();
         }
@@ -8230,6 +8278,16 @@
     resolveFocusTarget([markReadOpener, ...resolveMarkReadFallback()])?.focus({
       preventScroll: true,
     });
+  }
+
+  function restoreAuthorModalTriggerFocus(opener: Element | null) {
+    if (typeof document === "undefined") return;
+    resolveFocusTarget([
+      opener,
+      "[data-author-modal-chunk-error] button",
+      ...resolveCardHandoffTargets(null, { preferPrimaryAction: true }),
+      "[data-view-heading]",
+    ])?.focus({ preventScroll: true });
   }
 
   function resolveUndoFocusTargets(
@@ -16650,6 +16708,18 @@
             </button>
           </div>
         {/if}
+        {#if authorModalChunkError && authorModalChunkErrorTarget}
+          <div class="mb-4 flex flex-wrap items-center justify-between gap-2" data-author-modal-chunk-error>
+            <InlineAlert message={authorModalChunkError} />
+            <button
+              type="button"
+              class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+              onclick={retryAuthorBacklistModal}
+            >
+              <RefreshCw size={14} aria-hidden="true" /> Try again
+            </button>
+          </div>
+        {/if}
         {#if view === "saved" && spotlightBook}
           {@const spotlightRelease = formatRelease(spotlightBook.published_on, spotlightBook.published_kind)}
           {@const spotlightIsUpcoming = isBookUpcomingRelease(spotlightBook.published_on, spotlightBook.published_kind, undefined, spotlightBook.first_publication_year)}
@@ -18588,6 +18658,18 @@
         {/if}
         {:else if ReadingHistoryPanelComponent}
           {@const ReadingHistoryPanel = ReadingHistoryPanelComponent}
+          {#if authorModalChunkError && authorModalChunkErrorTarget}
+            <div class="mb-4 flex flex-wrap items-center justify-between gap-2" data-author-modal-chunk-error>
+              <InlineAlert message={authorModalChunkError} />
+              <button
+                type="button"
+                class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                onclick={retryAuthorBacklistModal}
+              >
+                <RefreshCw size={14} aria-hidden="true" /> Try again
+              </button>
+            </div>
+          {/if}
           <ReadingHistoryPanel
             cacheKey={readingHistoryCacheKey}
             {sessionKey}

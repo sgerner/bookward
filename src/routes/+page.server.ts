@@ -3422,6 +3422,7 @@ export const actions: Actions = {
         content_warnings?: string | null;
         already_present?: boolean;
         transitioned_shortlist_ids?: number[];
+        positions?: unknown;
         promoted_prompt_count?: number;
         job_id?: string | number | null;
         read_work_identities_job_id?: string | number | null;
@@ -3453,6 +3454,7 @@ export const actions: Actions = {
             ),
           ]
         : [];
+      const shortlistPositions = parseShortlistPositions(result?.positions);
       const primaryJobId = normalizeQueuedJobId(result?.job_id);
       const allJobIds = collectQueuedJobIds(
         result?.job_id,
@@ -3475,6 +3477,7 @@ export const actions: Actions = {
           { id: id.data, status: "read" },
           ...siblingIds.map((cid) => ({ id: cid, status: "read" })),
         ],
+        ...(shortlistPositions !== undefined ? { shortlistPositions } : {}),
         ...(refreshedChallenges
           ? {
               readingChallenges: normalizeReadingChallenges(

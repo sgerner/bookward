@@ -4981,6 +4981,54 @@ describe("page actions", () => {
       new Response(
         JSON.stringify({
           status: "read",
+          read_id: 21,
+          title: "Good Omens",
+          author: "Neil Gaiman",
+          rating: 5,
+          read_at: "2026-04-02",
+          already_present: false,
+          positions: [
+            { id: 55, shortlist_position: 1 },
+            { id: 66, shortlist_position: 2 },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const positionsBody = new FormData();
+    positionsBody.set("id", "42");
+    positionsBody.set("rating", "5");
+    positionsBody.set("read_at", "2026-04-02");
+    const positionsResult = await actions.markRead!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: positionsBody,
+      }),
+    } as never);
+    expect(positionsResult).toEqual({
+      message: "Marked Read and added to your history with a 5-star rating.",
+      delta: {
+        books: [{ id: 42, status: "read" }],
+        shortlistPositions: [
+          { id: 55, shortlist_position: 1 },
+          { id: 66, shortlist_position: 2 },
+        ],
+        read: {
+          id: 21,
+          candidate_id: 42,
+          title: "Good Omens",
+          author: "Neil Gaiman",
+          rating: 5,
+          read_at: "2026-04-02",
+          already_present: false,
+        },
+      },
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          status: "read",
           read_id: 20,
           title: "Good Omens",
           author: "Terry Pratchett",
