@@ -1739,6 +1739,7 @@ def _load_library_status_context(reads: list[dict]) -> dict[str, object]:
     to_read_rows = [srow for srow in shelf_rows if srow.get("shelf") == "to-read"]
 
     return {
+        "projected_reads": projected_reads,
         "read_index": (
             ReadIdentityIndex.from_reads(projected_reads, retain_rows=True)
             if projected_reads
@@ -2136,7 +2137,10 @@ async def score_single_book(
             "No catalog record was found for that ISBN. Enter the title and author to check it instead."
         )
 
-    rated_reads = _filter_rated_reads(reads)
+    projected_reads = library_ctx.get("projected_reads")
+    rated_reads = _filter_rated_reads(
+        projected_reads if isinstance(projected_reads, list) else reads
+    )
     score_value: float | None = None
     has_comparison_reads = False
     if rated_reads:

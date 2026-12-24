@@ -1802,6 +1802,13 @@ def test_check_book_library_status_projects_verified_work_ids_and_ignores_stale_
     )
     assert fresh_scored["library_status"] == "read"
     assert fresh_scored["library_rating"] == 5.0
+    assert fresh_scored["has_reads"] is True
+    assert fresh_scored["score"] is not None
+    assert fresh_scored["verdict"] in {"Strong fit", "Good fit", "Mixed fit", "Weak fit"}
+    assert all(
+        "philosopher's stone" not in line.casefold()
+        for line in fresh_scored["explanation"]
+    )
 
     stale_scored = asyncio.run(
         scoring.score_single_book(
@@ -1815,5 +1822,172 @@ def test_check_book_library_status_projects_verified_work_ids_and_ignores_stale_
     )
     assert stale_scored["library_status"] is None
     assert stale_scored["library_rating"] is None
+    assert stale_scored["has_reads"] is True
+    assert stale_scored["score"] is not None
+
+
+def test_check_book_bare_verified_work_id_excludes_alternate_edition(
+    tmp_path, monkeypatch
+):
+    from afterword_engine import scoring
+    from afterword_engine.identity import read_metadata_identity_hash
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        hp_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) "
+                "VALUES(?, ?, ?, 'manual')",
+                (
+                    "Harry Potter and the Philosopher's Stone",
+                    "J. K. Rowling",
+                    5,
+                ),
+            ).lastrowid
+            or 0
+        )
+        hp_read = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (hp_read_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+            "identity_provider_id, identity_hash) VALUES (?, ?, 'openlibrary', ?, ?)",
+            (
+                hp_read_id,
+                "OL82563W",
+                "OL82563W",
+                read_metadata_identity_hash(hp_read),
+            ),
+        )
+
+    one_read_scored = asyncio.run(
+        scoring.score_single_book(
+            title="Harry Potter and the Sorcerer's Stone",
+            author="J. K. Rowling",
+            description="A young wizard discovers his magical heritage.",
+            genres=["fantasy"],
+            openlibrary_work_id="/works/OL82563W",
+            enrich=False,
+        )
+    )
+    assert one_read_scored["library_status"] == "read"
+    assert one_read_scored["library_rating"] == 5.0
+    assert one_read_scored["score"] is None
+    assert one_read_scored["has_reads"] is False
+    assert one_read_scored["verdict"] == "Add another read to compare"
+    assert any(
+        "already in your reading history" in line.casefold()
+        for line in one_read_scored["explanation"]
+    )
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title, author, rating, source) "
+            "VALUES(?, ?, ?, 'manual')",
+            (
+                "The Silent Patient",
+                "Alex Michaelides",
+                2,
+            ),
+        )
+
+    two_read_scored = asyncio.run(
+        scoring.score_single_book(
+            title="Harry Potter and the Sorcerer's Stone",
+            author="J. K. Rowling",
+            description="A young wizard discovers his magical heritage.",
+            genres=["fantasy"],
+            openlibrary_work_id="/works/OL82563W",
+            enrich=False,
+        )
+    )
+    assert two_read_scored["library_status"] == "read"
+    assert two_read_scored["library_rating"] == 5.0
+    assert two_read_scored["has_reads"] is True
+    assert two_read_scored["score"] is not None
+    assert two_read_scored["verdict"] in {
+        "Strong fit",
+        "Good fit",
+        "Mixed fit",
+        "Weak fit",
+    }
+    assert all(
+        "philosopher's stone" not in line.casefold()
+        for line in two_read_scored["explanation"]
+    )
+
+    with transaction() as con:
+        con.execute("DELETE FROM read_metadata WHERE read_id=?", (hp_read_id,))
+        con.execute("DELETE FROM reads WHERE id=?", (hp_read_id,))
+
+    leave_one_out_baseline = asyncio.run(
+        scoring.score_single_book(
+            title="Harry Potter and the Sorcerer's Stone",
+            author="J. K. Rowling",
+            description="A young wizard discovers his magical heritage.",
+            genres=["fantasy"],
+            openlibrary_work_id="/works/OL82563W",
+            enrich=False,
+        )
+    )
+    assert two_read_scored["score"] == leave_one_out_baseline["score"]
+    assert two_read_scored["verdict"] == leave_one_out_baseline["verdict"]
+    assert two_read_scored["explanation"] == leave_one_out_baseline["explanation"]
+
+
+def test_check_book_ignores_non_openlibrary_provider_metadata_consistently(
+    tmp_path, monkeypatch
+):
+    from afterword_engine import scoring
+    from afterword_engine.identity import read_metadata_identity_hash
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) "
+                "VALUES(?, ?, ?, 'manual')",
+                (
+                    "Harry Potter and the Philosopher's Stone",
+                    "J. K. Rowling",
+                    5,
+                ),
+            ).lastrowid
+            or 0
+        )
+        read_row = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+            "identity_provider_id, identity_hash) VALUES (?, ?, 'google_books', ?, ?)",
+            (
+                read_id,
+                "/works/OL82563W",
+                "gb-vol-123",
+                read_metadata_identity_hash(read_row),
+            ),
+        )
+
+    scored = asyncio.run(
+        scoring.score_single_book(
+            title="Harry Potter and the Sorcerer's Stone",
+            author="J. K. Rowling",
+            description="A young wizard discovers his magical heritage.",
+            genres=["fantasy"],
+            openlibrary_work_id="/works/OL82563W",
+            enrich=False,
+        )
+    )
+    assert scored["library_status"] is None
+    assert scored["library_rating"] is None
+    assert scored["has_reads"] is True
+    assert scored["score"] is not None
+    assert scored["verdict"] != "Add another read to compare"
+    assert scored["verdict"] in {"Strong fit", "Good fit", "Mixed fit", "Weak fit"}
 
 

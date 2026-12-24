@@ -344,3 +344,49 @@ def test_attach_publication_years_propagates_other_provenance_errors():
     candidate = {"id": 10, "release_date": "1984-01-01"}
     with pytest.raises(sqlite3.OperationalError, match="database is locked"):
         attach_publication_years(_LockedProvenanceDb(), [], [candidate])
+
+
+def test_attach_publication_years_guards_publication_work_id_on_openlibrary_provider(
+    database,
+):
+    with transaction() as con:
+        cases = [
+            ("Google Books Row", "/works/OL901W", "google_books", "gb-123"),
+            ("Mismatched OL Provider ID", "/works/OL902W", "openlibrary", "/works/OL999W"),
+            ("Missing OL Provider ID", "/works/OL903W", "openlibrary", ""),
+            ("Empty Provider Without Verified Year", "/works/OL904W", "", ""),
+            ("Matching OL Provider", "/works/OL905W", "openlibrary", "/works/OL905W"),
+        ]
+        reads = []
+        for title, work_id, provider, provider_id in cases:
+            read_id = int(
+                con.execute(
+                    "INSERT INTO reads(title, author, rating, read_at, source) "
+                    "VALUES(?, 'A Reader', 5, '2024-01-01', 'fixture')",
+                    (title,),
+                ).lastrowid
+                or 0
+            )
+            read = dict(
+                con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+            )
+            con.execute(
+                "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+                "identity_provider_id, identity_hash) VALUES(?, ?, ?, ?, ?)",
+                (
+                    read_id,
+                    work_id,
+                    provider,
+                    provider_id,
+                    read_metadata_identity_hash(read),
+                ),
+            )
+            reads.append(read)
+
+        attach_publication_years(con, reads, [])
+
+    assert reads[0]["publication_work_id"] is None
+    assert reads[1]["publication_work_id"] is None
+    assert reads[2]["publication_work_id"] is None
+    assert reads[3]["publication_work_id"] is None
+    assert reads[4]["publication_work_id"] == "/works/OL905W"
