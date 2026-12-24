@@ -11856,14 +11856,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         )
         rating_changed = updated.get("rating") != existing["rating"]
         if excluded_now or rating_changed:
-            active_reads = [
-                dict(row)
-                for row in con.execute(
-                    "SELECT title, author, rating, exclude_from_recommendations "
-                    "FROM reads WHERE COALESCE(exclude_from_recommendations, 0) = 0"
-                ).fetchall()
-            ]
-            _scrub_deleted_read_explanations_in_connection(con, updated, active_reads)
+            _scrub_stale_read_explanations_in_connection(con, updated)
     if affects_scoring:
         clear_llm_rerank_cache(current_profile_id() or "legacy")
         job_id = enqueue_followup_job("score")
@@ -12312,6 +12305,8 @@ def create_reading_history_completion(read_id: int, payload: ReadCompletionCreat
                 )
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
+        if rating_changed:
+            _scrub_stale_read_explanations_in_connection(con, updated)
     if read_at_changed or rating_changed:
         clear_llm_rerank_cache(current_profile_id() or "legacy")
         job_id = enqueue_followup_job("score")
@@ -12407,6 +12402,8 @@ def update_reading_history_completion(
                 )
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
+        if rating_changed:
+            _scrub_stale_read_explanations_in_connection(con, updated)
     if read_at_changed or rating_changed:
         clear_llm_rerank_cache(current_profile_id() or "legacy")
         job_id = enqueue_followup_job("score")
@@ -12476,6 +12473,8 @@ def delete_reading_history_completion(read_id: int, completion_id: int):
                 read_at_updated=earliest_read_at_changed,
                 rating_updated=rating_changed,
             )
+        if rating_changed:
+            _scrub_stale_read_explanations_in_connection(con, updated)
     if read_at_changed or rating_changed:
         clear_llm_rerank_cache(current_profile_id() or "legacy")
         job_id = enqueue_followup_job("score")
@@ -13028,6 +13027,20 @@ _AUTHOR_HISTORY_REASONS = frozenset(
         "Reduced: you rated books by this author poorly",
     }
 )
+
+
+def _scrub_stale_read_explanations_in_connection(
+    con,
+    read_row: dict[str, Any],
+) -> None:
+    active_reads = [
+        dict(row)
+        for row in con.execute(
+            "SELECT title, author, rating, exclude_from_recommendations "
+            "FROM reads WHERE COALESCE(exclude_from_recommendations, 0) = 0"
+        ).fetchall()
+    ]
+    _scrub_deleted_read_explanations_in_connection(con, read_row, active_reads)
 
 
 def _scrub_deleted_read_explanations_in_connection(
