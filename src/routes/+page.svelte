@@ -843,6 +843,7 @@
       return;
     }
     if (target === "decisions") {
+      clearFiltersForView("decisions");
       go("decisions", "all");
       setSearchForView("decisions", cleaned);
       return;
