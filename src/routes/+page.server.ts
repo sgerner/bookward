@@ -684,9 +684,13 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedDiscoverCountry = isDiscoverFilterEligible
     ? (url.searchParams.get("country")?.trim() ?? "").slice(0, MAX_COUNTRY_LENGTH)
     : "";
-  const requestedDiscoverSort: DiscoverSort = isDiscoverFilterEligible
+  const rawRequestedDiscoverSort: DiscoverSort = isDiscoverFilterEligible
     ? readDiscoverSort(url.searchParams.get("sort"))
     : "score";
+  const requestedDiscoverSort: DiscoverSort =
+    rawRequestedDiscoverSort === "contrast" && hasRequestedSimilarFilter
+      ? "score"
+      : rawRequestedDiscoverSort;
   const hasRequestedDiscoverUrlFilter =
     requestedDiscoverSearch !== "" ||
     requestedDiscoverGenre !== "" ||

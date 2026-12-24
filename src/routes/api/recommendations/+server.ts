@@ -216,8 +216,8 @@ const querySchema = z
           ? value.trim().toLowerCase() || undefined
           : value,
       z
-        .enum(["score", "release_asc"], {
-          message: "Invalid sort order. Choose score or release_asc.",
+        .enum(["score", "release_asc", "contrast"], {
+          message: "Invalid sort order. Choose score, release_asc, or contrast.",
         })
         .optional(),
     ),
@@ -246,6 +246,20 @@ const querySchema = z
     {
       message:
         "Choose either semantic search or similar-book filtering, not both.",
+    },
+  )
+  .refine(
+    (data) =>
+      !(
+        data.sort === "contrast" &&
+        (data.similar_to_read !== undefined ||
+          data.similar_to_candidate !== undefined ||
+          data.similar_to_list !== undefined)
+      ),
+    {
+      path: ["sort"],
+      message:
+        "Choose either contrast sorting or similar-book filtering, not both.",
     },
   )
   .refine(

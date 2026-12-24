@@ -502,4 +502,40 @@ describe("GET /api/recommendations proxy", () => {
     expect(forwarded.searchParams.get("book_format")).toBe("print");
     expect(forwarded.searchParams.get("sort")).toBe("release_asc");
   });
+
+  it("forwards sort=contrast to engine and rejects contrast combined with similarity anchors", async () => {
+    mockedEngineWithHeaders.mockReset();
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [],
+      headers: new Headers({ "X-Bookward-Has-More": "false" }),
+    });
+
+    const okResponse = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&sort=CONTRAST&length=short&limit=12&offset=0",
+      ),
+    );
+    expect(okResponse.status).toBe(200);
+    const [okPath] = mockedEngineWithHeaders.mock.calls[0];
+    const okForwarded = new URL(`http://engine.local${okPath}`);
+    expect(okForwarded.searchParams.get("sort")).toBe("contrast");
+    expect(okForwarded.searchParams.get("length")).toBe("short");
+
+    for (const anchor of [
+      "similar_to_read=42",
+      "similar_to_candidate=99",
+      "similar_to_list=7",
+    ]) {
+      mockedEngineWithHeaders.mockReset();
+      const badResponse = await GET(
+        makeEvent(
+          `http://bookward.test/api/recommendations?status=recommended&sort=contrast&${anchor}`,
+        ),
+      );
+      expect(badResponse.status).toBe(400);
+      const body = await badResponse.json();
+      expect(body.message).toMatch(/contrast/i);
+      expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
+    }
+  });
 });

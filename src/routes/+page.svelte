@@ -2172,11 +2172,46 @@
     shortlistSort = nextSort;
     syncViewFilterUrl("saved", { shortlistSort: nextSort });
   }
+  const CONTRAST_REASON_PREFIXES = [
+    "Unexplored genre:",
+    "Rare genre for you:",
+    "Distinct genre in catalog:",
+    "New region for you:",
+    "New country for you:",
+    "Different language:",
+    "Earlier era:",
+    "Newer era:",
+    "Different era:",
+    "Distinct era:",
+    "Different mood:",
+    "Different pace:",
+    "New author outside your usual reads",
+    "Broadens your Discover variety",
+  ] as const;
+
+  function extractContrastChips(explanation: readonly string[] | undefined): string[] {
+    if (!explanation || explanation.length === 0) return [];
+    const matched = explanation.filter((line) =>
+      CONTRAST_REASON_PREFIXES.some((prefix) => line.startsWith(prefix)),
+    );
+    return (matched.length > 0 ? matched : explanation).slice(0, 3);
+  }
+
   function setDiscoverSort(value: string) {
     const nextSort = normalizeDiscoverSort(value);
     recommendationsImmediate = false;
     if (discoverSort === nextSort) return;
     discoverSort = nextSort;
+    if (
+      nextSort === "contrast" &&
+      (similarToRead !== null ||
+        similarToCandidate !== null ||
+        similarToList !== null)
+    ) {
+      similarToRead = null;
+      similarToCandidate = null;
+      similarToList = null;
+    }
     syncViewFilterUrl("discover", { discoverSort: nextSort });
   }
   function genreForView(view: FilterableView) {
@@ -7387,6 +7422,14 @@
       if (patch.savedCountry !== undefined) savedCountry = patch.savedCountry;
       if (patch.discoverSort !== undefined) {
         discoverSort = normalizeDiscoverSort(patch.discoverSort);
+      }
+      if (
+        discoverSort === "contrast" &&
+        (similarToRead !== null ||
+          similarToCandidate !== null ||
+          similarToList !== null)
+      ) {
+        discoverSort = "score";
       }
       if (patch.shortlistSort !== undefined) {
         shortlistSort = normalizeShortlistSort(patch.shortlistSort);
@@ -15650,7 +15693,7 @@
               {/if}
               {#if view === "discover" && !digestVisible}
                 <LabeledSelect
-                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-64"
                   selectClass={`select mt-1 min-h-11 w-full ${discoverSort !== "score" ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
                   label="Sort by"
                   srLabel="for recommendations"
@@ -15658,6 +15701,7 @@
                 >
                   <option value="score">Best match</option>
                   <option value="release_asc">Soonest release</option>
+                  <option value="contrast">Outside your comfort zone</option>
                 </LabeledSelect>
               {/if}
               {#if view === "saved"}
@@ -16806,7 +16850,9 @@
             {@const savedWaitLabel = view === "saved" ? formatSavedWaitTime(book.saved_at) : null}
             {@const decisionLabel = book.status === "maybe_later" ? "Maybe later" : book.status === "rejected" ? "Passed" : book.status === "dnf" ? "Did not finish" : "Read"}
             {@const decisionVariant = book.status === "maybe_later" || book.status === "dnf" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success"}
-            {@const rationaleLabel = book.status === "rejected" ? "Why Bookward showed this" : book.status === "maybe_later" || book.status === "dnf" ? "Why Bookward suggested this" : "Why this might be for you"}
+            {@const isContrastCard = view === "discover" && !digestVisible && discoverSort === "contrast" && book.status === "recommended"}
+            {@const contrastChips = isContrastCard ? extractContrastChips(book.explanation) : []}
+            {@const rationaleLabel = book.status === "rejected" ? "Why Bookward showed this" : book.status === "maybe_later" || book.status === "dnf" ? "Why Bookward suggested this" : isContrastCard ? "Why this stretches your taste" : "Why this might be for you"}
             {@const synopsisText = (book.synopsis ?? "").trim()}
             {@const synopsisExpanded = expandedSynopses.has(book.id)}
             {@const showSynopsisToggle = synopsisExpanded || (measuredSynopses.has(book.id) ? overflowingSynopses.has(book.id) : synopsisText.length > 140)}
@@ -17091,6 +17137,13 @@
                   {#if book.original_language || book.country}
                     <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-600-400" data-book-world-origin={book.id}>
                       {#if book.original_language}<span>{book.original_language}</span>{/if}{#if book.original_language && book.country}<span aria-hidden="true"> · </span>{/if}{#if book.country}<span>{book.country}</span>{/if}
+                    </div>
+                  {/if}
+                  {#if contrastChips.length > 0}
+                    <div class="mt-2 flex flex-wrap items-center gap-1.5" data-contrast-reasons={book.id}>
+                      {#each contrastChips as chip, chipIndex (`${book.id}-contrast-${chipIndex}-${chip}`)}
+                        <span class="badge badge-sm preset-tonal-surface border border-surface-300-700/60 text-xs font-medium text-surface-800-200">{chip}</span>
+                      {/each}
                     </div>
                   {/if}
                 </div>

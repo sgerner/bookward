@@ -44,6 +44,7 @@ from .atom_feed import (
     serialize_atom_feed,
 )
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
+from .contrast import rank_contrast_recommendations
 from .dnf_reasons import (
     default_dnf_affects_taste,
     normalize_dnf_reason,
@@ -6662,7 +6663,7 @@ def _validate_release_status_query(release_status: str | None) -> str | None:
     return normalized
 
 
-_VALID_RECOMMENDATION_SORTS = frozenset({"score", "release_asc"})
+_VALID_RECOMMENDATION_SORTS = frozenset({"score", "release_asc", "contrast"})
 
 
 def _validate_sort_query(sort: str | None) -> str:
@@ -6674,9 +6675,69 @@ def _validate_sort_query(sort: str | None) -> str:
     if normalized not in _VALID_RECOMMENDATION_SORTS:
         raise HTTPException(
             status_code=400,
-            detail="Invalid sort order. Choose score or release_asc.",
+            detail="Invalid sort order. Choose score, release_asc, or contrast.",
         )
     return normalized
+
+
+def _validate_contrast_sort_compatibility(
+    clean_sort: str,
+    *,
+    similar_to_read: int | None = None,
+    similar_to_candidate: int | None = None,
+    similar_to_list: int | None = None,
+) -> None:
+    if clean_sort == "contrast" and (
+        similar_to_read is not None
+        or similar_to_candidate is not None
+        or similar_to_list is not None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Choose either contrast sorting or similar-book filtering, not both.",
+        )
+
+
+def _load_contrast_read_rows(connection=None) -> list[dict[str, Any]]:
+    """Load read history enriched with genres, publication years, moods, pace, and origin."""
+    fetch = (
+        (
+            lambda sql, values=(): [
+                dict(item) for item in connection.execute(sql, values).fetchall()
+            ]
+        )
+        if connection is not None
+        else rows
+    )
+    try:
+        read_items = fetch(
+            "SELECT r.id,r.title,r.author,r.additional_authors,r.rating,r.read_at,"
+            "r.isbn,r.openlibrary_work_id,r.exclude_from_recommendations,"
+            "r.moods,r.pace,r.original_language,r.country,"
+            "m.genres AS rm_genres,m.release_date AS rm_release_date "
+            "FROM reads r "
+            "LEFT JOIN read_metadata m ON m.read_id=r.id "
+            "ORDER BY COALESCE(r.read_at, r.created_at) DESC, r.id DESC"
+        )
+    except sqlite3.OperationalError as exc:
+        if "no such table: read_metadata" not in str(exc).casefold():
+            raise
+        read_items = fetch(
+            "SELECT id,title,author,additional_authors,rating,read_at,"
+            "isbn,openlibrary_work_id,exclude_from_recommendations,"
+            "moods,pace,original_language,country "
+            "FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC"
+        )
+    if read_items:
+        try:
+            if connection is not None:
+                attach_publication_years(connection, read_items, [])
+            else:
+                with connect() as pub_con:
+                    attach_publication_years(pub_con, read_items, [])
+        except Exception:
+            pass
+    return read_items
 
 
 def _format_recommendation_item(
@@ -7623,6 +7684,12 @@ def _prepare_tracked_recommendations(
     )
     clean_release_status = _validate_release_status_query(release_status)
     clean_sort = _validate_sort_query(sort)
+    _validate_contrast_sort_compatibility(
+        clean_sort,
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+    )
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
@@ -7857,7 +7924,7 @@ def _prepare_tracked_recommendations(
             recommended_candidates = [
                 item for item in ranked if item.get("status") == "recommended"
             ]
-            if effective_track and recommended_candidates:
+            if effective_track and recommended_candidates and clean_sort != "contrast":
                 try:
                     llm_cfg = {
                         **effective_llm_rerank_settings(connection, private),
@@ -8447,6 +8514,18 @@ def _complete_tracked_recommendations(
         if sort == "release_asc":
             fallback_recommended.sort(key=release_date_sort_key)
             fallback_other.sort(key=release_date_sort_key)
+        elif sort == "contrast" and fallback_recommended:
+            _hydrate_recommendation_series_labels(
+                fallback_recommended,
+                connection=fb_connection,
+                started_series=started_series,
+            )
+            contrast_reads = _load_contrast_read_rows(fb_connection)
+            fallback_recommended = rank_contrast_recommendations(
+                fallback_recommended,
+                contrast_reads,
+                cached_vectors=None,
+            )
         elif (
             settings.exploration_enabled
             and fallback_recommended
@@ -8777,6 +8856,22 @@ def _complete_tracked_recommendations(
                 non_recommended.sort(key=release_date_sort_key)
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "explicit_sort" if recommended else "no_recommended_candidates"
+                )
+            elif sort == "contrast":
+                if recommended:
+                    _hydrate_recommendation_series_labels(
+                        recommended,
+                        connection=connection,
+                        started_series=started_series,
+                    )
+                    contrast_reads = _load_contrast_read_rows(connection)
+                    recommended = rank_contrast_recommendations(
+                        recommended,
+                        contrast_reads,
+                        cached_vectors=cached_vectors,
+                    )
+                discovery_metadata = empty_discovery_slate_diagnostics(
+                    "contrast_sort" if recommended else "no_recommended_candidates"
                 )
             elif recommended:
                 if recommended_limit is not None and status is None and offset == 0:
@@ -16250,6 +16345,12 @@ def _recommendation_rows(
     )
     clean_release_status = _validate_release_status_query(release_status)
     clean_sort = _validate_sort_query(sort)
+    _validate_contrast_sort_compatibility(
+        clean_sort,
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+    )
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
@@ -16417,6 +16518,13 @@ def _recommendation_rows(
             visible = semantic_visible
     if clean_sort == "release_asc":
         visible.sort(key=release_date_sort_key)
+    elif clean_sort == "contrast":
+        rec_items = [item for item in visible if item.get("status") == "recommended"]
+        other_items = [item for item in visible if item.get("status") != "recommended"]
+        if rec_items:
+            contrast_reads = _load_contrast_read_rows(connection)
+            rec_items = rank_contrast_recommendations(rec_items, contrast_reads)
+        visible = [*rec_items, *other_items]
     end = None if limit is None else offset + limit
     if page_summary is not None:
         page_summary["has_more"] = bool(end is not None and len(visible) > end)
@@ -16851,6 +16959,12 @@ def recommendations(
     )
     clean_release_status = _validate_release_status_query(release_status)
     clean_sort = _validate_sort_query(sort)
+    _validate_contrast_sort_compatibility(
+        clean_sort,
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+    )
     clean_length = _validate_length_query(length)
     clean_book_format = _validate_book_format_query(book_format)
     clean_narrator = normalize_contributor_credit(narrator)

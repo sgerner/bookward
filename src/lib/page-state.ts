@@ -951,10 +951,17 @@ export function readUrlViewState(
   const genre = supportsViewFilters
     ? (url.searchParams.get("genre")?.trim() ?? "").slice(0, MAX_EXCLUDE_GENRE_LENGTH)
     : "";
-  const discoverSort: DiscoverSort =
+  const rawDiscoverSort: DiscoverSort =
     view === "discover" && !digestMode
       ? normalizeDiscoverSort(url.searchParams.get("sort"))
       : "score";
+  const discoverSort: DiscoverSort =
+    rawDiscoverSort === "contrast" &&
+    (rawSimilarToRead !== null ||
+      rawSimilarToCandidate !== null ||
+      rawSimilarToList !== null)
+      ? "score"
+      : rawDiscoverSort;
   const shortlistSort: ShortlistSort =
     view === "saved"
       ? normalizeShortlistSort(url.searchParams.get("sort"))
