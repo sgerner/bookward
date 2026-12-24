@@ -231,6 +231,8 @@
     ReadingChallenge,
   } from "#lib/reading-challenges.js";
   import AssignToPromptControl from "./AssignToPromptControl.svelte";
+  import CopyCitationControl from "./CopyCitationControl.svelte";
+  import ExportReferencesControl from "./ExportReferencesControl.svelte";
   import ReadingChallengesSection from "./ReadingChallengesSection.svelte";
   import type { SpendingSourceItem } from "#lib/book-spending.js";
   import BookSpendingSection from "./BookSpendingSection.svelte";
@@ -7306,17 +7308,44 @@
     {/if}
     <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
       <p class="text-xs text-surface-700-300">Showing {visibleReadingHistory.length} of {filteredReadingHistory.length} books</p>
-      <button
-        bind:this={historySelectToggleButtonEl}
-        type="button"
-        data-history-select-toggle
-        class={`btn btn-sm btn-reflow min-h-9 shrink-0 ${historySelectMode ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
-        aria-pressed={historySelectMode}
-        onclick={toggleHistorySelectMode}
-      >
-        <Check size={14} aria-hidden="true" /> {historySelectMode ? "Done selecting" : "Select"}
-      </button>
+      <div class="flex flex-wrap items-center gap-2">
+        <ExportReferencesControl
+          books={visibleReadingHistory}
+          exportName={readingHistorySeriesFilter !== null
+            ? `bookward-reading-history-${activeStartedSeriesEntry?.display_name ?? readingHistorySeriesFilter}`
+            : activeReadingHistoryTagFilter !== "all"
+              ? `bookward-reading-history-${activeReadingHistoryTagFilter}`
+              : "bookward-reading-history"}
+          controlId="reading-history"
+          loadedCount={visibleReadingHistory.length}
+          totalCount={filteredReadingHistory.length}
+          partial={visibleReadingHistory.length < filteredReadingHistory.length}
+          scopeNoun="view"
+          includeCopyBibliography={true}
+          compact
+          onSuccess={announceActionSuccess}
+          onError={announceActionError}
+        />
+        <button
+          bind:this={historySelectToggleButtonEl}
+          type="button"
+          data-history-select-toggle
+          class={`btn btn-sm btn-reflow min-h-9 shrink-0 ${historySelectMode ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+          aria-pressed={historySelectMode}
+          onclick={toggleHistorySelectMode}
+        >
+          <Check size={14} aria-hidden="true" /> {historySelectMode ? "Done selecting" : "Select"}
+        </button>
+      </div>
     </div>
+    {#if visibleReadingHistory.length < filteredReadingHistory.length}
+      <p
+        data-reading-history-export-partial
+        class="mb-3 text-xs text-surface-700-300"
+      >
+        Reference export covers the {visibleReadingHistory.length} currently loaded books ({filteredReadingHistory.length} total matching). Load more to include additional books.
+      </p>
+    {/if}
     {#if historyBulkUndoBanner}
       <div
         data-history-bulk-undo-banner
@@ -8848,52 +8877,58 @@
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
               </p>
             {/if}
-            {#if onFindSimilar || onRequestRemoveRead || readingChallenges.length > 0}
-              <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                <div class="flex flex-wrap items-center gap-2">
-                  {#if onFindSimilar}
-                    <button
-                      type="button"
-                      data-find-similar-read={item.id}
-                      class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
-                      aria-label={`Find similar books to ${item.title} by ${contributors}`}
-                      onclick={() =>
-                        onFindSimilar({
-                          id: item.id,
-                          title: item.title,
-                          author: item.author,
-                        })}
-                    >
-                      <Sparkles size={14} aria-hidden="true" />
-                      <span>Find similar</span>
-                    </button>
-                  {/if}
-                  <AssignToPromptControl
-                    mode="read"
-                    bookId={item.id}
-                    bookTitle={item.title}
-                    challenges={readingChallenges}
-                    {profileId}
-                    {activeView}
-                    compact
-                    onChallengesUpdated={onReadingChallengesUpdated}
-                    onSuccess={announceActionSuccess}
-                    onError={announceActionError}
-                  />
-                </div>
-                {#if onRequestRemoveRead}
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <div class="flex flex-wrap items-center gap-2">
+                {#if onFindSimilar}
                   <button
                     type="button"
-                    data-remove-read-trigger={`history-${item.id}`}
-                    class="btn btn-xs btn-reflow ml-auto min-h-9 preset-tonal-error"
-                    aria-label={`Remove from read: ${item.title} by ${contributors}`}
-                    onclick={(event) =>
-                      onRequestRemoveRead({
-                        item: {
-                          id: item.id,
-                          title: item.title,
-                          author: contributors,
-                          source: item.source,
+                    data-find-similar-read={item.id}
+                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
+                    aria-label={`Find similar books to ${item.title} by ${contributors}`}
+                    onclick={() =>
+                      onFindSimilar({
+                        id: item.id,
+                        title: item.title,
+                        author: item.author,
+                      })}
+                  >
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>Find similar</span>
+                  </button>
+                {/if}
+                <AssignToPromptControl
+                  mode="read"
+                  bookId={item.id}
+                  bookTitle={item.title}
+                  challenges={readingChallenges}
+                  {profileId}
+                  {activeView}
+                  compact
+                  onChallengesUpdated={onReadingChallengesUpdated}
+                  onSuccess={announceActionSuccess}
+                  onError={announceActionError}
+                />
+                <CopyCitationControl
+                  book={item}
+                  controlId={`history-${item.id}`}
+                  compact
+                  onSuccess={announceActionSuccess}
+                  onError={announceActionError}
+                />
+              </div>
+              {#if onRequestRemoveRead}
+                <button
+                  type="button"
+                  data-remove-read-trigger={`history-${item.id}`}
+                  class="btn btn-xs btn-reflow ml-auto min-h-9 preset-tonal-error"
+                  aria-label={`Remove from read: ${item.title} by ${contributors}`}
+                  onclick={(event) =>
+                    onRequestRemoveRead({
+                      item: {
+                        id: item.id,
+                        title: item.title,
+                        author: contributors,
+                        source: item.source,
                       },
                       surface: "history",
                       listIds: visibleReadingHistory.map((entry) => entry.id),
@@ -8903,9 +8938,8 @@
                 >
                   <Trash size={13} /> Remove from read
                 </button>
-                {/if}
-              </div>
-            {/if}
+              {/if}
+            </div>
           </div>
           {#if normalizeContentWarningsNote(item.content_warnings)}
             {@const savedReadCw = normalizeContentWarningsNote(item.content_warnings)}

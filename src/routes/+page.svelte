@@ -60,6 +60,8 @@
   import LogoutMenuForm from "#lib/components/LogoutMenuForm.svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import ExternalLookupControl from "#lib/components/reader/ExternalLookupControl.svelte";
+  import CopyCitationControl from "#lib/components/reader/CopyCitationControl.svelte";
+  import ExportReferencesControl from "#lib/components/reader/ExportReferencesControl.svelte";
   import BookRelationshipsControl from "#lib/components/reader/BookRelationshipsControl.svelte";
   import CustomListPicker from "#lib/components/reader/CustomListPicker.svelte";
   import CustomListsPanel from "#lib/components/reader/CustomListsPanel.svelte";
@@ -15945,9 +15947,26 @@
                 >
                   <Copy size={15} aria-hidden="true" /> Copy checklist
                 </button>
+                <ExportReferencesControl
+                  books={shortlistBooks}
+                  exportName="bookward-shortlist"
+                  controlId="shortlist"
+                  loadedCount={shortlistBooks.length}
+                  partial={shortlistChecklistPartial}
+                  partialMessage={shortlistChecklistPartial
+                    ? `Exports the ${shortlistBooks.length} currently loaded books. Load more search results to include additional matches.`
+                    : ""}
+                  scopeNoun="view"
+                  includeCopyBibliography={true}
+                  onSuccess={announceShortlistChecklist}
+                  onError={announceActionError}
+                />
                 {#if shortlistChecklistPartial}
                   <p data-shortlist-checklist-partial class="w-full text-xs text-surface-700-300">
                     Load all search results to print or copy the checklist.
+                  </p>
+                  <p data-shortlist-export-partial class="w-full text-xs text-surface-700-300">
+                    Reference export covers the {shortlistBooks.length} currently loaded books. Load more search results to include additional matches.
                   </p>
                 {/if}
                 {#if shortlistChecklistAnnouncement}
@@ -18130,6 +18149,12 @@
                       profileId={data.user?.profile_id}
                       {activeView}
                       onChallengesUpdated={handleReadingChallengesUpdated}
+                      onSuccess={announceActionSuccess}
+                      onError={announceActionError}
+                    />
+                    <CopyCitationControl
+                      book={book}
+                      controlId={`shortlist-${book.id}`}
                       onSuccess={announceActionSuccess}
                       onError={announceActionError}
                     />
