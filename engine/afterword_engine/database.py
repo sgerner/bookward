@@ -31,6 +31,10 @@ from .file_permissions import (
     is_tolerated_chmod_error,
     record_chmod_warning_inode,
 )
+from .book_quotes import (
+    normalize_quote_tag,
+    parse_stored_quote_tags,
+)
 from .identity import (
     ReadIdentityIndex,
     _folded_author_match_key,
@@ -187,6 +191,7 @@ BOOK_HOLDS_MIGRATION_VERSION = 75
 SHELF_INVENTORY_MIGRATION_VERSION = 76
 BOOK_AWARDS_MIGRATION_VERSION = 77
 LANGUAGE_COUNTRY_MIGRATION_VERSION = 78
+QUOTE_TAGS_AND_ENTITY_NOTES_MIGRATION_VERSION = 79
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -2982,6 +2987,24 @@ MIGRATIONS = [
         ALTER TABLE reads ADD COLUMN country TEXT;
         ALTER TABLE candidates ADD COLUMN original_language TEXT;
         ALTER TABLE candidates ADD COLUMN country TEXT;
+        """,
+    ),
+    (
+        QUOTE_TAGS_AND_ENTITY_NOTES_MIGRATION_VERSION,
+        """
+        ALTER TABLE book_quotes ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+        CREATE TABLE IF NOT EXISTS entity_notes (
+            id INTEGER PRIMARY KEY,
+            entity_type TEXT NOT NULL CHECK (entity_type IN ('author', 'series')),
+            entity_key TEXT NOT NULL,
+            display_name TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(entity_type, entity_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_entity_notes_type_key
+            ON entity_notes(entity_type, entity_key);
         """,
     ),
 ]
@@ -8944,6 +8967,7 @@ _LEGACY_PERSONAL_TABLES = (
     "reading_challenges",
     "book_loans",
     "book_quotes",
+    "entity_notes",
     "book_relationships",
     "book_awards",
     "predicted_ratings",
@@ -9375,6 +9399,7 @@ def serialize_book_quote(row: Mapping[str, Any]) -> dict[str, Any]:
         "location_type": loc_type,
         "location_value": loc_value,
         "note": str(row.get("note") or ""),
+        "tags": parse_stored_quote_tags(row.get("tags")),
         "created_at": str(row.get("created_at") or ""),
         "updated_at": str(row.get("updated_at") or ""),
         "last_surfaced_at": last_surfaced_at,
@@ -9410,7 +9435,7 @@ def fetch_book_quotes_map(
             fetched.extend(
                 con.execute(
                     "SELECT id, read_id, quote_text, location_type, location_value, "
-                    "note, created_at, updated_at, last_surfaced_at "
+                    "note, tags, created_at, updated_at, last_surfaced_at "
                     f"FROM book_quotes WHERE read_id IN ({placeholders})",
                     chunk,
                 ).fetchall()
@@ -9418,7 +9443,7 @@ def fetch_book_quotes_map(
     else:
         fetched = con.execute(
             "SELECT id, read_id, quote_text, location_type, location_value, "
-            "note, created_at, updated_at, last_surfaced_at "
+            "note, tags, created_at, updated_at, last_surfaced_at "
             "FROM book_quotes"
         ).fetchall()
 
@@ -9435,19 +9460,34 @@ def select_resurfaced_quote(
     con: sqlite3.Connection,
     *,
     exclude_id: int | None = None,
+    tag: str | None = None,
 ) -> tuple[dict[str, Any] | None, int]:
     """Select the next least-recently-surfaced quote in round-robin order.
 
     Returns ``(serialized_quote_or_none, total_quotes)``. Never mutates the
-    database. If ``exclude_id`` matches the only saved quote, falls back to
-    returning that quote so single-quote libraries still have a result.
+    database. If ``exclude_id`` matches the only saved quote in scope, falls
+    back to returning that quote so single-quote sets still have a result.
+    When ``tag`` is provided, only quotes carrying that normalized theme tag
+    are eligible.
     """
     if not _table_exists(con, "book_quotes"):
         return None, 0
+    normalized_tag = normalize_quote_tag(tag) if tag is not None else ""
+    base_where: list[str] = []
+    base_params: list[Any] = []
+    if normalized_tag:
+        base_where.append(
+            "EXISTS (SELECT 1 FROM json_each(q.tags) WHERE LOWER(value) = ?)"
+        )
+        base_params.append(normalized_tag)
+
+    count_where_sql = f"WHERE {' AND '.join(base_where)}" if base_where else ""
     total_row = con.execute(
         "SELECT COUNT(*) AS total "
         "FROM book_quotes q "
-        "JOIN reads r ON r.id = q.read_id"
+        "JOIN reads r ON r.id = q.read_id "
+        f"{count_where_sql}",
+        base_params,
     ).fetchone()
     total = int(total_row["total"]) if total_row else 0
     if total <= 0:
@@ -9455,7 +9495,7 @@ def select_resurfaced_quote(
 
     base_select = (
         "SELECT q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
-        "q.note, q.created_at, q.updated_at, q.last_surfaced_at, "
+        "q.note, q.tags, q.created_at, q.updated_at, q.last_surfaced_at, "
         "r.title AS book_title, r.author AS book_author "
         "FROM book_quotes q "
         "JOIN reads r ON r.id = q.read_id "
@@ -9466,15 +9506,162 @@ def select_resurfaced_quote(
     )
     selected = None
     if exclude_id is not None and exclude_id > 0:
+        exclude_where = [*base_where, "q.id != ?"]
         selected = con.execute(
-            f"{base_select}WHERE q.id != ? {order_clause}",
-            (exclude_id,),
+            f"{base_select}WHERE {' AND '.join(exclude_where)} {order_clause}",
+            [*base_params, exclude_id],
         ).fetchone()
     if selected is None:
-        selected = con.execute(f"{base_select}{order_clause}").fetchone()
+        fallback_where_sql = (
+            f"WHERE {' AND '.join(base_where)} " if base_where else ""
+        )
+        selected = con.execute(
+            f"{base_select}{fallback_where_sql}{order_clause}",
+            base_params,
+        ).fetchone()
     if selected is None:
         return None, total
     return serialize_book_quote(dict(selected)), total
+
+
+def fetch_book_quote_tags(con: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return distinct quote theme tags with counts ordered by frequency then name."""
+    if not _table_exists(con, "book_quotes"):
+        return []
+    rows = con.execute(
+        "SELECT q.tags FROM book_quotes q JOIN reads r ON r.id = q.read_id"
+    ).fetchall()
+    counts: dict[str, int] = {}
+    for row in rows:
+        for tag_value in parse_stored_quote_tags(row["tags"]):
+            counts[tag_value] = counts.get(tag_value, 0) + 1
+    return [
+        {"tag": tag_name, "count": count}
+        for tag_name, count in sorted(
+            counts.items(), key=lambda pair: (-pair[1], pair[0])
+        )
+    ]
+
+
+def serialize_entity_note(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Serialize an entity_notes row into a consistent JSON-safe dictionary."""
+    raw_updated = row.get("updated_at")
+    updated_at = (
+        str(raw_updated).strip() or None if raw_updated is not None else None
+    )
+    return {
+        "entity_type": str(row.get("entity_type") or ""),
+        "entity_key": str(row.get("entity_key") or ""),
+        "display_name": str(row.get("display_name") or ""),
+        "note": str(row.get("note") or ""),
+        "updated_at": updated_at,
+    }
+
+
+def fetch_entity_notes_map(
+    con: sqlite3.Connection,
+    entity_type: str,
+    entity_keys: Collection[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Batch-load entity_notes for a given entity_type keyed by entity_key."""
+    if not _table_exists(con, "entity_notes"):
+        return {}
+    if entity_keys is not None:
+        unique_keys = sorted({str(k).strip() for k in entity_keys if str(k).strip()})
+        if not unique_keys:
+            return {}
+        fetched: list[sqlite3.Row] = []
+        chunk_size = 500
+        for start in range(0, len(unique_keys), chunk_size):
+            chunk = unique_keys[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            fetched.extend(
+                con.execute(
+                    "SELECT entity_type, entity_key, display_name, note, updated_at "
+                    "FROM entity_notes "
+                    f"WHERE entity_type = ? AND entity_key IN ({placeholders})",
+                    [entity_type, *chunk],
+                ).fetchall()
+            )
+    else:
+        fetched = con.execute(
+            "SELECT entity_type, entity_key, display_name, note, updated_at "
+            "FROM entity_notes "
+            "WHERE entity_type = ? "
+            "ORDER BY updated_at DESC, entity_key ASC",
+            (entity_type,),
+        ).fetchall()
+    return {
+        str(row["entity_key"]): serialize_entity_note(dict(row))
+        for row in fetched
+    }
+
+
+def fetch_entity_note(
+    con: sqlite3.Connection,
+    entity_type: str,
+    entity_keys: Collection[str],
+    *,
+    preferred_key: str | None = None,
+) -> dict[str, Any] | None:
+    """Look up a single entity note matching any of ``entity_keys``."""
+    notes_map = fetch_entity_notes_map(con, entity_type, entity_keys)
+    if not notes_map:
+        return None
+    if preferred_key and preferred_key in notes_map:
+        return notes_map[preferred_key]
+    for key in sorted(notes_map):
+        return notes_map[key]
+    return None
+
+
+def upsert_entity_note(
+    con: sqlite3.Connection,
+    *,
+    entity_type: str,
+    entity_key: str,
+    display_name: str,
+    note: str,
+) -> dict[str, Any]:
+    """Create, update, or clear (when ``note`` is empty) a persistent entity note."""
+    cleaned_key = entity_key.strip()
+    cleaned_display = display_name.strip()
+    if not note:
+        con.execute(
+            "DELETE FROM entity_notes WHERE entity_type = ? AND entity_key = ?",
+            (entity_type, cleaned_key),
+        )
+        return {
+            "entity_type": entity_type,
+            "entity_key": cleaned_key,
+            "display_name": cleaned_display,
+            "note": "",
+            "updated_at": None,
+        }
+    now_ts = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
+    con.execute(
+        "INSERT INTO entity_notes (entity_type, entity_key, display_name, note, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(entity_type, entity_key) DO UPDATE SET "
+        "display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE entity_notes.display_name END, "
+        "note = excluded.note, "
+        "updated_at = excluded.updated_at",
+        (entity_type, cleaned_key, cleaned_display, note, now_ts, now_ts),
+    )
+    saved = con.execute(
+        "SELECT entity_type, entity_key, display_name, note, updated_at "
+        "FROM entity_notes WHERE entity_type = ? AND entity_key = ?",
+        (entity_type, cleaned_key),
+    ).fetchone()
+    if saved is not None:
+        return serialize_entity_note(dict(saved))
+    return {
+        "entity_type": entity_type,
+        "entity_key": cleaned_key,
+        "display_name": cleaned_display,
+        "note": note,
+        "updated_at": now_ts,
+    }
 
 
 def _quote_resurface_now() -> datetime:

@@ -226,8 +226,11 @@ from .database import (
     unfollow_author,
     muted_series_list,
     external_link_templates_list,
+    fetch_book_quote_tags,
     fetch_book_quotes_map,
     fetch_earliest_read_at_map,
+    fetch_entity_note,
+    fetch_entity_notes_map,
     fetch_read_completions_map,
     mark_quote_surfaced,
     resolve_earliest_read_at,
@@ -250,6 +253,7 @@ from .database import (
     unmute_author,
     unmute_genre,
     unmute_series,
+    upsert_entity_note,
     upsert_read_completion,
     upsert_setting,
     upsert_settings,
@@ -257,8 +261,12 @@ from .database import (
 )
 from .book_quotes import (
     escape_like_pattern,
+    normalize_quote_tag,
+    validate_entity_note,
+    validate_entity_type,
     validate_quote_location,
     validate_quote_note,
+    validate_quote_tags,
     validate_quote_text,
 )
 from .quote_import import (
@@ -5659,6 +5667,7 @@ class BookQuoteCreateIn(BaseModel):
     location_type: Any = None
     location_value: Any = None
     note: Any = ""
+    tags: Any = None
 
 
 class BookQuoteUpdateIn(BaseModel):
@@ -5666,6 +5675,14 @@ class BookQuoteUpdateIn(BaseModel):
     location_type: Any = None
     location_value: Any = None
     note: Any = None
+    tags: Any = None
+
+
+class EntityNoteUpsertIn(BaseModel):
+    entity_type: Any = None
+    entity_key: Any = None
+    display_name: Any = ""
+    note: Any = ""
 
 
 class ReadCompletionCreateIn(BaseModel):
@@ -10555,6 +10572,12 @@ def reading_history_started_series():
                     (bucket_rank, candidate)
                 )
 
+        series_notes_map = fetch_entity_notes_map(
+            connection,
+            "series",
+            started_series.entries.keys(),
+        )
+
         results: list[dict[str, Any]] = []
         for series_key, entry in started_series.entries.items():
             counts_for_series = author_counts.get(series_key, {})
@@ -10608,6 +10631,7 @@ def reading_history_started_series():
                     else None
                 )
 
+            series_note_entry = series_notes_map.get(series_key)
             results.append(
                 {
                     "series_key": series_key,
@@ -10621,6 +10645,10 @@ def reading_history_started_series():
                     "upcoming_count": upcoming_counts.get(series_key, 0),
                     "next_candidate_title": next_title,
                     "next_candidate_volume": next_volume,
+                    "note": series_note_entry["note"] if series_note_entry else "",
+                    "note_updated_at": (
+                        series_note_entry["updated_at"] if series_note_entry else None
+                    ),
                 }
             )
     return results
@@ -10892,12 +10920,22 @@ def author_summary(
         average_rating = (
             round(sum(ratings) / len(ratings), 2) if ratings else None
         )
+        author_note_entry = fetch_entity_note(
+            connection,
+            "author",
+            match_keys,
+            preferred_key=canonical_key,
+        )
 
         return {
             "display_name": resolved_display_name,
             "canonical_key": canonical_key,
             "followed": matched_followed is not None,
             "muted": matched_muted is not None,
+            "note": author_note_entry["note"] if author_note_entry else "",
+            "note_updated_at": (
+                author_note_entry["updated_at"] if author_note_entry else None
+            ),
             "read_count": len(read_items),
             "average_rating": average_rating,
             "upcoming_count": upcoming_count,
@@ -12004,7 +12042,7 @@ def list_reading_history_quotes(read_id: int):
 
 @app.post("/api/reading-history/{read_id}/quotes", status_code=201)
 def create_reading_history_quote(read_id: int, payload: BookQuoteCreateIn):
-    """Save a new quote with optional location and note for a book in reading history."""
+    """Save a new quote with optional location, note, and theme tags for a read."""
     if read_id <= 0:
         raise HTTPException(404, "Read entry not found")
     try:
@@ -12014,9 +12052,11 @@ def create_reading_history_quote(read_id: int, payload: BookQuoteCreateIn):
             payload.location_type,
             payload.location_value,
         )
+        tags = validate_quote_tags(payload.tags)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
+    tags_json = json.dumps(tags, ensure_ascii=False)
     with transaction() as con:
         existing = con.execute(
             "SELECT id FROM reads WHERE id=?",
@@ -12025,15 +12065,15 @@ def create_reading_history_quote(read_id: int, payload: BookQuoteCreateIn):
         if not existing:
             raise HTTPException(404, "Read entry not found")
         cursor = con.execute(
-            "INSERT INTO book_quotes (read_id, quote_text, location_type, location_value, note) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (read_id, quote_text, location_type, location_value, note),
+            "INSERT INTO book_quotes (read_id, quote_text, location_type, location_value, note, tags) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (read_id, quote_text, location_type, location_value, note, tags_json),
         )
         quote_id = int(cursor.lastrowid or 0)
         created_row = dict(
             con.execute(
                 "SELECT id, read_id, quote_text, location_type, location_value, "
-                "note, created_at, updated_at, last_surfaced_at "
+                "note, tags, created_at, updated_at, last_surfaced_at "
                 "FROM book_quotes WHERE id=?",
                 (quote_id,),
             ).fetchone()
@@ -12061,15 +12101,17 @@ def update_reading_history_quote(
     location_type_updated = "location_type" in fields_set
     location_value_updated = "location_value" in fields_set
     note_updated = "note" in fields_set
+    tags_updated = "tags" in fields_set
     if not (
         quote_text_updated
         or location_type_updated
         or location_value_updated
         or note_updated
+        or tags_updated
     ):
         raise HTTPException(
             400,
-            "Provide quote_text, location_type, location_value, or note to update.",
+            "Provide quote_text, location_type, location_value, note, or tags to update.",
         )
 
     with transaction() as con:
@@ -12081,7 +12123,7 @@ def update_reading_history_quote(
             raise HTTPException(404, "Read entry not found")
         existing_quote = con.execute(
             "SELECT id, read_id, quote_text, location_type, location_value, "
-            "note, created_at, updated_at "
+            "note, tags, created_at, updated_at "
             "FROM book_quotes WHERE id=? AND read_id=?",
             (quote_id, read_id),
         ).fetchone()
@@ -12099,6 +12141,12 @@ def update_reading_history_quote(
                 if note_updated
                 else str(existing_quote["note"] or "")
             )
+            if tags_updated:
+                next_tags_json = json.dumps(
+                    validate_quote_tags(payload.tags), ensure_ascii=False
+                )
+            else:
+                next_tags_json = str(existing_quote["tags"] or "[]")
             if location_type_updated or location_value_updated:
                 raw_loc_type = (
                     payload.location_type
@@ -12128,7 +12176,7 @@ def update_reading_history_quote(
 
         con.execute(
             "UPDATE book_quotes "
-            "SET quote_text=?, location_type=?, location_value=?, note=?, "
+            "SET quote_text=?, location_type=?, location_value=?, note=?, tags=?, "
             "updated_at=CURRENT_TIMESTAMP "
             "WHERE id=? AND read_id=?",
             (
@@ -12136,6 +12184,7 @@ def update_reading_history_quote(
                 next_loc_type,
                 next_loc_value,
                 next_note,
+                next_tags_json,
                 quote_id,
                 read_id,
             ),
@@ -12143,7 +12192,7 @@ def update_reading_history_quote(
         updated_row = dict(
             con.execute(
                 "SELECT id, read_id, quote_text, location_type, location_value, "
-                "note, created_at, updated_at, last_surfaced_at "
+                "note, tags, created_at, updated_at, last_surfaced_at "
                 "FROM book_quotes WHERE id=?",
                 (quote_id,),
             ).fetchone()
@@ -12190,6 +12239,7 @@ def delete_reading_history_quote(read_id: int, quote_id: int):
 def search_book_quotes(
     q: str = "",
     read_id: int | None = None,
+    tag: str = "",
     limit: int = 50,
 ):
     """Search saved book quotes across the active profile's reading history."""
@@ -12199,12 +12249,19 @@ def search_book_quotes(
         raise HTTPException(400, "limit must be between 1 and 200.")
 
     term = q.strip()
+    normalized_tag = normalize_quote_tag(tag)
     where_clauses: list[str] = []
     params: list[Any] = []
 
     if read_id is not None:
         where_clauses.append("q.read_id = ?")
         params.append(read_id)
+
+    if normalized_tag:
+        where_clauses.append(
+            "EXISTS (SELECT 1 FROM json_each(q.tags) WHERE LOWER(value) = ?)"
+        )
+        params.append(normalized_tag)
 
     if term:
         pattern = f"%{escape_like_pattern(term.casefold())}%"
@@ -12229,7 +12286,7 @@ def search_book_quotes(
         total = int(total_row["total"]) if total_row else 0
         matched_rows = con.execute(
             "SELECT q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
-            "q.note, q.created_at, q.updated_at, q.last_surfaced_at, "
+            "q.note, q.tags, q.created_at, q.updated_at, q.last_surfaced_at, "
             "r.title AS book_title, r.author AS book_author "
             "FROM book_quotes q "
             "JOIN reads r ON r.id = q.read_id "
@@ -12245,20 +12302,38 @@ def search_book_quotes(
     }
 
 
+@app.get("/api/quotes/tags")
+def list_book_quote_tags():
+    """Return distinct quote theme tags with counts for the active profile."""
+    with connect() as con:
+        tags = fetch_book_quote_tags(con)
+    return {
+        "tags": tags,
+        "total": len(tags),
+    }
+
+
 class QuoteResurfaceAdvanceIn(BaseModel):
     exclude_id: int | None = None
+    tag: str | None = None
 
 
 @app.get("/api/quotes/resurface")
 def resurface_book_quote(
     exclude_id: int | None = None,
+    tag: str | None = None,
 ):
     """Preview the next least-recently-surfaced saved quote without mutating state."""
     if exclude_id is not None and exclude_id <= 0:
         raise HTTPException(400, "exclude_id must be a positive integer.")
 
+    normalized_tag = normalize_quote_tag(tag) if tag is not None else ""
     with connect() as con:
-        selected, total = select_resurfaced_quote(con, exclude_id=exclude_id)
+        selected, total = select_resurfaced_quote(
+            con,
+            exclude_id=exclude_id,
+            tag=normalized_tag or None,
+        )
 
     return {
         "quote": selected,
@@ -12270,6 +12345,7 @@ def resurface_book_quote(
 def advance_resurfaced_book_quote(
     payload: QuoteResurfaceAdvanceIn | None = Body(default=None),
     exclude_id: int | None = None,
+    tag: str | None = None,
 ):
     """Select the next saved quote in round-robin order and stamp it as surfaced."""
     effective_exclude_id = (
@@ -12280,15 +12356,24 @@ def advance_resurfaced_book_quote(
     if effective_exclude_id is not None and effective_exclude_id <= 0:
         raise HTTPException(400, "exclude_id must be a positive integer.")
 
+    raw_tag = (
+        payload.tag
+        if payload is not None and payload.tag is not None
+        else tag
+    )
+    normalized_tag = normalize_quote_tag(raw_tag) if raw_tag is not None else ""
+
     with transaction() as con:
         selected, total = select_resurfaced_quote(
-            con, exclude_id=effective_exclude_id
+            con,
+            exclude_id=effective_exclude_id,
+            tag=normalized_tag or None,
         )
         if selected is not None:
             mark_quote_surfaced(con, int(selected["id"]))
             refreshed = con.execute(
                 "SELECT q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
-                "q.note, q.created_at, q.updated_at, q.last_surfaced_at, "
+                "q.note, q.tags, q.created_at, q.updated_at, q.last_surfaced_at, "
                 "r.title AS book_title, r.author AS book_author "
                 "FROM book_quotes q "
                 "JOIN reads r ON r.id = q.read_id "
@@ -12302,6 +12387,153 @@ def advance_resurfaced_book_quote(
         "quote": selected,
         "total": total,
     }
+
+
+def _resolve_canonical_entity_key(
+    entity_type: str,
+    raw_key: Any,
+    raw_display_name: Any = "",
+) -> tuple[str, str]:
+    """Canonicalize an author or series key and display name for entity_notes."""
+    key_text = str(raw_key or "").strip() if isinstance(raw_key, str) else ""
+    display_text = (
+        str(raw_display_name or "").strip()
+        if isinstance(raw_display_name, str)
+        else ""
+    )
+    if len(key_text) > 256 or len(display_text) > 256:
+        raise ValueError("Entity key or display name is too long.")
+    if not key_text and not display_text:
+        raise ValueError("Entity key is required.")
+
+    if entity_type == "author":
+        normalized_entry = normalize_muted_author_entry(
+            display_text or key_text,
+            key=key_text or None,
+        )
+        canonical_key = normalized_entry["key"] if normalized_entry else ""
+        if not canonical_key and key_text:
+            canon_raw = book_canonical_author_key(key_text)
+            canonical_key = _folded_author_match_key(canon_raw) or canon_raw
+        resolved_display = (
+            display_text
+            or (normalized_entry["name"] if normalized_entry else "")
+            or key_text
+        )
+    else:
+        canonical_key = canonical_series_key(key_text or display_text) or ""
+        resolved_display = display_text or key_text
+
+    if not canonical_key:
+        raise ValueError("Valid entity key is required.")
+    return canonical_key, resolved_display
+
+
+@app.get("/api/entity-notes")
+def get_entity_notes(
+    entity_type: str | None = None,
+    entity_key: str | None = None,
+):
+    """List or fetch persistent personal notes for authors or series."""
+    resolved_type: str | None = None
+    if entity_type is not None and entity_type.strip() != "":
+        try:
+            resolved_type = validate_entity_type(entity_type)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    if entity_key is not None and entity_key.strip() != "":
+        if resolved_type is None:
+            raise HTTPException(
+                400,
+                "entity_type is required when entity_key is provided.",
+            )
+        try:
+            canonical_key, _ = _resolve_canonical_entity_key(
+                resolved_type,
+                entity_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        with connect() as con:
+            found = fetch_entity_note(
+                con,
+                resolved_type,
+                [canonical_key],
+                preferred_key=canonical_key,
+            )
+        return {
+            "note": found
+            if found is not None
+            else {
+                "entity_type": resolved_type,
+                "entity_key": canonical_key,
+                "display_name": "",
+                "note": "",
+                "updated_at": None,
+            }
+        }
+
+    with connect() as con:
+        if resolved_type is not None:
+            notes = list(fetch_entity_notes_map(con, resolved_type).values())
+        else:
+            notes = [
+                *fetch_entity_notes_map(con, "author").values(),
+                *fetch_entity_notes_map(con, "series").values(),
+            ]
+    return {"notes": notes, "total": len(notes)}
+
+
+@app.put("/api/entity-notes")
+def save_entity_note(payload: EntityNoteUpsertIn):
+    """Create, update, or clear (when blank) a persistent author or series note."""
+    try:
+        entity_type = validate_entity_type(payload.entity_type)
+        canonical_key, resolved_display = _resolve_canonical_entity_key(
+            entity_type,
+            payload.entity_key,
+            payload.display_name,
+        )
+        note_text = validate_entity_note(payload.note)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    with transaction() as con:
+        saved = upsert_entity_note(
+            con,
+            entity_type=entity_type,
+            entity_key=canonical_key,
+            display_name=resolved_display,
+            note=note_text,
+        )
+    return saved
+
+
+@app.delete("/api/entity-notes")
+def clear_entity_note(
+    entity_type: str,
+    entity_key: str,
+):
+    """Clear a persistent personal note for an author or series."""
+    try:
+        resolved_type = validate_entity_type(entity_type)
+        canonical_key, _ = _resolve_canonical_entity_key(
+            resolved_type,
+            entity_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    with transaction() as con:
+        cleared = upsert_entity_note(
+            con,
+            entity_type=resolved_type,
+            entity_key=canonical_key,
+            display_name="",
+            note="",
+        )
+    return {**cleared, "deleted": True}
 
 
 def _evict_profile_rated_read_vector_cache() -> None:

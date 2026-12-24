@@ -1,13 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
   MAX_BOOK_QUOTE_NOTE_LENGTH,
+  MAX_BOOK_QUOTE_TAG_LENGTH,
+  MAX_BOOK_QUOTE_TAGS,
   MAX_BOOK_QUOTE_TEXT_LENGTH,
+  MAX_ENTITY_NOTE_LENGTH,
   formatQuoteLocationBadge,
   formatQuoteTimestamp,
+  normalizeBookQuoteTag,
   normalizeBookQuoteText,
   parseBookQuoteLocation,
   parseBookQuoteNote,
+  parseBookQuoteTagInput,
+  parseBookQuoteTags,
   parseBookQuoteText,
+  parseEntityNote,
+  parseEntityNoteType,
 } from "./reading-history-quotes";
 
 describe("reading-history-quotes helpers", () => {
@@ -80,5 +88,49 @@ describe("reading-history-quotes helpers", () => {
     expect(formatQuoteLocationBadge("percent", "45")).toBe("45%");
     expect(formatQuoteLocationBadge(null, null)).toBe("");
     expect(formatQuoteTimestamp("2026-04-12 10:15:00")).toBe("2026-04-12");
+  });
+
+  it("normalizes, deduplicates, and validates quote theme tags", () => {
+    expect(normalizeBookQuoteTag("  Found   Family ")).toBe("found family");
+    expect(parseBookQuoteTags(null)).toEqual({ ok: true, value: [] });
+    expect(parseBookQuoteTags([" Craft ", "GRIEF", "craft", "  "])).toEqual({
+      ok: true,
+      value: ["craft", "grief"],
+    });
+    expect(parseBookQuoteTagInput(" Craft, grief,  CRAFT ,  ")).toEqual({
+      ok: true,
+      value: ["craft", "grief"],
+    });
+
+    expect(parseBookQuoteTags("craft").ok).toBe(false);
+    expect(parseBookQuoteTags([123]).ok).toBe(false);
+    expect(
+      parseBookQuoteTags(["x".repeat(MAX_BOOK_QUOTE_TAG_LENGTH + 1)]).ok,
+    ).toBe(false);
+    expect(
+      parseBookQuoteTags(
+        Array.from({ length: MAX_BOOK_QUOTE_TAGS + 1 }, (_, i) => `tag-${i}`),
+      ).ok,
+    ).toBe(false);
+  });
+
+  it("validates entity note types and bounds", () => {
+    expect(parseEntityNoteType("Author")).toEqual({ ok: true, value: "author" });
+    expect(parseEntityNoteType("  SERIES ")).toEqual({
+      ok: true,
+      value: "series",
+    });
+    expect(parseEntityNoteType("publisher").ok).toBe(false);
+    expect(parseEntityNoteType(123).ok).toBe(false);
+
+    expect(parseEntityNote(null)).toEqual({ ok: true, value: "" });
+    expect(parseEntityNote("  Line 1\r\nLine 2  ")).toEqual({
+      ok: true,
+      value: "Line 1\nLine 2",
+    });
+    expect(parseEntityNote(42).ok).toBe(false);
+    expect(
+      parseEntityNote("n".repeat(MAX_ENTITY_NOTE_LENGTH + 1)).ok,
+    ).toBe(false);
   });
 });

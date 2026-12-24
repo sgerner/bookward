@@ -184,11 +184,14 @@
     MAX_BOOK_QUOTE_LOCATION_LENGTH,
     MAX_BOOK_QUOTE_NOTE_LENGTH,
     MAX_BOOK_QUOTE_TEXT_LENGTH,
+    MAX_ENTITY_NOTE_LENGTH,
     formatQuoteLocationBadge,
     formatQuoteTimestamp,
     parseBookQuoteLocation,
     parseBookQuoteNote,
+    parseBookQuoteTagInput,
     parseBookQuoteText,
+    parseEntityNote,
   } from "#lib/reading-history-quotes.js";
   import {
     BOOK_FORMAT_OPTIONS,
@@ -373,6 +376,7 @@
     BookQuote,
     BookQuoteLocationType,
     BookQuoteSearchResult,
+    QuoteThemeTagCount,
     OptimisticFactory,
     QuoteImportCommitResponse,
     QuoteImportPreviewResponse,
@@ -788,6 +792,10 @@
   const noopSubmit: SubmitFunction = () => {};
   let startedSeriesOpen = $state(true);
   let startedSeries = $state<StartedSeriesSummaryItem[]>([]);
+  let editingSeriesNoteKey = $state<string | null>(null);
+  let seriesNoteDraft = $state("");
+  let seriesNoteSavingKey = $state<string | null>(null);
+  let seriesNoteError = $state("");
   let startedSeriesState = $state<"idle" | "loading" | "ready" | "error">(
     "idle",
   );
@@ -878,6 +886,7 @@
     location_type: BookQuoteLocationType | "";
     location_value: string;
     note: string;
+    tagsText: string;
   };
   type EditingQuoteDraft = QuoteDraft & { id: number };
 
@@ -892,12 +901,16 @@
 
   let quotesSearchOpen = $state(false);
   let quotesSearchQuery = $state("");
+  let quotesSearchTag = $state("");
   let quotesSearchState = $state<"idle" | "loading" | "ready" | "error">("idle");
   let quotesSearchResults = $state<BookQuoteSearchResult[]>([]);
   let quotesSearchTotal = $state(0);
   let quotesSearchError = $state("");
   let quotesSearchRequestSeq = 0;
   let quotesSearchAbortController: AbortController | null = null;
+  let quoteThemeTags = $state<QuoteThemeTagCount[]>([]);
+  let quoteThemeTagsRequestSeq = 0;
+  let quoteThemeTagsAbortController: AbortController | null = null;
 
   const MAX_QUOTE_IMPORT_BYTES = 10_000_000;
   let quotesImportOpen = $state(false);
@@ -998,11 +1011,13 @@
           location_type: "",
           location_value: "",
           note: "",
+          tagsText: "",
         },
       };
     }
     clearNewQuoteError(item.id);
     clearQuoteActionError(item.id);
+    void loadQuoteThemeTags();
     await tick();
     if (typeof document !== "undefined") {
       document.getElementById(`new-book-quote-text-${item.id}`)?.focus();
@@ -1042,10 +1057,12 @@
         location_type: quote.location_type ?? "",
         location_value: quote.location_value ?? "",
         note: quote.note ?? "",
+        tagsText: Array.isArray(quote.tags) ? quote.tags.join(", ") : "",
       },
     };
     clearEditQuoteError(item.id);
     clearQuoteActionError(item.id);
+    void loadQuoteThemeTags();
     await tick();
     if (typeof document !== "undefined") {
       document
@@ -1122,6 +1139,16 @@
         ?.focus({ preventScroll: true });
       return;
     }
+    const parsedTags = parseBookQuoteTagInput(draft.tagsText);
+    if (!parsedTags.ok) {
+      newQuoteErrors = { ...newQuoteErrors, [item.id]: parsedTags.message };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      document
+        .getElementById(`new-book-quote-tags-${item.id}`)
+        ?.focus({ preventScroll: true });
+      return;
+    }
 
     const requestCacheKey = activeCacheKey;
     const generation = readingHistoryGeneration;
@@ -1147,6 +1174,7 @@
           location_type: parsedLocation.location_type,
           location_value: parsedLocation.location_value,
           note: parsedNote.value,
+          tags: parsedTags.value,
         }),
       });
       const payload = (await response.json().catch(() => ({}))) as {
@@ -1168,9 +1196,10 @@
         remaining.delete(item.id);
         pendingQuoteReadIds = remaining;
         await closeNewQuoteForm(item.id, true);
+        void loadQuoteThemeTags();
         if (quotesSearchOpen) {
-          void runQuotesSearch(quotesSearchQuery);
-          void loadResurfacedQuote({ markSurfaced: false });
+          void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
+          void loadResurfacedQuote({ markSurfaced: false, tag: quotesSearchTag });
         }
       }
       announceActionSuccess(`Saved quote for ${item.title}.`);
@@ -1235,6 +1264,16 @@
         ?.focus({ preventScroll: true });
       return;
     }
+    const parsedTags = parseBookQuoteTagInput(draft.tagsText);
+    if (!parsedTags.ok) {
+      editQuoteErrors = { ...editQuoteErrors, [item.id]: parsedTags.message };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      document
+        .getElementById(`edit-book-quote-tags-${item.id}-${draft.id}`)
+        ?.focus({ preventScroll: true });
+      return;
+    }
 
     const requestCacheKey = activeCacheKey;
     const generation = readingHistoryGeneration;
@@ -1262,6 +1301,7 @@
             location_type: parsedLocation.location_type,
             location_value: parsedLocation.location_value,
             note: parsedNote.value,
+            tags: parsedTags.value,
           }),
         },
       );
@@ -1284,9 +1324,10 @@
         remaining.delete(item.id);
         pendingQuoteReadIds = remaining;
         await closeEditQuoteForm(item.id, draft.id);
+        void loadQuoteThemeTags();
         if (quotesSearchOpen) {
-          void runQuotesSearch(quotesSearchQuery);
-          void loadResurfacedQuote({ markSurfaced: false });
+          void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
+          void loadResurfacedQuote({ markSurfaced: false, tag: quotesSearchTag });
         }
       }
       announceActionSuccess(`Updated quote for ${item.title}.`);
@@ -1367,9 +1408,10 @@
             ) as HTMLElement | null);
           fallbackTarget?.focus({ preventScroll: true });
         }
+        void loadQuoteThemeTags();
         if (quotesSearchOpen) {
-          void runQuotesSearch(quotesSearchQuery);
-          void loadResurfacedQuote({ markSurfaced: false });
+          void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
+          void loadResurfacedQuote({ markSurfaced: false, tag: quotesSearchTag });
         }
       }
       announceActionSuccess(`Removed quote from ${item.title}.`);
@@ -1391,7 +1433,41 @@
     }
   }
 
-  async function runQuotesSearch(rawQuery: string) {
+  async function loadQuoteThemeTags() {
+    const seq = ++quoteThemeTagsRequestSeq;
+    quoteThemeTagsAbortController?.abort();
+    const controller = new AbortController();
+    quoteThemeTagsAbortController = controller;
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      seq !== quoteThemeTagsRequestSeq ||
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    try {
+      const response = await fetch("/api/quotes/tags", {
+        headers: { ...profileHeaders },
+        signal: controller.signal,
+      });
+      if (!response.ok) return;
+      const payload = (await response.json().catch(() => null)) as {
+        tags?: QuoteThemeTagCount[];
+      } | null;
+      if (isStale() || !payload || !Array.isArray(payload.tags)) return;
+      quoteThemeTags = payload.tags.filter(
+        (entry): entry is QuoteThemeTagCount =>
+          Boolean(entry && typeof entry.tag === "string" && typeof entry.count === "number"),
+      );
+    } catch {
+      // Theme tag suggestions are non-fatal enhancements; keep current list on abort/network error.
+    }
+  }
+
+  async function runQuotesSearch(
+    rawQuery: string,
+    rawTag: string = quotesSearchTag,
+  ) {
     const seq = ++quotesSearchRequestSeq;
     quotesSearchAbortController?.abort();
     const controller = new AbortController();
@@ -1410,6 +1486,10 @@
     const trimmed = rawQuery.trim();
     if (trimmed) {
       params.set("q", trimmed);
+    }
+    const trimmedTag = rawTag.trim().toLowerCase();
+    if (trimmedTag) {
+      params.set("tag", trimmedTag);
     }
     params.set("limit", "50");
 
@@ -1449,6 +1529,7 @@
   async function loadResurfacedQuote(options?: {
     excludeId?: number | null;
     markSurfaced?: boolean;
+    tag?: string;
   }) {
     const seq = ++resurfacedQuoteRequestSeq;
     resurfacedQuoteAbortController?.abort();
@@ -1467,25 +1548,38 @@
     const excludeId =
       options?.excludeId && options.excludeId > 0 ? options.excludeId : null;
     const isAdvance = Boolean(options?.markSurfaced);
+    const activeTag = (
+      options?.tag !== undefined ? options.tag : quotesSearchTag
+    )
+      .trim()
+      .toLowerCase();
 
     try {
       let response: Response;
       if (isAdvance) {
+        const postBody: Record<string, unknown> = {};
+        if (excludeId !== null) {
+          postBody.exclude_id = excludeId;
+        }
+        if (activeTag) {
+          postBody.tag = activeTag;
+        }
         response = await fetch("/api/quotes/resurface", {
           method: "POST",
           headers: {
             "content-type": "application/json",
             ...profileHeaders,
           },
-          body: JSON.stringify(
-            excludeId !== null ? { exclude_id: excludeId } : {},
-          ),
+          body: JSON.stringify(postBody),
           signal: controller.signal,
         });
       } else {
         const params = new URLSearchParams();
         if (excludeId !== null) {
           params.set("exclude_id", String(excludeId));
+        }
+        if (activeTag) {
+          params.set("tag", activeTag);
         }
         const qs = params.toString();
         const url = qs ? `/api/quotes/resurface?${qs}` : "/api/quotes/resurface";
@@ -1525,14 +1619,23 @@
     }
   }
 
+  function selectQuotesThemeTag(tag: string) {
+    const normalized = tag.trim().toLowerCase();
+    const nextTag = normalized && quotesSearchTag === normalized ? "" : normalized;
+    quotesSearchTag = nextTag;
+    void runQuotesSearch(quotesSearchQuery, nextTag);
+    void loadResurfacedQuote({ markSurfaced: false, tag: nextTag });
+  }
+
   async function toggleQuotesSearchPanel() {
     quotesSearchOpen = !quotesSearchOpen;
     if (quotesSearchOpen) {
+      void loadQuoteThemeTags();
       if (quotesSearchState === "idle") {
-        void runQuotesSearch(quotesSearchQuery);
+        void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
       }
       if (resurfacedQuoteState === "idle") {
-        void loadResurfacedQuote({ markSurfaced: false });
+        void loadResurfacedQuote({ markSurfaced: false, tag: quotesSearchTag });
       }
       await tick();
       if (typeof document !== "undefined") {
@@ -1541,6 +1644,7 @@
     } else {
       quotesSearchAbortController?.abort();
       resurfacedQuoteAbortController?.abort();
+      quoteThemeTagsAbortController?.abort();
       await tick();
       if (typeof document !== "undefined") {
         (
@@ -1553,10 +1657,143 @@
   }
 
   function clearQuotesSearch() {
+    const hadTag = Boolean(quotesSearchTag);
     quotesSearchQuery = "";
-    void runQuotesSearch("");
+    quotesSearchTag = "";
+    void runQuotesSearch("", "");
+    if (hadTag) {
+      void loadResurfacedQuote({ markSurfaced: false, tag: "" });
+    }
     if (typeof document !== "undefined") {
       document.getElementById("reading-history-quotes-search")?.focus();
+    }
+  }
+
+  async function openSeriesNoteEditor(series: StartedSeriesSummaryItem) {
+    if (seriesNoteSavingKey) return;
+    if (editingSeriesNoteKey === series.series_key) {
+      await closeSeriesNoteEditor(series.series_key);
+      return;
+    }
+    editingSeriesNoteKey = series.series_key;
+    seriesNoteDraft = series.note ?? "";
+    seriesNoteError = "";
+    await tick();
+    if (typeof document !== "undefined") {
+      document
+        .getElementById(`started-series-note-input-${series.series_key}`)
+        ?.focus();
+    }
+  }
+
+  async function closeSeriesNoteEditor(seriesKey?: string) {
+    if (seriesNoteSavingKey) return;
+    const targetKey = seriesKey ?? editingSeriesNoteKey;
+    editingSeriesNoteKey = null;
+    seriesNoteDraft = "";
+    seriesNoteError = "";
+    if (targetKey) {
+      await tick();
+      if (typeof document !== "undefined") {
+        (
+          document.querySelector(
+            `[data-started-series-note-toggle="${CSS.escape(targetKey)}"]`,
+          ) as HTMLElement | null
+        )?.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  async function saveSeriesNote(
+    series: StartedSeriesSummaryItem,
+    nextRawNote?: string,
+  ) {
+    if (seriesNoteSavingKey) return;
+    const rawValue = nextRawNote !== undefined ? nextRawNote : seriesNoteDraft;
+    const parsed = parseEntityNote(rawValue);
+    if (!parsed.ok) {
+      seriesNoteError = parsed.message;
+      await tick();
+      document
+        .getElementById(`started-series-note-input-${series.series_key}`)
+        ?.focus();
+      return;
+    }
+
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    seriesNoteSavingKey = series.series_key;
+    seriesNoteError = "";
+
+    try {
+      const response = await fetch("/api/entity-notes", {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          entity_type: "series",
+          entity_key: series.series_key,
+          display_name: series.display_name,
+          note: parsed.value,
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        note?: string;
+        updated_at?: string | null;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Series note could not be saved."),
+        );
+      }
+      if (isStale()) return;
+      const savedNote =
+        typeof payload.note === "string" ? payload.note : parsed.value;
+      const savedUpdatedAt =
+        typeof payload.updated_at === "string" ? payload.updated_at : null;
+      startedSeries = startedSeries.map((entry) =>
+        entry.series_key === series.series_key
+          ? {
+              ...entry,
+              note: savedNote,
+              note_updated_at: savedUpdatedAt,
+            }
+          : entry,
+      );
+      seriesNoteSavingKey = null;
+      editingSeriesNoteKey = null;
+      seriesNoteDraft = "";
+      await tick();
+      if (typeof document !== "undefined") {
+        (
+          document.querySelector(
+            `[data-started-series-note-toggle="${CSS.escape(series.series_key)}"]`,
+          ) as HTMLElement | null
+        )?.focus({ preventScroll: true });
+      }
+      announceActionSuccess(
+        savedNote
+          ? `Saved note for ${series.display_name}.`
+          : `Cleared note for ${series.display_name}.`,
+      );
+    } catch (error) {
+      const message = clientFetchErrorMessage(
+        error,
+        "Series note could not be saved.",
+      );
+      if (!isStale()) {
+        seriesNoteError = message;
+        seriesNoteSavingKey = null;
+      }
+      announceActionError(message);
     }
   }
 
@@ -6274,10 +6511,13 @@
                 {@const active = readingHistorySeriesFilter === series.series_key}
                 {@const mutePendingKey = `mute-series-${series.series_key}`}
                 {@const mutePending = isPending ? isPending(mutePendingKey) : false}
+                {@const isEditingSeriesNote = editingSeriesNoteKey === series.series_key}
+                {@const isSavingSeriesNote = seriesNoteSavingKey === series.series_key}
                 <div
                   data-started-series-row={series.series_key}
-                  class={`flex flex-col gap-2.5 py-3 md:flex-row md:items-center md:justify-between ${active ? "-mx-2 rounded-lg bg-primary-500/10 px-2" : ""}`}
+                  class={`flex flex-col gap-2.5 py-3 ${active ? "-mx-2 rounded-lg bg-primary-500/10 px-2" : ""}`}
                 >
+                  <div class="flex flex-col gap-2.5 md:flex-row md:items-center md:justify-between">
                   <button
                     type="button"
                     data-started-series-select={series.series_key}
@@ -6311,6 +6551,14 @@
                         Next: {series.next_candidate_title}
                       </span>
                     {/if}
+                    {#if series.note?.trim()}
+                      <span
+                        data-started-series-note-preview={series.series_key}
+                        class="text-reflow w-full text-xs text-surface-700-300"
+                      >
+                        Note: {series.note}
+                      </span>
+                    {/if}
                   </button>
                   <div class="flex shrink-0 flex-wrap items-center gap-2">
                     <button
@@ -6321,6 +6569,17 @@
                       onclick={() => toggleSeriesFilter(series.series_key)}
                     >
                       {active ? "Filtering reads" : "Filter reads"}
+                    </button>
+                    <button
+                      type="button"
+                      data-started-series-note-toggle={series.series_key}
+                      aria-expanded={isEditingSeriesNote}
+                      aria-label={series.note?.trim() ? `Edit series note for ${series.display_name}` : `Add series note for ${series.display_name}`}
+                      class={`btn btn-xs btn-reflow min-h-10 ${series.note?.trim() ? "preset-tonal-secondary" : "preset-tonal-surface"}`}
+                      onclick={() => void openSeriesNoteEditor(series)}
+                    >
+                      <Pencil size={12} aria-hidden="true" />
+                      <span>{series.note?.trim() ? "Edit note" : "Add note"}</span>
                     </button>
                     {#if onOpenSeriesInView}
                       {#if series.shortlist_count > 0}
@@ -6377,6 +6636,86 @@
                       </form>
                     {/if}
                   </div>
+                  </div>
+                  {#if isEditingSeriesNote}
+                    <form
+                      novalidate
+                      data-started-series-note-form={series.series_key}
+                      aria-label={`Personal note for series ${series.display_name}`}
+                      class="space-y-2 rounded-lg border border-surface-300-700/50 bg-surface-50-950/70 p-3"
+                      onsubmit={(event) => {
+                        event.preventDefault();
+                        void saveSeriesNote(series);
+                      }}
+                    >
+                      <label
+                        for={`started-series-note-input-${series.series_key}`}
+                        class="block text-xs font-medium text-surface-800-200"
+                      >
+                        Series note for {series.display_name}
+                      </label>
+                      <textarea
+                        id={`started-series-note-input-${series.series_key}`}
+                        data-started-series-note-input={series.series_key}
+                        rows="3"
+                        maxlength={MAX_ENTITY_NOTE_LENGTH}
+                        placeholder="Reading order, character reminders, or where you left off…"
+                        value={seriesNoteDraft}
+                        readonly={isSavingSeriesNote}
+                        aria-busy={isSavingSeriesNote}
+                        oninput={(event) => {
+                          if (isSavingSeriesNote) return;
+                          seriesNoteDraft = (event.currentTarget as HTMLTextAreaElement).value;
+                          seriesNoteError = "";
+                        }}
+                        onkeydown={(event) => {
+                          if (event.key === "Escape" && !isSavingSeriesNote) {
+                            event.preventDefault();
+                            void closeSeriesNoteEditor(series.series_key);
+                          }
+                        }}
+                        class="textarea w-full rounded-lg px-2.5 py-1.5 text-xs preset-tonal-surface"
+                      ></textarea>
+                      {#if seriesNoteError}
+                        <InlineAlert message={seriesNoteError} size="sm" />
+                      {/if}
+                      <div class="flex flex-wrap items-center gap-2">
+                        <button
+                          type="submit"
+                          data-started-series-note-save={series.series_key}
+                          aria-disabled={isSavingSeriesNote || undefined}
+                          aria-busy={isSavingSeriesNote}
+                          class="btn btn-xs btn-reflow min-h-8 preset-filled-primary-500"
+                        >
+                          {#if isSavingSeriesNote}
+                            <RefreshCw size={12} class="animate-spin" aria-hidden="true" />
+                          {/if}
+                          <span>Save note</span>
+                        </button>
+                        {#if series.note?.trim()}
+                          <button
+                            type="button"
+                            data-started-series-note-clear={series.series_key}
+                            aria-disabled={isSavingSeriesNote || undefined}
+                            aria-busy={isSavingSeriesNote}
+                            class="btn btn-xs btn-reflow min-h-8 preset-tonal-error"
+                            onclick={() => void saveSeriesNote(series, "")}
+                          >
+                            Clear note
+                          </button>
+                        {/if}
+                        <button
+                          type="button"
+                          data-started-series-note-cancel={series.series_key}
+                          aria-disabled={isSavingSeriesNote || undefined}
+                          class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                          onclick={() => void closeSeriesNoteEditor(series.series_key)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  {/if}
                 </div>
               {/each}
             </div>
@@ -6800,6 +7139,11 @@
         </div>
       </div>
     </div>
+    <datalist id="reading-history-quote-theme-suggestions">
+      {#each quoteThemeTags as entry (entry.tag)}
+        <option value={entry.tag}></option>
+      {/each}
+    </datalist>
     {#if quotesSearchOpen}
       <section
         id="reading-history-quotes-search-panel"
@@ -6807,6 +7151,37 @@
         aria-label="Search saved quotes across your library"
         class="card mb-5 min-w-0 preset-tonal-surface p-4"
       >
+        {#if quoteThemeTags.length > 0 || quotesSearchTag}
+          <div
+            role="group"
+            aria-label="Filter quotes by theme"
+            data-quotes-theme-filters
+            class="mb-3 flex flex-wrap items-center gap-1.5"
+          >
+            <button
+              type="button"
+              data-quotes-theme-chip=""
+              aria-pressed={!quotesSearchTag}
+              class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${!quotesSearchTag ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
+              onclick={() => selectQuotesThemeTag("")}
+            >
+              All themes
+            </button>
+            {#each quoteThemeTags as entry (entry.tag)}
+              {@const isSelected = quotesSearchTag === entry.tag}
+              <button
+                type="button"
+                data-quotes-theme-chip={entry.tag}
+                aria-pressed={isSelected}
+                class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs tabular-nums ${isSelected ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
+                onclick={() => selectQuotesThemeTag(entry.tag)}
+              >
+                <span>#{entry.tag}</span>
+                <span class="opacity-75">({entry.count})</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
         {#if resurfacedQuote && resurfacedQuoteTotal > 0}
           {@const rediscoverLocBadge = formatQuoteLocationBadge(
             resurfacedQuote.location_type,
@@ -6820,9 +7195,17 @@
             <div class="flex flex-wrap items-center justify-between gap-2">
               <h3
                 id="rediscover-quote-heading"
-                class="text-xs font-semibold uppercase tracking-wide text-primary-700-300"
+                class="flex flex-wrap items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-primary-700-300"
               >
-                Rediscover a quote
+                <span>Rediscover a quote</span>
+                {#if quotesSearchTag}
+                  <span
+                    data-rediscover-quote-theme
+                    class="badge badge-sm rounded-full normal-case preset-tonal-primary"
+                  >
+                    #{quotesSearchTag}
+                  </span>
+                {/if}
               </h3>
               <div class="flex flex-wrap items-center gap-1.5">
                 <button
@@ -6848,6 +7231,7 @@
                       void loadResurfacedQuote({
                         excludeId: resurfacedQuote.id,
                         markSurfaced: true,
+                        tag: quotesSearchTag,
                       });
                     }
                   }}
@@ -6869,6 +7253,15 @@
                 {resurfacedQuote.note}
               </p>
             {/if}
+            {#if Array.isArray(resurfacedQuote.tags) && resurfacedQuote.tags.length > 0}
+              <div class="mt-2 flex flex-wrap items-center gap-1" data-rediscover-quote-tags>
+                {#each resurfacedQuote.tags as tag (tag)}
+                  <span class="badge badge-sm rounded-full preset-tonal-primary text-[11px]">
+                    #{tag}
+                  </span>
+                {/each}
+              </div>
+            {/if}
             <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400">
               <span class="font-semibold text-surface-900-100">{resurfacedQuote.book_title}</span>
               {#if resurfacedQuote.book_author}
@@ -6887,10 +7280,11 @@
           </article>
         {/if}
         <form
+          aria-label="Search saved quotes"
           class="flex flex-wrap items-center gap-2"
           onsubmit={(event) => {
             event.preventDefault();
-            void runQuotesSearch(quotesSearchQuery);
+            void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
           }}
         >
           <label for="reading-history-quotes-search" class="sr-only">
@@ -6911,7 +7305,7 @@
               value={quotesSearchQuery}
               oninput={(event) => {
                 quotesSearchQuery = (event.currentTarget as HTMLInputElement).value;
-                void runQuotesSearch(quotesSearchQuery);
+                void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
               }}
               class="input min-h-10 w-full rounded-xl pl-9 pr-3 text-sm preset-tonal-surface"
             />
@@ -6924,7 +7318,7 @@
           >
             Search
           </button>
-          {#if quotesSearchQuery.trim()}
+          {#if quotesSearchQuery.trim() || quotesSearchTag}
             <button
               type="button"
               data-quotes-search-clear
@@ -6945,11 +7339,11 @@
             <InlineAlert size="sm" message={quotesSearchError} />
           {:else if quotesSearchState === "ready"}
             <p data-quotes-search-summary class="mb-2 text-xs text-surface-700-300 tabular-nums">
-              {quotesSearchTotal} {quotesSearchTotal === 1 ? "quote" : "quotes"}{quotesSearchQuery.trim() ? ` matching “${quotesSearchQuery.trim()}”` : " saved across your library"}
+              {quotesSearchTotal} {quotesSearchTotal === 1 ? "quote" : "quotes"}{quotesSearchTag ? ` tagged #${quotesSearchTag}` : ""}{quotesSearchQuery.trim() ? ` matching “${quotesSearchQuery.trim()}”` : !quotesSearchTag ? " saved across your library" : ""}
             </p>
             {#if quotesSearchResults.length === 0}
               <p data-quotes-search-empty class="text-xs text-surface-600-400">
-                {quotesSearchQuery.trim()
+                {quotesSearchQuery.trim() || quotesSearchTag
                   ? "No saved quotes match that search yet."
                   : "No quotes saved yet. Open any book's Quotes drawer below to add one."}
               </p>
@@ -6969,6 +7363,20 @@
                         <p class="text-reflow text-xs leading-4 text-surface-700-300">
                           {match.note}
                         </p>
+                      {/if}
+                      {#if Array.isArray(match.tags) && match.tags.length > 0}
+                        <div class="flex flex-wrap items-center gap-1" data-quote-search-result-tags={match.id}>
+                          {#each match.tags as tag (tag)}
+                            <button
+                              type="button"
+                              class="badge badge-sm rounded-full preset-tonal-primary text-[11px] hover:opacity-90"
+                              aria-label={`Filter quotes by theme ${tag}`}
+                              onclick={() => selectQuotesThemeTag(tag)}
+                            >
+                              #{tag}
+                            </button>
+                          {/each}
+                        </div>
                       {/if}
                       <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400">
                         <span class="font-semibold text-surface-900-100">{match.book_title}</span>
@@ -8620,6 +9028,27 @@
                                 }}
                                 class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
                               />
+                              <input
+                                id={`edit-book-quote-tags-${item.id}-${quote.id}`}
+                                type="text"
+                                list="reading-history-quote-theme-suggestions"
+                                aria-label={`Edit theme tags for quote in ${item.title}`}
+                                placeholder="Theme tags, comma-separated (e.g. craft, grief)"
+                                value={editingQuote.tagsText}
+                                readonly={quotePending}
+                                oninput={(event) => {
+                                  if (quotePending) return;
+                                  editingQuoteByReadId = {
+                                    ...editingQuoteByReadId,
+                                    [item.id]: {
+                                      ...editingQuote,
+                                      tagsText: (event.currentTarget as HTMLInputElement).value,
+                                    },
+                                  };
+                                  clearEditQuoteError(item.id);
+                                }}
+                                class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                              />
                               <div class="flex flex-wrap items-center gap-1.5">
                                 <button
                                   type="submit"
@@ -8647,6 +9076,15 @@
                                   <p class="text-reflow text-xs leading-4 text-surface-700-300">
                                     {quote.note}
                                   </p>
+                                {/if}
+                                {#if Array.isArray(quote.tags) && quote.tags.length > 0}
+                                  <div class="flex flex-wrap items-center gap-1" data-book-quote-tags={quote.id}>
+                                    {#each quote.tags as tag (tag)}
+                                      <span class="badge badge-sm rounded-full preset-tonal-primary text-[11px]">
+                                        #{tag}
+                                      </span>
+                                    {/each}
+                                  </div>
                                 {/if}
                                 {#if locBadge || quoteDate}
                                   <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400 tabular-nums">
@@ -8807,6 +9245,27 @@
                             [item.id]: {
                               ...newQuoteDraft,
                               note: (event.currentTarget as HTMLInputElement).value,
+                            },
+                          };
+                          clearNewQuoteError(item.id);
+                        }}
+                        class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                      />
+                      <input
+                        id={`new-book-quote-tags-${item.id}`}
+                        type="text"
+                        list="reading-history-quote-theme-suggestions"
+                        aria-label={`Theme tags for new quote in ${item.title}`}
+                        placeholder="Theme tags, comma-separated (e.g. craft, grief)"
+                        value={newQuoteDraft.tagsText}
+                        readonly={quotePending}
+                        oninput={(event) => {
+                          if (quotePending) return;
+                          newQuoteDrafts = {
+                            ...newQuoteDrafts,
+                            [item.id]: {
+                              ...newQuoteDraft,
+                              tagsText: (event.currentTarget as HTMLInputElement).value,
                             },
                           };
                           clearNewQuoteError(item.id);

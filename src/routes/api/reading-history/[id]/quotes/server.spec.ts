@@ -110,24 +110,43 @@ describe("reading-history quotes proxy routes", () => {
         location_type: "page",
         location_value: "233",
         note: "Key line",
+        tags: ["craft", "light"],
         created_at: "2026-04-01 12:00:00",
         updated_at: "2026-04-01 12:00:00",
       },
       quotes: [],
       quote_count: 1,
     });
+    const badTagsRes = await POST(
+      makePostEvent("7", {
+        quote_text: "Valid text",
+        tags: ["a".repeat(45)],
+      }),
+    );
+    expect(badTagsRes.status).toBe(400);
+
     const okRes = await POST(
       makePostEvent("7", {
         quote_text: "  Light is the left hand of darkness. ",
         location_type: "page",
         location_value: "233",
         note: "Key line",
+        tags: [" Craft ", "LIGHT", "craft"],
       }),
     );
     expect(okRes.status).toBe(201);
     expect(mockedEngine).toHaveBeenCalledWith(
       "/api/reading-history/7/quotes",
-      expect.objectContaining({ method: "POST" }),
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          quote_text: "Light is the left hand of darkness.",
+          location_type: "page",
+          location_value: "233",
+          note: "Key line",
+          tags: ["craft", "light"],
+        }),
+      }),
     );
   });
 
@@ -135,6 +154,9 @@ describe("reading-history quotes proxy routes", () => {
     mockedEngine.mockReset();
     const emptyPut = await PUT(makePutEvent("7", "11", {}));
     expect(emptyPut.status).toBe(400);
+
+    const badPutTags = await PUT(makePutEvent("7", "11", { tags: "not-an-array" }));
+    expect(badPutTags.status).toBe(400);
 
     mockedEngine.mockResolvedValueOnce({
       quote: {
@@ -144,6 +166,7 @@ describe("reading-history quotes proxy routes", () => {
         location_type: null,
         location_value: null,
         note: "",
+        tags: ["memory"],
         created_at: "2026-04-01 12:00:00",
         updated_at: "2026-04-02 12:00:00",
       },
@@ -156,13 +179,26 @@ describe("reading-history quotes proxy routes", () => {
         location_type: null,
         location_value: null,
         note: "",
+        tags: ["Memory", " memory "],
       }),
     );
     expect(putRes.status).toBe(200);
     expect(mockedEngine).toHaveBeenCalledWith(
       "/api/reading-history/7/quotes/11",
-      expect.objectContaining({ method: "PUT" }),
+      expect.objectContaining({
+        method: "PUT",
+      }),
     );
+    const putBody = JSON.parse(
+      String((mockedEngine.mock.calls[0]?.[1] as { body?: string })?.body ?? "{}"),
+    );
+    expect(putBody).toEqual({
+      quote_text: "Updated passage",
+      location_type: null,
+      location_value: null,
+      note: "",
+      tags: ["memory"],
+    });
 
     mockedEngine.mockResolvedValueOnce({
       deleted_id: 11,

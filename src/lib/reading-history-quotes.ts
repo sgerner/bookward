@@ -3,6 +3,9 @@ import type { BookQuoteLocationType } from "#lib/components/reader/types.js";
 export const MAX_BOOK_QUOTE_TEXT_LENGTH = 5_000;
 export const MAX_BOOK_QUOTE_NOTE_LENGTH = 2_000;
 export const MAX_BOOK_QUOTE_LOCATION_LENGTH = 64;
+export const MAX_BOOK_QUOTE_TAGS = 12;
+export const MAX_BOOK_QUOTE_TAG_LENGTH = 40;
+export const MAX_ENTITY_NOTE_LENGTH = 4_000;
 
 export const BOOK_QUOTE_LOCATION_TYPES: readonly BookQuoteLocationType[] = [
   "page",
@@ -43,6 +46,16 @@ export const QUOTE_PAGE_INVALID_MESSAGE =
   "Page location must be a positive page number or range (for example, 42 or 42-45).";
 export const QUOTE_PERCENT_INVALID_MESSAGE =
   "Percent location must be a number between 0 and 100.";
+export const QUOTE_TAGS_TYPE_MESSAGE =
+  "Quote theme tags must be a list of strings.";
+export const QUOTE_TAGS_COUNT_MESSAGE = `Use ${MAX_BOOK_QUOTE_TAGS} theme tags or fewer per quote.`;
+export const QUOTE_TAG_LENGTH_MESSAGE = `Each theme tag must be ${MAX_BOOK_QUOTE_TAG_LENGTH} characters or fewer.`;
+export const ENTITY_NOTE_TYPE_MESSAGE =
+  "Entity type must be 'author' or 'series'.";
+export const ENTITY_NOTE_TEXT_TYPE_MESSAGE =
+  "Note must be a string or null.";
+export const ENTITY_NOTE_LENGTH_MESSAGE =
+  "Note must be 4,000 characters or fewer.";
 
 const PAGE_RANGE_RE = /^([1-9]\d*)(?:\s*[-–]\s*([1-9]\d*))?$/;
 const PERCENT_RE = /^(\d+(?:\.\d+)?)\s*%?$/;
@@ -192,4 +205,79 @@ export function formatQuoteTimestamp(value: string | null | undefined): string {
   const isoMatch = /^(\d{4}-\d{2}-\d{2})/.exec(raw);
   if (isoMatch) return isoMatch[1];
   return raw;
+}
+
+export function normalizeBookQuoteTag(value: string): string {
+  return value.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+export function parseBookQuoteTags(
+  value: unknown,
+): { ok: true; value: string[] } | { ok: false; message: string } {
+  if (value === null || value === undefined) {
+    return { ok: true, value: [] };
+  }
+  if (!Array.isArray(value)) {
+    return { ok: false, message: QUOTE_TAGS_TYPE_MESSAGE };
+  }
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string") {
+      return { ok: false, message: QUOTE_TAGS_TYPE_MESSAGE };
+    }
+    const cleaned = normalizeBookQuoteTag(item);
+    if (!cleaned) continue;
+    if (cleaned.length > MAX_BOOK_QUOTE_TAG_LENGTH) {
+      return { ok: false, message: QUOTE_TAG_LENGTH_MESSAGE };
+    }
+    if (seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    normalized.push(cleaned);
+    if (normalized.length > MAX_BOOK_QUOTE_TAGS) {
+      return { ok: false, message: QUOTE_TAGS_COUNT_MESSAGE };
+    }
+  }
+  return { ok: true, value: normalized };
+}
+
+export function parseBookQuoteTagInput(
+  raw: string,
+): { ok: true; value: string[] } | { ok: false; message: string } {
+  const parts = raw
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  return parseBookQuoteTags(parts);
+}
+
+export type EntityNoteType = "author" | "series";
+
+export function parseEntityNoteType(
+  value: unknown,
+): { ok: true; value: EntityNoteType } | { ok: false; message: string } {
+  if (typeof value !== "string") {
+    return { ok: false, message: ENTITY_NOTE_TYPE_MESSAGE };
+  }
+  const cleaned = value.trim().toLowerCase();
+  if (cleaned === "author" || cleaned === "series") {
+    return { ok: true, value: cleaned };
+  }
+  return { ok: false, message: ENTITY_NOTE_TYPE_MESSAGE };
+}
+
+export function parseEntityNote(
+  value: unknown,
+): { ok: true; value: string } | { ok: false; message: string } {
+  if (value === null || value === undefined) {
+    return { ok: true, value: "" };
+  }
+  if (typeof value !== "string") {
+    return { ok: false, message: ENTITY_NOTE_TEXT_TYPE_MESSAGE };
+  }
+  const normalized = normalizeBookQuoteText(value);
+  if (normalized.length > MAX_ENTITY_NOTE_LENGTH) {
+    return { ok: false, message: ENTITY_NOTE_LENGTH_MESSAGE };
+  }
+  return { ok: true, value: normalized };
 }

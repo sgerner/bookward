@@ -396,9 +396,15 @@ export type BookQuote = {
   location_type: BookQuoteLocationType | null;
   location_value: string | null;
   note: string;
+  tags?: string[];
   created_at: string;
   updated_at: string;
   last_surfaced_at?: string | null;
+};
+
+export type QuoteThemeTagCount = {
+  tag: string;
+  count: number;
 };
 
 export type BookQuoteSearchResult = BookQuote & {
@@ -518,6 +524,8 @@ export type StartedSeriesSummaryItem = {
   upcoming_count: number;
   next_candidate_title: string | null;
   next_candidate_volume: string | null;
+  note?: string;
+  note_updated_at?: string | null;
 };
 
 export type RemoveReadBookItem = {
