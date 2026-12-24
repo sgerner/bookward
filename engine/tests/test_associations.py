@@ -1864,3 +1864,237 @@ def test_librarything_clean_empty_200_completes_as_empty(database, monkeypatch):
     ) == {"last_status": "empty:0"}
 
 
+def _insert_read_with_metadata(
+    *,
+    title: str,
+    author: str,
+    rating: int = 5,
+    isbn: str = "",
+    verified_work_id: str,
+    identity_provider: str = "openlibrary",
+    identity_provider_id: str | None = None,
+    stale_hash: bool = False,
+) -> int:
+    from afterword_engine.identity import read_metadata_identity_hash
+
+    with transaction() as con:
+        read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,isbn,source) VALUES(?,?,?,?,'test')",
+            (title, author, rating, isbn),
+        ).lastrowid
+        assert read_id is not None
+        read_row = dict(con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone())
+        identity_hash = (
+            "stale-identity-hash"
+            if stale_hash
+            else read_metadata_identity_hash(read_row)
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
+            "identity_provider_id,identity_hash) VALUES(?,?,?,?,?)",
+            (
+                read_id,
+                verified_work_id,
+                identity_provider,
+                verified_work_id if identity_provider_id is None else identity_provider_id,
+                identity_hash,
+            ),
+        )
+    return int(read_id)
+
+
+def test_load_association_job_inputs_projects_fresh_verified_work_ids_and_ignores_stale(
+    database,
+):
+    from afterword_engine.main import _load_association_job_inputs
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+
+    fresh_id = _insert_read_with_metadata(
+        title="The Three-Body Problem",
+        author="Cixin Liu",
+        isbn="9780765382030",
+        verified_work_id="OL17352669W",
+    )
+    stale_id = _insert_read_with_metadata(
+        title="Dune",
+        author="Frank Herbert",
+        isbn="9780441172719",
+        verified_work_id="OL893415W",
+        stale_hash=True,
+    )
+
+    provider_settings, loaded_reads = _load_association_job_inputs()
+
+    assert "openlibrary_enabled" in provider_settings
+    by_id = {int(item["id"]): item for item in loaded_reads}
+    assert by_id[fresh_id].get("quality_work_id") == "/works/OL17352669W"
+    assert by_id[fresh_id].get("quality_provider") == "openlibrary"
+    assert by_id[stale_id].get("quality_work_id") is None
+    assert by_id[stale_id].get("quality_provider") is None
+
+
+def test_load_association_job_inputs_empty_reads_skips_metadata_query(
+    database, monkeypatch
+):
+    from afterword_engine import main as engine_main
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+
+    def fail_if_called(_con):
+        raise AssertionError("read_metadata should not be queried when reads is empty")
+
+    monkeypatch.setattr(
+        engine_main, "load_verified_read_metadata_rows_in_connection", fail_if_called
+    )
+
+    provider_settings, loaded_reads = engine_main._load_association_job_inputs()
+
+    assert "openlibrary_enabled" in provider_settings
+    assert loaded_reads == []
+
+
+def test_openlibrary_provider_suppresses_translated_edition_via_loaded_job_inputs(
+    database,
+):
+    from afterword_engine.main import _load_association_job_inputs
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+
+    _insert_read_with_metadata(
+        title="The Three-Body Problem",
+        author="Cixin Liu",
+        isbn="9780765382030",
+        verified_work_id="OL17352669W",
+    )
+    _, reads = _load_association_job_inputs()
+
+    class FixtureClient:
+        async def get_json(self, path, params=None):
+            if path == "/search.json":
+                return {
+                    "docs": [
+                        {
+                            "key": "/works/OL17352669W",
+                            "title": "The Three-Body Problem",
+                            "author_name": ["Cixin Liu"],
+                        }
+                    ]
+                }
+            if path == "/works/OL17352669W/lists.json":
+                return {
+                    "entries": [
+                        {
+                            "url": "/people/reader/lists/OL99L",
+                            "name": "Sci-Fi Favorites",
+                            "seed_count": 3,
+                        }
+                    ]
+                }
+            if path == "/people/reader/lists/OL99L/seeds.json":
+                return {
+                    "entries": [
+                        {
+                            "key": "/works/OL17352669W",
+                            "title": "San Ti",
+                            "authors": [{"name": "Liu Cixin"}],
+                        },
+                        {
+                            "key": "/works/OL999999W",
+                            "title": "The Dark Forest",
+                            "authors": [{"name": "Cixin Liu"}],
+                        },
+                    ]
+                }
+            raise AssertionError(f"unexpected Open Library path: {path}")
+
+    provider = OpenLibraryListProvider(
+        client=FixtureClient(), max_seeds=1, max_lists_per_seed=1
+    )
+
+    result = asyncio.run(provider.collect(reads))
+
+    assert [(item.title, item.author, item.external_id) for item in result] == [
+        ("The Dark Forest", "Cixin Liu", "/works/OL999999W")
+    ]
+
+
+def test_librarything_provider_suppresses_translated_edition_via_loaded_job_inputs(
+    database,
+):
+    from afterword_engine.association_sources.librarything import LibraryThingProvider
+    from afterword_engine.main import _load_association_job_inputs
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+
+    _insert_read_with_metadata(
+        title="The Three-Body Problem",
+        author="Cixin Liu",
+        isbn="9780765382030",
+        verified_work_id="OL17352669W",
+    )
+    _, reads = _load_association_job_inputs()
+
+    class FixtureLibraryThingClient:
+        async def recommendations(self, _isbns, **_kwargs):
+            return {
+                "request": [{"isbn": "9780765382030", "work": "seed-work"}],
+                "recommendations": [
+                    {
+                        "rank": 1,
+                        "work": "translated-work",
+                        "fromworks": ["seed-work"],
+                        "isbns": ["9787536692930"],
+                    },
+                    {
+                        "rank": 2,
+                        "work": "unread-work",
+                        "fromworks": ["seed-work"],
+                        "isbns": ["9780765386694"],
+                    },
+                ],
+            }
+
+    class FixtureMetadataClient:
+        async def get_json(self, _path, params=None):
+            isbn = (params or {}).get("isbn")
+            if isbn == "9787536692930":
+                return {
+                    "docs": [
+                        {
+                            "key": "/works/OL17352669W",
+                            "title": "San Ti",
+                            "author_name": ["Liu Cixin"],
+                        }
+                    ]
+                }
+            if isbn == "9780765386694":
+                return {
+                    "docs": [
+                        {
+                            "key": "/works/OL999999W",
+                            "title": "The Dark Forest",
+                            "author_name": ["Cixin Liu"],
+                        }
+                    ]
+                }
+            return {"docs": []}
+
+    provider = LibraryThingProvider(
+        "fixture-key",
+        client=FixtureLibraryThingClient(),
+        metadata_client=FixtureMetadataClient(),
+    )
+
+    result = asyncio.run(provider.collect(reads))
+
+    assert [(item.title, item.author) for item in result] == [
+        ("The Dark Forest", "Cixin Liu")
+    ]
+
+
+

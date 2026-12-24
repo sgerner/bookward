@@ -1652,7 +1652,19 @@ def _finish_read_metadata_job(
 
 
 def _load_association_job_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    return safe_association_settings(), rows("SELECT * FROM reads ORDER BY id")
+    with connect() as con:
+        provider_settings = safe_association_settings(con)
+        raw_reads = [
+            dict(item)
+            for item in con.execute("SELECT * FROM reads ORDER BY id").fetchall()
+        ]
+        if not raw_reads:
+            return provider_settings, []
+        verified_metadata_rows = load_verified_read_metadata_rows_in_connection(con)
+        reads = read_identity_rows_with_current_verified_work_ids(
+            raw_reads, verified_metadata_rows
+        )
+    return provider_settings, reads
 
 
 def _reconcile_post_audit_sources() -> list[dict[str, Any]]:
