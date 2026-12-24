@@ -318,6 +318,61 @@ def test_duplicate_merge_preserves_distinct_copies_across_all_copy_fields():
     assert copies[1]["inventory_status"] == "missing"
 
 
+def test_duplicate_merge_folds_complementary_copy_metadata_without_spurious_copy():
+    initialize(seed_demo=False)
+    client = TestClient(app, headers=authenticated_headers())
+    empty_copy_fields = {
+        "isbn": None,
+        "book_format": None,
+        "shelf_location": None,
+        "acquisition_source": None,
+        "acquired_at": None,
+        "purchase_price": None,
+        "copy_condition": None,
+        "inventory_status": None,
+        "last_verified_at": None,
+    }
+    with transaction() as con:
+        keeper = _insert_read(
+            con,
+            **{
+                **empty_copy_fields,
+                "title": "Dune",
+                "author": "Frank Herbert",
+                "shelf_location": "Study",
+            },
+        )
+        absorbed = _insert_read(
+            con,
+            **{
+                **empty_copy_fields,
+                "title": "Dune (Book 1)",
+                "author": "Frank Herbert",
+                "copy_condition": "good",
+                "inventory_status": "present",
+                "last_verified_at": "2026-12-20",
+            },
+        )
+
+    merge_res = client.post(
+        "/api/reading-history/merge",
+        json={"keeper_id": keeper, "absorbed_ids": [absorbed]},
+    )
+    assert merge_res.status_code == 200
+    with connect() as con:
+        row = con.execute(
+            "SELECT shelf_location, copy_condition, inventory_status, last_verified_at "
+            "FROM reads WHERE id=?",
+            (keeper,),
+        ).fetchone()
+        assert tuple(row) == ("Study", "good", "present", "2026-12-20")
+        copy_rows = con.execute(
+            "SELECT COUNT(*) FROM book_copies WHERE read_id=?",
+            (keeper,),
+        ).fetchone()[0]
+        assert copy_rows == 0
+
+
 def test_csv_parsing_and_import_creates_book_copies_for_multi_format_and_owned_copies():
     assert parse_book_formats("Paperback, Audiobook") == ["print", "audiobook"]
     assert parse_book_formats("Hardcover / Kindle Edition") == ["print", "ebook"]

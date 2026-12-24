@@ -443,4 +443,20 @@ def test_duplicate_merge_takes_newest_verification(tmp_path: Path, monkeypatch):
             200,
             ("missing", "2026-12-20"),
         )
-        assert merge(("present", "2026-12-20"), ("missing", "2026-12-20"))[0] == 409
+        # Same-date conflicting verification statuses are preserved as distinct copies.
+        assert merge(("present", "2026-12-20"), ("missing", "2026-12-20")) == (
+            200,
+            ("present", "2026-12-20"),
+        )
+        with connect() as con:
+            copies = [
+                tuple(row)
+                for row in con.execute(
+                    "SELECT is_primary, inventory_status, last_verified_at "
+                    "FROM book_copies ORDER BY is_primary DESC, id ASC"
+                ).fetchall()
+            ]
+        assert copies == [
+            (1, "present", "2026-12-20"),
+            (0, "missing", "2026-12-20"),
+        ]
