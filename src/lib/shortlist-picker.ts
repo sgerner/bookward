@@ -1,8 +1,9 @@
-export type DiscoverSort = "score" | "release_asc";
+export type DiscoverSort = "score" | "release_asc" | "contrast";
 
 export const VALID_DISCOVER_SORTS: readonly DiscoverSort[] = [
   "score",
   "release_asc",
+  "contrast",
 ] as const;
 
 const VALID_DISCOVER_SORT_SET = new Set<string>(VALID_DISCOVER_SORTS);

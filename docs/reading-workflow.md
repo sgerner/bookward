@@ -10,6 +10,8 @@ The v22 SQLite migration removes the obsolete `reading_progress` table and its U
 
 The v30 SQLite migration adds `additional_authors` (defaulting to `''`) to `reads` and `goodreads_shelf_items` with no historical backfill. Existing installations populate normalized secondary co-authors and imported Open Library `/works/OL...W` work IDs across supported CSV and TSV tracker exports only after re-importing the library export (previously stored SQLite rows are not migrated automatically, and Goodreads RSS feeds expose only the primary author). Candidate records do not store a separate `additional_authors` column, so structured secondary-author matching is asymmetric: reads and shelf items with `additional_authors` match secondary-author candidates, while single-author reads match co-authored candidates only when `candidates.author` lists the contributor inline or the rows share a valid ISBN or verified work ID. Partial contributor overlap requires an exact/genre-edition title match (so `"Dune"` by Frank Herbert matches `"Dune"` by Frank Herbert & Brian Herbert, while heuristic omitted-subtitle matching requires the full normalized contributor set to match so subtitled co-authored adaptations do not match solo-author works).
 
+SQLite upgrades 79–81 add quote tags and author or series notes, individual book copies, and Open Library setting places and periods. Existing books start with empty setting facets. Bookward fills them when an ordinary scan or enrichment request returns that information. The upgrade makes no extra requests, so books with complete metadata may keep empty facets.
+
 ## Shortlist API
 
 List shortlisted recommendations (including both `saved` and Librarr-`imported` books) with a bearer token from Settings → API access:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -9,6 +10,11 @@ from typing import Any
 MAX_BOOK_QUOTE_TEXT_LENGTH = 5_000
 MAX_BOOK_QUOTE_NOTE_LENGTH = 2_000
 MAX_BOOK_QUOTE_LOCATION_LENGTH = 64
+MAX_BOOK_QUOTE_TAGS = 12
+MAX_BOOK_QUOTE_TAG_LENGTH = 40
+MAX_ENTITY_NOTE_LENGTH = 4_000
+ALLOWED_ENTITY_NOTE_TYPES: tuple[str, ...] = ("author", "series")
+_ALLOWED_ENTITY_NOTE_TYPE_SET = frozenset(ALLOWED_ENTITY_NOTE_TYPES)
 
 ALLOWED_BOOK_QUOTE_LOCATION_TYPES: tuple[str, ...] = (
     "page",
@@ -47,6 +53,18 @@ QUOTE_PAGE_INVALID_MESSAGE = (
 )
 QUOTE_PERCENT_INVALID_MESSAGE = (
     "Percent location must be a number between 0 and 100."
+)
+QUOTE_TAGS_TYPE_MESSAGE = "Quote theme tags must be a list of strings."
+QUOTE_TAGS_COUNT_MESSAGE = (
+    f"Use {MAX_BOOK_QUOTE_TAGS} theme tags or fewer per quote."
+)
+QUOTE_TAG_LENGTH_MESSAGE = (
+    f"Each theme tag must be {MAX_BOOK_QUOTE_TAG_LENGTH} characters or fewer."
+)
+ENTITY_NOTE_TYPE_MESSAGE = "Entity type must be 'author' or 'series'."
+ENTITY_NOTE_TEXT_TYPE_MESSAGE = "Note must be a string or null."
+ENTITY_NOTE_LENGTH_MESSAGE = (
+    f"Note must be {MAX_ENTITY_NOTE_LENGTH:,} characters or fewer."
 )
 
 
@@ -186,3 +204,97 @@ def escape_like_pattern(term: str) -> str:
         .replace("%", "\\%")
         .replace("_", "\\_")
     )
+
+
+def normalize_quote_tag(raw: Any) -> str:
+    """Trim, collapse internal whitespace, and lowercase a single theme tag."""
+    if not isinstance(raw, str):
+        return ""
+    return re.sub(r"\s+", " ", raw).strip().casefold()
+
+
+def validate_quote_tags(raw: Any) -> list[str]:
+    """Validate and normalize quote theme tags into a deduplicated lowercase list."""
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(QUOTE_TAGS_TYPE_MESSAGE)
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(QUOTE_TAGS_TYPE_MESSAGE)
+        cleaned = normalize_quote_tag(item)
+        if not cleaned:
+            continue
+        if len(cleaned) > MAX_BOOK_QUOTE_TAG_LENGTH:
+            raise ValueError(QUOTE_TAG_LENGTH_MESSAGE)
+        if cleaned in seen:
+            continue
+        seen.add(cleaned)
+        normalized.append(cleaned)
+        if len(normalized) > MAX_BOOK_QUOTE_TAGS:
+            raise ValueError(QUOTE_TAGS_COUNT_MESSAGE)
+    return normalized
+
+
+def parse_stored_quote_tags(raw: Any) -> list[str]:
+    """Parse JSON-encoded or list-like stored quote theme tags safely."""
+    if raw is None:
+        return []
+    values: Any
+    if isinstance(raw, (list, tuple)):
+        values = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            values = json.loads(text)
+        except Exception:
+            return []
+        if not isinstance(values, (list, tuple)):
+            return []
+    else:
+        return []
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        if not isinstance(item, str):
+            continue
+        cleaned = normalize_quote_tag(item)
+        if not cleaned:
+            continue
+        if len(cleaned) > MAX_BOOK_QUOTE_TAG_LENGTH:
+            cleaned = cleaned[:MAX_BOOK_QUOTE_TAG_LENGTH].rstrip()
+            if not cleaned:
+                continue
+        if cleaned in seen:
+            continue
+        seen.add(cleaned)
+        normalized.append(cleaned)
+        if len(normalized) >= MAX_BOOK_QUOTE_TAGS:
+            break
+    return normalized
+
+
+def validate_entity_type(raw: Any) -> str:
+    """Validate entity note type ('author' or 'series')."""
+    if not isinstance(raw, str):
+        raise ValueError(ENTITY_NOTE_TYPE_MESSAGE)
+    cleaned = raw.strip().casefold()
+    if cleaned not in _ALLOWED_ENTITY_NOTE_TYPE_SET:
+        raise ValueError(ENTITY_NOTE_TYPE_MESSAGE)
+    return cleaned
+
+
+def validate_entity_note(raw: Any) -> str:
+    """Validate and normalize a personal note for an author or series."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(ENTITY_NOTE_TEXT_TYPE_MESSAGE)
+    normalized = normalize_quote_text(raw)
+    if len(normalized) > MAX_ENTITY_NOTE_LENGTH:
+        raise ValueError(ENTITY_NOTE_LENGTH_MESSAGE)
+    return normalized

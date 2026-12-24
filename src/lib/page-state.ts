@@ -1,4 +1,5 @@
 import { MAX_COUNTRY_LENGTH, MAX_ORIGINAL_LANGUAGE_LENGTH } from "./world-coverage.js";
+import { MAX_SETTING_FACET_LENGTH } from "./setting-facets.js";
 import {
   clientFetchErrorMessage,
   payloadErrorMessage,
@@ -209,6 +210,12 @@ export type UrlViewState = {
   country?: string;
   discoverCountry?: string;
   savedCountry?: string;
+  settingPlace?: string;
+  discoverSettingPlace?: string;
+  savedSettingPlace?: string;
+  settingPeriod?: string;
+  discoverSettingPeriod?: string;
+  savedSettingPeriod?: string;
 };
 
 export type UrlLike = {
@@ -820,6 +827,8 @@ export function buildDiscoverFilterKey(params: {
   translatedOnly?: boolean | null;
   originalLanguage?: string | null;
   country?: string | null;
+  settingPlace?: string | null;
+  settingPeriod?: string | null;
 }): string {
   const search = (params.search ?? "").trim().toLowerCase();
   const searchMode = readSearchMode(params.searchMode);
@@ -849,11 +858,17 @@ export function buildDiscoverFilterKey(params: {
   const translatedKey = params.translatedOnly ? "1" : "";
   const languageKey = (params.originalLanguage ?? "").trim().toLowerCase();
   const countryKey = (params.country ?? "").trim().toLowerCase();
+  const settingPlaceKey = (params.settingPlace ?? "").trim().toLowerCase();
+  const settingPeriodKey = (params.settingPeriod ?? "").trim().toLowerCase();
   const worldSuffix =
     translatedKey || languageKey || countryKey
       ? `\u0000${translatedKey}\u0000${languageKey}\u0000${countryKey}`
       : "";
-  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${awardKey}\u0000${honorLevelKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}${worldSuffix}`;
+  const settingSuffix =
+    settingPlaceKey || settingPeriodKey
+      ? `\u0000sp:${settingPlaceKey}\u0000st:${settingPeriodKey}`
+      : "";
+  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${awardKey}\u0000${honorLevelKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}${worldSuffix}${settingSuffix}`;
   const loanSuffix = `${params.onLoanOnly ? "\u0000loan" : ""}${params.onHoldOnly ? "\u0000hold" : ""}`;
   return search && searchMode === "semantic"
     ? `${baseKey}${loanSuffix}\u0000semantic`
@@ -951,10 +966,17 @@ export function readUrlViewState(
   const genre = supportsViewFilters
     ? (url.searchParams.get("genre")?.trim() ?? "").slice(0, MAX_EXCLUDE_GENRE_LENGTH)
     : "";
-  const discoverSort: DiscoverSort =
+  const rawDiscoverSort: DiscoverSort =
     view === "discover" && !digestMode
       ? normalizeDiscoverSort(url.searchParams.get("sort"))
       : "score";
+  const discoverSort: DiscoverSort =
+    rawDiscoverSort === "contrast" &&
+    (rawSimilarToRead !== null ||
+      rawSimilarToCandidate !== null ||
+      rawSimilarToList !== null)
+      ? "score"
+      : rawDiscoverSort;
   const shortlistSort: ShortlistSort =
     view === "saved"
       ? normalizeShortlistSort(url.searchParams.get("sort"))
@@ -1037,6 +1059,12 @@ export function readUrlViewState(
   const country = supportsViewFilters
     ? (url.searchParams.get("country")?.trim() ?? "").slice(0, MAX_COUNTRY_LENGTH)
     : "";
+  const settingPlace = supportsViewFilters
+    ? (url.searchParams.get("setting_place")?.trim() ?? "").slice(0, MAX_SETTING_FACET_LENGTH)
+    : "";
+  const settingPeriod = supportsViewFilters
+    ? (url.searchParams.get("setting_period")?.trim() ?? "").slice(0, MAX_SETTING_FACET_LENGTH)
+    : "";
   return {
     view,
     decisionFilter,
@@ -1069,6 +1097,8 @@ export function readUrlViewState(
     ...(translatedOnly ? { translatedOnly } : {}),
     ...(originalLanguage ? { originalLanguage } : {}),
     ...(country ? { country } : {}),
+    ...(settingPlace ? { settingPlace } : {}),
+    ...(settingPeriod ? { settingPeriod } : {}),
   };
 }
 
@@ -1106,6 +1136,8 @@ export function buildViewUrl(
     translatedOnly?: boolean;
     originalLanguage?: string;
     country?: string;
+    settingPlace?: string;
+    settingPeriod?: string;
     clearDigestPeriod?: boolean;
   },
 ): URL {
@@ -1323,7 +1355,13 @@ export function buildViewUrl(
       }
     }
   }
-  for (const name of ["translated_only", "original_language", "country"]) {
+  for (const name of [
+    "translated_only",
+    "original_language",
+    "country",
+    "setting_place",
+    "setting_period",
+  ]) {
     url.searchParams.delete(name);
   }
   if (next.view === "saved" || (next.view === "discover" && !digestMode)) {
@@ -1334,6 +1372,10 @@ export function buildViewUrl(
     }
     const country = next.country?.trim();
     if (country) url.searchParams.set("country", country);
+    const settingPlace = next.settingPlace?.trim();
+    if (settingPlace) url.searchParams.set("setting_place", settingPlace);
+    const settingPeriod = next.settingPeriod?.trim();
+    if (settingPeriod) url.searchParams.set("setting_period", settingPeriod);
   }
   return url;
 }
@@ -1428,6 +1470,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
   translatedOnly?: boolean;
   originalLanguage?: string;
   country?: string;
+  settingPlace?: string;
+  settingPeriod?: string;
   preserveDigestPeriod?: boolean;
 }): URL {
   return buildViewUrl(params.baseUrl, {
@@ -1461,6 +1505,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
     translatedOnly: params.translatedOnly,
     originalLanguage: params.originalLanguage,
     country: params.country,
+    settingPlace: params.settingPlace,
+    settingPeriod: params.settingPeriod,
     clearDigestPeriod: !params.preserveDigestPeriod,
   });
 }
@@ -1662,6 +1708,8 @@ export function createUrlNavigationController(
         const translatedKey = `${worldPrefix}TranslatedOnly` as const;
         const languageKey = `${worldPrefix}OriginalLanguage` as const;
         const countryKey = `${worldPrefix}Country` as const;
+        const settingPlaceKey = `${worldPrefix}SettingPlace` as const;
+        const settingPeriodKey = `${worldPrefix}SettingPeriod` as const;
         const nextTranslatedOnly = Boolean(nextUrlState.translatedOnly);
         if (Boolean(previous[translatedKey]) !== nextTranslatedOnly) {
           options.setState({ [translatedKey]: nextTranslatedOnly });
@@ -1674,6 +1722,14 @@ export function createUrlNavigationController(
         const nextCountry = nextUrlState.country ?? "";
         if ((previous[countryKey] ?? "").trim() !== nextCountry) {
           options.setState({ [countryKey]: nextCountry });
+        }
+        const nextSettingPlace = nextUrlState.settingPlace ?? "";
+        if ((previous[settingPlaceKey] ?? "").trim() !== nextSettingPlace) {
+          options.setState({ [settingPlaceKey]: nextSettingPlace });
+        }
+        const nextSettingPeriod = nextUrlState.settingPeriod ?? "";
+        if ((previous[settingPeriodKey] ?? "").trim() !== nextSettingPeriod) {
+          options.setState({ [settingPeriodKey]: nextSettingPeriod });
         }
       }
       const nextReleaseStatus = readReleaseStatus(nextUrlState.releaseStatus);
@@ -1971,6 +2027,8 @@ export function createUrlNavigationController(
           translatedOnly: keepWorld && Boolean(current.discoverTranslatedOnly),
           originalLanguage: keepWorld ? current.discoverOriginalLanguage : "",
           country: keepWorld ? current.discoverCountry : "",
+          settingPlace: keepWorld ? current.discoverSettingPlace : "",
+          settingPeriod: keepWorld ? current.discoverSettingPeriod : "",
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -2104,6 +2162,8 @@ export function createUrlNavigationController(
           translatedOnly: keepWorld && Boolean(current.discoverTranslatedOnly),
           originalLanguage: keepWorld ? current.discoverOriginalLanguage : "",
           country: keepWorld ? current.discoverCountry : "",
+          settingPlace: keepWorld ? current.discoverSettingPlace : "",
+          settingPeriod: keepWorld ? current.discoverSettingPeriod : "",
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -2295,6 +2355,14 @@ export function createUrlNavigationController(
               : current.discoverOriginalLanguage,
           country:
             view === "saved" ? current.savedCountry : current.discoverCountry,
+          settingPlace:
+            view === "saved"
+              ? current.savedSettingPlace
+              : current.discoverSettingPlace,
+          settingPeriod:
+            view === "saved"
+              ? current.savedSettingPeriod
+              : current.discoverSettingPeriod,
           clearDigestPeriod: !keepDigestMode,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -2519,6 +2587,8 @@ export type PagedRecommendationsQuery = {
   translatedOnly?: boolean;
   originalLanguage?: string | null;
   country?: string | null;
+  settingPlace?: string | null;
+  settingPeriod?: string | null;
   onLoanOnly?: boolean;
   onHoldOnly?: boolean;
   sort?: DiscoverSort;
@@ -2659,6 +2729,14 @@ export function buildRecommendationsSearchParams(
   const country = query.country?.trim();
   if (country) {
     params.set("country", country);
+  }
+  const settingPlace = query.settingPlace?.trim();
+  if (settingPlace) {
+    params.set("setting_place", settingPlace);
+  }
+  const settingPeriod = query.settingPeriod?.trim();
+  if (settingPeriod) {
+    params.set("setting_period", settingPeriod);
   }
   const sort = normalizeDiscoverSort(query.sort);
   if (sort !== "score") {

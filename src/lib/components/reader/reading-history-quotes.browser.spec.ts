@@ -53,17 +53,39 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
             location_type: 'page' | 'chapter' | 'percent' | null;
             location_value: string | null;
             note: string;
+            tags: string[];
             created_at: string;
             updated_at: string;
           }
 
           let nextQuoteId = 300;
+          const startedSeries = [
+            {
+              series_name: 'The Locked Tomb',
+              series_key: 'the locked tomb',
+              author: 'Tamsyn Muir',
+              author_key: 'tamsyn muir',
+              books_read: 1,
+              highest_volume_read: '1',
+              average_rating: 5,
+              last_read_at: '2026-02-01',
+              read_ids: [1],
+              next_in_shortlist: 1,
+              next_in_discover: 0,
+              muted: false,
+              note: '',
+              note_updated_at: null as string | null,
+            },
+          ];
           const items = [
             {
               id: 1,
               title: 'Piranesi',
               author: 'Susanna Clarke',
               additional_authors: '',
+              series_name: 'The Locked Tomb',
+              series_key: 'the locked tomb',
+              series_volume: '1',
               rating: 5,
               read_at: '2026-02-14',
               source: 'manual',
@@ -95,6 +117,7 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
                   location_type: 'page',
                   location_value: '19',
                   note: 'Opening invocation',
+                  tags: ['wonder', 'craft'],
                   created_at: '2026-02-14 12:05:00',
                   updated_at: '2026-02-14 12:05:00',
                 },
@@ -155,6 +178,28 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
             if (url.startsWith('/api/reading-history/scores')) {
               return jsonResponse({ scores: {} });
             }
+            if (url === '/api/reading-history/started-series' && method === 'GET') {
+              return jsonResponse({
+                items: structuredClone(startedSeries),
+                total: startedSeries.length,
+              });
+            }
+            if (url === '/api/entity-notes' && method === 'PUT') {
+              const key = String(parsedBody?.entity_key ?? '').trim().toLowerCase();
+              const note = String(parsedBody?.note ?? '').trim();
+              const updatedAt = note ? '2026-04-15 12:00:00' : null;
+              const target = startedSeries.find((s) => s.series_key === key);
+              if (target) {
+                target.note = note;
+                target.note_updated_at = updatedAt;
+              }
+              return jsonResponse({
+                entity_type: parsedBody?.entity_type ?? 'series',
+                entity_key: key,
+                note,
+                updated_at: updatedAt,
+              });
+            }
             if (url === '/api/reading-history' && method === 'GET') {
               return jsonResponse({ items: structuredClone(items) });
             }
@@ -171,6 +216,7 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
                 location_type: parsedBody?.location_type ?? null,
                 location_value: parsedBody?.location_value ?? null,
                 note: String(parsedBody?.note ?? ''),
+                tags: Array.isArray(parsedBody?.tags) ? parsedBody.tags.map(String) : [],
                 created_at: '2026-04-10 10:00:00',
                 updated_at: '2026-04-10 10:00:00',
               };
@@ -194,6 +240,9 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
               if (parsedBody && 'location_type' in parsedBody) quote.location_type = parsedBody.location_type;
               if (parsedBody && 'location_value' in parsedBody) quote.location_value = parsedBody.location_value;
               if (parsedBody && 'note' in parsedBody) quote.note = String(parsedBody.note ?? '');
+              if (parsedBody && 'tags' in parsedBody && Array.isArray(parsedBody.tags)) {
+                quote.tags = parsedBody.tags.map(String);
+              }
               quote.updated_at = '2026-04-11 10:00:00';
               return jsonResponse({
                 quote: structuredClone(quote),
@@ -257,6 +306,7 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
                   location_type: null,
                   location_value: null,
                   note: 'Kindle loc. 512-516',
+                  tags: [],
                   created_at: '2026-04-12 10:00:00',
                   updated_at: '2026-04-12 10:00:00',
                 };
@@ -281,6 +331,21 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
               });
             }
 
+            if (url === '/api/quotes/tags' && method === 'GET') {
+              const counts = new Map<string, number>();
+              for (const book of items) {
+                for (const q of book.quotes) {
+                  for (const tag of q.tags ?? []) {
+                    counts.set(tag, (counts.get(tag) ?? 0) + 1);
+                  }
+                }
+              }
+              const tags = Array.from(counts.entries())
+                .map(([tag, count]) => ({ tag, count }))
+                .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+              return jsonResponse({ tags, total: tags.length });
+            }
+
             if (
               url.startsWith('/api/quotes/resurface') &&
               (method === 'GET' || method === 'POST')
@@ -291,13 +356,20 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
                   ? parsedBody?.exclude_id
                   : parsedUrl.searchParams.get('exclude_id');
               const excludeId = excludeIdRaw ? Number(excludeIdRaw) : null;
-              const all = items.flatMap((book) =>
-                book.quotes.map((q) => ({
-                  ...q,
-                  book_title: book.title,
-                  book_author: book.author,
-                })),
-              );
+              const tagRaw =
+                method === 'POST'
+                  ? parsedBody?.tag ?? parsedUrl.searchParams.get('tag')
+                  : parsedUrl.searchParams.get('tag');
+              const tagFilter = typeof tagRaw === 'string' ? tagRaw.trim().toLowerCase() : '';
+              const all = items
+                .flatMap((book) =>
+                  book.quotes.map((q) => ({
+                    ...q,
+                    book_title: book.title,
+                    book_author: book.author,
+                  })),
+                )
+                .filter((q) => !tagFilter || (q.tags ?? []).includes(tagFilter));
               all.sort((a, b) => a.id - b.id);
               const candidate =
                 (excludeId ? all.find((q) => q.id !== excludeId) : null) ??
@@ -312,6 +384,7 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
             if (url.startsWith('/api/quotes') && method === 'GET') {
               const parsedUrl = new URL(url, 'http://bookward.test');
               const term = (parsedUrl.searchParams.get('q') ?? '').trim().toLowerCase();
+              const tagFilter = (parsedUrl.searchParams.get('tag') ?? '').trim().toLowerCase();
               const all = items.flatMap((book) =>
                 book.quotes.map((q) => ({
                   ...q,
@@ -319,15 +392,16 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
                   book_author: book.author,
                 })),
               );
-              const filtered = term
-                ? all.filter(
-                    (q) =>
-                      q.quote_text.toLowerCase().includes(term) ||
-                      q.note.toLowerCase().includes(term) ||
-                      q.book_title.toLowerCase().includes(term) ||
-                      q.book_author.toLowerCase().includes(term),
-                  )
-                : all;
+              const filtered = all.filter((q) => {
+                if (tagFilter && !(q.tags ?? []).includes(tagFilter)) return false;
+                if (!term) return true;
+                return (
+                  q.quote_text.toLowerCase().includes(term) ||
+                  q.note.toLowerCase().includes(term) ||
+                  q.book_title.toLowerCase().includes(term) ||
+                  q.book_author.toLowerCase().includes(term)
+                );
+              });
               return jsonResponse({
                 quotes: structuredClone(filtered),
                 total: filtered.length,
@@ -584,6 +658,116 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
     // Search quotes panel was still open with query "Le Guin" and should refresh to show the imported quote
     await waitForExpr(
       `Boolean(document.querySelector("[data-quotes-search-panel]")?.textContent?.includes("journey that matters"))`,
+    );
+  }, 60_000);
+
+  it("supports quote theme tags, themed quote resurfacing, and persistent started-series notes", async () => {
+    // Clear the previous search text so all quotes appear
+    await session.evaluate(`(() => {
+      const input = document.getElementById("reading-history-quotes-search");
+      if (input) {
+        input.value = "";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    })()`);
+
+    // Add a tagged quote to book 2 (The Left Hand of Darkness)
+    await session.evaluate(
+      `document.querySelector('[data-add-book-quote="2"]').click()`,
+    );
+    await waitForExpr(`Boolean(document.querySelector('[data-new-book-quote-form="2"]'))`);
+
+    await session.evaluate(`(() => {
+      const textarea = document.getElementById("new-book-quote-text-2");
+      textarea.value = "To learn which questions are unanswerable, and not to answer them.";
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+
+      const tagsInput = document.getElementById("new-book-quote-tags-2");
+      tagsInput.value = "Craft, Grief";
+      tagsInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+      document.querySelector('[data-save-new-book-quote="2"]').click();
+    })()`);
+
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-book-quotes-section="2"]')?.textContent?.includes("unanswerable"))`,
+    );
+
+    // Theme filter chips appear in the Search quotes panel; click "grief"
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-quotes-theme-chip="grief"]'))`,
+    );
+    await session.evaluate(
+      `document.querySelector('[data-quotes-theme-chip="grief"]').click()`,
+    );
+
+    await waitForExpr(
+      `document.querySelectorAll("[data-quote-search-result]").length === 1 && Boolean(document.querySelector("[data-quotes-search-panel]")?.textContent?.includes("unanswerable"))`,
+    );
+
+    // Rediscover card should be scoped to the "grief" theme
+    const themedState = await session.evaluate<{
+      rediscoverText: string;
+      hadThemedResurfaceReq: boolean;
+    }>(`(() => ({
+      rediscoverText: document.querySelector("[data-rediscover-quote-card]")?.textContent ?? "",
+      hadThemedResurfaceReq: (window.__quotesRequests || []).some(
+        (r) => r.method === "GET" && r.url.includes("/api/quotes/resurface") && r.url.includes("tag=grief"),
+      ),
+    }))()`);
+    expect(themedState.rediscoverText).toContain("unanswerable");
+    expect(themedState.rediscoverText).toContain("#grief");
+    expect(themedState.hadThemedResurfaceReq).toBe(true);
+
+    // Click "All themes" to clear the theme filter cleanly
+    await session.evaluate(
+      `document.querySelector('[data-quotes-theme-chip=""]').click()`,
+    );
+    await waitForExpr(
+      `document.querySelectorAll("[data-quote-search-result]").length >= 2`,
+    );
+
+    // Ensure Started series section is expanded and test inline note add, save, and clear
+    await waitForExpr(
+      `Boolean(document.getElementById("reading-history-started-series-toggle"))`,
+    );
+    await session.evaluate(`(() => {
+      const toggle = document.getElementById("reading-history-started-series-toggle");
+      if (toggle && toggle.getAttribute("aria-expanded") !== "true") {
+        toggle.click();
+      }
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-started-series-note-toggle="the locked tomb"]'))`,
+    );
+    await session.evaluate(
+      `document.querySelector('[data-started-series-note-toggle="the locked tomb"]').click()`,
+    );
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-started-series-note-input="the locked tomb"]'))`,
+    );
+    await session.evaluate(`(() => {
+      const input = document.querySelector('[data-started-series-note-input="the locked tomb"]');
+      input.value = "Re-read Gideon before starting Harrow.";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      document.querySelector('[data-started-series-note-save="the locked tomb"]').click();
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-started-series-note-preview="the locked tomb"]')?.textContent?.includes("Re-read Gideon"))`,
+    );
+
+    // Clear the started-series note
+    await session.evaluate(
+      `document.querySelector('[data-started-series-note-toggle="the locked tomb"]').click()`,
+    );
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-started-series-note-clear="the locked tomb"]'))`,
+    );
+    await session.evaluate(
+      `document.querySelector('[data-started-series-note-clear="the locked tomb"]').click()`,
+    );
+    await waitForExpr(
+      `!document.querySelector('[data-started-series-note-preview="the locked tomb"]')`,
     );
   }, 60_000);
 });

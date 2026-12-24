@@ -967,6 +967,8 @@ export type DiscoverSessionContext = {
   translatedOnly?: boolean;
   originalLanguage?: string;
   country?: string;
+  settingPlace?: string;
+  settingPeriod?: string;
   sort?: DiscoverSort;
   digestRequested: boolean;
   digestVisible?: boolean;
@@ -1084,6 +1086,8 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedTranslatedOnly?: boolean,
     selectedOriginalLanguage?: string,
     selectedCountry?: string,
+    selectedSettingPlace?: string,
+    selectedSettingPeriod?: string,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1700,6 +1704,8 @@ export function createDiscoverSessionController<
     selectedTranslatedOnly = false,
     selectedOriginalLanguage = "",
     selectedCountry = "",
+    selectedSettingPlace = "",
+    selectedSettingPeriod = "",
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1801,6 +1807,12 @@ export function createDiscoverSessionController<
             ? { originalLanguage: selectedOriginalLanguage.trim() }
             : {}),
           ...(selectedCountry.trim() ? { country: selectedCountry.trim() } : {}),
+          ...(selectedSettingPlace.trim()
+            ? { settingPlace: selectedSettingPlace.trim() }
+            : {}),
+          ...(selectedSettingPeriod.trim()
+            ? { settingPeriod: selectedSettingPeriod.trim() }
+            : {}),
           ...(selectedSort && selectedSort !== "score"
             ? { sort: selectedSort }
             : {}),
@@ -1974,6 +1986,8 @@ export function createDiscoverSessionController<
       ctx.translatedOnly ?? false,
       ctx.originalLanguage ?? "",
       ctx.country ?? "",
+      ctx.settingPlace ?? "",
+      ctx.settingPeriod ?? "",
     );
   }
 
@@ -2122,6 +2136,12 @@ export function createDiscoverSessionController<
                 ? { originalLanguage: ctx.originalLanguage.trim() }
                 : {}),
               ...(ctx.country?.trim() ? { country: ctx.country.trim() } : {}),
+              ...(ctx.settingPlace?.trim()
+                ? { settingPlace: ctx.settingPlace.trim() }
+                : {}),
+              ...(ctx.settingPeriod?.trim()
+                ? { settingPeriod: ctx.settingPeriod.trim() }
+                : {}),
               ...(ctx.sort && ctx.sort !== "score"
                 ? { sort: ctx.sort }
                 : {}),

@@ -867,3 +867,37 @@ export function computeYearlyReadingGoalProgress(
     hasGoal: booksTarget !== null || pagesTarget !== null || hoursTarget !== null,
   };
 }
+
+export type YearlyReadingGoalMetadataGaps = {
+  missingPageCount: number;
+  missingAudioMinutes: number;
+};
+
+export function computeYearlyReadingGoalMetadataGaps(
+  items: readonly TasteSummarySourceItem[],
+  year: string,
+): YearlyReadingGoalMetadataGaps {
+  let missingPageCount = 0;
+  let missingAudioMinutes = 0;
+
+  for (const item of items) {
+    const completedInYear = extractItemCompletionYears(item).some(
+      (entryYear) => entryYear === year,
+    );
+    if (!completedInYear) continue;
+    if (parseValidPageCount(item.page_count) === null) {
+      missingPageCount += 1;
+    }
+    if (
+      normalizeBookFormat(item.book_format) === "audiobook" &&
+      normalizeAudioMinutes(item.audio_minutes) === null
+    ) {
+      missingAudioMinutes += 1;
+    }
+  }
+
+  return {
+    missingPageCount,
+    missingAudioMinutes,
+  };
+}

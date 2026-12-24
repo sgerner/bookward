@@ -8,6 +8,7 @@
     Clock,
     EyeOff,
     Filter,
+    Pencil,
     RefreshCw,
     RotateCcw,
     ThumbsDown,
@@ -20,6 +21,10 @@
   import ModalDialog from "#lib/components/ModalDialog.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import StarRatingBadge from "#lib/components/StarRatingBadge.svelte";
+  import {
+    MAX_ENTITY_NOTE_LENGTH,
+    parseEntityNote,
+  } from "#lib/reading-history-quotes.js";
   import {
     buildFollowedAuthorKeySet,
     buildMutedAuthorKeySet,
@@ -97,6 +102,10 @@
   let error = $state("");
   let actionError = $state("");
   let summary = $state<AuthorSummaryResponse | null>(null);
+  let authorNoteEditing = $state(false);
+  let authorNoteDraft = $state("");
+  let authorNoteSaving = $state(false);
+  let authorNoteError = $state("");
   let retrySeq = $state(0);
   let modalInstanceOpen = false;
   let modalSessionEpoch = 0;
@@ -254,6 +263,10 @@
     modalSessionEpoch += 1;
     modalInstanceOpen = isOpen;
     actionError = "";
+    authorNoteEditing = false;
+    authorNoteDraft = "";
+    authorNoteSaving = false;
+    authorNoteError = "";
     return () => {
       modalInstanceOpen = false;
     };
@@ -312,6 +325,100 @@
 
   function retryLoad() {
     retrySeq += 1;
+  }
+
+  async function openAuthorNoteEditor() {
+    if (authorNoteSaving) return;
+    authorNoteDraft = summary?.note ?? "";
+    authorNoteError = "";
+    authorNoteEditing = true;
+    await tick();
+    if (typeof document !== "undefined") {
+      document.getElementById("author-modal-note-input")?.focus();
+    }
+  }
+
+  async function cancelAuthorNoteEditor() {
+    if (authorNoteSaving) return;
+    authorNoteEditing = false;
+    authorNoteError = "";
+    await tick();
+    if (typeof document !== "undefined") {
+      modalContentEl
+        ?.querySelector<HTMLElement>("[data-author-modal-note-edit]")
+        ?.focus({ preventScroll: true });
+    }
+  }
+
+  async function saveAuthorNote(nextRawNote?: string) {
+    if (authorNoteSaving || !summary) return;
+    const rawValue = nextRawNote !== undefined ? nextRawNote : authorNoteDraft;
+    const parsed = parseEntityNote(rawValue);
+    if (!parsed.ok) {
+      authorNoteError = parsed.message;
+      await tick();
+      document.getElementById("author-modal-note-input")?.focus();
+      return;
+    }
+
+    const requestEpoch = modalSessionEpoch;
+    const entityKey = resolvedKey || resolvedName;
+    authorNoteSaving = true;
+    authorNoteError = "";
+
+    try {
+      const response = await fetch("/api/entity-notes", {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          entity_type: "author",
+          entity_key: entityKey,
+          display_name: resolvedName,
+          note: parsed.value,
+        }),
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        note?: string;
+        updated_at?: string | null;
+        message?: string;
+        detail?: string;
+      } | null;
+      if (!response.ok) {
+        const message =
+          (payload && typeof payload.message === "string" && payload.message.trim()) ||
+          (payload && typeof payload.detail === "string" && payload.detail.trim()) ||
+          "Author note could not be saved.";
+        throw new Error(message);
+      }
+      if (!modalInstanceOpen || requestEpoch !== modalSessionEpoch) return;
+      const savedNote = typeof payload?.note === "string" ? payload.note : parsed.value;
+      const savedUpdatedAt =
+        typeof payload?.updated_at === "string" ? payload.updated_at : null;
+      summary = {
+        ...summary,
+        note: savedNote,
+        note_updated_at: savedUpdatedAt,
+      };
+      authorNoteDraft = savedNote;
+      authorNoteEditing = false;
+      authorNoteSaving = false;
+      await tick();
+      modalContentEl
+        ?.querySelector<HTMLElement>("[data-author-modal-note-edit]")
+        ?.focus({ preventScroll: true });
+    } catch (err: unknown) {
+      if (!modalInstanceOpen || requestEpoch !== modalSessionEpoch) return;
+      const message =
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : "Author note could not be saved.";
+      authorNoteError = message;
+      announceActionError?.(message);
+      authorNoteSaving = false;
+    }
   }
 
   function formatPastDecisionStatus(status: string): string {
@@ -668,15 +775,136 @@
           <span>Try again</span>
         </button>
       </div>
-    {:else if summary && totalBookCount === 0}
-      <div
-        data-author-modal-empty
-        class="rounded-lg preset-tonal-surface p-6 text-center text-sm text-surface-700-300"
-      >
-        No books by <strong class="font-semibold text-surface-950-50">{resolvedName}</strong> were found across your Reading History, Shortlist, Discover, or Past Decisions yet.
-      </div>
     {:else if summary}
       <div class="flex flex-col gap-5">
+        <!-- Author personal note -->
+        <section
+          aria-labelledby="author-modal-note-heading"
+          data-author-modal-note-section
+          class="rounded-xl border border-surface-300-700/50 bg-surface-50-950/60 p-3.5"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3
+              id="author-modal-note-heading"
+              class="text-xs font-semibold uppercase tracking-wide text-surface-700-300"
+            >
+              Author note
+            </h3>
+            {#if !authorNoteEditing}
+              <button
+                type="button"
+                data-author-modal-note-edit
+                aria-label={summary.note?.trim() ? `Edit author note for ${resolvedName}` : `Add author note for ${resolvedName}`}
+                class="btn btn-xs focus-ring min-h-8 px-2.5 text-xs preset-tonal-surface"
+                onclick={() => void openAuthorNoteEditor()}
+              >
+                <Pencil size={12} aria-hidden="true" />
+                <span>{summary.note?.trim() ? "Edit note" : "Add note"}</span>
+              </button>
+            {/if}
+          </div>
+          {#if authorNoteEditing}
+            <form
+              novalidate
+              data-author-modal-note-form
+              aria-label={`Personal note for ${resolvedName}`}
+              class="mt-2.5 space-y-2"
+              onsubmit={(event) => {
+                event.preventDefault();
+                void saveAuthorNote();
+              }}
+            >
+              <label for="author-modal-note-input" class="sr-only">
+                Personal note for {resolvedName}
+              </label>
+              <textarea
+                id="author-modal-note-input"
+                data-author-modal-note-input
+                rows="3"
+                maxlength={MAX_ENTITY_NOTE_LENGTH}
+                placeholder="Reading order, world-building reminders, or backlist priorities…"
+                value={authorNoteDraft}
+                readonly={authorNoteSaving}
+                aria-busy={authorNoteSaving}
+                oninput={(event) => {
+                  if (authorNoteSaving) return;
+                  authorNoteDraft = (event.currentTarget as HTMLTextAreaElement).value;
+                  authorNoteError = "";
+                }}
+                onkeydown={(event) => {
+                  if (event.key === "Escape" && !authorNoteSaving) {
+                    event.preventDefault();
+                    void cancelAuthorNoteEditor();
+                  }
+                }}
+                class="textarea w-full rounded-lg px-2.5 py-1.5 text-xs preset-tonal-surface"
+              ></textarea>
+              {#if authorNoteError}
+                <div data-author-modal-note-error>
+                  <InlineAlert message={authorNoteError} size="sm" />
+                </div>
+              {/if}
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  data-author-modal-note-save
+                  aria-disabled={authorNoteSaving || undefined}
+                  aria-busy={authorNoteSaving}
+                  class="btn btn-xs focus-ring min-h-8 px-3 text-xs preset-filled-primary-500"
+                >
+                  {#if authorNoteSaving}
+                    <RefreshCw size={12} class="animate-spin" aria-hidden="true" />
+                  {/if}
+                  <span>Save note</span>
+                </button>
+                {#if summary.note?.trim()}
+                  <button
+                    type="button"
+                    data-author-modal-note-clear
+                    aria-disabled={authorNoteSaving || undefined}
+                    aria-busy={authorNoteSaving}
+                    class="btn btn-xs focus-ring min-h-8 px-2.5 text-xs preset-tonal-error"
+                    onclick={() => void saveAuthorNote("")}
+                  >
+                    Clear note
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  data-author-modal-note-cancel
+                  aria-disabled={authorNoteSaving || undefined}
+                  class="btn btn-xs focus-ring min-h-8 px-2.5 text-xs preset-tonal-surface"
+                  onclick={() => void cancelAuthorNoteEditor()}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          {:else if summary.note?.trim()}
+            <p
+              data-author-modal-note-text
+              class="text-reflow mt-2 whitespace-pre-wrap text-xs leading-5 text-surface-900-100"
+            >
+              {summary.note}
+            </p>
+          {:else}
+            <p
+              data-author-modal-note-empty
+              class="mt-1.5 text-xs text-surface-600-400"
+            >
+              No personal note yet. Save reading order, lore reminders, or backlist priorities for {resolvedName}.
+            </p>
+          {/if}
+        </section>
+
+        {#if totalBookCount === 0}
+          <div
+            data-author-modal-empty
+            class="rounded-lg preset-tonal-surface p-6 text-center text-sm text-surface-700-300"
+          >
+            No books by <strong class="font-semibold text-surface-950-50">{resolvedName}</strong> were found across your Reading History, Shortlist, Discover, or Past Decisions yet.
+          </div>
+        {:else}
         <!-- Reading History -->
         <section aria-labelledby="author-bucket-read-heading" data-author-bucket="read">
           <div class="mb-2 flex items-center justify-between gap-2">
@@ -1017,6 +1245,7 @@
             <p class="text-xs text-surface-700-300">No past decisions for this author.</p>
           {/if}
         </section>
+        {/if}
       </div>
     {/if}
   </div>

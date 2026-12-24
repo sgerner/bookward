@@ -26,6 +26,7 @@ import {
 import {
   normalizeDiscoverSort,
   normalizeShortlistSort,
+  type DiscoverSort,
   type ShortlistSort,
 } from "./shortlist-picker.js";
 import { MAX_PERSONAL_TAG_LENGTH } from "./personal-tags.js";
@@ -43,7 +44,7 @@ export type SavedFilterPresetFilters = {
   author_familiarity: AuthorFamiliarity;
   release_status: ReleaseStatus;
   source_id: number | null;
-  sort: ShortlistSort | null;
+  sort: DiscoverSort | ShortlistSort | null;
   tag: string;
   owned_only: boolean;
   book_format: BookFormatFilter;
@@ -137,11 +138,12 @@ export function normalizeFilterPresetFilters(
   );
   const source_id =
     view === "discover" ? normalizeSourceId(input.source_id) : null;
-  const sort: ShortlistSort | null =
+  const normalizedDiscoverSort = normalizeDiscoverSort(input.sort);
+  const sort: DiscoverSort | ShortlistSort | null =
     view === "saved"
       ? normalizeShortlistSort(input.sort)
-      : normalizeDiscoverSort(input.sort) === "release_asc"
-        ? "release_asc"
+      : normalizedDiscoverSort !== "score"
+        ? normalizedDiscoverSort
         : null;
   const tag =
     view === "saved"

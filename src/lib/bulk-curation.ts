@@ -322,6 +322,22 @@ export function normalizeBulkReadingHistoryResponse(
       previous_tags: normalizePersonalTags(item.previous_tags),
       exclude_from_recommendations: Boolean(item.exclude_from_recommendations),
       previous_excluded: Boolean(item.previous_excluded),
+      ...(item.original_language !== undefined
+        ? { original_language: normalizeOriginalLanguage(item.original_language) }
+        : {}),
+      ...(item.previous_original_language !== undefined
+        ? {
+            previous_original_language: normalizeOriginalLanguage(
+              item.previous_original_language,
+            ),
+          }
+        : {}),
+      ...(item.country !== undefined
+        ? { country: normalizeCountry(item.country) }
+        : {}),
+      ...(item.previous_country !== undefined
+        ? { previous_country: normalizeCountry(item.previous_country) }
+        : {}),
       capped_tags: normalizePersonalTags(item.capped_tags),
     })),
     job_id: raw.job_id ?? null,

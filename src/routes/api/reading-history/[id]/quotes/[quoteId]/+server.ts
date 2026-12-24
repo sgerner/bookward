@@ -3,6 +3,7 @@ import { parseReadingHistoryId } from "#lib/reading-history-ratings.js";
 import {
   parseBookQuoteLocation,
   parseBookQuoteNote,
+  parseBookQuoteTags,
   parseBookQuoteText,
 } from "#lib/reading-history-quotes.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
@@ -66,12 +67,13 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     "location_value",
   );
   const hasNote = Object.prototype.hasOwnProperty.call(record, "note");
+  const hasTags = Object.prototype.hasOwnProperty.call(record, "tags");
 
-  if (!hasQuoteText && !hasLocationType && !hasLocationValue && !hasNote) {
+  if (!hasQuoteText && !hasLocationType && !hasLocationValue && !hasNote && !hasTags) {
     return Response.json(
       {
         message:
-          "Provide quote_text, location_type, location_value, or note to update.",
+          "Provide quote_text, location_type, location_value, note, or tags to update.",
       },
       { status: 400 },
     );
@@ -93,6 +95,14 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       return Response.json({ message: parsedNote.message }, { status: 400 });
     }
     payload.note = parsedNote.value;
+  }
+
+  if (hasTags) {
+    const parsedTags = parseBookQuoteTags(record.tags);
+    if (!parsedTags.ok) {
+      return Response.json({ message: parsedTags.message }, { status: 400 });
+    }
+    payload.tags = parsedTags.value;
   }
 
   if (hasLocationType && hasLocationValue) {

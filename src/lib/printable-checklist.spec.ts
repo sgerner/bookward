@@ -67,6 +67,8 @@ function makePageBook(overrides: Partial<PageBook> = {}): PageBook {
     awards: [],
     original_language: null,
     country: null,
+    setting_places: [],
+    setting_periods: [],
     active_loan: {
       id: 9,
       candidate_id: 1,
