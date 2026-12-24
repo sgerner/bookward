@@ -16767,7 +16767,7 @@ def _eligible_recommendation_rows(
             is_visible_shortlist = (
                 int(item["id"]) in visible_shortlist_ids
                 if visible_shortlist_ids is not None and item.get("id") is not None
-                else not read_identity_index.matches(item)
+                else not read_identity_index.matches(_projected_verified_identity_row(item))
             )
             if is_visible_shortlist:
                 item["matched_content_warnings"] = (
@@ -16780,7 +16780,7 @@ def _eligible_recommendation_rows(
                 is_visible_shortlist = (
                     int(item["id"]) in visible_shortlist_ids
                     if visible_shortlist_ids is not None and item.get("id") is not None
-                    else not read_identity_index.matches(item)
+                    else not read_identity_index.matches(_projected_verified_identity_row(item))
                 )
                 if is_visible_shortlist:
                     item["matched_content_warnings"] = (

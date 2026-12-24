@@ -37,6 +37,7 @@ from .identity import (
     book_identity,
     book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
+    candidate_quality_identity_projection,
     normalize_key,
 )
 from .isbn import isbn_parts
@@ -604,7 +605,11 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         event_active_embedding_signal_sql,
         feedback_active_sql,
     )
-    from .quality import active_decision_identity_index, recover_stale_hidden_candidates
+    from .quality import (
+        _projected_verified_identity_row,
+        active_decision_identity_index,
+        recover_stale_hidden_candidates,
+    )
 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
@@ -709,8 +714,9 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         )
         if not is_saved_or_imported and eligible_source is None:
             continue
-        candidate_keys = book_row_exact_and_prefix_match_keys(item)
-        if read_identity_index.matches(item, candidate_keys=candidate_keys):
+        projected_item = _projected_verified_identity_row(item)
+        candidate_keys = book_row_exact_and_prefix_match_keys(projected_item)
+        if read_identity_index.matches(projected_item, candidate_keys=candidate_keys):
             continue
         precomputed_candidate_keys[int(item["id"])] = candidate_keys
         unread_candidates.append((item, is_saved_or_imported, eligible_source, candidate_keys))
@@ -1692,6 +1698,7 @@ def _load_library_status_context(reads: list[dict]) -> dict[str, object]:
         load_verified_read_metadata_rows_in_connection,
         read_identity_rows_with_current_verified_work_ids,
     )
+    from .quality import _projected_verified_identity_row
 
     with connect() as con:
         read_metadata_rows = (
@@ -1705,16 +1712,12 @@ def _load_library_status_context(reads: list[dict]) -> dict[str, object]:
                 "WHERE shelf IN ('currently-reading', 'did-not-finish', 'to-read')"
             ).fetchall()
         ]
+        quality_projection = candidate_quality_identity_projection(con)
         candidate_rows = [
-            dict(crow)
+            _projected_verified_identity_row(dict(crow))
             for crow in con.execute(
                 "SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10, c.genres, c.status, "
-                "COALESCE(q.openlibrary_work_id, '') AS quality_openlibrary_work_id, "
-                "COALESCE(q.work_id, '') AS quality_work_id, "
-                "COALESCE(q.provider, '') AS quality_provider, "
-                "COALESCE(q.provider_id, '') AS quality_provider_id, "
-                "COALESCE(q.isbn13, '') AS quality_isbn13, "
-                "COALESCE(q.isbn10, '') AS quality_isbn10 "
+                f"{quality_projection} "
                 "FROM candidates c "
                 "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
                 f"WHERE c.status IN ('saved', 'imported', 'maybe_later', 'dnf', 'recommended', 'new', '{DORMANT_CHECK_STATUS}', 'hidden') "
