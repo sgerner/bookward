@@ -31,7 +31,7 @@ import type {
   ReadHistoryDelta,
   SourceToggleDelta,
 } from "#lib/page-state.js";
-import type { ActionResultLike } from "#lib/reader-form-actions.js";
+import type { OptimisticChange } from "#lib/reader-form-actions.js";
 import type { PageServerData } from "../../../routes/$types.js";
 
 export type OptimisticContext = {
@@ -527,10 +527,7 @@ export type RemoveReadBookItem = {
   source?: string;
 };
 
-export type OptimisticChange = {
-  commit?: (result?: ActionResultLike) => void;
-  rollback?: () => void;
-};
+export type { OptimisticChange };
 
 export type OptimisticFactory = (
   formData: FormData,

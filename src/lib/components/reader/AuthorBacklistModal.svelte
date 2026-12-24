@@ -33,7 +33,12 @@
     AuthorSummaryCandidateItem,
     AuthorSummaryResponse,
   } from "../../../routes/api/authors/summary/+server.js";
-  import type { OptimisticContext, OptimisticFactory, SetPendingFn } from "./types.js";
+  import type {
+    OptimisticChange,
+    OptimisticContext,
+    OptimisticFactory,
+    SetPendingFn,
+  } from "./types.js";
 
   let {
     open = false,
@@ -381,7 +386,7 @@
   function optimisticModalDecision(
     formData: FormData,
     context?: OptimisticContext,
-  ) {
+  ): OptimisticChange {
     const parentChange = optimisticDecision?.(formData, context);
     const id = Number(formData.get("id"));
     const status = String(formData.get("status") ?? "");
@@ -402,8 +407,14 @@
       }
     }
     return {
+      beforeUpdate() {
+        parentChange?.beforeUpdate?.();
+      },
+      commit(result) {
+        parentChange?.commit?.(result);
+      },
       rollback() {
-        if (previousSummary) {
+        if (previousSummary && modalInstanceOpen && modalSessionEpoch === epoch) {
           summary = previousSummary;
           if (sourceLocation) {
             void restoreFocusAfterBucketChange(
