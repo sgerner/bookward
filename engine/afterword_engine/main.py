@@ -20563,6 +20563,14 @@ async def download_librarr(payload: LibrarrDownloadIn):
                 raise HTTPException(404, "Recommendation not found")
             candidate = dict(candidate_row) if candidate_row else None
             validate_candidate_run_id(con, int(candidate["id"]) if candidate else None, payload.run_id)
+        if candidate is not None and candidate["status"] not in {
+            DORMANT_CHECK_STATUS,
+            "recommended",
+            "saved",
+            "imported",
+            "read",
+        }:
+            raise HTTPException(409, "Shortlist this book before downloading it")
         config = {**private_settings(), "librarr_allowed_hosts": settings.librarr_allowed_hosts}
         key = download_idempotency_key(
             book_key=_librarr_book_key(candidate, payload.result),
@@ -20570,59 +20578,203 @@ async def download_librarr(payload: LibrarrDownloadIn):
             result=payload.result,
             service_url=str(config.get("librarr_url") or ""),
         )
-        result = await librarr_download(config, payload.result, media, key)
-        result_identity = librarr_result_identity(payload.result, media)
-        result_title = librarr_result_title(payload.result)
-        remote_id = str(result.get("id", "downloaded")) if isinstance(result, dict) else "downloaded"
-        response: dict[str, Any] = {"ok": True, "media_type": media, "result": result}
-        if candidate:
-            with transaction() as con:
-                con.execute(
-                    "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id,media_type,handoff_kind,result_identity,result_title,error) "
-                    "VALUES(?,?,'complete',?,?,'download',?,?,NULL) "
-                    "ON CONFLICT(idempotency_key) DO UPDATE SET "
-                    "candidate_id=excluded.candidate_id,status='complete',remote_id=excluded.remote_id,"
-                    "media_type=excluded.media_type,handoff_kind='download',"
-                    "result_identity=excluded.result_identity,result_title=excluded.result_title,"
-                    "error=NULL,updated_at=CASE WHEN librarr_imports.status='complete' THEN librarr_imports.updated_at ELSE CURRENT_TIMESTAMP END",
-                    (int(candidate["id"]), key, remote_id, media, result_identity, result_title),
-                )
-                handoff_row = con.execute(
-                    "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at "
-                    "FROM librarr_imports WHERE idempotency_key=?",
-                    (key,),
-                ).fetchone()
-                current = con.execute(
-                    "SELECT status FROM candidates WHERE id=?", (candidate["id"],)
-                ).fetchone()
-                status = str(current["status"]) if current else str(candidate["status"])
-                if status != "read":
-                    if status != "imported":
-                        con.execute(
-                            "UPDATE candidates SET status='imported',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status!='read'",
-                            (candidate["id"],),
-                        )
-                    status = "imported"
-                    _record_librarr_import_in_connection(
-                        con, int(candidate["id"]), run_id=payload.run_id
-                    )
-                    reconcile_hidden_candidates(con, candidate_ids=[int(candidate["id"])])
-                saved_at = (
-                    _resolve_candidate_saved_at_in_connection(con, int(candidate["id"]))
-                    if status in {"saved", "imported"}
-                    else None
-                )
-            candidate_payload: dict[str, Any] = {"id": candidate["id"], "status": status}
-            if status in {"saved", "imported"}:
-                candidate_payload["saved_at"] = saved_at
-            response["candidate"] = candidate_payload
-            if handoff_row:
-                response["handoff"] = dict(handoff_row)
-        return response
-    except (httpx.HTTPError, ResponseBoundsError) as exc:
-        raise HTTPException(502, f"Librarr download failed: {safe_error_message(exc)}") from exc
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
+
+    if candidate is None:
+        try:
+            result = await librarr_download(config, payload.result, media, key)
+        except (httpx.HTTPError, ResponseBoundsError) as exc:
+            raise HTTPException(502, f"Librarr download failed: {safe_error_message(exc)}") from exc
+        except ValueError as exc:
+            raise HTTPException(400, safe_error_message(exc)) from exc
+        return {"ok": True, "media_type": media, "result": result}
+
+    candidate_id = int(candidate["id"])
+    result_identity = librarr_result_identity(payload.result, media)
+    result_title = librarr_result_title(payload.result)
+    with transaction() as con:
+        current_before = con.execute(
+            "SELECT status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not current_before:
+            raise HTTPException(404, "Recommendation not found")
+        claimed_status = str(current_before["status"])
+        if claimed_status not in {
+            DORMANT_CHECK_STATUS,
+            "recommended",
+            "saved",
+            "imported",
+            "read",
+        }:
+            raise HTTPException(409, "Shortlist this book before downloading it")
+        attempt = con.execute(
+            "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at,status,"
+            "CASE WHEN status='pending' AND datetime(updated_at) > datetime('now', ?) THEN 1 ELSE 0 END AS pending_active "
+            "FROM librarr_imports WHERE idempotency_key=?",
+            (_librarr_pending_window_modifier(), key),
+        ).fetchone()
+        if attempt and attempt["status"] == "complete":
+            current_status = claimed_status
+            if current_status in {DORMANT_CHECK_STATUS, "recommended", "saved", "imported"}:
+                if current_status != "imported":
+                    con.execute(
+                        "UPDATE candidates SET status='imported',updated_at=CURRENT_TIMESTAMP "
+                        "WHERE id=? AND status IN (?,'recommended','saved','imported')",
+                        (candidate_id, DORMANT_CHECK_STATUS),
+                    )
+                current_status = "imported"
+                _record_librarr_import_in_connection(
+                    con,
+                    candidate_id,
+                    run_id=payload.run_id,
+                    duplicate_handoff=True,
+                )
+                reconcile_hidden_candidates(con, candidate_ids=[candidate_id])
+            candidate_payload: dict[str, Any] = {"id": candidate_id, "status": current_status}
+            if current_status in {"saved", "imported"}:
+                candidate_payload["saved_at"] = _resolve_candidate_saved_at_in_connection(
+                    con, candidate_id
+                )
+            handoff = {
+                "id": attempt["id"],
+                "candidate_id": attempt["candidate_id"],
+                "media_type": attempt["media_type"],
+                "handoff_kind": attempt["handoff_kind"],
+                "result_identity": attempt["result_identity"],
+                "result_title": attempt["result_title"],
+                "remote_id": attempt["remote_id"],
+                "created_at": attempt["created_at"],
+                "updated_at": attempt["updated_at"],
+            }
+            return {
+                "ok": True,
+                "media_type": media,
+                "result": {"id": attempt["remote_id"]},
+                "duplicate": True,
+                "candidate": candidate_payload,
+                "handoff": handoff,
+            }
+        if attempt and attempt["status"] == "pending" and attempt["pending_active"]:
+            raise HTTPException(409, "This download is already in progress")
+        if attempt:
+            con.execute(
+                "UPDATE librarr_imports SET candidate_id=?,status='pending',media_type=?,handoff_kind='download',"
+                "result_identity=?,result_title=?,error=NULL,updated_at=CURRENT_TIMESTAMP "
+                "WHERE idempotency_key=?",
+                (candidate_id, media, result_identity, result_title, key),
+            )
+        else:
+            con.execute(
+                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,media_type,handoff_kind,result_identity,result_title) "
+                "VALUES(?,?,'pending',?,'download',?,?)",
+                (candidate_id, key, media, result_identity, result_title),
+            )
+
+    try:
+        result = await librarr_download(config, payload.result, media, key)
+        remote_id = str(result.get("id", "downloaded")) if isinstance(result, dict) else "downloaded"
+        if claimed_status == DORMANT_CHECK_STATUS:
+            eligible_completion_statuses: tuple[str, ...] = (
+                DORMANT_CHECK_STATUS,
+                "saved",
+                "imported",
+            )
+        elif claimed_status == "recommended":
+            eligible_completion_statuses = ("recommended", "saved", "imported")
+        elif claimed_status in {"saved", "imported"}:
+            eligible_completion_statuses = ("saved", "imported")
+        else:
+            eligible_completion_statuses = ()
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id,media_type,handoff_kind,result_identity,result_title,error) "
+                "VALUES(?,?,'complete',?,?,'download',?,?,NULL) "
+                "ON CONFLICT(idempotency_key) DO UPDATE SET "
+                "candidate_id=excluded.candidate_id,status='complete',remote_id=excluded.remote_id,"
+                "media_type=excluded.media_type,handoff_kind='download',"
+                "result_identity=excluded.result_identity,result_title=excluded.result_title,"
+                "error=NULL,updated_at=CASE WHEN librarr_imports.status='complete' THEN librarr_imports.updated_at ELSE CURRENT_TIMESTAMP END",
+                (candidate_id, key, remote_id, media, result_identity, result_title),
+            )
+            handoff_row = con.execute(
+                "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at "
+                "FROM librarr_imports WHERE idempotency_key=?",
+                (key,),
+            ).fetchone()
+            current = con.execute(
+                "SELECT status FROM candidates WHERE id=?", (candidate_id,)
+            ).fetchone()
+            status = str(current["status"]) if current else claimed_status
+            if current and status in eligible_completion_statuses:
+                if status != "imported":
+                    placeholders = ",".join("?" for _ in eligible_completion_statuses)
+                    con.execute(
+                        f"UPDATE candidates SET status='imported',updated_at=CURRENT_TIMESTAMP "
+                        f"WHERE id=? AND status IN ({placeholders})",
+                        (candidate_id, *eligible_completion_statuses),
+                    )
+                status = "imported"
+                _record_librarr_import_in_connection(
+                    con, candidate_id, run_id=payload.run_id
+                )
+                reconcile_hidden_candidates(con, candidate_ids=[candidate_id])
+            saved_at = (
+                _resolve_candidate_saved_at_in_connection(con, candidate_id)
+                if status in {"saved", "imported"}
+                else None
+            )
+        candidate_payload = {"id": candidate_id, "status": status}
+        if status in {"saved", "imported"}:
+            candidate_payload["saved_at"] = saved_at
+        response: dict[str, Any] = {
+            "ok": True,
+            "media_type": media,
+            "result": result,
+            "candidate": candidate_payload,
+        }
+        if handoff_row:
+            response["handoff"] = dict(handoff_row)
+        return response
+    except (httpx.HTTPError, ResponseBoundsError) as exc:
+        message = safe_error_message(exc, limit=1000)
+        with transaction() as con:
+            con.execute(
+                "UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP "
+                "WHERE idempotency_key=? AND status='pending'",
+                (message, key),
+            )
+        raise HTTPException(502, f"Librarr download failed: {message}") from exc
+    except ValueError as exc:
+        message = safe_error_message(exc, limit=1000)
+        with transaction() as con:
+            con.execute(
+                "UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP "
+                "WHERE idempotency_key=? AND status='pending'",
+                (message, key),
+            )
+        raise HTTPException(400, message) from exc
+    except BaseException as exc:
+        message = (
+            "Librarr download was interrupted before completion"
+            if isinstance(exc, asyncio.CancelledError)
+            else safe_error_message(exc, limit=1000) or "Librarr download failed unexpectedly"
+        )
+        try:
+            with transaction() as con:
+                con.execute(
+                    "UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP "
+                    "WHERE idempotency_key=? AND status='pending'",
+                    (message, key),
+                )
+        except Exception:
+            LOGGER.warning(
+                "Could not mark interrupted Librarr download %s as failed",
+                key,
+                exc_info=True,
+            )
+        raise
 
 
 @app.get("/api/librarr/handoffs")

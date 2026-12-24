@@ -2267,3 +2267,362 @@ def test_waitlist_import_checked_candidate_concurrent_status_change_races(databa
             == "complete"
         )
 
+
+@respx.mock
+def test_download_replays_completed_key_without_extra_upstream_call_and_preserves_read(database):
+    _configure_librarr()
+    _, run_id = tracked_recommendations(include_imported=True)
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE id=1")
+
+    route = respx.post("http://librarr:5050/api/download").mock(
+        return_value=httpx.Response(200, json={"id": "dl-replay-1"})
+    )
+    payload_body = {
+        "media_type": "ebook",
+        "candidate_id": 1,
+        "run_id": run_id,
+        "result": {"id": "ed-replay-1", "title": "Replay Book", "author": "Replay Author"},
+    }
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        first = client.post("/api/librarr/download", json=payload_body)
+        second = client.post("/api/librarr/download", json=payload_body)
+
+        # If the candidate is restored to 'saved', replaying the same completed key
+        # reconciles it back to 'imported' without calling Librarr again.
+        with transaction() as con:
+            con.execute("UPDATE candidates SET status='saved' WHERE id=1")
+        third = client.post("/api/librarr/download", json=payload_body)
+
+        # Read candidate download succeeds, records handoff, and replays cleanly without
+        # mutating status or logging librarr_import events.
+        marked = client.post("/api/recommendations/2/read", json={"rating": 4})
+        assert marked.status_code == 200
+        read_payload = {
+            "media_type": "ebook",
+            "candidate_id": 2,
+            "result": {"id": "ed-read-replay-2", "title": "Read Book", "author": "Read Author"},
+        }
+        read_first = client.post("/api/librarr/download", json=read_payload)
+        read_second = client.post("/api/librarr/download", json=read_payload)
+
+        # Detached download without candidate_id succeeds without writing to librarr_imports.
+        detached = client.post(
+            "/api/librarr/download",
+            json={
+                "media_type": "ebook",
+                "result": {"id": "ed-detached-1", "title": "Detached Book", "author": "Anyone"},
+            },
+        )
+
+    assert first.status_code == 200
+    assert "duplicate" not in first.json()
+    assert _without_valid_saved_at(first.json()["candidate"]) == {"id": 1, "status": "imported"}
+    assert second.status_code == 200
+    assert second.json()["duplicate"] is True
+    assert second.json()["handoff"] == first.json()["handoff"]
+    assert second.json()["candidate"] == first.json()["candidate"]
+    assert third.status_code == 200
+    assert third.json()["duplicate"] is True
+    assert third.json()["handoff"] == first.json()["handoff"]
+    assert _without_valid_saved_at(third.json()["candidate"]) == {"id": 1, "status": "imported"}
+    assert row("SELECT status FROM candidates WHERE id=1")["status"] == "imported"
+    assert len(rows("SELECT * FROM recommendation_events WHERE candidate_id=1 AND event_type='librarr_import'")) == 1
+
+    assert read_first.status_code == 200
+    assert read_first.json()["candidate"] == {"id": 2, "status": "read"}
+    assert read_second.status_code == 200
+    assert read_second.json()["duplicate"] is True
+    assert read_second.json()["candidate"] == {"id": 2, "status": "read"}
+    assert read_second.json()["handoff"] == read_first.json()["handoff"]
+    assert row("SELECT status FROM candidates WHERE id=2")["status"] == "read"
+    assert row("SELECT COUNT(*) count FROM recommendation_events WHERE candidate_id=2 AND event_type='librarr_import'")["count"] == 0
+
+    assert detached.status_code == 200
+    assert detached.json()["ok"] is True
+    assert "candidate" not in detached.json()
+    assert "handoff" not in detached.json()
+    assert row("SELECT COUNT(*) count FROM librarr_imports WHERE result_identity='ebook:ed-detached-1'")["count"] == 0
+
+    # Upstream was called once for candidate 1, once for candidate 2, and once for detached.
+    assert route.call_count == 3
+
+
+def test_download_rejects_concurrent_pending_lock_with_409_and_reclaims_stale_pending(database, monkeypatch):
+    import asyncio
+    from fastapi import HTTPException
+    import afterword_engine.main as main_mod
+    from afterword_engine.identity import book_identity
+    from afterword_engine.librarr import download_idempotency_key
+
+    _configure_librarr()
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE id IN (1, 2)")
+
+    result_one = {"id": "ed-concurrent-1", "title": "Concurrent Book", "author": "Author One"}
+    nested_errors: list[tuple[int, str]] = []
+    upstream_calls: list[str] = []
+
+    async def fake_librarr_download(config, result, media_type, idempotency_key):
+        upstream_calls.append(idempotency_key)
+        if not nested_errors:
+            pending_row = row(
+                "SELECT status, handoff_kind, result_identity, result_title "
+                "FROM librarr_imports WHERE candidate_id=1"
+            )
+            assert pending_row == {
+                "status": "pending",
+                "handoff_kind": "download",
+                "result_identity": "ebook:ed-concurrent-1",
+                "result_title": "Concurrent Book",
+            }
+            try:
+                await main_mod.download_librarr(
+                    main_mod.LibrarrDownloadIn(media_type="ebook", candidate_id=1, result=result_one)
+                )
+            except HTTPException as exc:
+                nested_errors.append((exc.status_code, str(exc.detail)))
+        return {"id": "dl-concurrent-ok"}
+
+    monkeypatch.setattr(main_mod, "librarr_download", fake_librarr_download)
+    first = asyncio.run(
+        main_mod.download_librarr(
+            main_mod.LibrarrDownloadIn(media_type="ebook", candidate_id=1, result=result_one)
+        )
+    )
+
+    assert first["ok"] is True
+    assert len(upstream_calls) == 1
+    assert len(nested_errors) == 1
+    assert nested_errors[0][0] == 409
+    assert "already" in nested_errors[0][1].lower()
+
+    # Active pending row also returns HTTP 409 through the HTTP route without calling upstream,
+    # and a stale pending row outside the pending window can be reclaimed.
+    cand_two = row("SELECT title, author FROM candidates WHERE id=2")
+    result_two = {"id": "ed-stale-2", "title": "Stale Book", "author": "Author Two"}
+    key_two = download_idempotency_key(
+        book_key=book_identity(cand_two["title"], cand_two["author"]),
+        media_type="ebook",
+        result=result_two,
+        service_url="http://librarr:5050",
+    )
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO librarr_imports("
+            "candidate_id,idempotency_key,status,media_type,handoff_kind,result_identity,result_title,updated_at"
+            ") VALUES(?,?,'pending','ebook','download','ebook:ed-stale-2','Stale Book',CURRENT_TIMESTAMP)",
+            (2, key_two),
+        )
+    with TestClient(app, headers=authenticated_headers()) as client:
+        active_conflict = client.post(
+            "/api/librarr/download",
+            json={"media_type": "ebook", "candidate_id": 2, "result": result_two},
+        )
+        assert active_conflict.status_code == 409
+        assert len(upstream_calls) == 1
+
+        with transaction() as con:
+            con.execute(
+                "UPDATE librarr_imports SET updated_at=datetime('now','-10 minutes') WHERE idempotency_key=?",
+                (key_two,),
+            )
+        reclaimed = client.post(
+            "/api/librarr/download",
+            json={"media_type": "ebook", "candidate_id": 2, "result": result_two},
+        )
+        assert reclaimed.status_code == 200
+        assert len(upstream_calls) == 2
+        assert row("SELECT status FROM librarr_imports WHERE idempotency_key=?", (key_two,))["status"] == "complete"
+
+
+def test_download_marks_pending_failed_on_error_and_cancellation_and_allows_retry(database, monkeypatch):
+    import asyncio
+    import afterword_engine.main as main_mod
+    from afterword_engine.http_bounds import ResponseBoundsError
+    from afterword_engine.identity import book_identity
+    from afterword_engine.librarr import download_idempotency_key
+
+    _configure_librarr()
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE id IN (1, 2)")
+
+    cand_one = row("SELECT title, author FROM candidates WHERE id=1")
+    result_one = {"id": "ed-cancel-1", "title": "Cancel Book", "author": "Cancel Author"}
+    key_one = download_idempotency_key(
+        book_key=book_identity(cand_one["title"], cand_one["author"]),
+        media_type="ebook",
+        result=result_one,
+        service_url="http://librarr:5050",
+    )
+
+    seen_keys: list[str] = []
+    outcomes: list[object] = [
+        asyncio.CancelledError(),
+        ResponseBoundsError("Librarr download response is too large"),
+        ValueError("Invalid upstream download payload"),
+        {"id": "dl-recovered-1"},
+    ]
+
+    async def fake_librarr_download(config, result, media_type, idempotency_key):
+        seen_keys.append(idempotency_key)
+        action = outcomes.pop(0)
+        if isinstance(action, BaseException):
+            raise action
+        return action
+
+    monkeypatch.setattr(main_mod, "librarr_download", fake_librarr_download)
+
+    # 1. CancelledError marks pending row failed.
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            main_mod.download_librarr(
+                main_mod.LibrarrDownloadIn(media_type="ebook", candidate_id=1, result=result_one)
+            )
+        )
+    cancel_row = row("SELECT status, error FROM librarr_imports WHERE idempotency_key=?", (key_one,))
+    assert cancel_row["status"] == "failed"
+    assert "interrupted" in (cancel_row["error"] or "").lower()
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # 2. ResponseBoundsError returns 502 and marks row failed.
+        bounds_resp = client.post(
+            "/api/librarr/download",
+            json={"media_type": "ebook", "candidate_id": 1, "result": result_one},
+        )
+        assert bounds_resp.status_code == 502
+        bounds_row = row("SELECT status, error FROM librarr_imports WHERE idempotency_key=?", (key_one,))
+        assert bounds_row["status"] == "failed"
+        assert "too large" in (bounds_row["error"] or "").lower()
+
+        # 3. ValueError returns 400 and marks row failed.
+        val_resp = client.post(
+            "/api/librarr/download",
+            json={"media_type": "ebook", "candidate_id": 1, "result": result_one},
+        )
+        assert val_resp.status_code == 400
+        val_row = row("SELECT status, error FROM librarr_imports WHERE idempotency_key=?", (key_one,))
+        assert val_row["status"] == "failed"
+        assert "invalid upstream download payload" in (val_row["error"] or "").lower()
+
+        # 4. Subsequent retry with the exact same Idempotency-Key succeeds.
+        retry_ok = client.post(
+            "/api/librarr/download",
+            json={"media_type": "ebook", "candidate_id": 1, "result": result_one},
+        )
+        assert retry_ok.status_code == 200
+        assert _without_valid_saved_at(retry_ok.json()["candidate"]) == {"id": 1, "status": "imported"}
+        assert retry_ok.json()["handoff"]["remote_id"] == "dl-recovered-1"
+
+    assert seen_keys == [key_one, key_one, key_one, key_one]
+    completed_row = row("SELECT status, remote_id, error FROM librarr_imports WHERE idempotency_key=?", (key_one,))
+    assert completed_row == {"status": "complete", "remote_id": "dl-recovered-1", "error": None}
+
+
+@respx.mock
+def test_download_preflight_guard_rejects_dnf_rejected_and_maybe_later_without_mutating_state(database):
+    _configure_librarr()
+    _, run_id = tracked_recommendations(include_imported=True)
+    route = respx.post("http://librarr:5050/api/download").mock(
+        return_value=httpx.Response(200, json={"id": "should-not-be-called"})
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        dnf_resp = client.post(
+            "/api/recommendations/1/feedback",
+            json={"action": "dnf", "run_id": run_id, "dnf_reason": "pacing", "affects_taste": True},
+        )
+        assert dnf_resp.status_code == 200
+        rejected_resp = client.post(
+            "/api/recommendations/2/feedback",
+            json={"action": "reject", "run_id": run_id},
+        )
+        assert rejected_resp.status_code == 200
+        maybe_resp = client.post(
+            "/api/recommendations/3/feedback",
+            json={"action": "maybe_later", "run_id": run_id},
+        )
+        assert maybe_resp.status_code == 200
+
+        before_dnf = row("SELECT status, dnf_reason, affects_taste FROM candidates WHERE id=1")
+        before_dnf_outcomes = rows(
+            "SELECT o.label_kind, o.label FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id=o.impression_id "
+            "WHERE i.candidate_id=1 ORDER BY o.id"
+        )
+        assert before_dnf == {"status": "dnf", "dnf_reason": "pacing", "affects_taste": 1}
+        assert any(item["label_kind"] == "dnf" for item in before_dnf_outcomes)
+
+        for candidate_id, expected_status in ((1, "dnf"), (2, "rejected"), (3, "maybe_later")):
+            blocked = client.post(
+                "/api/librarr/download",
+                json={
+                    "media_type": "ebook",
+                    "candidate_id": candidate_id,
+                    "run_id": run_id,
+                    "result": {"id": f"ed-blocked-{candidate_id}", "title": f"Blocked {candidate_id}"},
+                },
+            )
+            assert blocked.status_code == 409
+            assert row("SELECT status FROM candidates WHERE id=?", (candidate_id,))["status"] == expected_status
+
+    assert route.call_count == 0
+    assert row("SELECT COUNT(*) count FROM librarr_imports WHERE candidate_id IN (1, 2, 3)")["count"] == 0
+    assert row("SELECT status, dnf_reason, affects_taste FROM candidates WHERE id=1") == before_dnf
+    after_dnf_outcomes = rows(
+        "SELECT o.label_kind, o.label FROM recommendation_outcomes o "
+        "JOIN recommendation_impressions i ON i.id=o.impression_id "
+        "WHERE i.candidate_id=1 ORDER BY o.id"
+    )
+    assert after_dnf_outcomes == before_dnf_outcomes
+
+
+@pytest.mark.parametrize("inflight_status", ["dnf", "rejected", "maybe_later", "read"])
+@respx.mock
+def test_download_postflight_guard_preserves_inflight_status_changes(database, inflight_status):
+    _configure_librarr()
+    _, run_id = tracked_recommendations(include_imported=True)
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE id=1")
+
+    def mutate_during_inflight(request: httpx.Request) -> httpx.Response:
+        with transaction() as con:
+            if inflight_status == "dnf":
+                con.execute(
+                    "UPDATE candidates SET status='dnf', dnf_reason='pacing', affects_taste=1 WHERE id=1"
+                )
+            else:
+                con.execute("UPDATE candidates SET status=? WHERE id=1", (inflight_status,))
+        return httpx.Response(200, json={"id": f"dl-race-{inflight_status}"})
+
+    respx.post("http://librarr:5050/api/download").mock(side_effect=mutate_during_inflight)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        resp = client.post(
+            "/api/librarr/download",
+            json={
+                "media_type": "ebook",
+                "candidate_id": 1,
+                "run_id": run_id,
+                "result": {"id": f"ed-race-{inflight_status}", "title": "Raced Book"},
+            },
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["candidate"] == {"id": 1, "status": inflight_status}
+    assert "saved_at" not in resp.json()["candidate"]
+    assert resp.json()["handoff"]["remote_id"] == f"dl-race-{inflight_status}"
+    assert row("SELECT status FROM candidates WHERE id=1")["status"] == inflight_status
+    if inflight_status == "dnf":
+        assert row("SELECT dnf_reason, affects_taste FROM candidates WHERE id=1") == {
+            "dnf_reason": "pacing",
+            "affects_taste": 1,
+        }
+    assert (
+        row("SELECT status FROM librarr_imports WHERE remote_id=?", (f"dl-race-{inflight_status}",))["status"]
+        == "complete"
+    )
+    assert row("SELECT COUNT(*) count FROM recommendation_events WHERE candidate_id=1 AND event_type='librarr_import'")["count"] == 0
+
+
