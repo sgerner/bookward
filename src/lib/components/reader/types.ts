@@ -4,6 +4,7 @@ import type { BookFormat } from "#lib/book-format.js";
 import type { BookLoan } from "#lib/book-loans.js";
 import type { CopyCondition, InventoryStatus } from "#lib/shelf-acquisition.js";
 import type { BookAward } from "#lib/book-awards.js";
+import type { BookCopy } from "#lib/book-copies.js";
 import type { BookMood, BookPace } from "#lib/mood-pace.js";
 import type { ReviewDimensions } from "#lib/review-dimensions.js";
 import type { ExternalLinkTemplate } from "#lib/external-links.js";
@@ -31,7 +32,7 @@ import type {
   ReadHistoryDelta,
   SourceToggleDelta,
 } from "#lib/page-state.js";
-import type { ActionResultLike } from "#lib/reader-form-actions.js";
+import type { OptimisticChange } from "#lib/reader-form-actions.js";
 import type { PageServerData } from "../../../routes/$types.js";
 
 export type OptimisticContext = {
@@ -396,9 +397,15 @@ export type BookQuote = {
   location_type: BookQuoteLocationType | null;
   location_value: string | null;
   note: string;
+  tags?: string[];
   created_at: string;
   updated_at: string;
   last_surfaced_at?: string | null;
+};
+
+export type QuoteThemeTagCount = {
+  tag: string;
+  count: number;
 };
 
 export type BookQuoteSearchResult = BookQuote & {
@@ -489,6 +496,8 @@ export type ReadingHistoryItem = {
   pace?: BookPace | null;
   active_loan?: BookLoan | null;
   awards?: BookAward[];
+  copies?: BookCopy[];
+  copy_count?: number;
   content_warnings?: string | null;
   page_count: number | null;
   genres: string[];
@@ -520,6 +529,8 @@ export type StartedSeriesSummaryItem = {
   upcoming_count: number;
   next_candidate_title: string | null;
   next_candidate_volume: string | null;
+  note?: string;
+  note_updated_at?: string | null;
 };
 
 export type RemoveReadBookItem = {
@@ -529,10 +540,7 @@ export type RemoveReadBookItem = {
   source?: string;
 };
 
-export type OptimisticChange = {
-  commit?: (result?: ActionResultLike) => void;
-  rollback?: () => void;
-};
+export type { OptimisticChange };
 
 export type OptimisticFactory = (
   formData: FormData,

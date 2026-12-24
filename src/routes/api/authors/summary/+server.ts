@@ -39,6 +39,8 @@ export type AuthorSummaryResponse = {
   canonical_key: string;
   followed: boolean;
   muted: boolean;
+  note?: string;
+  note_updated_at?: string | null;
   read_count: number;
   average_rating: number | null;
   upcoming_count: number;

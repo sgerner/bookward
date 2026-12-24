@@ -1,6 +1,11 @@
 import type { RequestHandler } from "./$types";
 import { engine, engineStatus } from "#lib/server/engine.js";
 import type { BookQuoteSearchResult } from "#lib/components/reader/types.js";
+import {
+  MAX_BOOK_QUOTE_TAG_LENGTH,
+  QUOTE_TAG_LENGTH_MESSAGE,
+  normalizeBookQuoteTag,
+} from "#lib/reading-history-quotes.js";
 
 type QuoteResurfaceResponse = {
   quote: BookQuoteSearchResult | null;
@@ -25,6 +30,20 @@ export const GET: RequestHandler = async ({ url }) => {
     params.set("exclude_id", trimmed);
   }
 
+  const tagParam = url.searchParams.get("tag");
+  if (tagParam !== null && tagParam.trim() !== "") {
+    const normalizedTag = normalizeBookQuoteTag(tagParam);
+    if (normalizedTag.length > MAX_BOOK_QUOTE_TAG_LENGTH) {
+      return Response.json(
+        { message: QUOTE_TAG_LENGTH_MESSAGE },
+        { status: 400 },
+      );
+    }
+    if (normalizedTag) {
+      params.set("tag", normalizedTag);
+    }
+  }
+
   const queryString = params.toString();
   const path = queryString
     ? `/api/quotes/resurface?${queryString}`
@@ -44,8 +63,20 @@ export const GET: RequestHandler = async ({ url }) => {
   }
 };
 
-export const POST: RequestHandler = async ({ request }) => {
+export const POST: RequestHandler = async ({ request, url }) => {
   let excludeId: number | null = null;
+  let tag: string | null = null;
+  const queryTag = url.searchParams.get("tag");
+  if (queryTag !== null && queryTag.trim() !== "") {
+    const normalizedQueryTag = normalizeBookQuoteTag(queryTag);
+    if (normalizedQueryTag.length > MAX_BOOK_QUOTE_TAG_LENGTH) {
+      return Response.json(
+        { message: QUOTE_TAG_LENGTH_MESSAGE },
+        { status: 400 },
+      );
+    }
+    tag = normalizedQueryTag || null;
+  }
   const rawBody = (await request.text()).trim();
   if (rawBody !== "") {
     let body: unknown;
@@ -63,7 +94,8 @@ export const POST: RequestHandler = async ({ request }) => {
         { status: 400 },
       );
     }
-    const rawExcludeId = (body as Record<string, unknown>).exclude_id;
+    const record = body as Record<string, unknown>;
+    const rawExcludeId = record.exclude_id;
     if (rawExcludeId !== undefined && rawExcludeId !== null) {
       if (
         typeof rawExcludeId !== "number" ||
@@ -77,12 +109,37 @@ export const POST: RequestHandler = async ({ request }) => {
       }
       excludeId = rawExcludeId;
     }
+    const rawTag = record.tag;
+    if (rawTag !== undefined && rawTag !== null) {
+      if (typeof rawTag !== "string") {
+        return Response.json(
+          { message: "tag must be a string." },
+          { status: 400 },
+        );
+      }
+      const normalizedTag = normalizeBookQuoteTag(rawTag);
+      if (normalizedTag.length > MAX_BOOK_QUOTE_TAG_LENGTH) {
+        return Response.json(
+          { message: QUOTE_TAG_LENGTH_MESSAGE },
+          { status: 400 },
+        );
+      }
+      tag = normalizedTag || null;
+    }
+  }
+
+  const requestBody: Record<string, unknown> = {};
+  if (excludeId !== null) {
+    requestBody.exclude_id = excludeId;
+  }
+  if (tag !== null) {
+    requestBody.tag = tag;
   }
 
   try {
     const result = await engine<QuoteResurfaceResponse>("/api/quotes/resurface", {
       method: "POST",
-      body: JSON.stringify(excludeId !== null ? { exclude_id: excludeId } : {}),
+      body: JSON.stringify(requestBody),
     });
     return Response.json({
       quote: result.quote ?? null,

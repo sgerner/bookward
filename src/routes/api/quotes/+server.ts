@@ -1,6 +1,11 @@
 import type { RequestHandler } from "./$types";
 import { engine, engineStatus } from "#lib/server/engine.js";
 import type { BookQuoteSearchResult } from "#lib/components/reader/types.js";
+import {
+  MAX_BOOK_QUOTE_TAG_LENGTH,
+  QUOTE_TAG_LENGTH_MESSAGE,
+  normalizeBookQuoteTag,
+} from "#lib/reading-history-quotes.js";
 
 type QuoteSearchResponse = {
   quotes: BookQuoteSearchResult[];
@@ -27,6 +32,20 @@ export const GET: RequestHandler = async ({ url }) => {
       );
     }
     params.set("read_id", trimmed);
+  }
+
+  const tagParam = url.searchParams.get("tag");
+  if (tagParam !== null && tagParam.trim() !== "") {
+    const normalizedTag = normalizeBookQuoteTag(tagParam);
+    if (normalizedTag.length > MAX_BOOK_QUOTE_TAG_LENGTH) {
+      return Response.json(
+        { message: QUOTE_TAG_LENGTH_MESSAGE },
+        { status: 400 },
+      );
+    }
+    if (normalizedTag) {
+      params.set("tag", normalizedTag);
+    }
   }
 
   const limitParam = url.searchParams.get("limit");

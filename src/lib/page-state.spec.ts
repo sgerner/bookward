@@ -5902,6 +5902,42 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(defaultApiParams.has("sort")).toBe(false);
   });
 
+  it("parses, serializes, and forwards Discover sort=contrast and drops contrast when combined with similarity anchors", () => {
+    const parsedContrast = readUrlViewState(
+      new URL("http://bookward.test/?length=short&sort=contrast"),
+    );
+    expect(parsedContrast.view).toBe("discover");
+    expect(parsedContrast.length).toBe("short");
+    expect(parsedContrast.discoverSort).toBe("contrast");
+
+    const parsedConflict = readUrlViewState(
+      new URL("http://bookward.test/?similar_to_read=42&sort=contrast"),
+    );
+    expect(parsedConflict.similarToRead).toBe(42);
+    expect(parsedConflict.discoverSort).toBeUndefined();
+
+    const parsedShortlistContrast = readUrlViewState(
+      new URL("http://bookward.test/?view=saved&sort=contrast"),
+    );
+    expect(parsedShortlistContrast.shortlistSort).toBeUndefined();
+
+    const builtContrast = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSort: "contrast",
+    });
+    expect(builtContrast.searchParams.get("sort")).toBe("contrast");
+
+    const apiParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      sort: "contrast",
+    });
+    expect(apiParams.get("sort")).toBe("contrast");
+  });
+
   it("preserves both searchMode=semantic and sort=release_asc across Discover filter keys, URLs, and paginated query params", () => {
     const literalReleaseKey = buildDiscoverFilterKey({
       search: "cozy space",

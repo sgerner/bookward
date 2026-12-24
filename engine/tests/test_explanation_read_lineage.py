@@ -1747,15 +1747,15 @@ def test_duplicate_merge_completion_sync_rating_change_and_conflict_rollback(
             normalized_key="echoes-followup|sync-author",
         )
 
-        # 2. Merge conflict (differing shelf_location) rolls back and leaves explanations untouched.
+        # 2. Merge conflict (differing recommended_by) rolls back and leaves explanations untouched.
         con.execute(
-            "INSERT INTO reads(title, author, rating, shelf_location, source) "
-            "VALUES('Conflict Book', 'Conflict Author', 5.0, 'Shelf A', 'manual')"
+            "INSERT INTO reads(title, author, rating, recommended_by, source) "
+            "VALUES('Conflict Book', 'Conflict Author', 5.0, 'Alice', 'manual')"
         )
         keep_conflict = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
         con.execute(
-            "INSERT INTO reads(title, author, rating, shelf_location, source) "
-            "VALUES('Conflict Book (2nd)', 'Conflict Author', 5.0, 'Shelf B', 'manual')"
+            "INSERT INTO reads(title, author, rating, recommended_by, source) "
+            "VALUES('Conflict Book (2nd)', 'Conflict Author', 5.0, 'Bob', 'manual')"
         )
         absorb_conflict = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
         cand_conflict = _seed_source_and_candidate(

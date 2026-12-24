@@ -240,12 +240,15 @@ describe("pickRandomShortlistBook", () => {
 });
 
 describe("release_asc sorting and month grouping", () => {
-  it("normalizes Discover and Shortlist sort options including release_asc", () => {
+  it("normalizes Discover and Shortlist sort options including release_asc and contrast", () => {
     expect(normalizeDiscoverSort("release_asc")).toBe("release_asc");
+    expect(normalizeDiscoverSort("contrast")).toBe("contrast");
+    expect(normalizeDiscoverSort(" CONTRAST ")).toBe("contrast");
     expect(normalizeDiscoverSort("score")).toBe("score");
     expect(normalizeDiscoverSort("oldest_saved")).toBe("score");
     expect(normalizeDiscoverSort(null)).toBe("score");
     expect(normalizeShortlistSort("release_asc")).toBe("release_asc");
+    expect(normalizeShortlistSort("contrast")).toBe("score");
   });
 
   it("orders day before month-only within the same month, year-only at year end, and source/undated last", () => {

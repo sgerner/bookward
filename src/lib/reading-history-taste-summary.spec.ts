@@ -4,6 +4,7 @@ import {
   classifyBookLength,
   classifyRatingBand,
   computeReadingHistoryTasteSummary,
+  computeYearlyReadingGoalMetadataGaps,
   computeYearlyReadingGoalProgress,
   extractCompletionYear,
   matchesAuthorFilter,
@@ -760,6 +761,56 @@ describe("reading-history-taste-summary", () => {
     expect(empty.moods).toEqual([]);
     expect(empty.paces.every((p) => p.count === 0 && p.meanRating === null)).toBe(true);
     expect(empty.formats.every((f) => f.count === 0 && f.meanRating === null)).toBe(true);
+  });
+
+  it("counts yearly goal metadata gaps for missing page counts and audiobook-only missing durations", () => {
+    const items: TasteSummarySourceItem[] = [
+      {
+        author: "Author A",
+        rating: 5,
+        read_at: "2026-02-01",
+        book_format: "print",
+        page_count: null,
+        audio_minutes: null,
+      },
+      {
+        author: "Author B",
+        rating: 4,
+        read_at: "2026-03-01",
+        book_format: "audiobook",
+        page_count: 320,
+        audio_minutes: null,
+      },
+      {
+        author: "Author C",
+        rating: 4,
+        read_at: "2026-04-01",
+        book_format: "audiobook",
+        page_count: 410,
+        audio_minutes: 600,
+      },
+      {
+        author: "Author D",
+        rating: 5,
+        read_at: "2025-11-10",
+        book_format: "audiobook",
+        page_count: null,
+        audio_minutes: null,
+      },
+    ];
+
+    expect(computeYearlyReadingGoalMetadataGaps(items, "2026")).toEqual({
+      missingPageCount: 1,
+      missingAudioMinutes: 1,
+    });
+    expect(computeYearlyReadingGoalMetadataGaps(items, "2025")).toEqual({
+      missingPageCount: 1,
+      missingAudioMinutes: 1,
+    });
+    expect(computeYearlyReadingGoalMetadataGaps(items, "2024")).toEqual({
+      missingPageCount: 0,
+      missingAudioMinutes: 0,
+    });
   });
 
 });

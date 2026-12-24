@@ -43,7 +43,12 @@ export type UndoMutedGenre = {
 
 export type UndoBulkEdit = {
 	key: string;
-	tagSnapshots: Array<{ id: number; tags: string[] }>;
+	tagSnapshots: Array<{
+		id: number;
+		tags: string[];
+		original_language?: string | null;
+		country?: string | null;
+	}>;
 	decisions?: UndoDecisionItem[];
 };
 
@@ -411,7 +416,13 @@ export function createNotificationChannels(
 							key: bannerKey,
 							tagSnapshots: bulkEditUndo.tagSnapshots.map((snap) => ({
 								id: snap.id,
-								tags: [...snap.tags]
+								tags: [...snap.tags],
+								...(Object.prototype.hasOwnProperty.call(snap, "original_language")
+									? { original_language: snap.original_language ?? null }
+									: {}),
+								...(Object.prototype.hasOwnProperty.call(snap, "country")
+									? { country: snap.country ?? null }
+									: {})
 							})),
 							...(bulkEditUndo.decisions?.length ? { decisions: [...bulkEditUndo.decisions] } : {})
 						},

@@ -20,6 +20,7 @@ import type { BookFormat } from "#lib/book-format.js";
 import type { BookLoan } from "#lib/book-loans.js";
 import type { CopyCondition, InventoryStatus } from "#lib/shelf-acquisition.js";
 import { normalizeBookAwards, type BookAward } from "#lib/book-awards.js";
+import type { BookCopy } from "#lib/book-copies.js";
 import { normalizeMoods, normalizePace, type BookMood, type BookPace } from "#lib/mood-pace.js";
 import {
   areReviewDimensionsEqual,
@@ -362,6 +363,7 @@ export function markCachedReadingHistoryMetadata(
   patch: {
     owned?: boolean;
     book_format?: BookFormat | null;
+    isbn?: string | null;
     narrator?: string | null;
     translator?: string | null;
     original_language?: string | null;
@@ -380,6 +382,8 @@ export function markCachedReadingHistoryMetadata(
     review_dimensions?: ReviewDimensions;
     active_loan?: BookLoan | null;
     awards?: BookAward[];
+    copies?: BookCopy[];
+    copy_count?: number;
     content_warnings?: string | null;
   },
 ) {
@@ -395,6 +399,8 @@ export function markCachedReadingHistoryMetadata(
       patch.book_format !== undefined
         ? patch.book_format
         : (item.book_format ?? null);
+    const nextIsbn =
+      patch.isbn !== undefined ? patch.isbn : (item.isbn ?? null);
     const nextNarrator =
       patch.narrator !== undefined ? patch.narrator : (item.narrator ?? null);
     const nextTranslator =
@@ -486,9 +492,20 @@ export function markCachedReadingHistoryMetadata(
       patch.content_warnings !== undefined
         ? patch.content_warnings
         : (item.content_warnings ?? null);
+    const nextCopies =
+      patch.copies !== undefined ? patch.copies : (item.copies ?? []);
+    const nextCopyCount =
+      patch.copy_count !== undefined
+        ? patch.copy_count
+        : patch.copies !== undefined
+          ? patch.copies.length
+          : (item.copy_count ?? nextCopies.length);
+    const copiesUnchanged =
+      patch.copies === undefined && patch.copy_count === undefined;
     if (
       Boolean(item.owned) === nextOwned &&
       (item.book_format ?? null) === nextFormat &&
+      (item.isbn ?? null) === nextIsbn &&
       (item.narrator ?? null) === nextNarrator &&
       (item.translator ?? null) === nextTranslator &&
       (item.original_language ?? null) === nextOriginalLanguage &&
@@ -507,6 +524,7 @@ export function markCachedReadingHistoryMetadata(
       reviewDimensionsUnchanged &&
       (item.active_loan ?? null) === nextActiveLoan &&
       awardsUnchanged &&
+      copiesUnchanged &&
       (item.content_warnings ?? null) === nextContentWarnings
     ) {
       continue;
@@ -518,6 +536,7 @@ export function markCachedReadingHistoryMetadata(
       ...item,
       owned: nextOwned,
       book_format: nextFormat,
+      isbn: nextIsbn,
       narrator: nextNarrator,
       translator: nextTranslator,
       original_language: nextOriginalLanguage,
@@ -536,6 +555,8 @@ export function markCachedReadingHistoryMetadata(
       review_dimensions: nextReviewDimensions,
       active_loan: nextActiveLoan,
       awards: nextAwards,
+      copies: nextCopies,
+      copy_count: nextCopyCount,
       content_warnings: nextContentWarnings,
     };
   }
@@ -548,6 +569,8 @@ export type BulkReadingHistoryCachePatch = {
   id: number;
   tags?: string[];
   exclude_from_recommendations?: boolean;
+  original_language?: string | null;
+  country?: string | null;
   source?: string;
 };
 
@@ -577,10 +600,20 @@ export function patchCachedReadingHistoryBulk(
       patch.exclude_from_recommendations !== undefined
         ? patch.exclude_from_recommendations
         : currentExcluded;
+    const currentOriginalLanguage = item.original_language ?? null;
+    const nextOriginalLanguage =
+      patch.original_language !== undefined
+        ? patch.original_language
+        : currentOriginalLanguage;
+    const currentCountry = item.country ?? null;
+    const nextCountry =
+      patch.country !== undefined ? patch.country : currentCountry;
     const nextSource = patch.source !== undefined ? patch.source : item.source;
     if (
       tagsEqual &&
       currentExcluded === nextExcluded &&
+      currentOriginalLanguage === nextOriginalLanguage &&
+      currentCountry === nextCountry &&
       item.source === nextSource
     ) {
       continue;
@@ -594,6 +627,10 @@ export function patchCachedReadingHistoryBulk(
       ...(patch.exclude_from_recommendations !== undefined
         ? { exclude_from_recommendations: patch.exclude_from_recommendations }
         : {}),
+      ...(patch.original_language !== undefined
+        ? { original_language: patch.original_language }
+        : {}),
+      ...(patch.country !== undefined ? { country: patch.country } : {}),
       ...(patch.source !== undefined ? { source: patch.source } : {}),
     };
   }

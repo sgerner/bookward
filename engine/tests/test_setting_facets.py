@@ -41,7 +41,7 @@ def _table_columns(db_path, table_name: str) -> set[str]:
         conn.close()
 
 
-def test_migration_v79_adds_setting_columns_exclusively_to_enrichment_caches(tmp_path, monkeypatch):
+def test_migration_v81_adds_setting_columns_exclusively_to_enrichment_caches(tmp_path, monkeypatch):
     db_path = tmp_path / "setting-facets.db"
     monkeypatch.setattr(settings, "db", str(db_path))
     initialize()
