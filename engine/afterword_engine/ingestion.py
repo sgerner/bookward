@@ -127,6 +127,7 @@ from .database import (
     RestoreEpochError,
     _CANDIDATE_SOURCE_PRIORITY_ORDER,
     bind_request_restore_epoch,
+    candidate_without_user_links_sql,
     database_lock,
     demote_orphaned_recommended_candidates,
     join_contributor_credits,
@@ -14263,6 +14264,7 @@ def _finalize_scanned_source_items(
                     ).fetchall()
                 ]
             if stale_ids:
+                user_links_guard = candidate_without_user_links_sql(con)
                 for start in range(0, len(stale_ids), 500):
                     batch = stale_ids[start : start + 500]
                     id_marks = ",".join("?" for _ in batch)
@@ -14277,18 +14279,7 @@ def _finalize_scanned_source_items(
                           AND NOT EXISTS (
                               SELECT 1 FROM candidate_sources cs WHERE cs.candidate_id=candidates.id
                           )
-                          AND NOT EXISTS (
-                              SELECT 1 FROM feedback f WHERE f.candidate_id=candidates.id
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1 FROM librarr_imports li WHERE li.candidate_id=candidates.id
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1 FROM custom_list_items i WHERE i.candidate_id=candidates.id
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1 FROM book_loans l WHERE l.candidate_id=candidates.id
-                          )""",
+                          AND {user_links_guard}""",
                         batch,
                     )
                 recompute_candidate_sources(con, stale_ids)

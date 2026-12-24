@@ -6296,6 +6296,44 @@ def demote_orphaned_recommended_candidates(
     return demoted
 
 
+CANDIDATE_USER_LINK_RETENTION_REFS: tuple[tuple[str, str], ...] = (
+    ("feedback", "candidate_id"),
+    ("librarr_imports", "candidate_id"),
+    ("custom_list_items", "candidate_id"),
+    ("book_loans", "candidate_id"),
+    ("book_awards", "candidate_id"),
+    ("book_copies", "candidate_id"),
+    ("book_relationships", "source_candidate_id"),
+    ("book_relationships", "target_candidate_id"),
+    ("reading_challenge_prompts", "candidate_id"),
+)
+
+
+def candidate_without_user_links_sql(
+    con: sqlite3.Connection,
+    candidate_id_expr: str = "candidates.id",
+) -> str:
+    """Return SQL predicate ensuring a candidate has no user-linked records.
+
+    Checks ``sqlite_master`` so partial or legacy test databases without newer
+    user-link tables do not fail, and emits separate ``NOT EXISTS`` clauses for
+    each ``(table, column)`` pair so SQLite uses per-column covering indexes.
+    """
+
+    existing_tables = {
+        str(item[0])
+        for item in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    clauses = [
+        f"NOT EXISTS (SELECT 1 FROM {table} WHERE {table}.{column} = {candidate_id_expr})"
+        for table, column in CANDIDATE_USER_LINK_RETENTION_REFS
+        if table in existing_tables
+    ]
+    return " AND ".join(clauses) if clauses else "1=1"
+
+
 def rows(query: str, params=()):
     with connect() as con:
         return [dict(row) for row in con.execute(query, params).fetchall()]

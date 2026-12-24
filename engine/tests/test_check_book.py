@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from afterword_engine import covers
 from afterword_engine.config import settings
-from afterword_engine.database import initialize, row, transaction
+from afterword_engine.database import initialize, row, rows, transaction
 from afterword_engine.main import app
 from auth_helpers import authenticated_headers
 
@@ -638,6 +638,118 @@ def test_checked_candidates_are_excluded_from_audits_and_pruned_after_30_days(tm
         assert row("SELECT id FROM candidates WHERE id=?", (old_id,)) is None
         assert row("SELECT id FROM candidates WHERE id=?", (kept_id,)) is not None
         assert row("SELECT id FROM candidates WHERE id=?", (third.json()["candidate_id"],)) is not None
+
+
+def test_stale_checked_pruning_keeps_all_user_linked_candidates(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return items
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        titles = (
+            "Untouched Stale Check",
+            "Listed Stale Check",
+            "Loaned Stale Check",
+            "Awarded Stale Check",
+            "Copied Stale Check",
+            "Related Source Stale Check",
+            "Related Target Stale Check",
+            "Challenge Stale Check",
+        )
+        ids: dict[str, int] = {}
+        for idx, title in enumerate(titles):
+            resp = client.post(
+                "/api/check-book",
+                json={"title": title, "author": f"Author {idx}"},
+            )
+            assert resp.status_code == 200, resp.text
+            ids[title] = resp.json()["candidate_id"]
+
+        untouched = ids["Untouched Stale Check"]
+        listed = ids["Listed Stale Check"]
+        loaned = ids["Loaned Stale Check"]
+        awarded = ids["Awarded Stale Check"]
+        copied = ids["Copied Stale Check"]
+        rel_source = ids["Related Source Stale Check"]
+        rel_target = ids["Related Target Stale Check"]
+        challenged = ids["Challenge Stale Check"]
+        keep_ids = (listed, loaned, awarded, copied, rel_source, rel_target, challenged)
+
+        with transaction() as con:
+            read_id = con.execute(
+                "INSERT INTO reads(title, author, rating, source) "
+                "VALUES('Anchor Read', 'Anchor Author', 5, 'manual')"
+            ).lastrowid
+            list_id = con.execute("INSERT INTO custom_lists(name) VALUES('Checked List')").lastrowid
+            con.execute(
+                "INSERT INTO custom_list_items(list_id, candidate_id, position) VALUES(?, ?, 1)",
+                (list_id, listed),
+            )
+            con.execute(
+                "INSERT INTO book_loans(candidate_id, direction, counterparty, loaned_at) "
+                "VALUES(?, 'lent', 'Alex', '2026-01-02')",
+                (loaned,),
+            )
+            con.execute(
+                "INSERT INTO book_awards(candidate_id, award_name, honor_level) "
+                "VALUES(?, 'Nebula Award', 'finalist')",
+                (awarded,),
+            )
+            con.execute(
+                "INSERT INTO book_copies(candidate_id, is_primary, book_format) "
+                "VALUES(?, 1, 'ebook')",
+                (copied,),
+            )
+            con.execute(
+                "INSERT INTO book_relationships(source_candidate_id, target_read_id, relationship_type) "
+                "VALUES(?, ?, 'companion')",
+                (rel_source, read_id),
+            )
+            con.execute(
+                "INSERT INTO book_relationships(source_read_id, target_candidate_id, relationship_type) "
+                "VALUES(?, ?, 'retelling')",
+                (read_id, rel_target),
+            )
+            challenge_id = con.execute(
+                "INSERT INTO reading_challenges(title, year) VALUES('2026 Reading', '2026')"
+            ).lastrowid
+            con.execute(
+                "INSERT INTO reading_challenge_prompts(challenge_id, title, position, candidate_id) "
+                "VALUES(?, 'Manual check prompt', 1, ?)",
+                (challenge_id, challenged),
+            )
+            for cid in ids.values():
+                con.execute(
+                    "UPDATE candidates SET updated_at=datetime('now','-40 days') WHERE id=?",
+                    (cid,),
+                )
+
+        trigger = client.post(
+            "/api/check-book",
+            json={"title": "Fresh Trigger Check", "author": "Trigger Author"},
+        )
+        assert trigger.status_code == 200
+
+        assert row("SELECT id FROM candidates WHERE id=?", (untouched,)) is None
+        for cid in keep_ids:
+            assert row("SELECT id FROM candidates WHERE id=?", (cid,)) is not None
+        assert row("SELECT candidate_id FROM custom_list_items") == {"candidate_id": listed}
+        assert row("SELECT candidate_id FROM book_loans") == {"candidate_id": loaned}
+        assert row("SELECT candidate_id FROM book_awards") == {"candidate_id": awarded}
+        assert row("SELECT candidate_id FROM book_copies") == {"candidate_id": copied}
+        assert {
+            (item["source_candidate_id"], item["target_candidate_id"])
+            for item in rows(
+                "SELECT source_candidate_id, target_candidate_id FROM book_relationships"
+            )
+        } == {(rel_source, None), (None, rel_target)}
+        assert row("SELECT candidate_id FROM reading_challenge_prompts") == {
+            "candidate_id": challenged
+        }
 
 
 @respx.mock
