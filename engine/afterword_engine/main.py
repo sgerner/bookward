@@ -19656,7 +19656,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     "moods": refreshed_meta_row["moods"],
                     "pace": refreshed_meta_row["pace"],
                 }
-        _compact_shortlist_positions_in_connection(con)
+        compacted_positions = _compact_shortlist_positions_in_connection(con)
         reconcile_hidden_candidates(
             con,
             candidate_ids=[candidate_id, *transitioned_shortlist_ids],
@@ -19718,6 +19718,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "already_present": already_present,
         "transitioned_shortlist_ids": transitioned_shortlist_ids,
         "promoted_prompt_count": promoted_prompt_count,
+        "positions": compacted_positions,
     }
 
 

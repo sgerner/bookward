@@ -272,6 +272,11 @@ def test_shortlist_position_compacts_on_mark_read_dnf_and_remove(
             headers=headers,
         )
         assert res_read.status_code == 200
+        assert res_read.json()["positions"] == [
+            {"id": second_id, "shortlist_position": 1},
+            {"id": third_id, "shortlist_position": 2},
+            {"id": fourth_id, "shortlist_position": 3},
+        ]
         with connect() as con:
             rows = {
                 int(r["id"]): (r["status"], r["shortlist_position"])

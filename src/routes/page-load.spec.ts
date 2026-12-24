@@ -1858,6 +1858,26 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
             if (parsed.pathname === '/api/librarr/search/stream') {
               return new Response('Not found', { status: 404 });
             }
+            if (parsed.pathname === '/api/authors/summary') {
+              const authorName = parsed.searchParams.get('author') || 'Ann Leckie';
+              return new Response(
+                JSON.stringify({
+                  display_name: authorName,
+                  canonical_key: authorName.toLowerCase(),
+                  followed: false,
+                  muted: false,
+                  read_count: 0,
+                  average_rating: null,
+                  upcoming_count: 0,
+                  counts: { read: 0, shortlist: 0, discover: 1, past_decisions: 0 },
+                  read: [],
+                  shortlist: [],
+                  discover: [],
+                  past_decisions: [],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }
             return new Response(JSON.stringify({ ok: true }), {
               status: 200,
               headers: { 'content-type': 'application/json' },
@@ -2650,6 +2670,173 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       attemptsAfterRetry: 2,
       alertText: "Settings could not be loaded.",
       focusedIdAfterRetry: "csv-import-settings",
+    });
+  });
+
+  it("handles rejected AuthorBacklistModal chunk imports with retry, focus recovery, and stale request invalidation", async () => {
+    const discoverAuthorOutcome = await session.evaluate<{
+      unhandled: string[];
+      dialogMountedOnFailure: boolean;
+      toastInertOnFailure: boolean;
+      alertText: string | null;
+      restoredFocusOnFailure: string | null;
+      openedOnRetry: boolean;
+      alertClearedOnOpen: boolean;
+      modalHeadingText: string | null;
+      restoredFocusAfterClose: string | null;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__remount('http://bookward.test/');
+      window.__armChunkFailure('AuthorBacklistModal', {
+        count: 1,
+        delayMs: 15,
+        blurOnStart: true,
+      });
+
+      const discoverCard = document.querySelector('article[data-book-card="601"]');
+      const authorBtn = discoverCard.querySelector('button[data-author-backlist-trigger]');
+      authorBtn.focus();
+      authorBtn.click();
+
+      for (let i = 0; i < 30 && !document.querySelector('[data-author-modal-chunk-error] [role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 25));
+
+      const dialogMountedOnFailure = Boolean(
+        document.querySelector('dialog[open][aria-labelledby="author-backlist-modal-title"]'),
+      );
+      const toastInertOnFailure = Boolean(
+        document.querySelector('[data-sticky-toast-stack]')?.hasAttribute('inert'),
+      );
+      const errorBanner = document.querySelector('[data-author-modal-chunk-error]');
+      const alertText = errorBanner?.querySelector('[role="alert"]')?.textContent?.trim() ?? null;
+      const restoredFocusOnFailure = document.activeElement?.getAttribute('aria-label') ?? null;
+
+      const retryBtn = Array.from(errorBanner?.querySelectorAll('button') ?? []).find((b) =>
+        b.textContent?.includes('Try again'),
+      );
+      retryBtn.click();
+
+      for (let i = 0; i < 30 && !document.querySelector('dialog[open][aria-labelledby="author-backlist-modal-title"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      const dialog = document.querySelector('dialog[open][aria-labelledby="author-backlist-modal-title"]');
+      const openedOnRetry = Boolean(dialog && dialog.matches(':modal'));
+      const alertClearedOnOpen = !document.querySelector('[data-author-modal-chunk-error]');
+      const modalHeadingText = dialog?.querySelector('#author-backlist-modal-title')?.textContent?.trim() ?? null;
+
+      dialog.querySelector('button[data-author-modal-close]').click();
+      for (let i = 0; i < 20 && document.querySelector('dialog[open][aria-labelledby="author-backlist-modal-title"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      return {
+        unhandled: [...window.__unhandledRejections],
+        dialogMountedOnFailure,
+        toastInertOnFailure,
+        alertText,
+        restoredFocusOnFailure,
+        openedOnRetry,
+        alertClearedOnOpen,
+        modalHeadingText,
+        restoredFocusAfterClose: document.activeElement?.getAttribute('aria-label') ?? null,
+      };
+    })()`);
+
+    expect(discoverAuthorOutcome).toEqual({
+      unhandled: [],
+      dialogMountedOnFailure: false,
+      toastInertOnFailure: false,
+      alertText: "Author backlist could not be loaded.",
+      restoredFocusOnFailure: "View backlist for Ann Leckie",
+      openedOnRetry: true,
+      alertClearedOnOpen: true,
+      modalHeadingText: "Ann Leckie",
+      restoredFocusAfterClose: "View backlist for Ann Leckie",
+    });
+
+    // Edge case: switching views while an AuthorBacklistModal import is pending invalidates the stale request
+    const viewSwitchInvalidationOutcome = await session.evaluate<{
+      unhandled: string[];
+      staleAlertShown: boolean;
+      staleDialogMounted: boolean;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__remount('http://bookward.test/');
+      window.__armChunkFailure('AuthorBacklistModal', {
+        count: 1,
+        delayMs: 40,
+      });
+
+      const discoverCard = document.querySelector('article[data-book-card="601"]');
+      const authorBtn = discoverCard.querySelector('button[data-author-backlist-trigger]');
+      authorBtn.focus();
+      authorBtn.click();
+
+      const shortlistNavBtn = Array.from(document.querySelectorAll('header nav button')).find(
+        (b) => b.textContent?.includes('Shortlist'),
+      );
+      shortlistNavBtn.click();
+      window.__flush();
+
+      await new Promise((r) => setTimeout(r, 90));
+
+      return {
+        unhandled: [...window.__unhandledRejections],
+        staleAlertShown: Boolean(document.querySelector('[data-author-modal-chunk-error]')),
+        staleDialogMounted: Boolean(
+          document.querySelector('dialog[open][aria-labelledby="author-backlist-modal-title"]'),
+        ),
+      };
+    })()`);
+
+    expect(viewSwitchInvalidationOutcome).toEqual({
+      unhandled: [],
+      staleAlertShown: false,
+      staleDialogMounted: false,
+    });
+
+    // Edge case: opener unmounts before chunk import rejects; focus falls back cleanly via resolveFocusTarget
+    const detachedOpenerOutcome = await session.evaluate<{
+      unhandled: string[];
+      alertVisible: boolean;
+      fallbackFocusedRetryButton: boolean;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__remount('http://bookward.test/');
+      window.__armChunkFailure('AuthorBacklistModal', {
+        count: 1,
+        delayMs: 25,
+        blurOnStart: true,
+      });
+
+      const discoverCard = document.querySelector('article[data-book-card="601"]');
+      const authorBtn = discoverCard.querySelector('button[data-author-backlist-trigger]');
+      authorBtn.focus();
+      authorBtn.click();
+      authorBtn.remove();
+
+      for (let i = 0; i < 30 && !document.querySelector('[data-author-modal-chunk-error] [role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 25));
+
+      const retryBtn = document.querySelector('[data-author-modal-chunk-error] button');
+      return {
+        unhandled: [...window.__unhandledRejections],
+        alertVisible: Boolean(document.querySelector('[data-author-modal-chunk-error] [role="alert"]')),
+        fallbackFocusedRetryButton: Boolean(retryBtn && document.activeElement === retryBtn),
+      };
+    })()`);
+
+    expect(detachedOpenerOutcome).toEqual({
+      unhandled: [],
+      alertVisible: true,
+      fallbackFocusedRetryButton: true,
     });
   });
 

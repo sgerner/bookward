@@ -35,6 +35,10 @@ describe("AuthorBacklistModal in Chromium", () => {
             let filterBucketCalls = $state<Array<{ target: string; author: string }>>([]);
             let announcedErrors = $state<string[]>([]);
             let pendingKeys = $state<Record<string, boolean>>({});
+            let bookStatusOverrides = $state<Record<number, string>>({});
+            let decisionCommitCount = $state(0);
+            let decisionBeforeUpdateCount = $state(0);
+            let decisionRollbackCount = $state(0);
             let hydratedSlices = $state<HydratedOverviewSlices>({
               discover: true,
               saved: false,
@@ -165,7 +169,43 @@ describe("AuthorBacklistModal in Chromium", () => {
               };
             }
 
+            function optimisticDecision(formData: FormData) {
+              const id = Number(formData.get("id"));
+              const status = String(formData.get("status") ?? "");
+              if (!Number.isInteger(id) || !status) return;
+              const previous = bookStatusOverrides[id];
+              bookStatusOverrides = { ...bookStatusOverrides, [id]: status };
+              return {
+                beforeUpdate() {
+                  decisionBeforeUpdateCount += 1;
+                },
+                commit(result?: {
+                  type?: string;
+                  data?: { delta?: { books?: Array<{ id: number; status: string }> } };
+                }) {
+                  decisionCommitCount += 1;
+                  if (bookStatusOverrides[id] !== status) return;
+                  if (!Array.isArray(result?.data?.delta?.books)) return;
+                  const next = { ...bookStatusOverrides };
+                  if (previous === undefined) delete next[id];
+                  else next[id] = previous;
+                  bookStatusOverrides = next;
+                },
+                rollback() {
+                  decisionRollbackCount += 1;
+                  if (bookStatusOverrides[id] !== status) return;
+                  const next = { ...bookStatusOverrides };
+                  if (previous === undefined) delete next[id];
+                  else next[id] = previous;
+                  bookStatusOverrides = next;
+                },
+              };
+            }
+
             const win = window as unknown as Record<string, unknown>;
+            win.__openAuthor = (nextAuthor: string, nextKey: string | null) => {
+              openModal(nextAuthor, nextKey, opener);
+            };
             win.__setAuthorPrefs = (nextFollowed: FollowedAuthor[], nextMuted: MutedAuthor[]) => {
               followedAuthors = nextFollowed;
               mutedAuthors = nextMuted;
@@ -182,6 +222,10 @@ describe("AuthorBacklistModal in Chromium", () => {
               };
               workspaceShortlistCount = next?.workspaceShortlistCount ?? 1;
               announcedErrors = [];
+              bookStatusOverrides = {};
+              decisionCommitCount = 0;
+              decisionBeforeUpdateCount = 0;
+              decisionRollbackCount = 0;
             };
             win.__getModalHostState = () => ({
               open,
@@ -193,6 +237,10 @@ describe("AuthorBacklistModal in Chromium", () => {
               hydratedSlices: { ...hydratedSlices },
               workspaceShortlistCount,
               shortlistTotalCount,
+              bookStatusOverrides: { ...bookStatusOverrides },
+              decisionCommitCount,
+              decisionBeforeUpdateCount,
+              decisionRollbackCount,
             });
           </script>
 
@@ -235,6 +283,7 @@ describe("AuthorBacklistModal in Chromium", () => {
               {optimisticUnfollowAuthor}
               {optimisticMuteAuthor}
               {optimisticUnmuteAuthor}
+              {optimisticDecision}
               onFilterCurrentTab={(name) => {
                 filterTabCalls = [...filterTabCalls, name];
               }}
@@ -371,6 +420,44 @@ describe("AuthorBacklistModal in Chromium", () => {
                     { status: 503, headers: { "content-type": "application/json" } },
                   );
                 }
+              }
+              if (authorParam === "Ursula K. Le Guin") {
+                return new Response(
+                  JSON.stringify({
+                    display_name: "Ursula K. Le Guin",
+                    canonical_key: "ursula k. le guin",
+                    followed: false,
+                    muted: false,
+                    read_count: 0,
+                    average_rating: null,
+                    upcoming_count: 0,
+                    counts: { read: 0, shortlist: 0, discover: 1, past_decisions: 0 },
+                    read: [],
+                    shortlist: [],
+                    discover: [
+                      {
+                        id: 501,
+                        title: "The Left Hand of Darkness",
+                        author: "Ursula K. Le Guin",
+                        status: "recommended",
+                        release_date: "1969-03-01",
+                        date_kind: "publication",
+                        first_publication_year: 1969,
+                        release_status: "published",
+                        series_label: "Hainish Cycle #4",
+                        series_name: "Hainish Cycle",
+                        series_volume: "4",
+                        series_continuation: false,
+                        score: 96,
+                        cover_url: null,
+                        source_name: "Feed B",
+                        recommendation_run_id: 9,
+                      },
+                    ],
+                    past_decisions: [],
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
               }
               if (authorParam === "Empty Author") {
                 return new Response(
@@ -1082,5 +1169,143 @@ describe("AuthorBacklistModal in Chromium", () => {
     expect(result.focusAfterSaveIsEditBtn).toBe(true);
     expect(result.persistedAfterReopen).toBe("Voice-driven space necromancy.");
     expect(result.clearedShowsEmpty).toBe(true);
+  });
+
+  it("forwards parent commit cleanup after successful modal decisions", async () => {
+    const result = await session.evaluate<{
+      afterSaveOverrides: Record<number, string>;
+      afterSaveCommitCount: number;
+      afterSaveRollbackCount: number;
+      afterRemoveOverrides: Record<number, string>;
+      afterRemoveCommitCount: number;
+      afterRemoveRollbackCount: number;
+      book301BackInDiscover: boolean;
+    }>(`(async () => {
+      window.__setAuthorPrefs([], []);
+      window.__resetWorkspaceState();
+      window.__setActionBehavior("success");
+      document.getElementById("opener-muir").click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-modal-shortlist="301"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      document.querySelector('[data-author-modal-shortlist="301"]').click();
+      for (let i = 0; i < 40; i += 1) {
+        if (window.__getModalHostState().decisionCommitCount === 1) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const afterSaveState = window.__getModalHostState();
+
+      const removeShortlistBtn = document.querySelector(
+        '[data-author-bucket="shortlist"] [data-author-book-id="301"] button[type="submit"]',
+      );
+      removeShortlistBtn.click();
+      for (let i = 0; i < 40; i += 1) {
+        if (window.__getModalHostState().decisionCommitCount === 2) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const afterRemoveState = window.__getModalHostState();
+      const book301BackInDiscover = Boolean(
+        document.querySelector('[data-author-bucket="discover"] [data-author-book-id="301"]'),
+      );
+
+      document.querySelector('[data-author-modal-close]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      return {
+        afterSaveOverrides: afterSaveState.bookStatusOverrides,
+        afterSaveCommitCount: afterSaveState.decisionCommitCount,
+        afterSaveRollbackCount: afterSaveState.decisionRollbackCount,
+        afterRemoveOverrides: afterRemoveState.bookStatusOverrides,
+        afterRemoveCommitCount: afterRemoveState.decisionCommitCount,
+        afterRemoveRollbackCount: afterRemoveState.decisionRollbackCount,
+        book301BackInDiscover,
+      };
+    })()`);
+
+    expect(result.afterSaveOverrides).toEqual({});
+    expect(result.afterSaveCommitCount).toBe(1);
+    expect(result.afterSaveRollbackCount).toBe(0);
+    expect(result.afterRemoveOverrides).toEqual({});
+    expect(result.afterRemoveCommitCount).toBe(2);
+    expect(result.afterRemoveRollbackCount).toBe(0);
+    expect(result.book301BackInDiscover).toBe(true);
+  });
+
+  it("rolls back parent overrides without overwriting a newly opened author when an earlier decision fails", async () => {
+    const result = await session.evaluate<{
+      inFlightOverrides: Record<number, string>;
+      headingAfterRollback: string;
+      authorBBookPresent: boolean;
+      authorABookPresent: boolean;
+      inlineAlertPresent: boolean;
+      overridesAfterRollback: Record<number, string>;
+      rollbackCount: number;
+      announcedErrors: string[];
+    }>(`(async () => {
+      window.__setAuthorPrefs([], []);
+      window.__resetWorkspaceState();
+      window.__setActionBehavior("deferred-failure", "Author A decision failed.");
+      document.getElementById("opener-muir").click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-modal-shortlist="301"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      document.querySelector('[data-author-modal-shortlist="301"]').click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-bucket="shortlist"] [data-author-book-id="301"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const inFlightOverrides = window.__getModalHostState().bookStatusOverrides;
+
+      // Switch directly to Author B while Author A's decision request is still in flight
+      window.__openAuthor("Ursula K. Le Guin", "ursula k. le guin");
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-bucket="discover"] [data-author-book-id="501"]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      // Settle Author A's failing request
+      window.__releaseDeferredAction();
+      for (let i = 0; i < 40; i += 1) {
+        if (window.__getModalHostState().announcedErrors.length > 0) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+
+      const afterState = window.__getModalHostState();
+      const headingAfterRollback =
+        document.getElementById("author-backlist-modal-title")?.textContent?.trim() ?? "";
+      const authorBBookPresent = Boolean(
+        document.querySelector('[data-author-bucket="discover"] [data-author-book-id="501"]'),
+      );
+      const authorABookPresent = Boolean(
+        document.querySelector('[data-author-book-id="301"], [data-author-book-id="201"]'),
+      );
+      const inlineAlertPresent = Boolean(document.querySelector('[data-author-modal-action-error]'));
+
+      document.querySelector('[data-author-modal-close]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      return {
+        inFlightOverrides,
+        headingAfterRollback,
+        authorBBookPresent,
+        authorABookPresent,
+        inlineAlertPresent,
+        overridesAfterRollback: afterState.bookStatusOverrides,
+        rollbackCount: afterState.decisionRollbackCount,
+        announcedErrors: afterState.announcedErrors,
+      };
+    })()`);
+
+    expect(result.inFlightOverrides).toEqual({ 301: "saved" });
+    expect(result.headingAfterRollback).toBe("Ursula K. Le Guin");
+    expect(result.authorBBookPresent).toBe(true);
+    expect(result.authorABookPresent).toBe(false);
+    expect(result.inlineAlertPresent).toBe(false);
+    expect(result.overridesAfterRollback).toEqual({});
+    expect(result.rollbackCount).toBe(1);
+    expect(result.announcedErrors).toEqual(["Author A decision failed."]);
   });
 });
