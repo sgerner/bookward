@@ -225,7 +225,16 @@
     MAX_ORIGINAL_LANGUAGE_LENGTH,
     normalizeCountry,
     normalizeOriginalLanguage,
+    parseCountryPayload,
+    parseOriginalLanguagePayload,
   } from "#lib/world-coverage.js";
+  import {
+    MISSING_METADATA_FIELD_OPTIONS,
+    computeMetadataCompletenessSummary,
+    matchesMissingMetadataFilter,
+    type MissingMetadataField,
+    type MissingMetadataFilter,
+  } from "#lib/metadata-completeness.js";
   import type {
     ChallengeShortlistOption,
     ReadingChallenge,
@@ -238,6 +247,7 @@
   import type { WrapUpDnfDecisionItem } from "#lib/reading-year-wrap-up.js";
   import {
     computeReadingHistoryTasteSummary,
+    computeYearlyReadingGoalMetadataGaps,
     computeYearlyReadingGoalProgress,
     matchesAuthorFilter,
     matchesGenreFilter,
@@ -722,6 +732,7 @@
     readingHistoryRecommendedByFilter = "";
     readingHistoryOnLoanOnly = false;
     readingHistoryOnHoldOnly = false;
+    readingHistoryMissingFilter = "";
     onClearSearch?.();
   }
 
@@ -830,6 +841,8 @@
   let readingHistoryOnHoldOnly = $state(false);
   let readingHistoryPaceFilter = $state<BookPaceFilter>("");
   let readingHistoryMoodFilters = $state<BookMood[]>([]);
+  let readingHistoryMissingFilter = $state<MissingMetadataFilter>("");
+  let metadataAuditOpen = $state(false);
   let pendingReadMetadataIds = $state<Set<number>>(new Set());
   let readMetadataErrors = $state<Record<number, string>>({});
   let pendingReadLoanIds = $state<Set<number>>(new Set());
@@ -848,6 +861,8 @@
   let selectedHistoryIds = $state<Set<number>>(new Set());
   let historyBulkTagInput = $state("");
   let historyBulkRemoveTag = $state("");
+  let historyBulkOriginalLanguage = $state("");
+  let historyBulkCountry = $state("");
   let historyBulkPending = $state(false);
   let historyBulkError = $state("");
   let historyBulkUndoPending = $state(false);
@@ -3884,6 +3899,49 @@
       activeYearGoal,
     ),
   );
+  const goalMetadataGaps = $derived(
+    computeYearlyReadingGoalMetadataGaps(
+      synchronizedReadingHistory,
+      activeGoalYear,
+    ),
+  );
+  const worldCoverageMissingCountryCount = $derived(
+    Math.max(
+      0,
+      tasteSummary.worldCoverage.totalBooks -
+        tasteSummary.worldCoverage.countryTaggedCount,
+    ),
+  );
+  const worldCoverageMissingLanguageCount = $derived(
+    Math.max(
+      0,
+      tasteSummary.worldCoverage.totalBooks -
+        tasteSummary.worldCoverage.languageTaggedCount,
+    ),
+  );
+
+  async function jumpToMissingMetadataFilter(
+    field: MissingMetadataField,
+    options: { year?: string; clearFormat?: boolean } = {},
+  ) {
+    if (options.year) {
+      readingHistoryYearFilter = options.year;
+    }
+    if (options.clearFormat) {
+      readingHistoryFormatFilter = "";
+    }
+    readingHistoryMissingFilter = field;
+    metadataAuditOpen = true;
+    immediate = false;
+    await tick();
+    if (typeof document !== "undefined") {
+      const targetEl = document.querySelector<HTMLElement>(
+        `[data-reading-history-missing-pill="${field}"]`,
+      );
+      targetEl?.scrollIntoView({ block: "nearest" });
+      targetEl?.focus({ preventScroll: true });
+    }
+  }
   const goalPending = $derived(isPending?.("reading-goal-save") ?? false);
 
   let goalFormOpen = $state(false);
@@ -4120,7 +4178,7 @@
     ),
   );
 
-  const matchingReadingHistoryBeforeInventory = $derived.by(() => {
+  const matchingReadingHistoryBase = $derived.by(() => {
     return synchronizedReadingHistory.filter((item) => {
       const excluded = Boolean(item.exclude_from_recommendations);
       const matchesExclusion =
@@ -4173,6 +4231,19 @@
           hasPersonalTag(item.tags, activeReadingHistoryTagFilter))
       );
     });
+  });
+
+  const readingHistoryCompletenessSummary = $derived(
+    computeMetadataCompletenessSummary(matchingReadingHistoryBase),
+  );
+
+  const matchingReadingHistoryBeforeInventory = $derived.by(() => {
+    if (!readingHistoryMissingFilter) {
+      return matchingReadingHistoryBase;
+    }
+    return matchingReadingHistoryBase.filter((item) =>
+      matchesMissingMetadataFilter(item, readingHistoryMissingFilter),
+    );
   });
 
   const readingHistoryShelfAuditSummary = $derived(
@@ -4299,6 +4370,8 @@
       selectedHistoryIds = new Set();
       historyBulkTagInput = "";
       historyBulkRemoveTag = "";
+      historyBulkOriginalLanguage = "";
+      historyBulkCountry = "";
       historyBulkError = "";
       historyBulkUndoBanner = null;
     }
@@ -4313,6 +4386,8 @@
     selectedHistoryIds = new Set();
     historyBulkTagInput = "";
     historyBulkRemoveTag = "";
+    historyBulkOriginalLanguage = "";
+    historyBulkCountry = "";
     historyBulkError = "";
   }
 
@@ -4331,6 +4406,8 @@
     selectedHistoryIds = new Set();
     historyBulkTagInput = "";
     historyBulkRemoveTag = "";
+    historyBulkOriginalLanguage = "";
+    historyBulkCountry = "";
     historyBulkError = "";
     if (hadFocusInside) {
       void tick().then(() => {
@@ -4383,6 +4460,8 @@
     addTags?: string[];
     removeTags?: string[];
     excludeFromRecommendations?: boolean;
+    originalLanguage?: string | null;
+    country?: string | null;
   }) {
     if (historyBulkPending) return;
     const ids = [...reconcileHistorySelection()];
@@ -4393,7 +4472,20 @@
     const addTags = action.addTags ?? [];
     const removeTags = action.removeTags ?? [];
     const hasExclude = action.excludeFromRecommendations !== undefined;
-    if (!addTags.length && !removeTags.length && !hasExclude) return;
+    const hasOriginalLanguage = Object.prototype.hasOwnProperty.call(
+      action,
+      "originalLanguage",
+    );
+    const hasCountry = Object.prototype.hasOwnProperty.call(action, "country");
+    if (
+      !addTags.length &&
+      !removeTags.length &&
+      !hasExclude &&
+      !hasOriginalLanguage &&
+      !hasCountry
+    ) {
+      return;
+    }
 
     const generation = readingHistoryGeneration;
     const requestCacheKey = activeCacheKey;
@@ -4421,6 +4513,10 @@
           ...(hasExclude
             ? { exclude_from_recommendations: action.excludeFromRecommendations }
             : {}),
+          ...(hasOriginalLanguage
+            ? { original_language: action.originalLanguage ?? null }
+            : {}),
+          ...(hasCountry ? { country: action.country ?? null } : {}),
         }),
       });
       const payload = (await response.json().catch(() => ({}))) as Partial<
@@ -4445,6 +4541,12 @@
             id: item.id,
             tags: normalizePersonalTags(item.tags),
             exclude_from_recommendations: Boolean(item.exclude_from_recommendations),
+            ...(item.original_language !== undefined
+              ? { original_language: normalizeOriginalLanguage(item.original_language) }
+              : {}),
+            ...(item.country !== undefined
+              ? { country: normalizeCountry(item.country) }
+              : {}),
             source: item.source,
           })),
         );
@@ -4461,6 +4563,12 @@
       if (removeTags.length > 0) {
         historyBulkRemoveTag = "";
       }
+      if (hasOriginalLanguage) {
+        historyBulkOriginalLanguage = "";
+      }
+      if (hasCountry) {
+        historyBulkCountry = "";
+      }
 
       const capSuffix =
         cappedCount > 0
@@ -4468,7 +4576,13 @@
           : "";
 
       let summaryMessage = "";
-      if (hasExclude && addTags.length === 0 && removeTags.length === 0) {
+      if (
+        hasExclude &&
+        addTags.length === 0 &&
+        removeTags.length === 0 &&
+        !hasOriginalLanguage &&
+        !hasCountry
+      ) {
         const label = action.excludeFromRecommendations
           ? "Excluded"
           : "Included";
@@ -4477,12 +4591,48 @@
           updatedCount > 0
             ? `${label} ${updatedCount} ${updatedCount === 1 ? "book" : "books"} ${prep} recommendations.`
             : `All selected books were already ${label.toLowerCase()} ${prep} recommendations.`;
-      } else if (addTags.length > 0 && removeTags.length === 0 && !hasExclude) {
+      } else if (
+        hasOriginalLanguage &&
+        addTags.length === 0 &&
+        removeTags.length === 0 &&
+        !hasExclude &&
+        !hasCountry
+      ) {
+        const langLabel = action.originalLanguage ?? "empty";
+        summaryMessage =
+          updatedCount > 0
+            ? `Set original language to “${langLabel}” on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
+            : `All selected books already had original language “${langLabel}”.`;
+      } else if (
+        hasCountry &&
+        addTags.length === 0 &&
+        removeTags.length === 0 &&
+        !hasExclude &&
+        !hasOriginalLanguage
+      ) {
+        const countryLabel = action.country ?? "empty";
+        summaryMessage =
+          updatedCount > 0
+            ? `Set country to “${countryLabel}” on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
+            : `All selected books already had country “${countryLabel}”.`;
+      } else if (
+        addTags.length > 0 &&
+        removeTags.length === 0 &&
+        !hasExclude &&
+        !hasOriginalLanguage &&
+        !hasCountry
+      ) {
         summaryMessage =
           updatedCount > 0
             ? `Added ${addTags.length === 1 ? `“${addTags[0]}”` : `${addTags.length} tags`} to ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.${capSuffix}`
             : `All selected books already had ${addTags.length === 1 ? `“${addTags[0]}”` : "those tags"}.${capSuffix}`;
-      } else if (removeTags.length > 0 && addTags.length === 0 && !hasExclude) {
+      } else if (
+        removeTags.length > 0 &&
+        addTags.length === 0 &&
+        !hasExclude &&
+        !hasOriginalLanguage &&
+        !hasCountry
+      ) {
         summaryMessage =
           updatedCount > 0
             ? `Removed ${removeTags.length === 1 ? `“${removeTags[0]}”` : `${removeTags.length} tags`} from ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
@@ -4498,6 +4648,16 @@
             id: item.id,
             tags: normalizePersonalTags(item.previous_tags),
             exclude_from_recommendations: Boolean(item.previous_excluded),
+            ...(hasOriginalLanguage
+              ? {
+                  original_language: normalizeOriginalLanguage(
+                    item.previous_original_language,
+                  ),
+                }
+              : {}),
+            ...(hasCountry
+              ? { country: normalizeCountry(item.previous_country) }
+              : {}),
           })),
         };
       } else {
@@ -4533,6 +4693,32 @@
       return;
     }
     void applyHistoryBulkEdit({ removeTags: [historyBulkRemoveTag] });
+  }
+
+  function submitHistoryBulkOriginalLanguage() {
+    const parsed = parseOriginalLanguagePayload(historyBulkOriginalLanguage);
+    if (!parsed.ok) {
+      historyBulkError = parsed.message;
+      return;
+    }
+    if (!parsed.value) {
+      historyBulkError = "Enter an original language to set.";
+      return;
+    }
+    void applyHistoryBulkEdit({ originalLanguage: parsed.value });
+  }
+
+  function submitHistoryBulkCountry() {
+    const parsed = parseCountryPayload(historyBulkCountry);
+    if (!parsed.ok) {
+      historyBulkError = parsed.message;
+      return;
+    }
+    if (!parsed.value) {
+      historyBulkError = "Enter a country to set.";
+      return;
+    }
+    void applyHistoryBulkEdit({ country: parsed.value });
   }
 
   async function undoHistoryBulkEdit() {
@@ -4576,6 +4762,12 @@
             id: item.id,
             tags: normalizePersonalTags(item.tags),
             exclude_from_recommendations: Boolean(item.exclude_from_recommendations),
+            ...(item.original_language !== undefined
+              ? { original_language: normalizeOriginalLanguage(item.original_language) }
+              : {}),
+            ...(item.country !== undefined
+              ? { country: normalizeCountry(item.country) }
+              : {}),
             source: item.source,
           })),
         );
@@ -5258,6 +5450,8 @@
       historyBulkRemoveTag = "";
       historyBulkPending = false;
       historyBulkError = "";
+      historyBulkOriginalLanguage = "";
+      historyBulkCountry = "";
       historyBulkUndoPending = false;
       historyBulkUndoBanner = null;
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
@@ -5282,6 +5476,8 @@
       readingHistoryOnHoldOnly = false;
       readingHistoryPaceFilter = "";
       readingHistoryMoodFilters = [];
+      readingHistoryMissingFilter = "";
+      metadataAuditOpen = false;
       pendingReadMetadataIds = new Set();
       readMetadataErrors = {};
       openBookQuotesIds = new Set();
@@ -5535,6 +5731,19 @@
                           style={`width: ${goalProgress.pagesPercent.toFixed(1)}%`}
                         ></div>
                       </div>
+                      {#if goalMetadataGaps.missingPageCount > 0}
+                        <button
+                          type="button"
+                          data-reading-goal-missing-pages-btn
+                          class="focus-ring inline-flex min-h-8 items-center rounded-md text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
+                          onclick={() =>
+                            void jumpToMissingMetadataFilter("page_count", {
+                              year: activeGoalYear,
+                            })}
+                        >
+                          {goalMetadataGaps.missingPageCount} {goalMetadataGaps.missingPageCount === 1 ? "read" : "reads"} missing page count — filter to fix
+                        </button>
+                      {/if}
                     </div>
                   {/if}
                   {#if goalProgress.hoursTarget !== null && goalProgress.hoursPercent !== null}
@@ -5565,6 +5774,20 @@
                           style={`width: ${goalProgress.hoursPercent.toFixed(1)}%`}
                         ></div>
                       </div>
+                      {#if goalMetadataGaps.missingAudioMinutes > 0}
+                        <button
+                          type="button"
+                          data-reading-goal-missing-audio-btn
+                          class="focus-ring inline-flex min-h-8 items-center rounded-md text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
+                          onclick={() =>
+                            void jumpToMissingMetadataFilter("audio_minutes", {
+                              year: activeGoalYear,
+                              clearFormat: true,
+                            })}
+                        >
+                          {goalMetadataGaps.missingAudioMinutes} {goalMetadataGaps.missingAudioMinutes === 1 ? "audiobook" : "audiobooks"} missing duration — filter to fix
+                        </button>
+                      {/if}
                     </div>
                   {/if}
                 </div>
@@ -6134,6 +6357,35 @@
                 {/if}
               </p>
             </div>
+            {#if tasteSummary.totalBooks > 0 && (worldCoverageMissingCountryCount > 0 || worldCoverageMissingLanguageCount > 0)}
+              <div
+                data-world-coverage-gaps
+                class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-700-300"
+              >
+                <span>Metadata gaps:</span>
+                {#if worldCoverageMissingCountryCount > 0}
+                  <button
+                    type="button"
+                    data-world-coverage-missing-country-btn
+                    class="focus-ring inline-flex min-h-8 items-center rounded-md font-medium text-primary-700-300 underline-offset-2 hover:underline tabular-nums"
+                    onclick={() => void jumpToMissingMetadataFilter("country")}
+                  >
+                    {worldCoverageMissingCountryCount} {worldCoverageMissingCountryCount === 1 ? "read" : "reads"} missing country
+                  </button>
+                {/if}
+                {#if worldCoverageMissingLanguageCount > 0}
+                  <button
+                    type="button"
+                    data-world-coverage-missing-language-btn
+                    class="focus-ring inline-flex min-h-8 items-center rounded-md font-medium text-primary-700-300 underline-offset-2 hover:underline tabular-nums"
+                    onclick={() =>
+                      void jumpToMissingMetadataFilter("original_language")}
+                  >
+                    {worldCoverageMissingLanguageCount} {worldCoverageMissingLanguageCount === 1 ? "read" : "reads"} missing language
+                  </button>
+                {/if}
+              </div>
+            {/if}
             {#if tasteSummary.worldCoverage.hasAnyCoverage}
               <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <div class="space-y-3">
@@ -6696,7 +6948,7 @@
           <option value={country}></option>
         {/each}
       </datalist>
-      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0}
+      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0 || readingHistoryMissingFilter !== ""}
         <button
           type="button"
           data-clear-reading-history-owned-format
@@ -6713,6 +6965,7 @@
             readingHistoryOnHoldOnly = false;
             readingHistoryPaceFilter = "";
             readingHistoryMoodFilters = [];
+            readingHistoryMissingFilter = "";
             immediate = false;
           }}
         >
@@ -6739,6 +6992,101 @@
           <span class="opacity-75">
             ({readingHistoryShelfAuditSummary.total} total)
           </span>
+        </div>
+      {/if}
+      {#if synchronizedReadingHistory.length > 0}
+        <div
+          data-reading-history-metadata-audit
+          class="flex w-full flex-col gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 px-3 py-2 text-xs text-surface-700-300"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              data-reading-history-metadata-audit-toggle
+              aria-expanded={metadataAuditOpen || readingHistoryMissingFilter !== ""}
+              aria-controls="reading-history-missing-metadata-filters"
+              class="focus-ring inline-flex min-h-8 items-center gap-2 rounded-md text-left font-medium text-surface-900-100"
+              onclick={() => {
+                metadataAuditOpen = !metadataAuditOpen;
+              }}
+            >
+              <ChevronDown
+                size={14}
+                aria-hidden="true"
+                class={metadataAuditOpen || readingHistoryMissingFilter !== ""
+                  ? "rotate-180 transition-transform motion-reduce:transition-none"
+                  : "transition-transform motion-reduce:transition-none"}
+              />
+              <span>Metadata audit</span>
+              <span class="font-normal text-surface-700-300 tabular-nums" data-reading-history-metadata-audit-summary>
+                {#if readingHistoryCompletenessSummary.hasAnyMissing}
+                  {readingHistoryCompletenessSummary.incompleteCount} of {readingHistoryCompletenessSummary.totalBooks} {readingHistoryCompletenessSummary.totalBooks === 1 ? "book" : "books"} missing details
+                {:else}
+                  All {readingHistoryCompletenessSummary.totalBooks} {readingHistoryCompletenessSummary.totalBooks === 1 ? "book" : "books"} complete
+                {/if}
+              </span>
+            </button>
+            {#if readingHistoryMissingFilter !== ""}
+              <button
+                type="button"
+                data-reading-history-clear-missing-filter
+                class="focus-ring inline-flex min-h-8 items-center rounded-md px-1.5 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
+                onclick={() => {
+                  readingHistoryMissingFilter = "";
+                  immediate = false;
+                }}
+              >
+                Show all
+              </button>
+            {/if}
+          </div>
+          {#if metadataAuditOpen || readingHistoryMissingFilter !== ""}
+            <div
+              id="reading-history-missing-metadata-filters"
+              role="group"
+              aria-label="Filter read books by missing metadata"
+              data-reading-history-missing-filters
+              class="flex flex-wrap items-center gap-1.5"
+            >
+              <button
+                type="button"
+                data-reading-history-missing-pill="any"
+                aria-pressed={readingHistoryMissingFilter === "any"}
+                class={`btn btn-xs btn-reflow min-h-9 border tabular-nums ${
+                  readingHistoryMissingFilter === "any"
+                    ? "border-primary-500/70 preset-filled-primary-500"
+                    : "border-surface-400-600/40 preset-tonal-surface"
+                }`}
+                onclick={() => {
+                  readingHistoryMissingFilter =
+                    readingHistoryMissingFilter === "any" ? "" : "any";
+                  immediate = false;
+                }}
+              >
+                Any missing ({readingHistoryCompletenessSummary.incompleteCount})
+              </button>
+              {#each MISSING_METADATA_FIELD_OPTIONS as opt (opt.field)}
+                {@const active = readingHistoryMissingFilter === opt.field}
+                {@const count = readingHistoryCompletenessSummary.counts[opt.field]}
+                <button
+                  type="button"
+                  data-reading-history-missing-pill={opt.field}
+                  aria-pressed={active}
+                  class={`btn btn-xs btn-reflow min-h-9 border tabular-nums ${
+                    active
+                      ? "border-primary-500/70 preset-filled-primary-500"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => {
+                    readingHistoryMissingFilter = active ? "" : opt.field;
+                    immediate = false;
+                  }}
+                >
+                  {opt.label} ({count})
+                </button>
+              {/each}
+            </div>
+          {/if}
         </div>
       {/if}
       <div class="flex w-full flex-wrap items-center gap-2 pt-1">
@@ -7256,6 +7604,38 @@
       <button type="button" data-reading-history-score-retry class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => void retryReadingHistoryScoring()}>Retry scoring</button>
     </div>
   {/if}
+  {#if historyBulkUndoBanner}
+    <div
+      data-history-bulk-undo-banner
+      role="group"
+      aria-label="Bulk edit undo notification"
+      class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-success-500/30 preset-tonal-success px-4 py-3 text-sm"
+    >
+      <p class="min-w-0 flex-1 text-surface-950-50">{historyBulkUndoBanner.message}</p>
+      <div class="flex shrink-0 items-center gap-2">
+        <button
+          type="button"
+          data-history-bulk-undo-btn
+          class="btn btn-sm min-h-9 preset-tonal-primary"
+          disabled={historyBulkUndoPending}
+          aria-busy={historyBulkUndoPending}
+          onclick={() => void undoHistoryBulkEdit()}
+        >
+          {#if historyBulkUndoPending}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} aria-hidden="true" />{/if}
+          Undo
+        </button>
+        <button
+          type="button"
+          data-history-bulk-undo-dismiss
+          class="btn btn-icon btn-sm min-h-8 min-w-8 preset-tonal-surface"
+          aria-label="Dismiss undo notification"
+          onclick={dismissHistoryBulkUndoBanner}
+        >
+          <X size={15} aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+  {/if}
   {#if readingHistoryState === "idle" || readingHistoryState === "loading"}
     <div class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true"><RefreshCw size={17} class="animate-spin" />Loading your read books…</div>
   {:else if readingHistoryState === "error"}
@@ -7317,38 +7697,6 @@
         <Check size={14} aria-hidden="true" /> {historySelectMode ? "Done selecting" : "Select"}
       </button>
     </div>
-    {#if historyBulkUndoBanner}
-      <div
-        data-history-bulk-undo-banner
-        role="group"
-        aria-label="Bulk edit undo notification"
-        class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-success-500/30 preset-tonal-success px-4 py-3 text-sm"
-      >
-        <p class="min-w-0 flex-1 text-surface-950-50">{historyBulkUndoBanner.message}</p>
-        <div class="flex shrink-0 items-center gap-2">
-          <button
-            type="button"
-            data-history-bulk-undo-btn
-            class="btn btn-sm min-h-9 preset-tonal-primary"
-            disabled={historyBulkUndoPending}
-            aria-busy={historyBulkUndoPending}
-            onclick={() => void undoHistoryBulkEdit()}
-          >
-            {#if historyBulkUndoPending}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} aria-hidden="true" />{/if}
-            Undo
-          </button>
-          <button
-            type="button"
-            data-history-bulk-undo-dismiss
-            class="btn btn-icon btn-sm min-h-8 min-w-8 preset-tonal-surface"
-            aria-label="Dismiss undo notification"
-            onclick={dismissHistoryBulkUndoBanner}
-          >
-            <X size={15} aria-hidden="true" />
-          </button>
-        </div>
-      </div>
-    {/if}
     {#if historySelectMode}
       <section
         bind:this={historyBulkBarEl}
@@ -7397,13 +7745,13 @@
         </div>
         <div class="flex flex-wrap items-end gap-2.5">
           <form
-            class="flex min-w-0 flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+            class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
             onsubmit={(event) => {
               event.preventDefault();
               submitHistoryBulkAddTags();
             }}
           >
-            <label class="block min-w-[12rem] flex-1 text-xs font-medium text-surface-800-200">
+            <label class="block min-w-0 flex-1 text-xs font-medium text-surface-800-200">
               <span>Add tags (comma-separated)</span>
               <input
                 type="text"
@@ -7453,6 +7801,66 @@
               </button>
             </div>
           {/if}
+          <form
+            class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+            onsubmit={(event) => {
+              event.preventDefault();
+              submitHistoryBulkOriginalLanguage();
+            }}
+          >
+            <label class="block min-w-0 flex-1 text-xs font-medium text-surface-800-200">
+              <span>Original language</span>
+              <input
+                type="text"
+                data-history-bulk-language-input
+                list="reading-history-languages"
+                maxlength={MAX_ORIGINAL_LANGUAGE_LENGTH}
+                class="input mt-1 min-h-10 w-full preset-tonal-surface"
+                placeholder="e.g. Japanese"
+                bind:value={historyBulkOriginalLanguage}
+                disabled={historyBulkPending}
+              />
+            </label>
+            <button
+              type="submit"
+              data-history-bulk-language-btn
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+              disabled={historyBulkPending || selectedHistoryCount === 0}
+              aria-busy={historyBulkPending}
+            >
+              Set language
+            </button>
+          </form>
+          <form
+            class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+            onsubmit={(event) => {
+              event.preventDefault();
+              submitHistoryBulkCountry();
+            }}
+          >
+            <label class="block min-w-0 flex-1 text-xs font-medium text-surface-800-200">
+              <span>Country</span>
+              <input
+                type="text"
+                data-history-bulk-country-input
+                list="reading-history-countries"
+                maxlength={MAX_COUNTRY_LENGTH}
+                class="input mt-1 min-h-10 w-full preset-tonal-surface"
+                placeholder="e.g. Japan"
+                bind:value={historyBulkCountry}
+                disabled={historyBulkPending}
+              />
+            </label>
+            <button
+              type="submit"
+              data-history-bulk-country-btn
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+              disabled={historyBulkPending || selectedHistoryCount === 0}
+              aria-busy={historyBulkPending}
+            >
+              Set country
+            </button>
+          </form>
           <div class="flex flex-wrap items-center gap-2">
             <button
               type="button"

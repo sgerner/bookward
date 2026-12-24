@@ -292,7 +292,15 @@
     matchesWorldCoverageFilter,
     normalizeCountry,
     normalizeOriginalLanguage,
+    parseCountryPayload,
+    parseOriginalLanguagePayload,
   } from "#lib/world-coverage.js";
+  import {
+    MISSING_METADATA_FIELD_OPTIONS,
+    computeMetadataCompletenessSummary,
+    matchesMissingMetadataFilter,
+    type MissingMetadataFilter,
+  } from "#lib/metadata-completeness.js";
   import {
     createNotificationChannels,
     type TransientNotice,
@@ -1128,6 +1136,8 @@
   let savedRecommendedByFilter = $state("");
   let savedAgeBucket = $state<ShortlistAgeBucketFilter>("");
   let savedTimeBudget = $state<ShortlistTimeBudgetFilter>("");
+  let savedMissingMetadata = $state<MissingMetadataFilter>("");
+  let shortlistMetadataAuditOpen = $state(false);
   let readingSpeedPreferences = $state<ReadingSpeedPreferences>({
     ...DEFAULT_READING_SPEED_PREFERENCES,
   });
@@ -1819,6 +1829,8 @@
   let selectedShortlistIds = $state<Set<number>>(new Set());
   let shortlistBulkTagInput = $state("");
   let shortlistBulkRemoveTag = $state("");
+  let shortlistBulkOriginalLanguage = $state("");
+  let shortlistBulkCountry = $state("");
   let shortlistBulkPending = $state(false);
   let shortlistBulkError = $state("");
   let shortlistSelectToggleButtonEl = $state<HTMLButtonElement | null>(null);
@@ -3310,8 +3322,12 @@
     selectedShortlistIds = new Set();
     shortlistBulkTagInput = "";
     shortlistBulkRemoveTag = "";
+    shortlistBulkOriginalLanguage = "";
+    shortlistBulkCountry = "";
     shortlistBulkPending = false;
     shortlistBulkError = "";
+    savedMissingMetadata = "";
+    shortlistMetadataAuditOpen = false;
     compareModalOpen = false;
     comparedBookIds = [];
     compareModalOpener = null;
@@ -4639,7 +4655,7 @@
       speedPreferences: readingSpeedPreferences,
     }),
   );
-  const shortlistBooksBeforeInventory = $derived.by(() => {
+  const shortlistBooksBase = $derived.by(() => {
     if (activeSavedSemanticKey !== "") {
       if (savedSemanticLoadedKey !== activeSavedSemanticKey) {
         return [];
@@ -4740,6 +4756,17 @@
           }),
       ),
       shortlistSort,
+    );
+  });
+  const shortlistCompletenessSummary = $derived(
+    computeMetadataCompletenessSummary(shortlistBooksBase),
+  );
+  const shortlistBooksBeforeInventory = $derived.by(() => {
+    if (!savedMissingMetadata) {
+      return shortlistBooksBase;
+    }
+    return shortlistBooksBase.filter((book) =>
+      matchesMissingMetadataFilter(book, savedMissingMetadata),
     );
   });
   const shortlistShelfAuditSummary = $derived(
@@ -6397,6 +6424,7 @@
       savedTranslatedOnly = false;
       savedOriginalLanguage = "";
       savedCountry = "";
+      savedMissingMetadata = "";
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -12098,6 +12126,8 @@
       selectedShortlistIds = new Set();
       shortlistBulkTagInput = "";
       shortlistBulkRemoveTag = "";
+      shortlistBulkOriginalLanguage = "";
+      shortlistBulkCountry = "";
       shortlistBulkError = "";
       compareModalOpen = false;
       comparedBookIds = [];
@@ -12269,6 +12299,8 @@
     selectedShortlistIds = new Set();
     shortlistBulkTagInput = "";
     shortlistBulkRemoveTag = "";
+    shortlistBulkOriginalLanguage = "";
+    shortlistBulkCountry = "";
     shortlistBulkError = "";
   }
 
@@ -12287,6 +12319,8 @@
     selectedShortlistIds = new Set();
     shortlistBulkTagInput = "";
     shortlistBulkRemoveTag = "";
+    shortlistBulkOriginalLanguage = "";
+    shortlistBulkCountry = "";
     shortlistBulkError = "";
     compareModalOpen = false;
     comparedBookIds = [];
@@ -12344,6 +12378,8 @@
     addTags?: string[];
     removeTags?: string[];
     removeFromShortlist?: boolean;
+    originalLanguage?: string | null;
+    country?: string | null;
   }) {
     if (shortlistBulkPending) return;
     const ids = [...reconcileShortlistSelection()];
@@ -12354,7 +12390,20 @@
     const addTags = action.addTags ?? [];
     const removeTags = action.removeTags ?? [];
     const removeFromShortlist = Boolean(action.removeFromShortlist);
-    if (!addTags.length && !removeTags.length && !removeFromShortlist) return;
+    const hasOriginalLanguage = Object.prototype.hasOwnProperty.call(
+      action,
+      "originalLanguage",
+    );
+    const hasCountry = Object.prototype.hasOwnProperty.call(action, "country");
+    if (
+      !addTags.length &&
+      !removeTags.length &&
+      !removeFromShortlist &&
+      !hasOriginalLanguage &&
+      !hasCountry
+    ) {
+      return;
+    }
 
     const capturedEpoch = bookTagsEpoch;
     const capturedProfileId = data.user?.profile_id;
@@ -12376,6 +12425,10 @@
           add_tags: addTags,
           remove_tags: removeTags,
           remove_from_shortlist: removeFromShortlist,
+          ...(hasOriginalLanguage
+            ? { original_language: action.originalLanguage ?? null }
+            : {}),
+          ...(hasCountry ? { country: action.country ?? null } : {}),
         }),
       });
       const payload = (await response.json().catch(() => ({}))) as Partial<
@@ -12393,7 +12446,7 @@
       const positions = Array.isArray(payload.positions) ? payload.positions : [];
       const cappedCount = Number(payload.capped_count ?? 0);
 
-      // Single-pass bookTagsOverrides update
+      // Single-pass bookTagsOverrides and world-coverage overrides update
       const tagChangedItems = items.filter((item) => {
         const prev = item.previous_tags ?? [];
         const next = item.tags ?? [];
@@ -12401,12 +12454,62 @@
           prev.length !== next.length || prev.some((tag, idx) => tag !== next[idx])
         );
       });
+      const languageChangedItems = hasOriginalLanguage
+        ? items.filter(
+            (item) =>
+              normalizeOriginalLanguage(item.original_language) !==
+              normalizeOriginalLanguage(item.previous_original_language),
+          )
+        : [];
+      const countryChangedItems = hasCountry
+        ? items.filter(
+            (item) =>
+              normalizeCountry(item.country) !==
+              normalizeCountry(item.previous_country),
+          )
+        : [];
+      const metadataChangedItems = items.filter((item) => {
+        const prevTags = item.previous_tags ?? [];
+        const nextTags = item.tags ?? [];
+        const tagsDiff =
+          prevTags.length !== nextTags.length ||
+          prevTags.some((tag, idx) => tag !== nextTags[idx]);
+        const langDiff =
+          hasOriginalLanguage &&
+          normalizeOriginalLanguage(item.original_language) !==
+            normalizeOriginalLanguage(item.previous_original_language);
+        const countryDiff =
+          hasCountry &&
+          normalizeCountry(item.country) !==
+            normalizeCountry(item.previous_country);
+        return tagsDiff || langDiff || countryDiff;
+      });
       if (tagChangedItems.length > 0) {
         const nextTagOverrides: Record<number, string[]> = { ...bookTagsOverrides };
         for (const item of tagChangedItems) {
           nextTagOverrides[item.id] = normalizePersonalTags(item.tags);
         }
         bookTagsOverrides = nextTagOverrides;
+      }
+      if (languageChangedItems.length > 0) {
+        const nextLangOverrides: Record<number, string | null> = {
+          ...bookOriginalLanguageOverrides,
+        };
+        for (const item of languageChangedItems) {
+          nextLangOverrides[item.id] = normalizeOriginalLanguage(
+            item.original_language,
+          );
+        }
+        bookOriginalLanguageOverrides = nextLangOverrides;
+      }
+      if (countryChangedItems.length > 0) {
+        const nextCountryOverrides: Record<number, string | null> = {
+          ...bookCountryOverrides,
+        };
+        for (const item of countryChangedItems) {
+          nextCountryOverrides[item.id] = normalizeCountry(item.country);
+        }
+        bookCountryOverrides = nextCountryOverrides;
       }
 
       if (removeFromShortlist) {
@@ -12497,6 +12600,12 @@
       if (removeTags.length > 0) {
         shortlistBulkRemoveTag = "";
       }
+      if (hasOriginalLanguage) {
+        shortlistBulkOriginalLanguage = "";
+      }
+      if (hasCountry) {
+        shortlistBulkCountry = "";
+      }
 
       const updatedCount = Number(payload.updated ?? 0);
       const capSuffix =
@@ -12513,13 +12622,47 @@
             ? `Removed ${removedCount} ${removedCount === 1 ? "book" : "books"} from your shortlist.${capSuffix}`
             : `No shortlisted books were removed.${capSuffix}`;
         undoLabel = `removing ${removedCount} ${removedCount === 1 ? "book" : "books"} from shortlist`;
-      } else if (addTags.length > 0 && removeTags.length === 0) {
+      } else if (
+        hasOriginalLanguage &&
+        addTags.length === 0 &&
+        removeTags.length === 0 &&
+        !hasCountry
+      ) {
+        const langLabel = action.originalLanguage ?? "empty";
+        summaryMessage =
+          updatedCount > 0
+            ? `Set original language to “${langLabel}” on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
+            : `All selected books already had original language “${langLabel}”.`;
+        undoLabel = `setting original language on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}`;
+      } else if (
+        hasCountry &&
+        addTags.length === 0 &&
+        removeTags.length === 0 &&
+        !hasOriginalLanguage
+      ) {
+        const countryLabel = action.country ?? "empty";
+        summaryMessage =
+          updatedCount > 0
+            ? `Set country to “${countryLabel}” on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
+            : `All selected books already had country “${countryLabel}”.`;
+        undoLabel = `setting country on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}`;
+      } else if (
+        addTags.length > 0 &&
+        removeTags.length === 0 &&
+        !hasOriginalLanguage &&
+        !hasCountry
+      ) {
         summaryMessage =
           updatedCount > 0
             ? `Added ${addTags.length === 1 ? `“${addTags[0]}”` : `${addTags.length} tags`} to ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.${capSuffix}`
             : `All selected books already had ${addTags.length === 1 ? `“${addTags[0]}”` : "those tags"}.${capSuffix}`;
         undoLabel = `adding tags to ${updatedCount} ${updatedCount === 1 ? "book" : "books"}`;
-      } else if (removeTags.length > 0 && addTags.length === 0) {
+      } else if (
+        removeTags.length > 0 &&
+        addTags.length === 0 &&
+        !hasOriginalLanguage &&
+        !hasCountry
+      ) {
         summaryMessage =
           updatedCount > 0
             ? `Removed ${removeTags.length === 1 ? `“${removeTags[0]}”` : `${removeTags.length} tags`} from ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
@@ -12529,22 +12672,36 @@
         summaryMessage = `Updated ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.${capSuffix}`;
       }
 
-      if (removeFromShortlist && decisions.length > 0 && tagChangedItems.length === 0) {
+      if (
+        removeFromShortlist &&
+        decisions.length > 0 &&
+        metadataChangedItems.length === 0
+      ) {
         notifications.applyForm({
           message: summaryMessage,
           undo_decisions: decisions,
           undo_label: undoLabel,
           profileId: capturedProfileId,
         });
-      } else if (tagChangedItems.length > 0) {
+      } else if (metadataChangedItems.length > 0) {
         const undoKey = `shortlist-bulk-undo-${++shortlistBulkUndoCounter}`;
         notifications.applyForm({
           message: summaryMessage,
           undo_bulk_edit: {
             key: undoKey,
-            tagSnapshots: tagChangedItems.map((item) => ({
+            tagSnapshots: metadataChangedItems.map((item) => ({
               id: item.id,
               tags: item.previous_tags,
+              ...(hasOriginalLanguage
+                ? {
+                    original_language: normalizeOriginalLanguage(
+                      item.previous_original_language,
+                    ),
+                  }
+                : {}),
+              ...(hasCountry
+                ? { country: normalizeCountry(item.previous_country) }
+                : {}),
             })),
             ...(decisions.length ? { decisions } : {}),
           },
@@ -12584,6 +12741,32 @@
     void applyShortlistBulkEdit({ removeTags: [shortlistBulkRemoveTag] });
   }
 
+  function submitShortlistBulkOriginalLanguage() {
+    const parsed = parseOriginalLanguagePayload(shortlistBulkOriginalLanguage);
+    if (!parsed.ok) {
+      shortlistBulkError = parsed.message;
+      return;
+    }
+    if (!parsed.value) {
+      shortlistBulkError = "Enter an original language to set.";
+      return;
+    }
+    void applyShortlistBulkEdit({ originalLanguage: parsed.value });
+  }
+
+  function submitShortlistBulkCountry() {
+    const parsed = parseCountryPayload(shortlistBulkCountry);
+    if (!parsed.ok) {
+      shortlistBulkError = parsed.message;
+      return;
+    }
+    if (!parsed.value) {
+      shortlistBulkError = "Enter a country to set.";
+      return;
+    }
+    void applyShortlistBulkEdit({ country: parsed.value });
+  }
+
   async function undoShortlistBulkEdit(banner: UndoBanner) {
     const bulk = banner.bulkEditUndo;
     if (!bulk || isPending(banner.key)) return;
@@ -12596,6 +12779,11 @@
     nextPending.add(banner.key);
     pendingActions = nextPending;
     try {
+      const restoresWorldFields = bulk.tagSnapshots.some(
+        (snap) =>
+          Object.prototype.hasOwnProperty.call(snap, "original_language") ||
+          Object.prototype.hasOwnProperty.call(snap, "country"),
+      );
       if (bulk.tagSnapshots.length > 0) {
         const response = await fetch("/api/recommendations/bulk-edit", {
           method: "POST",
@@ -12618,13 +12806,39 @@
         }
         const restoredItems = Array.isArray(payload.items) ? payload.items : [];
         const nextTagOverrides: Record<number, string[]> = { ...bookTagsOverrides };
+        let nextLangOverrides: Record<number, string | null> | null = null;
+        let nextCountryOverrides: Record<number, string | null> | null = null;
         for (const item of restoredItems) {
           nextTagOverrides[item.id] = normalizePersonalTags(item.tags);
+          if (item.original_language !== undefined) {
+            if (!nextLangOverrides) {
+              nextLangOverrides = { ...bookOriginalLanguageOverrides };
+            }
+            nextLangOverrides[item.id] = normalizeOriginalLanguage(
+              item.original_language,
+            );
+          }
+          if (item.country !== undefined) {
+            if (!nextCountryOverrides) {
+              nextCountryOverrides = { ...bookCountryOverrides };
+            }
+            nextCountryOverrides[item.id] = normalizeCountry(item.country);
+          }
         }
         bookTagsOverrides = nextTagOverrides;
+        if (nextLangOverrides) {
+          bookOriginalLanguageOverrides = nextLangOverrides;
+        }
+        if (nextCountryOverrides) {
+          bookCountryOverrides = nextCountryOverrides;
+        }
       }
       notifications.dismissUndo(banner.key);
-      announceActionSuccess("Restored previous tags.");
+      announceActionSuccess(
+        restoresWorldFields
+          ? "Restored previous shortlist values."
+          : "Restored previous tags.",
+      );
     } catch (error) {
       if (isStale()) return;
       notifications.announceError(
@@ -14575,7 +14789,8 @@
             savedTimeBudget !== "" ||
             savedTranslatedOnly ||
             savedOriginalLanguage.trim() !== "" ||
-            savedCountry.trim() !== "")) ||
+            savedCountry.trim() !== "" ||
+            savedMissingMetadata !== "")) ||
         (view === "decisions" &&
           decisionFilter === "dnf" &&
           dnfRevisitLaterOnly) ||
@@ -15856,6 +16071,98 @@
                     </span>
                   </div>
                 {/if}
+                {#if savedBooks.length > 0}
+                  <div
+                    data-shortlist-metadata-audit
+                    class="flex w-full flex-col gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 px-3 py-2 text-xs text-surface-700-300"
+                  >
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        data-shortlist-metadata-audit-toggle
+                        aria-expanded={shortlistMetadataAuditOpen || savedMissingMetadata !== ""}
+                        aria-controls="shortlist-missing-metadata-filters"
+                        class="focus-ring inline-flex min-h-8 items-center gap-2 rounded-md text-left font-medium text-surface-900-100"
+                        onclick={() => {
+                          shortlistMetadataAuditOpen = !shortlistMetadataAuditOpen;
+                        }}
+                      >
+                        <ChevronDown
+                          size={14}
+                          aria-hidden="true"
+                          class={shortlistMetadataAuditOpen || savedMissingMetadata !== ""
+                            ? "rotate-180 transition-transform motion-reduce:transition-none"
+                            : "transition-transform motion-reduce:transition-none"}
+                        />
+                        <span>Metadata audit</span>
+                        <span class="font-normal text-surface-700-300 tabular-nums" data-shortlist-metadata-audit-summary>
+                          {#if shortlistCompletenessSummary.hasAnyMissing}
+                            {shortlistCompletenessSummary.incompleteCount} of {shortlistCompletenessSummary.totalBooks} {shortlistCompletenessSummary.totalBooks === 1 ? "book" : "books"} missing details
+                          {:else}
+                            All {shortlistCompletenessSummary.totalBooks} {shortlistCompletenessSummary.totalBooks === 1 ? "book" : "books"} complete
+                          {/if}
+                        </span>
+                      </button>
+                      {#if savedMissingMetadata !== ""}
+                        <button
+                          type="button"
+                          data-shortlist-clear-missing-filter
+                          class="focus-ring inline-flex min-h-8 items-center rounded-md px-1.5 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
+                          onclick={() => {
+                            savedMissingMetadata = "";
+                          }}
+                        >
+                          Show all
+                        </button>
+                      {/if}
+                    </div>
+                    {#if shortlistMetadataAuditOpen || savedMissingMetadata !== ""}
+                      <div
+                        id="shortlist-missing-metadata-filters"
+                        role="group"
+                        aria-label="Filter shortlist by missing metadata"
+                        data-shortlist-missing-filters
+                        class="flex flex-wrap items-center gap-1.5"
+                      >
+                        <button
+                          type="button"
+                          data-shortlist-missing-pill="any"
+                          aria-pressed={savedMissingMetadata === "any"}
+                          class={`btn btn-xs btn-reflow min-h-9 border tabular-nums ${
+                            savedMissingMetadata === "any"
+                              ? "border-primary-500/70 preset-filled-primary-500"
+                              : "border-surface-400-600/40 preset-tonal-surface"
+                          }`}
+                          onclick={() => {
+                            savedMissingMetadata =
+                              savedMissingMetadata === "any" ? "" : "any";
+                          }}
+                        >
+                          Any missing ({shortlistCompletenessSummary.incompleteCount})
+                        </button>
+                        {#each MISSING_METADATA_FIELD_OPTIONS as opt (opt.field)}
+                          {@const active = savedMissingMetadata === opt.field}
+                          {@const count = shortlistCompletenessSummary.counts[opt.field]}
+                          <button
+                            type="button"
+                            data-shortlist-missing-pill={opt.field}
+                            aria-pressed={active}
+                            class={`btn btn-xs btn-reflow min-h-9 border tabular-nums ${
+                              active
+                                ? "border-primary-500/70 preset-filled-primary-500"
+                                : "border-surface-400-600/40 preset-tonal-surface"
+                            }`}
+                            onclick={() => {
+                              savedMissingMetadata = active ? "" : opt.field;
+                            }}
+                          >
+                            {opt.label} ({count})
+                          </button>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
                 <div class="flex w-full flex-wrap items-center gap-2 pt-1">
                   <div
                     role="group"
@@ -16537,13 +16844,13 @@
             </div>
             <div class="flex flex-wrap items-end gap-2.5">
               <form
-                class="flex min-w-0 flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+                class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
                 onsubmit={(event) => {
                   event.preventDefault();
                   submitShortlistBulkAddTags();
                 }}
               >
-                <label class="block min-w-[12rem] flex-1 text-xs font-medium text-surface-800-200">
+                <label class="block min-w-0 flex-1 text-xs font-medium text-surface-800-200">
                   <span>Add tags (comma-separated)</span>
                   <input
                     type="text"
@@ -16598,6 +16905,76 @@
                   </button>
                 </div>
               {/if}
+              <form
+                class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+                onsubmit={(event) => {
+                  event.preventDefault();
+                  submitShortlistBulkOriginalLanguage();
+                }}
+              >
+                <label class="block min-w-0 flex-1 text-xs font-medium text-surface-800-200">
+                  <span>Original language</span>
+                  <input
+                    type="text"
+                    data-shortlist-bulk-language-input
+                    list="shortlist-bulk-languages"
+                    maxlength={MAX_ORIGINAL_LANGUAGE_LENGTH}
+                    class="input mt-1 min-h-10 w-full preset-tonal-surface"
+                    placeholder="e.g. Japanese"
+                    bind:value={shortlistBulkOriginalLanguage}
+                    disabled={shortlistBulkPending}
+                  />
+                </label>
+                <button
+                  type="submit"
+                  data-shortlist-bulk-language-btn
+                  class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                  disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                  aria-busy={shortlistBulkPending}
+                >
+                  Set language
+                </button>
+              </form>
+              <form
+                class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+                onsubmit={(event) => {
+                  event.preventDefault();
+                  submitShortlistBulkCountry();
+                }}
+              >
+                <label class="block min-w-0 flex-1 text-xs font-medium text-surface-800-200">
+                  <span>Country</span>
+                  <input
+                    type="text"
+                    data-shortlist-bulk-country-input
+                    list="shortlist-bulk-countries"
+                    maxlength={MAX_COUNTRY_LENGTH}
+                    class="input mt-1 min-h-10 w-full preset-tonal-surface"
+                    placeholder="e.g. Japan"
+                    bind:value={shortlistBulkCountry}
+                    disabled={shortlistBulkPending}
+                  />
+                </label>
+                <button
+                  type="submit"
+                  data-shortlist-bulk-country-btn
+                  class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                  disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                  aria-busy={shortlistBulkPending}
+                >
+                  Set country
+                </button>
+              </form>
+              <datalist id="shortlist-bulk-languages">
+                {#each COMMON_LANGUAGE_OPTIONS as language (language)}
+                  <option value={language}></option>
+                {/each}
+              </datalist>
+              <datalist id="shortlist-bulk-countries">
+                {#each COMMON_COUNTRY_OPTIONS as country (country)}
+                  <option value={country}></option>
+                {/each}
+              </datalist>
               <button
                 type="button"
                 data-shortlist-bulk-remove-books-btn

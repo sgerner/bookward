@@ -548,6 +548,8 @@ export type BulkReadingHistoryCachePatch = {
   id: number;
   tags?: string[];
   exclude_from_recommendations?: boolean;
+  original_language?: string | null;
+  country?: string | null;
   source?: string;
 };
 
@@ -577,10 +579,20 @@ export function patchCachedReadingHistoryBulk(
       patch.exclude_from_recommendations !== undefined
         ? patch.exclude_from_recommendations
         : currentExcluded;
+    const currentOriginalLanguage = item.original_language ?? null;
+    const nextOriginalLanguage =
+      patch.original_language !== undefined
+        ? patch.original_language
+        : currentOriginalLanguage;
+    const currentCountry = item.country ?? null;
+    const nextCountry =
+      patch.country !== undefined ? patch.country : currentCountry;
     const nextSource = patch.source !== undefined ? patch.source : item.source;
     if (
       tagsEqual &&
       currentExcluded === nextExcluded &&
+      currentOriginalLanguage === nextOriginalLanguage &&
+      currentCountry === nextCountry &&
       item.source === nextSource
     ) {
       continue;
@@ -594,6 +606,10 @@ export function patchCachedReadingHistoryBulk(
       ...(patch.exclude_from_recommendations !== undefined
         ? { exclude_from_recommendations: patch.exclude_from_recommendations }
         : {}),
+      ...(patch.original_language !== undefined
+        ? { original_language: patch.original_language }
+        : {}),
+      ...(patch.country !== undefined ? { country: patch.country } : {}),
       ...(patch.source !== undefined ? { source: patch.source } : {}),
     };
   }
