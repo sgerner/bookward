@@ -9,6 +9,7 @@ import {
   MAX_AWARD_NAME_LENGTH,
   VALID_HONOR_LEVELS,
 } from "#lib/book-awards.js";
+import { MAX_SETTING_FACET_LENGTH } from "#lib/setting-facets.js";
 import { z } from "zod";
 
 const positiveIdSchema = z
@@ -176,6 +177,8 @@ const querySchema = z
     ),
     original_language: z.string().trim().max(100).optional(),
     country: z.string().trim().max(100).optional(),
+    setting_place: z.string().trim().max(MAX_SETTING_FACET_LENGTH).optional(),
+    setting_period: z.string().trim().max(MAX_SETTING_FACET_LENGTH).optional(),
     on_loan_only: z.preprocess(
       (value) => {
         if (value === undefined || value === null || value === "") return undefined;
@@ -216,8 +219,8 @@ const querySchema = z
           ? value.trim().toLowerCase() || undefined
           : value,
       z
-        .enum(["score", "release_asc"], {
-          message: "Invalid sort order. Choose score or release_asc.",
+        .enum(["score", "release_asc", "contrast"], {
+          message: "Invalid sort order. Choose score, release_asc, or contrast.",
         })
         .optional(),
     ),
@@ -246,6 +249,20 @@ const querySchema = z
     {
       message:
         "Choose either semantic search or similar-book filtering, not both.",
+    },
+  )
+  .refine(
+    (data) =>
+      !(
+        data.sort === "contrast" &&
+        (data.similar_to_read !== undefined ||
+          data.similar_to_candidate !== undefined ||
+          data.similar_to_list !== undefined)
+      ),
+    {
+      path: ["sort"],
+      message:
+        "Choose either contrast sorting or similar-book filtering, not both.",
     },
   )
   .refine(
@@ -362,6 +379,12 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.country) {
     params.set("country", parsed.data.country);
+  }
+  if (parsed.data.setting_place) {
+    params.set("setting_place", parsed.data.setting_place);
+  }
+  if (parsed.data.setting_period) {
+    params.set("setting_period", parsed.data.setting_period);
   }
   if (parsed.data.on_loan_only) {
     params.set("on_loan_only", "true");

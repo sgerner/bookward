@@ -184,11 +184,14 @@
     MAX_BOOK_QUOTE_LOCATION_LENGTH,
     MAX_BOOK_QUOTE_NOTE_LENGTH,
     MAX_BOOK_QUOTE_TEXT_LENGTH,
+    MAX_ENTITY_NOTE_LENGTH,
     formatQuoteLocationBadge,
     formatQuoteTimestamp,
     parseBookQuoteLocation,
     parseBookQuoteNote,
+    parseBookQuoteTagInput,
     parseBookQuoteText,
+    parseEntityNote,
   } from "#lib/reading-history-quotes.js";
   import {
     BOOK_FORMAT_OPTIONS,
@@ -225,19 +228,34 @@
     MAX_ORIGINAL_LANGUAGE_LENGTH,
     normalizeCountry,
     normalizeOriginalLanguage,
+    parseCountryPayload,
+    parseOriginalLanguagePayload,
   } from "#lib/world-coverage.js";
+  import {
+    MISSING_METADATA_FIELD_OPTIONS,
+    computeMetadataCompletenessSummary,
+    matchesMissingMetadataFilter,
+    type MissingMetadataField,
+    type MissingMetadataFilter,
+  } from "#lib/metadata-completeness.js";
   import type {
     ChallengeShortlistOption,
     ReadingChallenge,
   } from "#lib/reading-challenges.js";
   import AssignToPromptControl from "./AssignToPromptControl.svelte";
+  import CopyCitationControl from "./CopyCitationControl.svelte";
+  import ExportReferencesControl from "./ExportReferencesControl.svelte";
   import ReadingChallengesSection from "./ReadingChallengesSection.svelte";
   import type { SpendingSourceItem } from "#lib/book-spending.js";
+  import type {
+    SegmentComparisonDnfItem,
+    SegmentComparisonShortlistItem,
+  } from "#lib/segment-stats-comparison.js";
   import BookSpendingSection from "./BookSpendingSection.svelte";
   import ReadingWrapUpSection from "./ReadingWrapUpSection.svelte";
-  import type { WrapUpDnfDecisionItem } from "#lib/reading-year-wrap-up.js";
   import {
     computeReadingHistoryTasteSummary,
+    computeYearlyReadingGoalMetadataGaps,
     computeYearlyReadingGoalProgress,
     matchesAuthorFilter,
     matchesGenreFilter,
@@ -282,6 +300,12 @@
   import BookShelfAcquisitionControls from "./BookShelfAcquisitionControls.svelte";
   import BookMoodPaceControls from "./BookMoodPaceControls.svelte";
   import {
+    normalizeBookCopies,
+    type BookCopy,
+    type BookCopyInput,
+    type BookCopySyncSummary,
+  } from "#lib/book-copies.js";
+  import {
     normalizeBookAward,
     normalizeBookAwards,
     type BookAward,
@@ -304,6 +328,12 @@
     normalizeReviewDimensions,
     type ReviewDimensions,
   } from "#lib/review-dimensions.js";
+  import {
+    collectSettingFacetOptions,
+    matchesSettingPeriodFilter,
+    matchesSettingPlaceFilter,
+    normalizeSettingFacets,
+  } from "#lib/setting-facets.js";
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
     COPY_CONDITION_LABELS,
@@ -373,6 +403,7 @@
     BookQuote,
     BookQuoteLocationType,
     BookQuoteSearchResult,
+    QuoteThemeTagCount,
     OptimisticFactory,
     QuoteImportCommitResponse,
     QuoteImportPreviewResponse,
@@ -517,9 +548,9 @@
     focusReadId?: number | null;
     onReadFocused?: () => void;
     onClearSearch?: () => void;
-    dnfDecisions?: readonly WrapUpDnfDecisionItem[];
+    dnfDecisions?: readonly SegmentComparisonDnfItem[];
     decisionsHasMore?: boolean;
-    shortlistBooks?: readonly SpendingSourceItem[];
+    shortlistBooks?: readonly (SpendingSourceItem & SegmentComparisonShortlistItem)[];
     shortlistCount?: number;
     shortlistLoaded?: boolean;
     duplicateReviewOpenRequestVersion?: number;
@@ -722,6 +753,7 @@
     readingHistoryRecommendedByFilter = "";
     readingHistoryOnLoanOnly = false;
     readingHistoryOnHoldOnly = false;
+    readingHistoryMissingFilter = "";
     onClearSearch?.();
   }
 
@@ -788,6 +820,10 @@
   const noopSubmit: SubmitFunction = () => {};
   let startedSeriesOpen = $state(true);
   let startedSeries = $state<StartedSeriesSummaryItem[]>([]);
+  let editingSeriesNoteKey = $state<string | null>(null);
+  let seriesNoteDraft = $state("");
+  let seriesNoteSavingKey = $state<string | null>(null);
+  let seriesNoteError = $state("");
   let startedSeriesState = $state<"idle" | "loading" | "ready" | "error">(
     "idle",
   );
@@ -830,12 +866,18 @@
   let readingHistoryOnHoldOnly = $state(false);
   let readingHistoryPaceFilter = $state<BookPaceFilter>("");
   let readingHistoryMoodFilters = $state<BookMood[]>([]);
+  let readingHistoryMissingFilter = $state<MissingMetadataFilter>("");
+  let metadataAuditOpen = $state(false);
+  let readingHistorySettingPlaceFilter = $state("");
+  let readingHistorySettingPeriodFilter = $state("");
   let pendingReadMetadataIds = $state<Set<number>>(new Set());
   let readMetadataErrors = $state<Record<number, string>>({});
   let pendingReadLoanIds = $state<Set<number>>(new Set());
   let readLoanErrors = $state<Record<number, string>>({});
   let pendingReadAwardIds = $state<Set<number>>(new Set());
   let readAwardErrors = $state<Record<number, string>>({});
+  let pendingReadCopyIds = $state<Set<number>>(new Set());
+  let readCopyErrors = $state<Record<number, string>>({});
   let readingHistorySort = $state<ReadingHistorySort>("recent");
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
@@ -848,6 +890,8 @@
   let selectedHistoryIds = $state<Set<number>>(new Set());
   let historyBulkTagInput = $state("");
   let historyBulkRemoveTag = $state("");
+  let historyBulkOriginalLanguage = $state("");
+  let historyBulkCountry = $state("");
   let historyBulkPending = $state(false);
   let historyBulkError = $state("");
   let historyBulkUndoPending = $state(false);
@@ -878,6 +922,7 @@
     location_type: BookQuoteLocationType | "";
     location_value: string;
     note: string;
+    tagsText: string;
   };
   type EditingQuoteDraft = QuoteDraft & { id: number };
 
@@ -892,12 +937,16 @@
 
   let quotesSearchOpen = $state(false);
   let quotesSearchQuery = $state("");
+  let quotesSearchTag = $state("");
   let quotesSearchState = $state<"idle" | "loading" | "ready" | "error">("idle");
   let quotesSearchResults = $state<BookQuoteSearchResult[]>([]);
   let quotesSearchTotal = $state(0);
   let quotesSearchError = $state("");
   let quotesSearchRequestSeq = 0;
   let quotesSearchAbortController: AbortController | null = null;
+  let quoteThemeTags = $state<QuoteThemeTagCount[]>([]);
+  let quoteThemeTagsRequestSeq = 0;
+  let quoteThemeTagsAbortController: AbortController | null = null;
 
   const MAX_QUOTE_IMPORT_BYTES = 10_000_000;
   let quotesImportOpen = $state(false);
@@ -998,11 +1047,13 @@
           location_type: "",
           location_value: "",
           note: "",
+          tagsText: "",
         },
       };
     }
     clearNewQuoteError(item.id);
     clearQuoteActionError(item.id);
+    void loadQuoteThemeTags();
     await tick();
     if (typeof document !== "undefined") {
       document.getElementById(`new-book-quote-text-${item.id}`)?.focus();
@@ -1042,10 +1093,12 @@
         location_type: quote.location_type ?? "",
         location_value: quote.location_value ?? "",
         note: quote.note ?? "",
+        tagsText: Array.isArray(quote.tags) ? quote.tags.join(", ") : "",
       },
     };
     clearEditQuoteError(item.id);
     clearQuoteActionError(item.id);
+    void loadQuoteThemeTags();
     await tick();
     if (typeof document !== "undefined") {
       document
@@ -1122,6 +1175,16 @@
         ?.focus({ preventScroll: true });
       return;
     }
+    const parsedTags = parseBookQuoteTagInput(draft.tagsText);
+    if (!parsedTags.ok) {
+      newQuoteErrors = { ...newQuoteErrors, [item.id]: parsedTags.message };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      document
+        .getElementById(`new-book-quote-tags-${item.id}`)
+        ?.focus({ preventScroll: true });
+      return;
+    }
 
     const requestCacheKey = activeCacheKey;
     const generation = readingHistoryGeneration;
@@ -1147,6 +1210,7 @@
           location_type: parsedLocation.location_type,
           location_value: parsedLocation.location_value,
           note: parsedNote.value,
+          tags: parsedTags.value,
         }),
       });
       const payload = (await response.json().catch(() => ({}))) as {
@@ -1168,9 +1232,10 @@
         remaining.delete(item.id);
         pendingQuoteReadIds = remaining;
         await closeNewQuoteForm(item.id, true);
+        void loadQuoteThemeTags();
         if (quotesSearchOpen) {
-          void runQuotesSearch(quotesSearchQuery);
-          void loadResurfacedQuote({ markSurfaced: false });
+          void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
+          void loadResurfacedQuote({ markSurfaced: false, tag: quotesSearchTag });
         }
       }
       announceActionSuccess(`Saved quote for ${item.title}.`);
@@ -1235,6 +1300,16 @@
         ?.focus({ preventScroll: true });
       return;
     }
+    const parsedTags = parseBookQuoteTagInput(draft.tagsText);
+    if (!parsedTags.ok) {
+      editQuoteErrors = { ...editQuoteErrors, [item.id]: parsedTags.message };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      document
+        .getElementById(`edit-book-quote-tags-${item.id}-${draft.id}`)
+        ?.focus({ preventScroll: true });
+      return;
+    }
 
     const requestCacheKey = activeCacheKey;
     const generation = readingHistoryGeneration;
@@ -1262,6 +1337,7 @@
             location_type: parsedLocation.location_type,
             location_value: parsedLocation.location_value,
             note: parsedNote.value,
+            tags: parsedTags.value,
           }),
         },
       );
@@ -1284,9 +1360,10 @@
         remaining.delete(item.id);
         pendingQuoteReadIds = remaining;
         await closeEditQuoteForm(item.id, draft.id);
+        void loadQuoteThemeTags();
         if (quotesSearchOpen) {
-          void runQuotesSearch(quotesSearchQuery);
-          void loadResurfacedQuote({ markSurfaced: false });
+          void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
+          void loadResurfacedQuote({ markSurfaced: false, tag: quotesSearchTag });
         }
       }
       announceActionSuccess(`Updated quote for ${item.title}.`);
@@ -1367,9 +1444,10 @@
             ) as HTMLElement | null);
           fallbackTarget?.focus({ preventScroll: true });
         }
+        void loadQuoteThemeTags();
         if (quotesSearchOpen) {
-          void runQuotesSearch(quotesSearchQuery);
-          void loadResurfacedQuote({ markSurfaced: false });
+          void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
+          void loadResurfacedQuote({ markSurfaced: false, tag: quotesSearchTag });
         }
       }
       announceActionSuccess(`Removed quote from ${item.title}.`);
@@ -1391,7 +1469,41 @@
     }
   }
 
-  async function runQuotesSearch(rawQuery: string) {
+  async function loadQuoteThemeTags() {
+    const seq = ++quoteThemeTagsRequestSeq;
+    quoteThemeTagsAbortController?.abort();
+    const controller = new AbortController();
+    quoteThemeTagsAbortController = controller;
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      seq !== quoteThemeTagsRequestSeq ||
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    try {
+      const response = await fetch("/api/quotes/tags", {
+        headers: { ...profileHeaders },
+        signal: controller.signal,
+      });
+      if (!response.ok) return;
+      const payload = (await response.json().catch(() => null)) as {
+        tags?: QuoteThemeTagCount[];
+      } | null;
+      if (isStale() || !payload || !Array.isArray(payload.tags)) return;
+      quoteThemeTags = payload.tags.filter(
+        (entry): entry is QuoteThemeTagCount =>
+          Boolean(entry && typeof entry.tag === "string" && typeof entry.count === "number"),
+      );
+    } catch {
+      // Theme tag suggestions are non-fatal enhancements; keep current list on abort/network error.
+    }
+  }
+
+  async function runQuotesSearch(
+    rawQuery: string,
+    rawTag: string = quotesSearchTag,
+  ) {
     const seq = ++quotesSearchRequestSeq;
     quotesSearchAbortController?.abort();
     const controller = new AbortController();
@@ -1410,6 +1522,10 @@
     const trimmed = rawQuery.trim();
     if (trimmed) {
       params.set("q", trimmed);
+    }
+    const trimmedTag = rawTag.trim().toLowerCase();
+    if (trimmedTag) {
+      params.set("tag", trimmedTag);
     }
     params.set("limit", "50");
 
@@ -1449,6 +1565,7 @@
   async function loadResurfacedQuote(options?: {
     excludeId?: number | null;
     markSurfaced?: boolean;
+    tag?: string;
   }) {
     const seq = ++resurfacedQuoteRequestSeq;
     resurfacedQuoteAbortController?.abort();
@@ -1467,25 +1584,38 @@
     const excludeId =
       options?.excludeId && options.excludeId > 0 ? options.excludeId : null;
     const isAdvance = Boolean(options?.markSurfaced);
+    const activeTag = (
+      options?.tag !== undefined ? options.tag : quotesSearchTag
+    )
+      .trim()
+      .toLowerCase();
 
     try {
       let response: Response;
       if (isAdvance) {
+        const postBody: Record<string, unknown> = {};
+        if (excludeId !== null) {
+          postBody.exclude_id = excludeId;
+        }
+        if (activeTag) {
+          postBody.tag = activeTag;
+        }
         response = await fetch("/api/quotes/resurface", {
           method: "POST",
           headers: {
             "content-type": "application/json",
             ...profileHeaders,
           },
-          body: JSON.stringify(
-            excludeId !== null ? { exclude_id: excludeId } : {},
-          ),
+          body: JSON.stringify(postBody),
           signal: controller.signal,
         });
       } else {
         const params = new URLSearchParams();
         if (excludeId !== null) {
           params.set("exclude_id", String(excludeId));
+        }
+        if (activeTag) {
+          params.set("tag", activeTag);
         }
         const qs = params.toString();
         const url = qs ? `/api/quotes/resurface?${qs}` : "/api/quotes/resurface";
@@ -1525,14 +1655,23 @@
     }
   }
 
+  function selectQuotesThemeTag(tag: string) {
+    const normalized = tag.trim().toLowerCase();
+    const nextTag = normalized && quotesSearchTag === normalized ? "" : normalized;
+    quotesSearchTag = nextTag;
+    void runQuotesSearch(quotesSearchQuery, nextTag);
+    void loadResurfacedQuote({ markSurfaced: false, tag: nextTag });
+  }
+
   async function toggleQuotesSearchPanel() {
     quotesSearchOpen = !quotesSearchOpen;
     if (quotesSearchOpen) {
+      void loadQuoteThemeTags();
       if (quotesSearchState === "idle") {
-        void runQuotesSearch(quotesSearchQuery);
+        void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
       }
       if (resurfacedQuoteState === "idle") {
-        void loadResurfacedQuote({ markSurfaced: false });
+        void loadResurfacedQuote({ markSurfaced: false, tag: quotesSearchTag });
       }
       await tick();
       if (typeof document !== "undefined") {
@@ -1541,6 +1680,7 @@
     } else {
       quotesSearchAbortController?.abort();
       resurfacedQuoteAbortController?.abort();
+      quoteThemeTagsAbortController?.abort();
       await tick();
       if (typeof document !== "undefined") {
         (
@@ -1553,10 +1693,143 @@
   }
 
   function clearQuotesSearch() {
+    const hadTag = Boolean(quotesSearchTag);
     quotesSearchQuery = "";
-    void runQuotesSearch("");
+    quotesSearchTag = "";
+    void runQuotesSearch("", "");
+    if (hadTag) {
+      void loadResurfacedQuote({ markSurfaced: false, tag: "" });
+    }
     if (typeof document !== "undefined") {
       document.getElementById("reading-history-quotes-search")?.focus();
+    }
+  }
+
+  async function openSeriesNoteEditor(series: StartedSeriesSummaryItem) {
+    if (seriesNoteSavingKey) return;
+    if (editingSeriesNoteKey === series.series_key) {
+      await closeSeriesNoteEditor(series.series_key);
+      return;
+    }
+    editingSeriesNoteKey = series.series_key;
+    seriesNoteDraft = series.note ?? "";
+    seriesNoteError = "";
+    await tick();
+    if (typeof document !== "undefined") {
+      document
+        .getElementById(`started-series-note-input-${series.series_key}`)
+        ?.focus();
+    }
+  }
+
+  async function closeSeriesNoteEditor(seriesKey?: string) {
+    if (seriesNoteSavingKey) return;
+    const targetKey = seriesKey ?? editingSeriesNoteKey;
+    editingSeriesNoteKey = null;
+    seriesNoteDraft = "";
+    seriesNoteError = "";
+    if (targetKey) {
+      await tick();
+      if (typeof document !== "undefined") {
+        (
+          document.querySelector(
+            `[data-started-series-note-toggle="${CSS.escape(targetKey)}"]`,
+          ) as HTMLElement | null
+        )?.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  async function saveSeriesNote(
+    series: StartedSeriesSummaryItem,
+    nextRawNote?: string,
+  ) {
+    if (seriesNoteSavingKey) return;
+    const rawValue = nextRawNote !== undefined ? nextRawNote : seriesNoteDraft;
+    const parsed = parseEntityNote(rawValue);
+    if (!parsed.ok) {
+      seriesNoteError = parsed.message;
+      await tick();
+      document
+        .getElementById(`started-series-note-input-${series.series_key}`)
+        ?.focus();
+      return;
+    }
+
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    seriesNoteSavingKey = series.series_key;
+    seriesNoteError = "";
+
+    try {
+      const response = await fetch("/api/entity-notes", {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          entity_type: "series",
+          entity_key: series.series_key,
+          display_name: series.display_name,
+          note: parsed.value,
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        note?: string;
+        updated_at?: string | null;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Series note could not be saved."),
+        );
+      }
+      if (isStale()) return;
+      const savedNote =
+        typeof payload.note === "string" ? payload.note : parsed.value;
+      const savedUpdatedAt =
+        typeof payload.updated_at === "string" ? payload.updated_at : null;
+      startedSeries = startedSeries.map((entry) =>
+        entry.series_key === series.series_key
+          ? {
+              ...entry,
+              note: savedNote,
+              note_updated_at: savedUpdatedAt,
+            }
+          : entry,
+      );
+      seriesNoteSavingKey = null;
+      editingSeriesNoteKey = null;
+      seriesNoteDraft = "";
+      await tick();
+      if (typeof document !== "undefined") {
+        (
+          document.querySelector(
+            `[data-started-series-note-toggle="${CSS.escape(series.series_key)}"]`,
+          ) as HTMLElement | null
+        )?.focus({ preventScroll: true });
+      }
+      announceActionSuccess(
+        savedNote
+          ? `Saved note for ${series.display_name}.`
+          : `Cleared note for ${series.display_name}.`,
+      );
+    } catch (error) {
+      const message = clientFetchErrorMessage(
+        error,
+        "Series note could not be saved.",
+      );
+      if (!isStale()) {
+        seriesNoteError = message;
+        seriesNoteSavingKey = null;
+      }
+      announceActionError(message);
     }
   }
 
@@ -3396,6 +3669,155 @@
     }
   }
 
+  async function mutateReadCopy(
+    item: ReadingHistoryItem,
+    url: string,
+    method: "POST" | "PUT" | "DELETE",
+    successMessage: string,
+    fallbackError: string,
+    body?: BookCopyInput,
+  ): Promise<boolean> {
+    if (pendingReadCopyIds.has(item.id)) return false;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const nextPending = new Set(pendingReadCopyIds);
+    nextPending.add(item.id);
+    pendingReadCopyIds = nextPending;
+    if (item.id in readCopyErrors) {
+      const nextErrors = { ...readCopyErrors };
+      delete nextErrors[item.id];
+      readCopyErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(url, {
+        method,
+        headers: {
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          ...profileHeaders,
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      const payload = (await response.json().catch(() => ({}))) as BookCopySyncSummary & {
+        copies?: unknown;
+        copy_count?: number;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(payloadErrorMessage(payload, fallbackError));
+      }
+      const nextCopies = Array.isArray(payload.copies)
+        ? normalizeBookCopies(payload.copies)
+        : normalizeBookCopies(item.copies);
+      markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
+        copies: nextCopies,
+        copy_count:
+          typeof payload.copy_count === "number"
+            ? payload.copy_count
+            : nextCopies.length,
+        ...(typeof payload.owned === "boolean" ? { owned: payload.owned } : {}),
+        ...("book_format" in payload
+          ? { book_format: normalizeBookFormat(payload.book_format) }
+          : {}),
+        ...("isbn" in payload ? { isbn: payload.isbn ?? null } : {}),
+        ...("shelf_location" in payload
+          ? { shelf_location: payload.shelf_location ?? null }
+          : {}),
+        ...("acquisition_source" in payload
+          ? { acquisition_source: payload.acquisition_source ?? null }
+          : {}),
+        ...("acquired_at" in payload
+          ? { acquired_at: payload.acquired_at ?? null }
+          : {}),
+        ...("purchase_price" in payload
+          ? { purchase_price: payload.purchase_price ?? null }
+          : {}),
+        ...("copy_condition" in payload
+          ? { copy_condition: payload.copy_condition ?? null }
+          : {}),
+        ...("inventory_status" in payload
+          ? { inventory_status: payload.inventory_status ?? null }
+          : {}),
+        ...("last_verified_at" in payload
+          ? { last_verified_at: payload.last_verified_at ?? null }
+          : {}),
+      });
+      announceActionSuccess(successMessage);
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const errorMessage = clientFetchErrorMessage(error, fallbackError);
+      readCopyErrors = { ...readCopyErrors, [item.id]: errorMessage };
+      announceActionError(errorMessage);
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingReadCopyIds);
+        remaining.delete(item.id);
+        pendingReadCopyIds = remaining;
+      }
+    }
+  }
+
+  function createReadCopy(
+    item: ReadingHistoryItem,
+    input: BookCopyInput,
+  ): Promise<boolean> {
+    return mutateReadCopy(
+      item,
+      `/api/reading-history/${item.id}/copies`,
+      "POST",
+      `Added copy to ${item.title}.`,
+      "Book copy could not be saved.",
+      input,
+    );
+  }
+
+  function updateReadCopy(
+    item: ReadingHistoryItem,
+    copyId: number,
+    input: BookCopyInput,
+  ): Promise<boolean> {
+    return mutateReadCopy(
+      item,
+      `/api/reading-history/${item.id}/copies/${copyId}`,
+      "PUT",
+      `Updated copy for ${item.title}.`,
+      "Book copy could not be updated.",
+      input,
+    );
+  }
+
+  function promoteReadCopy(
+    item: ReadingHistoryItem,
+    copyId: number,
+  ): Promise<boolean> {
+    return mutateReadCopy(
+      item,
+      `/api/reading-history/${item.id}/copies/${copyId}/promote`,
+      "POST",
+      `Promoted primary copy for ${item.title}.`,
+      "Primary copy could not be updated.",
+    );
+  }
+
+  function deleteReadCopy(
+    item: ReadingHistoryItem,
+    copyId: number,
+  ): Promise<boolean> {
+    return mutateReadCopy(
+      item,
+      `/api/reading-history/${item.id}/copies/${copyId}`,
+      "DELETE",
+      `Removed copy from ${item.title}.`,
+      "Book copy could not be removed.",
+    );
+  }
+
   async function submitReadTagAdd(item: ReadingHistoryItem) {
     const generation = readingHistoryGeneration;
     const requestCacheKey = activeCacheKey;
@@ -3884,6 +4306,49 @@
       activeYearGoal,
     ),
   );
+  const goalMetadataGaps = $derived(
+    computeYearlyReadingGoalMetadataGaps(
+      synchronizedReadingHistory,
+      activeGoalYear,
+    ),
+  );
+  const worldCoverageMissingCountryCount = $derived(
+    Math.max(
+      0,
+      tasteSummary.worldCoverage.totalBooks -
+        tasteSummary.worldCoverage.countryTaggedCount,
+    ),
+  );
+  const worldCoverageMissingLanguageCount = $derived(
+    Math.max(
+      0,
+      tasteSummary.worldCoverage.totalBooks -
+        tasteSummary.worldCoverage.languageTaggedCount,
+    ),
+  );
+
+  async function jumpToMissingMetadataFilter(
+    field: MissingMetadataField,
+    options: { year?: string; clearFormat?: boolean } = {},
+  ) {
+    if (options.year) {
+      readingHistoryYearFilter = options.year;
+    }
+    if (options.clearFormat) {
+      readingHistoryFormatFilter = "";
+    }
+    readingHistoryMissingFilter = field;
+    metadataAuditOpen = true;
+    immediate = false;
+    await tick();
+    if (typeof document !== "undefined") {
+      const targetEl = document.querySelector<HTMLElement>(
+        `[data-reading-history-missing-pill="${field}"]`,
+      );
+      targetEl?.scrollIntoView({ block: "nearest" });
+      targetEl?.focus({ preventScroll: true });
+    }
+  }
   const goalPending = $derived(isPending?.("reading-goal-save") ?? false);
 
   let goalFormOpen = $state(false);
@@ -4119,8 +4584,36 @@
       synchronizedReadingHistory.map((item) => item.recommended_by),
     ),
   );
+  const readingHistorySettingPlaceOptions = $derived(
+    collectSettingFacetOptions(
+      synchronizedReadingHistory.map((item) => item.setting_places),
+      { limit: 12 },
+    ),
+  );
+  const readingHistorySettingPeriodOptions = $derived(
+    collectSettingFacetOptions(
+      synchronizedReadingHistory.map((item) => item.setting_periods),
+      { limit: 12 },
+    ),
+  );
 
-  const matchingReadingHistoryBeforeInventory = $derived.by(() => {
+  function toggleSettingPlaceFilter(place: string) {
+    readingHistorySettingPlaceFilter =
+      readingHistorySettingPlaceFilter.toLowerCase() === place.toLowerCase()
+        ? ""
+        : place;
+    immediate = false;
+  }
+
+  function toggleSettingPeriodFilter(period: string) {
+    readingHistorySettingPeriodFilter =
+      readingHistorySettingPeriodFilter.toLowerCase() === period.toLowerCase()
+        ? ""
+        : period;
+    immediate = false;
+  }
+
+  const matchingReadingHistoryBase = $derived.by(() => {
     return synchronizedReadingHistory.filter((item) => {
       const excluded = Boolean(item.exclude_from_recommendations);
       const matchesExclusion =
@@ -4167,12 +4660,33 @@
           readingHistoryMoodFilters,
           readingHistoryPaceFilter,
         ) &&
+        matchesSettingPlaceFilter(
+          item.setting_places,
+          readingHistorySettingPlaceFilter,
+        ) &&
+        matchesSettingPeriodFilter(
+          item.setting_periods,
+          readingHistorySettingPeriodFilter,
+        ) &&
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter) &&
         (activeReadingHistoryTagFilter === "all" ||
           hasPersonalTag(item.tags, activeReadingHistoryTagFilter))
       );
     });
+  });
+
+  const readingHistoryCompletenessSummary = $derived(
+    computeMetadataCompletenessSummary(matchingReadingHistoryBase),
+  );
+
+  const matchingReadingHistoryBeforeInventory = $derived.by(() => {
+    if (!readingHistoryMissingFilter) {
+      return matchingReadingHistoryBase;
+    }
+    return matchingReadingHistoryBase.filter((item) =>
+      matchesMissingMetadataFilter(item, readingHistoryMissingFilter),
+    );
   });
 
   const readingHistoryShelfAuditSummary = $derived(
@@ -4299,6 +4813,8 @@
       selectedHistoryIds = new Set();
       historyBulkTagInput = "";
       historyBulkRemoveTag = "";
+      historyBulkOriginalLanguage = "";
+      historyBulkCountry = "";
       historyBulkError = "";
       historyBulkUndoBanner = null;
     }
@@ -4313,6 +4829,8 @@
     selectedHistoryIds = new Set();
     historyBulkTagInput = "";
     historyBulkRemoveTag = "";
+    historyBulkOriginalLanguage = "";
+    historyBulkCountry = "";
     historyBulkError = "";
   }
 
@@ -4331,6 +4849,8 @@
     selectedHistoryIds = new Set();
     historyBulkTagInput = "";
     historyBulkRemoveTag = "";
+    historyBulkOriginalLanguage = "";
+    historyBulkCountry = "";
     historyBulkError = "";
     if (hadFocusInside) {
       void tick().then(() => {
@@ -4383,6 +4903,8 @@
     addTags?: string[];
     removeTags?: string[];
     excludeFromRecommendations?: boolean;
+    originalLanguage?: string | null;
+    country?: string | null;
   }) {
     if (historyBulkPending) return;
     const ids = [...reconcileHistorySelection()];
@@ -4393,7 +4915,20 @@
     const addTags = action.addTags ?? [];
     const removeTags = action.removeTags ?? [];
     const hasExclude = action.excludeFromRecommendations !== undefined;
-    if (!addTags.length && !removeTags.length && !hasExclude) return;
+    const hasOriginalLanguage = Object.prototype.hasOwnProperty.call(
+      action,
+      "originalLanguage",
+    );
+    const hasCountry = Object.prototype.hasOwnProperty.call(action, "country");
+    if (
+      !addTags.length &&
+      !removeTags.length &&
+      !hasExclude &&
+      !hasOriginalLanguage &&
+      !hasCountry
+    ) {
+      return;
+    }
 
     const generation = readingHistoryGeneration;
     const requestCacheKey = activeCacheKey;
@@ -4421,6 +4956,10 @@
           ...(hasExclude
             ? { exclude_from_recommendations: action.excludeFromRecommendations }
             : {}),
+          ...(hasOriginalLanguage
+            ? { original_language: action.originalLanguage ?? null }
+            : {}),
+          ...(hasCountry ? { country: action.country ?? null } : {}),
         }),
       });
       const payload = (await response.json().catch(() => ({}))) as Partial<
@@ -4445,6 +4984,12 @@
             id: item.id,
             tags: normalizePersonalTags(item.tags),
             exclude_from_recommendations: Boolean(item.exclude_from_recommendations),
+            ...(item.original_language !== undefined
+              ? { original_language: normalizeOriginalLanguage(item.original_language) }
+              : {}),
+            ...(item.country !== undefined
+              ? { country: normalizeCountry(item.country) }
+              : {}),
             source: item.source,
           })),
         );
@@ -4461,6 +5006,12 @@
       if (removeTags.length > 0) {
         historyBulkRemoveTag = "";
       }
+      if (hasOriginalLanguage) {
+        historyBulkOriginalLanguage = "";
+      }
+      if (hasCountry) {
+        historyBulkCountry = "";
+      }
 
       const capSuffix =
         cappedCount > 0
@@ -4468,7 +5019,13 @@
           : "";
 
       let summaryMessage = "";
-      if (hasExclude && addTags.length === 0 && removeTags.length === 0) {
+      if (
+        hasExclude &&
+        addTags.length === 0 &&
+        removeTags.length === 0 &&
+        !hasOriginalLanguage &&
+        !hasCountry
+      ) {
         const label = action.excludeFromRecommendations
           ? "Excluded"
           : "Included";
@@ -4477,12 +5034,48 @@
           updatedCount > 0
             ? `${label} ${updatedCount} ${updatedCount === 1 ? "book" : "books"} ${prep} recommendations.`
             : `All selected books were already ${label.toLowerCase()} ${prep} recommendations.`;
-      } else if (addTags.length > 0 && removeTags.length === 0 && !hasExclude) {
+      } else if (
+        hasOriginalLanguage &&
+        addTags.length === 0 &&
+        removeTags.length === 0 &&
+        !hasExclude &&
+        !hasCountry
+      ) {
+        const langLabel = action.originalLanguage ?? "empty";
+        summaryMessage =
+          updatedCount > 0
+            ? `Set original language to “${langLabel}” on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
+            : `All selected books already had original language “${langLabel}”.`;
+      } else if (
+        hasCountry &&
+        addTags.length === 0 &&
+        removeTags.length === 0 &&
+        !hasExclude &&
+        !hasOriginalLanguage
+      ) {
+        const countryLabel = action.country ?? "empty";
+        summaryMessage =
+          updatedCount > 0
+            ? `Set country to “${countryLabel}” on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
+            : `All selected books already had country “${countryLabel}”.`;
+      } else if (
+        addTags.length > 0 &&
+        removeTags.length === 0 &&
+        !hasExclude &&
+        !hasOriginalLanguage &&
+        !hasCountry
+      ) {
         summaryMessage =
           updatedCount > 0
             ? `Added ${addTags.length === 1 ? `“${addTags[0]}”` : `${addTags.length} tags`} to ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.${capSuffix}`
             : `All selected books already had ${addTags.length === 1 ? `“${addTags[0]}”` : "those tags"}.${capSuffix}`;
-      } else if (removeTags.length > 0 && addTags.length === 0 && !hasExclude) {
+      } else if (
+        removeTags.length > 0 &&
+        addTags.length === 0 &&
+        !hasExclude &&
+        !hasOriginalLanguage &&
+        !hasCountry
+      ) {
         summaryMessage =
           updatedCount > 0
             ? `Removed ${removeTags.length === 1 ? `“${removeTags[0]}”` : `${removeTags.length} tags`} from ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
@@ -4498,6 +5091,16 @@
             id: item.id,
             tags: normalizePersonalTags(item.previous_tags),
             exclude_from_recommendations: Boolean(item.previous_excluded),
+            ...(hasOriginalLanguage
+              ? {
+                  original_language: normalizeOriginalLanguage(
+                    item.previous_original_language,
+                  ),
+                }
+              : {}),
+            ...(hasCountry
+              ? { country: normalizeCountry(item.previous_country) }
+              : {}),
           })),
         };
       } else {
@@ -4533,6 +5136,32 @@
       return;
     }
     void applyHistoryBulkEdit({ removeTags: [historyBulkRemoveTag] });
+  }
+
+  function submitHistoryBulkOriginalLanguage() {
+    const parsed = parseOriginalLanguagePayload(historyBulkOriginalLanguage);
+    if (!parsed.ok) {
+      historyBulkError = parsed.message;
+      return;
+    }
+    if (!parsed.value) {
+      historyBulkError = "Enter an original language to set.";
+      return;
+    }
+    void applyHistoryBulkEdit({ originalLanguage: parsed.value });
+  }
+
+  function submitHistoryBulkCountry() {
+    const parsed = parseCountryPayload(historyBulkCountry);
+    if (!parsed.ok) {
+      historyBulkError = parsed.message;
+      return;
+    }
+    if (!parsed.value) {
+      historyBulkError = "Enter a country to set.";
+      return;
+    }
+    void applyHistoryBulkEdit({ country: parsed.value });
   }
 
   async function undoHistoryBulkEdit() {
@@ -4576,6 +5205,12 @@
             id: item.id,
             tags: normalizePersonalTags(item.tags),
             exclude_from_recommendations: Boolean(item.exclude_from_recommendations),
+            ...(item.original_language !== undefined
+              ? { original_language: normalizeOriginalLanguage(item.original_language) }
+              : {}),
+            ...(item.country !== undefined
+              ? { country: normalizeCountry(item.country) }
+              : {}),
             source: item.source,
           })),
         );
@@ -5258,6 +5893,8 @@
       historyBulkRemoveTag = "";
       historyBulkPending = false;
       historyBulkError = "";
+      historyBulkOriginalLanguage = "";
+      historyBulkCountry = "";
       historyBulkUndoPending = false;
       historyBulkUndoBanner = null;
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
@@ -5282,6 +5919,8 @@
       readingHistoryOnHoldOnly = false;
       readingHistoryPaceFilter = "";
       readingHistoryMoodFilters = [];
+      readingHistoryMissingFilter = "";
+      metadataAuditOpen = false;
       pendingReadMetadataIds = new Set();
       readMetadataErrors = {};
       openBookQuotesIds = new Set();
@@ -5320,6 +5959,8 @@
       readLoanErrors = {};
       pendingReadAwardIds = new Set();
       readAwardErrors = {};
+      pendingReadCopyIds = new Set();
+      readCopyErrors = {};
       expandedReadingDetails = [];
       unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
         nextCacheKey,
@@ -5535,6 +6176,19 @@
                           style={`width: ${goalProgress.pagesPercent.toFixed(1)}%`}
                         ></div>
                       </div>
+                      {#if goalMetadataGaps.missingPageCount > 0}
+                        <button
+                          type="button"
+                          data-reading-goal-missing-pages-btn
+                          class="focus-ring inline-flex min-h-8 items-center rounded-md text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
+                          onclick={() =>
+                            void jumpToMissingMetadataFilter("page_count", {
+                              year: activeGoalYear,
+                            })}
+                        >
+                          {goalMetadataGaps.missingPageCount} {goalMetadataGaps.missingPageCount === 1 ? "read" : "reads"} missing page count — filter to fix
+                        </button>
+                      {/if}
                     </div>
                   {/if}
                   {#if goalProgress.hoursTarget !== null && goalProgress.hoursPercent !== null}
@@ -5565,6 +6219,20 @@
                           style={`width: ${goalProgress.hoursPercent.toFixed(1)}%`}
                         ></div>
                       </div>
+                      {#if goalMetadataGaps.missingAudioMinutes > 0}
+                        <button
+                          type="button"
+                          data-reading-goal-missing-audio-btn
+                          class="focus-ring inline-flex min-h-8 items-center rounded-md text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
+                          onclick={() =>
+                            void jumpToMissingMetadataFilter("audio_minutes", {
+                              year: activeGoalYear,
+                              clearFormat: true,
+                            })}
+                        >
+                          {goalMetadataGaps.missingAudioMinutes} {goalMetadataGaps.missingAudioMinutes === 1 ? "audiobook" : "audiobooks"} missing duration — filter to fix
+                        </button>
+                      {/if}
                     </div>
                   {/if}
                 </div>
@@ -5713,6 +6381,10 @@
           defaultYear={activeGoalYear}
           {dnfDecisions}
           {decisionsHasMore}
+          {shortlistBooks}
+          {shortlistCount}
+          {shortlistLoaded}
+          customLists={effectiveCustomLists}
           onSuccess={announceActionSuccess}
         />
         <BookSpendingSection
@@ -6134,6 +6806,35 @@
                 {/if}
               </p>
             </div>
+            {#if tasteSummary.totalBooks > 0 && (worldCoverageMissingCountryCount > 0 || worldCoverageMissingLanguageCount > 0)}
+              <div
+                data-world-coverage-gaps
+                class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-700-300"
+              >
+                <span>Metadata gaps:</span>
+                {#if worldCoverageMissingCountryCount > 0}
+                  <button
+                    type="button"
+                    data-world-coverage-missing-country-btn
+                    class="focus-ring inline-flex min-h-8 items-center rounded-md font-medium text-primary-700-300 underline-offset-2 hover:underline tabular-nums"
+                    onclick={() => void jumpToMissingMetadataFilter("country")}
+                  >
+                    {worldCoverageMissingCountryCount} {worldCoverageMissingCountryCount === 1 ? "read" : "reads"} missing country
+                  </button>
+                {/if}
+                {#if worldCoverageMissingLanguageCount > 0}
+                  <button
+                    type="button"
+                    data-world-coverage-missing-language-btn
+                    class="focus-ring inline-flex min-h-8 items-center rounded-md font-medium text-primary-700-300 underline-offset-2 hover:underline tabular-nums"
+                    onclick={() =>
+                      void jumpToMissingMetadataFilter("original_language")}
+                  >
+                    {worldCoverageMissingLanguageCount} {worldCoverageMissingLanguageCount === 1 ? "read" : "reads"} missing language
+                  </button>
+                {/if}
+              </div>
+            {/if}
             {#if tasteSummary.worldCoverage.hasAnyCoverage}
               <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <div class="space-y-3">
@@ -6274,10 +6975,13 @@
                 {@const active = readingHistorySeriesFilter === series.series_key}
                 {@const mutePendingKey = `mute-series-${series.series_key}`}
                 {@const mutePending = isPending ? isPending(mutePendingKey) : false}
+                {@const isEditingSeriesNote = editingSeriesNoteKey === series.series_key}
+                {@const isSavingSeriesNote = seriesNoteSavingKey === series.series_key}
                 <div
                   data-started-series-row={series.series_key}
-                  class={`flex flex-col gap-2.5 py-3 md:flex-row md:items-center md:justify-between ${active ? "-mx-2 rounded-lg bg-primary-500/10 px-2" : ""}`}
+                  class={`flex flex-col gap-2.5 py-3 ${active ? "-mx-2 rounded-lg bg-primary-500/10 px-2" : ""}`}
                 >
+                  <div class="flex flex-col gap-2.5 md:flex-row md:items-center md:justify-between">
                   <button
                     type="button"
                     data-started-series-select={series.series_key}
@@ -6311,6 +7015,14 @@
                         Next: {series.next_candidate_title}
                       </span>
                     {/if}
+                    {#if series.note?.trim()}
+                      <span
+                        data-started-series-note-preview={series.series_key}
+                        class="text-reflow w-full text-xs text-surface-700-300"
+                      >
+                        Note: {series.note}
+                      </span>
+                    {/if}
                   </button>
                   <div class="flex shrink-0 flex-wrap items-center gap-2">
                     <button
@@ -6321,6 +7033,17 @@
                       onclick={() => toggleSeriesFilter(series.series_key)}
                     >
                       {active ? "Filtering reads" : "Filter reads"}
+                    </button>
+                    <button
+                      type="button"
+                      data-started-series-note-toggle={series.series_key}
+                      aria-expanded={isEditingSeriesNote}
+                      aria-label={series.note?.trim() ? `Edit series note for ${series.display_name}` : `Add series note for ${series.display_name}`}
+                      class={`btn btn-xs btn-reflow min-h-10 ${series.note?.trim() ? "preset-tonal-secondary" : "preset-tonal-surface"}`}
+                      onclick={() => void openSeriesNoteEditor(series)}
+                    >
+                      <Pencil size={12} aria-hidden="true" />
+                      <span>{series.note?.trim() ? "Edit note" : "Add note"}</span>
                     </button>
                     {#if onOpenSeriesInView}
                       {#if series.shortlist_count > 0}
@@ -6377,6 +7100,86 @@
                       </form>
                     {/if}
                   </div>
+                  </div>
+                  {#if isEditingSeriesNote}
+                    <form
+                      novalidate
+                      data-started-series-note-form={series.series_key}
+                      aria-label={`Personal note for series ${series.display_name}`}
+                      class="space-y-2 rounded-lg border border-surface-300-700/50 bg-surface-50-950/70 p-3"
+                      onsubmit={(event) => {
+                        event.preventDefault();
+                        void saveSeriesNote(series);
+                      }}
+                    >
+                      <label
+                        for={`started-series-note-input-${series.series_key}`}
+                        class="block text-xs font-medium text-surface-800-200"
+                      >
+                        Series note for {series.display_name}
+                      </label>
+                      <textarea
+                        id={`started-series-note-input-${series.series_key}`}
+                        data-started-series-note-input={series.series_key}
+                        rows="3"
+                        maxlength={MAX_ENTITY_NOTE_LENGTH}
+                        placeholder="Reading order, character reminders, or where you left off…"
+                        value={seriesNoteDraft}
+                        readonly={isSavingSeriesNote}
+                        aria-busy={isSavingSeriesNote}
+                        oninput={(event) => {
+                          if (isSavingSeriesNote) return;
+                          seriesNoteDraft = (event.currentTarget as HTMLTextAreaElement).value;
+                          seriesNoteError = "";
+                        }}
+                        onkeydown={(event) => {
+                          if (event.key === "Escape" && !isSavingSeriesNote) {
+                            event.preventDefault();
+                            void closeSeriesNoteEditor(series.series_key);
+                          }
+                        }}
+                        class="textarea w-full rounded-lg px-2.5 py-1.5 text-xs preset-tonal-surface"
+                      ></textarea>
+                      {#if seriesNoteError}
+                        <InlineAlert message={seriesNoteError} size="sm" />
+                      {/if}
+                      <div class="flex flex-wrap items-center gap-2">
+                        <button
+                          type="submit"
+                          data-started-series-note-save={series.series_key}
+                          aria-disabled={isSavingSeriesNote || undefined}
+                          aria-busy={isSavingSeriesNote}
+                          class="btn btn-xs btn-reflow min-h-8 preset-filled-primary-500"
+                        >
+                          {#if isSavingSeriesNote}
+                            <RefreshCw size={12} class="animate-spin" aria-hidden="true" />
+                          {/if}
+                          <span>Save note</span>
+                        </button>
+                        {#if series.note?.trim()}
+                          <button
+                            type="button"
+                            data-started-series-note-clear={series.series_key}
+                            aria-disabled={isSavingSeriesNote || undefined}
+                            aria-busy={isSavingSeriesNote}
+                            class="btn btn-xs btn-reflow min-h-8 preset-tonal-error"
+                            onclick={() => void saveSeriesNote(series, "")}
+                          >
+                            Clear note
+                          </button>
+                        {/if}
+                        <button
+                          type="button"
+                          data-started-series-note-cancel={series.series_key}
+                          aria-disabled={isSavingSeriesNote || undefined}
+                          class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                          onclick={() => void closeSeriesNoteEditor(series.series_key)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  {/if}
                 </div>
               {/each}
             </div>
@@ -6696,7 +7499,7 @@
           <option value={country}></option>
         {/each}
       </datalist>
-      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0}
+      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0 || readingHistoryMissingFilter !== "" || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter)}
         <button
           type="button"
           data-clear-reading-history-owned-format
@@ -6713,6 +7516,9 @@
             readingHistoryOnHoldOnly = false;
             readingHistoryPaceFilter = "";
             readingHistoryMoodFilters = [];
+            readingHistoryMissingFilter = "";
+            readingHistorySettingPlaceFilter = "";
+            readingHistorySettingPeriodFilter = "";
             immediate = false;
           }}
         >
@@ -6739,6 +7545,101 @@
           <span class="opacity-75">
             ({readingHistoryShelfAuditSummary.total} total)
           </span>
+        </div>
+      {/if}
+      {#if synchronizedReadingHistory.length > 0}
+        <div
+          data-reading-history-metadata-audit
+          class="flex w-full flex-col gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 px-3 py-2 text-xs text-surface-700-300"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              data-reading-history-metadata-audit-toggle
+              aria-expanded={metadataAuditOpen || readingHistoryMissingFilter !== ""}
+              aria-controls="reading-history-missing-metadata-filters"
+              class="focus-ring inline-flex min-h-8 items-center gap-2 rounded-md text-left font-medium text-surface-900-100"
+              onclick={() => {
+                metadataAuditOpen = !metadataAuditOpen;
+              }}
+            >
+              <ChevronDown
+                size={14}
+                aria-hidden="true"
+                class={metadataAuditOpen || readingHistoryMissingFilter !== ""
+                  ? "rotate-180 transition-transform motion-reduce:transition-none"
+                  : "transition-transform motion-reduce:transition-none"}
+              />
+              <span>Metadata audit</span>
+              <span class="font-normal text-surface-700-300 tabular-nums" data-reading-history-metadata-audit-summary>
+                {#if readingHistoryCompletenessSummary.hasAnyMissing}
+                  {readingHistoryCompletenessSummary.incompleteCount} of {readingHistoryCompletenessSummary.totalBooks} {readingHistoryCompletenessSummary.totalBooks === 1 ? "book" : "books"} missing details
+                {:else}
+                  All {readingHistoryCompletenessSummary.totalBooks} {readingHistoryCompletenessSummary.totalBooks === 1 ? "book" : "books"} complete
+                {/if}
+              </span>
+            </button>
+            {#if readingHistoryMissingFilter !== ""}
+              <button
+                type="button"
+                data-reading-history-clear-missing-filter
+                class="focus-ring inline-flex min-h-8 items-center rounded-md px-1.5 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
+                onclick={() => {
+                  readingHistoryMissingFilter = "";
+                  immediate = false;
+                }}
+              >
+                Show all
+              </button>
+            {/if}
+          </div>
+          {#if metadataAuditOpen || readingHistoryMissingFilter !== ""}
+            <div
+              id="reading-history-missing-metadata-filters"
+              role="group"
+              aria-label="Filter read books by missing metadata"
+              data-reading-history-missing-filters
+              class="flex flex-wrap items-center gap-1.5"
+            >
+              <button
+                type="button"
+                data-reading-history-missing-pill="any"
+                aria-pressed={readingHistoryMissingFilter === "any"}
+                class={`btn btn-xs btn-reflow min-h-9 border tabular-nums ${
+                  readingHistoryMissingFilter === "any"
+                    ? "border-primary-500/70 preset-filled-primary-500"
+                    : "border-surface-400-600/40 preset-tonal-surface"
+                }`}
+                onclick={() => {
+                  readingHistoryMissingFilter =
+                    readingHistoryMissingFilter === "any" ? "" : "any";
+                  immediate = false;
+                }}
+              >
+                Any missing ({readingHistoryCompletenessSummary.incompleteCount})
+              </button>
+              {#each MISSING_METADATA_FIELD_OPTIONS as opt (opt.field)}
+                {@const active = readingHistoryMissingFilter === opt.field}
+                {@const count = readingHistoryCompletenessSummary.counts[opt.field]}
+                <button
+                  type="button"
+                  data-reading-history-missing-pill={opt.field}
+                  aria-pressed={active}
+                  class={`btn btn-xs btn-reflow min-h-9 border tabular-nums ${
+                    active
+                      ? "border-primary-500/70 preset-filled-primary-500"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => {
+                    readingHistoryMissingFilter = active ? "" : opt.field;
+                    immediate = false;
+                  }}
+                >
+                  {opt.label} ({count})
+                </button>
+              {/each}
+            </div>
+          {/if}
         </div>
       {/if}
       <div class="flex w-full flex-wrap items-center gap-2 pt-1">
@@ -6799,7 +7700,72 @@
           {/each}
         </div>
       </div>
+      {#if readingHistorySettingPlaceOptions.length > 0 || readingHistorySettingPeriodOptions.length > 0}
+        <div class="flex w-full flex-wrap items-center gap-2 pt-1">
+          {#if readingHistorySettingPlaceOptions.length > 0}
+            <div
+              role="group"
+              aria-label="Filter read books by setting place"
+              data-reading-history-setting-place-filters
+              class="flex flex-wrap items-center gap-1.5"
+            >
+              <span class="text-xs font-medium text-surface-700-300">Setting:</span>
+              {#each readingHistorySettingPlaceOptions as opt (opt.value)}
+                {@const active =
+                  readingHistorySettingPlaceFilter.toLowerCase() ===
+                  opt.value.toLowerCase()}
+                <button
+                  type="button"
+                  data-reading-history-setting-place-pill={opt.value}
+                  aria-pressed={active}
+                  class={`btn btn-xs btn-reflow min-h-9 border ${
+                    active
+                      ? "border-primary-500/70 preset-filled-primary-500"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => toggleSettingPlaceFilter(opt.value)}
+                >
+                  {opt.value}
+                </button>
+              {/each}
+            </div>
+          {/if}
+          {#if readingHistorySettingPeriodOptions.length > 0}
+            <div
+              role="group"
+              aria-label="Filter read books by historical period"
+              data-reading-history-setting-period-filters
+              class="flex flex-wrap items-center gap-1.5"
+            >
+              <span class="text-xs font-medium text-surface-700-300">Era:</span>
+              {#each readingHistorySettingPeriodOptions as opt (opt.value)}
+                {@const active =
+                  readingHistorySettingPeriodFilter.toLowerCase() ===
+                  opt.value.toLowerCase()}
+                <button
+                  type="button"
+                  data-reading-history-setting-period-pill={opt.value}
+                  aria-pressed={active}
+                  class={`btn btn-xs btn-reflow min-h-9 border ${
+                    active
+                      ? "border-primary-500/70 preset-filled-primary-500"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => toggleSettingPeriodFilter(opt.value)}
+                >
+                  {opt.value}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
     </div>
+    <datalist id="reading-history-quote-theme-suggestions">
+      {#each quoteThemeTags as entry (entry.tag)}
+        <option value={entry.tag}></option>
+      {/each}
+    </datalist>
     {#if quotesSearchOpen}
       <section
         id="reading-history-quotes-search-panel"
@@ -6807,6 +7773,37 @@
         aria-label="Search saved quotes across your library"
         class="card mb-5 min-w-0 preset-tonal-surface p-4"
       >
+        {#if quoteThemeTags.length > 0 || quotesSearchTag}
+          <div
+            role="group"
+            aria-label="Filter quotes by theme"
+            data-quotes-theme-filters
+            class="mb-3 flex flex-wrap items-center gap-1.5"
+          >
+            <button
+              type="button"
+              data-quotes-theme-chip=""
+              aria-pressed={!quotesSearchTag}
+              class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${!quotesSearchTag ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
+              onclick={() => selectQuotesThemeTag("")}
+            >
+              All themes
+            </button>
+            {#each quoteThemeTags as entry (entry.tag)}
+              {@const isSelected = quotesSearchTag === entry.tag}
+              <button
+                type="button"
+                data-quotes-theme-chip={entry.tag}
+                aria-pressed={isSelected}
+                class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs tabular-nums ${isSelected ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
+                onclick={() => selectQuotesThemeTag(entry.tag)}
+              >
+                <span>#{entry.tag}</span>
+                <span class="opacity-75">({entry.count})</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
         {#if resurfacedQuote && resurfacedQuoteTotal > 0}
           {@const rediscoverLocBadge = formatQuoteLocationBadge(
             resurfacedQuote.location_type,
@@ -6820,9 +7817,17 @@
             <div class="flex flex-wrap items-center justify-between gap-2">
               <h3
                 id="rediscover-quote-heading"
-                class="text-xs font-semibold uppercase tracking-wide text-primary-700-300"
+                class="flex flex-wrap items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-primary-700-300"
               >
-                Rediscover a quote
+                <span>Rediscover a quote</span>
+                {#if quotesSearchTag}
+                  <span
+                    data-rediscover-quote-theme
+                    class="badge badge-sm rounded-full normal-case preset-tonal-primary"
+                  >
+                    #{quotesSearchTag}
+                  </span>
+                {/if}
               </h3>
               <div class="flex flex-wrap items-center gap-1.5">
                 <button
@@ -6848,6 +7853,7 @@
                       void loadResurfacedQuote({
                         excludeId: resurfacedQuote.id,
                         markSurfaced: true,
+                        tag: quotesSearchTag,
                       });
                     }
                   }}
@@ -6869,6 +7875,15 @@
                 {resurfacedQuote.note}
               </p>
             {/if}
+            {#if Array.isArray(resurfacedQuote.tags) && resurfacedQuote.tags.length > 0}
+              <div class="mt-2 flex flex-wrap items-center gap-1" data-rediscover-quote-tags>
+                {#each resurfacedQuote.tags as tag (tag)}
+                  <span class="badge badge-sm rounded-full preset-tonal-primary text-[11px]">
+                    #{tag}
+                  </span>
+                {/each}
+              </div>
+            {/if}
             <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400">
               <span class="font-semibold text-surface-900-100">{resurfacedQuote.book_title}</span>
               {#if resurfacedQuote.book_author}
@@ -6887,10 +7902,11 @@
           </article>
         {/if}
         <form
+          aria-label="Search saved quotes"
           class="flex flex-wrap items-center gap-2"
           onsubmit={(event) => {
             event.preventDefault();
-            void runQuotesSearch(quotesSearchQuery);
+            void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
           }}
         >
           <label for="reading-history-quotes-search" class="sr-only">
@@ -6911,7 +7927,7 @@
               value={quotesSearchQuery}
               oninput={(event) => {
                 quotesSearchQuery = (event.currentTarget as HTMLInputElement).value;
-                void runQuotesSearch(quotesSearchQuery);
+                void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
               }}
               class="input min-h-10 w-full rounded-xl pl-9 pr-3 text-sm preset-tonal-surface"
             />
@@ -6924,7 +7940,7 @@
           >
             Search
           </button>
-          {#if quotesSearchQuery.trim()}
+          {#if quotesSearchQuery.trim() || quotesSearchTag}
             <button
               type="button"
               data-quotes-search-clear
@@ -6945,11 +7961,11 @@
             <InlineAlert size="sm" message={quotesSearchError} />
           {:else if quotesSearchState === "ready"}
             <p data-quotes-search-summary class="mb-2 text-xs text-surface-700-300 tabular-nums">
-              {quotesSearchTotal} {quotesSearchTotal === 1 ? "quote" : "quotes"}{quotesSearchQuery.trim() ? ` matching “${quotesSearchQuery.trim()}”` : " saved across your library"}
+              {quotesSearchTotal} {quotesSearchTotal === 1 ? "quote" : "quotes"}{quotesSearchTag ? ` tagged #${quotesSearchTag}` : ""}{quotesSearchQuery.trim() ? ` matching “${quotesSearchQuery.trim()}”` : !quotesSearchTag ? " saved across your library" : ""}
             </p>
             {#if quotesSearchResults.length === 0}
               <p data-quotes-search-empty class="text-xs text-surface-600-400">
-                {quotesSearchQuery.trim()
+                {quotesSearchQuery.trim() || quotesSearchTag
                   ? "No saved quotes match that search yet."
                   : "No quotes saved yet. Open any book's Quotes drawer below to add one."}
               </p>
@@ -6969,6 +7985,20 @@
                         <p class="text-reflow text-xs leading-4 text-surface-700-300">
                           {match.note}
                         </p>
+                      {/if}
+                      {#if Array.isArray(match.tags) && match.tags.length > 0}
+                        <div class="flex flex-wrap items-center gap-1" data-quote-search-result-tags={match.id}>
+                          {#each match.tags as tag (tag)}
+                            <button
+                              type="button"
+                              class="badge badge-sm rounded-full preset-tonal-primary text-[11px] hover:opacity-90"
+                              aria-label={`Filter quotes by theme ${tag}`}
+                              onclick={() => selectQuotesThemeTag(tag)}
+                            >
+                              #{tag}
+                            </button>
+                          {/each}
+                        </div>
                       {/if}
                       <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400">
                         <span class="font-semibold text-surface-900-100">{match.book_title}</span>
@@ -7256,6 +8286,38 @@
       <button type="button" data-reading-history-score-retry class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => void retryReadingHistoryScoring()}>Retry scoring</button>
     </div>
   {/if}
+  {#if historyBulkUndoBanner}
+    <div
+      data-history-bulk-undo-banner
+      role="group"
+      aria-label="Bulk edit undo notification"
+      class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-success-500/30 preset-tonal-success px-4 py-3 text-sm"
+    >
+      <p class="min-w-0 flex-1 text-surface-950-50">{historyBulkUndoBanner.message}</p>
+      <div class="flex shrink-0 items-center gap-2">
+        <button
+          type="button"
+          data-history-bulk-undo-btn
+          class="btn btn-sm min-h-9 preset-tonal-primary"
+          disabled={historyBulkUndoPending}
+          aria-busy={historyBulkUndoPending}
+          onclick={() => void undoHistoryBulkEdit()}
+        >
+          {#if historyBulkUndoPending}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} aria-hidden="true" />{/if}
+          Undo
+        </button>
+        <button
+          type="button"
+          data-history-bulk-undo-dismiss
+          class="btn btn-icon btn-sm min-h-8 min-w-8 preset-tonal-surface"
+          aria-label="Dismiss undo notification"
+          onclick={dismissHistoryBulkUndoBanner}
+        >
+          <X size={15} aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+  {/if}
   {#if readingHistoryState === "idle" || readingHistoryState === "loading"}
     <div class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true"><RefreshCw size={17} class="animate-spin" />Loading your read books…</div>
   {:else if readingHistoryState === "error"}
@@ -7306,17 +8368,44 @@
     {/if}
     <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
       <p class="text-xs text-surface-700-300">Showing {visibleReadingHistory.length} of {filteredReadingHistory.length} books</p>
-      <button
-        bind:this={historySelectToggleButtonEl}
-        type="button"
-        data-history-select-toggle
-        class={`btn btn-sm btn-reflow min-h-9 shrink-0 ${historySelectMode ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
-        aria-pressed={historySelectMode}
-        onclick={toggleHistorySelectMode}
-      >
-        <Check size={14} aria-hidden="true" /> {historySelectMode ? "Done selecting" : "Select"}
-      </button>
+      <div class="flex flex-wrap items-center gap-2">
+        <ExportReferencesControl
+          books={visibleReadingHistory}
+          exportName={readingHistorySeriesFilter !== null
+            ? `bookward-reading-history-${activeStartedSeriesEntry?.display_name ?? readingHistorySeriesFilter}`
+            : activeReadingHistoryTagFilter !== "all"
+              ? `bookward-reading-history-${activeReadingHistoryTagFilter}`
+              : "bookward-reading-history"}
+          controlId="reading-history"
+          loadedCount={visibleReadingHistory.length}
+          totalCount={filteredReadingHistory.length}
+          partial={visibleReadingHistory.length < filteredReadingHistory.length}
+          scopeNoun="view"
+          includeCopyBibliography={true}
+          compact
+          onSuccess={announceActionSuccess}
+          onError={announceActionError}
+        />
+        <button
+          bind:this={historySelectToggleButtonEl}
+          type="button"
+          data-history-select-toggle
+          class={`btn btn-sm btn-reflow min-h-9 shrink-0 ${historySelectMode ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+          aria-pressed={historySelectMode}
+          onclick={toggleHistorySelectMode}
+        >
+          <Check size={14} aria-hidden="true" /> {historySelectMode ? "Done selecting" : "Select"}
+        </button>
+      </div>
     </div>
+    {#if visibleReadingHistory.length < filteredReadingHistory.length}
+      <p
+        data-reading-history-export-partial
+        class="mb-3 text-xs text-surface-700-300"
+      >
+        Reference export covers the {visibleReadingHistory.length} currently loaded books ({filteredReadingHistory.length} total matching). Load more to include additional books.
+      </p>
+    {/if}
     {#if historyBulkUndoBanner}
       <div
         data-history-bulk-undo-banner
@@ -7397,13 +8486,13 @@
         </div>
         <div class="flex flex-wrap items-end gap-2.5">
           <form
-            class="flex min-w-0 flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+            class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
             onsubmit={(event) => {
               event.preventDefault();
               submitHistoryBulkAddTags();
             }}
           >
-            <label class="block min-w-[12rem] flex-1 text-xs font-medium text-surface-800-200">
+            <label class="block min-w-0 flex-1 text-xs font-medium text-surface-800-200">
               <span>Add tags (comma-separated)</span>
               <input
                 type="text"
@@ -7453,6 +8542,66 @@
               </button>
             </div>
           {/if}
+          <form
+            class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+            onsubmit={(event) => {
+              event.preventDefault();
+              submitHistoryBulkOriginalLanguage();
+            }}
+          >
+            <label class="block min-w-0 flex-1 text-xs font-medium text-surface-800-200">
+              <span>Original language</span>
+              <input
+                type="text"
+                data-history-bulk-language-input
+                list="reading-history-languages"
+                maxlength={MAX_ORIGINAL_LANGUAGE_LENGTH}
+                class="input mt-1 min-h-10 w-full preset-tonal-surface"
+                placeholder="e.g. Japanese"
+                bind:value={historyBulkOriginalLanguage}
+                disabled={historyBulkPending}
+              />
+            </label>
+            <button
+              type="submit"
+              data-history-bulk-language-btn
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+              disabled={historyBulkPending || selectedHistoryCount === 0}
+              aria-busy={historyBulkPending}
+            >
+              Set language
+            </button>
+          </form>
+          <form
+            class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+            onsubmit={(event) => {
+              event.preventDefault();
+              submitHistoryBulkCountry();
+            }}
+          >
+            <label class="block min-w-0 flex-1 text-xs font-medium text-surface-800-200">
+              <span>Country</span>
+              <input
+                type="text"
+                data-history-bulk-country-input
+                list="reading-history-countries"
+                maxlength={MAX_COUNTRY_LENGTH}
+                class="input mt-1 min-h-10 w-full preset-tonal-surface"
+                placeholder="e.g. Japan"
+                bind:value={historyBulkCountry}
+                disabled={historyBulkPending}
+              />
+            </label>
+            <button
+              type="submit"
+              data-history-bulk-country-btn
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+              disabled={historyBulkPending || selectedHistoryCount === 0}
+              aria-busy={historyBulkPending}
+            >
+              Set country
+            </button>
+          </form>
           <div class="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -7570,6 +8719,53 @@
                 <p class="mt-1.5">
                   <span class="badge badge-sm preset-tonal-surface tabular-nums" data-read-series-badge={item.id}>{item.series_label}</span>
                 </p>
+              {/if}
+              {#if normalizeSettingFacets(item.setting_places).length > 0 || normalizeSettingFacets(item.setting_periods).length > 0}
+                {@const readSettingPlaces = normalizeSettingFacets(item.setting_places)}
+                {@const readSettingPeriods = normalizeSettingFacets(item.setting_periods)}
+                <div
+                  class="mt-1.5 flex flex-wrap items-center gap-1"
+                  data-read-setting-facets={item.id}
+                >
+                  {#each readSettingPlaces as place (place)}
+                    {@const placeActive =
+                      readingHistorySettingPlaceFilter.toLowerCase() ===
+                      place.toLowerCase()}
+                    <button
+                      type="button"
+                      data-read-setting-place-badge={item.id}
+                      aria-pressed={placeActive}
+                      title="Open Library narrative setting (read-only)"
+                      class={`badge badge-sm border text-xs transition ${
+                        placeActive
+                          ? "border-primary-500/70 preset-filled-primary-500"
+                          : "border-secondary-500/30 preset-tonal-secondary hover:border-secondary-500/60"
+                      }`}
+                      onclick={() => toggleSettingPlaceFilter(place)}
+                    >
+                      {place}
+                    </button>
+                  {/each}
+                  {#each readSettingPeriods as period (period)}
+                    {@const periodActive =
+                      readingHistorySettingPeriodFilter.toLowerCase() ===
+                      period.toLowerCase()}
+                    <button
+                      type="button"
+                      data-read-setting-period-badge={item.id}
+                      aria-pressed={periodActive}
+                      title="Open Library historical period (read-only)"
+                      class={`badge badge-sm border text-xs transition ${
+                        periodActive
+                          ? "border-primary-500/70 preset-filled-primary-500"
+                          : "border-tertiary-500/30 preset-tonal-tertiary hover:border-tertiary-500/60"
+                      }`}
+                      onclick={() => toggleSettingPeriodFilter(period)}
+                    >
+                      {period}
+                    </button>
+                  {/each}
+                </div>
               {/if}
               <p class="mt-2 text-xs text-surface-700-300">Bookward score <span class="font-semibold text-surface-950-50">{item.algorithm_score === null ? isReadingHistoryItemScorePending(item) ? "Calculating…" : "Unavailable" : `${item.algorithm_score.toFixed(1)} / 100`}</span></p>
             </div>
@@ -7791,6 +8987,16 @@
                 pending={readMetaPending}
                 onSave={(input: ShelfAcquisitionMetadata) =>
                   persistReadOwnedAndFormat(item, input)}
+                copies={item.copies ?? []}
+                copyCount={item.copy_count ?? (item.copies?.length ?? 0)}
+                bookFormat={readFormat || null}
+                isbn={item.isbn ?? null}
+                copiesPending={pendingReadCopyIds.has(item.id)}
+                copiesError={readCopyErrors[item.id] ?? ""}
+                onCreateCopy={(input) => createReadCopy(item, input)}
+                onUpdateCopy={(copyId, input) => updateReadCopy(item, copyId, input)}
+                onPromoteCopy={(copyId) => promoteReadCopy(item, copyId)}
+                onDeleteCopy={(copyId) => deleteReadCopy(item, copyId)}
               />
               <BookMoodPaceControls
                 itemId={item.id}
@@ -8620,6 +9826,27 @@
                                 }}
                                 class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
                               />
+                              <input
+                                id={`edit-book-quote-tags-${item.id}-${quote.id}`}
+                                type="text"
+                                list="reading-history-quote-theme-suggestions"
+                                aria-label={`Edit theme tags for quote in ${item.title}`}
+                                placeholder="Theme tags, comma-separated (e.g. craft, grief)"
+                                value={editingQuote.tagsText}
+                                readonly={quotePending}
+                                oninput={(event) => {
+                                  if (quotePending) return;
+                                  editingQuoteByReadId = {
+                                    ...editingQuoteByReadId,
+                                    [item.id]: {
+                                      ...editingQuote,
+                                      tagsText: (event.currentTarget as HTMLInputElement).value,
+                                    },
+                                  };
+                                  clearEditQuoteError(item.id);
+                                }}
+                                class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                              />
                               <div class="flex flex-wrap items-center gap-1.5">
                                 <button
                                   type="submit"
@@ -8647,6 +9874,15 @@
                                   <p class="text-reflow text-xs leading-4 text-surface-700-300">
                                     {quote.note}
                                   </p>
+                                {/if}
+                                {#if Array.isArray(quote.tags) && quote.tags.length > 0}
+                                  <div class="flex flex-wrap items-center gap-1" data-book-quote-tags={quote.id}>
+                                    {#each quote.tags as tag (tag)}
+                                      <span class="badge badge-sm rounded-full preset-tonal-primary text-[11px]">
+                                        #{tag}
+                                      </span>
+                                    {/each}
+                                  </div>
                                 {/if}
                                 {#if locBadge || quoteDate}
                                   <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400 tabular-nums">
@@ -8813,6 +10049,27 @@
                         }}
                         class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
                       />
+                      <input
+                        id={`new-book-quote-tags-${item.id}`}
+                        type="text"
+                        list="reading-history-quote-theme-suggestions"
+                        aria-label={`Theme tags for new quote in ${item.title}`}
+                        placeholder="Theme tags, comma-separated (e.g. craft, grief)"
+                        value={newQuoteDraft.tagsText}
+                        readonly={quotePending}
+                        oninput={(event) => {
+                          if (quotePending) return;
+                          newQuoteDrafts = {
+                            ...newQuoteDrafts,
+                            [item.id]: {
+                              ...newQuoteDraft,
+                              tagsText: (event.currentTarget as HTMLInputElement).value,
+                            },
+                          };
+                          clearNewQuoteError(item.id);
+                        }}
+                        class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                      />
                       <div class="flex flex-wrap items-center gap-1.5">
                         <button
                           type="submit"
@@ -8848,52 +10105,58 @@
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
               </p>
             {/if}
-            {#if onFindSimilar || onRequestRemoveRead || readingChallenges.length > 0}
-              <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                <div class="flex flex-wrap items-center gap-2">
-                  {#if onFindSimilar}
-                    <button
-                      type="button"
-                      data-find-similar-read={item.id}
-                      class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
-                      aria-label={`Find similar books to ${item.title} by ${contributors}`}
-                      onclick={() =>
-                        onFindSimilar({
-                          id: item.id,
-                          title: item.title,
-                          author: item.author,
-                        })}
-                    >
-                      <Sparkles size={14} aria-hidden="true" />
-                      <span>Find similar</span>
-                    </button>
-                  {/if}
-                  <AssignToPromptControl
-                    mode="read"
-                    bookId={item.id}
-                    bookTitle={item.title}
-                    challenges={readingChallenges}
-                    {profileId}
-                    {activeView}
-                    compact
-                    onChallengesUpdated={onReadingChallengesUpdated}
-                    onSuccess={announceActionSuccess}
-                    onError={announceActionError}
-                  />
-                </div>
-                {#if onRequestRemoveRead}
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <div class="flex flex-wrap items-center gap-2">
+                {#if onFindSimilar}
                   <button
                     type="button"
-                    data-remove-read-trigger={`history-${item.id}`}
-                    class="btn btn-xs btn-reflow ml-auto min-h-9 preset-tonal-error"
-                    aria-label={`Remove from read: ${item.title} by ${contributors}`}
-                    onclick={(event) =>
-                      onRequestRemoveRead({
-                        item: {
-                          id: item.id,
-                          title: item.title,
-                          author: contributors,
-                          source: item.source,
+                    data-find-similar-read={item.id}
+                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
+                    aria-label={`Find similar books to ${item.title} by ${contributors}`}
+                    onclick={() =>
+                      onFindSimilar({
+                        id: item.id,
+                        title: item.title,
+                        author: item.author,
+                      })}
+                  >
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>Find similar</span>
+                  </button>
+                {/if}
+                <AssignToPromptControl
+                  mode="read"
+                  bookId={item.id}
+                  bookTitle={item.title}
+                  challenges={readingChallenges}
+                  {profileId}
+                  {activeView}
+                  compact
+                  onChallengesUpdated={onReadingChallengesUpdated}
+                  onSuccess={announceActionSuccess}
+                  onError={announceActionError}
+                />
+                <CopyCitationControl
+                  book={item}
+                  controlId={`history-${item.id}`}
+                  compact
+                  onSuccess={announceActionSuccess}
+                  onError={announceActionError}
+                />
+              </div>
+              {#if onRequestRemoveRead}
+                <button
+                  type="button"
+                  data-remove-read-trigger={`history-${item.id}`}
+                  class="btn btn-xs btn-reflow ml-auto min-h-9 preset-tonal-error"
+                  aria-label={`Remove from read: ${item.title} by ${contributors}`}
+                  onclick={(event) =>
+                    onRequestRemoveRead({
+                      item: {
+                        id: item.id,
+                        title: item.title,
+                        author: contributors,
+                        source: item.source,
                       },
                       surface: "history",
                       listIds: visibleReadingHistory.map((entry) => entry.id),
@@ -8903,9 +10166,8 @@
                 >
                   <Trash size={13} /> Remove from read
                 </button>
-                {/if}
-              </div>
-            {/if}
+              {/if}
+            </div>
           </div>
           {#if normalizeContentWarningsNote(item.content_warnings)}
             {@const savedReadCw = normalizeContentWarningsNote(item.content_warnings)}
@@ -9153,8 +10415,8 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, hold, format, shelf, verification, condition, acquisition, recommender, mood, pace, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, hold, format, shelf, verification, condition, acquisition, recommender, mood, pace, setting, era, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
         {#if hasActiveTasteFilters}
           <button
             type="button"

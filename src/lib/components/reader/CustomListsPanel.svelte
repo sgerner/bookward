@@ -10,13 +10,20 @@
     Pencil,
     Plus,
     Printer,
+    Quote,
     Sparkles,
     Trash2,
     X,
   } from "@lucide/svelte";
   import { onDestroy, tick } from "svelte";
+  import CopyCitationControl from "#lib/components/reader/CopyCitationControl.svelte";
+  import ExportReferencesControl from "#lib/components/reader/ExportReferencesControl.svelte";
   import PrintableChecklistSheet from "#lib/components/reader/PrintableChecklistSheet.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
+  import {
+    copyCitationText,
+    formatBibliography,
+  } from "#lib/citations.js";
   import { clientFetchErrorMessage, payloadErrorMessage } from "#lib/client-errors.js";
   import {
     MAX_CUSTOM_LIST_DESCRIPTION_LENGTH,
@@ -127,6 +134,25 @@
     const result = await copyChecklistMarkdown(
       markdown,
       checklistItems.length,
+      clipboard,
+    );
+    if (result.error) {
+      actionError = result.message;
+    } else {
+      actionError = "";
+    }
+    announce(result.message);
+  }
+
+  async function handleCopyBibliography() {
+    if (!detail || detail.items.length === 0) return;
+    const bibliography = formatBibliography(detail.items, "apa");
+    const noun = detail.items.length === 1 ? "book" : "books";
+    const clipboard =
+      typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    const result = await copyCitationText(
+      bibliography,
+      `Copied APA bibliography for ${detail.items.length} ${noun}.`,
       clipboard,
     );
     if (result.error) {
@@ -864,6 +890,36 @@
                 <Copy size={12} aria-hidden="true" />
                 <span>Copy checklist</span>
               </button>
+              <button
+                type="button"
+                data-custom-list-copy-bibliography-btn
+                disabled={detail.items.length === 0}
+                class="btn btn-xs min-h-8 gap-1 preset-tonal-surface"
+                onclick={() => void handleCopyBibliography()}
+              >
+                <Quote size={12} aria-hidden="true" />
+                <span>Copy bibliography</span>
+              </button>
+              <ExportReferencesControl
+                books={detail.items}
+                exportName={detail.name}
+                controlId={`custom-list-${detail.id}`}
+                loadedCount={detail.items.length}
+                totalCount={detail.item_count}
+                partial={detail.item_count > detail.items.length}
+                scopeNoun="list"
+                includeCopyBibliography={false}
+                compact
+                triggerVariant="primary"
+                onSuccess={(message) => {
+                  actionError = "";
+                  announce(message);
+                }}
+                onError={(message) => {
+                  actionError = message;
+                  announce(message);
+                }}
+              />
               {#if onFindSimilarList}
                 <button
                   type="button"
@@ -1058,6 +1114,19 @@
                     >
                       {statusBadgeLabel(item)}
                     </span>
+                    <CopyCitationControl
+                      book={item}
+                      controlId={`custom-list-item-${item.id}`}
+                      compact
+                      onSuccess={(message) => {
+                        actionError = "";
+                        announce(message);
+                      }}
+                      onError={(message) => {
+                        actionError = message;
+                        announce(message);
+                      }}
+                    />
                     <button
                       type="button"
                       data-list-item-edit-note={item.id}

@@ -3,6 +3,7 @@ import { parseReadingHistoryId } from "#lib/reading-history-ratings.js";
 import {
   parseBookQuoteLocation,
   parseBookQuoteNote,
+  parseBookQuoteTags,
   parseBookQuoteText,
 } from "#lib/reading-history-quotes.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
@@ -88,17 +89,32 @@ export const POST: RequestHandler = async ({ params, request }) => {
     return Response.json({ message: parsedLocation.message }, { status: 400 });
   }
 
+  const hasTags = Object.prototype.hasOwnProperty.call(record, "tags");
+  let parsedTagsValue: string[] | undefined;
+  if (hasTags) {
+    const parsedTags = parseBookQuoteTags(record.tags);
+    if (!parsedTags.ok) {
+      return Response.json({ message: parsedTags.message }, { status: 400 });
+    }
+    parsedTagsValue = parsedTags.value;
+  }
+
+  const requestBody: Record<string, unknown> = {
+    quote_text: parsedText.value,
+    location_type: parsedLocation.location_type,
+    location_value: parsedLocation.location_value,
+    note: parsedNote.value,
+  };
+  if (hasTags) {
+    requestBody.tags = parsedTagsValue ?? [];
+  }
+
   try {
     const created = await engine<QuoteCreateResponse>(
       `/api/reading-history/${parsedId.value}/quotes`,
       {
         method: "POST",
-        body: JSON.stringify({
-          quote_text: parsedText.value,
-          location_type: parsedLocation.location_type,
-          location_value: parsedLocation.location_value,
-          note: parsedNote.value,
-        }),
+        body: JSON.stringify(requestBody),
       },
     );
     return Response.json(

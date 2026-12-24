@@ -398,6 +398,40 @@ describe("filter-presets helpers", () => {
     ).toBe(true);
   });
 
+  it("persists sort=contrast for Discover presets and excludes contrast from Shortlist presets", () => {
+    const discoverContrast: SavedFilterPreset = {
+      id: "outside-comfort-zone",
+      name: "Outside comfort zone",
+      view: "discover",
+      filters: normalizeFilterPresetFilters("discover", {
+        length: "short",
+        sort: "contrast",
+      }),
+    };
+    expect(discoverContrast.filters.sort).toBe("contrast");
+    expect(
+      doesPresetMatchCurrentFilters(
+        discoverContrast,
+        normalizeFilterPresetFilters("discover", {
+          length: "short",
+          sort: "contrast",
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(
+        discoverContrast,
+        normalizeFilterPresetFilters("discover", {
+          length: "short",
+          sort: null,
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      normalizeFilterPresetFilters("saved", { sort: "contrast" }).sort,
+    ).toBe("score");
+  });
+
   it("normalizes and matches owned_only, book_format, and search_mode per view with legacy defaults", () => {
     const savedPreset: SavedFilterPreset = {
       id: "owned-ebooks-semantic",

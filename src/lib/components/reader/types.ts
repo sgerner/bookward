@@ -4,6 +4,7 @@ import type { BookFormat } from "#lib/book-format.js";
 import type { BookLoan } from "#lib/book-loans.js";
 import type { CopyCondition, InventoryStatus } from "#lib/shelf-acquisition.js";
 import type { BookAward } from "#lib/book-awards.js";
+import type { BookCopy } from "#lib/book-copies.js";
 import type { BookMood, BookPace } from "#lib/mood-pace.js";
 import type { ReviewDimensions } from "#lib/review-dimensions.js";
 import type { ExternalLinkTemplate } from "#lib/external-links.js";
@@ -396,9 +397,15 @@ export type BookQuote = {
   location_type: BookQuoteLocationType | null;
   location_value: string | null;
   note: string;
+  tags?: string[];
   created_at: string;
   updated_at: string;
   last_surfaced_at?: string | null;
+};
+
+export type QuoteThemeTagCount = {
+  tag: string;
+  count: number;
 };
 
 export type BookQuoteSearchResult = BookQuote & {
@@ -489,9 +496,13 @@ export type ReadingHistoryItem = {
   pace?: BookPace | null;
   active_loan?: BookLoan | null;
   awards?: BookAward[];
+  copies?: BookCopy[];
+  copy_count?: number;
   content_warnings?: string | null;
   page_count: number | null;
   genres: string[];
+  setting_places?: string[];
+  setting_periods?: string[];
   cover_url?: string | null;
   series_label?: string | null;
   series_name?: string | null;
@@ -518,6 +529,8 @@ export type StartedSeriesSummaryItem = {
   upcoming_count: number;
   next_candidate_title: string | null;
   next_candidate_volume: string | null;
+  note?: string;
+  note_updated_at?: string | null;
 };
 
 export type RemoveReadBookItem = {

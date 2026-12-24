@@ -1213,16 +1213,28 @@ def test_duplicate_merge_preserves_acquisition_data_and_rejects_conflicts(databa
     with transaction() as con:
         keeper = _insert_read(con, title="Emma", author="Jane Austen", rating=5)
         other = _insert_read(con, title="Emma: Novel", author="Jane Austen", rating=4)
-        con.execute("UPDATE reads SET shelf_location='Desk' WHERE id=?", (keeper,))
-        con.execute("UPDATE reads SET shelf_location='Hall', purchase_price='12.50' WHERE id=?", (other,))
+        con.execute("UPDATE reads SET shelf_location='Desk', recommended_by='Alice' WHERE id=?", (keeper,))
+        con.execute(
+            "UPDATE reads SET shelf_location='Hall', purchase_price='12.50', recommended_by='Bob' WHERE id=?",
+            (other,),
+        )
     payload = {"keeper_id": keeper, "absorbed_ids": [other]}
     assert client.post("/api/reading-history/merge", json=payload).status_code == 409
     with transaction() as con:
-        con.execute("UPDATE reads SET shelf_location=NULL WHERE id=?", (keeper,))
-    assert client.post("/api/reading-history/merge", json=payload).status_code == 200
+        con.execute("UPDATE reads SET recommended_by='Alice' WHERE id=?", (other,))
+    resp = client.post("/api/reading-history/merge", json=payload)
+    assert resp.status_code == 200
     with transaction() as con:
-        row = con.execute("SELECT shelf_location, purchase_price FROM reads WHERE id=?", (keeper,)).fetchone()
-        assert tuple(row) == ("Hall", "12.50")
+        row = con.execute("SELECT shelf_location, purchase_price, recommended_by FROM reads WHERE id=?", (keeper,)).fetchone()
+        assert tuple(row) == ("Desk", None, "Alice")
+        copies = con.execute(
+            "SELECT is_primary, shelf_location, purchase_price FROM book_copies WHERE read_id=? ORDER BY is_primary DESC, id ASC",
+            (keeper,),
+        ).fetchall()
+        assert [tuple(c) for c in copies] == [
+            (1, "Desk", None),
+            (0, "Hall", "12.50"),
+        ]
 
 
 def test_reset_profile_history_clears_dismissed_duplicate_pairs(database):

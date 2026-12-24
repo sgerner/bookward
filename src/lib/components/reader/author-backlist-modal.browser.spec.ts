@@ -301,6 +301,7 @@ describe("AuthorBacklistModal in Chromium", () => {
           import Host from "./__virtual_AuthorModalHost.svelte";
 
           let errorAttempt = 0;
+          const authorNotes = new Map<string, { note: string; updated_at: string | null }>();
           const win = window as unknown as Record<string, unknown>;
           win.__enableNetworkFormActions = true;
           let nextActionMode: "success" | "failure" | "error" | "deferred-failure" = "success";
@@ -385,6 +386,30 @@ describe("AuthorBacklistModal in Chromium", () => {
                 { status: 200, headers: { "content-type": "application/json" } },
               );
             }
+            if (url.pathname === "/api/entity-notes" && init?.method?.toUpperCase() === "PUT") {
+              const payload = JSON.parse(String(init.body ?? "{}")) as {
+                entity_type?: string;
+                entity_key?: string;
+                note?: string;
+              };
+              const key = String(payload.entity_key ?? "").trim().toLowerCase();
+              const note = String(payload.note ?? "").trim();
+              const updatedAt = note ? "2026-04-15 12:00:00" : null;
+              if (note) {
+                authorNotes.set(key, { note, updated_at: updatedAt });
+              } else {
+                authorNotes.delete(key);
+              }
+              return new Response(
+                JSON.stringify({
+                  entity_type: payload.entity_type ?? "author",
+                  entity_key: key,
+                  note,
+                  updated_at: updatedAt,
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
             if (url.pathname === "/api/authors/summary") {
               const authorParam = url.searchParams.get("author") ?? "";
               if (authorParam === "Error Author") {
@@ -459,6 +484,8 @@ describe("AuthorBacklistModal in Chromium", () => {
                   canonical_key: "tamsyn muir",
                   followed: false,
                   muted: false,
+                  note: authorNotes.get("tamsyn muir")?.note ?? "",
+                  note_updated_at: authorNotes.get("tamsyn muir")?.updated_at ?? null,
                   read_count: 1,
                   average_rating: 5.0,
                   upcoming_count: 1,
@@ -1201,5 +1228,83 @@ describe("AuthorBacklistModal in Chromium", () => {
     expect(result.overridesAfterRollback).toEqual({});
     expect(result.rollbackCount).toBe(1);
     expect(result.announcedErrors).toEqual(["Author A decision failed."]);
+  });
+  it("supports adding, persisting across reopen, and clearing an author note", async () => {
+    const result = await session.evaluate<{
+      sawEmpty: boolean;
+      savedText: string;
+      focusAfterSaveIsEditBtn: boolean;
+      persistedAfterReopen: string;
+      clearedShowsEmpty: boolean;
+    }>(`(async () => {
+      document.getElementById("opener-muir").click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-modal-note-section]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      const sawEmpty = Boolean(document.querySelector('[data-author-modal-note-empty]'));
+
+      document.querySelector('[data-author-modal-note-edit]').click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-modal-note-input]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      const input = document.querySelector('[data-author-modal-note-input]');
+      input.value = "Voice-driven space necromancy.";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      document.querySelector('[data-author-modal-note-save]').click();
+
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-modal-note-text]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      const savedText = document.querySelector('[data-author-modal-note-text]')?.textContent?.trim() ?? "";
+      const focusAfterSaveIsEditBtn = Boolean(
+        document.activeElement?.hasAttribute("data-author-modal-note-edit"),
+      );
+
+      // Close and reopen to verify note reloads from GET /api/authors/summary
+      document.querySelector('[data-author-modal-close]').click();
+      await new Promise((r) => setTimeout(r, 40));
+      document.getElementById("opener-muir").click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-modal-note-text]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const persistedAfterReopen =
+        document.querySelector('[data-author-modal-note-text]')?.textContent?.trim() ?? "";
+
+      // Clear the note
+      document.querySelector('[data-author-modal-note-edit]').click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-modal-note-clear]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      document.querySelector('[data-author-modal-note-clear]').click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-modal-note-empty]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const clearedShowsEmpty = Boolean(document.querySelector('[data-author-modal-note-empty]'));
+
+      document.querySelector('[data-author-modal-close]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      return {
+        sawEmpty,
+        savedText,
+        focusAfterSaveIsEditBtn,
+        persistedAfterReopen,
+        clearedShowsEmpty,
+      };
+    })()`);
+
+    expect(result.sawEmpty).toBe(true);
+    expect(result.savedText).toBe("Voice-driven space necromancy.");
+    expect(result.focusAfterSaveIsEditBtn).toBe(true);
+    expect(result.persistedAfterReopen).toBe("Voice-driven space necromancy.");
+    expect(result.clearedShowsEmpty).toBe(true);
   });
 });

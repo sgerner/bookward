@@ -13,6 +13,8 @@ export type StartedSeriesApiItem = {
   upcoming_count: number;
   next_candidate_title: string | null;
   next_candidate_volume: string | null;
+  note?: string;
+  note_updated_at?: string | null;
 };
 
 const errorMessage = (error: unknown) =>

@@ -11,6 +11,7 @@ import {
   GET as resurfaceGET,
   POST as resurfacePOST,
 } from "./resurface/+server";
+import { GET as tagsGET } from "./tags/+server";
 
 const mockedEngine = vi.mocked(engine);
 
@@ -146,6 +147,58 @@ describe("cross-library /api/quotes proxy route", () => {
     expect(mockedEngine).toHaveBeenLastCalledWith("/api/quotes/resurface", {
       method: "POST",
       body: "{}",
+    });
+  });
+
+  it("forwards tag filtering on GET /api/quotes, GET /api/quotes/tags, and themed resurface", async () => {
+    mockedEngine.mockReset();
+
+    expect((await GET(makeSearchEvent(`tag=${"x".repeat(45)}`))).status).toBe(400);
+    expect(
+      (await resurfaceGET(makeResurfaceGetEvent(`tag=${"x".repeat(45)}`))).status,
+    ).toBe(400);
+    expect(
+      (await resurfacePOST(makeResurfacePostEvent(JSON.stringify({ tag: 123 })))).status,
+    ).toBe(400);
+    expect(mockedEngine).not.toHaveBeenCalled();
+
+    mockedEngine.mockResolvedValueOnce({ quotes: [], total: 0 });
+    const taggedSearch = await GET(makeSearchEvent("tag=%20Craft%20%20Style%20"));
+    expect(taggedSearch.status).toBe(200);
+    expect(mockedEngine).toHaveBeenLastCalledWith("/api/quotes?tag=craft+style");
+
+    mockedEngine.mockResolvedValueOnce({
+      tags: [{ tag: "craft", count: 2 }],
+      total: 1,
+    });
+    const tagsRes = await tagsGET({
+      url: new URL("http://bookward.test/api/quotes/tags"),
+      request: new Request("http://bookward.test/api/quotes/tags"),
+    } as unknown as Parameters<typeof tagsGET>[0]);
+    expect(tagsRes.status).toBe(200);
+    expect(await tagsRes.json()).toEqual({
+      tags: [{ tag: "craft", count: 2 }],
+      total: 1,
+    });
+    expect(mockedEngine).toHaveBeenLastCalledWith("/api/quotes/tags");
+
+    mockedEngine.mockResolvedValueOnce({ quote: null, total: 0 });
+    const themedPreview = await resurfaceGET(
+      makeResurfaceGetEvent("tag=Grief&exclude_id=9"),
+    );
+    expect(themedPreview.status).toBe(200);
+    expect(mockedEngine).toHaveBeenLastCalledWith(
+      "/api/quotes/resurface?exclude_id=9&tag=grief",
+    );
+
+    mockedEngine.mockResolvedValueOnce({ quote: null, total: 0 });
+    const themedAdvance = await resurfacePOST(
+      makeResurfacePostEvent(JSON.stringify({ exclude_id: 9, tag: "  Grief  " })),
+    );
+    expect(themedAdvance.status).toBe(200);
+    expect(mockedEngine).toHaveBeenLastCalledWith("/api/quotes/resurface", {
+      method: "POST",
+      body: JSON.stringify({ exclude_id: 9, tag: "grief" }),
     });
   });
 });

@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    ArrowLeftRight,
     Calendar,
     ChevronDown,
     ChevronLeft,
@@ -12,6 +13,7 @@
     formatAudioDuration,
     formatListeningHours,
   } from "#lib/audio-duration.js";
+  import type { CustomListSummary } from "#lib/custom-lists.js";
   import {
     buildMonthlyCoverCalendar,
     selectDefaultCalendarMonth,
@@ -24,9 +26,19 @@
     compareReadingYearWrapUps,
     computeReadingYearWrapUp,
     formatReadingYearWrapUpMarkdown,
-    type WrapUpDnfDecisionItem,
-    type WrapUpSourceItem,
   } from "#lib/reading-year-wrap-up.js";
+  import {
+    buildSegmentComparisonMarkdownFilename,
+    buildSegmentOptions,
+    compareLibrarySegments,
+    formatSegmentComparisonMarkdown,
+    getDefaultSegmentPair,
+    type SegmentComparisonDnfItem,
+    type SegmentComparisonReadItem,
+    type SegmentComparisonShortlistItem,
+    type SegmentDimensionShift,
+    type SegmentOption,
+  } from "#lib/segment-stats-comparison.js";
 
   let {
     items = [],
@@ -34,22 +46,82 @@
     defaultYear = "",
     dnfDecisions = [],
     decisionsHasMore = false,
+    shortlistBooks = [],
+    shortlistCount = 0,
+    shortlistLoaded = true,
+    customLists = [],
     onSuccess,
   }: {
-    items: readonly WrapUpSourceItem[];
+    items: readonly SegmentComparisonReadItem[];
     readingGoals?: ReadingGoalsMap;
     defaultYear?: string;
-    dnfDecisions?: readonly WrapUpDnfDecisionItem[];
+    dnfDecisions?: readonly SegmentComparisonDnfItem[];
     decisionsHasMore?: boolean;
+    shortlistBooks?: readonly SegmentComparisonShortlistItem[];
+    shortlistCount?: number;
+    shortlistLoaded?: boolean;
+    customLists?: readonly CustomListSummary[];
     onSuccess?: (message: string) => void;
   } = $props();
 
   let sectionOpen = $state(false);
+  let activeMode = $state<"year" | "compare">("year");
+  let yearTabEl = $state<HTMLButtonElement | null>(null);
+  let compareTabEl = $state<HTMLButtonElement | null>(null);
   let chosenYear = $state<string | null>(null);
   let chosenMonth = $state<number | null>(null);
   let selectedDayDate = $state<string | null>(null);
   let failedCoverUrls = $state<Record<string, boolean>>({});
   let compareYearChoice = $state("");
+  let chosenSegmentA = $state<string | null>(null);
+  let chosenSegmentB = $state<string | null>(null);
+
+  const segmentInput = $derived({
+    readItems: items,
+    shortlistBooks,
+    shortlistCount,
+    shortlistLoaded,
+    dnfDecisions,
+    decisionsHasMore,
+    customLists,
+  });
+  const segmentOptions = $derived(buildSegmentOptions(segmentInput));
+  const segmentOptionIds = $derived(
+    new Set(segmentOptions.map((option) => option.id)),
+  );
+  const defaultSegmentPair = $derived(getDefaultSegmentPair(segmentOptions));
+  const selectedSegmentA = $derived(
+    chosenSegmentA && segmentOptionIds.has(chosenSegmentA)
+      ? chosenSegmentA
+      : defaultSegmentPair[0],
+  );
+  const selectedSegmentB = $derived(
+    chosenSegmentB && segmentOptionIds.has(chosenSegmentB)
+      ? chosenSegmentB
+      : defaultSegmentPair[1],
+  );
+  const segmentOptionGroups = $derived.by(() => {
+    const groups: {
+      key: SegmentOption["group"];
+      label: string;
+      options: SegmentOption[];
+    }[] = [
+      { key: "library", label: "Library", options: [] },
+      { key: "read_years", label: "Read years", options: [] },
+      { key: "lists", label: "Personal lists", options: [] },
+      { key: "tags", label: "Personal tags", options: [] },
+    ];
+    for (const option of segmentOptions) {
+      const target = groups.find((group) => group.key === option.group);
+      if (target) target.options.push(option);
+    }
+    return groups.filter((group) => group.options.length > 0);
+  });
+  const segmentComparison = $derived(
+    activeMode === "compare"
+      ? compareLibrarySegments(segmentInput, selectedSegmentA, selectedSegmentB)
+      : null,
+  );
 
   const availableYears = $derived(collectWrapUpYears(items));
   const selectedYear = $derived(
@@ -154,10 +226,51 @@
     return "0 hrs";
   }
 
-  function handleExportMarkdown() {
-    if (!wrapUp) return;
-    const markdown = formatReadingYearWrapUpMarkdown(wrapUp, comparison);
-    const filename = buildWrapUpMarkdownFilename(wrapUp.year);
+  function formatSignedPp(value: number): string {
+    const fixed = Math.abs(value).toFixed(1);
+    if (value > 0) return `+${fixed} pp`;
+    if (value < 0) return `-${fixed} pp`;
+    return "0.0 pp";
+  }
+
+  function shiftDeltaToneClass(delta: number): string {
+    if (delta > 0) return "font-semibold text-primary-700-300";
+    if (delta < 0) return "font-semibold text-warning-700-300";
+    return "text-surface-600-400";
+  }
+
+  function swapSegments() {
+    const nextA = selectedSegmentB;
+    const nextB = selectedSegmentA;
+    chosenSegmentA = nextA;
+    chosenSegmentB = nextB;
+  }
+
+  function selectMode(mode: "year" | "compare", focusTab = false) {
+    activeMode = mode;
+    if (focusTab) {
+      if (mode === "year") {
+        yearTabEl?.focus();
+      } else {
+        compareTabEl?.focus();
+      }
+    }
+  }
+
+  function handleModeTabKeydown(event: KeyboardEvent) {
+    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+      event.preventDefault();
+      selectMode(activeMode === "year" ? "compare" : "year", true);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      selectMode("year", true);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      selectMode("compare", true);
+    }
+  }
+
+  function downloadMarkdownFile(markdown: string, filename: string) {
     const blob = new Blob([markdown], {
       type: "text/markdown;charset=utf-8",
     });
@@ -172,7 +285,27 @@
     setTimeout(() => {
       URL.revokeObjectURL(url);
     }, 1000);
+  }
+
+  function handleExportMarkdown() {
+    if (!wrapUp) return;
+    const markdown = formatReadingYearWrapUpMarkdown(wrapUp, comparison);
+    const filename = buildWrapUpMarkdownFilename(wrapUp.year);
+    downloadMarkdownFile(markdown, filename);
     onSuccess?.(`Exported ${wrapUp.year} reading wrap-up as Markdown.`);
+  }
+
+  function handleExportSegmentComparisonMarkdown() {
+    if (!segmentComparison) return;
+    const markdown = formatSegmentComparisonMarkdown(segmentComparison);
+    const filename = buildSegmentComparisonMarkdownFilename(
+      segmentComparison.segmentA.label,
+      segmentComparison.segmentB.label,
+    );
+    downloadMarkdownFile(markdown, filename);
+    onSuccess?.(
+      `Exported ${segmentComparison.segmentA.label} vs ${segmentComparison.segmentB.label} comparison as Markdown.`,
+    );
   }
 
   function handlePrintWrapUp() {
@@ -240,8 +373,352 @@
     <div
       id="reading-wrap-up-body"
       data-reading-wrap-up-body
+      data-wrap-up-mode={activeMode}
       class="mt-3 space-y-4"
     >
+      <div
+        role="tablist"
+        aria-label="Reading wrap-up view"
+        data-wrap-up-mode-switch
+        class="inline-flex flex-wrap gap-1 rounded-xl border border-surface-300-700/50 bg-surface-100-900/70 p-1 print:hidden"
+      >
+        <button
+          bind:this={yearTabEl}
+          type="button"
+          role="tab"
+          id="wrap-up-tab-year"
+          data-wrap-up-mode-tab="year"
+          aria-selected={activeMode === "year"}
+          aria-controls="wrap-up-panel-year"
+          tabindex={activeMode === "year" ? 0 : -1}
+          class={`btn btn-xs btn-reflow focus-ring min-h-9 rounded-lg px-3 transition-colors motion-reduce:transition-none ${activeMode === "year" ? "preset-tonal-primary font-semibold" : "text-surface-700-300 hover:bg-surface-200-800/70"}`}
+          onclick={() => selectMode("year")}
+          onkeydown={handleModeTabKeydown}
+        >
+          Year in review
+        </button>
+        <button
+          bind:this={compareTabEl}
+          type="button"
+          role="tab"
+          id="wrap-up-tab-compare"
+          data-wrap-up-mode-tab="compare"
+          aria-selected={activeMode === "compare"}
+          aria-controls="wrap-up-panel-compare"
+          tabindex={activeMode === "compare" ? 0 : -1}
+          class={`btn btn-xs btn-reflow focus-ring min-h-9 rounded-lg px-3 transition-colors motion-reduce:transition-none ${activeMode === "compare" ? "preset-tonal-primary font-semibold" : "text-surface-700-300 hover:bg-surface-200-800/70"}`}
+          onclick={() => selectMode("compare")}
+          onkeydown={handleModeTabKeydown}
+        >
+          Compare segments
+        </button>
+      </div>
+
+      {#if activeMode === "compare" && segmentComparison}
+        {@const segA = segmentComparison.segmentA}
+        {@const segB = segmentComparison.segmentB}
+        {@const segmentShiftCards: {
+          key: "genre" | "length" | "format" | "mood" | "pace";
+          title: string;
+          emptyText: string;
+          shifts: readonly SegmentDimensionShift[];
+        }[] = [
+          {
+            key: "genre",
+            title: "Genre",
+            emptyText: "No genres recorded in either segment.",
+            shifts: segmentComparison.genreShifts,
+          },
+          {
+            key: "length",
+            title: "Length bucket",
+            emptyText: "No books in either segment.",
+            shifts: segmentComparison.lengthShifts,
+          },
+          {
+            key: "format",
+            title: "Format",
+            emptyText: "No books in either segment.",
+            shifts: segmentComparison.formatShifts,
+          },
+          {
+            key: "mood",
+            title: "Mood",
+            emptyText: "No moods recorded in either segment.",
+            shifts: segmentComparison.moodShifts,
+          },
+          {
+            key: "pace",
+            title: "Pace",
+            emptyText: "No pace recorded in either segment.",
+            shifts: segmentComparison.paceShifts,
+          },
+        ]}
+        <div
+          role="tabpanel"
+          id="wrap-up-panel-compare"
+          aria-labelledby="wrap-up-tab-compare"
+          data-segment-compare-panel
+          class="space-y-4"
+        >
+          <div
+            data-segment-compare-controls
+            class="flex flex-wrap items-end justify-between gap-3 rounded-xl border border-surface-300-700/40 bg-surface-100-900/50 p-3 print:hidden"
+          >
+            <div class="flex min-w-0 flex-wrap items-end gap-2.5">
+              <div class="flex min-w-0 flex-col gap-1">
+                <label
+                  for="segment-compare-a-select"
+                  class="text-xs font-medium text-surface-700-300"
+                >
+                  Segment A
+                </label>
+                <select
+                  id="segment-compare-a-select"
+                  data-segment-compare-a
+                  class="select focus-ring min-h-10 min-w-40 max-w-full bg-surface-50-950 px-3 text-sm"
+                  value={selectedSegmentA}
+                  onchange={(event) => {
+                    chosenSegmentA = event.currentTarget.value;
+                  }}
+                >
+                  {#each segmentOptionGroups as group (group.key)}
+                    <optgroup label={group.label}>
+                      {#each group.options as option (option.id)}
+                        <option value={option.id}>{option.label}</option>
+                      {/each}
+                    </optgroup>
+                  {/each}
+                </select>
+              </div>
+
+              <button
+                type="button"
+                data-segment-compare-swap
+                class="btn btn-xs btn-reflow focus-ring min-h-10 preset-tonal-surface border border-surface-300-700/60"
+                aria-label="Swap Segment A and Segment B"
+                onclick={swapSegments}
+              >
+                <ArrowLeftRight size={14} aria-hidden="true" />
+                <span>Swap</span>
+              </button>
+
+              <div class="flex min-w-0 flex-col gap-1">
+                <label
+                  for="segment-compare-b-select"
+                  class="text-xs font-medium text-surface-700-300"
+                >
+                  Segment B
+                </label>
+                <select
+                  id="segment-compare-b-select"
+                  data-segment-compare-b
+                  class="select focus-ring min-h-10 min-w-40 max-w-full bg-surface-50-950 px-3 text-sm"
+                  value={selectedSegmentB}
+                  onchange={(event) => {
+                    chosenSegmentB = event.currentTarget.value;
+                  }}
+                >
+                  {#each segmentOptionGroups as group (group.key)}
+                    <optgroup label={group.label}>
+                      {#each group.options as option (option.id)}
+                        <option value={option.id}>{option.label}</option>
+                      {/each}
+                    </optgroup>
+                  {/each}
+                </select>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-segment-compare-export-md
+                class="btn btn-xs btn-reflow focus-ring min-h-10 preset-tonal-primary"
+                onclick={handleExportSegmentComparisonMarkdown}
+              >
+                <Download size={14} aria-hidden="true" />
+                <span>Export Markdown</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="hidden print:block" data-segment-compare-print-heading>
+            <h2 class="text-xl font-bold text-surface-950-50">
+              Segment Comparison: {segA.label} vs {segB.label}
+            </h2>
+          </div>
+
+          {#if segA.coverageNotice || segB.coverageNotice}
+            <div
+              data-segment-compare-notices
+              class="space-y-1.5 rounded-xl border border-warning-500/40 bg-warning-500/10 p-3 text-xs text-surface-900-100"
+              role="note"
+            >
+              {#if segA.coverageNotice}
+                <p data-segment-compare-notice="a" class="text-reflow">
+                  <span class="font-semibold">Segment A ({segA.label}):</span>
+                  {segA.coverageNotice}
+                </p>
+              {/if}
+              {#if segB.coverageNotice}
+                <p data-segment-compare-notice="b" class="text-reflow">
+                  <span class="font-semibold">Segment B ({segB.label}):</span>
+                  {segB.coverageNotice}
+                </p>
+              {/if}
+            </div>
+          {/if}
+
+          <div
+            data-segment-compare-summary
+            class="space-y-2.5 rounded-xl border border-primary-500/35 bg-primary-500/5 p-3.5"
+          >
+            <div class="flex flex-wrap items-baseline justify-between gap-2">
+              <h4 class="text-xs font-semibold text-surface-950-50">
+                {segA.label} vs {segB.label}
+              </h4>
+              <span class="text-xs text-surface-700-300 tabular-nums">
+                Signed deltas ({segA.label} − {segB.label})
+              </span>
+            </div>
+
+            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div
+                data-segment-summary-stat="books"
+                class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs tabular-nums"
+              >
+                <p class="font-medium text-surface-700-300">Books</p>
+                <p class="mt-0.5 text-base font-semibold text-surface-950-50">
+                  {formatSignedInt(segmentComparison.bookCountDelta)}
+                </p>
+                <p class="text-surface-700-300">
+                  {segA.bookCount.toLocaleString("en-US")} vs {segB.bookCount.toLocaleString("en-US")}
+                </p>
+              </div>
+
+              <div
+                data-segment-summary-stat="pages"
+                class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs tabular-nums"
+              >
+                <p class="font-medium text-surface-700-300">Average pages</p>
+                <p class="mt-0.5 text-base font-semibold text-surface-950-50">
+                  {segmentComparison.averagePagesDelta !== null
+                    ? `${formatSignedInt(Math.round(segmentComparison.averagePagesDelta))} pages`
+                    : "—"}
+                </p>
+                <p class="text-surface-700-300">
+                  {segA.averagePages !== null
+                    ? `${Math.round(segA.averagePages).toLocaleString("en-US")}p`
+                    : "No pages"}
+                  vs
+                  {segB.averagePages !== null
+                    ? `${Math.round(segB.averagePages).toLocaleString("en-US")}p`
+                    : "No pages"}
+                </p>
+              </div>
+
+              <div
+                data-segment-summary-stat="rating"
+                class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs tabular-nums"
+              >
+                <p class="font-medium text-surface-700-300">Average rating</p>
+                <p class="mt-0.5 text-base font-semibold text-surface-950-50">
+                  {segmentComparison.meanRatingDelta !== null
+                    ? formatSignedRating(segmentComparison.meanRatingDelta)
+                    : "Unrated"}
+                </p>
+                <p class="text-surface-700-300">
+                  {segA.meanRating !== null
+                    ? `${segA.meanRating.toFixed(2)}★`
+                    : "Unrated"}
+                  vs
+                  {segB.meanRating !== null
+                    ? `${segB.meanRating.toFixed(2)}★`
+                    : "Unrated"}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {#if segA.bookCount === 0 || segB.bookCount === 0}
+            <p
+              data-segment-compare-empty
+              class="text-reflow rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3 text-xs text-surface-700-300"
+            >
+              {#if segA.bookCount === 0 && segB.bookCount === 0}
+                Both {segA.label} and {segB.label} currently have 0 loaded books.
+              {:else if segA.bookCount === 0}
+                {segA.label} currently has 0 loaded books; share deltas reflect {segB.label} alone.
+              {:else}
+                {segB.label} currently has 0 loaded books; share deltas reflect {segA.label} alone.
+              {/if}
+            </p>
+          {/if}
+
+          <div
+            data-segment-compare-shifts
+            class="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"
+          >
+            {#each segmentShiftCards as card (card.key)}
+              <div
+                data-segment-shift-card={card.key}
+                class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5 text-xs"
+              >
+                <div class="mb-2 flex items-baseline justify-between gap-2">
+                  <h4 class="font-semibold text-surface-950-50">{card.title}</h4>
+                  <span class="text-[11px] text-surface-600-400">
+                    Largest share gap
+                  </span>
+                </div>
+                {#if card.shifts.length > 0}
+                  <ul class="space-y-2 tabular-nums">
+                    {#each card.shifts as shift (shift.key)}
+                      <li
+                        data-segment-shift-row={shift.key}
+                        class="space-y-0.5 border-b border-surface-300-700/25 pb-1.5 last:border-b-0 last:pb-0"
+                      >
+                        <div class="flex items-baseline justify-between gap-2">
+                          <span class="min-w-0 truncate font-medium text-surface-900-100">
+                            {shift.label}
+                          </span>
+                          <span
+                            data-segment-shift-delta
+                            class={`shrink-0 ${shiftDeltaToneClass(shift.percentageDelta)}`}
+                          >
+                            {formatSignedPp(shift.percentageDelta)}
+                          </span>
+                        </div>
+                        <div class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-[11px] text-surface-700-300">
+                          <span>
+                            {shift.segmentACount.toLocaleString("en-US")} ({shift.segmentAPercentage.toFixed(1)}%)
+                            vs
+                            {shift.segmentBCount.toLocaleString("en-US")} ({shift.segmentBPercentage.toFixed(1)}%)
+                          </span>
+                          <span>
+                            {formatSignedInt(shift.countDelta)}
+                            {#if shift.ratingDelta !== null}
+                              · {formatSignedRating(shift.ratingDelta)}
+                            {/if}
+                          </span>
+                        </div>
+                      </li>
+                    {/each}
+                  </ul>
+                {:else}
+                  <p class="text-surface-700-300">{card.emptyText}</p>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        </div>
+      {:else}
+        <div
+          role="tabpanel"
+          id="wrap-up-panel-year"
+          aria-labelledby="wrap-up-tab-year"
+          class="space-y-4"
+        >
       {#if wrapUp}
         <div
           data-wrap-up-controls
@@ -1579,6 +2056,8 @@
         >
           No completed books with explicit read dates yet. Add a year, month, or date to finished books to generate your annual wrap-up.
         </p>
+      {/if}
+        </div>
       {/if}
     </div>
   {/if}
