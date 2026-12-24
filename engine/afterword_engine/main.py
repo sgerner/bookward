@@ -17371,8 +17371,13 @@ def recommendation_list(
     private: dict[str, str] | None = None,
 ):
     effective_include_imported = include_imported or status in {"saved", "imported", "all"}
-    if identity_context is None and status not in {"saved", "imported"}:
-        identity_context = _recommendation_identity_context(connection)
+    if identity_context is None:
+        if status in {"saved", "imported"}:
+            # One load of reading history serves both filtering and series labels.
+            read_index, _ = _load_recommendation_read_context(connection)
+            identity_context = (read_index, WorkIdentityIndex())
+        else:
+            identity_context = _recommendation_identity_context(connection)
     if recommended_limit is not None and status is None and offset == 0:
         if decision_index is None:
             decision_index = active_decision_identity_index(connection)
