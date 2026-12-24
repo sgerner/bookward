@@ -134,6 +134,12 @@
   import BookShelfAcquisitionControls from "#lib/components/reader/BookShelfAcquisitionControls.svelte";
   import BookMoodPaceControls from "#lib/components/reader/BookMoodPaceControls.svelte";
   import {
+    normalizeBookCopies,
+    type BookCopy,
+    type BookCopyInput,
+    type BookCopySyncSummary,
+  } from "#lib/book-copies.js";
+  import {
     formatAwardBadgeText,
     HONOR_LEVEL_OPTIONS,
     matchesBookAwardFilter,
@@ -1908,12 +1914,15 @@
   let dnfRevisitLaterOnly = $state(false);
   let bookLoanOverrides = $state<Record<number, BookLoan | null>>({});
   let bookAwardOverrides = $state<Record<number, BookAward[]>>({});
+  let bookCopyOverrides = $state<Record<number, BookCopy[]>>({});
   let pendingBookMetadataIds = $state<Set<number>>(new Set());
   let bookMetadataErrors = $state<Record<number, string>>({});
   let pendingBookLoanIds = $state<Set<number>>(new Set());
   let bookLoanErrors = $state<Record<number, string>>({});
   let pendingBookAwardIds = $state<Set<number>>(new Set());
   let bookAwardErrors = $state<Record<number, string>>({});
+  let pendingBookCopyIds = $state<Set<number>>(new Set());
+  let bookCopyErrors = $state<Record<number, string>>({});
   let bookMetadataEpoch = 0;
   let shortlistPositionDrafts = $state<Record<number, string>>({});
   let shortlistPositionErrors = $state<Record<number, string>>({});
@@ -3018,6 +3027,8 @@
       book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
     const awardOverride =
       book.id in bookAwardOverrides ? bookAwardOverrides[book.id] : undefined;
+    const copyOverride =
+      book.id in bookCopyOverrides ? bookCopyOverrides[book.id] : undefined;
     const contentWarningsOverride =
       book.id in bookContentWarningsOverrides
         ? bookContentWarningsOverrides[book.id]
@@ -3042,6 +3053,7 @@
       dnfOverride === undefined &&
       loanOverride === undefined &&
       awardOverride === undefined &&
+      copyOverride === undefined &&
       contentWarningsOverride === undefined
         ? book
         : {
@@ -3088,6 +3100,9 @@
               : {}),
             ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
             ...(awardOverride !== undefined ? { awards: awardOverride } : {}),
+            ...(copyOverride !== undefined
+              ? { copies: copyOverride, copy_count: copyOverride.length }
+              : {}),
             ...(contentWarningsOverride !== undefined
               ? { content_warnings: contentWarningsOverride }
               : {}),
@@ -3146,6 +3161,8 @@
       book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
     const awardOverride =
       book.id in bookAwardOverrides ? bookAwardOverrides[book.id] : undefined;
+    const copyOverride =
+      book.id in bookCopyOverrides ? bookCopyOverrides[book.id] : undefined;
     const contentWarningsOverride =
       book.id in bookContentWarningsOverrides
         ? bookContentWarningsOverrides[book.id]
@@ -3170,6 +3187,7 @@
       dnfOverride === undefined &&
       loanOverride === undefined &&
       awardOverride === undefined &&
+      copyOverride === undefined &&
       contentWarningsOverride === undefined
         ? book
         : {
@@ -3216,6 +3234,9 @@
               : {}),
             ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
             ...(awardOverride !== undefined ? { awards: awardOverride } : {}),
+            ...(copyOverride !== undefined
+              ? { copies: copyOverride, copy_count: copyOverride.length }
+              : {}),
             ...(contentWarningsOverride !== undefined
               ? { content_warnings: contentWarningsOverride }
               : {}),
@@ -3300,12 +3321,15 @@
     dnfRevisitLaterOnly = false;
     bookLoanOverrides = {};
     bookAwardOverrides = {};
+    bookCopyOverrides = {};
     pendingBookMetadataIds = new Set();
     bookMetadataErrors = {};
     pendingBookLoanIds = new Set();
     bookLoanErrors = {};
     pendingBookAwardIds = new Set();
     bookAwardErrors = {};
+    pendingBookCopyIds = new Set();
+    bookCopyErrors = {};
     shortlistSelectMode = false;
     selectedShortlistIds = new Set();
     shortlistBulkTagInput = "";
@@ -5637,6 +5661,162 @@
         pendingBookAwardIds = remaining;
       }
     }
+  }
+
+  function applyBookCopySyncPayload(
+    bookId: number,
+    payload: BookCopySyncSummary & { copies?: unknown },
+  ) {
+    if (Array.isArray(payload.copies)) {
+      bookCopyOverrides = {
+        ...bookCopyOverrides,
+        [bookId]: normalizeBookCopies(payload.copies),
+      };
+    }
+    if (typeof payload.owned === "boolean") {
+      bookOwnedOverrides = { ...bookOwnedOverrides, [bookId]: payload.owned };
+    }
+    if ("book_format" in payload) {
+      bookFormatOverrides = {
+        ...bookFormatOverrides,
+        [bookId]: normalizeBookFormat(payload.book_format),
+      };
+    }
+    const nextShelf: Partial<ShelfAcquisitionMetadata> = {
+      ...(bookShelfAcquisitionOverrides[bookId] ?? {}),
+    };
+    let touchedShelf = false;
+    if ("shelf_location" in payload) {
+      nextShelf.shelf_location = payload.shelf_location ?? null;
+      touchedShelf = true;
+    }
+    if ("acquisition_source" in payload) {
+      nextShelf.acquisition_source = payload.acquisition_source ?? null;
+      touchedShelf = true;
+    }
+    if ("acquired_at" in payload) {
+      nextShelf.acquired_at = payload.acquired_at ?? null;
+      touchedShelf = true;
+    }
+    if ("purchase_price" in payload) {
+      nextShelf.purchase_price = payload.purchase_price ?? null;
+      touchedShelf = true;
+    }
+    if ("copy_condition" in payload) {
+      nextShelf.copy_condition = payload.copy_condition ?? null;
+      touchedShelf = true;
+    }
+    if ("inventory_status" in payload) {
+      nextShelf.inventory_status = payload.inventory_status ?? null;
+      touchedShelf = true;
+    }
+    if ("last_verified_at" in payload) {
+      nextShelf.last_verified_at = payload.last_verified_at ?? null;
+      touchedShelf = true;
+    }
+    if (touchedShelf) {
+      bookShelfAcquisitionOverrides = {
+        ...bookShelfAcquisitionOverrides,
+        [bookId]: nextShelf,
+      };
+    }
+  }
+
+  async function mutateBookCopy(
+    book: PageBook,
+    url: string,
+    method: "POST" | "PUT" | "DELETE",
+    fallbackError: string,
+    body?: BookCopyInput,
+  ): Promise<boolean> {
+    if (pendingBookCopyIds.has(book.id)) return false;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookCopyIds);
+    nextPending.add(book.id);
+    pendingBookCopyIds = nextPending;
+    if (book.id in bookCopyErrors) {
+      const nextErrors = { ...bookCopyErrors };
+      delete nextErrors[book.id];
+      bookCopyErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(url, {
+        method,
+        headers: {
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          ...profileHeaders,
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      const payload = (await response.json().catch(() => ({}))) as BookCopySyncSummary & {
+        copies?: unknown;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(payloadErrorMessage(payload, fallbackError));
+      }
+      applyBookCopySyncPayload(book.id, payload);
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const message = clientFetchErrorMessage(error, fallbackError);
+      bookCopyErrors = { ...bookCopyErrors, [book.id]: message };
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookCopyIds);
+        remaining.delete(book.id);
+        pendingBookCopyIds = remaining;
+      }
+    }
+  }
+
+  function createBookCopy(book: PageBook, input: BookCopyInput): Promise<boolean> {
+    return mutateBookCopy(
+      book,
+      `/api/recommendations/${book.id}/copies`,
+      "POST",
+      "Book copy could not be saved.",
+      input,
+    );
+  }
+
+  function updateBookCopy(
+    book: PageBook,
+    copyId: number,
+    input: BookCopyInput,
+  ): Promise<boolean> {
+    return mutateBookCopy(
+      book,
+      `/api/recommendations/${book.id}/copies/${copyId}`,
+      "PUT",
+      "Book copy could not be updated.",
+      input,
+    );
+  }
+
+  function promoteBookCopy(book: PageBook, copyId: number): Promise<boolean> {
+    return mutateBookCopy(
+      book,
+      `/api/recommendations/${book.id}/copies/${copyId}/promote`,
+      "POST",
+      "Primary copy could not be updated.",
+    );
+  }
+
+  function deleteBookCopy(book: PageBook, copyId: number): Promise<boolean> {
+    return mutateBookCopy(
+      book,
+      `/api/recommendations/${book.id}/copies/${copyId}`,
+      "DELETE",
+      "Book copy could not be removed.",
+    );
   }
 
   function clearShortlistPositionDraft(bookId: number) {
@@ -17399,6 +17579,16 @@
                       pending={bookMetaPending}
                       onSave={(input: ShelfAcquisitionMetadata) =>
                         updateBookOwnedAndFormat(book, input)}
+                      copies={book.copies ?? []}
+                      copyCount={book.copy_count ?? (book.copies?.length ?? 0)}
+                      bookFormat={bookFormat || null}
+                      isbn={book.isbn13 ?? book.isbn10 ?? null}
+                      copiesPending={pendingBookCopyIds.has(book.id)}
+                      copiesError={bookCopyErrors[book.id] ?? ""}
+                      onCreateCopy={(input) => createBookCopy(book, input)}
+                      onUpdateCopy={(copyId, input) => updateBookCopy(book, copyId, input)}
+                      onPromoteCopy={(copyId) => promoteBookCopy(book, copyId)}
+                      onDeleteCopy={(copyId) => deleteBookCopy(book, copyId)}
                     />
                     <BookMoodPaceControls
                       itemId={book.id}

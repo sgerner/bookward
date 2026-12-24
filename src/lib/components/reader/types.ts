@@ -4,6 +4,7 @@ import type { BookFormat } from "#lib/book-format.js";
 import type { BookLoan } from "#lib/book-loans.js";
 import type { CopyCondition, InventoryStatus } from "#lib/shelf-acquisition.js";
 import type { BookAward } from "#lib/book-awards.js";
+import type { BookCopy } from "#lib/book-copies.js";
 import type { BookMood, BookPace } from "#lib/mood-pace.js";
 import type { ReviewDimensions } from "#lib/review-dimensions.js";
 import type { ExternalLinkTemplate } from "#lib/external-links.js";
@@ -489,6 +490,8 @@ export type ReadingHistoryItem = {
   pace?: BookPace | null;
   active_loan?: BookLoan | null;
   awards?: BookAward[];
+  copies?: BookCopy[];
+  copy_count?: number;
   content_warnings?: string | null;
   page_count: number | null;
   genres: string[];

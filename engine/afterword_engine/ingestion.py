@@ -49,9 +49,17 @@ from .book_awards import (
     create_book_award,
     parse_librarything_awards,
 )
+from .book_copies import (
+    book_copies_table_exists,
+    copy_dedupe_key,
+    create_book_copy,
+    list_book_copies,
+)
 from .book_format import (
     normalize_book_format,
     parse_csv_book_format,
+    parse_csv_book_formats,
+    parse_csv_owned_copy_count,
     parse_csv_owned_flag,
 )
 from .book_link_transfers import transfer_book_links_in_connection
@@ -3082,6 +3090,15 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
         seen_award_keys.add(key)
         merged_awards.append(dict(award_item))
     existing["awards"] = merged_awards
+    merged_copies: list[dict[str, Any]] = []
+    for copy_item in (
+        *(existing.get("copies") or ()),
+        *(incoming.get("copies") or ()),
+    ):
+        if isinstance(copy_item, Mapping):
+            merged_copies.append(dict(copy_item))
+    if merged_copies:
+        existing["copies"] = merged_copies
     existing["owned"] = int(bool(existing.get("owned")) or bool(incoming.get("owned")))
     incoming_pace = normalize_pace(incoming.get("pace"))
     existing_pace = normalize_pace(existing.get("pace"))
@@ -4208,8 +4225,10 @@ def _parse_csv_import(
                     raw_value=author if not title else title,
                 )
                 continue
-            owned = parse_csv_owned_flag(row_map)
-            book_format = parse_csv_book_format(row_map)
+            owned_copy_count = parse_csv_owned_copy_count(row_map)
+            owned = 1 if owned_copy_count > 0 else parse_csv_owned_flag(row_map)
+            book_formats = parse_csv_book_formats(row_map)
+            book_format = book_formats[0] if book_formats else parse_csv_book_format(row_map)
             moods = parse_csv_moods(row_map)
             pace = parse_csv_pace(row_map)
             shelf_location = parse_csv_shelf_location(row_map)
@@ -4220,6 +4239,56 @@ def _parse_csv_import(
             copy_condition = parse_csv_copy_condition(row_map)
             inventory_status = parse_csv_inventory_status(row_map)
             last_verified_at = parse_csv_last_verified_at(row_map)
+            csv_copies: list[dict[str, Any]] = []
+            if len(book_formats) > 1 or owned_copy_count > 1:
+                owned = 1
+                primary_copy = {
+                    "is_primary": True,
+                    "book_format": book_format,
+                    "isbn": isbn,
+                    "shelf_location": shelf_location,
+                    "acquisition_source": acquisition_source,
+                    "acquired_at": acquired_at,
+                    "purchase_price": purchase_price,
+                    "copy_condition": copy_condition,
+                    "inventory_status": inventory_status,
+                    "last_verified_at": last_verified_at,
+                    "note": "",
+                }
+                csv_copies.append(primary_copy)
+                for extra_format in book_formats[1:]:
+                    csv_copies.append(
+                        {
+                            "is_primary": False,
+                            "book_format": extra_format,
+                            "isbn": None,
+                            "shelf_location": shelf_location,
+                            "acquisition_source": acquisition_source,
+                            "acquired_at": acquired_at,
+                            "purchase_price": None,
+                            "copy_condition": copy_condition,
+                            "inventory_status": inventory_status,
+                            "last_verified_at": last_verified_at,
+                            "note": "",
+                        }
+                    )
+                extra_count = owned_copy_count - len(csv_copies)
+                for _ in range(max(0, extra_count)):
+                    csv_copies.append(
+                        {
+                            "is_primary": False,
+                            "book_format": book_format,
+                            "isbn": None,
+                            "shelf_location": shelf_location,
+                            "acquisition_source": acquisition_source,
+                            "acquired_at": acquired_at,
+                            "purchase_price": None,
+                            "copy_condition": copy_condition,
+                            "inventory_status": inventory_status,
+                            "last_verified_at": last_verified_at,
+                            "note": "",
+                        }
+                    )
             raw_awards = _first_present(
                 row_map,
                 "awards",
@@ -4388,6 +4457,7 @@ def _parse_csv_import(
                 "inventory_status": inventory_status,
                 "last_verified_at": last_verified_at,
                 "awards": awards,
+                "copies": csv_copies,
                 "completions": _build_row_completions(
                     row_read_dates,
                     read_at=read_at,
@@ -5805,7 +5875,8 @@ class ExistingReadReconciler:
             raw_awards: Sequence[Mapping[str, Any]] | None = None
             raw_original_language: object = None
             raw_country: object = None
-            if len(raw_row) in {22, 23, 24, 30}:
+            raw_copies: Sequence[Mapping[str, Any]] | None = None
+            if len(raw_row) in {22, 23, 24, 30, 31}:
                 (
                     title,
                     author,
@@ -5836,6 +5907,18 @@ class ExistingReadReconciler:
                     raw_moods, raw_pace = optional_metadata
                 elif len(raw_row) == 24:
                     raw_recommended_by, raw_moods, raw_pace = optional_metadata
+                elif len(raw_row) == 30:
+                    (
+                        raw_recommended_by,
+                        raw_moods,
+                        raw_pace,
+                        raw_copy_condition,
+                        raw_inventory_status,
+                        raw_last_verified_at,
+                        raw_awards,
+                        raw_original_language,
+                        raw_country,
+                    ) = optional_metadata
                 else:
                     (
                         raw_recommended_by,
@@ -5847,6 +5930,7 @@ class ExistingReadReconciler:
                         raw_awards,
                         raw_original_language,
                         raw_country,
+                        raw_copies,
                     ) = optional_metadata
                 allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
             elif len(raw_row) == 21:
@@ -6176,6 +6260,29 @@ class ExistingReadReconciler:
                             honor_level=str(award_item.get("honor_level") or "honor"),
                             category=str(award_item.get("category") or ""),
                         )
+                if raw_copies and book_copies_table_exists(self.con):
+                    for idx, copy_item in enumerate(raw_copies):
+                        if not isinstance(copy_item, Mapping):
+                            continue
+                        try:
+                            create_book_copy(
+                                self.con,
+                                read_id=inserted_read_id,
+                                book_format=copy_item.get("book_format"),
+                                isbn=copy_item.get("isbn"),
+                                shelf_location=copy_item.get("shelf_location"),
+                                acquisition_source=copy_item.get("acquisition_source"),
+                                acquired_at=copy_item.get("acquired_at"),
+                                purchase_price=copy_item.get("purchase_price"),
+                                copy_condition=copy_item.get("copy_condition"),
+                                inventory_status=copy_item.get("inventory_status"),
+                                last_verified_at=copy_item.get("last_verified_at"),
+                                note=copy_item.get("note") or "",
+                                is_primary=(idx == 0),
+                                materialize_existing_primary=False,
+                            )
+                        except ValueError:
+                            continue
                 inserted = {
                     "id": inserted_read_id,
                     "title": title,
@@ -6537,6 +6644,58 @@ class ExistingReadReconciler:
                         honor_level=str(award_item.get("honor_level") or "honor"),
                         category=str(award_item.get("category") or ""),
                     )
+            if raw_copies and book_copies_table_exists(self.con):
+                existing_copies = list_book_copies(self.con, read_id=read_id)
+                if not existing_copies:
+                    for idx, copy_item in enumerate(raw_copies):
+                        if not isinstance(copy_item, Mapping):
+                            continue
+                        try:
+                            create_book_copy(
+                                self.con,
+                                read_id=read_id,
+                                book_format=copy_item.get("book_format"),
+                                isbn=copy_item.get("isbn"),
+                                shelf_location=copy_item.get("shelf_location"),
+                                acquisition_source=copy_item.get("acquisition_source"),
+                                acquired_at=copy_item.get("acquired_at"),
+                                purchase_price=copy_item.get("purchase_price"),
+                                copy_condition=copy_item.get("copy_condition"),
+                                inventory_status=copy_item.get("inventory_status"),
+                                last_verified_at=copy_item.get("last_verified_at"),
+                                note=copy_item.get("note") or "",
+                                is_primary=(idx == 0),
+                                materialize_existing_primary=False,
+                            )
+                        except ValueError:
+                            continue
+                else:
+                    existing_keys = {copy_dedupe_key(c) for c in existing_copies}
+                    for copy_item in raw_copies:
+                        if not isinstance(copy_item, Mapping):
+                            continue
+                        key = copy_dedupe_key(copy_item)
+                        if key in existing_keys:
+                            continue
+                        try:
+                            create_book_copy(
+                                self.con,
+                                read_id=read_id,
+                                book_format=copy_item.get("book_format"),
+                                isbn=copy_item.get("isbn"),
+                                shelf_location=copy_item.get("shelf_location"),
+                                acquisition_source=copy_item.get("acquisition_source"),
+                                acquired_at=copy_item.get("acquired_at"),
+                                purchase_price=copy_item.get("purchase_price"),
+                                copy_condition=copy_item.get("copy_condition"),
+                                inventory_status=copy_item.get("inventory_status"),
+                                last_verified_at=copy_item.get("last_verified_at"),
+                                note=copy_item.get("note") or "",
+                                is_primary=False,
+                            )
+                            existing_keys.add(key)
+                        except ValueError:
+                            continue
         return shelf_delete_keys
 
     def touched_rows(self) -> list[dict]:
@@ -8950,7 +9109,7 @@ def _upsert_imported_reads(
 
     normalized_rows: list[tuple] = []
     for raw_item in read_rows:
-        if len(raw_item) in {22, 23, 24, 30}:
+        if len(raw_item) in {22, 23, 24, 30, 31}:
             (
                 title,
                 author,
@@ -8984,12 +9143,25 @@ def _upsert_imported_reads(
             awards = ()
             original_language = None
             country = None
+            copies = ()
             if len(raw_item) == 22:
                 recommended_by = optional_metadata[0]
             elif len(raw_item) == 23:
                 moods, pace = optional_metadata
             elif len(raw_item) == 24:
                 recommended_by, moods, pace = optional_metadata
+            elif len(raw_item) == 30:
+                (
+                    recommended_by,
+                    moods,
+                    pace,
+                    copy_condition,
+                    inventory_status,
+                    last_verified_at,
+                    awards,
+                    original_language,
+                    country,
+                ) = optional_metadata
             else:
                 (
                     recommended_by,
@@ -9001,6 +9173,7 @@ def _upsert_imported_reads(
                     awards,
                     original_language,
                     country,
+                    copies,
                 ) = optional_metadata
             normalized_rows.append(
                 (
@@ -9034,6 +9207,7 @@ def _upsert_imported_reads(
                     tuple(awards or ()),
                     normalize_original_language(original_language),
                     normalize_country(country),
+                    tuple(copies or ()),
                 )
             )
         elif len(raw_item) == 21:
@@ -9626,6 +9800,7 @@ def _persist_imported_history(
                         tuple(entry.get("awards") or ()),
                         normalize_original_language(entry.get("original_language")),
                         normalize_country(entry.get("country")),
+                        tuple(entry.get("copies") or ()),
                     )
                     for entry in parsed_read_entries
                 ],

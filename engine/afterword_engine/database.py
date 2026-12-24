@@ -187,6 +187,7 @@ BOOK_HOLDS_MIGRATION_VERSION = 75
 SHELF_INVENTORY_MIGRATION_VERSION = 76
 BOOK_AWARDS_MIGRATION_VERSION = 77
 LANGUAGE_COUNTRY_MIGRATION_VERSION = 78
+BOOK_COPIES_MIGRATION_VERSION = 79
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -2982,6 +2983,46 @@ MIGRATIONS = [
         ALTER TABLE reads ADD COLUMN country TEXT;
         ALTER TABLE candidates ADD COLUMN original_language TEXT;
         ALTER TABLE candidates ADD COLUMN country TEXT;
+        """,
+    ),
+    (
+        BOOK_COPIES_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS book_copies (
+            id INTEGER PRIMARY KEY,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            is_primary INTEGER NOT NULL DEFAULT 0 CHECK(is_primary IN (0, 1)),
+            book_format TEXT CHECK(book_format IS NULL OR book_format IN ('print', 'ebook', 'audiobook')),
+            isbn TEXT,
+            shelf_location TEXT,
+            acquisition_source TEXT,
+            acquired_at TEXT,
+            purchase_price TEXT,
+            copy_condition TEXT CHECK(copy_condition IS NULL OR copy_condition IN ('fine', 'good', 'fair', 'worn', 'damaged')),
+            inventory_status TEXT CHECK(inventory_status IS NULL OR inventory_status IN ('present', 'missing')),
+            last_verified_at TEXT,
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_book_copies_candidate_id
+            ON book_copies(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_book_copies_read_id
+            ON book_copies(read_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_copies_primary_candidate
+            ON book_copies(candidate_id)
+            WHERE is_primary = 1 AND candidate_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_copies_primary_read
+            ON book_copies(read_id)
+            WHERE is_primary = 1 AND read_id IS NOT NULL;
+        -- Deleting the parent sets its foreign key to NULL; drop unowned rows.
+        CREATE TRIGGER IF NOT EXISTS trg_book_copies_drop_orphans
+        AFTER UPDATE OF candidate_id, read_id ON book_copies
+        WHEN NEW.candidate_id IS NULL AND NEW.read_id IS NULL
+        BEGIN
+            DELETE FROM book_copies WHERE id = NEW.id;
+        END;
         """,
     ),
 ]
@@ -8946,6 +8987,7 @@ _LEGACY_PERSONAL_TABLES = (
     "book_quotes",
     "book_relationships",
     "book_awards",
+    "book_copies",
     "predicted_ratings",
     "read_completions",
     "reads",

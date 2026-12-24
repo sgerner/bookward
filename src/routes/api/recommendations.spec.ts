@@ -38,7 +38,9 @@ const PAGE_BOOK_KEYS = [
   "awards",
   "book_format",
   "content_warnings",
+  "copies",
   "copy_condition",
+  "copy_count",
   "country",
   "cover_url",
   "explanation",
@@ -193,6 +195,8 @@ describe("recommendations endpoint", () => {
           pace: null,
           active_loan: null,
           awards: [],
+          copies: [],
+          copy_count: 0,
         },
       ],
       has_more: false,
@@ -286,6 +290,8 @@ describe("recommendations endpoint", () => {
           pace: null,
       active_loan: null,
       awards: [],
+      copies: [],
+      copy_count: 0,
     });
   });
 

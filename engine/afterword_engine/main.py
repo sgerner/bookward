@@ -119,6 +119,19 @@ from .book_awards import (
     normalize_honor_level,
     update_book_award,
 )
+from .book_copies import (
+    create_book_copy,
+    delete_book_copy,
+    fetch_copies_by_candidate_ids,
+    fetch_copies_by_read_ids,
+    list_book_copies,
+    promote_book_copy,
+    sync_primary_copy_from_parent,
+    update_book_copy,
+    validate_copy_book_format_payload,
+    validate_copy_isbn_payload,
+    validate_copy_note_payload,
+)
 from .book_loans import (
     checkout_active_hold,
     fetch_active_loans_by_candidate_ids,
@@ -5019,6 +5032,100 @@ class BookAwardIn(BaseModel):
     def validate_category(cls, value: Any) -> str:
         try:
             return normalize_award_category(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+class BookCopyIn(BaseModel):
+    is_primary: bool | None = None
+    book_format: str | None = None
+    isbn: str | None = None
+    shelf_location: str | None = None
+    acquisition_source: str | None = None
+    acquired_at: str | None = None
+    purchase_price: str | None = None
+    copy_condition: str | None = None
+    inventory_status: str | None = None
+    last_verified_at: str | None = None
+    note: str | None = ""
+
+    @field_validator("book_format", mode="before")
+    @classmethod
+    def validate_book_format(cls, value: Any) -> str | None:
+        try:
+            return validate_copy_book_format_payload(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("isbn", mode="before")
+    @classmethod
+    def validate_isbn(cls, value: Any) -> str | None:
+        try:
+            return validate_copy_isbn_payload(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("shelf_location", mode="before")
+    @classmethod
+    def validate_shelf_location(cls, value: Any) -> str | None:
+        try:
+            return validate_shelf_location_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("acquisition_source", mode="before")
+    @classmethod
+    def validate_acquisition_source(cls, value: Any) -> str | None:
+        try:
+            return validate_acquisition_source_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("acquired_at", mode="before")
+    @classmethod
+    def validate_acquired_at(cls, value: Any) -> str | None:
+        try:
+            return validate_acquired_at_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("purchase_price", mode="before")
+    @classmethod
+    def validate_purchase_price(cls, value: Any) -> str | None:
+        try:
+            return validate_purchase_price_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("copy_condition", mode="before")
+    @classmethod
+    def validate_copy_condition(cls, value: Any) -> str | None:
+        try:
+            return validate_copy_condition_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("inventory_status", mode="before")
+    @classmethod
+    def validate_inventory_status(cls, value: Any) -> str | None:
+        try:
+            return validate_inventory_status_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("last_verified_at", mode="before")
+    @classmethod
+    def validate_last_verified_at(cls, value: Any) -> str | None:
+        try:
+            return validate_last_verified_at_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def validate_note(cls, value: Any) -> str:
+        try:
+            return validate_copy_note_payload(value)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -10325,6 +10432,10 @@ def reading_history():
             connection,
             [int(raw["id"]) for raw in raw_reads],
         )
+        copies_by_read_id = fetch_copies_by_read_ids(
+            connection,
+            [int(raw["id"]) for raw in raw_reads],
+        )
         preceding_impression_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
         items = []
         for raw in raw_reads:
@@ -10435,6 +10546,8 @@ def reading_history():
                     ),
                     "active_loan": active_loans_by_read_id.get(read_id),
                     "awards": awards_by_read_id.get(read_id, []),
+                    "copies": copies_by_read_id.get(read_id, []),
+                    "copy_count": len(copies_by_read_id.get(read_id, [])),
                     "content_warnings": _normalize_content_warnings_note(
                         raw.get("content_warnings")
                     ),
@@ -11108,6 +11221,190 @@ def delete_reading_history_award(read_id: int, award_id: int):
     }
 
 
+def _read_copy_sync_summary(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "owned": bool(row.get("owned")),
+        "book_format": normalize_book_format(row.get("book_format")),
+        "isbn": str(row.get("isbn") or "").strip() or None,
+        "shelf_location": normalize_shelf_location(row.get("shelf_location")),
+        "acquisition_source": normalize_acquisition_source(row.get("acquisition_source")),
+        "acquired_at": normalize_acquired_at(row.get("acquired_at")),
+        "purchase_price": normalize_purchase_price(row.get("purchase_price")),
+        "copy_condition": normalize_copy_condition(row.get("copy_condition")),
+        "inventory_status": normalize_inventory_status(row.get("inventory_status")),
+        "last_verified_at": normalize_last_verified_at(row.get("last_verified_at")),
+    }
+
+
+@app.get("/api/reading-history/{read_id}/copies")
+def list_reading_history_copies(read_id: int):
+    """List book copies attached to a read entry."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with connect() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        copies = list_book_copies(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "copies": copies,
+        "copy_count": len(copies),
+    }
+
+
+@app.post("/api/reading-history/{read_id}/copies")
+def create_reading_history_copy(read_id: int, payload: BookCopyIn):
+    """Add a book copy to a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        try:
+            copy = create_book_copy(
+                con,
+                read_id=read_id,
+                book_format=payload.book_format,
+                isbn=payload.isbn,
+                shelf_location=payload.shelf_location,
+                acquisition_source=payload.acquisition_source,
+                acquired_at=payload.acquired_at,
+                purchase_price=payload.purchase_price,
+                copy_condition=payload.copy_condition,
+                inventory_status=payload.inventory_status,
+                last_verified_at=payload.last_verified_at,
+                note=payload.note or "",
+                is_primary=payload.is_primary,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        copies = list_book_copies(con, read_id=read_id)
+        refreshed = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+        )
+    return {
+        "id": read_id,
+        "copy": copy,
+        "copies": copies,
+        "copy_count": len(copies),
+        **_read_copy_sync_summary(refreshed),
+        "job_id": None,
+    }
+
+
+@app.put("/api/reading-history/{read_id}/copies/{copy_id}")
+def update_reading_history_copy(read_id: int, copy_id: int, payload: BookCopyIn):
+    """Update an existing book copy on a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    if copy_id <= 0:
+        raise HTTPException(404, "Copy not found")
+    fields = {
+        field: getattr(payload, field)
+        for field in payload.model_fields_set
+    }
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        try:
+            updated = update_book_copy(
+                con,
+                copy_id,
+                read_id=read_id,
+                fields=fields,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if updated is None:
+            raise HTTPException(404, "Copy not found")
+        copies = list_book_copies(con, read_id=read_id)
+        refreshed = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+        )
+    return {
+        "id": read_id,
+        "copy": updated,
+        "copies": copies,
+        "copy_count": len(copies),
+        **_read_copy_sync_summary(refreshed),
+        "job_id": None,
+    }
+
+
+@app.post("/api/reading-history/{read_id}/copies/{copy_id}/promote")
+def promote_reading_history_copy(read_id: int, copy_id: int):
+    """Promote an existing book copy on a read entry to primary without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    if copy_id <= 0:
+        raise HTTPException(404, "Copy not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        promoted = promote_book_copy(con, copy_id, read_id=read_id)
+        if promoted is None:
+            raise HTTPException(404, "Copy not found")
+        copies = list_book_copies(con, read_id=read_id)
+        refreshed = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+        )
+    return {
+        "id": read_id,
+        "copy": promoted,
+        "copies": copies,
+        "copy_count": len(copies),
+        **_read_copy_sync_summary(refreshed),
+        "job_id": None,
+    }
+
+
+@app.delete("/api/reading-history/{read_id}/copies/{copy_id}")
+def delete_reading_history_copy(read_id: int, copy_id: int):
+    """Delete a book copy from a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    if copy_id <= 0:
+        raise HTTPException(404, "Copy not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        deleted = delete_book_copy(con, copy_id, read_id=read_id)
+        if not deleted:
+            raise HTTPException(404, "Copy not found")
+        copies = list_book_copies(con, read_id=read_id)
+        refreshed = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+        )
+    return {
+        "id": read_id,
+        "deleted_id": copy_id,
+        "copies": copies,
+        "copy_count": len(copies),
+        **_read_copy_sync_summary(refreshed),
+        "job_id": None,
+    }
+
+
 @app.put("/api/reading-history/{read_id}")
 def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn):
     """Set, change, or clear rating, completion date, personal review, and/or personal tags on an existing read entry."""
@@ -11305,6 +11602,18 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 read_id,
             ),
         )
+        if (
+            owned_updated
+            or book_format_updated
+            or shelf_location_updated
+            or acquisition_source_updated
+            or acquired_at_updated
+            or purchase_price_updated
+            or copy_condition_updated
+            or inventory_status_updated
+            or last_verified_at_updated
+        ):
+            sync_primary_copy_from_parent(con, read_id=read_id)
         if rating_updated or read_at_updated or review_updated:
             sync_latest_completion_from_read(
                 con,
@@ -16139,6 +16448,9 @@ def _eligible_recommendation_rows(
                 awards_by_cid = fetch_awards_by_candidate_ids(
                     connection, visible_ids
                 )
+                copies_by_cid = fetch_copies_by_candidate_ids(
+                    connection, visible_ids
+                )
             else:
                 with connect() as pub_con:
                     attach_publication_years(pub_con, [], visible)
@@ -16148,12 +16460,18 @@ def _eligible_recommendation_rows(
                     awards_by_cid = fetch_awards_by_candidate_ids(
                         pub_con, visible_ids
                     )
+                    copies_by_cid = fetch_copies_by_candidate_ids(
+                        pub_con, visible_ids
+                    )
             for item in visible:
                 cid = int(item["id"]) if item.get("id") is not None else None
                 item["active_loan"] = (
                     active_loans_by_cid.get(cid) if cid is not None else None
                 )
                 item["awards"] = awards_by_cid.get(cid, []) if cid is not None else []
+                item_copies = copies_by_cid.get(cid, []) if cid is not None else []
+                item["copies"] = item_copies
+                item["copy_count"] = len(item_copies)
     return visible
 
 
@@ -18169,6 +18487,18 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
                 candidate_id,
             ),
         )
+        if (
+            owned_updated
+            or book_format_updated
+            or shelf_location_updated
+            or acquisition_source_updated
+            or acquired_at_updated
+            or purchase_price_updated
+            or copy_condition_updated
+            or inventory_status_updated
+            or last_verified_at_updated
+        ):
+            sync_primary_copy_from_parent(con, candidate_id=candidate_id)
         status = str(existing["status"] or "")
     return {
         "id": candidate_id,
@@ -18398,6 +18728,192 @@ def delete_candidate_award(candidate_id: int, award_id: int):
         "deleted_id": award_id,
         "awards": awards,
         "status": status,
+        "job_id": None,
+    }
+
+
+def _candidate_copy_sync_summary(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "owned": bool(row.get("owned")),
+        "book_format": normalize_book_format(row.get("book_format")),
+        "shelf_location": normalize_shelf_location(row.get("shelf_location")),
+        "acquisition_source": normalize_acquisition_source(row.get("acquisition_source")),
+        "acquired_at": normalize_acquired_at(row.get("acquired_at")),
+        "purchase_price": normalize_purchase_price(row.get("purchase_price")),
+        "copy_condition": normalize_copy_condition(row.get("copy_condition")),
+        "inventory_status": normalize_inventory_status(row.get("inventory_status")),
+        "last_verified_at": normalize_last_verified_at(row.get("last_verified_at")),
+        "status": str(row.get("status") or ""),
+    }
+
+
+@app.get("/api/recommendations/{candidate_id}/copies")
+def list_candidate_copies(candidate_id: int):
+    """List book copies attached to a candidate."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with connect() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        copies = list_book_copies(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "copies": copies,
+        "copy_count": len(copies),
+        "status": status,
+    }
+
+
+@app.post("/api/recommendations/{candidate_id}/copies")
+def create_candidate_copy(candidate_id: int, payload: BookCopyIn):
+    """Add a book copy to a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        try:
+            copy = create_book_copy(
+                con,
+                candidate_id=candidate_id,
+                book_format=payload.book_format,
+                isbn=payload.isbn,
+                shelf_location=payload.shelf_location,
+                acquisition_source=payload.acquisition_source,
+                acquired_at=payload.acquired_at,
+                purchase_price=payload.purchase_price,
+                copy_condition=payload.copy_condition,
+                inventory_status=payload.inventory_status,
+                last_verified_at=payload.last_verified_at,
+                note=payload.note or "",
+                is_primary=payload.is_primary,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        copies = list_book_copies(con, candidate_id=candidate_id)
+        refreshed = dict(
+            con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
+        )
+    return {
+        "id": candidate_id,
+        "copy": copy,
+        "copies": copies,
+        "copy_count": len(copies),
+        **_candidate_copy_sync_summary(refreshed),
+        "job_id": None,
+    }
+
+
+@app.put("/api/recommendations/{candidate_id}/copies/{copy_id}")
+def update_candidate_copy(candidate_id: int, copy_id: int, payload: BookCopyIn):
+    """Update an existing book copy on a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    if copy_id <= 0:
+        raise HTTPException(404, "Copy not found")
+    fields = {
+        field: getattr(payload, field)
+        for field in payload.model_fields_set
+    }
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        try:
+            updated = update_book_copy(
+                con,
+                copy_id,
+                candidate_id=candidate_id,
+                fields=fields,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if updated is None:
+            raise HTTPException(404, "Copy not found")
+        copies = list_book_copies(con, candidate_id=candidate_id)
+        refreshed = dict(
+            con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
+        )
+    return {
+        "id": candidate_id,
+        "copy": updated,
+        "copies": copies,
+        "copy_count": len(copies),
+        **_candidate_copy_sync_summary(refreshed),
+        "job_id": None,
+    }
+
+
+@app.post("/api/recommendations/{candidate_id}/copies/{copy_id}/promote")
+def promote_candidate_copy(candidate_id: int, copy_id: int):
+    """Promote an existing book copy on a candidate to primary without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    if copy_id <= 0:
+        raise HTTPException(404, "Copy not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        promoted = promote_book_copy(con, copy_id, candidate_id=candidate_id)
+        if promoted is None:
+            raise HTTPException(404, "Copy not found")
+        copies = list_book_copies(con, candidate_id=candidate_id)
+        refreshed = dict(
+            con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
+        )
+    return {
+        "id": candidate_id,
+        "copy": promoted,
+        "copies": copies,
+        "copy_count": len(copies),
+        **_candidate_copy_sync_summary(refreshed),
+        "job_id": None,
+    }
+
+
+@app.delete("/api/recommendations/{candidate_id}/copies/{copy_id}")
+def delete_candidate_copy(candidate_id: int, copy_id: int):
+    """Delete a book copy from a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    if copy_id <= 0:
+        raise HTTPException(404, "Copy not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        deleted = delete_book_copy(con, copy_id, candidate_id=candidate_id)
+        if not deleted:
+            raise HTTPException(404, "Copy not found")
+        copies = list_book_copies(con, candidate_id=candidate_id)
+        refreshed = dict(
+            con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
+        )
+    return {
+        "id": candidate_id,
+        "deleted_id": copy_id,
+        "copies": copies,
+        "copy_count": len(copies),
+        **_candidate_copy_sync_summary(refreshed),
         "job_id": None,
     }
 

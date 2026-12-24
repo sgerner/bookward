@@ -10,6 +10,16 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .book_awards import award_dedupe_key, fetch_awards_by_read_ids
+from .book_copies import (
+    book_copies_table_exists,
+    copy_dedupe_key,
+    ensure_primary_copy_materialized,
+    fetch_copies_by_read_ids,
+    has_any_copy_metadata,
+    normalize_copy_isbn,
+    sync_parent_from_primary_copy,
+    sync_primary_copy_from_parent,
+)
 from .book_format import normalize_book_format
 from .book_relationships import reparent_book_relationships_in_connection
 from .custom_lists import (
@@ -828,42 +838,58 @@ def merge_reading_history_entries(
     absorbed_rows = [rows_by_id[rid] for rid in clean_absorbed]
     all_rows = [keeper_row, *absorbed_rows]
     metadata: dict[str, str | None] = {}
+    if "recommended_by" in keeper_row:
+        rec_values = {
+            row["recommended_by"]
+            for row in all_rows
+            if row["recommended_by"] not in (None, "")
+        }
+        if len(rec_values) > 1:
+            raise DuplicateMergeError(
+                "These books have different recommended by values. "
+                "Edit them to agree before merging.",
+                status_code=409,
+            )
+        if rec_values:
+            metadata["recommended_by"] = rec_values.pop()
+    keeper_has_copy_meta = has_any_copy_metadata(keeper_row)
     for field in (
         "shelf_location",
         "acquisition_source",
         "acquired_at",
         "purchase_price",
-        "recommended_by",
         "copy_condition",
     ):
         if field not in keeper_row:
             continue
-        values = {row[field] for row in all_rows if row[field] not in (None, "")}
-        if len(values) > 1:
-            raise DuplicateMergeError(
-                f"These books have different {field.replace('_', ' ')} values. "
-                "Edit them to agree before merging.",
-                status_code=409,
+        keeper_val = keeper_row.get(field)
+        if keeper_val not in (None, ""):
+            metadata[field] = keeper_val
+        elif not keeper_has_copy_meta:
+            fallback = next(
+                (row[field] for row in absorbed_rows if row.get(field) not in (None, "")),
+                None,
             )
-        if values:
-            metadata[field] = values.pop()
-    # Verification is one observation: keep the newest (status, date) pair.
+            if fallback is not None:
+                metadata[field] = fallback
     if "inventory_status" in keeper_row:
-        checks = [row for row in all_rows if row["inventory_status"]] or all_rows
-        newest = max(row["last_verified_at"] or "" for row in checks)
-        statuses = {
-            row["inventory_status"]
-            for row in checks
-            if (row["last_verified_at"] or "") == newest and row["inventory_status"]
-        }
-        if len(statuses) > 1:
-            raise DuplicateMergeError(
-                "These books have different inventory status values. "
-                "Edit them to agree before merging.",
-                status_code=409,
+        if keeper_row.get("inventory_status"):
+            metadata["inventory_status"] = keeper_row["inventory_status"]
+            metadata["last_verified_at"] = keeper_row.get("last_verified_at") or None
+        elif not keeper_has_copy_meta:
+            fallback_check = next(
+                (row for row in absorbed_rows if row.get("inventory_status")),
+                None,
             )
-        metadata["inventory_status"] = statuses.pop() if statuses else None
-        metadata["last_verified_at"] = newest or None
+            if fallback_check is not None:
+                metadata["inventory_status"] = fallback_check["inventory_status"]
+                metadata["last_verified_at"] = fallback_check.get("last_verified_at") or None
+            else:
+                metadata["inventory_status"] = None
+                metadata["last_verified_at"] = keeper_row.get("last_verified_at") or None
+        else:
+            metadata["inventory_status"] = None
+            metadata["last_verified_at"] = keeper_row.get("last_verified_at") or None
     for field in ("narrator", "translator"):
         metadata[field] = (
             normalize_contributor_credit(overrides[field])
@@ -1269,6 +1295,105 @@ def merge_reading_history_entries(
                     (keeper_id, award["id"]),
                 )
 
+    # 2c-ter. Re-parent existing book_copies and convert distinct absorbed scalar copy metadata into child copies.
+    if book_copies_table_exists(con):
+        copies_by_read = fetch_copies_by_read_ids(con, [keeper_id, *clean_absorbed])
+        keeper_existing_copies = copies_by_read.get(keeper_id, [])
+        keeper_primary_snapshot = (
+            keeper_existing_copies[0]
+            if keeper_existing_copies
+            else {
+                "book_format": keeper_row.get("book_format"),
+                "isbn": keeper_row.get("isbn"),
+                "shelf_location": keeper_row.get("shelf_location"),
+                "acquisition_source": keeper_row.get("acquisition_source"),
+                "acquired_at": keeper_row.get("acquired_at"),
+                "purchase_price": keeper_row.get("purchase_price"),
+                "copy_condition": keeper_row.get("copy_condition"),
+                "inventory_status": keeper_row.get("inventory_status"),
+                "last_verified_at": keeper_row.get("last_verified_at"),
+                "note": "",
+            }
+        )
+        seen_copy_keys = {copy_dedupe_key(c) for c in keeper_existing_copies}
+        if not seen_copy_keys and has_any_copy_metadata(keeper_primary_snapshot):
+            seen_copy_keys.add(copy_dedupe_key(keeper_primary_snapshot))
+
+        copies_moved = 0
+        copies_created = 0
+        for absorbed_id in clean_absorbed:
+            absorbed_row = rows_by_id[absorbed_id]
+            absorbed_copies = copies_by_read.get(absorbed_id, [])
+            if absorbed_copies:
+                for copy in absorbed_copies:
+                    copy_key = copy_dedupe_key(copy)
+                    if copy_key in seen_copy_keys:
+                        con.execute("DELETE FROM book_copies WHERE id=?", (copy["id"],))
+                        continue
+                    if not keeper_existing_copies and has_any_copy_metadata(keeper_primary_snapshot):
+                        materialized = ensure_primary_copy_materialized(
+                            con, read_id=keeper_id, force=True
+                        )
+                        if materialized is not None:
+                            keeper_existing_copies.append(materialized)
+                    seen_copy_keys.add(copy_key)
+                    con.execute(
+                        "UPDATE book_copies SET read_id=?, is_primary=0, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (keeper_id, copy["id"]),
+                    )
+                    copies_moved += 1
+            elif has_any_copy_metadata(absorbed_row):
+                snapshot = {
+                    "book_format": absorbed_row.get("book_format"),
+                    "isbn": absorbed_row.get("isbn"),
+                    "shelf_location": absorbed_row.get("shelf_location"),
+                    "acquisition_source": absorbed_row.get("acquisition_source"),
+                    "acquired_at": absorbed_row.get("acquired_at"),
+                    "purchase_price": absorbed_row.get("purchase_price"),
+                    "copy_condition": absorbed_row.get("copy_condition"),
+                    "inventory_status": absorbed_row.get("inventory_status"),
+                    "last_verified_at": absorbed_row.get("last_verified_at"),
+                    "note": "",
+                }
+                copy_key = copy_dedupe_key(snapshot)
+                if copy_key not in seen_copy_keys:
+                    if not keeper_existing_copies and has_any_copy_metadata(keeper_primary_snapshot):
+                        materialized = ensure_primary_copy_materialized(
+                            con, read_id=keeper_id, force=True
+                        )
+                        if materialized is not None:
+                            keeper_existing_copies.append(materialized)
+                    is_first_copy = not keeper_existing_copies and copies_moved == 0 and copies_created == 0
+                    con.execute(
+                        """
+                        INSERT INTO book_copies (
+                            candidate_id, read_id, is_primary, book_format, isbn,
+                            shelf_location, acquisition_source, acquired_at, purchase_price,
+                            copy_condition, inventory_status, last_verified_at, note
+                        )
+                        VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+                        """,
+                        (
+                            keeper_id,
+                            1 if is_first_copy else 0,
+                            normalize_book_format(snapshot["book_format"]),
+                            normalize_copy_isbn(snapshot["isbn"]),
+                            snapshot["shelf_location"],
+                            snapshot["acquisition_source"],
+                            snapshot["acquired_at"],
+                            snapshot["purchase_price"],
+                            snapshot["copy_condition"],
+                            snapshot["inventory_status"],
+                            snapshot["last_verified_at"],
+                        ),
+                    )
+                    seen_copy_keys.add(copy_key)
+                    copies_created += 1
+        summary["copies_moved"] = copies_moved
+        summary["copies_created"] = copies_created
+        if copies_moved or copies_created:
+            sync_parent_from_primary_copy(con, read_id=keeper_id)
+
     # 2d. Re-parent book_loans.
     if _table_exists(con, "book_loans"):
         cur = con.execute(
@@ -1378,7 +1503,11 @@ def merge_reading_history_entries(
     if "owned" in overrides and overrides["owned"] is not None:
         next_owned = int(bool(overrides["owned"]))
     else:
-        next_owned = int(any(bool(row.get("owned")) for row in all_rows))
+        next_owned = int(
+            any(bool(row.get("owned")) for row in all_rows)
+            or bool(summary.get("copies_moved"))
+            or bool(summary.get("copies_created"))
+        )
 
     if (
         "exclude_from_recommendations" in overrides
@@ -1458,6 +1587,9 @@ def merge_reading_history_entries(
         raise MergeUniqueConflictError(
             "Another book in your reading history already uses that exact title and author."
         ) from exc
+
+    if book_copies_table_exists(con):
+        sync_primary_copy_from_parent(con, read_id=keeper_id)
 
     # 4b. Preserve openlibrary_work_id (even without read_metadata) and read_metadata when
     # identity was not explicitly overridden. Update openlibrary_work_id BEFORE inserting

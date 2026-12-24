@@ -282,6 +282,12 @@
   import BookShelfAcquisitionControls from "./BookShelfAcquisitionControls.svelte";
   import BookMoodPaceControls from "./BookMoodPaceControls.svelte";
   import {
+    normalizeBookCopies,
+    type BookCopy,
+    type BookCopyInput,
+    type BookCopySyncSummary,
+  } from "#lib/book-copies.js";
+  import {
     normalizeBookAward,
     normalizeBookAwards,
     type BookAward,
@@ -836,6 +842,8 @@
   let readLoanErrors = $state<Record<number, string>>({});
   let pendingReadAwardIds = $state<Set<number>>(new Set());
   let readAwardErrors = $state<Record<number, string>>({});
+  let pendingReadCopyIds = $state<Set<number>>(new Set());
+  let readCopyErrors = $state<Record<number, string>>({});
   let readingHistorySort = $state<ReadingHistorySort>("recent");
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
@@ -3396,6 +3404,155 @@
     }
   }
 
+  async function mutateReadCopy(
+    item: ReadingHistoryItem,
+    url: string,
+    method: "POST" | "PUT" | "DELETE",
+    successMessage: string,
+    fallbackError: string,
+    body?: BookCopyInput,
+  ): Promise<boolean> {
+    if (pendingReadCopyIds.has(item.id)) return false;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const nextPending = new Set(pendingReadCopyIds);
+    nextPending.add(item.id);
+    pendingReadCopyIds = nextPending;
+    if (item.id in readCopyErrors) {
+      const nextErrors = { ...readCopyErrors };
+      delete nextErrors[item.id];
+      readCopyErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(url, {
+        method,
+        headers: {
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          ...profileHeaders,
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      const payload = (await response.json().catch(() => ({}))) as BookCopySyncSummary & {
+        copies?: unknown;
+        copy_count?: number;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(payloadErrorMessage(payload, fallbackError));
+      }
+      const nextCopies = Array.isArray(payload.copies)
+        ? normalizeBookCopies(payload.copies)
+        : normalizeBookCopies(item.copies);
+      markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
+        copies: nextCopies,
+        copy_count:
+          typeof payload.copy_count === "number"
+            ? payload.copy_count
+            : nextCopies.length,
+        ...(typeof payload.owned === "boolean" ? { owned: payload.owned } : {}),
+        ...("book_format" in payload
+          ? { book_format: normalizeBookFormat(payload.book_format) }
+          : {}),
+        ...("isbn" in payload ? { isbn: payload.isbn ?? null } : {}),
+        ...("shelf_location" in payload
+          ? { shelf_location: payload.shelf_location ?? null }
+          : {}),
+        ...("acquisition_source" in payload
+          ? { acquisition_source: payload.acquisition_source ?? null }
+          : {}),
+        ...("acquired_at" in payload
+          ? { acquired_at: payload.acquired_at ?? null }
+          : {}),
+        ...("purchase_price" in payload
+          ? { purchase_price: payload.purchase_price ?? null }
+          : {}),
+        ...("copy_condition" in payload
+          ? { copy_condition: payload.copy_condition ?? null }
+          : {}),
+        ...("inventory_status" in payload
+          ? { inventory_status: payload.inventory_status ?? null }
+          : {}),
+        ...("last_verified_at" in payload
+          ? { last_verified_at: payload.last_verified_at ?? null }
+          : {}),
+      });
+      announceActionSuccess(successMessage);
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const errorMessage = clientFetchErrorMessage(error, fallbackError);
+      readCopyErrors = { ...readCopyErrors, [item.id]: errorMessage };
+      announceActionError(errorMessage);
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingReadCopyIds);
+        remaining.delete(item.id);
+        pendingReadCopyIds = remaining;
+      }
+    }
+  }
+
+  function createReadCopy(
+    item: ReadingHistoryItem,
+    input: BookCopyInput,
+  ): Promise<boolean> {
+    return mutateReadCopy(
+      item,
+      `/api/reading-history/${item.id}/copies`,
+      "POST",
+      `Added copy to ${item.title}.`,
+      "Book copy could not be saved.",
+      input,
+    );
+  }
+
+  function updateReadCopy(
+    item: ReadingHistoryItem,
+    copyId: number,
+    input: BookCopyInput,
+  ): Promise<boolean> {
+    return mutateReadCopy(
+      item,
+      `/api/reading-history/${item.id}/copies/${copyId}`,
+      "PUT",
+      `Updated copy for ${item.title}.`,
+      "Book copy could not be updated.",
+      input,
+    );
+  }
+
+  function promoteReadCopy(
+    item: ReadingHistoryItem,
+    copyId: number,
+  ): Promise<boolean> {
+    return mutateReadCopy(
+      item,
+      `/api/reading-history/${item.id}/copies/${copyId}/promote`,
+      "POST",
+      `Promoted primary copy for ${item.title}.`,
+      "Primary copy could not be updated.",
+    );
+  }
+
+  function deleteReadCopy(
+    item: ReadingHistoryItem,
+    copyId: number,
+  ): Promise<boolean> {
+    return mutateReadCopy(
+      item,
+      `/api/reading-history/${item.id}/copies/${copyId}`,
+      "DELETE",
+      `Removed copy from ${item.title}.`,
+      "Book copy could not be removed.",
+    );
+  }
+
   async function submitReadTagAdd(item: ReadingHistoryItem) {
     const generation = readingHistoryGeneration;
     const requestCacheKey = activeCacheKey;
@@ -5320,6 +5477,8 @@
       readLoanErrors = {};
       pendingReadAwardIds = new Set();
       readAwardErrors = {};
+      pendingReadCopyIds = new Set();
+      readCopyErrors = {};
       expandedReadingDetails = [];
       unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
         nextCacheKey,
@@ -7791,6 +7950,16 @@
                 pending={readMetaPending}
                 onSave={(input: ShelfAcquisitionMetadata) =>
                   persistReadOwnedAndFormat(item, input)}
+                copies={item.copies ?? []}
+                copyCount={item.copy_count ?? (item.copies?.length ?? 0)}
+                bookFormat={readFormat || null}
+                isbn={item.isbn ?? null}
+                copiesPending={pendingReadCopyIds.has(item.id)}
+                copiesError={readCopyErrors[item.id] ?? ""}
+                onCreateCopy={(input) => createReadCopy(item, input)}
+                onUpdateCopy={(copyId, input) => updateReadCopy(item, copyId, input)}
+                onPromoteCopy={(copyId) => promoteReadCopy(item, copyId)}
+                onDeleteCopy={(copyId) => deleteReadCopy(item, copyId)}
               />
               <BookMoodPaceControls
                 itemId={item.id}

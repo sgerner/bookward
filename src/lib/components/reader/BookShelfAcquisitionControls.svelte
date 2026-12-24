@@ -3,6 +3,20 @@
   import { formatLocalIsoDate } from "#lib/reading-history-dates.js";
   import { isBorrowedOrLentLoan, type BookLoan } from "#lib/book-loans.js";
   import {
+    BOOK_FORMAT_OPTIONS,
+    formatBookFormatLabel,
+    parseBookFormatPayload,
+    type BookFormat,
+  } from "#lib/book-format.js";
+  import {
+    MAX_COPY_ISBN_LENGTH,
+    MAX_COPY_NOTE_LENGTH,
+    parseCopyIsbnPayload,
+    parseCopyNotePayload,
+    type BookCopy,
+    type BookCopyInput,
+  } from "#lib/book-copies.js";
+  import {
     COPY_CONDITION_LABELS,
     COPY_CONDITION_VALUES,
     INVENTORY_STATUS_LABELS,
@@ -36,6 +50,16 @@
     pending?: boolean;
     error?: string;
     onSave: (input: ShelfAcquisitionMetadata) => Promise<boolean>;
+    copies?: BookCopy[];
+    copyCount?: number;
+    bookFormat?: BookFormat | null;
+    isbn?: string | null;
+    copiesPending?: boolean;
+    copiesError?: string;
+    onCreateCopy?: (input: BookCopyInput) => Promise<boolean>;
+    onUpdateCopy?: (copyId: number, input: BookCopyInput) => Promise<boolean>;
+    onPromoteCopy?: (copyId: number) => Promise<boolean>;
+    onDeleteCopy?: (copyId: number) => Promise<boolean>;
   };
 
   let {
@@ -55,6 +79,16 @@
     pending = false,
     error = "",
     onSave,
+    copies = [],
+    copyCount = 0,
+    bookFormat = null,
+    isbn = null,
+    copiesPending = false,
+    copiesError = "",
+    onCreateCopy = undefined,
+    onUpdateCopy = undefined,
+    onPromoteCopy = undefined,
+    onDeleteCopy = undefined,
   }: Props = $props();
 
   let editorOpen = $state(false);
@@ -64,6 +98,150 @@
   let draftPurchasePrice = $state("");
   let draftCopyCondition = $state("");
   let localError = $state("");
+
+  let copiesPanelOpen = $state(false);
+  let copyFormOpen = $state(false);
+  let editingCopyId = $state<number | null>(null);
+  let draftCopyFormat = $state("");
+  let draftCopyIsbn = $state("");
+  let draftCopyShelf = $state("");
+  let draftCopySource = $state("");
+  let draftCopyAcquiredAt = $state("");
+  let draftCopyPrice = $state("");
+  let draftCopyConditionVal = $state("");
+  let draftCopyNote = $state("");
+  let draftCopyMakePrimary = $state(false);
+  let localCopyError = $state("");
+
+  const hasCopiesFeature = $derived(Boolean(onCreateCopy));
+  const resolvedCopyCount = $derived(Math.max(copyCount, copies.length));
+  const effectiveCopiesError = $derived(localCopyError || copiesError);
+
+  function openAddCopyForm() {
+    if (copiesPending) return;
+    localCopyError = "";
+    editingCopyId = null;
+    draftCopyFormat = "";
+    draftCopyIsbn = "";
+    draftCopyShelf = "";
+    draftCopySource = "";
+    draftCopyAcquiredAt = "";
+    draftCopyPrice = "";
+    draftCopyConditionVal = "";
+    draftCopyNote = "";
+    draftCopyMakePrimary = false;
+    copyFormOpen = true;
+  }
+
+  function openEditCopyForm(copy: BookCopy) {
+    if (copiesPending) return;
+    localCopyError = "";
+    editingCopyId = copy.id;
+    draftCopyFormat = copy.book_format ?? "";
+    draftCopyIsbn = copy.isbn ?? "";
+    draftCopyShelf = copy.shelf_location ?? "";
+    draftCopySource = copy.acquisition_source ?? "";
+    draftCopyAcquiredAt = copy.acquired_at ?? "";
+    draftCopyPrice = copy.purchase_price ?? "";
+    draftCopyConditionVal = copy.copy_condition ?? "";
+    draftCopyNote = copy.note ?? "";
+    draftCopyMakePrimary = copy.is_primary;
+    copyFormOpen = true;
+  }
+
+  function closeCopyForm() {
+    if (copiesPending) return;
+    localCopyError = "";
+    editingCopyId = null;
+    copyFormOpen = false;
+  }
+
+  async function handleCopySubmit(event: SubmitEvent) {
+    event.preventDefault();
+    if (copiesPending) return;
+    localCopyError = "";
+
+    const fmtRes = parseBookFormatPayload(draftCopyFormat || null);
+    if (!fmtRes.ok) {
+      localCopyError = fmtRes.message;
+      return;
+    }
+    const isbnRes = parseCopyIsbnPayload(draftCopyIsbn || null);
+    if (!isbnRes.ok) {
+      localCopyError = isbnRes.message;
+      return;
+    }
+    const shelfRes = parseShelfLocationPayload(draftCopyShelf || null);
+    if (!shelfRes.ok) {
+      localCopyError = shelfRes.message;
+      return;
+    }
+    const sourceRes = parseAcquisitionSourcePayload(draftCopySource || null);
+    if (!sourceRes.ok) {
+      localCopyError = sourceRes.message;
+      return;
+    }
+    const acquiredRes = parseAcquiredAtPayload(draftCopyAcquiredAt || null);
+    if (!acquiredRes.ok) {
+      localCopyError = acquiredRes.message;
+      return;
+    }
+    const priceRes = parsePurchasePricePayload(draftCopyPrice || null);
+    if (!priceRes.ok) {
+      localCopyError = priceRes.message;
+      return;
+    }
+    const condRes = parseCopyConditionPayload(draftCopyConditionVal || null);
+    if (!condRes.ok) {
+      localCopyError = condRes.message;
+      return;
+    }
+    const noteRes = parseCopyNotePayload(draftCopyNote || "");
+    if (!noteRes.ok) {
+      localCopyError = noteRes.message;
+      return;
+    }
+
+    const input: BookCopyInput = {
+      book_format: fmtRes.value,
+      isbn: isbnRes.value,
+      shelf_location: shelfRes.value,
+      acquisition_source: sourceRes.value,
+      acquired_at: acquiredRes.value,
+      purchase_price: priceRes.value,
+      copy_condition: condRes.value,
+      note: noteRes.value,
+      ...(editingCopyId === null ? { is_primary: draftCopyMakePrimary } : {}),
+    };
+
+    const ok =
+      editingCopyId !== null && onUpdateCopy
+        ? await onUpdateCopy(editingCopyId, input)
+        : onCreateCopy
+          ? await onCreateCopy(input)
+          : false;
+    if (ok) {
+      copyFormOpen = false;
+      editingCopyId = null;
+      localCopyError = "";
+    }
+  }
+
+  async function handlePromoteCopy(copyId: number) {
+    if (copiesPending || !onPromoteCopy) return;
+    localCopyError = "";
+    await onPromoteCopy(copyId);
+  }
+
+  async function handleDeleteCopy(copyId: number) {
+    if (copiesPending || !onDeleteCopy) return;
+    localCopyError = "";
+    const ok = await onDeleteCopy(copyId);
+    if (ok && editingCopyId === copyId) {
+      copyFormOpen = false;
+      editingCopyId = null;
+    }
+  }
 
   const hasMetadata = $derived(
     Boolean(
@@ -401,7 +579,428 @@
         ? "Edit shelf"
         : "Shelf & purchase"}
   </button>
+
+  {#if hasCopiesFeature}
+    {#if resolvedCopyCount > 1}
+      <span
+        data-book-copy-count-badge={`${scope}-${itemId}`}
+        class="badge preset-tonal-primary text-[11px] font-medium"
+      >
+        {resolvedCopyCount} copies
+      </span>
+    {/if}
+    <button
+      type="button"
+      data-book-copies-toggle={`${scope}-${itemId}`}
+      aria-disabled={copiesPending}
+      aria-busy={copiesPending}
+      aria-expanded={copiesPanelOpen}
+      aria-label={`Manage copies and editions for ${bookTitle}`}
+      class={`btn btn-xs btn-reflow min-h-9 border ${
+        copiesPanelOpen
+          ? "border-primary-500/60 preset-tonal-primary"
+          : "border-surface-400-600/40 preset-tonal-surface"
+      }`}
+      onclick={() => {
+        if (copiesPending) return;
+        copiesPanelOpen = !copiesPanelOpen;
+        if (!copiesPanelOpen) {
+          copyFormOpen = false;
+          editingCopyId = null;
+          localCopyError = "";
+        }
+      }}
+    >
+      {copiesPanelOpen
+        ? "Close copies"
+        : resolvedCopyCount > 1
+          ? `Copies (${resolvedCopyCount})`
+          : "Copies"}
+    </button>
+  {/if}
 </div>
+
+{#if hasCopiesFeature && copiesPanelOpen}
+  <section
+    aria-label={`Copies and editions for ${bookTitle}`}
+    data-book-copies-panel={`${scope}-${itemId}`}
+    class="mt-2 grid w-full gap-2.5 rounded-xl border border-surface-300-700/50 bg-surface-100-900/60 p-3 text-xs"
+  >
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <h4 class="text-xs font-semibold text-surface-800-200">
+        Copies &amp; editions
+      </h4>
+      {#if !copyFormOpen}
+        <button
+          type="button"
+          data-book-copy-add={`${scope}-${itemId}`}
+          aria-disabled={copiesPending}
+          aria-busy={copiesPending}
+          class="btn btn-xs btn-reflow min-h-9 border border-primary-500/50 preset-tonal-primary"
+          onclick={openAddCopyForm}
+        >
+          Add copy
+        </button>
+      {/if}
+    </div>
+
+    {#if copies.length === 0}
+      <div
+        data-book-copy-default-summary={`${scope}-${itemId}`}
+        class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/50 p-2.5 text-[11px] text-surface-700-300"
+      >
+        <div class="flex flex-wrap items-center gap-1.5 font-medium text-surface-900-100">
+          <span class="badge preset-tonal-primary text-[10px]">Primary</span>
+          <span>{formatBookFormatLabel(bookFormat) || "Default copy"}</span>
+          {#if isbn}
+            <span class="text-surface-600-400">· ISBN {isbn}</span>
+          {/if}
+        </div>
+        {#if shelfLocation || acquisitionSource || acquiredAt || purchasePrice || copyCondition}
+          <p class="mt-1 text-[11px] text-surface-600-400">
+            {[
+              shelfLocation,
+              acquisitionSource,
+              acquiredAt,
+              purchasePrice,
+              copyCondition ? COPY_CONDITION_LABELS[copyCondition] : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
+        {/if}
+        <p class="mt-1 text-[11px] text-surface-600-400">
+          Add another copy to track multiple editions, formats, or shelf locations under this work.
+        </p>
+      </div>
+    {:else}
+      <ul class="grid gap-2" data-book-copies-list={`${scope}-${itemId}`}>
+        {#each copies as copy (copy.id)}
+          <li
+            data-book-copy-row={`${scope}-${itemId}-${copy.id}`}
+            class="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-surface-300-700/40 bg-surface-50-950/50 p-2.5"
+          >
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <div class="flex flex-wrap items-center gap-1.5">
+                {#if copy.is_primary}
+                  <span class="badge preset-tonal-primary text-[10px] font-semibold">
+                    Primary
+                  </span>
+                {/if}
+                <span class="font-semibold text-surface-900-100">
+                  {formatBookFormatLabel(copy.book_format) || "Unspecified format"}
+                </span>
+                {#if copy.isbn}
+                  <span class="text-[11px] text-surface-600-400">
+                    ISBN {copy.isbn}
+                  </span>
+                {/if}
+                {#if copy.copy_condition}
+                  <span class="badge preset-tonal-surface text-[10px]">
+                    {COPY_CONDITION_LABELS[copy.copy_condition]}
+                  </span>
+                {/if}
+              </div>
+              {#if copy.shelf_location || copy.acquisition_source || copy.acquired_at || copy.purchase_price}
+                <p class="text-[11px] text-surface-700-300">
+                  {[
+                    copy.shelf_location,
+                    copy.acquisition_source,
+                    copy.acquired_at,
+                    copy.purchase_price,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
+              {/if}
+              {#if copy.note}
+                <p class="text-[11px] italic text-surface-600-400">
+                  {copy.note}
+                </p>
+              {/if}
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              {#if onUpdateCopy}
+                <button
+                  type="button"
+                  data-book-copy-edit={`${scope}-${itemId}-${copy.id}`}
+                  aria-disabled={copiesPending}
+                  aria-busy={copiesPending}
+                  aria-label={`Edit copy ${copy.id} of ${bookTitle}`}
+                  class="btn btn-xs btn-reflow min-h-9 border border-surface-400-600/40 preset-tonal-surface"
+                  onclick={() => openEditCopyForm(copy)}
+                >
+                  Edit
+                </button>
+              {/if}
+              {#if !copy.is_primary && onPromoteCopy}
+                <button
+                  type="button"
+                  data-book-copy-promote={`${scope}-${itemId}-${copy.id}`}
+                  aria-disabled={copiesPending}
+                  aria-busy={copiesPending}
+                  aria-label={`Set copy ${copy.id} of ${bookTitle} as primary`}
+                  class="btn btn-xs btn-reflow min-h-9 border border-primary-500/40 preset-tonal-primary"
+                  onclick={() => void handlePromoteCopy(copy.id)}
+                >
+                  Set primary
+                </button>
+              {/if}
+              {#if onDeleteCopy}
+                <button
+                  type="button"
+                  data-book-copy-delete={`${scope}-${itemId}-${copy.id}`}
+                  aria-disabled={copiesPending}
+                  aria-busy={copiesPending}
+                  aria-label={`Remove copy ${copy.id} of ${bookTitle}`}
+                  class="btn btn-xs btn-reflow min-h-9 border border-error-500/40 preset-tonal-error"
+                  onclick={() => void handleDeleteCopy(copy.id)}
+                >
+                  Remove
+                </button>
+              {/if}
+            </div>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+
+    {#if copyFormOpen}
+      <form
+        novalidate
+        aria-label={editingCopyId !== null
+          ? `Edit copy for ${bookTitle}`
+          : `Add copy for ${bookTitle}`}
+        data-book-copy-form={`${scope}-${itemId}`}
+        class="grid gap-2.5 rounded-lg border border-surface-300-700/50 bg-surface-50-950/70 p-2.5"
+        onsubmit={(event) => void handleCopySubmit(event)}
+      >
+        <div class="grid gap-2 sm:grid-cols-2">
+          <div>
+            <label
+              for={`copy-format-${scope}-${itemId}`}
+              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            >
+              Format
+            </label>
+            <select
+              id={`copy-format-${scope}-${itemId}`}
+              data-book-copy-format-select={`${scope}-${itemId}`}
+              value={draftCopyFormat}
+              aria-disabled={copiesPending}
+              onchange={(event) => {
+                if (copiesPending) {
+                  event.currentTarget.value = draftCopyFormat;
+                  return;
+                }
+                draftCopyFormat = event.currentTarget.value;
+              }}
+              class="select min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+            >
+              <option value="">Not set</option>
+              {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
+                <option value={opt.value}>{opt.label}</option>
+              {/each}
+            </select>
+          </div>
+          <div>
+            <label
+              for={`copy-isbn-${scope}-${itemId}`}
+              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            >
+              ISBN
+            </label>
+            <input
+              id={`copy-isbn-${scope}-${itemId}`}
+              data-book-copy-isbn-input={`${scope}-${itemId}`}
+              type="text"
+              maxlength={MAX_COPY_ISBN_LENGTH}
+              placeholder="9780441013593"
+              bind:value={draftCopyIsbn}
+              readonly={copiesPending}
+              class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+            />
+          </div>
+        </div>
+        <div class="grid gap-2 sm:grid-cols-2">
+          <div>
+            <label
+              for={`copy-shelf-${scope}-${itemId}`}
+              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            >
+              Shelf location
+            </label>
+            <input
+              id={`copy-shelf-${scope}-${itemId}`}
+              data-book-copy-shelf-input={`${scope}-${itemId}`}
+              type="text"
+              list={shelfDatalistId}
+              maxlength={MAX_SHELF_LOCATION_LENGTH}
+              placeholder="Bedroom shelf, Kindle, Libro.fm"
+              bind:value={draftCopyShelf}
+              readonly={copiesPending}
+              class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+            />
+          </div>
+          <div>
+            <label
+              for={`copy-source-${scope}-${itemId}`}
+              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            >
+              Acquisition source
+            </label>
+            <input
+              id={`copy-source-${scope}-${itemId}`}
+              data-book-copy-source-input={`${scope}-${itemId}`}
+              type="text"
+              list={sourceDatalistId}
+              maxlength={MAX_ACQUISITION_SOURCE_LENGTH}
+              placeholder="Powell's, Libro.fm, Gift"
+              bind:value={draftCopySource}
+              readonly={copiesPending}
+              class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+            />
+          </div>
+        </div>
+        <div class="grid gap-2 sm:grid-cols-3">
+          <div>
+            <label
+              for={`copy-acquired-${scope}-${itemId}`}
+              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            >
+              Date acquired
+            </label>
+            <input
+              id={`copy-acquired-${scope}-${itemId}`}
+              data-book-copy-acquired-input={`${scope}-${itemId}`}
+              type="text"
+              inputmode="numeric"
+              maxlength={10}
+              placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
+              bind:value={draftCopyAcquiredAt}
+              readonly={copiesPending}
+              class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+            />
+          </div>
+          <div>
+            <label
+              for={`copy-price-${scope}-${itemId}`}
+              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            >
+              Purchase price
+            </label>
+            <input
+              id={`copy-price-${scope}-${itemId}`}
+              data-book-copy-price-input={`${scope}-${itemId}`}
+              type="text"
+              maxlength={MAX_PURCHASE_PRICE_LENGTH}
+              placeholder="$18.50, Free"
+              bind:value={draftCopyPrice}
+              readonly={copiesPending}
+              class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+            />
+          </div>
+          <div>
+            <label
+              for={`copy-cond-${scope}-${itemId}`}
+              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            >
+              Copy condition
+            </label>
+            <select
+              id={`copy-cond-${scope}-${itemId}`}
+              data-book-copy-condition-select={`${scope}-${itemId}`}
+              value={draftCopyConditionVal}
+              aria-disabled={copiesPending}
+              onchange={(event) => {
+                if (copiesPending) {
+                  event.currentTarget.value = draftCopyConditionVal;
+                  return;
+                }
+                draftCopyConditionVal = event.currentTarget.value;
+              }}
+              class="select min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+            >
+              <option value="">Not set</option>
+              {#each COPY_CONDITION_VALUES as condition (condition)}
+                <option value={condition}>{COPY_CONDITION_LABELS[condition]}</option>
+              {/each}
+            </select>
+          </div>
+        </div>
+        <div>
+          <label
+            for={`copy-note-${scope}-${itemId}`}
+            class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+          >
+            Copy note
+          </label>
+          <input
+            id={`copy-note-${scope}-${itemId}`}
+            data-book-copy-note-input={`${scope}-${itemId}`}
+            type="text"
+            maxlength={MAX_COPY_NOTE_LENGTH}
+            placeholder="Signed first edition, commute audio copy…"
+            bind:value={draftCopyNote}
+            readonly={copiesPending}
+            class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+          />
+        </div>
+        <div class="flex flex-wrap items-center justify-end gap-2">
+          {#if editingCopyId === null}
+            <button
+              type="button"
+              data-book-copy-primary-toggle={`${scope}-${itemId}`}
+              aria-pressed={draftCopyMakePrimary}
+              aria-disabled={copiesPending}
+              class={`btn btn-xs btn-reflow mr-auto min-h-9 border ${
+                draftCopyMakePrimary
+                  ? "border-primary-500/60 preset-tonal-primary"
+                  : "border-surface-400-600/40 preset-tonal-surface"
+              }`}
+              onclick={() => {
+                if (copiesPending) return;
+                draftCopyMakePrimary = !draftCopyMakePrimary;
+              }}
+            >
+              {draftCopyMakePrimary ? "Will be primary copy" : "Make primary copy"}
+            </button>
+          {/if}
+          <button
+            type="button"
+            aria-disabled={copiesPending}
+            class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+            onclick={closeCopyForm}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            data-book-copy-save={`${scope}-${itemId}`}
+            aria-disabled={copiesPending}
+            aria-busy={copiesPending}
+            class="btn btn-xs btn-reflow min-h-9 preset-filled-primary-500"
+          >
+            {copiesPending
+              ? "Saving…"
+              : editingCopyId !== null
+                ? "Save copy"
+                : "Add copy"}
+          </button>
+        </div>
+      </form>
+    {/if}
+
+    {#if effectiveCopiesError}
+      <p
+        role="alert"
+        class="text-[11px] font-medium leading-4 text-error-600-400"
+      >
+        {effectiveCopiesError}
+      </p>
+    {/if}
+  </section>
+{/if}
 
 {#if editorOpen}
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->

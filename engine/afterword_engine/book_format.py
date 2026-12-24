@@ -191,6 +191,26 @@ def _classify_single_book_format_token(token: str) -> str | None:
     return None
 
 
+def parse_book_formats(value: Any) -> list[str]:
+    """Parse one or more distinct normalized book formats from a binding/format string, preserving order."""
+    if value is None or isinstance(value, bool):
+        return []
+    raw = str(value).strip()
+    if not raw:
+        return []
+    parts = [part.strip() for part in re.split(r"[,;|/+&]+", raw) if part.strip()]
+    formats: list[str] = []
+    if len(parts) > 1:
+        for part in parts:
+            classified = _classify_single_book_format_token(part)
+            if classified is not None and classified not in formats:
+                formats.append(classified)
+    if formats:
+        return formats
+    direct = _classify_single_book_format_token(raw)
+    return [direct] if direct is not None else []
+
+
 def normalize_book_format(value: Any) -> str | None:
     """Normalize a book format or CSV binding/format string to 'print', 'ebook', 'audiobook', or None."""
     if value is None or isinstance(value, bool):
@@ -217,16 +237,20 @@ def _normalized_row_map(row_map: Mapping[str, str]) -> dict[str, str]:
     return normalized
 
 
-def parse_csv_owned_flag(row_map: Mapping[str, str]) -> int:
-    """Parse ownership from CSV row headers (Owned Copies > 0 or truthy owned flags)."""
+MAX_CSV_OWNED_COPIES = 50
+
+
+def parse_csv_owned_copy_count(row_map: Mapping[str, str]) -> int:
+    """Parse the owned copy count from CSV row headers (0, 1, or N up to MAX_CSV_OWNED_COPIES)."""
     lookup = _normalized_row_map(row_map)
     for header in CSV_OWNED_COPY_COUNT_HEADERS:
         raw = str(lookup.get(header) or "").strip()
         if not raw:
             continue
         try:
-            if float(raw) > 0:
-                return 1
+            numeric = float(raw)
+            if numeric > 0:
+                return min(max(1, int(numeric)), MAX_CSV_OWNED_COPIES)
             return 0
         except ValueError:
             lowered = raw.casefold()
@@ -244,12 +268,31 @@ def parse_csv_owned_flag(row_map: Mapping[str, str]) -> int:
         if lowered in _FALSY_OWNED_VALUES:
             return 0
         try:
-            if float(raw) > 0:
-                return 1
+            numeric = float(raw)
+            if numeric > 0:
+                return min(max(1, int(numeric)), MAX_CSV_OWNED_COPIES)
             return 0
         except ValueError:
             continue
     return 0
+
+
+def parse_csv_owned_flag(row_map: Mapping[str, str]) -> int:
+    """Parse ownership from CSV row headers (Owned Copies > 0 or truthy owned flags)."""
+    return 1 if parse_csv_owned_copy_count(row_map) > 0 else 0
+
+
+def parse_csv_book_formats(row_map: Mapping[str, str]) -> list[str]:
+    """Parse all distinct normalized book formats from CSV binding/format headers."""
+    lookup = _normalized_row_map(row_map)
+    for header in CSV_BOOK_FORMAT_HEADERS:
+        raw = str(lookup.get(header) or "").strip()
+        if not raw:
+            continue
+        parsed = parse_book_formats(raw)
+        if parsed:
+            return parsed
+    return []
 
 
 def parse_csv_book_format(row_map: Mapping[str, str]) -> str | None:

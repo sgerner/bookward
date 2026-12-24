@@ -195,7 +195,9 @@ describe("page actions", () => {
       "awards",
       "book_format",
       "content_warnings",
+      "copies",
       "copy_condition",
+      "copy_count",
       "country",
       "cover_url",
       "explanation",
@@ -386,6 +388,8 @@ describe("page actions", () => {
           pace: null,
         active_loan: null,
         awards: [],
+        copies: [],
+        copy_count: 0,
       },
     ]);
     expect(Object.keys(result.decisions[0]).sort()).toEqual(pageBookKeys);
@@ -444,6 +448,8 @@ describe("page actions", () => {
           pace: null,
         active_loan: null,
         awards: [],
+        copies: [],
+        copy_count: 0,
       },
     ]);
     expect(fetchMock.mock.calls[0][0]).toContain("/api/overview?recommendation_limit=24");
