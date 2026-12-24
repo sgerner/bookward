@@ -705,6 +705,8 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
         "page_count",
         "audio_minutes",
         "genres",
+        "setting_places",
+        "setting_periods",
         "cover_url",
         "series_label",
         "series_name",

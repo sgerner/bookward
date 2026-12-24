@@ -304,6 +304,12 @@
     normalizeReviewDimensions,
     type ReviewDimensions,
   } from "#lib/review-dimensions.js";
+  import {
+    collectSettingFacetOptions,
+    matchesSettingPeriodFilter,
+    matchesSettingPlaceFilter,
+    normalizeSettingFacets,
+  } from "#lib/setting-facets.js";
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
     COPY_CONDITION_LABELS,
@@ -830,6 +836,8 @@
   let readingHistoryOnHoldOnly = $state(false);
   let readingHistoryPaceFilter = $state<BookPaceFilter>("");
   let readingHistoryMoodFilters = $state<BookMood[]>([]);
+  let readingHistorySettingPlaceFilter = $state("");
+  let readingHistorySettingPeriodFilter = $state("");
   let pendingReadMetadataIds = $state<Set<number>>(new Set());
   let readMetadataErrors = $state<Record<number, string>>({});
   let pendingReadLoanIds = $state<Set<number>>(new Set());
@@ -4119,6 +4127,34 @@
       synchronizedReadingHistory.map((item) => item.recommended_by),
     ),
   );
+  const readingHistorySettingPlaceOptions = $derived(
+    collectSettingFacetOptions(
+      synchronizedReadingHistory.map((item) => item.setting_places),
+      { limit: 12 },
+    ),
+  );
+  const readingHistorySettingPeriodOptions = $derived(
+    collectSettingFacetOptions(
+      synchronizedReadingHistory.map((item) => item.setting_periods),
+      { limit: 12 },
+    ),
+  );
+
+  function toggleSettingPlaceFilter(place: string) {
+    readingHistorySettingPlaceFilter =
+      readingHistorySettingPlaceFilter.toLowerCase() === place.toLowerCase()
+        ? ""
+        : place;
+    immediate = false;
+  }
+
+  function toggleSettingPeriodFilter(period: string) {
+    readingHistorySettingPeriodFilter =
+      readingHistorySettingPeriodFilter.toLowerCase() === period.toLowerCase()
+        ? ""
+        : period;
+    immediate = false;
+  }
 
   const matchingReadingHistoryBeforeInventory = $derived.by(() => {
     return synchronizedReadingHistory.filter((item) => {
@@ -4166,6 +4202,14 @@
           item,
           readingHistoryMoodFilters,
           readingHistoryPaceFilter,
+        ) &&
+        matchesSettingPlaceFilter(
+          item.setting_places,
+          readingHistorySettingPlaceFilter,
+        ) &&
+        matchesSettingPeriodFilter(
+          item.setting_periods,
+          readingHistorySettingPeriodFilter,
         ) &&
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter) &&
@@ -6696,7 +6740,7 @@
           <option value={country}></option>
         {/each}
       </datalist>
-      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0}
+      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0 || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter)}
         <button
           type="button"
           data-clear-reading-history-owned-format
@@ -6713,6 +6757,8 @@
             readingHistoryOnHoldOnly = false;
             readingHistoryPaceFilter = "";
             readingHistoryMoodFilters = [];
+            readingHistorySettingPlaceFilter = "";
+            readingHistorySettingPeriodFilter = "";
             immediate = false;
           }}
         >
@@ -6799,6 +6845,66 @@
           {/each}
         </div>
       </div>
+      {#if readingHistorySettingPlaceOptions.length > 0 || readingHistorySettingPeriodOptions.length > 0}
+        <div class="flex w-full flex-wrap items-center gap-2 pt-1">
+          {#if readingHistorySettingPlaceOptions.length > 0}
+            <div
+              role="group"
+              aria-label="Filter read books by setting place"
+              data-reading-history-setting-place-filters
+              class="flex flex-wrap items-center gap-1.5"
+            >
+              <span class="text-xs font-medium text-surface-700-300">Setting:</span>
+              {#each readingHistorySettingPlaceOptions as opt (opt.value)}
+                {@const active =
+                  readingHistorySettingPlaceFilter.toLowerCase() ===
+                  opt.value.toLowerCase()}
+                <button
+                  type="button"
+                  data-reading-history-setting-place-pill={opt.value}
+                  aria-pressed={active}
+                  class={`btn btn-xs btn-reflow min-h-9 border ${
+                    active
+                      ? "border-primary-500/70 preset-filled-primary-500"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => toggleSettingPlaceFilter(opt.value)}
+                >
+                  {opt.value}
+                </button>
+              {/each}
+            </div>
+          {/if}
+          {#if readingHistorySettingPeriodOptions.length > 0}
+            <div
+              role="group"
+              aria-label="Filter read books by historical period"
+              data-reading-history-setting-period-filters
+              class="flex flex-wrap items-center gap-1.5"
+            >
+              <span class="text-xs font-medium text-surface-700-300">Era:</span>
+              {#each readingHistorySettingPeriodOptions as opt (opt.value)}
+                {@const active =
+                  readingHistorySettingPeriodFilter.toLowerCase() ===
+                  opt.value.toLowerCase()}
+                <button
+                  type="button"
+                  data-reading-history-setting-period-pill={opt.value}
+                  aria-pressed={active}
+                  class={`btn btn-xs btn-reflow min-h-9 border ${
+                    active
+                      ? "border-primary-500/70 preset-filled-primary-500"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => toggleSettingPeriodFilter(opt.value)}
+                >
+                  {opt.value}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
     </div>
     {#if quotesSearchOpen}
       <section
@@ -7570,6 +7676,53 @@
                 <p class="mt-1.5">
                   <span class="badge badge-sm preset-tonal-surface tabular-nums" data-read-series-badge={item.id}>{item.series_label}</span>
                 </p>
+              {/if}
+              {#if normalizeSettingFacets(item.setting_places).length > 0 || normalizeSettingFacets(item.setting_periods).length > 0}
+                {@const readSettingPlaces = normalizeSettingFacets(item.setting_places)}
+                {@const readSettingPeriods = normalizeSettingFacets(item.setting_periods)}
+                <div
+                  class="mt-1.5 flex flex-wrap items-center gap-1"
+                  data-read-setting-facets={item.id}
+                >
+                  {#each readSettingPlaces as place (place)}
+                    {@const placeActive =
+                      readingHistorySettingPlaceFilter.toLowerCase() ===
+                      place.toLowerCase()}
+                    <button
+                      type="button"
+                      data-read-setting-place-badge={item.id}
+                      aria-pressed={placeActive}
+                      title="Open Library narrative setting (read-only)"
+                      class={`badge badge-sm border text-xs transition ${
+                        placeActive
+                          ? "border-primary-500/70 preset-filled-primary-500"
+                          : "border-secondary-500/30 preset-tonal-secondary hover:border-secondary-500/60"
+                      }`}
+                      onclick={() => toggleSettingPlaceFilter(place)}
+                    >
+                      {place}
+                    </button>
+                  {/each}
+                  {#each readSettingPeriods as period (period)}
+                    {@const periodActive =
+                      readingHistorySettingPeriodFilter.toLowerCase() ===
+                      period.toLowerCase()}
+                    <button
+                      type="button"
+                      data-read-setting-period-badge={item.id}
+                      aria-pressed={periodActive}
+                      title="Open Library historical period (read-only)"
+                      class={`badge badge-sm border text-xs transition ${
+                        periodActive
+                          ? "border-primary-500/70 preset-filled-primary-500"
+                          : "border-tertiary-500/30 preset-tonal-tertiary hover:border-tertiary-500/60"
+                      }`}
+                      onclick={() => toggleSettingPeriodFilter(period)}
+                    >
+                      {period}
+                    </button>
+                  {/each}
+                </div>
               {/if}
               <p class="mt-2 text-xs text-surface-700-300">Bookward score <span class="font-semibold text-surface-950-50">{item.algorithm_score === null ? isReadingHistoryItemScorePending(item) ? "Calculating…" : "Unavailable" : `${item.algorithm_score.toFixed(1)} / 100`}</span></p>
             </div>
@@ -9153,8 +9306,8 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, hold, format, shelf, verification, condition, acquisition, recommender, mood, pace, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, hold, format, shelf, verification, condition, acquisition, recommender, mood, pace, setting, era, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
         {#if hasActiveTasteFilters}
           <button
             type="button"

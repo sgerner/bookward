@@ -71,6 +71,8 @@ const PAGE_BOOK_KEYS = [
   "series_label",
   "series_name",
   "series_volume",
+  "setting_periods",
+  "setting_places",
   "shelf_location",
   "source_enabled",
   "source_id",
@@ -181,6 +183,8 @@ describe("recommendations endpoint", () => {
           translator: null,
           original_language: null,
           country: null,
+          setting_places: [],
+          setting_periods: [],
           shelf_location: null,
           acquisition_source: null,
           acquired_at: null,
@@ -274,6 +278,8 @@ describe("recommendations endpoint", () => {
       translator: null,
       original_language: null,
       country: null,
+      setting_places: [],
+      setting_periods: [],
       shelf_location: null,
       acquisition_source: null,
       acquired_at: null,
@@ -1068,5 +1074,35 @@ describe("recommendations endpoint", () => {
     } as never);
     expect(invalidRes.status).toBe(400);
     expect(engineWithHeadersMock).not.toHaveBeenCalled();
+  });
+
+  it("forwards setting_place and setting_period filters and projects normalized setting facets", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
+        {
+          ...recommendation(82),
+          status: "recommended",
+          title: "Pachinko",
+          author: "Min Jin Lee",
+          setting_places: ["Korea", " Japan ", "korea"],
+          setting_periods: ["20th century", "1910-1989"],
+        },
+      ],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
+
+    const response = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&setting_place=Korea&setting_period=20th+century",
+      ),
+    } as never);
+    const payload = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0&setting_place=Korea&setting_period=20th+century",
+    );
+    expect(payload.items[0].setting_places).toEqual(["Korea", "Japan"]);
+    expect(payload.items[0].setting_periods).toEqual(["20th century", "1910-1989"]);
   });
 });

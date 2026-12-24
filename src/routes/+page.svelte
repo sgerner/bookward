@@ -294,6 +294,12 @@
     normalizeOriginalLanguage,
   } from "#lib/world-coverage.js";
   import {
+    collectSettingFacetOptions,
+    matchesSettingPeriodFilter,
+    matchesSettingPlaceFilter,
+    normalizeSettingFacets,
+  } from "#lib/setting-facets.js";
+  import {
     createNotificationChannels,
     type TransientNotice,
     type UndoBanner,
@@ -1107,6 +1113,12 @@
     initialWorldFilters("discover")?.originalLanguage ?? "",
   );
   let discoverCountry = $state(initialWorldFilters("discover")?.country ?? "");
+  let discoverSettingPlace = $state(
+    initialWorldFilters("discover")?.settingPlace ?? "",
+  );
+  let discoverSettingPeriod = $state(
+    initialWorldFilters("discover")?.settingPeriod ?? "",
+  );
   let savedTranslatedOnly = $state(
     Boolean(initialWorldFilters("saved")?.translatedOnly),
   );
@@ -1114,6 +1126,12 @@
     initialWorldFilters("saved")?.originalLanguage ?? "",
   );
   let savedCountry = $state(initialWorldFilters("saved")?.country ?? "");
+  let savedSettingPlace = $state(
+    initialWorldFilters("saved")?.settingPlace ?? "",
+  );
+  let savedSettingPeriod = $state(
+    initialWorldFilters("saved")?.settingPeriod ?? "",
+  );
   let savedPace = $state<BookPaceFilter>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -1580,6 +1598,12 @@
     discoverOriginalLanguage.trim(),
   );
   let previousDiscoverFilterCountry = untrack(() => discoverCountry.trim());
+  let previousDiscoverFilterSettingPlace = untrack(() =>
+    discoverSettingPlace.trim(),
+  );
+  let previousDiscoverFilterSettingPeriod = untrack(() =>
+    discoverSettingPeriod.trim(),
+  );
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   const initialDecisionApiStatus =
@@ -2491,6 +2515,10 @@
       originalLanguage:
         targetView === "saved" ? savedOriginalLanguage : discoverOriginalLanguage,
       country: targetView === "saved" ? savedCountry : discoverCountry,
+      settingPlace:
+        targetView === "saved" ? savedSettingPlace : discoverSettingPlace,
+      settingPeriod:
+        targetView === "saved" ? savedSettingPeriod : discoverSettingPeriod,
       clearDigestPeriod: !digestMode,
     });
     if (nextUrl.href !== currentLocation.href) {
@@ -2944,7 +2972,7 @@
       matchesSeriesMode &&
       matchesAuthorFamiliarity &&
       (!query ||
-        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.original_language ?? ""} ${book.country ?? ""} ${book.recommended_by ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
+        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.original_language ?? ""} ${book.country ?? ""} ${(book.setting_places ?? []).join(" ")} ${(book.setting_periods ?? []).join(" ")} ${book.recommended_by ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
@@ -4359,7 +4387,9 @@
           discoverPublishedBefore !== null ||
           discoverTranslatedOnly ||
           discoverOriginalLanguage.trim() !== "" ||
-          discoverCountry.trim() !== "",
+          discoverCountry.trim() !== "" ||
+          discoverSettingPlace.trim() !== "" ||
+          discoverSettingPeriod.trim() !== "",
       ),
   );
   const activeDiscoverFilterKey = $derived(
@@ -4382,6 +4412,8 @@
       translatedOnly: discoverTranslatedOnly,
       originalLanguage: discoverOriginalLanguage,
       country: discoverCountry,
+      settingPlace: discoverSettingPlace,
+      settingPeriod: discoverSettingPeriod,
       sortKey: discoverSort !== "score" ? discoverSort : "",
     }),
   );
@@ -4619,8 +4651,68 @@
       translatedOnly: savedTranslatedOnly,
       originalLanguage: savedOriginalLanguage,
       country: savedCountry,
+      settingPlace: savedSettingPlace,
+      settingPeriod: savedSettingPeriod,
     });
   });
+  const discoverSettingPlaceOptions = $derived(
+    collectSettingFacetOptions(
+      [...unfilteredDiscoverBooks, ...filteredDiscoverBooks].map(
+        (book) => book.setting_places,
+      ),
+      { limit: 12 },
+    ),
+  );
+  const discoverSettingPeriodOptions = $derived(
+    collectSettingFacetOptions(
+      [...unfilteredDiscoverBooks, ...filteredDiscoverBooks].map(
+        (book) => book.setting_periods,
+      ),
+      { limit: 12 },
+    ),
+  );
+  const savedSettingPlaceOptions = $derived(
+    collectSettingFacetOptions(
+      savedBooks.map((book) => book.setting_places),
+      { limit: 12 },
+    ),
+  );
+  const savedSettingPeriodOptions = $derived(
+    collectSettingFacetOptions(
+      savedBooks.map((book) => book.setting_periods),
+      { limit: 12 },
+    ),
+  );
+  function toggleSettingPlaceForView(view: FilterableView, place: string) {
+    if (view === "saved") {
+      savedSettingPlace =
+        savedSettingPlace.trim().toLowerCase() === place.toLowerCase()
+          ? ""
+          : place;
+      syncViewFilterUrl("saved");
+    } else if (view === "discover") {
+      discoverSettingPlace =
+        discoverSettingPlace.trim().toLowerCase() === place.toLowerCase()
+          ? ""
+          : place;
+      syncViewFilterUrl("discover");
+    }
+  }
+  function toggleSettingPeriodForView(view: FilterableView, period: string) {
+    if (view === "saved") {
+      savedSettingPeriod =
+        savedSettingPeriod.trim().toLowerCase() === period.toLowerCase()
+          ? ""
+          : period;
+      syncViewFilterUrl("saved");
+    } else if (view === "discover") {
+      discoverSettingPeriod =
+        discoverSettingPeriod.trim().toLowerCase() === period.toLowerCase()
+          ? ""
+          : period;
+      syncViewFilterUrl("discover");
+    }
+  }
   const shortlistShelfLocations = $derived(
     collectDistinctMetadataValues(savedBooks.map((book) => book.shelf_location)),
   );
@@ -4689,7 +4781,9 @@
             translatedOnly: savedTranslatedOnly,
             originalLanguage: savedOriginalLanguage,
             country: savedCountry,
-          }),
+          }) &&
+          matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
+          matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return reconciled;
@@ -4737,7 +4831,9 @@
             translatedOnly: savedTranslatedOnly,
             originalLanguage: savedOriginalLanguage,
             country: savedCountry,
-          }),
+          }) &&
+          matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
+          matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
       ),
       shortlistSort,
     );
@@ -4816,7 +4912,9 @@
         savedHonorLevel !== "" ||
         savedTranslatedOnly ||
         savedOriginalLanguage.trim() !== "" ||
-        savedCountry.trim() !== "",
+        savedCountry.trim() !== "" ||
+        savedSettingPlace.trim() !== "" ||
+        savedSettingPeriod.trim() !== "",
     }),
   );
   // Semantic search is paged; a checklist of one page would silently omit books.
@@ -6321,6 +6419,8 @@
     discoverTranslatedOnly = false;
     discoverOriginalLanguage = "";
     discoverCountry = "";
+    discoverSettingPlace = "";
+    discoverSettingPeriod = "";
     discoverSort = "score";
     discoverSourceId = null;
     similarToRead = null;
@@ -6368,7 +6468,9 @@
         savedLength !== "" ||
         savedTranslatedOnly ||
         savedOriginalLanguage !== "" ||
-        savedCountry !== "";
+        savedCountry !== "" ||
+        savedSettingPlace !== "" ||
+        savedSettingPeriod !== "";
       savedSearch = "";
       savedGenre = "";
       savedLength = "";
@@ -6397,6 +6499,8 @@
       savedTranslatedOnly = false;
       savedOriginalLanguage = "";
       savedCountry = "";
+      savedSettingPlace = "";
+      savedSettingPeriod = "";
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -6437,10 +6541,14 @@
     const hadWorld =
       discoverTranslatedOnly ||
       discoverOriginalLanguage !== "" ||
-      discoverCountry !== "";
+      discoverCountry !== "" ||
+      discoverSettingPlace !== "" ||
+      discoverSettingPeriod !== "";
     discoverTranslatedOnly = false;
     discoverOriginalLanguage = "";
     discoverCountry = "";
+    discoverSettingPlace = "";
+    discoverSettingPeriod = "";
     const hadLength = discoverLength !== "";
     discoverLength = "";
     const hadExcluded = discoverExcludedGenres.length > 0;
@@ -6866,6 +6974,10 @@
       originalLanguage:
         activeView === "saved" ? savedOriginalLanguage : discoverOriginalLanguage,
       country: activeView === "saved" ? savedCountry : discoverCountry,
+      settingPlace:
+        activeView === "saved" ? savedSettingPlace : discoverSettingPlace,
+      settingPeriod:
+        activeView === "saved" ? savedSettingPeriod : discoverSettingPeriod,
       preserveDigestPeriod,
     });
     if (
@@ -7297,6 +7409,10 @@
         savedOriginalLanguage,
         discoverCountry,
         savedCountry,
+        discoverSettingPlace,
+        savedSettingPlace,
+        discoverSettingPeriod,
+        savedSettingPeriod,
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -7385,6 +7501,18 @@
         discoverCountry = patch.discoverCountry;
       }
       if (patch.savedCountry !== undefined) savedCountry = patch.savedCountry;
+      if (patch.discoverSettingPlace !== undefined) {
+        discoverSettingPlace = patch.discoverSettingPlace;
+      }
+      if (patch.savedSettingPlace !== undefined) {
+        savedSettingPlace = patch.savedSettingPlace;
+      }
+      if (patch.discoverSettingPeriod !== undefined) {
+        discoverSettingPeriod = patch.discoverSettingPeriod;
+      }
+      if (patch.savedSettingPeriod !== undefined) {
+        savedSettingPeriod = patch.savedSettingPeriod;
+      }
       if (patch.discoverSort !== undefined) {
         discoverSort = normalizeDiscoverSort(patch.discoverSort);
       }
@@ -11323,6 +11451,8 @@
       translatedOnly: discoverTranslatedOnly,
       originalLanguage: discoverOriginalLanguage,
       country: discoverCountry,
+      settingPlace: discoverSettingPlace,
+      settingPeriod: discoverSettingPeriod,
       sort: discoverSort,
       digestRequested,
       digestVisible,
@@ -11376,7 +11506,15 @@
           translatedOnly: discoverTranslatedOnly,
           originalLanguage: discoverOriginalLanguage,
           country: discoverCountry,
-        }),
+        }) &&
+        matchesSettingPlaceFilter(
+          candidate.setting_places,
+          discoverSettingPlace,
+        ) &&
+        matchesSettingPeriodFilter(
+          candidate.setting_periods,
+          discoverSettingPeriod,
+        ),
       queriedDecisionApiStatus: activeDecisionApiStatus,
       hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
       queriedDecisionMatcher: (candidate) =>
@@ -11461,6 +11599,8 @@
     selectedTranslatedOnly = false,
     selectedOriginalLanguage = "",
     selectedCountry = "",
+    selectedSettingPlace = "",
+    selectedSettingPeriod = "",
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -11484,6 +11624,8 @@
       selectedTranslatedOnly,
       selectedOriginalLanguage,
       selectedCountry,
+      selectedSettingPlace,
+      selectedSettingPeriod,
     );
   }
 
@@ -11829,6 +11971,8 @@
     translatedOnly: boolean;
     originalLanguage: string;
     country: string;
+    settingPlace: string;
+    settingPeriod: string;
   };
 
   function buildSavedSemanticSnapshot(key = activeSavedSemanticKey): SavedSemanticSnapshot {
@@ -11852,6 +11996,8 @@
       translatedOnly: savedTranslatedOnly,
       originalLanguage: savedOriginalLanguage.trim(),
       country: savedCountry.trim(),
+      settingPlace: savedSettingPlace.trim(),
+      settingPeriod: savedSettingPeriod.trim(),
     };
   }
 
@@ -11897,6 +12043,8 @@
         ? { originalLanguage: snapshot.originalLanguage }
         : {}),
       ...(snapshot.country ? { country: snapshot.country } : {}),
+      ...(snapshot.settingPlace ? { settingPlace: snapshot.settingPlace } : {}),
+      ...(snapshot.settingPeriod ? { settingPeriod: snapshot.settingPeriod } : {}),
     };
   }
 
@@ -13859,6 +14007,8 @@
     const selectedTranslatedOnly = discoverTranslatedOnly;
     const selectedOriginalLanguage = discoverOriginalLanguage.trim();
     const selectedCountry = discoverCountry.trim();
+    const selectedSettingPlace = discoverSettingPlace.trim();
+    const selectedSettingPeriod = discoverSettingPeriod.trim();
     const selectedSort = discoverSort;
     const selectedAward = discoverAward;
     const selectedHonorLevel = discoverHonorLevel;
@@ -13895,6 +14045,8 @@
       previousDiscoverFilterTranslatedOnly = selectedTranslatedOnly;
       previousDiscoverFilterOriginalLanguage = selectedOriginalLanguage;
       previousDiscoverFilterCountry = selectedCountry;
+      previousDiscoverFilterSettingPlace = selectedSettingPlace;
+      previousDiscoverFilterSettingPeriod = selectedSettingPeriod;
       if (!inDiscover && untrack(() => discoverRunRetryMode) === "pagination") {
         discoverLoading = false;
         discoverLoadError = "";
@@ -13961,6 +14113,10 @@
     const originalLanguageChanged =
       previousDiscoverFilterOriginalLanguage !== selectedOriginalLanguage;
     const countryChanged = previousDiscoverFilterCountry !== selectedCountry;
+    const settingPlaceChanged =
+      previousDiscoverFilterSettingPlace !== selectedSettingPlace;
+    const settingPeriodChanged =
+      previousDiscoverFilterSettingPeriod !== selectedSettingPeriod;
     previousDiscoverFilterSourceId = selectedSourceId;
     previousDiscoverFilterSimilarKey = selectedSimilarKey;
     previousDiscoverFilterExcludeKey = selectedExcludeKey;
@@ -13972,6 +14128,8 @@
     previousDiscoverFilterTranslatedOnly = selectedTranslatedOnly;
     previousDiscoverFilterOriginalLanguage = selectedOriginalLanguage;
     previousDiscoverFilterCountry = selectedCountry;
+    previousDiscoverFilterSettingPlace = selectedSettingPlace;
+    previousDiscoverFilterSettingPeriod = selectedSettingPeriod;
     if (discoverSession.getInFlightFilterKey() === key) return;
     if (loadedKey === key) {
       filteredDiscoverPending = false;
@@ -13990,6 +14148,8 @@
       searchModeChanged ||
       sortChanged ||
       translatedOnlyChanged ||
+      settingPlaceChanged ||
+      settingPeriodChanged ||
       (loadedKey === "" &&
         !searchQuery &&
         !selectedGenre &&
@@ -14007,6 +14167,8 @@
           selectedTranslatedOnly ||
           selectedOriginalLanguage !== "" ||
           selectedCountry !== "" ||
+          selectedSettingPlace !== "" ||
+          selectedSettingPeriod !== "" ||
           selectedSort !== "score"))
         ? 0
         : yearChanged
@@ -14035,6 +14197,8 @@
         selectedTranslatedOnly,
         selectedOriginalLanguage,
         selectedCountry,
+        selectedSettingPlace,
+        selectedSettingPeriod,
       );
       return;
     }
@@ -14062,6 +14226,8 @@
         selectedTranslatedOnly,
         selectedOriginalLanguage,
         selectedCountry,
+        selectedSettingPlace,
+        selectedSettingPeriod,
       );
     }, delay);
     return () => {
@@ -14575,7 +14741,9 @@
             savedTimeBudget !== "" ||
             savedTranslatedOnly ||
             savedOriginalLanguage.trim() !== "" ||
-            savedCountry.trim() !== "")) ||
+            savedCountry.trim() !== "" ||
+            savedSettingPlace.trim() !== "" ||
+            savedSettingPeriod.trim() !== "")) ||
         (view === "decisions" &&
           decisionFilter === "dnf" &&
           dnfRevisitLaterOnly) ||
@@ -14593,7 +14761,9 @@
             hasActiveDiscoverSimilar ||
             discoverTranslatedOnly ||
             discoverOriginalLanguage.trim() !== "" ||
-            discoverCountry.trim() !== "")),
+            discoverCountry.trim() !== "" ||
+            discoverSettingPlace.trim() !== "" ||
+            discoverSettingPeriod.trim() !== "")),
     );
   }
 
@@ -15647,6 +15817,102 @@
                     <option value={country}></option>
                   {/each}
                 </datalist>
+                {@const activeSettingPlace =
+                  view === "saved" ? savedSettingPlace : discoverSettingPlace}
+                {@const activeSettingPeriod =
+                  view === "saved" ? savedSettingPeriod : discoverSettingPeriod}
+                {@const settingPlaceOptions =
+                  view === "saved"
+                    ? savedSettingPlaceOptions
+                    : discoverSettingPlaceOptions}
+                {@const settingPeriodOptions =
+                  view === "saved"
+                    ? savedSettingPeriodOptions
+                    : discoverSettingPeriodOptions}
+                {#if settingPlaceOptions.length > 0 || activeSettingPlace.trim() !== ""}
+                  <div
+                    role="group"
+                    aria-label={view === "saved"
+                      ? "Filter shortlist by setting place"
+                      : "Filter recommendations by setting place"}
+                    data-setting-place-filters
+                    class="flex flex-wrap items-center gap-1.5"
+                  >
+                    <span class="text-xs font-medium text-surface-700-300">Setting:</span>
+                    {#each settingPlaceOptions as opt (opt.value)}
+                      {@const active =
+                        activeSettingPlace.trim().toLowerCase() ===
+                        opt.value.toLowerCase()}
+                      <button
+                        type="button"
+                        data-setting-place-pill={opt.value}
+                        aria-pressed={active}
+                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                          active
+                            ? "border-primary-500/70 preset-filled-primary-500"
+                            : "border-surface-400-600/40 preset-tonal-surface"
+                        }`}
+                        onclick={() => toggleSettingPlaceForView(view, opt.value)}
+                      >
+                        {opt.value}
+                      </button>
+                    {/each}
+                    {#if activeSettingPlace.trim() && !settingPlaceOptions.some((opt) => opt.value.toLowerCase() === activeSettingPlace.trim().toLowerCase())}
+                      <button
+                        type="button"
+                        data-setting-place-pill={activeSettingPlace.trim()}
+                        aria-pressed={true}
+                        class="btn btn-xs btn-reflow min-h-9 border border-primary-500/70 preset-filled-primary-500"
+                        onclick={() =>
+                          toggleSettingPlaceForView(view, activeSettingPlace.trim())}
+                      >
+                        {activeSettingPlace.trim()}
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+                {#if settingPeriodOptions.length > 0 || activeSettingPeriod.trim() !== ""}
+                  <div
+                    role="group"
+                    aria-label={view === "saved"
+                      ? "Filter shortlist by historical period"
+                      : "Filter recommendations by historical period"}
+                    data-setting-period-filters
+                    class="flex flex-wrap items-center gap-1.5"
+                  >
+                    <span class="text-xs font-medium text-surface-700-300">Era:</span>
+                    {#each settingPeriodOptions as opt (opt.value)}
+                      {@const active =
+                        activeSettingPeriod.trim().toLowerCase() ===
+                        opt.value.toLowerCase()}
+                      <button
+                        type="button"
+                        data-setting-period-pill={opt.value}
+                        aria-pressed={active}
+                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                          active
+                            ? "border-primary-500/70 preset-filled-primary-500"
+                            : "border-surface-400-600/40 preset-tonal-surface"
+                        }`}
+                        onclick={() => toggleSettingPeriodForView(view, opt.value)}
+                      >
+                        {opt.value}
+                      </button>
+                    {/each}
+                    {#if activeSettingPeriod.trim() && !settingPeriodOptions.some((opt) => opt.value.toLowerCase() === activeSettingPeriod.trim().toLowerCase())}
+                      <button
+                        type="button"
+                        data-setting-period-pill={activeSettingPeriod.trim()}
+                        aria-pressed={true}
+                        class="btn btn-xs btn-reflow min-h-9 border border-primary-500/70 preset-filled-primary-500"
+                        onclick={() =>
+                          toggleSettingPeriodForView(view, activeSettingPeriod.trim())}
+                      >
+                        {activeSettingPeriod.trim()}
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
               {/if}
               {#if view === "discover" && !digestVisible}
                 <LabeledSelect
@@ -17091,6 +17357,81 @@
                   {#if book.original_language || book.country}
                     <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-600-400" data-book-world-origin={book.id}>
                       {#if book.original_language}<span>{book.original_language}</span>{/if}{#if book.original_language && book.country}<span aria-hidden="true"> · </span>{/if}{#if book.country}<span>{book.country}</span>{/if}
+                    </div>
+                  {/if}
+                  {#if normalizeSettingFacets(book.setting_places).length > 0 || normalizeSettingFacets(book.setting_periods).length > 0}
+                    {@const bookSettingPlaces = normalizeSettingFacets(book.setting_places)}
+                    {@const bookSettingPeriods = normalizeSettingFacets(book.setting_periods)}
+                    <div
+                      class="mt-1.5 flex flex-wrap items-center gap-1"
+                      data-book-setting-facets={book.id}
+                    >
+                      {#each bookSettingPlaces as place (place)}
+                        {@const placeActive =
+                          (view === "saved"
+                            ? savedSettingPlace
+                            : discoverSettingPlace
+                          )
+                            .trim()
+                            .toLowerCase() === place.toLowerCase()}
+                        {#if view === "discover" || view === "saved"}
+                          <button
+                            type="button"
+                            data-book-setting-place-badge={book.id}
+                            aria-pressed={placeActive}
+                            title="Open Library narrative setting (read-only)"
+                            class={`badge badge-sm border text-xs transition ${
+                              placeActive
+                                ? "border-primary-500/70 preset-filled-primary-500"
+                                : "border-secondary-500/30 preset-tonal-secondary hover:border-secondary-500/60"
+                            }`}
+                            onclick={() => toggleSettingPlaceForView(view, place)}
+                          >
+                            {place}
+                          </button>
+                        {:else}
+                          <span
+                            data-book-setting-place-badge={book.id}
+                            title="Open Library narrative setting (read-only)"
+                            class="badge badge-sm border border-secondary-500/30 preset-tonal-secondary text-xs"
+                          >
+                            {place}
+                          </span>
+                        {/if}
+                      {/each}
+                      {#each bookSettingPeriods as period (period)}
+                        {@const periodActive =
+                          (view === "saved"
+                            ? savedSettingPeriod
+                            : discoverSettingPeriod
+                          )
+                            .trim()
+                            .toLowerCase() === period.toLowerCase()}
+                        {#if view === "discover" || view === "saved"}
+                          <button
+                            type="button"
+                            data-book-setting-period-badge={book.id}
+                            aria-pressed={periodActive}
+                            title="Open Library historical period (read-only)"
+                            class={`badge badge-sm border text-xs transition ${
+                              periodActive
+                                ? "border-primary-500/70 preset-filled-primary-500"
+                                : "border-tertiary-500/30 preset-tonal-tertiary hover:border-tertiary-500/60"
+                            }`}
+                            onclick={() => toggleSettingPeriodForView(view, period)}
+                          >
+                            {period}
+                          </button>
+                        {:else}
+                          <span
+                            data-book-setting-period-badge={book.id}
+                            title="Open Library historical period (read-only)"
+                            class="badge badge-sm border border-tertiary-500/30 preset-tonal-tertiary text-xs"
+                          >
+                            {period}
+                          </span>
+                        {/if}
+                      {/each}
                     </div>
                   {/if}
                 </div>

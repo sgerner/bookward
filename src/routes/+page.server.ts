@@ -16,6 +16,7 @@ import {
   type SavedFilterPreset,
 } from "#lib/filter-presets.js";
 import { MAX_COUNTRY_LENGTH, MAX_ORIGINAL_LANGUAGE_LENGTH } from "#lib/world-coverage.js";
+import { MAX_SETTING_FACET_LENGTH } from "#lib/setting-facets.js";
 import {
   MAX_AWARD_NAME_LENGTH,
   normalizeHonorLevelFilter,
@@ -684,6 +685,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedDiscoverCountry = isDiscoverFilterEligible
     ? (url.searchParams.get("country")?.trim() ?? "").slice(0, MAX_COUNTRY_LENGTH)
     : "";
+  const requestedDiscoverSettingPlace = isDiscoverFilterEligible
+    ? (url.searchParams.get("setting_place")?.trim() ?? "").slice(0, MAX_SETTING_FACET_LENGTH)
+    : "";
+  const requestedDiscoverSettingPeriod = isDiscoverFilterEligible
+    ? (url.searchParams.get("setting_period")?.trim() ?? "").slice(0, MAX_SETTING_FACET_LENGTH)
+    : "";
   const requestedDiscoverSort: DiscoverSort = isDiscoverFilterEligible
     ? readDiscoverSort(url.searchParams.get("sort"))
     : "score";
@@ -704,6 +711,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     requestedDiscoverTranslatedOnly ||
     requestedDiscoverOriginalLanguage !== "" ||
     requestedDiscoverCountry !== "" ||
+    requestedDiscoverSettingPlace !== "" ||
+    requestedDiscoverSettingPeriod !== "" ||
     requestedDiscoverSort !== "score";
   const discoverFilteredSliceRequest = hasRequestedDiscoverUrlFilter
     ? (() => {
@@ -780,6 +789,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         }
         if (requestedDiscoverCountry) {
           params.set("country", requestedDiscoverCountry);
+        }
+        if (requestedDiscoverSettingPlace) {
+          params.set("setting_place", requestedDiscoverSettingPlace);
+        }
+        if (requestedDiscoverSettingPeriod) {
+          params.set("setting_period", requestedDiscoverSettingPeriod);
         }
         if (requestedDiscoverSort !== "score") {
           params.set("sort", requestedDiscoverSort);
@@ -1038,6 +1053,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only: boolean;
     original_language: string;
     country: string;
+    setting_place: string;
+    setting_period: string;
     sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
@@ -1076,6 +1093,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             translated_only: requestedDiscoverTranslatedOnly,
             original_language: requestedDiscoverOriginalLanguage,
             country: requestedDiscoverCountry,
+            setting_place: requestedDiscoverSettingPlace,
+            setting_period: requestedDiscoverSettingPeriod,
             sort: requestedDiscoverSort,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
@@ -1113,6 +1132,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             translated_only: requestedDiscoverTranslatedOnly,
             original_language: requestedDiscoverOriginalLanguage,
             country: requestedDiscoverCountry,
+            setting_place: requestedDiscoverSettingPlace,
+            setting_period: requestedDiscoverSettingPeriod,
             sort: requestedDiscoverSort,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
@@ -1153,6 +1174,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only: boolean;
     original_language: string;
     country: string;
+    setting_place: string;
+    setting_period: string;
     sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
@@ -1183,6 +1206,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       translated_only: requestedDiscoverTranslatedOnly,
       original_language: requestedDiscoverOriginalLanguage,
       country: requestedDiscoverCountry,
+      setting_place: requestedDiscoverSettingPlace,
+      setting_period: requestedDiscoverSettingPeriod,
       sort: requestedDiscoverSort,
       items: mappedSimilarSlice.items,
       has_more: mappedSimilarSlice.has_more,
@@ -1206,6 +1231,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only: boolean;
     original_language: string;
     country: string;
+    setting_place: string;
+    setting_period: string;
     sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
@@ -1243,6 +1270,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       translated_only: requestedDiscoverTranslatedOnly,
       original_language: requestedDiscoverOriginalLanguage,
       country: requestedDiscoverCountry,
+      setting_place: requestedDiscoverSettingPlace,
+      setting_period: requestedDiscoverSettingPeriod,
       sort: requestedDiscoverSort,
       items: mappedFilteredSlice.items,
       has_more: mappedFilteredSlice.has_more,
@@ -1264,6 +1293,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only?: boolean;
     original_language?: string;
     country?: string;
+    setting_place?: string;
+    setting_period?: string;
     sort?: DiscoverSort;
     items: typeof books;
     has_more: boolean;

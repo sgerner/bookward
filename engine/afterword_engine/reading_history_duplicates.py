@@ -1498,12 +1498,14 @@ def merge_reading_history_entries(
                     if updated_keeper_row is not None
                     else target_meta["identity_hash"]
                 )
+                target_meta_keys = set(target_meta.keys())
                 con.execute(
                     "INSERT OR REPLACE INTO read_metadata "
                     "(read_id, verified_work_id, identity_provider, identity_provider_id, "
                     "identity_evidence, metadata_provenance, identity_hash, description, "
-                    "description_kind, genres, cover_url, release_date, date_kind, metadata_checked_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "description_kind, genres, setting_places, setting_periods, cover_url, "
+                    "release_date, date_kind, metadata_checked_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         keeper_id,
                         target_meta["verified_work_id"],
@@ -1515,6 +1517,8 @@ def merge_reading_history_entries(
                         target_meta["description"],
                         target_meta["description_kind"],
                         target_meta["genres"],
+                        target_meta["setting_places"] if "setting_places" in target_meta_keys else "[]",
+                        target_meta["setting_periods"] if "setting_periods" in target_meta_keys else "[]",
                         target_meta["cover_url"],
                         target_meta["release_date"],
                         target_meta["date_kind"],

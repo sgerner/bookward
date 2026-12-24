@@ -26,6 +26,11 @@ from .identity import (
 )
 from .ingestion import parse_page_count
 from .ranking import normalize_subjects
+from .covers import (
+    METADATA_SETTING_PERIOD_LIMIT,
+    METADATA_SETTING_PLACE_LIMIT,
+    normalize_setting_facets,
+)
 from .world_coverage import (
     is_translated_book,
     normalize_country,
@@ -362,6 +367,8 @@ def _matches_recommendation_filter(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    setting_place: str | None = None,
+    setting_period: str | None = None,
     on_loan_only: bool = False,
     on_hold_only: bool = False,
     award: str | None = None,
@@ -388,6 +395,8 @@ def _matches_recommendation_filter(
         normalize_original_language(original_language) or ""
     ).casefold()
     country_norm = (normalize_country(country) or "").casefold()
+    setting_place_norm = (setting_place or "").strip().casefold()
+    setting_period_norm = (setting_period or "").strip().casefold()
     excluded_norms = {
         value.strip().casefold()
         for value in (exclude_genres or ())
@@ -411,6 +420,8 @@ def _matches_recommendation_filter(
         and not translated_only
         and not original_language_norm
         and not country_norm
+        and not setting_place_norm
+        and not setting_period_norm
         and not on_loan_only
         and not on_hold_only
         and not award_norm
@@ -468,6 +479,20 @@ def _matches_recommendation_filter(
         item_country = (normalize_country(item.get("country")) or "").casefold()
         if item_country != country_norm:
             return False
+    setting_places = normalize_setting_facets(
+        item.get("setting_places"), limit=METADATA_SETTING_PLACE_LIMIT
+    )
+    setting_periods = normalize_setting_facets(
+        item.get("setting_periods"), limit=METADATA_SETTING_PERIOD_LIMIT
+    )
+    if setting_place_norm and not any(
+        value.casefold() == setting_place_norm for value in setting_places
+    ):
+        return False
+    if setting_period_norm and not any(
+        value.casefold() == setting_period_norm for value in setting_periods
+    ):
+        return False
     if published_after is not None or published_before is not None:
         release_year = _parse_publication_year(
             item.get("release_date"),
@@ -574,6 +599,7 @@ def _matches_recommendation_filter(
             f"{item.get('title', '')} {item.get('author', '')} "
             f"{item.get('narrator') or ''} {item.get('translator') or ''} "
             f"{item.get('original_language') or ''} {item.get('country') or ''} "
+            f"{' '.join(setting_places)} {' '.join(setting_periods)} "
             f"{series_label} {series_name} "
             f"{' '.join(genres)} {item.get('description', '')} {item.get('note', '')}"
         ).casefold()

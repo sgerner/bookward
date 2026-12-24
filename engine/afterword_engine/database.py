@@ -187,6 +187,7 @@ BOOK_HOLDS_MIGRATION_VERSION = 75
 SHELF_INVENTORY_MIGRATION_VERSION = 76
 BOOK_AWARDS_MIGRATION_VERSION = 77
 LANGUAGE_COUNTRY_MIGRATION_VERSION = 78
+SETTING_FACETS_MIGRATION_VERSION = 79
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -2982,6 +2983,19 @@ MIGRATIONS = [
         ALTER TABLE reads ADD COLUMN country TEXT;
         ALTER TABLE candidates ADD COLUMN original_language TEXT;
         ALTER TABLE candidates ADD COLUMN country TEXT;
+        """,
+    ),
+    (
+        SETTING_FACETS_MIGRATION_VERSION,
+        """
+        ALTER TABLE read_metadata ADD COLUMN setting_places TEXT NOT NULL DEFAULT '[]'
+            CHECK(json_valid(setting_places));
+        ALTER TABLE read_metadata ADD COLUMN setting_periods TEXT NOT NULL DEFAULT '[]'
+            CHECK(json_valid(setting_periods));
+        ALTER TABLE candidate_quality ADD COLUMN setting_places TEXT NOT NULL DEFAULT '[]'
+            CHECK(json_valid(setting_places));
+        ALTER TABLE candidate_quality ADD COLUMN setting_periods TEXT NOT NULL DEFAULT '[]'
+            CHECK(json_valid(setting_periods));
         """,
     ),
 ]

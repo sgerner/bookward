@@ -101,10 +101,13 @@ from . import covers as covers_module
 from .covers import (
     METADATA_GENRE_LIMIT,
     METADATA_NORMALIZATION_VERSION,
+    METADATA_SETTING_PERIOD_LIMIT,
+    METADATA_SETTING_PLACE_LIMIT,
     _extract_openlibrary_author_refs,
     _publication_date,
     is_weak_cover_url,
     metadata_client,
+    normalize_setting_facets,
     parse_page_count,
     resolve_book_metadata,
     resolve_openlibrary_work_metadata,
@@ -7200,6 +7203,8 @@ def _persist_read_metadata_attempt(
     description: str,
     description_kind: str,
     genres: list[str],
+    setting_places: list[str],
+    setting_periods: list[str],
     cover_url: str,
     release_date: str,
     date_kind: str,
@@ -7225,6 +7230,22 @@ def _persist_read_metadata_attempt(
 
         previous_genres = normalize_subjects(existing["genres"] if existing else [], limit=METADATA_GENRE_LIMIT)
         merged_genres = normalize_subjects(previous_genres + genres, limit=METADATA_GENRE_LIMIT)
+        previous_setting_places = normalize_setting_facets(
+            existing["setting_places"] if existing else [],
+            limit=METADATA_SETTING_PLACE_LIMIT,
+        )
+        merged_setting_places = normalize_setting_facets(
+            previous_setting_places + setting_places,
+            limit=METADATA_SETTING_PLACE_LIMIT,
+        )
+        previous_setting_periods = normalize_setting_facets(
+            existing["setting_periods"] if existing else [],
+            limit=METADATA_SETTING_PERIOD_LIMIT,
+        )
+        merged_setting_periods = normalize_setting_facets(
+            previous_setting_periods + setting_periods,
+            limit=METADATA_SETTING_PERIOD_LIMIT,
+        )
         previous_description = existing["description"] if existing else ""
         previous_cover = existing["cover_url"] if existing else ""
         previous_release = existing["release_date"] if existing else ""
@@ -7252,6 +7273,8 @@ def _persist_read_metadata_attempt(
         fields_added = {
             "description": bool(description and (not previous_description or description_upgrade)),
             "genres": merged_genres != previous_genres,
+            "setting_places": merged_setting_places != previous_setting_places,
+            "setting_periods": merged_setting_periods != previous_setting_periods,
             "cover_url": bool(new_cover and new_cover != previous_cover),
             "release_date": bool(release_date and not previous_release),
         }
@@ -7292,9 +7315,9 @@ def _persist_read_metadata_attempt(
             """INSERT INTO read_metadata(
                 read_id,verified_work_id,identity_provider,identity_provider_id,
                 identity_evidence,metadata_provenance,identity_hash,
-                description,description_kind,genres,cover_url,release_date,
-                date_kind,metadata_checked_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                description,description_kind,genres,setting_places,setting_periods,
+                cover_url,release_date,date_kind,metadata_checked_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(read_id) DO UPDATE SET
                 verified_work_id=excluded.verified_work_id,
                 identity_provider=excluded.identity_provider,
@@ -7303,7 +7326,10 @@ def _persist_read_metadata_attempt(
                 metadata_provenance=excluded.metadata_provenance,
                 identity_hash=excluded.identity_hash,
                 description=excluded.description,description_kind=excluded.description_kind,
-                genres=excluded.genres,cover_url=excluded.cover_url,
+                genres=excluded.genres,
+                setting_places=excluded.setting_places,
+                setting_periods=excluded.setting_periods,
+                cover_url=excluded.cover_url,
                 release_date=excluded.release_date,date_kind=excluded.date_kind,
                 metadata_checked_at=excluded.metadata_checked_at""",
             (
@@ -7312,13 +7338,15 @@ def _persist_read_metadata_attempt(
                 json.dumps(stored_provenance, ensure_ascii=False, separators=(",", ":")),
                 identity_hash, new_description, new_description_kind,
                 json.dumps(merged_genres, ensure_ascii=False, separators=(",", ":")),
+                json.dumps(merged_setting_places, ensure_ascii=False, separators=(",", ":")),
+                json.dumps(merged_setting_periods, ensure_ascii=False, separators=(",", ":")),
                 new_cover, new_release, new_date_kind, checked_timestamp,
             ),
         )
         provenance_item = dict(metadata)
         provenance_item["_metadata_provenance"] = metadata.get("metadata_provenance", {})
         for field, contributed in fields_added.items():
-            if contributed:
+            if contributed and field in {"description", "genres", "cover_url", "release_date"}:
                 _persist_metadata_field_provenance(
                     con,
                     "read",
@@ -7562,6 +7590,12 @@ async def refresh_read_metadata(
             description = str(metadata.get("description") or "").strip()
             description_kind = str(metadata.get("description_kind") or "")
             genres = normalize_subjects(metadata.get("genres", []), limit=METADATA_GENRE_LIMIT)
+            setting_places = normalize_setting_facets(
+                metadata.get("setting_places", []), limit=METADATA_SETTING_PLACE_LIMIT
+            )
+            setting_periods = normalize_setting_facets(
+                metadata.get("setting_periods", []), limit=METADATA_SETTING_PERIOD_LIMIT
+            )
             cover_url = safe_cover_url(metadata.get("cover_url", ""))
             release_date = str(metadata.get("release_date") or "")
             date_kind = str(metadata.get("date_kind") or "")
@@ -7580,6 +7614,8 @@ async def refresh_read_metadata(
                 description,
                 description_kind,
                 genres,
+                setting_places,
+                setting_periods,
                 cover_url,
                 release_date,
                 date_kind,
@@ -11984,6 +12020,28 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
                     + normalize_subjects(metadata.get("genres", []), limit=METADATA_GENRE_LIMIT),
                     limit=METADATA_GENRE_LIMIT,
                 )
+                enriched["setting_places"] = normalize_setting_facets(
+                    normalize_setting_facets(
+                        enriched.get("setting_places", []),
+                        limit=METADATA_SETTING_PLACE_LIMIT,
+                    )
+                    + normalize_setting_facets(
+                        metadata.get("setting_places", []),
+                        limit=METADATA_SETTING_PLACE_LIMIT,
+                    ),
+                    limit=METADATA_SETTING_PLACE_LIMIT,
+                )
+                enriched["setting_periods"] = normalize_setting_facets(
+                    normalize_setting_facets(
+                        enriched.get("setting_periods", []),
+                        limit=METADATA_SETTING_PERIOD_LIMIT,
+                    )
+                    + normalize_setting_facets(
+                        metadata.get("setting_periods", []),
+                        limit=METADATA_SETTING_PERIOD_LIMIT,
+                    ),
+                    limit=METADATA_SETTING_PERIOD_LIMIT,
+                )
                 resolved_page_count = parse_page_count(metadata.get("page_count"))
                 if parse_page_count(enriched.get("page_count")) is None and resolved_page_count is not None:
                     enriched["page_count"] = resolved_page_count
@@ -12911,7 +12969,9 @@ def _prepare_missing_candidate_metadata_inputs(
         "q.provider AS _expected_provider,q.provider_id AS _expected_provider_id,"
         "q.metadata_provider AS _legacy_metadata_provider,"
         "q.metadata_provider_id AS _legacy_metadata_provider_id,"
-        "q.metadata_version AS _metadata_version "
+        "q.metadata_version AS _metadata_version,"
+        "COALESCE(q.setting_places,'[]') AS _existing_setting_places,"
+        "COALESCE(q.setting_periods,'[]') AS _existing_setting_periods "
         "FROM candidates c "
         "LEFT JOIN sources s ON s.id=c.source_id "
         "JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -12999,6 +13059,36 @@ def _persist_missing_candidate_metadata(
             item_genres = normalize_subjects(item.get("genres", []), limit=METADATA_GENRE_LIMIT)
             genres = normalize_subjects(previous_genres + item_genres, limit=METADATA_GENRE_LIMIT)
             genres_json = json.dumps(genres, ensure_ascii=False, separators=(",", ":"))
+            previous_setting_places = normalize_setting_facets(
+                previous.get("_existing_setting_places", []),
+                limit=METADATA_SETTING_PLACE_LIMIT,
+            )
+            item_setting_places = normalize_setting_facets(
+                item.get("setting_places", []),
+                limit=METADATA_SETTING_PLACE_LIMIT,
+            )
+            setting_places = normalize_setting_facets(
+                previous_setting_places + item_setting_places,
+                limit=METADATA_SETTING_PLACE_LIMIT,
+            )
+            setting_places_json = json.dumps(
+                setting_places, ensure_ascii=False, separators=(",", ":")
+            )
+            previous_setting_periods = normalize_setting_facets(
+                previous.get("_existing_setting_periods", []),
+                limit=METADATA_SETTING_PERIOD_LIMIT,
+            )
+            item_setting_periods = normalize_setting_facets(
+                item.get("setting_periods", []),
+                limit=METADATA_SETTING_PERIOD_LIMIT,
+            )
+            setting_periods = normalize_setting_facets(
+                previous_setting_periods + item_setting_periods,
+                limit=METADATA_SETTING_PERIOD_LIMIT,
+            )
+            setting_periods_json = json.dumps(
+                setting_periods, ensure_ascii=False, separators=(",", ":")
+            )
             metadata_provider = str(item.get("_metadata_provider", "") or "")
             metadata_provider_id = str(item.get("_metadata_provider_id", "") or "")
             cover_changed = bool(
@@ -13013,12 +13103,22 @@ def _persist_missing_candidate_metadata(
             description_changed = bool(description and (not previous.get("description") or description_upgrade))
             release_changed = bool(release_date and not previous.get("release_date"))
             genres_changed = len(genres) > len(previous_genres)
+            setting_facets_changed = (
+                setting_places != previous_setting_places
+                or setting_periods != previous_setting_periods
+            )
             incoming_page_count = parse_page_count(item.get("page_count"))
             page_count_changed = bool(
                 incoming_page_count is not None
                 and parse_page_count(previous.get("page_count")) is None
             )
-            if description_changed or cover_changed or release_changed or genres_changed:
+            if (
+                description_changed
+                or cover_changed
+                or release_changed
+                or genres_changed
+                or setting_facets_changed
+            ):
                 changed_ids.add(int(item["id"]))
             con.execute(
                 """UPDATE candidates SET
@@ -13097,6 +13197,8 @@ def _persist_missing_candidate_metadata(
             con.execute(
                 """UPDATE candidate_quality SET metadata_checked_at=?,metadata_version=?,
                     metadata_retry_status=?,
+                    setting_places=?,
+                    setting_periods=?,
                     metadata_provider=CASE WHEN ?=1 AND ?!='' THEN ? ELSE metadata_provider END,
                     metadata_provider_id=CASE WHEN ?=1 AND ?!='' THEN ? ELSE metadata_provider_id END,
                     updated_at=CURRENT_TIMESTAMP
@@ -13105,6 +13207,8 @@ def _persist_missing_candidate_metadata(
                     reference_time.isoformat(timespec="microseconds"),
                     METADATA_NORMALIZATION_VERSION,
                     metadata_retry_status,
+                    setting_places_json,
+                    setting_periods_json,
                     int(description_changed),
                     metadata_provider,
                     metadata_provider,
@@ -13610,6 +13714,46 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                     candidate["id"],
                 ),
             )
+        if candidate:
+            scan_setting_places = normalize_setting_facets(
+                item.get("setting_places", []), limit=METADATA_SETTING_PLACE_LIMIT
+            )
+            scan_setting_periods = normalize_setting_facets(
+                item.get("setting_periods", []), limit=METADATA_SETTING_PERIOD_LIMIT
+            )
+            if scan_setting_places or scan_setting_periods:
+                existing_quality = con.execute(
+                    "SELECT setting_places, setting_periods FROM candidate_quality WHERE candidate_id=?",
+                    (candidate["id"],),
+                ).fetchone()
+                merged_scan_places = normalize_setting_facets(
+                    normalize_setting_facets(
+                        existing_quality["setting_places"] if existing_quality else [],
+                        limit=METADATA_SETTING_PLACE_LIMIT,
+                    )
+                    + scan_setting_places,
+                    limit=METADATA_SETTING_PLACE_LIMIT,
+                )
+                merged_scan_periods = normalize_setting_facets(
+                    normalize_setting_facets(
+                        existing_quality["setting_periods"] if existing_quality else [],
+                        limit=METADATA_SETTING_PERIOD_LIMIT,
+                    )
+                    + scan_setting_periods,
+                    limit=METADATA_SETTING_PERIOD_LIMIT,
+                )
+                con.execute(
+                    """UPDATE candidate_quality SET
+                        setting_places=?,
+                        setting_periods=?,
+                        updated_at=CURRENT_TIMESTAMP
+                    WHERE candidate_id=?""",
+                    (
+                        json.dumps(merged_scan_places, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(merged_scan_periods, ensure_ascii=False, separators=(",", ":")),
+                        candidate["id"],
+                    ),
+                )
         if candidate and checked_at:
             retry_status = (
                 _candidate_metadata_retry_status(item)

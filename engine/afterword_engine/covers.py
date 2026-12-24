@@ -74,6 +74,9 @@ _HTTPX_URL_TYPE = httpx.URL
 METADATA_USER_AGENT = "Bookward/0.1 (+self-hosted book recommender)"
 METADATA_NORMALIZATION_VERSION = "catalog-metadata-v1"
 METADATA_GENRE_LIMIT = 12
+METADATA_SETTING_PLACE_LIMIT = 8
+METADATA_SETTING_PERIOD_LIMIT = 8
+METADATA_SETTING_MAX_LENGTH = 80
 SOURCE_PAYLOAD_LIMIT_BYTES = 8192
 OPEN_LIBRARY_MIN_REQUEST_INTERVAL_SECONDS = 1.0
 _CATALOG_PROVIDER_FAILURE_STATUSES = frozenset({
@@ -515,6 +518,56 @@ def _catalog_genres(value: object, limit: int = 8) -> list[str]:
     return [_clean_metadata_text(genre, 80) for genre in values]
 
 
+def normalize_setting_facets(
+    value: object,
+    *,
+    limit: int = METADATA_SETTING_PLACE_LIMIT,
+) -> list[str]:
+    """Normalize, trim, deduplicate, and cap Open Library setting place/time facets."""
+
+    if value is None or isinstance(value, bool):
+        return []
+    raw_items: list[object]
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return []
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return []
+            if not isinstance(parsed, list):
+                return []
+            raw_items = parsed
+        else:
+            raw_items = [stripped]
+    elif isinstance(value, (list, tuple)):
+        raw_items = list(value)
+    else:
+        return []
+
+    max_items = max(0, int(limit))
+    if max_items == 0:
+        return []
+    facets: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if item is None or isinstance(item, bool):
+            continue
+        cleaned = _clean_metadata_text(item, METADATA_SETTING_MAX_LENGTH)
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        facets.append(cleaned)
+        if len(facets) >= max_items:
+            break
+    return facets
+
+
 _UNKNOWN_COVER_AUTHOR_RE = re.compile(
     r"^(?:unknown(?:\s+author)?|n/?a|none|null|various(?:\s+authors?)?|anonymous|staff)$",
     re.IGNORECASE,
@@ -663,7 +716,7 @@ async def _lookup_open_library_record(
         ("isbn" if isbn else "title"): isbn or query_title[:500],
         **({} if isbn else {"author": query_author[:300]}),
         "limit": 5,
-        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13,language,number_of_pages_median",
+        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,place,time,isbn,isbn13,language,number_of_pages_median",
     }
     try:
         if client is None:
@@ -736,6 +789,12 @@ async def _lookup_open_library_record(
         description_kind = "synopsis" if synopsis else "opening_sentence" if opening_sentence else ""
         provider_id = str(doc.get("key") or "")
         genres = _catalog_genres(doc.get("subject"), limit=METADATA_GENRE_LIMIT)
+        setting_places = normalize_setting_facets(
+            doc.get("place"), limit=METADATA_SETTING_PLACE_LIMIT
+        )
+        setting_periods = normalize_setting_facets(
+            doc.get("time"), limit=METADATA_SETTING_PERIOD_LIMIT
+        )
         series_tags = extract_series_subjects(doc.get("subject"))
         identifiers = _isbn_provenance_values(isbn, returned_isbns)
         doc_languages = sorted(catalog_language_codes(doc.get("language")))
@@ -752,6 +811,10 @@ async def _lookup_open_library_record(
             "publication_date_source_field": release_date_source_field if release_date else "",
             "cover_id": str(doc.get("cover_i") or "")[:40],
         }
+        if setting_places:
+            raw_payload["setting_places"] = setting_places
+        if setting_periods:
+            raw_payload["setting_periods"] = setting_periods
         if doc_languages:
             raw_payload["languages"] = doc_languages
         if series_tags:
@@ -767,6 +830,8 @@ async def _lookup_open_library_record(
             "date_kind": date_kind or "",
             "release_date_source_field": release_date_source_field if release_date else "",
             "genres": genres,
+            "setting_places": setting_places,
+            "setting_periods": setting_periods,
             "page_count": page_count,
             "provider": "openlibrary",
             "provider_id": provider_id,
@@ -1124,6 +1189,8 @@ async def resolve_book_metadata(
         "release_date_source_field": "",
         "date_kind": "",
         "genres": [],
+        "setting_places": [],
+        "setting_periods": [],
         "page_count": None,
         "provider": "",
         "provider_id": "",
@@ -1140,6 +1207,10 @@ async def resolve_book_metadata(
         "description_candidate": {},
         "genres_provider": "",
         "genres_provider_id": "",
+        "setting_places_provider": "",
+        "setting_places_provider_id": "",
+        "setting_periods_provider": "",
+        "setting_periods_provider_id": "",
         "cover_provider": "",
         "cover_provider_id": "",
         "release_date_provider": "",
@@ -1380,6 +1451,48 @@ async def resolve_book_metadata(
         result["genres_provider"] = genre_sources[0]["provider"]
         result["genres_provider_id"] = genre_sources[0]["provider_id"]
 
+    catalog_setting_places: list[str] = []
+    setting_places_source: tuple[str, str] | None = None
+    catalog_setting_periods: list[str] = []
+    setting_periods_source: tuple[str, str] | None = None
+    for record in records:
+        if len(catalog_setting_places) < METADATA_SETTING_PLACE_LIMIT:
+            place_additions = normalize_setting_facets(
+                record.get("setting_places"), limit=METADATA_SETTING_PLACE_LIMIT
+            )
+            prior_places = len(catalog_setting_places)
+            catalog_setting_places = normalize_setting_facets(
+                catalog_setting_places + place_additions,
+                limit=METADATA_SETTING_PLACE_LIMIT,
+            )
+            if len(catalog_setting_places) > prior_places and setting_places_source is None:
+                setting_places_source = (
+                    str(record.get("provider") or ""),
+                    str(record.get("provider_id") or ""),
+                )
+        if len(catalog_setting_periods) < METADATA_SETTING_PERIOD_LIMIT:
+            period_additions = normalize_setting_facets(
+                record.get("setting_periods"), limit=METADATA_SETTING_PERIOD_LIMIT
+            )
+            prior_periods = len(catalog_setting_periods)
+            catalog_setting_periods = normalize_setting_facets(
+                catalog_setting_periods + period_additions,
+                limit=METADATA_SETTING_PERIOD_LIMIT,
+            )
+            if len(catalog_setting_periods) > prior_periods and setting_periods_source is None:
+                setting_periods_source = (
+                    str(record.get("provider") or ""),
+                    str(record.get("provider_id") or ""),
+                )
+    result["setting_places"] = catalog_setting_places
+    if setting_places_source:
+        result["setting_places_provider"] = setting_places_source[0]
+        result["setting_places_provider_id"] = setting_places_source[1]
+    result["setting_periods"] = catalog_setting_periods
+    if setting_periods_source:
+        result["setting_periods_provider"] = setting_periods_source[0]
+        result["setting_periods_provider_id"] = setting_periods_source[1]
+
     page_count_record = next(
         (record for record in records if parse_page_count(record.get("page_count")) is not None),
         None,
@@ -1467,6 +1580,22 @@ async def resolve_book_metadata(
         fields["release_date"] = _field_provenance(
             str(result["release_date_provider"]), str(result["release_date_provider_id"]), result["release_date"],
             kind=str(result["date_kind"]), source_field=str(result["release_date_source_field"] or ""),
+        )
+    if result["setting_places_provider"]:
+        fields["setting_places"] = _field_provenance(
+            str(result["setting_places_provider"]),
+            str(result["setting_places_provider_id"]),
+            result["setting_places"],
+            kind="subject_places",
+            source_field="place",
+        )
+    if result["setting_periods_provider"]:
+        fields["setting_periods"] = _field_provenance(
+            str(result["setting_periods_provider"]),
+            str(result["setting_periods_provider_id"]),
+            result["setting_periods"],
+            kind="subject_times",
+            source_field="time",
         )
     result["metadata_provenance"] = {
         "fetched_at": _utc_now(),
@@ -1564,6 +1693,8 @@ async def resolve_openlibrary_work_metadata(
         "release_date_source_field": "",
         "date_kind": "",
         "genres": [],
+        "setting_places": [],
+        "setting_periods": [],
         "provider": "openlibrary",
         "provider_id": work_id,
         "work_id": work_id,
@@ -1576,6 +1707,10 @@ async def resolve_openlibrary_work_metadata(
         "description_kind": "",
         "genres_provider": "",
         "genres_provider_id": "",
+        "setting_places_provider": "",
+        "setting_places_provider_id": "",
+        "setting_periods_provider": "",
+        "setting_periods_provider_id": "",
         "cover_provider": "",
         "cover_provider_id": "",
         "release_date_provider": "",
@@ -1717,6 +1852,12 @@ async def resolve_openlibrary_work_metadata(
                 genres = _catalog_genres(raw_subjects, limit=METADATA_GENRE_LIMIT)
                 trace["rejected_derivative_subject_count"] = 0
             work_series_tags = extract_series_subjects(raw_subjects)
+            setting_places = normalize_setting_facets(
+                payload.get("subject_places"), limit=METADATA_SETTING_PLACE_LIMIT
+            )
+            setting_periods = normalize_setting_facets(
+                payload.get("subject_times"), limit=METADATA_SETTING_PERIOD_LIMIT
+            )
             result.update({
                 "catalog_title": catalog_title,
                 "catalog_author": catalog_author,
@@ -1732,6 +1873,12 @@ async def resolve_openlibrary_work_metadata(
                 "genres": genres,
                 "genres_provider": "openlibrary" if genres else "",
                 "genres_provider_id": work_id if genres else "",
+                "setting_places": setting_places,
+                "setting_places_provider": "openlibrary" if setting_places else "",
+                "setting_places_provider_id": work_id if setting_places else "",
+                "setting_periods": setting_periods,
+                "setting_periods_provider": "openlibrary" if setting_periods else "",
+                "setting_periods_provider_id": work_id if setting_periods else "",
                 "cover_url": cover_url,
                 "cover_provider": "openlibrary" if cover_url else "",
                 "cover_provider_id": work_id if cover_url else "",
@@ -1747,6 +1894,14 @@ async def resolve_openlibrary_work_metadata(
                 fields["genres"] = _field_provenance(
                     "openlibrary", work_id, genres, kind="subjects", source_field="subjects",
                 )
+            if setting_places:
+                fields["setting_places"] = _field_provenance(
+                    "openlibrary", work_id, setting_places, kind="subject_places", source_field="subject_places",
+                )
+            if setting_periods:
+                fields["setting_periods"] = _field_provenance(
+                    "openlibrary", work_id, setting_periods, kind="subject_times", source_field="subject_times",
+                )
             if cover_url:
                 fields["cover_url"] = _field_provenance("openlibrary", work_id, cover_url, kind="cover", source_field="covers")
             if release_date:
@@ -1754,7 +1909,18 @@ async def resolve_openlibrary_work_metadata(
                     "openlibrary", work_id, release_date, kind=date_kind or "", source_field=release_date_source_field,
                 )
             trace["status"] = "matched"
-            trace["available_fields"] = [field for field in ("description", "genres", "cover_url", "release_date") if result.get(field)]
+            trace["available_fields"] = [
+                field
+                for field in (
+                    "description",
+                    "genres",
+                    "setting_places",
+                    "setting_periods",
+                    "cover_url",
+                    "release_date",
+                )
+                if result.get(field)
+            ]
             work_payload: dict[str, object] = {
                 "key": returned_id,
                 "title": catalog_title,
@@ -1766,6 +1932,10 @@ async def resolve_openlibrary_work_metadata(
                 "publication_date_source_field": release_date_source_field if release_date else "",
                 "cover_ids": [str(value)[:40] for value in raw_covers[:8]] if isinstance(raw_covers, list) else [],
             }
+            if setting_places:
+                work_payload["setting_places"] = setting_places
+            if setting_periods:
+                work_payload["setting_periods"] = setting_periods
             if work_series_tags:
                 work_payload["series_tags"] = work_series_tags
             source_payloads.append({

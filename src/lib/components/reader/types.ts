@@ -492,6 +492,8 @@ export type ReadingHistoryItem = {
   content_warnings?: string | null;
   page_count: number | null;
   genres: string[];
+  setting_places?: string[];
+  setting_periods?: string[];
   cover_url?: string | null;
   series_label?: string | null;
   series_name?: string | null;

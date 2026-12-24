@@ -337,8 +337,11 @@ from .embeddings import (
     verify_embedding_target_fence,
 )
 from .covers import (
+    METADATA_SETTING_PERIOD_LIMIT,
+    METADATA_SETTING_PLACE_LIMIT,
     canonical_book_source_url,
     fallback_cover_url,
+    normalize_setting_facets,
     parse_page_count,
     search_catalog_books,
     validate_google_books_api_key,
@@ -6727,6 +6730,12 @@ def _format_recommendation_item(
     else:
         formatted["known_author"] = bool(formatted.get("known_author", False))
     formatted["genres"] = normalize_subjects(raw_genres, limit=8)
+    formatted["setting_places"] = normalize_setting_facets(
+        formatted.get("setting_places"), limit=METADATA_SETTING_PLACE_LIMIT
+    )
+    formatted["setting_periods"] = normalize_setting_facets(
+        formatted.get("setting_periods"), limit=METADATA_SETTING_PERIOD_LIMIT
+    )
     formatted["isbn13"] = str(formatted.get("isbn13") or "").strip() or None
     formatted["isbn10"] = str(formatted.get("isbn10") or "").strip() or None
     formatted["note"] = str(formatted.get("note") or "")
@@ -7554,6 +7563,8 @@ def _prepare_tracked_recommendations(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    setting_place: str | None = None,
+    setting_period: str | None = None,
     on_loan_only: bool = False,
     on_hold_only: bool = False,
     award: str | None = None,
@@ -7633,6 +7644,8 @@ def _prepare_tracked_recommendations(
     clean_translated_only = bool(translated_only)
     clean_original_language = normalize_original_language(original_language)
     clean_country = normalize_country(country)
+    clean_setting_place = str(setting_place or "").strip()[:80] or None
+    clean_setting_period = str(setting_period or "").strip()[:80] or None
     clean_on_loan_only = bool(on_loan_only)
     clean_on_hold_only = bool(on_hold_only)
     clean_award = _validate_award_query(award)
@@ -7656,6 +7669,8 @@ def _prepare_tracked_recommendations(
         or clean_translated_only
         or clean_original_language is not None
         or clean_country is not None
+        or clean_setting_place is not None
+        or clean_setting_period is not None
         or clean_on_loan_only
         or clean_on_hold_only
         or clean_award is not None
@@ -8072,6 +8087,8 @@ def _prepare_tracked_recommendations(
             translated_only=clean_translated_only,
             original_language=clean_original_language,
             country=clean_country,
+            setting_place=clean_setting_place,
+            setting_period=clean_setting_period,
             on_loan_only=clean_on_loan_only,
             on_hold_only=clean_on_hold_only,
             award=clean_award,
@@ -8135,6 +8152,8 @@ def _prepare_tracked_recommendations(
         "translated_only": clean_translated_only,
         "original_language": clean_original_language,
         "country": clean_country,
+        "setting_place": clean_setting_place,
+        "setting_period": clean_setting_period,
         "on_loan_only": clean_on_loan_only,
         "on_hold_only": clean_on_hold_only,
         "award": clean_award,
@@ -8229,6 +8248,8 @@ def _complete_tracked_recommendations(
     translated_only = bool(prepared.get("translated_only"))
     original_language = prepared.get("original_language")
     country = prepared.get("country")
+    setting_place = prepared.get("setting_place")
+    setting_period = prepared.get("setting_period")
     on_loan_only = bool(prepared.get("on_loan_only"))
     on_hold_only = bool(prepared.get("on_hold_only"))
     award = prepared.get("award")
@@ -8342,6 +8363,8 @@ def _complete_tracked_recommendations(
                 or translated_only
                 or original_language is not None
                 or country is not None
+                or setting_place is not None
+                or setting_period is not None
                 or on_loan_only
                 or on_hold_only
                 or award is not None
@@ -8363,6 +8386,8 @@ def _complete_tracked_recommendations(
                         translated_only=translated_only,
                         original_language=original_language,
                         country=country,
+                        setting_place=setting_place,
+                        setting_period=setting_period,
                         on_loan_only=on_loan_only,
                         on_hold_only=on_hold_only,
                         award=award,
@@ -8385,6 +8410,8 @@ def _complete_tracked_recommendations(
                         translated_only=translated_only,
                         original_language=original_language,
                         country=country,
+                        setting_place=setting_place,
+                        setting_period=setting_period,
                         on_loan_only=on_loan_only,
                         on_hold_only=on_hold_only,
                         award=award,
@@ -8666,6 +8693,8 @@ def _complete_tracked_recommendations(
                     or translated_only
                     or original_language is not None
                     or country is not None
+                    or setting_place is not None
+                    or setting_period is not None
                     or on_loan_only
                     or on_hold_only
                     or award is not None
@@ -8687,6 +8716,8 @@ def _complete_tracked_recommendations(
                             translated_only=translated_only,
                             original_language=original_language,
                             country=country,
+                            setting_place=setting_place,
+                            setting_period=setting_period,
                             on_loan_only=on_loan_only,
                             on_hold_only=on_hold_only,
                             award=award,
@@ -8709,6 +8740,8 @@ def _complete_tracked_recommendations(
                             translated_only=translated_only,
                             original_language=original_language,
                             country=country,
+                            setting_place=setting_place,
+                            setting_period=setting_period,
                             on_loan_only=on_loan_only,
                             on_hold_only=on_hold_only,
                             award=award,
@@ -9213,6 +9246,8 @@ def tracked_recommendations_page(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    setting_place: str | None = None,
+    setting_period: str | None = None,
     on_loan_only: bool = False,
     on_hold_only: bool = False,
     award: str | None = None,
@@ -9260,6 +9295,8 @@ def tracked_recommendations_page(
         translated_only=translated_only,
         original_language=original_language,
         country=country,
+        setting_place=setting_place,
+        setting_period=setting_period,
         on_loan_only=on_loan_only,
         on_hold_only=on_hold_only,
         award=award,
@@ -9312,6 +9349,8 @@ def tracked_recommendations(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    setting_place: str | None = None,
+    setting_period: str | None = None,
     on_loan_only: bool = False,
     on_hold_only: bool = False,
     award: str | None = None,
@@ -9362,6 +9401,8 @@ def tracked_recommendations(
             translated_only=translated_only,
             original_language=original_language,
             country=country,
+            setting_place=setting_place,
+            setting_period=setting_period,
             on_loan_only=on_loan_only,
             on_hold_only=on_hold_only,
             award=award,
@@ -9418,6 +9459,8 @@ def tracked_recommendations(
             translated_only=translated_only,
             original_language=original_language,
             country=country,
+            setting_place=setting_place,
+            setting_period=setting_period,
             on_loan_only=on_loan_only,
             on_hold_only=on_hold_only,
             award=award,
@@ -10228,6 +10271,8 @@ def reading_history():
                     "m.identity_provider_id AS rm_identity_provider_id,"
                     "m.identity_hash AS rm_identity_hash,"
                     "m.description AS rm_description,m.genres AS rm_genres,"
+                    "COALESCE(m.setting_places,'[]') AS rm_setting_places,"
+                    "COALESCE(m.setting_periods,'[]') AS rm_setting_periods,"
                     "m.cover_url AS rm_cover_url "
                     "FROM reads r "
                     "LEFT JOIN read_metadata m ON m.read_id=r.id "
@@ -10371,6 +10416,22 @@ def reading_history():
                 if verified_meta is not None
                 else []
             )
+            verified_setting_places = (
+                normalize_setting_facets(
+                    verified_meta.get("setting_places"),
+                    limit=METADATA_SETTING_PLACE_LIMIT,
+                )
+                if verified_meta is not None
+                else []
+            )
+            verified_setting_periods = (
+                normalize_setting_facets(
+                    verified_meta.get("setting_periods"),
+                    limit=METADATA_SETTING_PERIOD_LIMIT,
+                )
+                if verified_meta is not None
+                else []
+            )
             verified_cover_url = (
                 verified_meta["cover_url"] if verified_meta is not None else None
             )
@@ -10440,6 +10501,8 @@ def reading_history():
                     ),
                     "page_count": parse_page_count(raw.get("page_count")),
                     "genres": verified_genres,
+                    "setting_places": verified_setting_places,
+                    "setting_periods": verified_setting_periods,
                     "cover_url": verified_cover_url,
                     "series_label": series_meta.series_label,
                     "series_name": series_meta.series_name,
@@ -14177,6 +14240,8 @@ def _verified_read_metadata_for_scoring(
     return {
         "description": str(read.get("rm_description") or ""),
         "genres": read.get("rm_genres") or "[]",
+        "setting_places": read.get("rm_setting_places") or "[]",
+        "setting_periods": read.get("rm_setting_periods") or "[]",
         "cover_url": verified_cover_url,
         "catalog_confidence": 1.0,
     }
@@ -15785,6 +15850,20 @@ def _has_librarr_imports_table(con=None) -> bool:
         return False
 
 
+def _candidate_quality_setting_projection(con=None) -> str:
+    """Return SQL SELECT expressions for ``candidate_quality`` setting facets."""
+    try:
+        if con is not None:
+            cols = {str(item[1]) for item in con.execute("PRAGMA table_info(candidate_quality)").fetchall()}
+        else:
+            cols = {str(item["name"]) for item in rows("PRAGMA table_info(candidate_quality)")}
+    except sqlite3.OperationalError:
+        cols = set()
+    places_expr = "COALESCE(q.setting_places, '[]')" if "setting_places" in cols else "'[]'"
+    periods_expr = "COALESCE(q.setting_periods, '[]')" if "setting_periods" in cols else "'[]'"
+    return f"{places_expr} AS setting_places,{periods_expr} AS setting_periods"
+
+
 def _saved_at_projection_sql(
     candidate_alias: str = "c",
     *,
@@ -15922,9 +16001,12 @@ def _eligible_recommendation_rows(
         if include_enrichments
         else "NULL saved_at"
     )
+    setting_projection = _candidate_quality_setting_projection(connection)
     select_fields = (
         f"c.*,s.name source_name,s.url _source_feed_url,COALESCE(s.enabled, 0) source_enabled,"
-        f"q.metadata_confidence,{projection},{saved_at_projection}"
+        f"q.metadata_confidence,"
+        f"{setting_projection},"
+        f"{projection},{saved_at_projection}"
     )
     if is_decision_archive and statuses is not None:
         query, params = _decision_archive_query(
@@ -16186,6 +16268,8 @@ def _recommendation_rows(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    setting_place: str | None = None,
+    setting_period: str | None = None,
     on_loan_only: bool = False,
     on_hold_only: bool = False,
     award: str | None = None,
@@ -16260,6 +16344,8 @@ def _recommendation_rows(
     clean_translated_only = bool(translated_only)
     clean_original_language = normalize_original_language(original_language)
     clean_country = normalize_country(country)
+    clean_setting_place = str(setting_place or "").strip()[:80] or None
+    clean_setting_period = str(setting_period or "").strip()[:80] or None
     clean_on_loan_only = bool(on_loan_only)
     clean_on_hold_only = bool(on_hold_only)
     clean_award = _validate_award_query(award)
@@ -16290,6 +16376,8 @@ def _recommendation_rows(
         or clean_translated_only
         or clean_original_language is not None
         or clean_country is not None
+        or clean_setting_place is not None
+        or clean_setting_period is not None
         or clean_on_loan_only
         or clean_on_hold_only
         or clean_award is not None
@@ -16345,6 +16433,8 @@ def _recommendation_rows(
                 translated_only=clean_translated_only,
                 original_language=clean_original_language,
                 country=clean_country,
+                setting_place=clean_setting_place,
+                setting_period=clean_setting_period,
                 on_loan_only=clean_on_loan_only,
                 on_hold_only=clean_on_hold_only,
                 award=clean_award,
@@ -16574,6 +16664,8 @@ def recommendation_list(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    setting_place: str | None = None,
+    setting_period: str | None = None,
     on_loan_only: bool = False,
     on_hold_only: bool = False,
     award: str | None = None,
@@ -16631,6 +16723,8 @@ def recommendation_list(
             translated_only=translated_only,
             original_language=original_language,
             country=country,
+            setting_place=setting_place,
+            setting_period=setting_period,
             on_loan_only=on_loan_only,
             on_hold_only=on_hold_only,
             award=award,
@@ -16668,6 +16762,8 @@ def recommendation_list(
                 translated_only=translated_only,
                 original_language=original_language,
                 country=country,
+                setting_place=setting_place,
+                setting_period=setting_period,
                 on_loan_only=on_loan_only,
                 on_hold_only=on_hold_only,
                 award=award,
@@ -16718,6 +16814,8 @@ def recommendation_list(
             translated_only=translated_only,
             original_language=original_language,
             country=country,
+            setting_place=setting_place,
+            setting_period=setting_period,
             on_loan_only=on_loan_only,
             on_hold_only=on_hold_only,
             award=award,
@@ -16741,6 +16839,12 @@ def recommendation_list(
         raw_genres = _parse_json_list(item.get("genres"))
         item["_raw_genres"] = raw_genres
         item["genres"] = normalize_subjects(raw_genres, limit=8)
+        item["setting_places"] = normalize_setting_facets(
+            item.get("setting_places"), limit=METADATA_SETTING_PLACE_LIMIT
+        )
+        item["setting_periods"] = normalize_setting_facets(
+            item.get("setting_periods"), limit=METADATA_SETTING_PERIOD_LIMIT
+        )
         item["tags"] = normalize_personal_tags(_parse_json_list(item.get("tags")))
         item["owned"] = bool(item.get("owned"))
         item["book_format"] = normalize_book_format(item.get("book_format"))
@@ -16817,6 +16921,8 @@ def recommendations(
     translated_only: Annotated[bool, Query()] = False,
     original_language: Annotated[str | None, Query(max_length=100)] = None,
     country: Annotated[str | None, Query(max_length=100)] = None,
+    setting_place: Annotated[str | None, Query(max_length=80)] = None,
+    setting_period: Annotated[str | None, Query(max_length=80)] = None,
     on_loan_only: Annotated[bool, Query()] = False,
     on_hold_only: Annotated[bool, Query()] = False,
     award: Annotated[str | None, Query(max_length=200)] = None,
@@ -16859,6 +16965,8 @@ def recommendations(
     clean_honor_level = _validate_honor_level_query(honor_level)
     clean_original_language = normalize_original_language(original_language)
     clean_country = normalize_country(country)
+    clean_setting_place = str(setting_place or "").strip()[:80] or None
+    clean_setting_period = str(setting_period or "").strip()[:80] or None
     page_summary: dict[str, Any] = {}
     effective_search_mode: Literal["literal", "semantic"] = "literal"
     semantic_query_vector: np.ndarray | None = None
@@ -16897,6 +17005,8 @@ def recommendations(
         translated_only=translated_only,
         original_language=clean_original_language,
         country=clean_country,
+        setting_place=clean_setting_place,
+        setting_period=clean_setting_period,
         on_loan_only=on_loan_only,
         on_hold_only=on_hold_only,
         award=clean_award,
@@ -25386,6 +25496,8 @@ def api_recommendations(
     translated_only: Annotated[bool, Query()] = False,
     original_language: Annotated[str | None, Query(max_length=100)] = None,
     country: Annotated[str | None, Query(max_length=100)] = None,
+    setting_place: Annotated[str | None, Query(max_length=80)] = None,
+    setting_period: Annotated[str | None, Query(max_length=80)] = None,
     on_loan_only: Annotated[bool, Query()] = False,
     on_hold_only: Annotated[bool, Query()] = False,
     award: Annotated[str | None, Query(max_length=200)] = None,
@@ -25426,6 +25538,8 @@ def api_recommendations(
         translated_only=translated_only,
         original_language=original_language,
         country=country,
+        setting_place=setting_place,
+        setting_period=setting_period,
         on_loan_only=on_loan_only,
         on_hold_only=on_hold_only,
         award=award,
