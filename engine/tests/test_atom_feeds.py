@@ -9,12 +9,13 @@ from datetime import datetime, timedelta, UTC
 from fastapi.testclient import TestClient
 
 from afterword_engine import main, profiles
-from afterword_engine.atom_feed import ATOM_NAMESPACE
+from afterword_engine.atom_feed import ATOM_NAMESPACE, saved_view_query_kwargs
 from afterword_engine.database import (
     initialize,
     profile_scope,
     save_saved_filter_presets,
     transaction,
+    validate_saved_filter_preset,
 )
 from auth_helpers import authenticated_headers
 
@@ -30,6 +31,7 @@ def _seed_profile_books(
     with profile_scope(profile_id):
         initialize(seed_demo=False)
         with transaction() as con:
+            con.execute("DELETE FROM book_awards")
             con.execute("DELETE FROM candidates")
             con.execute("DELETE FROM candidate_quality")
             con.execute("DELETE FROM reads")
@@ -65,10 +67,26 @@ def _seed_profile_books(
                         book.get("created_at", "2026-01-10T12:00:00Z"),
                     ),
                 )
+                candidate_id = int(cur.lastrowid)
                 con.execute(
                     "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status) VALUES(?, 'accepted')",
-                    (int(cur.lastrowid),),
+                    (candidate_id,),
                 )
+                for award in book.get("awards") or []:
+                    con.execute(
+                        """
+                        INSERT INTO book_awards(
+                            candidate_id, read_id, award_name, award_year, honor_level, category
+                        ) VALUES (?, NULL, ?, ?, ?, ?)
+                        """,
+                        (
+                            candidate_id,
+                            award["award_name"],
+                            award.get("award_year", 2025),
+                            award["honor_level"],
+                            award.get("category", "Best Novel"),
+                        ),
+                    )
 
             for book in shortlist_books or []:
                 cur = con.execute(
@@ -96,10 +114,26 @@ def _seed_profile_books(
                         book.get("created_at", "2026-01-10T12:00:00Z"),
                     ),
                 )
+                candidate_id = int(cur.lastrowid)
                 con.execute(
                     "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status) VALUES(?, 'accepted')",
-                    (int(cur.lastrowid),),
+                    (candidate_id,),
                 )
+                for award in book.get("awards") or []:
+                    con.execute(
+                        """
+                        INSERT INTO book_awards(
+                            candidate_id, read_id, award_name, award_year, honor_level, category
+                        ) VALUES (?, NULL, ?, ?, ?, ?)
+                        """,
+                        (
+                            candidate_id,
+                            award["award_name"],
+                            award.get("award_year", 2024),
+                            award["honor_level"],
+                            award.get("category", "Best Novel"),
+                        ),
+                    )
 
 
 def _create_user_and_headers(username: str) -> tuple[dict, dict[str, str]]:
@@ -508,3 +542,294 @@ def test_uvicorn_access_log_redacts_feed_tokens(caplog):
     sanitized = main._sanitize_log_path(f"/feeds/{synthetic_token}/discover.atom")
     assert synthetic_token not in sanitized
     assert sanitized == "/feeds/[redacted]/discover.atom"
+
+
+def test_saved_view_atom_feeds_forward_award_and_honor_level_filters():
+    client = TestClient(main.app)
+    headers = authenticated_headers()
+    account = profiles.resolve_session(headers["x-bookward-session"])
+    assert account is not None
+    profile_id = account["profile_id"]
+
+    _seed_profile_books(
+        profile_id,
+        discover_books=[
+            {
+                "title": "Hugo Winner & Nebula Finalist",
+                "author": "A. Martine",
+                "dedupe_key": "hugo-winner::a-martine",
+                "awards": [
+                    {"award_name": "Hugo Award", "honor_level": "winner"},
+                    {"award_name": "Nebula Award", "honor_level": "finalist"},
+                ],
+            },
+            {
+                "title": "Hugo Finalist Only",
+                "author": "B. Chambers",
+                "dedupe_key": "hugo-finalist::b-chambers",
+                "awards": [
+                    {"award_name": "Hugo Award", "honor_level": "finalist"},
+                ],
+            },
+            {
+                "title": "Booker Winner",
+                "author": "P. Lynch",
+                "dedupe_key": "booker-winner::p-lynch",
+                "awards": [
+                    {"award_name": "Booker Prize", "honor_level": "winner"},
+                ],
+            },
+            {
+                "title": "Unrecognized Gem",
+                "author": "C. Indie",
+                "dedupe_key": "unrecognized-gem::c-indie",
+            },
+        ],
+        shortlist_books=[
+            {
+                "title": "Shortlist Hugo Winner Cozy",
+                "author": "D. Wells",
+                "dedupe_key": "shortlist-hugo-cozy::d-wells",
+                "tags": ["cozy"],
+                "awards": [
+                    {"award_name": "Hugo Award", "honor_level": "winner"},
+                ],
+            },
+            {
+                "title": "Shortlist Hugo Winner Club",
+                "author": "E. Jemisin",
+                "dedupe_key": "shortlist-hugo-club::e-jemisin",
+                "tags": ["club"],
+                "awards": [
+                    {"award_name": "Hugo Award", "honor_level": "winner"},
+                ],
+            },
+            {
+                "title": "Shortlist Hugo Finalist Cozy",
+                "author": "F. Tchaikovsky",
+                "dedupe_key": "shortlist-hugo-finalist::f-tchaikovsky",
+                "tags": ["cozy"],
+                "awards": [
+                    {"award_name": "Hugo Award", "honor_level": "finalist"},
+                ],
+            },
+            {
+                "title": "Shortlist Booker Winner Cozy",
+                "author": "G. Mantel",
+                "dedupe_key": "shortlist-booker-cozy::g-mantel",
+                "tags": ["cozy"],
+                "awards": [
+                    {"award_name": "Booker Prize", "honor_level": "winner"},
+                ],
+            },
+        ],
+    )
+
+    with profile_scope(profile_id):
+        save_saved_filter_presets(
+            [
+                {
+                    "id": "discover-award-only",
+                    "name": "Discover Hugo",
+                    "view": "discover",
+                    "filters": {"award": "Hugo"},
+                },
+                {
+                    "id": "discover-honor-only",
+                    "name": "Discover Winners",
+                    "view": "discover",
+                    "filters": {"honor_level": "winner"},
+                },
+                {
+                    "id": "discover-award-and-honor",
+                    "name": "Discover Hugo Winners",
+                    "view": "discover",
+                    "filters": {"award": "Hugo", "honor_level": "winner"},
+                },
+                {
+                    "id": "shortlist-award-only",
+                    "name": "Shortlist Hugo",
+                    "view": "saved",
+                    "filters": {"award": "Hugo"},
+                },
+                {
+                    "id": "shortlist-honor-only",
+                    "name": "Shortlist Finalists",
+                    "view": "saved",
+                    "filters": {"honor_level": "finalist"},
+                },
+                {
+                    "id": "shortlist-award-honor-tag",
+                    "name": "Shortlist Cozy Hugo Winners",
+                    "view": "saved",
+                    "filters": {
+                        "award": "Hugo",
+                        "honor_level": "winner",
+                        "tag": "cozy",
+                    },
+                },
+            ]
+        )
+
+    feed_token = client.post(
+        "/api/settings/feed-tokens",
+        headers=headers,
+        json={"name": "Awards Reader"},
+    ).json()["token"]
+
+    def _entry_titles(preset_id: str) -> list[str]:
+        resp = client.get(f"/feeds/{feed_token}/views/{preset_id}.atom")
+        assert resp.status_code == 200, resp.text
+        root = ET.fromstring(resp.content)
+        return [
+            entry.findtext("atom:title", namespaces=ATOM_NS) or ""
+            for entry in root.findall("atom:entry", ATOM_NS)
+        ]
+
+    assert set(_entry_titles("discover-award-only")) == {
+        "Hugo Winner & Nebula Finalist",
+        "Hugo Finalist Only",
+    }
+    assert set(_entry_titles("discover-honor-only")) == {
+        "Hugo Winner & Nebula Finalist",
+        "Booker Winner",
+    }
+    assert _entry_titles("discover-award-and-honor") == [
+        "Hugo Winner & Nebula Finalist"
+    ]
+
+    assert set(_entry_titles("shortlist-award-only")) == {
+        "Shortlist Hugo Winner Cozy",
+        "Shortlist Hugo Winner Club",
+        "Shortlist Hugo Finalist Cozy",
+    }
+    assert _entry_titles("shortlist-honor-only") == [
+        "Shortlist Hugo Finalist Cozy"
+    ]
+    assert _entry_titles("shortlist-award-honor-tag") == [
+        "Shortlist Hugo Winner Cozy"
+    ]
+
+
+def test_saved_view_query_kwargs_covers_all_preset_filter_keys_and_normalizes_awards():
+    discover_preset = validate_saved_filter_preset(
+        {
+            "id": "all-discover-keys",
+            "name": "All Discover Keys",
+            "view": "discover",
+            "filters": {
+                "q": "orbital",
+                "genre": "Science Fiction",
+                "exclude_genres": ["Horror"],
+                "published_after": 2010,
+                "published_before": 2026,
+                "length": "long",
+                "series_mode": "standalone",
+                "author_familiarity": "new_authors",
+                "release_status": "published",
+                "source_id": 7,
+                "sort": "release_asc",
+                "search_mode": "literal",
+                "award": "  Hugo Award  ",
+                "honor_level": "  Winner ",
+            },
+        },
+        index=0,
+    )
+    saved_preset = validate_saved_filter_preset(
+        {
+            "id": "all-saved-keys",
+            "name": "All Saved Keys",
+            "view": "saved",
+            "filters": {
+                "q": "archive",
+                "genre": "Fantasy",
+                "exclude_genres": ["Romance"],
+                "published_after": 2005,
+                "published_before": 2025,
+                "length": "medium",
+                "series_mode": "series_starter",
+                "author_familiarity": "read_authors",
+                "release_status": "upcoming",
+                "sort": "score",
+                "tag": "cozy",
+                "owned_only": True,
+                "book_format": "ebook",
+                "search_mode": "literal",
+                "award": "Booker Prize",
+                "honor_level": "shortlist",
+            },
+        },
+        index=1,
+    )
+
+    # Every key emitted by validate_saved_filter_preset must be explicitly accounted for.
+    expected_preset_filter_keys = {
+        "q",
+        "genre",
+        "exclude_genres",
+        "published_after",
+        "published_before",
+        "length",
+        "series_mode",
+        "author_familiarity",
+        "release_status",
+        "source_id",
+        "sort",
+        "tag",
+        "owned_only",
+        "book_format",
+        "search_mode",
+        "award",
+        "honor_level",
+    }
+    assert set(discover_preset["filters"].keys()) == expected_preset_filter_keys
+    assert set(saved_preset["filters"].keys()) == expected_preset_filter_keys
+
+    discover_kwargs, discover_tag = saved_view_query_kwargs(discover_preset, limit=25)
+    assert discover_tag == ""
+    assert discover_kwargs["status"] == "recommended"
+    assert discover_kwargs["limit"] == 25
+    assert discover_kwargs["search"] == "orbital"
+    assert discover_kwargs["search_mode"] == "literal"
+    assert discover_kwargs["genre"] == "Science Fiction"
+    assert discover_kwargs["exclude_genres"] == ["Horror"]
+    assert discover_kwargs["published_after"] == 2010
+    assert discover_kwargs["published_before"] == 2026
+    assert discover_kwargs["length"] == "long"
+    assert discover_kwargs["series_mode"] == "standalone"
+    assert discover_kwargs["author_familiarity"] == "new_authors"
+    assert discover_kwargs["release_status"] == "published"
+    assert discover_kwargs["source_id"] == 7
+    assert discover_kwargs["sort"] == "release_asc"
+    assert discover_kwargs["award"] == "Hugo Award"
+    assert discover_kwargs["honor_level"] == "winner"
+
+    saved_kwargs, saved_tag = saved_view_query_kwargs(saved_preset, limit=25)
+    assert saved_tag == "cozy"
+    assert saved_kwargs["status"] == "saved"
+    assert saved_kwargs["limit"] is None
+    assert saved_kwargs["owned_only"] is True
+    assert saved_kwargs["book_format"] == "ebook"
+    assert saved_kwargs["award"] == "Booker Prize"
+    assert saved_kwargs["honor_level"] == "shortlist"
+
+    # Empty, whitespace-only, and "all" award/honor_level values normalize to None.
+    for raw_award, raw_honor in [
+        ("", ""),
+        ("   ", "   "),
+        ("all", "all"),
+        ("  ALL  ", "  ALL "),
+        (None, None),
+    ]:
+        normalized_kwargs, _ = saved_view_query_kwargs(
+            {
+                "id": "norm-test",
+                "name": "Norm Test",
+                "view": "discover",
+                "filters": {"award": raw_award, "honor_level": raw_honor},
+            },
+            limit=10,
+        )
+        assert normalized_kwargs["award"] is None
+        assert normalized_kwargs["honor_level"] is None
