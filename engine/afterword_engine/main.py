@@ -41,6 +41,7 @@ from .atom_feed import (
     compute_feed_etag,
     etag_matches,
     is_feed_supported_saved_view,
+    matches_saved_view_tag_filters,
     resolve_feed_saved_view,
     saved_view_query_kwargs,
     serialize_atom_feed,
@@ -25669,6 +25670,31 @@ def atom_shortlist_feed(
     )
 
 
+def _resolve_saved_view_feed_items(
+    preset: Mapping[str, Any],
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    query_kwargs, included_tags, excluded_tags = saved_view_query_kwargs(
+        preset, limit=limit
+    )
+    post_sort = shortlist_post_sort_for_preset(preset)
+    items, _run_id, _has_more = tracked_recommendations_page(**query_kwargs)
+    if included_tags or excluded_tags:
+        items = [
+            item
+            for item in items
+            if matches_saved_view_tag_filters(
+                item.get("tags"), included_tags, excluded_tags
+            )
+        ]
+    if post_sort:
+        items = sort_shortlist_feed_items(items, post_sort)
+    if included_tags or excluded_tags or post_sort:
+        items = items[:limit]
+    return items
+
+
 @app.api_route("/feeds/{token}/views/{preset_id}.atom", methods=["GET", "HEAD"])
 def atom_saved_view_feed(
     token: str,
@@ -25685,23 +25711,7 @@ def atom_saved_view_feed(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    query_kwargs, tag_filter = saved_view_query_kwargs(preset, limit=limit)
-    post_sort = shortlist_post_sort_for_preset(preset)
-    items, _run_id, _has_more = tracked_recommendations_page(**query_kwargs)
-    if tag_filter:
-        tag_key = tag_filter.casefold()
-        items = [
-            item
-            for item in items
-            if any(
-                str(tag).strip().casefold() == tag_key
-                for tag in (item.get("tags") or [])
-            )
-        ]
-    if post_sort:
-        items = sort_shortlist_feed_items(items, post_sort)
-    if tag_filter or post_sort:
-        items = items[:limit]
+    items = _resolve_saved_view_feed_items(preset, limit=limit)
 
     preset_name = str(preset.get("name") or preset_id).strip() or preset_id
     view_label = "Shortlist" if str(preset.get("view") or "") == "saved" else "Discover"
@@ -25949,23 +25959,7 @@ def opds_saved_view_feed(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    query_kwargs, tag_filter = saved_view_query_kwargs(preset, limit=limit)
-    post_sort = shortlist_post_sort_for_preset(preset)
-    items, _run_id, _has_more = tracked_recommendations_page(**query_kwargs)
-    if tag_filter:
-        tag_key = tag_filter.casefold()
-        items = [
-            item
-            for item in items
-            if any(
-                str(tag).strip().casefold() == tag_key
-                for tag in (item.get("tags") or [])
-            )
-        ]
-    if post_sort:
-        items = sort_shortlist_feed_items(items, post_sort)
-    if tag_filter or post_sort:
-        items = items[:limit]
+    items = _resolve_saved_view_feed_items(preset, limit=limit)
 
     resolved_id = str(preset["id"])
     preset_name = str(preset.get("name") or resolved_id).strip() or resolved_id
@@ -26493,6 +26487,8 @@ class SavedFilterPresetFiltersIn(BaseModel):
     source_id: int | None = None
     sort: str | None = None
     tag: str = Field(default="", max_length=40)
+    tags: list[str] | None = None
+    exclude_tags: list[str] = Field(default_factory=list)
     owned_only: bool = False
     book_format: str = Field(default="", max_length=32)
     award: str = Field(default="", max_length=200)

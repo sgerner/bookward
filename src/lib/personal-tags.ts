@@ -96,6 +96,113 @@ export function hasPersonalTag(
   );
 }
 
+export type PersonalTagFilterSelection = {
+  tags: string[];
+  excludeTags: string[];
+};
+
+export function normalizePersonalTagFilterLists(
+  includedTags: readonly string[] | string | null | undefined,
+  excludedTags?: readonly string[] | null | undefined,
+): PersonalTagFilterSelection {
+  const rawIncluded =
+    typeof includedTags === "string"
+      ? [includedTags]
+      : Array.isArray(includedTags)
+        ? includedTags
+        : [];
+  const tags = normalizePersonalTags(rawIncluded);
+  const includedKeys = new Set(tags.map((tag) => tag.toLowerCase()));
+  const excludeTags = normalizePersonalTags(excludedTags ?? []).filter(
+    (tag) => !includedKeys.has(tag.toLowerCase()),
+  );
+  return { tags, excludeTags };
+}
+
+export function matchesPersonalTagFilters(
+  bookTags: readonly string[] | undefined | null,
+  filter: {
+    tags?: readonly string[] | string | null;
+    excludeTags?: readonly string[] | null;
+  },
+): boolean {
+  const { tags, excludeTags } = normalizePersonalTagFilterLists(
+    filter.tags,
+    filter.excludeTags,
+  );
+  if (tags.length === 0 && excludeTags.length === 0) {
+    return true;
+  }
+  const bookTagKeys = new Set(
+    normalizePersonalTags(bookTags ?? []).map((tag) => tag.toLowerCase()),
+  );
+  for (const required of tags) {
+    if (!bookTagKeys.has(required.toLowerCase())) {
+      return false;
+    }
+  }
+  for (const excluded of excludeTags) {
+    if (bookTagKeys.has(excluded.toLowerCase())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function addIncludedTagFilter(
+  currentTags: readonly string[] | null | undefined,
+  currentExcludeTags: readonly string[] | null | undefined,
+  rawTag: string,
+): PersonalTagFilterSelection {
+  const cleaned = normalizePersonalTag(rawTag);
+  const normalized = normalizePersonalTagFilterLists(
+    currentTags,
+    currentExcludeTags,
+  );
+  if (!cleaned) return normalized;
+  const key = cleaned.toLowerCase();
+  const nextExclude = normalized.excludeTags.filter(
+    (tag) => tag.toLowerCase() !== key,
+  );
+  const nextTags = normalizePersonalTags([...normalized.tags, cleaned]);
+  return { tags: nextTags, excludeTags: nextExclude };
+}
+
+export function addExcludedTagFilter(
+  currentTags: readonly string[] | null | undefined,
+  currentExcludeTags: readonly string[] | null | undefined,
+  rawTag: string,
+): PersonalTagFilterSelection {
+  const cleaned = normalizePersonalTag(rawTag);
+  const normalized = normalizePersonalTagFilterLists(
+    currentTags,
+    currentExcludeTags,
+  );
+  if (!cleaned) return normalized;
+  const key = cleaned.toLowerCase();
+  const nextTags = normalized.tags.filter((tag) => tag.toLowerCase() !== key);
+  const nextExclude = normalizePersonalTags([
+    ...normalized.excludeTags,
+    cleaned,
+  ]);
+  return { tags: nextTags, excludeTags: nextExclude };
+}
+
+export function arePersonalTagListsEqual(
+  left: readonly string[] | null | undefined,
+  right: readonly string[] | null | undefined,
+): boolean {
+  const a = normalizePersonalTags(left ?? []);
+  const b = normalizePersonalTags(right ?? []);
+  if (a.length !== b.length) return false;
+  for (let idx = 0; idx < a.length; idx += 1) {
+    if (a[idx].toLowerCase() !== b[idx].toLowerCase()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function addPersonalTag(
   currentTags: readonly string[] | undefined | null,
   rawInput: string,
