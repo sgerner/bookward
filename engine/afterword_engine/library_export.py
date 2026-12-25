@@ -18,6 +18,10 @@ from .book_awards import (
     format_award_display,
     format_awards_for_csv,
 )
+from .book_components import (
+    fetch_components_by_candidate_ids,
+    fetch_components_by_read_ids,
+)
 from .book_format import normalize_book_format
 from .book_quotes import format_quote_location, format_quotes_for_csv
 from .database import (
@@ -220,6 +224,34 @@ def _format_export_awards(
     return formatted
 
 
+def _format_export_components(
+    components: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+) -> list[dict[str, Any]]:
+    if not components:
+        return []
+    formatted: list[dict[str, Any]] = []
+    for component in components:
+        if not isinstance(component, Mapping):
+            continue
+        title = _clean_optional_str(component.get("title"))
+        if not title:
+            continue
+        formatted.append(
+            {
+                "position": _normalize_positive_int(component.get("position")) or 1,
+                "title": title,
+                "component_type": _clean_optional_str(component.get("component_type")),
+                "is_read": bool(component.get("is_read")),
+                "completed_at": _clean_optional_str(component.get("completed_at")),
+                "rating": _normalize_rating(component.get("rating")),
+                "note": str(component.get("note") or ""),
+                "created_at": str(component.get("created_at") or ""),
+                "updated_at": str(component.get("updated_at") or ""),
+            }
+        )
+    return formatted
+
+
 def _csv_loan_cells(
     loan: Mapping[str, Any] | None,
 ) -> tuple[str, str, str, str, str, str, str, str, str]:
@@ -362,6 +394,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         read_awards_map = (
             fetch_awards_by_read_ids(con, read_ids) if read_ids else {}
         )
+        read_components_map = (
+            fetch_components_by_read_ids(con, read_ids) if read_ids else {}
+        )
 
         reads_payload: list[dict[str, Any]] = []
         for item in read_rows:
@@ -440,6 +475,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                         read_loans_map.get(read_id)
                     ),
                     "awards": _format_export_awards(read_awards_map.get(read_id)),
+                    "components": _format_export_components(
+                        read_components_map.get(read_id)
+                    ),
                 }
             )
 
@@ -466,6 +504,11 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         )
         shortlist_awards_map = (
             fetch_awards_by_candidate_ids(con, shortlist_ids)
+            if shortlist_ids
+            else {}
+        )
+        shortlist_components_map = (
+            fetch_components_by_candidate_ids(con, shortlist_ids)
             if shortlist_ids
             else {}
         )
@@ -514,6 +557,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 "awards": _format_export_awards(
                     shortlist_awards_map.get(int(item["id"]))
                 ),
+                "components": _format_export_components(
+                    shortlist_components_map.get(int(item["id"]))
+                ),
             }
             for item in shortlist_rows
         ]
@@ -557,6 +603,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         decision_ids = [int(item["id"]) for item in decision_rows]
         decision_awards_map = (
             fetch_awards_by_candidate_ids(con, decision_ids) if decision_ids else {}
+        )
+        decision_components_map = (
+            fetch_components_by_candidate_ids(con, decision_ids) if decision_ids else {}
         )
 
         decisions_payload: list[dict[str, Any]] = []
@@ -610,6 +659,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     ),
                     "awards": _format_export_awards(
                         decision_awards_map.get(int(item["id"]))
+                    ),
+                    "components": _format_export_components(
+                        decision_components_map.get(int(item["id"]))
                     ),
                 }
             )
@@ -709,6 +761,71 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     }
                 )
 
+        book_components_payload: list[dict[str, Any]] = []
+        has_book_components = (
+            con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='book_components'"
+            ).fetchone()
+            is not None
+        )
+        if has_book_components:
+            comp_rows = con.execute(
+                "SELECT bc.candidate_id, bc.read_id, bc.position, bc.title, "
+                "bc.component_type, bc.is_read, bc.completed_at, bc.rating, "
+                "bc.note, bc.created_at, bc.updated_at, "
+                "c.title AS candidate_title, c.author AS candidate_author, "
+                "c.status AS candidate_status, c.isbn13 AS candidate_isbn13, "
+                "c.isbn10 AS candidate_isbn10, "
+                "r.title AS read_title, r.author AS read_author, "
+                "r.isbn AS read_isbn "
+                "FROM book_components bc "
+                "LEFT JOIN candidates c ON c.id = bc.candidate_id "
+                "LEFT JOIN reads r ON r.id = bc.read_id "
+                "ORDER BY COALESCE(bc.read_id, 0) ASC, COALESCE(bc.candidate_id, 0) ASC, "
+                "bc.position ASC, bc.id ASC"
+            ).fetchall()
+            for citem in comp_rows:
+                is_read_parent = citem["read_id"] is not None
+                book_components_payload.append(
+                    {
+                        "book": {
+                            "book_type": "read" if is_read_parent else "candidate",
+                            "title": str(
+                                citem["read_title"]
+                                if is_read_parent
+                                else citem["candidate_title"] or ""
+                            ),
+                            "author": str(
+                                citem["read_author"]
+                                if is_read_parent
+                                else citem["candidate_author"] or ""
+                            ),
+                            "status": (
+                                "read"
+                                if is_read_parent
+                                else str(citem["candidate_status"] or "")
+                            ),
+                            "isbn": (
+                                _clean_optional_str(citem["read_isbn"])
+                                if is_read_parent
+                                else _preferred_isbn(
+                                    citem["candidate_isbn13"],
+                                    citem["candidate_isbn10"],
+                                )
+                            ),
+                        },
+                        "position": _normalize_positive_int(citem["position"]) or 1,
+                        "title": str(citem["title"] or ""),
+                        "component_type": _clean_optional_str(citem["component_type"]),
+                        "is_read": bool(citem["is_read"]),
+                        "completed_at": _clean_optional_str(citem["completed_at"]),
+                        "rating": _normalize_rating(citem["rating"]),
+                        "note": str(citem["note"] or ""),
+                        "created_at": str(citem["created_at"] or ""),
+                        "updated_at": str(citem["updated_at"] or ""),
+                    }
+                )
+
     return {
         "schema_version": LIBRARY_EXPORT_SCHEMA_VERSION,
         "exported_at": exported_at,
@@ -718,6 +835,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         "challenges": challenges_payload,
         "lists": lists_payload,
         "book_relationships": book_relationships_payload,
+        "book_components": book_components_payload,
     }
 
 

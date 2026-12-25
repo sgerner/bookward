@@ -9,6 +9,10 @@ from collections.abc import Mapping
 from typing import Any, Literal
 
 from .book_awards import award_dedupe_key
+from .book_components import (
+    component_dedupe_key,
+    merge_component_metadata_if_compatible,
+)
 from .book_copies import (
     book_copies_table_exists,
     copy_dedupe_key,
@@ -432,6 +436,7 @@ def transfer_book_links_in_connection(
         target_scope=target_scope,
     )
     has_awards_table = _table_exists(con, "book_awards")
+    has_components_table = _table_exists(con, "book_components")
 
     transfer_challenge_prompts = not (
         source_kind == "read" and target_scope == "discover"
@@ -623,6 +628,101 @@ def transfer_book_links_in_connection(
                     target_keys_by_id[award_id] = key
                     transferred_awards += 1
 
+    transferred_components = 0
+    if has_components_table:
+        if source_kind == "candidate":
+            existing_target_components = con.execute(
+                "SELECT id, position, title, component_type "
+                "FROM book_components WHERE read_id = ? ORDER BY position ASC, id ASC",
+                (clean_target_id,),
+            ).fetchall()
+            target_components_by_key: dict[tuple[str, str], list[int]] = {}
+            for row in existing_target_components:
+                target_components_by_key.setdefault(
+                    component_dedupe_key(dict(row)), []
+                ).append(int(row["id"]))
+            next_pos = max(
+                (int(row["position"]) for row in existing_target_components),
+                default=0,
+            )
+            source_component_rows = con.execute(
+                "SELECT id, position, title, component_type, is_read, completed_at, rating, note "
+                "FROM book_components "
+                "WHERE candidate_id = ? AND (read_id IS NULL OR read_id != ?) "
+                "ORDER BY position ASC, id ASC",
+                (clean_source_id, clean_target_id),
+            ).fetchall()
+            for comp_row in source_component_rows:
+                comp_id = int(comp_row["id"])
+                comp_key = component_dedupe_key(dict(comp_row))
+                matching_target_ids = target_components_by_key.get(comp_key, [])
+                merged = any(
+                    merge_component_metadata_if_compatible(con, target_id, dict(comp_row))
+                    for target_id in matching_target_ids
+                    if target_id != comp_id
+                )
+                if merged:
+                    con.execute(
+                        "DELETE FROM book_components WHERE id = ?",
+                        (comp_id,),
+                    )
+                else:
+                    next_pos += 1
+                    con.execute(
+                        "UPDATE book_components "
+                        "SET candidate_id = NULL, read_id = ?, position = ?, "
+                        "updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = ?",
+                        (clean_target_id, next_pos, comp_id),
+                    )
+                    target_components_by_key.setdefault(comp_key, []).append(comp_id)
+                    transferred_components += 1
+        else:
+            existing_target_components = con.execute(
+                "SELECT id, position, title, component_type "
+                "FROM book_components WHERE candidate_id = ? ORDER BY position ASC, id ASC",
+                (clean_target_id,),
+            ).fetchall()
+            target_components_by_key = {}
+            for row in existing_target_components:
+                target_components_by_key.setdefault(
+                    component_dedupe_key(dict(row)), []
+                ).append(int(row["id"]))
+            next_pos = max(
+                (int(row["position"]) for row in existing_target_components),
+                default=0,
+            )
+            source_component_rows = con.execute(
+                "SELECT id, candidate_id, position, title, component_type, "
+                "is_read, completed_at, rating, note "
+                "FROM book_components WHERE read_id = ? ORDER BY position ASC, id ASC",
+                (clean_source_id,),
+            ).fetchall()
+            for comp_row in source_component_rows:
+                comp_id = int(comp_row["id"])
+                comp_key = component_dedupe_key(dict(comp_row))
+                matching_target_ids = target_components_by_key.get(comp_key, [])
+                merged = any(
+                    merge_component_metadata_if_compatible(con, target_id, dict(comp_row))
+                    for target_id in matching_target_ids
+                    if target_id != comp_id
+                )
+                if merged:
+                    con.execute(
+                        "DELETE FROM book_components WHERE id = ?",
+                        (comp_id,),
+                    )
+                else:
+                    next_pos += 1
+                    con.execute(
+                        "UPDATE book_components "
+                        "SET candidate_id = ?, read_id = NULL, position = ?, "
+                        "updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = ?",
+                        (clean_target_id, next_pos, comp_id),
+                    )
+                    target_components_by_key.setdefault(comp_key, []).append(comp_id)
+                    transferred_components += 1
     transferred_copies = transfer_book_copies_in_connection(
         con,
         source_kind=source_kind,
@@ -637,6 +737,7 @@ def transfer_book_links_in_connection(
         "book_loans": transferred_loans,
         "book_relationships": rel_transfer["moved"],
         "book_awards": transferred_awards,
+        "book_components": transferred_components,
         "book_copies": transferred_copies,
     }
 
