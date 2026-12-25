@@ -439,6 +439,37 @@ def _discovery_base_and_suffix(backend: str, raw_url: str) -> tuple[str, str]:
     return base, "/v1/models"
 
 
+def _embed_base_and_suffix(backend: str, raw_url: str) -> tuple[str, str]:
+    cleaned = str(raw_url or "").strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if (
+        not cleaned
+        or parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("Service URL must be a plain HTTP(S) origin")
+    cleaned_path = (parsed.path or "").rstrip("/")
+    base_path = _strip_embedding_known_suffix(cleaned_path, backend)
+    base = urlunsplit((parsed.scheme, parsed.netloc, base_path, "", "")).rstrip("/")
+    if backend == "ollama":
+        return base, "/api/embed"
+    if cleaned_path.endswith("/embeddings"):
+        return cleaned, ""
+    if cleaned_path.endswith("/models"):
+        trimmed_path = cleaned_path[: -len("/models")]
+        return (
+            urlunsplit((parsed.scheme, parsed.netloc, trimmed_path, "", "")).rstrip("/"),
+            "/embeddings",
+        )
+    if cleaned_path.endswith("/v1"):
+        return cleaned, "/embeddings"
+    return base, "/v1/embeddings"
+
+
 async def discover_embedding_models(
     *,
     backend: str,
@@ -680,14 +711,10 @@ class OllamaEmbedder(Embedder):
     name = "ollama"
     def __init__(self, url, model): self.url, self.model = str(url or "").strip().rstrip('/'), model
     async def embed(self, texts):
-        base_url = self.url
-        for known_suffix in ("/api/embed", "/api"):
-            if base_url.endswith(known_suffix):
-                base_url = base_url[: -len(known_suffix)].rstrip("/")
-                break
+        base_url, suffix = _embed_base_and_suffix("ollama", self.url)
         payload = await _post_embedding_json(
             base_url,
-            "/api/embed",
+            suffix,
             json_body={"model": self.model, "input": texts},
         )
         if not isinstance(payload, dict) or not isinstance(payload.get("embeddings"), list):
@@ -728,14 +755,9 @@ class OpenAICompatibleEmbedder(Embedder):
     def __init__(self, url, model, key): self.url, self.model, self.key = str(url or "").strip().rstrip('/'), model, key
     async def embed(self, texts):
         headers = {"authorization": f"Bearer {self.key}"} if self.key else {}
-        if self.url.endswith("/embeddings"):
-            suffix = ""
-        elif self.url.endswith("/v1"):
-            suffix = "/embeddings"
-        else:
-            suffix = "/v1/embeddings"
+        base_url, suffix = _embed_base_and_suffix("openai-compatible", self.url)
         payload = await _post_embedding_json(
-            self.url,
+            base_url,
             suffix,
             headers=headers,
             json_body={"model": self.model, "input": texts},
