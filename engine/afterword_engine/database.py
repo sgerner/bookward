@@ -5631,6 +5631,50 @@ def _validate_migrations() -> None:
         )
 
 
+_GOOGLE_OUTAGE_REPAIR_KEY = "google_books_outage_repair"
+
+
+def _release_google_books_outage_rows(con) -> None:
+    """Once per database, release books marked as outages by Google Books failures.
+
+    Keyless requests always hit Google's exhausted shared quota. Where Open
+    Library identified the book, clearing the marks needs no lookup. Books that
+    Google or Apple alone could not settle are audited once more. Rows without a
+    Google retry status are Open Library outages and are left alone.
+    """
+
+    if con.execute(
+        "SELECT 1 FROM settings WHERE key=?", (_GOOGLE_OUTAGE_REPAIR_KEY,)
+    ).fetchone():
+        return
+    failed = "metadata_retry_status IN ('google_books_transient','google_books_error')"
+    con.execute(
+        f"""UPDATE candidate_quality SET audited_at=NULL
+        WHERE {failed} AND quality_status='accepted' AND provider='apple_books'"""
+    )
+    con.execute(
+        f"""UPDATE candidate_quality SET flags_json=(
+            SELECT json_group_array(value) FROM json_each(candidate_quality.flags_json)
+            WHERE value NOT IN (
+                'catalog_provider_unavailable',
+                'catalog_provider_rate_limited',
+                'catalog_primary_unavailable'
+            )
+        )
+        WHERE {failed} AND quality_status='accepted' AND provider!='apple_books'
+          AND json_valid(flags_json)"""
+    )
+    con.execute(
+        f"""UPDATE candidate_quality SET quality_status='pending'
+        WHERE {failed} AND quality_status='quarantine'"""
+    )
+    con.execute(f"UPDATE candidate_quality SET metadata_retry_status='' WHERE {failed}")
+    con.execute(
+        "INSERT INTO settings(key,value,secret) VALUES(?,'1',0)",
+        (_GOOGLE_OUTAGE_REPAIR_KEY,),
+    )
+
+
 def initialize(*, seed_demo: bool = True):
     _validate_migrations()
     db_path = profile_database_path()
@@ -5697,6 +5741,7 @@ def initialize(*, seed_demo: bool = True):
             "INSERT OR IGNORE INTO settings(key,value,secret) VALUES(?,?,0)",
             (RESTORE_EPOCH_KEY, str(recorded_restore_epoch(db_path))),
         )
+        _release_google_books_outage_rows(con)
         con.execute(
             "INSERT OR IGNORE INTO settings(key,value,secret) VALUES(?,?,0)",
             ("source_sync_interval_hours", str(settings.source_sync_interval_hours)),

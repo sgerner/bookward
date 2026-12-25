@@ -34,7 +34,7 @@ from fastapi.routing import APIRoute
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
-from . import source_fetch_state
+from . import google_books_access, source_fetch_state
 from .config import settings
 from .atom_feed import (
     ATOM_MEDIA_TYPE,
@@ -2211,9 +2211,10 @@ async def handle_job(kind: str):
         elif provider_name == "google_books":
             # Google results remain process-memory-only. The job records a
             # provider run and counts edges but never stores Google content.
-            assoc_provider = GoogleBooksAssociatedProvider(
-                config.get("association_google_books_api_key", "")
+            google_books_api_key, _source = await asyncio.to_thread(
+                google_books_access.effective_api_key
             )
+            assoc_provider = GoogleBooksAssociatedProvider(google_books_api_key)
             assoc_result = await run_association_provider(assoc_provider, reads, persist=False)
         else:
             raise ValueError("Unknown association provider")
@@ -2733,6 +2734,7 @@ async def _engine_lifespan(app):
             LOGGER.exception("Could not initialize profile legacy during startup")
     try:
         migrate_auth_registry_key()
+        google_books_access.reseal_install_key()
     except Exception:
         LOGGER.exception("Could not initialize auth registry key during startup")
     for profile_id in identity_store.profile_ids():
@@ -22449,8 +22451,9 @@ async def search_check_book(
             400,
             "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
         )
-    private = await asyncio.to_thread(private_settings)
-    google_books_api_key = str(private.get("association_google_books_api_key") or "").strip()
+    google_books_api_key, _source = await asyncio.to_thread(
+        google_books_access.effective_api_key
+    )
     matches = await search_catalog_books(
         cleaned_query,
         limit=limit,
@@ -23224,94 +23227,6 @@ def update_nyt_settings(payload: NYTApiKeyIn):
     return {"saved": True, "api_key_set": bool(api_key)}
 
 
-def _clear_google_books_metadata_lockouts(con) -> bool:
-    requeued_fallbacks = con.execute(
-        """UPDATE candidate_quality
-        SET audited_at=NULL,
-            metadata_checked_at=NULL,
-            metadata_retry_status='',
-            updated_at=CURRENT_TIMESTAMP
-        WHERE quality_status='accepted'
-          AND flags_json LIKE '%catalog_primary_unavailable%'
-          AND (
-            metadata_retry_status IN ('google_books_transient', 'google_books_error')
-            OR provider='apple_books'
-          )
-          AND candidate_id IN (
-            SELECT id FROM candidates WHERE status!='rejected'
-          )"""
-    ).rowcount
-    con.execute(
-        """UPDATE candidate_quality
-        SET metadata_checked_at=NULL,
-            metadata_retry_status='',
-            updated_at=CURRENT_TIMESTAMP
-        WHERE metadata_checked_at IS NOT NULL
-          AND metadata_retry_status IN ('google_books_transient', 'google_books_error')
-          AND candidate_id IN (
-            SELECT id FROM candidates WHERE status!='rejected'
-          )"""
-    )
-    requeued_quarantines = con.execute(
-        """UPDATE candidate_quality
-        SET quality_status='pending',
-            metadata_retry_status='',
-            updated_at=CURRENT_TIMESTAMP
-        WHERE quality_status='quarantine'
-          AND metadata_retry_status IN ('google_books_transient', 'google_books_error')
-          AND (
-            flags_json LIKE '%catalog_provider_unavailable%'
-            OR flags_json LIKE '%catalog_provider_rate_limited%'
-          )
-          AND candidate_id IN (
-            SELECT id FROM candidates WHERE status!='rejected'
-          )"""
-    ).rowcount
-    con.execute(
-        """UPDATE read_metadata
-        SET metadata_checked_at=NULL
-        WHERE metadata_checked_at IS NOT NULL
-          AND (
-            description=''
-            OR cover_url='' OR cover_url LIKE '%/b/isbn/%'
-            OR cover_url LIKE 'https://placehold.co/%'
-            OR release_date=''
-            OR CASE WHEN json_valid(genres) THEN json_array_length(genres) ELSE 0 END=0
-          )
-          AND EXISTS (
-            SELECT 1
-            FROM json_each(
-              CASE
-                WHEN json_valid(metadata_provenance)
-                  AND json_type(metadata_provenance, '$.last_attempt.fetch_trace')='array'
-                THEN json_extract(metadata_provenance, '$.last_attempt.fetch_trace')
-                WHEN json_valid(metadata_provenance)
-                  AND json_type(metadata_provenance, '$.fetch_trace')='array'
-                THEN json_extract(metadata_provenance, '$.fetch_trace')
-                ELSE '[]'
-              END
-            )
-            WHERE json_extract(value, '$.provider')='google_books'
-              AND (
-                json_extract(value, '$.status') IN (
-                  'credential_error',
-                  'rate_limited',
-                  'server_error',
-                  'request_error',
-                  'timeout',
-                  'provider_unavailable'
-                )
-                OR json_extract(value, '$.http_status') IN (400, 401, 403, 408, 429)
-                OR (
-                  json_type(value, '$.http_status')='integer'
-                  AND json_extract(value, '$.http_status')>=500
-                )
-              )
-          )"""
-    )
-    return bool(requeued_fallbacks or requeued_quarantines)
-
-
 def _queue_google_books_metadata_recovery(*, requeued_quality: bool) -> dict[str, str | int | None]:
     job_ids: dict[str, str | int | None] = {
         "metadata": enqueue_job("metadata", dedupe=True),
@@ -23324,6 +23239,38 @@ def _queue_google_books_metadata_recovery(*, requeued_quality: bool) -> dict[str
         )
         job_ids["candidate_quality_recovery"] = recovery_job_id
     return job_ids
+
+
+@app.put("/admin/google-books-key")
+async def update_install_google_books_key(payload: GoogleBooksKeyIn, request: Request):
+    _require_admin(request)
+    api_key = "" if payload.clear else (payload.api_key or "").strip()
+    if not api_key and not payload.clear:
+        raise HTTPException(400, "Enter a Google Books API key.")
+    validation: dict[str, str] = {}
+    if api_key:
+        try:
+            validation = await validate_google_books_api_key(api_key)
+        except ValueError as exc:
+            raise HTTPException(400, safe_error_message(exc)) from exc
+    await asyncio.to_thread(google_books_access.save_install_key, api_key)
+    await asyncio.to_thread(
+        google_books_access.recover_profiles_using_install_key,
+        retry_sparse=bool(api_key),
+        queue=lambda requeued: _queue_google_books_metadata_recovery(
+            requeued_quality=requeued
+        ),
+    )
+    private = await asyncio.to_thread(private_settings)
+    return {
+        "saved": True,
+        **await asyncio.to_thread(_google_books_key_status, private, []),
+        **(
+            {"validation_warning": validation["warning"]}
+            if validation.get("warning")
+            else {}
+        ),
+    }
 
 
 @app.put("/api/settings/google-books")
@@ -23353,7 +23300,7 @@ async def update_google_books_settings(payload: GoogleBooksKeyIn):
                     "association_google_books_api_key", api_key, connection=con
                 )
             if submitted_new_key:
-                requeued_quality = _clear_google_books_metadata_lockouts(con)
+                requeued_quality = google_books_access.clear_metadata_lockouts(con, retry_sparse=True)
     job_ids = (
         _queue_google_books_metadata_recovery(requeued_quality=requeued_quality)
         if submitted_new_key
@@ -23362,6 +23309,13 @@ async def update_google_books_settings(payload: GoogleBooksKeyIn):
     return {
         "saved": True,
         "google_books_api_key_set": bool(api_key),
+        "google_books_key_source": (
+            "profile"
+            if api_key
+            else "install"
+            if google_books_access.read_install_key()[0]
+            else "none"
+        ),
         **({"job_ids": job_ids} if job_ids else {}),
         **(
             {
@@ -25210,7 +25164,7 @@ async def update_association_settings(payload: AssociationSettingsIn):
     with transaction() as con:
         upsert_settings(filtered_values, connection=con)
         if submitted_new_google_key:
-            requeued_quality = _clear_google_books_metadata_lockouts(con)
+            requeued_quality = google_books_access.clear_metadata_lockouts(con, retry_sparse=True)
     if submitted_new_google_key:
         _queue_google_books_metadata_recovery(requeued_quality=requeued_quality)
     return {
@@ -25255,16 +25209,16 @@ def run_associations(provider: str):
     return {"job_id": enqueue_job(f"association:{normalized}")}
 
 
-def _load_google_books_preview_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    return private_settings(), rows("SELECT * FROM reads ORDER BY id")
+def _load_google_books_preview_inputs() -> tuple[str, list[dict[str, Any]]]:
+    return google_books_access.effective_api_key()[0], rows("SELECT * FROM reads ORDER BY id")
 
 
 @app.post("/api/associations/google_books/preview")
 async def preview_google_book_associations():
     """Return ephemeral Google associations without writing provider content."""
 
-    config, reads = await asyncio.to_thread(_load_google_books_preview_inputs)
-    provider = GoogleBooksAssociatedProvider(config.get("association_google_books_api_key", ""))
+    api_key, reads = await asyncio.to_thread(_load_google_books_preview_inputs)
+    provider = GoogleBooksAssociatedProvider(api_key)
     try:
         associations = await provider.collect(reads)
     except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
@@ -25378,6 +25332,21 @@ def safe_llm_rerank_settings(connection=None, private=None) -> dict:
     }
 
 
+def _google_books_key_status(private, unreadable_secrets) -> dict[str, object]:
+    """Say which Google Books key applies, without ever returning one."""
+
+    install_key, unreadable = google_books_access.read_install_key()
+    own = bool(private.get("association_google_books_api_key"))
+    return {
+        "google_books_api_key_set": own,
+        "google_books_key_source": (
+            "profile" if own else "install" if install_key else "none"
+        ),
+        "google_books_install_key_set": bool(install_key),
+        "google_books_install_key_unreadable": unreadable,
+    }
+
+
 def safe_settings(
     *,
     include_api_tokens: bool = True,
@@ -25412,7 +25381,7 @@ def safe_settings(
         "goodreads_rss_last_error": private.get("goodreads_rss_last_error", ""),
         "librarr_media_type": media_type,
         "nyt_api_key_set": bool(private.get("nyt_api_key")),
-        "google_books_api_key_set": bool(private.get("association_google_books_api_key")),
+        **_google_books_key_status(private, unreadable_secrets),
         "source_sync_interval_hours": source_sync_interval_hours(private),
         "digest": digest,
         "associations": safe_association_settings(connection, private),

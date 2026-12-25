@@ -679,6 +679,7 @@ def test_public_response_materialization_and_json_content_type_guards(monkeypatc
     assert malformed_sync_stream.closed is True
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_catalog_and_quality_clients_reject_oversized_streams_and_fallback(monkeypatch) -> None:
     monkeypatch.setattr(covers, "OPEN_LIBRARY_MIN_REQUEST_INTERVAL_SECONDS", 0)
     monkeypatch.setattr(settings, "source_max_bytes", 150_000)
