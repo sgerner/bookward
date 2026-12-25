@@ -1394,6 +1394,35 @@ def test_checked_status_in_shared_inactive_and_non_discovery_constants():
     assert "checked" in run_metadata.NON_DISCOVERY_ITEM_STATUSES
 
 
+def test_check_reuses_only_compatible_audited_metadata():
+    from afterword_engine.scoring import _apply_checked_book_metadata
+
+    record = {
+        "title": "Return to the Valley", "author": "Riley Lake", "isbn13": "9780140328721",
+        "isbn10": "", "quality_status": "accepted", "catalog_confidence": 0.95,
+        "quality_openlibrary_work_id": "/works/OL123W", "description": "Stored synopsis",
+        "genres": '["Fantasy"]',
+    }
+    query = {"title": record["title"], "author": record["author"]}
+    for mismatch in (
+        {"title": "Volume Two"}, {"author": "Another Writer"}, {"isbn": "9780306406157"},
+        {"openlibrary_work_id": "/works/OL456W"},
+    ):
+        different = {**query, **mismatch}
+        _apply_checked_book_metadata(different, record)
+        assert different == {**query, **mismatch}
+
+    for status in ("pending", "quarantine", "rejected"):
+        unverified = query.copy()
+        _apply_checked_book_metadata(unverified, {**record, "quality_status": status})
+        assert unverified == query
+
+    supplied = {**query, "isbn10": "0140328726", "description": "Submitted text", "genres": ["Adventure"]}
+    result = supplied.copy()
+    _apply_checked_book_metadata(result, record)
+    assert result == {**supplied, "catalog_confidence": 0.95}
+
+
 def test_score_single_book_matches_score_all_with_genres_era_and_to_read_boost(
     tmp_path, monkeypatch
 ):
@@ -1555,6 +1584,14 @@ def test_score_single_book_matches_score_all_with_genres_era_and_to_read_boost(
     assert any("1970s" in reason for reason in single["explanation"])
     assert single["enrichment_status"] == "skipped"
     assert single["enrichment_warning"] is None
+
+    # A title-only check can fall back to the same accepted catalog text.
+    local = asyncio.run(scoring.score_single_book(
+        title=candidate_title, author=candidate_author, enrich=False,
+    ))
+    assert local["description"] == candidate_description
+    assert local["genres"] == candidate_genres
+    assert local["score"] == pytest.approx(score_all_score, abs=0.1)
     assert row("SELECT COUNT(*) AS count FROM embeddings")["count"] == 0
 
 

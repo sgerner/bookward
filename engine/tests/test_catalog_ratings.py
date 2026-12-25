@@ -137,6 +137,7 @@ def test_audited_prior_replays_and_disappears_after_an_edit(provider, monkeypatc
     }
     checked = asyncio.run(score_single_book(title=TITLE, author=AUTHOR, enrich=False, embedder=embedder))
     assert any("4.88 out of 5 from 120" in r for r in checked["explanation"])
+    assert checked["score"] == with_rating
 
     monkeypatch.setattr(settings, "community_ratings_enabled", False)
     without, disabled = score()

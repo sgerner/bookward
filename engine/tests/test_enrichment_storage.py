@@ -4560,7 +4560,7 @@ def test_refresh_read_metadata_clears_hard_contradictions_and_resets_lookup_atte
 
 def test_verified_genres_affect_scores_cache_and_replay_without_changing_embeddings(database, monkeypatch):
     from afterword_engine.embeddings import LocalHashingEmbedder
-    from afterword_engine.scoring import document, score_all, _prepare_single_book_publication_years
+    from afterword_engine.scoring import document, score_all, _prepare_single_book_scoring_item
     from afterword_engine.scoring_evidence import load_scoring_batch, verify_scoring_batch_replay
 
     with transaction() as con:
@@ -4604,7 +4604,7 @@ def test_verified_genres_affect_scores_cache_and_replay_without_changing_embeddi
     ]
     assert [document(item) for item in before] == [document(item) for item in after]
     assert engine_main._rated_read_state_digest(before) != engine_main._rated_read_state_digest(after)
-    _prepare_single_book_publication_years(before, {"title": "Another"}, None)
+    _prepare_single_book_scoring_item(before, {"title": "Another"}, None)
     assert [item.get("catalog_subjects") for item in before] == [item.get("catalog_subjects") for item in after]
 
     assert asyncio.run(score_all(embedder=embedder)) == 1
