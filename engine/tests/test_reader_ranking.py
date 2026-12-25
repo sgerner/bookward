@@ -33,6 +33,58 @@ def test_reader_splits_are_disjoint_and_reproducible(monkeypatch):
         assert goodbooks_data.partition("reader") == name
 
 
+def test_goodbooks_tags_preserve_multiword_subjects_and_deduplicate_aliases(monkeypatch, tmp_path):
+    (tmp_path / "tags.csv").write_text(
+        "tag_id,tag_name\n1,science-fiction\n2,sci-fi\n3,historical-fiction\n"
+        "4,time-travel\n5,favorites\n6,5-stars\n7,currently-reading\n8,biography\n"
+    )
+    (tmp_path / "book_tags.csv").write_text(
+        "goodreads_book_id,tag_id,count\n" + "".join(f"99,{i},1\n" for i in range(1, 8)) + "99,8,-1\n"
+    )
+    monkeypatch.setattr(goodbooks_data, "verify_file", lambda path, name: path / name)
+    assert goodbooks_data.edition_topics(tmp_path) == {
+        "99": ["science fiction", "historical fiction", "time travel"]
+    }
+
+
+def test_retrieval_scores_known_outcomes_only_and_keeps_new_authors_separate():
+    picks = [
+        {"title": title, "author": author}
+        for title, author in [
+            ("Unobserved", "Unknown Person"), ("Dune", "Frank Herbert"),
+            ("The Hobbit", "J.R.R. Tolkien"), ("Emma", "Jane Austen"),
+        ]
+    ]
+    outcomes = {
+        study.book_identity(item["title"], item["author"]): rating
+        for item, rating in zip(picks[1:], [5, 4, 2], strict=True)
+    }
+    assert study.retrieval_metrics(picks, outcomes, {"frank herbert"}) == {
+        "hits_4plus": 2, "hits_1_2": 1, "hits_4plus_new_author": 1, "any_4plus": 1,
+        "reciprocal_rank_4plus": 0.5, "list_size": 4,
+    }
+
+
+def test_retrieval_sees_no_targets_and_charges_for_abstention(monkeypatch):
+    catalog, history = _fixture()
+    samples = list(study.cases([history], catalog, 5, 1))
+    report = study.retrieve(samples, catalog, False, 0)
+    assert report["metrics"]["list_size"]["personal"] == 0
+    assert report["metrics"]["list_size"]["popular"] == study.PICK_LIMIT
+    assert report["metrics"]["hits_4plus"]["personal"] == 0
+
+    def inspect(profile, reference, *, eligible, limit):
+        assert profile.size == 5
+        assert all(not eligible(catalog[str(i)]) for i in range(5))
+        assert all(eligible(catalog[str(i)]) for i in range(5, 29))
+        return [catalog["9"]]
+
+    monkeypatch.setattr(study, "suggest_books", inspect)
+    metrics = study.retrieve(samples, catalog, False, 16)["metrics"]
+    assert metrics["hits_4plus"]["vs_popular"]["ci95"] == [1, 1]
+    assert metrics["hits_4plus_new_author"]["personal"] == 1
+
+
 def test_distinct_works_randomized_ties_and_hidden_outcomes():
     catalog, history = _fixture()
     catalog["5"] = {**catalog["0"], "title": "Original Work 0 (Unabridged)"}

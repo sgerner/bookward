@@ -27,9 +27,11 @@ from afterword_engine.book_reference import REFERENCE_SHA256, load_book_referenc
 from afterword_engine.discovery_slate import diversify_discovery_slate
 from afterword_engine.embeddings import LocalHashingEmbedder
 from afterword_engine.identity import (
-    BookRowIdentityMatcher, book_row_author_identity_keys_readonly, derive_series_metadata,
+    BookRowIdentityMatcher, ReadIdentityIndex, book_identity, book_row_author_identity_keys_readonly,
+    derive_series_metadata,
 )
 from afterword_engine.ranking import rank_candidates_with_profile
+from afterword_engine.rating_picks import PICK_LIMIT, select_books, suggest_books
 from afterword_engine.read_profile import prepare_read_profile
 from afterword_engine.scoring import document
 from afterword_engine.subjects import normalize_subjects
@@ -201,22 +203,22 @@ def ordering_metrics(labels, ranked, vectors, unfamiliar, unsupported):
     return metrics
 
 
-def summarize(rows, bootstrap):
+def summarize(rows, bootstrap, arms=("v4", "local", "combined")):
     """Macro-average per reader, pairing arms before sampling whole readers."""
     rng = np.random.default_rng(2612)
     result = {}
-    for metric in rows[0]["v4"]:
+    for metric in rows[0][arms[0]]:
         values = np.array([
-            [row[name][metric] for name in ("v4", "local", "combined")] for row in rows
+            [row[name][metric] for name in arms] for row in rows
         ], dtype=np.float64)
         values = values[np.isfinite(values).all(axis=1)]
         if not len(values):
             result[metric] = {"readers": 0}
             continue
-        data = dict(zip(("v4", "local", "combined"), values.mean(axis=0)))
+        data = dict(zip(arms, values.mean(axis=0), strict=True))
         data["readers"] = len(values)
-        for name, compare in (("vs_v4", 0), ("vs_local", 1)):
-            delta = values[:, 2] - values[:, compare]
+        for compare, base in enumerate(arms[:-1]):
+            delta = values[:, -1] - values[:, compare]
             stats = {
                 "delta": delta.mean(), "increased": int((delta > 0).sum()),
                 "decreased": int((delta < 0).sum()),
@@ -227,9 +229,67 @@ def summarize(rows, bootstrap):
                     for i in range(0, bootstrap, 128)
                 ])
                 stats["ci95"] = np.quantile(draws, [0.025, 0.975]).tolist()
-            data[name] = stats
+            data[f"vs_{base}"] = stats
         result[metric] = data
     return result
+
+
+def retrieval_metrics(picks, outcomes, seen_authors):
+    """Count only observed hits. A missing review carries no preference label."""
+    positions = []
+    new_author_hits = low_hits = 0
+    for rank, pick in enumerate(picks, start=1):
+        rating = outcomes.get(book_identity(pick["title"], pick["author"]))
+        if rating is None:
+            continue
+        if rating >= 4:
+            positions.append(rank)
+            if not (book_row_author_identity_keys_readonly(pick) & seen_authors):
+                new_author_hits += 1
+        if rating <= 2:
+            low_hits += 1
+    return {
+        "hits_4plus": len(positions), "hits_1_2": low_hits,
+        "hits_4plus_new_author": new_author_hits, "any_4plus": int(bool(positions)),
+        "reciprocal_rank_4plus": 1.0 / positions[0] if positions else 0.0,
+        "list_size": len(picks),
+    }
+
+
+def retrieve(samples, catalog, use_subjects, bootstrap):
+    """Search the whole reference without revealing which works were rated later."""
+    reference = load_book_reference()
+    if not samples or reference is None:
+        raise ValueError("Retrieval requires eligible readers and the pinned public reference")
+    observations = []
+    for history, target in samples:
+        rated, _ = _rows(history, [], catalog, use_subjects)
+        profile = prepare_read_profile(rated, [(0.0,)] * len(rated), retain_full_rows=False)
+        existing = ReadIdentityIndex.from_reads(rated)
+        disliked = {
+            author for author, indices in profile.author_history_indices.items()
+            if all(profile.rating_values[i] <= 2.5 for i in indices)
+        }
+
+        def eligible(item):
+            return not existing.matches(item) and not (book_row_author_identity_keys_readonly(item) & disliked)
+
+        choices = {
+            "popular": select_books(reference, reference.counts, eligible=eligible, limit=PICK_LIMIT),
+            "personal": suggest_books(profile, reference, eligible=eligible, limit=PICK_LIMIT),
+        }
+        outcomes = {
+            book_identity(catalog[key]["title"], catalog[key]["author"]): rating
+            for _, key, rating in target
+        }
+        observations.append({
+            name: retrieval_metrics(picks, outcomes, profile.author_history_indices.keys())
+            for name, picks in choices.items()
+        })
+    return {
+        "readers": len(samples), "catalog": len(reference.books), "limit": PICK_LIMIT,
+        "metrics": summarize(observations, bootstrap, ("popular", "personal")),
+    }
 
 
 def evaluate(samples, catalog, model, use_subjects, bootstrap):
@@ -282,11 +342,14 @@ def main():
     parser.add_argument("--readers", type=int, default=1000)
     parser.add_argument("--bootstrap", type=int, default=2000)
     parser.add_argument("--no-read-subjects", action="store_true")
+    parser.add_argument("--retrieval", action="store_true", help="Compare full-catalog retrieval on Goodbooks")
     parser.add_argument("--bge-cache", type=Path, help="Use a local FastEmbed BGE-small cache, offline")
     parser.add_argument("--since-year", type=int, help="Amazon only, use the last 24 eligible reviews from this year onward")
     args = parser.parse_args()
     if args.readers < 1 or args.bootstrap < 0 or min(args.history) < 1:
         parser.error("Invalid reader, history or bootstrap count")
+    if args.retrieval and (args.dataset != "goodbooks" or args.bge_cache):
+        parser.error("--retrieval requires Goodbooks and does not use an embedding model")
     since = None
     if args.since_year is not None:
         if args.dataset != "amazon" or not 1970 <= args.since_year <= 2023:
@@ -303,15 +366,17 @@ def main():
     histories, catalog = (goodbooks if args.dataset == "goodbooks" else amazon)(args.directory, args.phase)
     result = {
         "dataset": args.dataset, "phase": args.phase, "since_year": args.since_year,
-        "embedding": "bge-small-en-v1.5" if args.bge_cache else "hashing-768",
+        "embedding": None if args.retrieval else "bge-small-en-v1.5" if args.bge_cache else "hashing-768",
+        "task": "retrieval" if args.retrieval else "ranking",
         "history_subjects": not args.no_read_subjects, "bootstrap": args.bootstrap,
         "book_reference_sha256": REFERENCE_SHA256, "targets_per_reader": TARGETS, "groups": {},
     }
     with threadpool_limits(limits=1):
         for size in args.history:
             samples = list(cases(histories, catalog, size, args.readers, since))
-            result["groups"][size] = evaluate(
-                samples, catalog, model, not args.no_read_subjects, args.bootstrap
+            result["groups"][size] = (
+                retrieve(samples, catalog, not args.no_read_subjects, args.bootstrap)
+                if args.retrieval else evaluate(samples, catalog, model, not args.no_read_subjects, args.bootstrap)
             )
             print(f"Scored {len(samples)} readers at history {size}", file=sys.stderr)
     print(json.dumps(result, allow_nan=False, indent=2))

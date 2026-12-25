@@ -101,10 +101,18 @@ def suggest_books(
         scores = _retrieval_scores(profile, reference)
     if scores is None:
         return []
+    return select_books(reference, scores, eligible=eligible, limit=limit)
+
+
+def select_books(
+    reference: BookReference, scores: np.ndarray, *,
+    eligible: Callable[[dict[str, Any]], bool], limit: int,
+) -> list[dict[str, Any]]:
+    """Apply the same work, series and diversity constraints to each retrieval policy."""
     picks: list[dict[str, Any]] = []
     seen_authors: set[str] = set()
     for index in np.argsort(-scores, kind="stable"):
-        if not np.isfinite(scores[index]):
+        if len(picks) >= limit or not np.isfinite(scores[index]):
             break
         book = reference.books[index]
         if book.volume is not None and not is_series_starter_volume(book.volume):
@@ -118,8 +126,6 @@ def suggest_books(
         item["key"] = hashlib.sha256(f"{REFERENCE_SHA256}:{book.identity}".encode()).hexdigest()[:20]
         seen_authors.add(author)
         picks.append(item)
-        if len(picks) == limit:
-            break
     return picks
 
 
