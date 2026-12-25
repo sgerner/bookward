@@ -16,6 +16,7 @@ from .identity import (
     book_row_author_identity_keys_readonly,
     book_row_exact_and_prefix_match_keys,
 )
+from .lexical import WordHistory
 from .rating_preferences import RatingPreferences
 from .read_dates import _parse_read_datetime, read_day as _read_day
 
@@ -159,6 +160,7 @@ class ReadProfile:
     legacy_author_keys: bool = False
     legacy_read_identity: bool = False
     preferences: RatingPreferences | None = None
+    words: WordHistory | None = None
 
     def __len__(self) -> int:
         return self.size
@@ -331,6 +333,7 @@ class ReadProfile:
                 self.preferences.subset(idx_list, rating_values)
                 if self.preferences is not None else None
             ),
+            words=self.words.subset(idx_list) if self.words is not None else None,
             contributor_keys=contributor_keys,
             legacy_author_keys=self.legacy_author_keys,
             legacy_read_identity=self.legacy_read_identity,
@@ -509,6 +512,7 @@ def prepare_read_profile(
     read_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
     *,
     retain_full_rows: bool = True,
+    exact_words: bool = False,
     skip_missing_vectors: bool = False,
     read_keys: Sequence[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None = None,
     legacy_author_keys: bool = False,
@@ -810,6 +814,7 @@ def prepare_read_profile(
         history_row_keys=history_row_keys,
         history_matcher=history_matcher,
         preferences=RatingPreferences.from_reads((entry[6] for entry in history), rating_values),
+        words=WordHistory.from_reads(entry[6] for entry in history) if exact_words and history else None,
         contributor_keys=contributor_keys,
         legacy_author_keys=legacy_author_keys,
         legacy_read_identity=legacy_read_identity,
@@ -883,6 +888,7 @@ def rehydrate_read_profile_rows(
         history_row_keys=profile.history_row_keys,
         history_matcher=profile.history_matcher,
         preferences=profile.preferences,
+        words=profile.words,
         contributor_keys=profile.contributor_keys,
         legacy_author_keys=profile.legacy_author_keys,
         legacy_read_identity=profile.legacy_read_identity,

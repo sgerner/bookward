@@ -55,7 +55,7 @@ from .ranking import (
 )
 from .read_profile import ReadProfile, prepare_read_profile
 from .read_dates import normalized_date_sql
-from .subjects import normalize_subjects
+from .lexical import document, uses_local_words
 from .tenancy import ProfileDeletedError
 
 SCORING_BATCH_SIZE = 256
@@ -144,29 +144,6 @@ async def _checkpoint_stage(*, for_write: bool = True) -> None:
     verify_restore_fence(for_write=for_write)
     if for_write:
         verify_active_job_claim()
-
-
-def document(item):
-    # Read embeddings already exist in production with this exact representation.
-    # Keep it stable so adding cleaner candidate subjects does not invalidate the
-    # cache for every historical read.
-    if "rating" in item:
-        return (
-            f"{item.get('title', '')} {item.get('author', '')} "
-            f"{item.get('genres') or '[]'} {item.get('description', '')}"
-        )
-    genres = normalize_subjects(item.get("genres", "[]"), limit=8)
-    subjects = "; ".join(genres)
-    return " ".join(
-        str(value).strip()
-        for value in (
-            item.get("title", ""),
-            item.get("author", ""),
-            item.get("description", ""),
-            f"Subjects: {subjects}" if subjects else "",
-        )
-        if str(value or "").strip()
-    )
 
 
 class _CachedVectorList(list):
@@ -865,9 +842,22 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
     )
 
 
+def _exact_word_similarity(read_vectors):
+    return uses_local_words(
+        getattr(read_vectors, "embedding_backend", None),
+        getattr(read_vectors, "embedding_model", None),
+    )
+
+
+def _scoring_profile(reads, read_vectors):
+    return prepare_read_profile(
+        reads, read_vectors, exact_words=_exact_word_similarity(read_vectors),
+    )
+
+
 def _calibrate_scoring_era_stage(reads, read_vectors, candidates):
     verify_restore_fence(for_write=True)
-    read_profile = prepare_read_profile(reads, read_vectors)
+    read_profile = _scoring_profile(reads, read_vectors)
     era_fit = calibrate_publication_era_with_profile(read_profile, candidates)
     return read_profile, era_fit
 
@@ -926,7 +916,7 @@ def _rank_scoring_candidates_stage(
     ):
         read_profile, resolved_era_fit = era_fit
     else:
-        read_profile = prepare_read_profile(reads, read_vectors)
+        read_profile = _scoring_profile(reads, read_vectors)
         resolved_era_fit = era_fit
 
     vectors_by_id = {
@@ -1002,6 +992,7 @@ def _evidence_cache_kwargs(
         and getattr(all_candidate_vectors, "embedding_model", None) == model_name
     )
     return {
+        "exact_word_similarity": _exact_word_similarity(read_vectors),
         "read_document_hashes": getattr(read_vectors, "document_hashes", None),
         "candidate_document_hashes": getattr(
             all_candidate_vectors, "document_hashes", None
@@ -2196,7 +2187,8 @@ async def score_single_book(
             del prediction["id"]
             scoring_item = {**scoring_item, **prediction}
         read_profile = await asyncio.to_thread(
-            prepare_read_profile, rated_reads, read_vectors
+            prepare_read_profile, rated_reads, read_vectors,
+            exact_words=uses_local_words(embedder.name, embedder.model),
         )
         if read_profile.history_matcher is not None:
             excluded_indices = read_profile.history_matcher.matching_indices(scoring_item)

@@ -348,6 +348,7 @@ def build_scoring_batch_evidence(
     backend: str,
     model: str,
     scoring_batch_size: int,
+    exact_word_similarity: bool = False,
     to_read_candidate_ids: Iterable[int] | None = None,
     read_document_hashes: Mapping[int, str] | None = None,
     candidate_document_hashes: Mapping[int, str] | None = None,
@@ -754,6 +755,7 @@ def build_scoring_batch_evidence(
             {
                 "name": "materialized_base_score",
                 "version": SCORING_POLICY_VERSION,
+                "exact_word_similarity": exact_word_similarity,
                 "book_reference_sha256": REFERENCE_SHA256 if has_reference else None,
                 "runtime_code_id": lineage["runtime_code_id"],
                 "source_hashes": lineage["source_hashes"],
@@ -1902,6 +1904,10 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
     read_profile = prepare_read_profile(
         rated_reads,
         read_vectors,
+        exact_words=(
+            policy_version == SCORING_POLICY_VERSION
+            and policy.get("exact_word_similarity") is True
+        ),
         legacy_author_keys=use_legacy_author_keys,
         legacy_read_identity=use_legacy_read_identity,
     )

@@ -158,6 +158,7 @@ def test_live_reference_and_exact_points_survive_archive_replay_with_model_disab
     assert evidence["capture_status"] == "complete"
     decision = evidence["decision"]
     assert decision["policy"]["book_reference_sha256"] == REFERENCE_SHA256
+    assert decision["policy"]["exact_word_similarity"] is True
     signal = decision["candidate_inputs"][0]["book_reference"]
     assert signal["match"] == "work"
     assert signal["points"] > 0

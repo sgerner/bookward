@@ -69,6 +69,7 @@ _KERNEL_FULL_HISTORY = 100
 _KERNEL_ESS_PRIOR = 5.0
 _RECENCY_TIMESCALE_YEARS = 8
 _RECENCY_SCORE_PER_STAR = 20
+_LOCAL_WORD_WEIGHT = 0.4
 _POSITIVE_EXPLANATION_MIN_SIMILARITY = 0.25
 _NEGATIVE_EXPLANATION_MIN_SIMILARITY = 0.25
 _NEGATIVE_EXPLANATION_MEDIAN_MARGIN = 0.12
@@ -604,6 +605,7 @@ def _fit_publication_era_for_profile(
                 exclude_candidate_identity=True,
                 publication_era=False,
                 rating_preferences=rating_preferences,
+                exact_words=read_profile.words is not None,
                 legacy_author_keys=read_profile.legacy_author_keys,
                 legacy_read_identity=read_profile.legacy_read_identity,
             )
@@ -710,22 +712,27 @@ def rank_candidates_with_profile(
         batch = resolved_candidates[start : start + _BATCH_SIZE]
         batch_len = len(batch)
         vectors = candidate_matrix[start : start + batch_len]
-        with _single_thread_blas():
-            positive_sim = (
-                vectors @ pos_matrix.T
-                if pos_count
-                else np.empty((batch_len, 0), dtype=np.float32)
-            )
-            negative_sim = (
-                vectors @ neg_matrix.T
-                if neg_count
-                else np.empty((batch_len, 0), dtype=np.float32)
-            )
-            all_sim = (
-                vectors @ all_matrix.T
-                if n_total
-                else np.empty((batch_len, 0), dtype=np.float32)
-            )
+        if read_profile.words is not None:
+            all_sim = read_profile.words.similarities(batch)
+            positive_sim = all_sim[:, read_profile.positive_history_indices]
+            negative_sim = all_sim[:, read_profile.negative_history_indices]
+        else:
+            with _single_thread_blas():
+                positive_sim = (
+                    vectors @ pos_matrix.T
+                    if pos_count
+                    else np.empty((batch_len, 0), dtype=np.float32)
+                )
+                negative_sim = (
+                    vectors @ neg_matrix.T
+                    if neg_count
+                    else np.empty((batch_len, 0), dtype=np.float32)
+                )
+                all_sim = (
+                    vectors @ all_matrix.T
+                    if n_total
+                    else np.empty((batch_len, 0), dtype=np.float32)
+                )
         if pos_count:
             batch_pos_argmax = np.argmax(positive_sim, axis=1)
             batch_pos_max = positive_sim[np.arange(batch_len), batch_pos_argmax]
@@ -1016,6 +1023,11 @@ def rank_candidates_with_profile(
             score += kernel_strength * (kernel_rating - global_mean) * kernel_confidence
             recency_strength = _RECENCY_SCORE_PER_STAR * history_scale
             score += recency_strength * (recent_rating - kernel_rating)
+            if read_profile.words is not None and n_eff:
+                # Even a genuine shared word is weak evidence of taste. Pull
+                # lexical neighbors toward neutral before adding structured
+                # ratings, source weights and any independently saved scores.
+                score = 50 + _LOCAL_WORD_WEIGHT * (score - 50)
             preference_points = 0.0
             preference_reason = ""
             if rating_preferences and n_eff >= 2 and read_profile.preferences is not None:
@@ -1250,6 +1262,7 @@ def rank_candidates(
     rating_preferences: bool = True,
     book_reference: BookReference | None = None,
     read_profile: ReadProfile | None = None,
+    exact_words: bool = False,
     skip_missing_vectors: bool = False,
     read_keys: Sequence[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None = None,
     legacy_author_keys: bool = False,
@@ -1283,6 +1296,7 @@ def rank_candidates(
             reads,
             read_vectors,
             retain_full_rows=needs_era_rows,
+            exact_words=exact_words,
             skip_missing_vectors=skip_missing_vectors,
             read_keys=read_keys,
             legacy_author_keys=legacy_author_keys,

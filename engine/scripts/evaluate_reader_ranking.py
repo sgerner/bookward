@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 import csv
+from dataclasses import replace
 from datetime import UTC, datetime
 import gzip
 from hashlib import sha256
@@ -23,14 +24,14 @@ from threadpoolctl import threadpool_limits
 ENGINE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ENGINE), str(ENGINE / "scripts")]
 
-from afterword_engine.book_reference import REFERENCE_SHA256, load_book_reference
+from afterword_engine.book_reference import REFERENCE_SHA256, ReaderProjection, load_book_reference
 from afterword_engine.discovery_slate import diversify_discovery_slate
 from afterword_engine.embeddings import LocalHashingEmbedder
 from afterword_engine.identity import (
     BookRowIdentityMatcher, ReadIdentityIndex, book_identity, book_row_author_identity_keys_readonly,
     derive_series_metadata,
 )
-from afterword_engine.ranking import rank_candidates_with_profile
+from afterword_engine.ranking import _metadata_confidence, rank_candidates_with_profile
 from afterword_engine.rating_picks import PICK_LIMIT, select_books, suggest_books
 from afterword_engine.read_profile import prepare_read_profile
 from afterword_engine.scoring import document
@@ -306,9 +307,14 @@ def evaluate(samples, catalog, model, use_subjects, bootstrap):
     )
     observations = []
     coverage = Counter()
+    prior = ReaderProjection.from_history(reference, (), np.empty(0))
+    arms = ("v4", "local", "public", "combined")
     for history, target in samples:
         rated, candidates = _rows(history, target, catalog, use_subjects)
-        profile = prepare_read_profile(rated, [history_vectors[key] for _, key, _ in history])
+        profile = prepare_read_profile(
+            rated, [history_vectors[key] for _, key, _ in history],
+            exact_words=isinstance(model, LocalHashingEmbedder),
+        )
         if profile.size != len(rated):
             raise ValueError("Unexpected duplicate history work")
         vectors = {i: target_vectors[k] for i, (_, k, _) in enumerate(target, 1)}
@@ -318,11 +324,21 @@ def evaluate(samples, catalog, model, use_subjects, bootstrap):
         ])
         results = {
             name: rank_candidates_with_profile(
-                profile, candidates, vectors, publication_era=False, rating_preferences=name != "v4",
+                replace(profile, words=None) if name == "v4" else profile,
+                candidates, vectors, publication_era=False, rating_preferences=name != "v4",
                 book_reference=reference if name == "combined" else None,
             )
             for name in ("v4", "local", "combined")
         }
+        # How much does the private history add beyond public offsets alone?
+        # The study has a verified title and primary author for every item.
+        results["public"] = []
+        for candidate in candidates:
+            signal = prior.signal(candidate, ())
+            points = signal["points"] if signal else 0.0
+            if signal and signal["match"] == "author":
+                points *= _metadata_confidence(candidate)
+            results["public"].append({**candidate, "score": round(50 + points, 1)})
         matches = [(c.get("book_reference") or {}).get("match", "none") for c in results["combined"]]
         coverage.update(matches)
         labels = np.array([rating for _, _, rating in target])
@@ -330,7 +346,10 @@ def evaluate(samples, catalog, model, use_subjects, bootstrap):
             name: ordering_metrics(labels, ranked, vectors, unfamiliar, np.array(matches) == "none")
             for name, ranked in results.items()
         })
-    return {"readers": len(samples), "matches": dict(coverage), "metrics": summarize(observations, bootstrap)}
+    return {
+        "readers": len(samples), "matches": dict(coverage),
+        "metrics": summarize(observations, bootstrap, arms),
+    }
 
 
 def main():

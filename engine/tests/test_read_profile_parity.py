@@ -57,12 +57,22 @@ def _reference_rank_candidates(
     *,
     exclude_candidate_identity: bool = False,
     publication_era: bool = True,
+    exact_words: bool = False,
 ) -> list[dict[str, Any]]:
     """Unvectorized pre-ReadProfile reference ranker for exact parity verification."""
     if len(reads) != len(read_vectors) or len(candidates) != len(candidate_vectors):
         raise ValueError("items and embedding vectors must have equal lengths")
     if not candidates:
         return []
+    if exact_words:
+        # A full joint vocabulary is an independent oracle for the serving
+        # path's much smaller history-only vocabulary and per-batch queries.
+        from sklearn.feature_extraction.text import CountVectorizer
+        from afterword_engine.scoring import document
+        corpus = [document(row) for row in (*reads, *candidates)]
+        counts = CountVectorizer(stop_words="english", ngram_range=(1, 2)).fit_transform(corpus)
+        read_vectors = counts[:len(reads)].toarray()
+        candidate_vectors = counts[len(reads):].toarray()
     read_matrix = normalized_vector_matrix(read_vectors)
     dimensions = read_matrix.shape[1]
     candidate_matrix = normalized_vector_matrix(candidate_vectors, dimensions or None)
@@ -314,6 +324,8 @@ def _reference_rank_candidates(
         score += kernel_strength * (kernel_rating - global_mean) * kernel_confidence
         recency_strength = 20 * min(1.0, len(profile_indices) / 100)
         score += recency_strength * (recent_rating - kernel_rating)
+        if exact_words and len(profile_indices):
+            score = 50 + 0.4 * (score - 50)
         # These scalar-reference cases have no catalog subjects or matching
         # series. Independently compute the v5 author component after exclusion.
         if len(profile_indices) >= 2 and author_ratings:
@@ -1244,6 +1256,7 @@ def test_scoring_batch_and_historical_replay_parity_including_empty_cohorts_and_
                 pop_vec_map[("candidate", int(c["id"]))]
                 for c in decision["candidate_inputs"]
             ],
+            exact_words=True,
         )
         for rep_item, ref_item in zip(replayed_pop["candidate_outputs"], ref_pop):
             assert rep_item["base_score"] == ref_item["score"]
