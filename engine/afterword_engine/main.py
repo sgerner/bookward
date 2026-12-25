@@ -4360,10 +4360,9 @@ class StorageRetentionIn(BaseModel):
 @app.post("/api/backups/compact")
 def compact_database_storage():
     try:
-        compacted = compact_database()
+        return compact_database()
     except BackupError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return {**compacted, "status": backup_status()}
 
 
 @app.post("/api/backups/retention")

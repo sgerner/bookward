@@ -119,6 +119,7 @@ BACKUP_INITIAL_DELAY_SECONDS = 5
 BACKUP_POLL_SECONDS = 60
 _AUTH_BACKUP_LOCK = threading.RLock()
 INCREMENTAL_VACUUM_STEP_PAGES = 4_096
+INCREMENTAL_VACUUM_MAX_STEPS = 64
 MIN_VACUUM_FREE_SPACE_BYTES = 16 * 1024 * 1024
 RESTORE_FENCE_DETAIL = (
     "Profile database is unavailable because an interrupted restore has not been "
@@ -292,6 +293,10 @@ RECOVERY_COMMAND_RUNNING_ERROR = (
 )
 PROFILE_RESTORE_LOCK_BUSY_ERROR = (
     "Another restore or journal recovery operation is currently running for this profile."
+)
+PROFILE_COMPACT_LOCK_BUSY_ERROR = (
+    "Storage compaction cannot run while another backup, restore, or "
+    "compaction operation is in progress for this profile."
 )
 _HELD_PROFILE_RESTORE_LOCKS = threading.local()
 
@@ -3048,108 +3053,147 @@ def compact_database() -> dict:
     """Compact unused SQLite pages and truncate the WAL without deleting rows."""
 
     live_path = profile_database_path()
+    lock = database_lock(live_path)
     try:
         if is_database_deleted(live_path):
             raise ProfileDeletedError("Profile has been deleted")
-        if _has_restore_journal():
-            raise BackupError(
-                "Storage compaction cannot run while an interrupted restore is awaiting recovery."
-            )
-        if not live_path.is_file() or live_path.is_symlink():
-            raise BackupError("The Bookward database is not available for compaction.")
-        before_bytes = _file_size(live_path) + _file_size(Path(f"{live_path}-wal"))
-        with connect() as con:
-            auto_vacuum = int(con.execute("PRAGMA auto_vacuum").fetchone()[0] or 0)
-
-        migrated_auto_vacuum = False
-        if auto_vacuum == 2:
-            # Drain free pages in bounded steps outside `database_lock` so
-            # concurrent read/write requests can interleave freely.
-            while (
-                _reclaim_incremental_pages_step(
-                    live_path, max_pages=INCREMENTAL_VACUUM_STEP_PAGES
+        with _profile_backup_lock(live_path).try_acquire() as acquired:
+            if not acquired:
+                raise BackupError(PROFILE_COMPACT_LOCK_BUSY_ERROR)
+            if is_database_deleted(live_path):
+                raise ProfileDeletedError("Profile has been deleted")
+            if _has_restore_journal():
+                raise BackupError(
+                    "Storage compaction cannot run while an interrupted restore is awaiting recovery."
                 )
-                >= INCREMENTAL_VACUUM_STEP_PAGES
-            ):
-                pass
-            with database_lock(live_path):
-                if _has_restore_journal():
-                    raise BackupError(
-                        "Storage compaction cannot run while an interrupted restore is awaiting recovery."
+            if not live_path.is_file() or live_path.is_symlink():
+                raise BackupError(
+                    "The Bookward database is not available for compaction."
+                )
+            before_bytes = _file_size(live_path) + _file_size(Path(f"{live_path}-wal"))
+            with connect() as con:
+                auto_vacuum = int(con.execute("PRAGMA auto_vacuum").fetchone()[0] or 0)
+
+            migrated_auto_vacuum = False
+            if auto_vacuum == 2:
+                # Drain free pages in bounded steps outside `database_lock` so
+                # concurrent read/write requests can interleave freely.
+                max_steps = max(1, int(INCREMENTAL_VACUUM_MAX_STEPS))
+                steps = 0
+                interrupted = False
+                while steps < max_steps:
+                    if is_database_deleted(live_path):
+                        raise ProfileDeletedError("Profile has been deleted")
+                    if (
+                        _backup_stop_requested()
+                        or lock.is_locked()
+                        or _has_restore_journal()
+                    ):
+                        interrupted = True
+                        break
+                    reclaimed_pages = _reclaim_incremental_pages_step(
+                        live_path, max_pages=INCREMENTAL_VACUUM_STEP_PAGES
                     )
-                raw = None
-                try:
-                    raw = sqlite3.connect(live_path, timeout=30, isolation_level=None)
-                    raw.execute(
-                        f"PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_STEP_PAGES})"
-                    ).fetchall()
-                    raw.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                finally:
-                    if raw is not None:
-                        raw.close()
-                    try:
-                        _restrict_database_files()
-                    except OSError:
-                        LOGGER.warning(
-                            "Could not restrict database file permissions after compaction",
-                            exc_info=True,
-                        )
-        else:
-            with database_lock(live_path):
-                if _has_restore_journal():
-                    raise BackupError(
-                        "Storage compaction cannot run while an interrupted restore is awaiting recovery."
-                    )
-                if not live_path.is_file() or live_path.is_symlink():
-                    raise BackupError(
-                        "The Bookward database is not available for compaction."
-                    )
-                raw = None
-                try:
-                    raw = sqlite3.connect(live_path, timeout=30, isolation_level=None)
-                    current_auto_vacuum = int(
-                        raw.execute("PRAGMA auto_vacuum").fetchone()[0] or 0
-                    )
-                    if current_auto_vacuum != 2:
-                        current_bytes = _file_size(live_path) + _file_size(
-                            Path(f"{live_path}-wal")
-                        )
-                        required_free = max(
-                            MIN_VACUUM_FREE_SPACE_BYTES, current_bytes * 2
-                        )
-                        available_free = shutil.disk_usage(live_path.parent).free
-                        if available_free < required_free:
+                    steps += 1
+                    if reclaimed_pages < INCREMENTAL_VACUUM_STEP_PAGES:
+                        break
+                if is_database_deleted(live_path):
+                    raise ProfileDeletedError("Profile has been deleted")
+                if (
+                    not interrupted
+                    and not _backup_stop_requested()
+                    and not lock.is_locked()
+                    and not _has_restore_journal()
+                ):
+                    with lock:
+                        if is_database_deleted(live_path):
+                            raise ProfileDeletedError("Profile has been deleted")
+                        if _has_restore_journal():
                             raise BackupError(
-                                "Not enough free disk space to migrate this database to incremental compaction."
+                                "Storage compaction cannot run while an interrupted restore is awaiting recovery."
                             )
-                        raw.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                        raw.execute("PRAGMA auto_vacuum=INCREMENTAL")
-                        raw.execute("VACUUM")
-                        raw.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                        migrated_auto_vacuum = True
-                    else:
-                        raw.execute("PRAGMA incremental_vacuum").fetchall()
-                        raw.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                finally:
-                    if raw is not None:
-                        raw.close()
-                    try:
-                        _restrict_database_files()
-                    except OSError:
-                        LOGGER.warning(
-                            "Could not restrict database file permissions after compaction",
-                            exc_info=True,
+                        raw = None
+                        try:
+                            raw = sqlite3.connect(
+                                live_path, timeout=30, isolation_level=None
+                            )
+                            if steps < max_steps:
+                                raw.execute(
+                                    f"PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_STEP_PAGES})"
+                                ).fetchall()
+                            raw.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                        finally:
+                            if raw is not None:
+                                raw.close()
+                            if not is_database_deleted(live_path):
+                                try:
+                                    _restrict_database_files()
+                                except OSError:
+                                    LOGGER.warning(
+                                        "Could not restrict database file permissions after compaction",
+                                        exc_info=True,
+                                    )
+            else:
+                with lock:
+                    if is_database_deleted(live_path):
+                        raise ProfileDeletedError("Profile has been deleted")
+                    if _has_restore_journal():
+                        raise BackupError(
+                            "Storage compaction cannot run while an interrupted restore is awaiting recovery."
                         )
-        status = backup_status()
-        after_bytes = int(status.get("live_size_bytes", 0))
-        return {
-            "before_bytes": before_bytes,
-            "after_bytes": after_bytes,
-            "reclaimed_bytes": max(0, before_bytes - after_bytes),
-            "migrated_auto_vacuum": migrated_auto_vacuum,
-            "auto_vacuum_mode": status.get("auto_vacuum_mode", "incremental"),
-            "status": status,
-        }
+                    if not live_path.is_file() or live_path.is_symlink():
+                        raise BackupError(
+                            "The Bookward database is not available for compaction."
+                        )
+                    raw = None
+                    try:
+                        raw = sqlite3.connect(
+                            live_path, timeout=30, isolation_level=None
+                        )
+                        current_auto_vacuum = int(
+                            raw.execute("PRAGMA auto_vacuum").fetchone()[0] or 0
+                        )
+                        if current_auto_vacuum != 2:
+                            current_bytes = _file_size(live_path) + _file_size(
+                                Path(f"{live_path}-wal")
+                            )
+                            required_free = max(
+                                MIN_VACUUM_FREE_SPACE_BYTES, current_bytes * 2
+                            )
+                            available_free = shutil.disk_usage(live_path.parent).free
+                            if available_free < required_free:
+                                raise BackupError(
+                                    "Not enough free disk space to migrate this database to incremental compaction."
+                                )
+                            raw.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                            raw.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                            raw.execute("VACUUM")
+                            raw.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                            migrated_auto_vacuum = True
+                        else:
+                            raw.execute("PRAGMA incremental_vacuum").fetchall()
+                            raw.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    finally:
+                        if raw is not None:
+                            raw.close()
+                        if not is_database_deleted(live_path):
+                            try:
+                                _restrict_database_files()
+                            except OSError:
+                                LOGGER.warning(
+                                    "Could not restrict database file permissions after compaction",
+                                    exc_info=True,
+                                )
+            status = backup_status()
+            after_bytes = int(status.get("live_size_bytes", 0))
+            return {
+                "before_bytes": before_bytes,
+                "after_bytes": after_bytes,
+                "reclaimed_bytes": max(0, before_bytes - after_bytes),
+                "migrated_auto_vacuum": migrated_auto_vacuum,
+                "auto_vacuum_mode": status.get("auto_vacuum_mode", "incremental"),
+                "status": status,
+            }
     except ProfileDeletedError:
         raise
     except BackupError:
