@@ -794,7 +794,11 @@ def test_legacy_pre_extraction_20_module_payloads_load_and_replay_cleanly(databa
         legacy_hashes = {
             k: v
             for k, v in modern_decision["policy"]["source_hashes"].items()
-            if k not in {"evidence_archive.py", "read_profile.py", "run_metadata.py", "rating_preferences.py", "book_reference.py", "lexical.py"}
+            if k not in {
+                "evidence_archive.py", "read_profile.py", "run_metadata.py", "rating_preferences.py",
+                "book_reference.py", "lexical.py", "catalog_ratings.py", "rating_picks.py",
+                "similar_books.py", "quality.py", "llm_scoring.py",
+            }
         }
         assert len(legacy_hashes) == 20
         assert "evidence_archive.py" not in legacy_hashes

@@ -552,6 +552,11 @@ def _filter_rated_reads(read_history) -> list[dict]:
     ]
 
 
+def _has_catalog_ratings(con) -> bool:
+    # Scoring can also run against historical schemas during an upgrade.
+    return any(col[1] == "catalog_rating" for col in con.execute("PRAGMA table_info(candidate_quality)"))
+
+
 def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = None):
     verify_restore_fence(for_write=True)
     verify_active_job_claim()
@@ -567,6 +572,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
             fence = read_embedding_target_fence(con)
         else:
             verify_embedding_target_fence(con, fence)
+        rating_column = "q.catalog_rating" if _has_catalog_ratings(con) else "NULL"
     read_history = rows("SELECT * FROM reads ORDER BY id")
     reads = _filter_rated_reads(read_history)
     read_metadata_rows = rows(
@@ -626,7 +632,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         "COALESCE(q.work_id, '') AS quality_work_id, "
         "COALESCE(q.provider, '') AS quality_provider, "
         "COALESCE(q.provider_id, '') AS quality_provider_id, "
-        "q.catalog_rating AS _catalog_rating, "
+        f"{rating_column} AS _catalog_rating, "
         "COALESCE(q.isbn13, '') AS quality_isbn13, "
         "COALESCE(q.isbn10, '') AS quality_isbn10, "
         "COALESCE(q.isbn_verified, 0) AS quality_isbn_verified, "
@@ -2043,6 +2049,7 @@ def _prepare_single_book_publication_years(
             scoring_item["id"] = int(existing["id"])
             if not scoring_item.get("release_date") and existing["release_date"]:
                 scoring_item["release_date"] = existing["release_date"]
+        if existing is not None and _has_catalog_ratings(con):
             quality = con.execute(
                 "SELECT quality_status,quality_score AS catalog_confidence,provider AS quality_provider,"
                 "provider_id AS quality_provider_id,work_id AS quality_work_id,"

@@ -127,6 +127,9 @@ def test_migration_v85_upgrades_and_preserves_source_state_and_scoring_archives(
     try:
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+        assert conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE version=?", (CUSTOM_COVER_URL_MIGRATION_VERSION,)
+        ).fetchone() == (1,)
         assert conn.execute("SELECT title FROM reading_challenges").fetchone()[0] == "Existing challenge"
         version_after = conn.execute(
             "SELECT MAX(version) FROM schema_migrations"
@@ -158,7 +161,7 @@ def test_migration_v85_upgrades_and_preserves_source_state_and_scoring_archives(
     finally:
         conn.close()
 
-    assert version_after == MIGRATIONS[-1][0] == CUSTOM_COVER_URL_MIGRATION_VERSION
+    assert version_after == MIGRATIONS[-1][0]
     assert "custom_cover_url" in reads_cols_after
     assert read_row == ("Pre-Upgrade Book", None)
     assert state_row == (expected_state,)
