@@ -39,8 +39,9 @@ def test_conservative_rating_limits_and_matching(monkeypatch):
         return rating_adjustment({"provider": provider, "average": average, "count": count})[0]
 
     assert points(1, 100) == -6
-    assert points(5, 100) == 6
-    assert 0 < points(4.5, 5) < points(4.5, 25) == 4
+    assert points(5, 100) == 3
+    assert 0 < points(4.5, 5) < points(4.5, 25) == 2
+    assert points(3.5, 25) == -4
     assert points(4, 100) == points(4.4, 10, "apple_books") == points(5, 100, "source") == 0
 
     audit = {
@@ -139,7 +140,7 @@ def test_audited_prior_replays_and_disappears_after_an_edit(provider, monkeypatc
 
     monkeypatch.setattr(settings, "community_ratings_enabled", False)
     without, disabled = score()
-    assert with_rating - without == pytest.approx(6, abs=0.1)
+    assert with_rating - without == pytest.approx(3, abs=0.1)
     assert "catalog_rating" not in disabled["decision"]["candidate_inputs"][0]
     assert verify_scoring_batch_replay(evidence)["matches_archived"]
 

@@ -154,6 +154,23 @@ def test_similarity_benchmark_uses_only_favorites_and_no_unobserved_negatives(mo
     assert discovery["metrics"]["list_size"]["combined"] == 8
     assert discovery["metrics"]["auc_4plus_rated_only"]["readers"] == 0
 
+    # A reader's first held-out day also applies to all 96 alternatives,
+    # even if those titles are rated later by someone else.
+    dated = [
+        (rated, [((10 + i) * study.DAY_MS, key, r) for _, key, r in target])
+        for i, (rated, target) in enumerate(samples)
+    ]
+    queries = []
+
+    def prior(key, day):
+        queries.append((key, day))
+        return (5.0, 25)
+
+    result = study.mixed_ranking(dated, catalog, study.LocalHashingEmbedder(), True, 0, proxy=prior)
+    assert result.pop("catalog_proxy")["eligible_targets"] == 8 * 120
+    assert result == discovery
+    assert [day for _, day in queries] == [day for day in range(10, 18) for _ in range(120)]
+
 
 def test_temporal_cutoff_uses_latest_window_and_never_splits_a_day():
     catalog, history = _fixture()
@@ -209,7 +226,11 @@ def test_proxy_excludes_the_first_held_out_day_future_votes_and_all_eligible_rea
         for i in range(study.AMAZON_MIN_REVIEWS):
             writer.writerow(["eligible", str(i), 1, 103 * study.DAY_MS])
     proxy = study.catalog_proxy(tmp_path, samples)
-    assert proxy == {("5", 105): (5, 5)}
+    assert proxy("5", 105) == (5, 5)
+    assert proxy("6", 105) is None
+    assert proxy("7", 105) is None
+    assert proxy("7", 106) == (1, 5)
+    assert proxy("8", 106) is None
     base = study.evaluate(samples, catalog, study.LocalHashingEmbedder(), True, 0)
     report = study.evaluate(samples, catalog, study.LocalHashingEmbedder(), True, 0, proxy)
     trial = report.pop("catalog_proxy")

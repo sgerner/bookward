@@ -105,5 +105,8 @@ def rating_adjustment(signal: Mapping[str, Any]) -> tuple[float, str]:
         return 0.0, ""
     average, count = pair
     name, center = provider
-    points = max(-6.0, min(6.0, 16 * (average - center) * count / (count + 25)))
+    # A high average alone is weak evidence of personal interest. Avoid
+    # letting well-reviewed books crowd a reader's own favorites out.
+    delta = (average - center) * count / (count + 25)
+    points = max(-6.0, min(3.0, (8 if delta > 0 else 16) * delta))
     return points, f"{average:.2f} out of 5 from {count:,} {name} ratings"
