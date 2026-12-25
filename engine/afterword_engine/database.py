@@ -194,6 +194,7 @@ LANGUAGE_COUNTRY_MIGRATION_VERSION = 78
 QUOTE_TAGS_AND_ENTITY_NOTES_MIGRATION_VERSION = 79
 BOOK_COPIES_MIGRATION_VERSION = 80
 SETTING_FACETS_MIGRATION_VERSION = 81
+SOURCE_FETCH_STATE_MIGRATION_VERSION = 82
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3062,6 +3063,15 @@ MIGRATIONS = [
             CHECK(json_valid(setting_periods));
         """,
     ),
+    (
+        SOURCE_FETCH_STATE_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS source_fetch_state (
+            source_id INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+            state TEXT NOT NULL CHECK(json_valid(state))
+        );
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -5621,6 +5631,50 @@ def _validate_migrations() -> None:
         )
 
 
+_GOOGLE_OUTAGE_REPAIR_KEY = "google_books_outage_repair"
+
+
+def _release_google_books_outage_rows(con) -> None:
+    """Once per database, release books marked as outages by Google Books failures.
+
+    Keyless requests always hit Google's exhausted shared quota. Where Open
+    Library identified the book, clearing the marks needs no lookup. Books that
+    Google or Apple alone could not settle are audited once more. Rows without a
+    Google retry status are Open Library outages and are left alone.
+    """
+
+    if con.execute(
+        "SELECT 1 FROM settings WHERE key=?", (_GOOGLE_OUTAGE_REPAIR_KEY,)
+    ).fetchone():
+        return
+    failed = "metadata_retry_status IN ('google_books_transient','google_books_error')"
+    con.execute(
+        f"""UPDATE candidate_quality SET audited_at=NULL
+        WHERE {failed} AND quality_status='accepted' AND provider='apple_books'"""
+    )
+    con.execute(
+        f"""UPDATE candidate_quality SET flags_json=(
+            SELECT json_group_array(value) FROM json_each(candidate_quality.flags_json)
+            WHERE value NOT IN (
+                'catalog_provider_unavailable',
+                'catalog_provider_rate_limited',
+                'catalog_primary_unavailable'
+            )
+        )
+        WHERE {failed} AND quality_status='accepted' AND provider!='apple_books'
+          AND json_valid(flags_json)"""
+    )
+    con.execute(
+        f"""UPDATE candidate_quality SET quality_status='pending'
+        WHERE {failed} AND quality_status='quarantine'"""
+    )
+    con.execute(f"UPDATE candidate_quality SET metadata_retry_status='' WHERE {failed}")
+    con.execute(
+        "INSERT INTO settings(key,value,secret) VALUES(?,'1',0)",
+        (_GOOGLE_OUTAGE_REPAIR_KEY,),
+    )
+
+
 def initialize(*, seed_demo: bool = True):
     _validate_migrations()
     db_path = profile_database_path()
@@ -5687,6 +5741,7 @@ def initialize(*, seed_demo: bool = True):
             "INSERT OR IGNORE INTO settings(key,value,secret) VALUES(?,?,0)",
             (RESTORE_EPOCH_KEY, str(recorded_restore_epoch(db_path))),
         )
+        _release_google_books_outage_rows(con)
         con.execute(
             "INSERT OR IGNORE INTO settings(key,value,secret) VALUES(?,?,0)",
             ("source_sync_interval_hours", str(settings.source_sync_interval_hours)),
@@ -9110,6 +9165,7 @@ _LEGACY_PERSONAL_TABLES = (
     "read_completions",
     "reads",
     "candidate_sources",
+    "source_fetch_state",
     "candidates",
     "sources",
     "settings",
