@@ -36,6 +36,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from . import google_books_access, source_fetch_state
 from .book_reference import configured_book_reference
+from .lexical import document, uses_local_words
+from .similar_books import adjust_for_fit, local_similarities
 from .rating_picks import PICK_LIMIT, rating_picks
 from .config import settings
 from .atom_feed import (
@@ -367,6 +369,7 @@ from .embeddings import (
     SEMANTIC_SEARCH_MIN_SIMILARITY,
     SentenceTransformerEmbedder,
     canonical_embedding_endpoint_key,
+    content_hash,
     discover_embedding_models,
     embedding_allowed_hosts,
     embedding_target_fence_from_settings,
@@ -15873,27 +15876,38 @@ def _candidate_eligibility_patches(*, connection=None) -> list[dict[str, Any]]:
         return _load(read_con)
 
 
-def _load_similarity_anchor_row(
-    con,
-    *,
-    entity_type: Literal["read", "candidate"],
-    entity_id: int,
-) -> dict[str, Any] | None:
+def _load_similarity_seeds(
+    con, entity_type: str, ids: list[int], backend: str, model: str,
+) -> dict[int, tuple[dict[str, Any], np.ndarray | None]]:
+    """Keep all identities for exclusion, but use only current vectors for the query."""
+    if not ids:
+        return {}
     if entity_type == "read":
-        fetched = con.execute(
-            "SELECT * FROM reads WHERE id = ?",
-            (entity_id,),
-        ).fetchone()
-        return dict(fetched) if fetched is not None else None
-    projection = _candidate_quality_identity_projection(con)
-    fetched = con.execute(
-        f"SELECT c.*, {projection} "
-        "FROM candidates c "
-        "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
-        "WHERE c.id = ?",
-        (entity_id,),
-    ).fetchone()
-    return dict(fetched) if fetched is not None else None
+        fields, source = "b.*", "reads b"
+    else:
+        fields = f"b.*, {_candidate_quality_identity_projection(con)}"
+        source = "candidates b LEFT JOIN candidate_quality q ON q.candidate_id=b.id"
+    result = {}
+    for start in range(0, len(ids), 500):
+        batch = ids[start:start + 500]
+        placeholders = ",".join("?" for _ in batch)
+        rows_for_seeds = con.execute(
+            f"SELECT {fields},e.content_hash,e.vector,e.dimensions FROM {source} "
+            "LEFT JOIN embeddings e ON e.entity_type=? AND e.entity_id=b.id "
+            f"AND e.backend=? AND e.model=? WHERE b.id IN ({placeholders})",
+            (entity_type, backend, model, *batch),
+        )
+        for seed_row in rows_for_seeds:
+            book = dict(seed_row)
+            vector = None
+            if book.pop("content_hash") == content_hash(document(book)):
+                vector = _cached_vector_values(book, as_numpy=True)
+            book.pop("vector")
+            book.pop("dimensions")
+            if entity_type == "candidate":
+                book = _projected_verified_identity_row(book)
+            result[int(book["id"])] = (book, vector)
+    return result
 
 
 def _validate_similarity_anchor_params(
@@ -15980,25 +15994,16 @@ def _apply_similarity_filter_in_connection(
                     seen_candidate_ids.add(cid)
                     list_candidate_ids.append(cid)
 
-        seed_vectors_by_key: dict[tuple[str, int], np.ndarray] = {}
-        for entity_kind, ids in (
-            ("read", list_read_ids),
-            ("candidate", list_candidate_ids),
-        ):
-            for start in range(0, len(ids), 500):
-                batch_ids = ids[start : start + 500]
-                placeholders = ",".join("?" for _ in batch_ids)
-                fetched_rows = con.execute(
-                    "SELECT entity_id, vector, dimensions FROM embeddings "
-                    f"WHERE entity_type=? AND backend=? AND model=? AND entity_id IN ({placeholders})",
-                    (entity_kind, backend_name, model_name, *batch_ids),
-                ).fetchall()
-                for emb_row in fetched_rows:
-                    vec = _cached_vector_values(dict(emb_row), as_numpy=True)
-                    if vec is not None and len(vec) > 0:
-                        seed_vectors_by_key[(entity_kind, int(emb_row["entity_id"]))] = vec
+        seed_rows = {}
+        for entity_kind, ids in (("read", list_read_ids), ("candidate", list_candidate_ids)):
+            loaded = _load_similarity_seeds(con, entity_kind, ids, backend_name, model_name)
+            for seed_id, (seed, vector) in loaded.items():
+                anchor_identity_index.add_keys(*book_row_exact_and_prefix_match_keys(seed))
+                seed_rows[entity_kind, seed_id] = (seed, vector)
+        excluded_candidate_ids.update(list_candidate_ids)
 
         raw_seed_vectors: list[np.ndarray] = []
+        raw_seed_rows: list[dict[str, Any]] = []
         expected_dims: int | None = None
         for entry in list_items:
             key: tuple[str, int] | None = None
@@ -16006,9 +16011,9 @@ def _apply_similarity_filter_in_connection(
                 key = ("read", int(entry["read_id"]))
             elif entry.get("candidate_id") is not None:
                 key = ("candidate", int(entry["candidate_id"]))
-            if key is None:
+            if key is None or key not in seed_rows:
                 continue
-            vec = seed_vectors_by_key.get(key)
+            seed, vec = seed_rows[key]
             if vec is None:
                 continue
             if expected_dims is None:
@@ -16016,6 +16021,7 @@ def _apply_similarity_filter_in_connection(
             elif int(len(vec)) != expected_dims:
                 continue
             raw_seed_vectors.append(vec)
+            raw_seed_rows.append(seed)
 
         if not raw_seed_vectors or expected_dims is None:
             return [], {
@@ -16045,6 +16051,7 @@ def _apply_similarity_filter_in_connection(
             }
         non_zero_mask = np.any(seed_matrix, axis=1)
         valid_seed_matrix = seed_matrix[non_zero_mask]
+        seeds = [seed for seed, valid in zip(raw_seed_rows, non_zero_mask, strict=True) if valid]
         seed_count = int(valid_seed_matrix.shape[0])
         if seed_count == 0:
             return [], {
@@ -16095,37 +16102,6 @@ def _apply_similarity_filter_in_connection(
             "total_seed_count": total_seed_count,
         }
 
-        excluded_candidate_ids.update(list_candidate_ids)
-        for start in range(0, len(list_read_ids), 500):
-            batch_ids = list_read_ids[start : start + 500]
-            placeholders = ",".join("?" for _ in batch_ids)
-            read_rows = con.execute(
-                f"SELECT * FROM reads WHERE id IN ({placeholders})",
-                tuple(batch_ids),
-            ).fetchall()
-            for read_row in read_rows:
-                exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(
-                    dict(read_row)
-                )
-                anchor_identity_index.add_keys(exact_keys, prefix_keys)
-        if list_candidate_ids:
-            projection = _candidate_quality_identity_projection(con)
-            for start in range(0, len(list_candidate_ids), 500):
-                batch_ids = list_candidate_ids[start : start + 500]
-                placeholders = ",".join("?" for _ in batch_ids)
-                cand_rows = con.execute(
-                    f"SELECT c.*, {projection} "
-                    "FROM candidates c "
-                    "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
-                    f"WHERE c.id IN ({placeholders})",
-                    tuple(batch_ids),
-                ).fetchall()
-                for cand_row in cand_rows:
-                    projected = _projected_verified_identity_row(dict(cand_row))
-                    exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(
-                        projected
-                    )
-                    anchor_identity_index.add_keys(exact_keys, prefix_keys)
     else:
         entity_type: Literal["read", "candidate"] = (
             "read" if similar_to_read is not None else "candidate"
@@ -16133,11 +16109,9 @@ def _apply_similarity_filter_in_connection(
         entity_id = int(
             similar_to_read if similar_to_read is not None else similar_to_candidate or 0
         )
-        anchor_row = _load_similarity_anchor_row(
-            con,
-            entity_type=entity_type,
-            entity_id=entity_id,
-        )
+        anchor_row, anchor_vec = _load_similarity_seeds(
+            con, entity_type, [entity_id], backend_name, model_name,
+        ).get(entity_id, (None, None))
         if anchor_row is None:
             return [], {
                 "entity_type": entity_type,
@@ -16148,16 +16122,7 @@ def _apply_similarity_filter_in_connection(
             }
         anchor_title = str(anchor_row.get("title") or "").strip()
         anchor_author = str(anchor_row.get("author") or "").strip()
-        anchor_emb_row = con.execute(
-            "SELECT vector, dimensions FROM embeddings "
-            "WHERE entity_type=? AND entity_id=? AND backend=? AND model=?",
-            (entity_type, entity_id, backend_name, model_name),
-        ).fetchone()
-        anchor_vec = (
-            _cached_vector_values(dict(anchor_emb_row), as_numpy=True)
-            if anchor_emb_row is not None
-            else None
-        )
+        seeds = [anchor_row]
         if anchor_vec is None or len(anchor_vec) == 0:
             return [], {
                 "entity_type": entity_type,
@@ -16167,7 +16132,7 @@ def _apply_similarity_filter_in_connection(
                 "cache_status": "uncached",
             }
         try:
-            anchor_matrix = normalized_vector_matrix([anchor_vec])
+            anchor_matrix = normalized_vector_matrix([anchor_vec.tolist()])
         except ValueError:
             return [], {
                 "entity_type": entity_type,
@@ -16196,15 +16161,7 @@ def _apply_similarity_filter_in_connection(
         if entity_type == "candidate":
             excluded_candidate_ids.add(entity_id)
 
-        projected_anchor = (
-            _projected_verified_identity_row(anchor_row)
-            if entity_type == "candidate"
-            else anchor_row
-        )
-        anchor_exact_keys, anchor_prefix_keys = book_row_exact_and_prefix_match_keys(
-            projected_anchor
-        )
-        anchor_identity_index.add_keys(anchor_exact_keys, anchor_prefix_keys)
+        anchor_identity_index.add_keys(*book_row_exact_and_prefix_match_keys(anchor_row))
 
     eligible_items: list[dict[str, Any]] = []
     for item in items:
@@ -16227,20 +16184,24 @@ def _apply_similarity_filter_in_connection(
     if not eligible_items:
         return [], anchor_meta
 
-    eligible_ids = [int(item["id"]) for item in eligible_items]
+    eligible_by_id = {int(item["id"]): item for item in eligible_items}
+    eligible_ids = list(eligible_by_id)
     candidate_vectors_by_id: dict[int, Any] = {}
     for start in range(0, len(eligible_ids), 500):
         batch_ids = eligible_ids[start : start + 500]
         placeholders = ",".join("?" for _ in batch_ids)
         fetched_rows = con.execute(
-            "SELECT entity_id, vector, dimensions FROM embeddings "
+            "SELECT entity_id, vector, dimensions, content_hash FROM embeddings "
             f"WHERE entity_type='candidate' AND backend=? AND model=? AND entity_id IN ({placeholders})",
             (backend_name, model_name, *batch_ids),
         ).fetchall()
         for emb_row in fetched_rows:
+            row_id = int(emb_row["entity_id"])
+            if emb_row["content_hash"] != content_hash(document(eligible_by_id[row_id])):
+                continue
             vec = _cached_vector_values(dict(emb_row), as_numpy=True)
             if vec is not None and len(vec) == anchor_dims:
-                candidate_vectors_by_id[int(emb_row["entity_id"])] = vec
+                candidate_vectors_by_id[row_id] = vec
 
     scored_items: list[dict[str, Any]] = []
     scored_vectors: list[Any] = []
@@ -16253,8 +16214,13 @@ def _apply_similarity_filter_in_connection(
     if not scored_items:
         return [], anchor_meta
 
-    candidate_matrix = normalized_vector_matrix(scored_vectors, dimensions=anchor_dims)
-    similarities = candidate_matrix @ anchor_unit
+    if uses_local_words(backend_name, model_name):
+        attach_verified_read_subjects(con, [seed for seed in seeds if "rating" in seed])
+        similarities = local_similarities(seeds, scored_items, configured_book_reference())
+        similarities = adjust_for_fit(similarities, scored_items)
+    else:
+        candidate_matrix = normalized_vector_matrix(scored_vectors, dimensions=anchor_dims)
+        similarities = candidate_matrix @ anchor_unit
     order = sorted(
         range(len(scored_items)),
         key=lambda idx: (

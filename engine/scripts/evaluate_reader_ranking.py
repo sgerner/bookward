@@ -16,6 +16,7 @@ from hashlib import sha256
 from itertools import groupby
 import json
 from pathlib import Path
+import random
 import sys
 
 import numpy as np
@@ -35,6 +36,7 @@ from afterword_engine.ranking import _metadata_confidence, rank_candidates_with_
 from afterword_engine.rating_picks import PICK_LIMIT, select_books, suggest_books
 from afterword_engine.read_profile import prepare_read_profile
 from afterword_engine.scoring import document
+from afterword_engine.similar_books import adjust_for_fit, local_similarities
 from afterword_engine.subjects import normalize_subjects
 from evaluate_historical_ratings import _auc
 from goodbooks_data import books as reference_books, edition_topics, partition, reader_key, verify_file
@@ -309,6 +311,92 @@ def retrieve(samples, catalog, use_subjects, bootstrap):
     }
 
 
+def _similar_pool(history, target, catalog, population, rng, extra=96):
+    """Add distinct, unjudged works sampled at their observed frequency."""
+    matcher = BookRowIdentityMatcher()
+    for _, key, _ in (*history, *target):
+        matcher.add(catalog[key])
+    keys = [key for _, key, _ in target]
+    # Usually only a small sample is needed. Exhaust small or repetitive
+    # pools before deciding there are too few distinct candidates.
+    remaining = population
+    while remaining:
+        draw = rng.sample(remaining, min(len(remaining), extra * 4))
+        for key in draw:
+            if not matcher.matches(catalog[key]):
+                keys.append(key)
+                matcher.add(catalog[key])
+                if len(keys) == len(target) + extra:
+                    # Break ties independently of which books are observed.
+                    return sorted(keys, key=reader_key)
+        tried = set(draw)
+        remaining = [k for k in remaining if k not in tried]
+    raise ValueError("Too few distinct works for the similarity pool. Increase --readers.")
+
+
+def similar(samples, catalog, model, use_subjects, bootstrap, seed_count):
+    """Compare Find similar for the most recent liked book or a list of favorites."""
+    reference = load_book_reference()
+    if not samples or reference is None:
+        raise ValueError("Similarity evaluation requires eligible readers and the book reference")
+    population = [key for _, target in samples for _, key, _ in target]
+    vectors = _vectors(catalog, set(population), query=True, model=model)
+    reads = _vectors(
+        catalog, {k for history, _ in samples for _, k, _ in history}, query=False, model=model,
+    )
+    rng = random.Random(2612)
+    observations = []
+    for history, target in samples:
+        favorites = [event for event in history if event[2] >= 4][-seed_count:]
+        if len(favorites) < seed_count:
+            continue
+        seeds, _ = _rows(favorites, [], catalog, use_subjects)
+        anchor = np.stack([reads[k] for _, k, _ in favorites]).mean(axis=0)
+        if not np.any(anchor):
+            continue
+        keys = _similar_pool(history, target, catalog, population, rng)
+        rated, candidates = _rows(history, [(None, k, None) for k in keys], catalog, use_subjects)
+        profile = prepare_read_profile(rated, [reads[k] for _, k, _ in history], exact_words=True)
+        query_vectors = np.stack([vectors[k] for k in keys])
+        old = rank_candidates_with_profile(
+            replace(profile, words=None), candidates, query_vectors,
+            publication_era=False, rating_preferences=False,
+        )
+        current = rank_candidates_with_profile(
+            profile, candidates, query_vectors, publication_era=False, book_reference=reference,
+        )
+        raw = local_similarities(seeds, candidates, reference)
+        # Use each version's serving score as its secondary sort key. The
+        # old centroid length is constant across the entire query.
+        arms = {
+            "cosine": (query_vectors @ anchor, old),
+            "unadjusted": (raw, current),
+            "combined": (adjust_for_fit(raw, current), current),
+        }
+        seen = set().union(*(book_row_author_identity_keys_readonly(catalog[k]) for _, k, _ in history))
+        outcomes = {
+            book_identity(catalog[k]["title"], catalog[k]["author"]): rating
+            for _, k, rating in target
+        }
+        positions = [keys.index(k) for _, k, _ in target]
+        liked = np.array([rating >= 4 for _, _, rating in target])
+        result = {}
+        for name, (similarities, scores) in arms.items():
+            # Preserve ties on both keys when measuring AUC on rated books.
+            order_keys = np.column_stack((similarities, [r["score"] for r in scores]))
+            _, ranks = np.unique(order_keys, axis=0, return_inverse=True)
+            picks = [candidates[i] for i in np.argsort(-ranks, kind="stable")[:TOP]]
+            result[name] = retrieval_metrics(picks, outcomes, seen)
+            result[name]["auc_4plus_rated_only"] = _auc(liked, ranks[positions])
+        observations.append(result)
+    if not observations:
+        raise ValueError("No readers with enough liked works")
+    return {
+        "readers": len(observations), "seeds": seed_count, "limit": TOP, "pool": TARGETS + 96,
+        "metrics": summarize(observations, bootstrap, ("cosine", "unadjusted", "combined")),
+    }
+
+
 def evaluate(samples, catalog, model, use_subjects, bootstrap):
     if not samples:
         raise ValueError("No eligible readers at this cutoff")
@@ -377,7 +465,9 @@ def main():
     parser.add_argument("--readers", type=int, default=1000)
     parser.add_argument("--bootstrap", type=int, default=2000)
     parser.add_argument("--no-read-subjects", action="store_true")
-    parser.add_argument("--retrieval", action="store_true", help="Compare full-catalog retrieval on Goodbooks")
+    tasks = parser.add_mutually_exclusive_group()
+    tasks.add_argument("--retrieval", action="store_true", help="Compare full-catalog retrieval on Goodbooks")
+    tasks.add_argument("--similar", type=int, metavar="N", help="Test local Find similar from N past favorites")
     parser.add_argument("--bge-cache", type=Path, help="Use a local FastEmbed BGE-small cache, offline")
     parser.add_argument("--since-year", type=int, help="Amazon only, use the last 24 eligible reviews from this year onward")
     args = parser.parse_args()
@@ -385,6 +475,8 @@ def main():
         parser.error("Invalid reader, history or bootstrap count")
     if args.retrieval and (args.dataset != "goodbooks" or args.bge_cache):
         parser.error("--retrieval requires Goodbooks and does not use an embedding model")
+    if args.similar is not None and (args.bge_cache or not 1 <= args.similar <= min(args.history)):
+        parser.error("--similar requires local word matching and 1 to --history seeds")
     since = None
     if args.since_year is not None:
         if args.dataset != "amazon" or not 1970 <= args.since_year <= 2023:
@@ -402,18 +494,21 @@ def main():
     result = {
         "dataset": args.dataset, "phase": args.phase, "since_year": args.since_year,
         "embedding": None if args.retrieval else "bge-small-en-v1.5" if args.bge_cache else "hashing-768",
-        "task": "retrieval" if args.retrieval else "ranking",
+        "task": "retrieval" if args.retrieval else "similar" if args.similar else "ranking",
         "history_subjects": not args.no_read_subjects, "bootstrap": args.bootstrap,
         "book_reference_sha256": REFERENCE_SHA256, "targets_per_reader": TARGETS, "groups": {},
     }
     with threadpool_limits(limits=1):
         for size in args.history:
             samples = list(cases(histories, catalog, size, args.readers, since))
-            result["groups"][size] = (
-                retrieve(samples, catalog, not args.no_read_subjects, args.bootstrap)
-                if args.retrieval else evaluate(samples, catalog, model, not args.no_read_subjects, args.bootstrap)
-            )
-            print(f"Scored {len(samples)} readers at history {size}", file=sys.stderr)
+            if args.retrieval:
+                group = retrieve(samples, catalog, not args.no_read_subjects, args.bootstrap)
+            elif args.similar:
+                group = similar(samples, catalog, model, not args.no_read_subjects, args.bootstrap, args.similar)
+            else:
+                group = evaluate(samples, catalog, model, not args.no_read_subjects, args.bootstrap)
+            result["groups"][size] = group
+            print(f"Scored {group['readers']} readers at history {size}", file=sys.stderr)
     print(json.dumps(result, allow_nan=False, indent=2))
 
 

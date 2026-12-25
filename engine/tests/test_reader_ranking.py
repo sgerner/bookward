@@ -1,6 +1,7 @@
 """Guard the public benchmark against target leakage and pooled-reader metrics."""
 
 from pathlib import Path
+import random
 import sys
 
 import numpy as np
@@ -105,6 +106,46 @@ def test_distinct_works_randomized_ties_and_hidden_outcomes():
     assert all("rating" not in c and "read_at" not in c for c in expected[1])
     assert all("description" not in r and "genres" not in r for r in expected[0])
     assert all(not r["catalog_subjects"] for r in study._rows(rated, hidden, catalog, False)[0])
+
+
+def test_similarity_pool_excludes_known_editions_and_hides_labels():
+    catalog, history = _fixture()
+    rated, hidden = next(study.cases([history], catalog, 5, 1))
+    catalog["29"] = {**catalog["0"], "title": "Original Work 0 (Unabridged)"}
+    catalog["30"] = {**catalog["8"], "title": "Original Work 8 (Unabridged)"}
+    base = study._similar_pool(rated, hidden, catalog, list(catalog), random.Random(221), extra=2)
+    assert len(base) == 26
+    assert set(base) == {str(i) for i in range(5, 29)} | {"31", "32"}
+    changed = [(None, key, 6 - rating) for _, key, rating in hidden]
+    assert base == study._similar_pool(rated, changed, catalog, list(catalog), random.Random(221), extra=2)
+    with pytest.raises(ValueError, match="Too few distinct works"):
+        study._similar_pool(rated, hidden, catalog, list(catalog), random.Random(221))
+
+
+def test_similarity_benchmark_uses_only_favorites_and_no_unobserved_negatives(monkeypatch):
+    catalog = {}
+    samples = []
+    for reader in range(8):
+        entries = []
+        for i in range(29):
+            key = f"{reader:02d}-{i:02d}"
+            catalog[key] = {
+                "title": f"Sample {key}", "author": f"Writer {key}",
+                "description": "", "genres": ["Fantasy"],
+            }
+            entries.append((None, key, 4 if i >= 4 else 1))
+        samples.append((entries[:5], entries[5:]))
+
+    def inspect(seeds, candidates, reference):
+        assert len(seeds) == 1 and seeds[0]["rating"] == 4
+        assert len(candidates) == 120 and all("rating" not in c for c in candidates)
+        return np.arange(len(candidates), dtype=float)
+
+    monkeypatch.setattr(study, "local_similarities", inspect)
+    result = study.similar(samples, catalog, study.LocalHashingEmbedder(), True, 0, 1)
+    assert result["readers"] == 8
+    assert result["metrics"]["hits_1_2"]["combined"] == 0
+    assert result["metrics"]["auc_4plus_rated_only"]["readers"] == 0
 
 
 def test_temporal_cutoff_uses_latest_window_and_never_splits_a_day():

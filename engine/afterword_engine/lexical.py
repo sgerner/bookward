@@ -58,17 +58,20 @@ def _analyzer():
     return LocalHashingEmbedder().vectorizer.build_analyzer()
 
 
+def word_weights(text: str) -> dict[str, float]:
+    counts = Counter(_analyzer()(text))
+    # Normalize before projecting onto the history vocabulary. New words
+    # in a long description still belong in the denominator.
+    norm = math.sqrt(sum(n * n for n in counts.values()))
+    return {token: n / norm for token, n in counts.items()}
+
+
 def _terms(rows: Iterable[Mapping[str, Any]]):
-    analyze = _analyzer()
     worker = threading.current_thread() is not threading.main_thread()
     for i, row in enumerate(rows):
         if worker and i and i % 16 == 0:
             time.sleep(0.0002)
-        counts = Counter(analyze(document(row)))
-        # Normalize before projecting onto the history vocabulary. New words
-        # in a long description still belong in the denominator.
-        norm = math.sqrt(sum(n * n for n in counts.values()))
-        yield {token: n / norm for token, n in counts.items()}
+        yield word_weights(document(row))
 
 
 @dataclass(frozen=True, slots=True, eq=False)

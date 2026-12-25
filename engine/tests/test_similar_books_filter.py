@@ -65,14 +65,22 @@ def _insert_embedding(
     entity_type: str,
     entity_id: int,
     vector: list[float],
-    backend: str = "local",
-    model: str = "hashing-768",
+    backend: str | None = None,
+    model: str | None = None,
 ) -> None:
+    # Synthetic directions exercise the model-vector path. As in serving,
+    # a cached vector is valid only for the exact text used to produce it.
+    target = dict(con.execute("SELECT key,value FROM settings WHERE key IN ('embedding_backend','embedding_model')"))
+    backend = backend or target["embedding_backend"]
+    model = model or target["embedding_model"]
+    table = "reads" if entity_type == "read" else "candidates"
+    item = dict(con.execute(f"SELECT * FROM {table} WHERE id=?", (entity_id,)).fetchone())
+    digest = embeddings.content_hash(scoring.document(item))
     arr = np.asarray(vector, dtype=np.float32)
     con.execute(
         "INSERT OR REPLACE INTO embeddings(entity_type, entity_id, backend, model, vector, dimensions, content_hash) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (entity_type, entity_id, backend, model, arr.tobytes(), int(arr.size), "hash-1"),
+        (entity_type, entity_id, backend, model, arr.tobytes(), int(arr.size), digest),
     )
 
 
@@ -98,7 +106,7 @@ def test_similar_to_read_ranks_by_cosine_similarity_with_score_tiebreaker_and_no
     )
 
     with transaction() as con:
-        _set_embedding_target(con, backend="local", model="hashing-768")
+        _set_embedding_target(con, backend="fastembed", model="BAAI/bge-small-en-v1.5")
         source_id = _insert_source(con, "Speculative Feed", "https://example.com/spec.xml")
         read_id = _insert_read(con, title="Piranesi", author="Susanna Clarke")
         _insert_embedding(con, entity_type="read", entity_id=read_id, vector=[1.0, 0.0, 0.0, 0.0])
@@ -205,7 +213,7 @@ def test_similar_to_read_ranks_by_cosine_similarity_with_score_tiebreaker_and_no
 def test_similar_to_candidate_excludes_anchor_and_duplicates_and_combines_filters():
     initialize(seed_demo=False)
     with transaction() as con:
-        _set_embedding_target(con, backend="local", model="hashing-768")
+        _set_embedding_target(con, backend="fastembed", model="BAAI/bge-small-en-v1.5")
         source_a = _insert_source(con, "Feed A", "https://example.com/a.xml")
         source_b = _insert_source(con, "Feed B", "https://example.com/b.xml")
 
@@ -532,7 +540,7 @@ def test_similar_to_list_centroid_ranks_candidates_excludes_members_and_paginate
     )
 
     with transaction() as con:
-        _set_embedding_target(con, backend="local", model="hashing-768")
+        _set_embedding_target(con, backend="fastembed", model="BAAI/bge-small-en-v1.5")
         source_a = _insert_source(con, "Feed A", "https://example.com/a.xml")
         source_b = _insert_source(con, "Feed B", "https://example.com/b.xml")
 
@@ -751,3 +759,96 @@ def test_similar_to_list_centroid_ranks_candidates_excludes_members_and_paginate
             bad_res = client.get(f"/api/recommendations?{bad_query}", headers=headers)
             assert bad_res.status_code == 400
 
+
+
+def _cache_local_vectors(con, entity_type, ids):
+    table = "reads" if entity_type == "read" else "candidates"
+    docs = [
+        scoring.document(dict(con.execute(f"SELECT * FROM {table} WHERE id=?", (key,)).fetchone()))
+        for key in ids
+    ]
+    vectors = embeddings.LocalHashingEmbedder()._embed_sync(docs)
+    for key, vector in zip(ids, vectors, strict=True):
+        _insert_embedding(con, entity_type=entity_type, entity_id=key, vector=vector)
+    return vectors
+
+
+def test_find_similar_local_ignores_collisions_and_rejects_stale_vectors_without_writes():
+    initialize(seed_demo=False)
+    with transaction() as con:
+        _set_embedding_target(con)
+        sid = _insert_source(con, "Local", "https://example.com/local.xml")
+        read_id = _insert_read(con, title="Lighthouse", author="L", rating=None)
+        collision = _insert_candidate(con, title="Phoenix", author="P", source_id=sid, score=85)
+        match = _insert_candidate(con, title="Lighthouse Keeper", author="K", source_id=sid, score=20)
+        [anchor_vector] = _cache_local_vectors(con, "read", [read_id])
+        candidates = _cache_local_vectors(con, "candidate", [collision, match])
+        np.testing.assert_array_equal(anchor_vector, candidates[0])
+        before = list(con.execute("SELECT * FROM embeddings ORDER BY rowid"))
+    with TestClient(main.app, headers=authenticated_headers()) as client:
+        url = f"/api/recommendations?status=recommended&similar_to_read={read_id}"
+        result = client.get(url)
+        assert result.status_code == 200
+        assert [item["id"] for item in result.json()] == [match, collision]
+        with transaction() as con:
+            con.execute("UPDATE candidates SET title='Something Else' WHERE id=?", (match,))
+        assert [item["id"] for item in client.get(url).json()] == [collision]
+        with transaction() as con:
+            con.execute("UPDATE reads SET author='Updated Credit' WHERE id=?", (read_id,))
+        stale = client.get(url)
+        assert stale.json() == []
+        assert json.loads(stale.headers["X-Bookward-Similar-Anchor"])["cache_status"] == "uncached"
+    with transaction() as con:
+        assert list(con.execute("SELECT * FROM embeddings ORDER BY rowid")) == before
+
+
+def test_local_list_uses_only_current_seeds_but_excludes_every_member(monkeypatch):
+    initialize(seed_demo=False)
+    with transaction() as con:
+        _set_embedding_target(con)
+        sid = _insert_source(con, "Local", "https://example.com/local.xml")
+        read_id = _insert_read(con, title="Dune", author="Frank Herbert")
+        seed = _insert_candidate(con, title="Summer Garden", author="Rae Eaton", source_id=sid, score=93)
+        novel = _insert_candidate(
+            con, title="Ender's Game", author="Orson Scott Card", source_id=sid, score=37,
+        )
+        other = _insert_candidate(con, title="Autumn Garden", author="Anna Wood", source_id=sid, score=82)
+        _cache_local_vectors(con, "read", [read_id])
+        _cache_local_vectors(con, "candidate", [seed, novel, other])
+        list_id = con.execute("INSERT INTO custom_lists(name) VALUES ('Mixed favorites')").lastrowid
+        con.execute("INSERT INTO custom_list_items(list_id,read_id,position) VALUES (?,?,1)", (list_id, read_id))
+        con.execute("INSERT INTO custom_list_items(list_id,candidate_id,position) VALUES (?,?,2)", (list_id, seed))
+    with TestClient(main.app, headers=authenticated_headers()) as client:
+        url = f"/api/recommendations?status=recommended&similar_to_list={list_id}"
+        both = client.get(url)
+        assert json.loads(both.headers["X-Bookward-Similar-Anchor"])["seed_count"] == 2
+        assert {item["id"] for item in both.json()} == {other, novel}
+        with transaction() as con:
+            con.execute("UPDATE candidates SET description='Updated text' WHERE id=?", (seed,))
+        one = client.get(url)
+        assert json.loads(one.headers["X-Bookward-Similar-Anchor"])["seed_count"] == 1
+        assert [item["id"] for item in one.json()] == [novel, other]
+        monkeypatch.setattr(main.settings, "community_ratings_enabled", False)
+        # Unrelated text-only matches tie and fall back to the persisted score.
+        assert [item["id"] for item in client.get(url).json()] == [other, novel]
+
+
+def test_local_centroid_averages_evidence_and_fit_cannot_create_a_match():
+    from afterword_engine.similar_books import adjust_for_fit, local_similarities
+
+    seeds = [{"title": "Polar Night", "catalog_subjects": ["Antarctica"]}, {"title": "Cloud Atlas"}]
+    candidates = [
+        {"title": "Night Shift", "score": 1}, {"title": "Night Sky", "score": 100},
+        {"title": "Glaciers", "genres": ["Antarctica"], "score": 50},
+        {"title": "Cookbook", "score": 99}, {"title": "Cloud Nine"},
+    ]
+    raw = local_similarities(seeds, candidates, None)
+    np.testing.assert_allclose(raw, np.mean([local_similarities([s], candidates, None) for s in seeds], axis=0))
+    assert raw[0] == raw[1] > 0
+    assert raw[2] > 0
+    assert raw[3] == 0
+    adjusted = adjust_for_fit(raw, candidates)
+    assert adjusted[3] == 0 and adjusted[4] == raw[4]
+    assert adjusted[1] > adjusted[0]
+    np.testing.assert_allclose(adjusted, raw * [0.6, 1.4, 0.92, 1.4, 1.0])
+    assert candidates[0]["score"] == 1
