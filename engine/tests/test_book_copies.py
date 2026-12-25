@@ -636,3 +636,116 @@ def test_clearing_primary_copy_isbn_preserves_read_isbn_while_non_empty_isbn_upd
             == 0
         )
 
+
+
+def test_reading_history_metadata_save_returns_synced_copies_and_partial_copy_edit_preserves_metadata():
+    initialize(seed_demo=False)
+    client = TestClient(app, headers=authenticated_headers())
+    with transaction() as con:
+        read_id = _insert_read(con)
+
+    # Materialize primary copy by adding a secondary copy.
+    create_res = client.post(
+        f"/api/reading-history/{read_id}/copies",
+        json={"book_format": "ebook", "note": "Reader copy"},
+    )
+    assert create_res.status_code == 200
+    primary_id = create_res.json()["copies"][0]["id"]
+
+    # Update card metadata via PUT /api/reading-history/{read_id}.
+    meta_res = client.put(
+        f"/api/reading-history/{read_id}",
+        json={
+            "shelf_location": "Study Shelf C",
+            "book_format": "audiobook",
+            "copy_condition": "good",
+            "acquisition_source": "Libro.fm",
+        },
+    )
+    assert meta_res.status_code == 200
+    meta_body = meta_res.json()
+    assert meta_body["job_id"] is None
+    assert meta_body["copy_count"] == 2
+    assert len(meta_body["copies"]) == 2
+    primary = meta_body["copies"][0]
+    assert primary["id"] == primary_id
+    assert primary["is_primary"] is True
+    assert primary["shelf_location"] == "Study Shelf C"
+    assert primary["book_format"] == "audiobook"
+    assert primary["copy_condition"] == "good"
+    assert primary["acquisition_source"] == "Libro.fm"
+
+    # Follow up with a partial edit of note only on the primary copy.
+    note_res = client.put(
+        f"/api/reading-history/{read_id}/copies/{primary_id}",
+        json={"note": "Signed first edition"},
+    )
+    assert note_res.status_code == 200
+    note_body = note_res.json()
+    assert note_body["job_id"] is None
+    assert note_body["shelf_location"] == "Study Shelf C"
+    assert note_body["book_format"] == "audiobook"
+    assert note_body["copy_condition"] == "good"
+    assert note_body["acquisition_source"] == "Libro.fm"
+    assert note_body["copies"][0]["note"] == "Signed first edition"
+    assert note_body["copies"][0]["shelf_location"] == "Study Shelf C"
+    assert note_body["copies"][0]["book_format"] == "audiobook"
+    assert note_body["copies"][0]["copy_condition"] == "good"
+    assert note_body["copies"][0]["acquisition_source"] == "Libro.fm"
+
+
+def test_candidate_metadata_save_returns_synced_copies_and_partial_copy_edit_preserves_metadata():
+    initialize(seed_demo=False)
+    client = TestClient(app, headers=authenticated_headers())
+    with transaction() as con:
+        cid = _insert_candidate(con)
+
+    # Materialize primary copy by adding a secondary copy.
+    create_res = client.post(
+        f"/api/recommendations/{cid}/copies",
+        json={"book_format": "ebook", "note": "Travel copy"},
+    )
+    assert create_res.status_code == 200
+    primary_id = create_res.json()["copies"][0]["id"]
+
+    # Update card metadata via PUT /api/recommendations/{candidate_id}/metadata.
+    meta_res = client.put(
+        f"/api/recommendations/{cid}/metadata",
+        json={
+            "shelf_location": "Hallway Bookcase",
+            "book_format": "audiobook",
+            "copy_condition": "fine",
+            "acquisition_source": "Local Indie",
+        },
+    )
+    assert meta_res.status_code == 200
+    meta_body = meta_res.json()
+    assert meta_body["job_id"] is None
+    assert meta_body["copy_count"] == 2
+    assert len(meta_body["copies"]) == 2
+    primary = meta_body["copies"][0]
+    assert primary["id"] == primary_id
+    assert primary["is_primary"] is True
+    assert primary["shelf_location"] == "Hallway Bookcase"
+    assert primary["book_format"] == "audiobook"
+    assert primary["copy_condition"] == "fine"
+    assert primary["acquisition_source"] == "Local Indie"
+
+    # Follow up with a partial edit of note only on the primary copy.
+    note_res = client.put(
+        f"/api/recommendations/{cid}/copies/{primary_id}",
+        json={"note": "Unread gift copy"},
+    )
+    assert note_res.status_code == 200
+    note_body = note_res.json()
+    assert note_body["job_id"] is None
+    assert note_body["shelf_location"] == "Hallway Bookcase"
+    assert note_body["book_format"] == "audiobook"
+    assert note_body["copy_condition"] == "fine"
+    assert note_body["acquisition_source"] == "Local Indie"
+    assert note_body["copies"][0]["note"] == "Unread gift copy"
+    assert note_body["copies"][0]["shelf_location"] == "Hallway Bookcase"
+    assert note_body["copies"][0]["book_format"] == "audiobook"
+    assert note_body["copies"][0]["copy_condition"] == "fine"
+    assert note_body["copies"][0]["acquisition_source"] == "Local Indie"
+

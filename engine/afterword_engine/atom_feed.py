@@ -7,10 +7,12 @@ read-only Atom 1.0 XML feeds for Discover, Shortlist, and saved filter views.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -25,6 +27,23 @@ _XML_ILLEGAL_CHARS_RE = re.compile(
     r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\uD800-\uDFFF\uFFFE\uFFFF]"
 )
 _EPOCH_FALLBACK = "1970-01-01T00:00:00Z"
+_SHORTLIST_BACKEND_SORTS = frozenset({"score", "release_asc"})
+_SHORTLIST_POST_SORTS = frozenset(
+    {
+        "custom",
+        "oldest_saved",
+        "newest_saved",
+        "published_newest",
+        "published_oldest",
+        "shortest",
+        "longest",
+        "title",
+        "author",
+    }
+)
+_ISO_PUBLICATION_DATE_RE = re.compile(
+    r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?(?:$|[T\s])"
+)
 
 
 def sanitize_xml_text(raw: object) -> str:
@@ -141,12 +160,22 @@ def _build_entry_summary(item: Mapping[str, Any]) -> str:
     if isinstance(score, (int, float)) and not isinstance(score, bool):
         pct = round(score * 100) if 0 <= score <= 1 else round(score)
         meta_bits.append(f"Match score: {pct}%")
-    series_name = sanitize_xml_text(item.get("series")).strip()
-    if series_name:
-        series_pos = sanitize_xml_text(item.get("series_position")).strip()
-        meta_bits.append(
-            f"Series: {series_name} #{series_pos}" if series_pos else f"Series: {series_name}"
+    series_label = sanitize_xml_text(item.get("series_label")).strip()
+    if series_label:
+        meta_bits.append(f"Series: {series_label}")
+    else:
+        series_name = (
+            sanitize_xml_text(item.get("series_name")).strip()
+            or sanitize_xml_text(item.get("series")).strip()
         )
+        if series_name:
+            series_pos = (
+                sanitize_xml_text(item.get("series_volume")).strip()
+                or sanitize_xml_text(item.get("series_position")).strip()
+            )
+            meta_bits.append(
+                f"Series: {series_name} #{series_pos}" if series_pos else f"Series: {series_name}"
+            )
     page_count = item.get("page_count")
     if isinstance(page_count, int) and page_count > 0:
         meta_bits.append(f"{page_count} pages")
@@ -159,7 +188,7 @@ def _build_entry_summary(item: Mapping[str, Any]) -> str:
     if meta_bits:
         parts.append(" · ".join(meta_bits))
 
-    reasons = _string_list(item.get("reasons"))
+    reasons = _string_list(item.get("explanation")) or _string_list(item.get("reasons"))
     if reasons:
         parts.append("Why it matched: " + "; ".join(reasons[:4]))
 
@@ -331,6 +360,181 @@ def resolve_feed_saved_view(
     raise LookupError("Saved view not found.")
 
 
+def shortlist_post_sort_for_preset(preset: Mapping[str, Any]) -> str | None:
+    """Return the normalized Shortlist-only sort order for a saved view, if any."""
+
+    view = str(preset.get("view") or "discover").strip().lower()
+    if view != "saved":
+        return None
+    raw_filters = preset.get("filters")
+    filters = raw_filters if isinstance(raw_filters, Mapping) else {}
+    sort_raw = str(filters.get("sort") or "").strip().lower()
+    if sort_raw in _SHORTLIST_POST_SORTS:
+        return sort_raw
+    return None
+
+
+def _numeric_score(item: Mapping[str, Any]) -> float:
+    raw = item.get("score")
+    if isinstance(raw, bool) or raw is None:
+        return 0.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if math.isfinite(value) else 0.0
+
+
+def _normalize_shortlist_position(raw: object) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw if raw >= 1 else None
+
+
+def _normalize_page_count(raw: object) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw if raw > 0 else None
+
+
+def _parse_saved_at_timestamp(raw: object) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (str, datetime, date)):
+        return None
+    parsed = parse_atom_timestamp(raw)
+    if parsed is None:
+        return None
+    return parsed.timestamp()
+
+
+def _parse_published_date_sort_key(raw: object) -> int | None:
+    if isinstance(raw, datetime):
+        if 1000 <= raw.year <= 2100:
+            return raw.year * 10_000 + raw.month * 100 + raw.day
+        return None
+    if isinstance(raw, date):
+        if 1000 <= raw.year <= 2100:
+            return raw.year * 10_000 + raw.month * 100 + raw.day
+        return None
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    match = _ISO_PUBLICATION_DATE_RE.match(trimmed)
+    if match:
+        year = int(match.group(1))
+        if not (1000 <= year <= 2100):
+            return None
+        month = int(match.group(2)) if match.group(2) else 0
+        day = int(match.group(3)) if match.group(3) else 0
+        if month != 0 and not (1 <= month <= 12):
+            return None
+        if day != 0:
+            if month == 0:
+                return None
+            try:
+                date(year, month, day)
+            except ValueError:
+                return None
+        return year * 10_000 + month * 100 + day
+
+    parsed = parse_atom_timestamp(trimmed)
+    if parsed is None:
+        try:
+            parsed_rfc = parsedate_to_datetime(trimmed)
+        except (TypeError, ValueError, IndexError):
+            parsed_rfc = None
+        if parsed_rfc is not None:
+            parsed = (
+                parsed_rfc.replace(tzinfo=UTC)
+                if parsed_rfc.tzinfo is None
+                else parsed_rfc.astimezone(UTC)
+            )
+    if parsed is None or not (1000 <= parsed.year <= 2100):
+        return None
+    return parsed.year * 10_000 + parsed.month * 100 + parsed.day
+
+
+def sort_shortlist_feed_items(
+    items: Sequence[dict[str, Any]],
+    sort_order: str,
+) -> list[dict[str, Any]]:
+    """Sort Shortlist candidate dicts in Python for Shortlist-only sort orders.
+
+    Matches the ordering, missing-value placement, and tie-breakers in
+    ``src/lib/shortlist-picker.ts``.
+    """
+
+    normalized = str(sort_order or "").strip().lower()
+    if normalized not in _SHORTLIST_POST_SORTS:
+        return list(items)
+
+    def _title_pair(item: Mapping[str, Any]) -> tuple[str, str]:
+        title = str(item.get("title") or "")
+        return (title.casefold(), title)
+
+    def _author_pair(item: Mapping[str, Any]) -> tuple[str, str]:
+        author = str(item.get("author") or "")
+        return (author.casefold(), author)
+
+    if normalized == "title":
+        return sorted(items, key=_title_pair)
+
+    if normalized == "author":
+        return sorted(items, key=lambda item: (*_author_pair(item), *_title_pair(item)))
+
+    if normalized == "custom":
+
+        def _custom_key(item: Mapping[str, Any]) -> tuple[int, int, float, str, str]:
+            pos = _normalize_shortlist_position(item.get("shortlist_position"))
+            score = _numeric_score(item)
+            title_norm, title = _title_pair(item)
+            if pos is None:
+                return (1, 0, -score, title_norm, title)
+            return (0, pos, -score, title_norm, title)
+
+        return sorted(items, key=_custom_key)
+
+    if normalized in {"oldest_saved", "newest_saved"}:
+        newest = normalized == "newest_saved"
+
+        def _saved_at_key(item: Mapping[str, Any]) -> tuple[int, float, float, str, str]:
+            ts = _parse_saved_at_timestamp(item.get("saved_at"))
+            score = _numeric_score(item)
+            title_norm, title = _title_pair(item)
+            if ts is None:
+                return (1, 0.0, -score, title_norm, title)
+            return (0, -ts if newest else ts, -score, title_norm, title)
+
+        return sorted(items, key=_saved_at_key)
+
+    if normalized in {"published_newest", "published_oldest"}:
+        newest = normalized == "published_newest"
+
+        def _published_key(item: Mapping[str, Any]) -> tuple[int, int, float, str, str]:
+            date_key = _parse_published_date_sort_key(item.get("release_date"))
+            score = _numeric_score(item)
+            title_norm, title = _title_pair(item)
+            if date_key is None:
+                return (1, 0, -score, title_norm, title)
+            return (0, -date_key if newest else date_key, -score, title_norm, title)
+
+        return sorted(items, key=_published_key)
+
+    # shortest / longest
+    longest = normalized == "longest"
+
+    def _length_key(item: Mapping[str, Any]) -> tuple[int, int, float, str, str]:
+        pages = _normalize_page_count(item.get("page_count"))
+        score = _numeric_score(item)
+        title_norm, title = _title_pair(item)
+        if pages is None:
+            return (1, 0, -score, title_norm, title)
+        return (0, -pages if longest else pages, -score, title_norm, title)
+
+    return sorted(items, key=_length_key)
+
+
 def saved_view_query_kwargs(
     preset: Mapping[str, Any],
     *,
@@ -378,13 +582,19 @@ def saved_view_query_kwargs(
         else None
     )
     sort_raw = str(filters.get("sort") or "").strip().lower()
+    post_sort = shortlist_post_sort_for_preset(preset)
+    query_sort: str | None
+    if view == "saved":
+        query_sort = sort_raw if sort_raw in _SHORTLIST_BACKEND_SORTS else "score"
+    else:
+        query_sort = sort_raw or None
     owned_only = bool(filters.get("owned_only")) if view == "saved" else False
     book_format_raw = str(filters.get("book_format") or "").strip().lower() if view == "saved" else ""
     tag_filter = str(filters.get("tag") or "").strip() if view == "saved" else ""
 
     kwargs: dict[str, Any] = {
         "status": "saved" if view == "saved" else "recommended",
-        "limit": None if tag_filter else limit,
+        "limit": None if (tag_filter or post_sort) else limit,
         "offset": 0,
         "search": search_raw or None,
         "search_mode": "literal",
@@ -409,7 +619,7 @@ def saved_view_query_kwargs(
         ),
         "owned_only": owned_only,
         "book_format": book_format_raw or None,
-        "sort": sort_raw or None,
+        "sort": query_sort,
         "include_imported": view == "saved",
         "track": False,
         "track_impressions": False,

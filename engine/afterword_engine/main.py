@@ -43,9 +43,11 @@ from .atom_feed import (
     resolve_feed_saved_view,
     saved_view_query_kwargs,
     serialize_atom_feed,
+    shortlist_post_sort_for_preset,
+    sort_shortlist_feed_items,
 )
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
-from .contrast import rank_contrast_recommendations
+from .contrast import load_contrast_read_rows, rank_contrast_recommendations
 from .dnf_reasons import (
     default_dnf_affects_taste,
     normalize_dnf_reason,
@@ -6890,44 +6892,7 @@ def _validate_contrast_sort_compatibility(
 
 def _load_contrast_read_rows(connection=None) -> list[dict[str, Any]]:
     """Load read history enriched with genres, publication years, moods, pace, and origin."""
-    fetch = (
-        (
-            lambda sql, values=(): [
-                dict(item) for item in connection.execute(sql, values).fetchall()
-            ]
-        )
-        if connection is not None
-        else rows
-    )
-    try:
-        read_items = fetch(
-            "SELECT r.id,r.title,r.author,r.additional_authors,r.rating,r.read_at,"
-            "r.isbn,r.openlibrary_work_id,r.exclude_from_recommendations,"
-            "r.moods,r.pace,r.original_language,r.country,"
-            "m.genres AS rm_genres,m.release_date AS rm_release_date "
-            "FROM reads r "
-            "LEFT JOIN read_metadata m ON m.read_id=r.id "
-            "ORDER BY COALESCE(r.read_at, r.created_at) DESC, r.id DESC"
-        )
-    except sqlite3.OperationalError as exc:
-        if "no such table: read_metadata" not in str(exc).casefold():
-            raise
-        read_items = fetch(
-            "SELECT id,title,author,additional_authors,rating,read_at,"
-            "isbn,openlibrary_work_id,exclude_from_recommendations,"
-            "moods,pace,original_language,country "
-            "FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC"
-        )
-    if read_items:
-        try:
-            if connection is not None:
-                attach_publication_years(connection, read_items, [])
-            else:
-                with connect() as pub_con:
-                    attach_publication_years(pub_con, read_items, [])
-        except Exception:
-            pass
-    return read_items
+    return load_contrast_read_rows(connection)
 
 
 def _format_recommendation_item(
@@ -11895,6 +11860,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             ).fetchone()
         )
         completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
+        copies = list_book_copies(con, read_id=read_id)
         new_earliest_read_at = resolve_earliest_read_at(
             updated, earliest_completion_read_at_map(completions)
         )
@@ -11929,6 +11895,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         job_id = None
     return {
         **_serialize_reading_history_read_row(updated, completions),
+        "copies": copies,
+        "copy_count": len(copies),
         "job_id": job_id,
     }
 
@@ -19040,6 +19008,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
             or last_verified_at_updated
         ):
             sync_primary_copy_from_parent(con, candidate_id=candidate_id)
+        copies = list_book_copies(con, candidate_id=candidate_id)
         status = str(existing["status"] or "")
     return {
         "id": candidate_id,
@@ -19060,6 +19029,8 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         "copy_condition": next_copy_condition,
         "inventory_status": next_inventory_status,
         "last_verified_at": next_last_verified_at,
+        "copies": copies,
+        "copy_count": len(copies),
         "status": status,
         "job_id": None,
     }
@@ -25610,6 +25581,7 @@ def atom_saved_view_feed(
         raise HTTPException(400, str(exc)) from exc
 
     query_kwargs, tag_filter = saved_view_query_kwargs(preset, limit=limit)
+    post_sort = shortlist_post_sort_for_preset(preset)
     items, _run_id, _has_more = tracked_recommendations_page(**query_kwargs)
     if tag_filter:
         tag_key = tag_filter.casefold()
@@ -25620,7 +25592,11 @@ def atom_saved_view_feed(
                 str(tag).strip().casefold() == tag_key
                 for tag in (item.get("tags") or [])
             )
-        ][:limit]
+        ]
+    if post_sort:
+        items = sort_shortlist_feed_items(items, post_sort)
+    if tag_filter or post_sort:
+        items = items[:limit]
 
     preset_name = str(preset.get("name") or preset_id).strip() or preset_id
     view_label = "Shortlist" if str(preset.get("view") or "") == "saved" else "Discover"
