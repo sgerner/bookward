@@ -46,7 +46,7 @@ from .tenancy import ProfileDeletedError
 
 
 LOGGER = logging.getLogger(__name__)
-SCORING_POLICY_VERSION = "rank-candidates-source-confidence-era-gated-v4"
+SCORING_POLICY_VERSION = "rank-candidates-rating-preferences-v5"
 _LEGACY_AUTHOR_KEY_SCORING_POLICY_VERSIONS = frozenset(
     {
         "",
@@ -87,7 +87,7 @@ _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 READ_FIELDS = (
     "id", "title", "author", "additional_authors", "rating", "read_at", "isbn",
     "openlibrary_work_id", "genres", "description", "first_publication_year", "publication_work_id",
-    "exclude_from_recommendations",
+    "exclude_from_recommendations", "catalog_subjects",
 )
 IDENTITY_READ_FIELDS = (
     "id", "title", "author", "additional_authors", "isbn", "openlibrary_work_id",
@@ -1902,6 +1902,7 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
         read_profile,
         candidate_inputs,
         candidate_vectors,
+        rating_preferences=policy_version == SCORING_POLICY_VERSION,
     )
     replayed_outputs: list[dict[str, Any]] = []
     for candidate in ranked:

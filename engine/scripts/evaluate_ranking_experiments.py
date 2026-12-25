@@ -24,6 +24,7 @@ sys.path.insert(0, str(ENGINE_ROOT / 'scripts'))
 sys.path.insert(0, str(ENGINE_ROOT))
 
 from afterword_engine.identity import book_row_author_identity_keys_readonly
+from afterword_engine.rating_preferences import RatingPreferences
 from afterword_engine.ranking import (
     _KERNEL_ESS_PRIOR,
     _KERNEL_FULL_HISTORY,
@@ -53,11 +54,11 @@ from evaluate_ranking import (
 
 VARIANTS = ('current', 'kernel_unshrunk', 'author_stronger', 'kernel_ess2', 'kernel_ess5', 'cosine_centered', 'negative_top5')
 HYPOTHESES = {
-    'current': 'Deployed formula: kernel_unshrunk with only its kernel rating adjustment multiplied by effective_sample_size / (effective_sample_size + 5).',
+    'current': 'Deployed local formula with a confidence-weighted kernel and reader-relative author, series and subject evidence.',
     'kernel_unshrunk': 'Former deployed formula; the kernel rating adjustment has no effective-sample-size shrinkage.',
     'author_stronger': 'Starting from kernel_unshrunk, increase the author contribution and shrink author means with 3 prior books instead of 5.',
     'kernel_ess2': 'Starting from kernel_unshrunk, shrink the kernel rating adjustment by effective_sample_size / (effective_sample_size + 2).',
-    'kernel_ess5': 'Starting from kernel_unshrunk, shrink the kernel rating adjustment by effective_sample_size / (effective_sample_size + 5); this equals current.',
+    'kernel_ess5': 'Starting from kernel_unshrunk, shrink the kernel rating adjustment by effective_sample_size / (effective_sample_size + 5).',
     'cosine_centered': 'Starting from kernel_unshrunk, center each query cosine around its mean history similarity, keeping 0.25 as the neutral reference.',
     'negative_top5': 'Starting from kernel_unshrunk, replace the maximum low-rated neighbor penalty with a similarity-weighted mean of the top five.',
 }
@@ -82,6 +83,7 @@ def scores_for_group(history, history_vectors, queries, query_vectors):
     positive_mask = ratings >= 3.5
     negative_mask = (ratings > 0) & (ratings <= 2.5)
     global_mean = float(ratings.mean()) if len(ratings) else 3.0
+    preferences = RatingPreferences.from_reads(history, ratings)
     author_history_indices = defaultdict(list)
     for index, item in enumerate(history):
         for author_key in book_row_author_identity_keys_readonly(item):
@@ -92,20 +94,13 @@ def scores_for_group(history, history_vectors, queries, query_vectors):
         sim = sims[row].astype(np.float64)
         centered_sim = np.clip(sim - (float(sim.mean()) if len(sim) else 0.0) + .25, 0.0, 1.0) if len(sim) else sim
         candidate_authors = book_row_author_identity_keys_readonly(candidate)
-        if not candidate_authors:
-            values = []
-        elif len(candidate_authors) == 1:
-            only_author = next(iter(candidate_authors))
-            values = [float(ratings[index]) for index in author_history_indices.get(only_author, ())]
-        else:
-            matched_indices = sorted(
-                {
-                    index
-                    for author_key in candidate_authors
-                    for index in author_history_indices.get(author_key, ())
-                }
-            )
-            values = [float(ratings[index]) for index in matched_indices]
+        matched_indices = sorted({
+            index for key in candidate_authors for index in author_history_indices.get(key, ())
+        })
+        values = [float(ratings[index]) for index in matched_indices]
+        preference_points, _ = preferences.adjustment(
+            candidate, ratings, global_mean, matched_indices, ()
+        )
         author_mean = sum(values) / len(values) if values else global_mean
         author_delta = ((len(values) * author_mean + 5 * global_mean) / (len(values) + 5) - global_mean) if values else 0.0
         stronger_author_delta = ((len(values) * author_mean + 3 * global_mean) / (len(values) + 3) - global_mean) if values else 0.0
@@ -184,7 +179,7 @@ def scores_for_group(history, history_vectors, queries, query_vectors):
         stronger_author = base - 3.5 * author_delta + 5.0 * stronger_author_delta
         # ``current`` follows the deployed ranker. Keep the old unshrunk
         # formula and the original ESS2/ESS5 values available as comparisons.
-        outputs['current'][row] = np.clip(50 + metadata_confidence * (ess5 - 50), 0, 100)
+        outputs['current'][row] = np.clip(50 + metadata_confidence * (ess5 + preference_points - 50), 0, 100)
         outputs['kernel_unshrunk'][row] = np.clip(50 + metadata_confidence * (base - 50), 0, 100)
         outputs['author_stronger'][row] = np.clip(50 + metadata_confidence * (stronger_author - 50), 0, 100)
         outputs['kernel_ess2'][row] = np.clip(50 + metadata_confidence * (ess2 - 50), 0, 100)

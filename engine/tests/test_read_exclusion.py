@@ -140,7 +140,7 @@ def test_profile_rater_inputs_and_publication_year_checks_skip_excluded_reads(
     _config, rated_reads, _embeddings = main._load_reading_history_rater_inputs()
     assert [int(item["id"]) for item in rated_reads] == [1]
 
-    pub_years = main._rated_publication_years()
+    pub_years = main._rated_ranking_metadata()
     assert list(pub_years.keys()) == [1]
 
     identity_index, _projected = main._load_recommendation_read_context()

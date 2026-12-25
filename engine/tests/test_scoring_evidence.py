@@ -969,7 +969,7 @@ def test_scoring_batch_archives_goodreads_shelves_and_replays_zero_drift(databas
             "run_metadata.py",
             "evidence_archive.py",
         }.issubset(decision["policy"]["source_hashes"])
-        assert len(decision["policy"]["source_hashes"]) == 23
+        assert len(decision["policy"]["source_hashes"]) == 24
 
         outputs_by_id = {
             int(item["candidate_id"]): item for item in decision["candidate_outputs"]
@@ -2064,6 +2064,7 @@ def test_scoring_batch_replay_matches_archived_for_v3_and_legacy_v2_contributor_
         legacy_decision["candidate_inputs"],
         [vector_map[("candidate", int(c["id"]))] for c in legacy_decision["candidate_inputs"]],
         legacy_author_keys=True,
+        rating_preferences=False,
     )
     assert legacy_ranked[0]["score"] < v3_loaded["decision"]["candidate_outputs"][0]["score"]
     legacy_decision["candidate_outputs"] = [
@@ -2084,7 +2085,7 @@ def test_scoring_batch_replay_matches_archived_for_v3_and_legacy_v2_contributor_
     assert legacy_verify["max_score_drift"] == 0.0
 
 
-def test_scoring_batch_replay_preserves_legacy_v3_and_v2_duplicate_read_semantics_while_v4_deduplicates_variants(
+def test_scoring_batch_replay_preserves_legacy_scoring_and_duplicate_read_semantics(
     database,
 ):
     from afterword_engine.scoring_evidence import (
@@ -2141,28 +2142,29 @@ def test_scoring_batch_replay_preserves_legacy_v3_and_v2_duplicate_read_semantic
     assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
 
     with connect() as con:
-        v4_batch_id = con.execute(
+        current_batch_id = con.execute(
             "SELECT score_batch_id FROM candidates WHERE id=?", (cid,)
         ).fetchone()[0]
-        v4_loaded = load_scoring_batch(con, v4_batch_id)
+        current_loaded = load_scoring_batch(con, current_batch_id)
 
-    assert SCORING_POLICY_VERSION == "rank-candidates-source-confidence-era-gated-v4"
-    assert v4_loaded["decision"]["policy"]["version"] == SCORING_POLICY_VERSION
-    v4_out = v4_loaded["decision"]["candidate_outputs"][0]
-    assert "You rated a book by this author highly" in v4_out["explanation"]
-    assert not any("mixed ratings" in line for line in v4_out["explanation"])
-    v4_verify = verify_scoring_batch_replay(v4_loaded)
-    assert v4_verify["matches_archived"] is True
-    assert v4_verify["max_score_drift"] == 0.0
+    assert SCORING_POLICY_VERSION == "rank-candidates-rating-preferences-v5"
+    assert current_loaded["decision"]["policy"]["version"] == SCORING_POLICY_VERSION
+    current_out = current_loaded["decision"]["candidate_outputs"][0]
+    assert "You rated a book by this author highly" in current_out["explanation"]
+    assert not any("mixed ratings" in line for line in current_out["explanation"])
+    current_verify = verify_scoring_batch_replay(current_loaded)
+    assert current_verify["matches_archived"] is True
+    assert current_verify["max_score_drift"] == 0.0
 
     vector_map = {
         (item["entity_type"], int(item["entity_id"])): np.frombuffer(
             bytes(item["vector_bytes"]), dtype="<f4"
         )
-        for item in v4_loaded["decision"]["vectors"]
+        for item in current_loaded["decision"]["vectors"]
     }
 
     for legacy_version, legacy_authors, legacy_read_id in (
+        ("rank-candidates-source-confidence-era-gated-v4", False, False),
         ("rank-candidates-source-confidence-era-gated-v3", False, True),
         ("rank-candidates-source-confidence-era-gated-v2", True, True),
     ):
@@ -2170,7 +2172,7 @@ def test_scoring_batch_replay_preserves_legacy_v3_and_v2_duplicate_read_semantic
             json.dumps(
                 {
                     k: v
-                    for k, v in v4_loaded["decision"].items()
+                    for k, v in current_loaded["decision"].items()
                     if k != "vectors" and not k.startswith("_")
                 }
             )
@@ -2183,8 +2185,9 @@ def test_scoring_batch_replay_preserves_legacy_v3_and_v2_duplicate_read_semantic
             [vector_map[("candidate", int(c["id"]))] for c in archived_decision["candidate_inputs"]],
             legacy_author_keys=legacy_authors,
             legacy_read_identity=legacy_read_id,
+            rating_preferences=False,
         )[0]
-        assert expected_ranked["score"] < v4_out["score"]
+        assert expected_ranked["score"] < current_out["score"]
         archived_decision["candidate_outputs"] = [
             {
                 "candidate_id": int(expected_ranked["id"]),
@@ -2196,7 +2199,7 @@ def test_scoring_batch_replay_preserves_legacy_v3_and_v2_duplicate_read_semantic
                 "explanation": list(expected_ranked["explanation"]),
             }
         ]
-        archived_decision["vectors"] = v4_loaded["decision"]["vectors"]
+        archived_decision["vectors"] = current_loaded["decision"]["vectors"]
         replay_check = verify_scoring_batch_replay(archived_decision)
         assert replay_check["matches_archived"] is True
         assert replay_check["max_score_drift"] == 0.0

@@ -314,6 +314,12 @@ def _reference_rank_candidates(
         score += kernel_strength * (kernel_rating - global_mean) * kernel_confidence
         recency_strength = 20 * min(1.0, len(profile_indices) / 100)
         score += recency_strength * (recent_rating - kernel_rating)
+        # These scalar-reference cases have no catalog subjects or matching
+        # series. Independently compute the v5 author component after exclusion.
+        if len(profile_indices) >= 2 and author_ratings:
+            delta = 18 * sum(r - global_mean for r in author_ratings) / (len(author_ratings) + 2)
+            if abs(delta) >= 0.05:
+                score += max(-18, min(18, delta))
         score += (float(candidate.get("source_weight") or 1) - 1) * 5
         metadata_confidence = ranking_mod._metadata_confidence(candidate)
         score = 50 + metadata_confidence * (score - 50)

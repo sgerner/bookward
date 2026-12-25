@@ -405,6 +405,7 @@ from .ingestion import (
     validate_goodreads_rss_url,
     append_pasted_source,
     ingest_pasted_source,
+    attach_verified_read_subjects,
     load_verified_read_metadata_rows_in_connection,
     normalize_source_filters,
     parse_pasted_book_list_detailed,
@@ -1650,7 +1651,8 @@ def _finish_read_work_identities_job(result: dict[str, Any]) -> None:
         enqueue_job("read_metadata", dedupe=True)
 
 
-def _rated_publication_years() -> dict[int, tuple[Any, Any]]:
+def _rated_ranking_metadata() -> dict[int, tuple[Any, Any, tuple[str, ...]]]:
+    """Compare all verified read features that can change materialized scores."""
     from .publication_year_metadata import attach_publication_years
 
     rated = rows(
@@ -1658,23 +1660,27 @@ def _rated_publication_years() -> dict[int, tuple[Any, Any]]:
         "AND COALESCE(exclude_from_recommendations, 0) = 0 ORDER BY id"
     )
     with connect() as con:
+        # If every rating is equal, all reader-relative deviations are zero.
+        if len({item["rating"] for item in rated}) > 1:
+            attach_verified_read_subjects(con, rated)
         attach_publication_years(con, rated, [])
     return {
         item["id"]: (
             item.get("first_publication_year"),
             item.get("publication_work_id"),
+            tuple(item.get("catalog_subjects", ())),
         )
         for item in rated
     }
 
 
 def _finish_read_metadata_job(
-    before_years: dict[int, tuple[Any, Any]],
+    before_metadata: dict[int, tuple[Any, Any, tuple[str, ...]]],
     has_remaining: bool,
 ) -> str | None:
     if has_remaining:
         enqueue_followup_job("read_metadata")
-    if _rated_publication_years() != before_years:
+    if _rated_ranking_metadata() != before_metadata:
         return enqueue_job("score", dedupe=True)
     return None
 
@@ -2172,11 +2178,11 @@ async def handle_job(kind: str):
             await asyncio.to_thread(_finish_read_work_identities_job, result)
         return result
     if kind == "read_metadata":
-        before_years = await asyncio.to_thread(_rated_publication_years)
+        before_metadata = await asyncio.to_thread(_rated_ranking_metadata)
         result = await refresh_read_metadata()
         score_job_id = await asyncio.to_thread(
             _finish_read_metadata_job,
-            before_years,
+            before_metadata,
             bool(result["remaining"]),
         )
         return {**result, "score_job_id": score_job_id}
@@ -14698,6 +14704,7 @@ def _rated_read_state_digest(rated_reads: Sequence[dict[str, Any]]) -> str:
                     item.get("read_metadata_work_id"),
                     item.get("read_metadata_identity_provider"),
                     item.get("read_metadata_identity_provider_id"),
+                    item.get("catalog_subjects"),
                     item.get("genres"),
                     item.get("description"),
                 ),
@@ -14918,6 +14925,7 @@ def _load_reading_history_rater_inputs(
             "AND COALESCE(exclude_from_recommendations, 0) = 0 ORDER BY id"
         ).fetchall()
     ]
+    attach_verified_read_subjects(connection, raw_rated_reads)
     verified_metadata_rows = load_verified_read_metadata_rows_in_connection(connection)
     rated_reads = read_identity_rows_with_current_verified_work_ids(
         raw_rated_reads, verified_metadata_rows

@@ -9,6 +9,8 @@ import re
 import unicodedata
 from functools import lru_cache
 
+from .identity import _LATIN_FOLD_DICT, _PRE_NFKC_LATIN_MAP
+
 
 _CLASSIFICATION_PREFIX = re.compile(r"^\s*\d{2,3}\.\d{1,3}\s+")
 _SERIES_PREFIX = re.compile(r"^series\s*:\s*", re.IGNORECASE)
@@ -198,6 +200,53 @@ NOISE_SUBJECTS: frozenset[str] = frozenset(
 _NOISE_SUBJECTS = NOISE_SUBJECTS
 
 
+_NONINFORMATIVE_SUBJECTS = NOISE_SUBJECTS | {
+    "abridged",
+    "audio",
+    "audio book",
+    "audio books",
+    "audiobook",
+    "audiobooks",
+    "book",
+    "books",
+    "e book",
+    "e books",
+    "ebook",
+    "ebooks",
+    "fiction",
+    "fiction general",
+    "fiction literature",
+    "general",
+    "general fiction",
+    "general non fiction",
+    "general nonfiction",
+    "hardcover",
+    "juvenile fiction",
+    "juvenile non fiction",
+    "juvenile nonfiction",
+    "large print",
+    "large print books",
+    "large type",
+    "large type books",
+    "literary",
+    "literary collections",
+    "literature",
+    "mass market",
+    "non fiction",
+    "non fiction general",
+    "nonfiction",
+    "nonfiction general",
+    "novel",
+    "novels",
+    "paperback",
+    "trade paperback",
+    "unabridged",
+    "young adult fiction",
+    "young adult non fiction",
+    "young adult nonfiction",
+}
+
+
 def _decode_html_entities(value: str) -> str:
     text = value
     for _ in range(2):
@@ -373,3 +422,39 @@ def resolve_subject_label(
     if subject_labels and key in subject_labels:
         return subject_labels[key]
     return _sentence_case_if_lower(cleaned)
+
+
+def subject_feature_key(value: object, *, legacy_marks: bool = False) -> str:
+    text = str(value or "")
+    if legacy_marks:
+        normalized = unicodedata.normalize("NFKD", text).casefold()
+        chars = [char if char.isalnum() else " " for char in normalized]
+        return " ".join("".join(chars).split())
+    if text.isascii():
+        chars = [char if char.isalnum() else " " for char in text.lower()]
+        return " ".join("".join(chars).split())
+    normalized = unicodedata.normalize(
+        "NFKD", text.translate(_PRE_NFKC_LATIN_MAP)
+    ).casefold()
+    without_marks = "".join(
+        _LATIN_FOLD_DICT.get(ord(char), char)
+        for char in normalized
+        if unicodedata.category(char) != "Mn"
+    )
+    chars = [char if char.isalnum() else " " for char in without_marks]
+    return " ".join("".join(chars).split())
+
+
+def preference_subjects(
+    value: object, *, limit: int = 8, legacy_marks: bool = False
+) -> dict[str, str]:
+    """Map distinct topical features to their catalog labels, excluding format noise."""
+    labels: dict[str, str] = {}
+    for subject in normalize_subjects(value, limit=12):
+        key = subject_feature_key(subject, legacy_marks=legacy_marks)
+        if len(key) < 3 or key in _NONINFORMATIVE_SUBJECTS:
+            continue
+        labels.setdefault(key, subject)
+        if len(labels) >= limit:
+            break
+    return labels

@@ -6,6 +6,7 @@ import html
 import inspect
 import io
 import ipaddress
+import itertools
 import json
 import math
 import re
@@ -7231,6 +7232,93 @@ def _read_field_sources(provenance, field):
     if not isinstance(sources, list):
         sources = [info]
     return [source for source in sources if isinstance(source, dict)]
+
+
+def _verified_rating_subjects(read, metadata, providers):
+    """Accept only a current identity and the exact catalog field verified at ingestion."""
+    # A single-book check can already carry a work ID projected from this
+    # cache. Compare the fingerprint against the original imported identity.
+    original = {key: read.get(key) for key in ("title", "author", "isbn", "openlibrary_work_id")}
+    if metadata["identity_hash"] != read_metadata_identity_hash(original):
+        return []
+    try:
+        evidence = json.loads(metadata["identity_evidence"])
+        field = json.loads(metadata["genre_provenance"])
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(evidence, dict) or not isinstance(field, dict):
+        return []
+    provider, provider_id = metadata["identity_provider"], metadata["identity_provider_id"]
+    if (
+        provider not in {"openlibrary", "google_books"} or not provider_id
+        or evidence.get("provider") != provider or evidence.get("provider_id") != provider_id
+    ):
+        return []
+    work = book_openlibrary_work_id(read)
+    verified_work = metadata["verified_work_id"]
+    if verified_work and (
+        provider != "openlibrary"
+        or book_openlibrary_work_id({"openlibrary_work_id": provider_id}) != verified_work
+        or (work and work != verified_work)
+    ):
+        return []
+    if evidence.get("kind") == "verified_work_id":
+        if not work or work != verified_work:
+            return []
+    elif evidence.get("kind") == "isbn_record":
+        parts = isbn_parts(read.get("isbn"))
+        isbn_digest = hashlib.sha256("|".join(parts).encode()).hexdigest()
+        if not any(parts) or evidence.get("isbn_sha256") != isbn_digest:
+            return []
+    else:
+        return []
+
+    sources = field.get("sources", [field])
+    if not isinstance(sources, list) or not sources or not all(
+        isinstance(source, dict)
+        and source.get("provider") in ("openlibrary", "google_books")
+        and isinstance(source.get("provider_id"), str) and source["provider_id"]
+        and (source["provider"], source["provider_id"]) in providers
+        for source in sources
+    ):
+        return []
+    subjects = normalize_subjects(metadata["genres"], limit=METADATA_GENRE_LIMIT)
+    encoded = json.dumps(subjects, ensure_ascii=False, separators=(",", ":")).encode()
+    if hashlib.sha256(encoded).hexdigest() != field.get("value_sha256"):
+        return []
+    return subjects
+
+
+def attach_verified_read_subjects(con, reads):
+    """Attach local rating features without changing read embedding documents."""
+    by_id = {}
+    for read in reads:
+        read.pop("catalog_subjects", None)
+        if read.get("id") is not None and not read.get("exclude_from_recommendations"):
+            by_id[int(read["id"])] = read
+    ids = list(by_id)
+    for start in range(0, len(ids), 400):
+        batch = ids[start:start + 400]
+        marks = ",".join("?" for _ in batch)
+        found = con.execute(
+            "SELECT m.read_id, m.identity_hash, m.identity_evidence, m.identity_provider, "
+            "m.identity_provider_id, m.verified_work_id, m.genres, "
+            "json_extract(m.metadata_provenance,'$.fields.genres') AS genre_provenance, "
+            "p.provider, p.provider_id FROM read_metadata m "
+            "JOIN metadata_field_provenance p ON p.entity_type='read' AND p.entity_id=m.read_id "
+            "AND p.field='genres' AND p.confidence=1 "
+            f"WHERE m.read_id IN ({marks}) AND m.genres!='[]' ORDER BY m.read_id",
+            batch,
+        )
+        for idx, (read_id, group) in enumerate(itertools.groupby(found, key=lambda row: row["read_id"])):
+            if idx and idx % 64 == 0 and threading.current_thread() is not threading.main_thread():
+                time.sleep(0.0002)
+            rows_for_read = list(group)
+            providers = {(r["provider"], r["provider_id"]) for r in rows_for_read}
+            read = by_id[read_id]
+            subjects = _verified_rating_subjects(read, rows_for_read[0], providers)
+            if subjects:
+                read["catalog_subjects"] = subjects
 
 
 def _read_description_upgrade_allowed(con, read_id, existing, metadata, description, description_kind):

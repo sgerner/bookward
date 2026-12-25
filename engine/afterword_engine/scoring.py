@@ -596,6 +596,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
     )
     from .ingestion import (
         apply_eligible_source_attribution,
+        attach_verified_read_subjects,
         has_candidate_sources_table,
         read_identity_rows_with_current_verified_work_ids,
         resolve_eligible_candidate_sources,
@@ -798,6 +799,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
     with connect() as con:
         verify_connection_restore_fence(con, for_write=True)
         verify_active_job_claim(con)
+        attach_verified_read_subjects(con, reads)
         attach_publication_years(con, reads, candidates)
         attach_llm_scores(candidates)
         shelf_rows = con.execute(
@@ -2030,7 +2032,8 @@ def _prepare_single_book_publication_years(
     item: dict,
     matched_candidate_id: int | None,
 ) -> dict:
-    """Attach verified publication years read-only for single-book scoring."""
+    """Attach verified rating features read-only for single-book scoring."""
+    from .ingestion import attach_verified_read_subjects
     from .publication_year_metadata import attach_publication_years
 
     scoring_item = dict(item)
@@ -2054,6 +2057,7 @@ def _prepare_single_book_publication_years(
             scoring_item["id"] = int(existing["id"])
             if not scoring_item.get("release_date") and existing["release_date"]:
                 scoring_item["release_date"] = existing["release_date"]
+        attach_verified_read_subjects(con, rated_reads)
         attach_publication_years(con, rated_reads, [scoring_item])
     return scoring_item
 
