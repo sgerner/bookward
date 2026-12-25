@@ -4635,7 +4635,12 @@ def test_only_current_verified_rating_subjects_are_attached(database, monkeypatc
         return _catalog_result(title, author, isbn13)
 
     monkeypatch.setattr(ingestion, "resolve_book_metadata", resolve)
-    assert asyncio.run(ingestion.refresh_read_metadata())["updated"] == 1
+    # A single favorite has zero variance, but its verified topics still
+    # affect the local ranker. Refresh once, then leave stable scores alone.
+    refresh = asyncio.run(handle_job("read_metadata"))
+    assert refresh["updated"] == 1
+    assert refresh["score_job_id"] is not None
+    assert asyncio.run(handle_job("read_metadata"))["score_job_id"] is None
     with transaction() as con:
         read = dict(con.execute("SELECT * FROM reads").fetchone())
         ingestion.attach_verified_read_subjects(con, [read])

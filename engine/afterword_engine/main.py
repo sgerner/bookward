@@ -1680,9 +1680,8 @@ def _rated_ranking_metadata() -> dict[int, tuple[Any, Any, tuple[str, ...]]]:
         "AND COALESCE(exclude_from_recommendations, 0) = 0 ORDER BY id"
     )
     with connect() as con:
-        # If every rating is equal, all reader-relative deviations are zero.
-        if len({item["rating"] for item in rated}) > 1:
-            attach_verified_read_subjects(con, rated)
+        # Even one like or dislike can change local topic matching.
+        attach_verified_read_subjects(con, rated)
         attach_publication_years(con, rated, [])
     return {
         item["id"]: (
