@@ -110,9 +110,27 @@ def test_flags_and_hide_mode_apply_to_book_topics(client):
     book = preview(client)[0]
     term = book["genres"][0]
     add_content_warning_term(term)
-    assert term.casefold() in [w.casefold() for w in preview(client)[0]["matched_content_warnings"]]
+    flagged = preview(client)[0]
+    assert flagged["title"] == book["title"]
+    assert term.casefold() in [w.casefold() for w in flagged["matched_content_warnings"]]
+    assert flagged["key"] != book["key"]
+    before = _counts()
+    assert client.post(IMPORT, json={"keys": [book["key"]]}).status_code == 409
+    assert _counts() == before
     set_content_warning_mode("hide")
-    assert book["key"] not in {item["key"] for item in preview(client)}
+    assert book["title"] not in {item["title"] for item in preview(client)}
+    assert client.post(IMPORT, json={"keys": [flagged["key"]]}).status_code == 409
+    assert _counts() == before
+
+
+def test_single_nonfiction_favorite_keeps_the_first_picks_on_topic():
+    reference = load_book_reference()
+    book = next(b for b in reference.books if b.title.startswith("The Black Swan:"))
+    profile = prepare_read_profile([{"title": book.title, "author": book.author, "rating": 5}], [(0.0,)])
+    picks = suggest_books(profile, reference, eligible=lambda item: item["title"] != book.title)
+    assert len(picks) == PICK_LIMIT
+    assert sum("nonfiction" in item["genres"] for item in picks[:6]) >= 5
+    assert any("economics" in item["genres"] for item in picks[:6])
 
 
 def test_selected_books_only_are_imported_once_and_still_require_quality_review(client):

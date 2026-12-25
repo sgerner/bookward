@@ -72,6 +72,9 @@ def test_retrieval_sees_no_targets_and_charges_for_abstention(monkeypatch):
     assert report["metrics"]["list_size"]["personal"] == 0
     assert report["metrics"]["list_size"]["popular"] == study.PICK_LIMIT
     assert report["metrics"]["hits_4plus"]["personal"] == 0
+    assert report["readers_with_picks"] == 0 and report["when_supported"] == {}
+    assert report["exposure"]["personal"] == {"distinct_works": 0, "share_from_top20": None}
+    assert report["exposure"]["popular"] == {"distinct_works": study.PICK_LIMIT, "share_from_top20": 1}
 
     def inspect(profile, reference, *, eligible, limit):
         assert profile.size == 5
@@ -80,7 +83,11 @@ def test_retrieval_sees_no_targets_and_charges_for_abstention(monkeypatch):
         return [catalog["9"]]
 
     monkeypatch.setattr(study, "suggest_books", inspect)
-    metrics = study.retrieve(samples, catalog, False, 16)["metrics"]
+    report = study.retrieve(samples, catalog, False, 16)
+    assert report["when_supported"] == report["metrics"]
+    assert report["readers_with_picks"] == 1
+    assert report["exposure"]["personal"] == {"distinct_works": 1, "share_from_top20": 1}
+    metrics = report["metrics"]
     assert metrics["hits_4plus"]["vs_popular"]["ci95"] == [1, 1]
     assert metrics["hits_4plus_new_author"]["personal"] == 1
 

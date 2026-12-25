@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 import hashlib
+import json
 import re
 from typing import Any
 
@@ -37,6 +38,8 @@ def _indexes(reference: BookReference) -> tuple[dict[str, np.ndarray], dict[str,
         authors[book.identity.rpartition("\x1f")[2]].append(i)
         for key in preference_subjects(book.subjects):
             topics[key].append(i)
+        if "nonfiction" in book.subjects:
+            topics["nonfiction"].append(i)
     return (
         {key: np.array(rows) for key, rows in authors.items()},
         {key: np.array(rows) for key, rows in topics.items()},
@@ -72,6 +75,17 @@ def _retrieval_scores(profile: ReadProfile, reference: BookReference) -> np.ndar
             reference.links[seeds].ravel(), weights=support.ravel(), minlength=size,
         )
         affinity += 0.3 * np.arcsinh(5 * linked)
+        # With just one favorite, popular titles otherwise crowd out books
+        # from the same subject area. Count shared topics at most once.
+        liked = reader.indices[weights > 0]
+        if len(liked) == 1 and liked[0] < size:
+            seed = reference.books[liked[0]]
+            shared = np.zeros(size, dtype=bool)
+            for key in preference_subjects(seed.subjects):
+                shared[topics[key]] = True
+            affinity += 0.08 * (reference.choice[:size] @ reference.choice[liked[0]] + shared)
+            if "nonfiction" in seed.subjects:
+                affinity[topics["nonfiction"]] += 0.08
     else:
         # A newer or less widely read author may be entirely absent. In
         # that case require a shared, verified interest before suggesting a work.
@@ -145,7 +159,10 @@ def select_books(
         item = {"title": book.title, "author": book.author, "genres": list(book.subjects)}
         if intrinsic_local_rejection_flags(item) or not eligible(item):
             continue
-        item["key"] = hashlib.sha256(f"{REFERENCE_SHA256}:{book.identity}".encode()).hexdigest()[:20]
+        # A newly flagged book needs another review, even if it still has
+        # the same position in the reader's preview.
+        reviewed = json.dumps([REFERENCE_SHA256, book.identity, item.get("matched_content_warnings", [])])
+        item["key"] = hashlib.sha256(reviewed.encode()).hexdigest()[:20]
         seen_authors.add(author)
         picks.append(item)
     return picks

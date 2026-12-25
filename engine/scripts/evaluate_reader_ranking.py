@@ -263,6 +263,7 @@ def retrieve(samples, catalog, use_subjects, bootstrap):
     if not samples or reference is None:
         raise ValueError("Retrieval requires eligible readers and the pinned public reference")
     observations = []
+    exposures = {"popular": Counter(), "personal": Counter()}
     for history, target in samples:
         rated, _ = _rows(history, [], catalog, use_subjects)
         profile = prepare_read_profile(rated, [(0.0,)] * len(rated), retain_full_rows=False)
@@ -279,6 +280,8 @@ def retrieve(samples, catalog, use_subjects, bootstrap):
             "popular": select_books(reference, reference.counts, eligible=eligible, limit=PICK_LIMIT),
             "personal": suggest_books(profile, reference, eligible=eligible, limit=PICK_LIMIT),
         }
+        for name, picks in choices.items():
+            exposures[name].update(book_identity(p["title"], p["author"]) for p in picks)
         outcomes = {
             book_identity(catalog[key]["title"], catalog[key]["author"]): rating
             for _, key, rating in target
@@ -287,9 +290,22 @@ def retrieve(samples, catalog, use_subjects, bootstrap):
             name: retrieval_metrics(picks, outcomes, profile.author_history_indices.keys())
             for name, picks in choices.items()
         })
+    # Retain abstentions in the headline result. For small histories also
+    # report the paired comparison when the reader had usable favorites.
+    supported = [r for r in observations if r["personal"]["list_size"]]
     return {
         "readers": len(samples), "catalog": len(reference.books), "limit": PICK_LIMIT,
         "metrics": summarize(observations, bootstrap, ("popular", "personal")),
+        "readers_with_picks": len(supported),
+        "when_supported": summarize(supported, bootstrap, ("popular", "personal")) if supported else {},
+        "exposure": {
+            name: {
+                "distinct_works": len(counts),
+                "share_from_top20": (
+                    sum(n for _, n in counts.most_common(20)) / counts.total() if counts else None
+                ),
+            } for name, counts in exposures.items()
+        },
     }
 
 
