@@ -10349,7 +10349,7 @@ def overview(
     track_impressions: Annotated[bool, Query()] = True,
     slice_only: Annotated[bool, Query()] = False,
     include_recommendation_genres: Annotated[bool, Query()] = False,
-    background_tasks: BackgroundTasks = None,
+    background_tasks: BackgroundTasks = None,  # type: ignore[assignment]  # FastAPI injects it
 ):
     with run_evidence_after_response(background_tasks):
         return overview_payload(
@@ -17626,7 +17626,7 @@ def recommendations(
             pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
         ),
     ] = None,
-    background_tasks: BackgroundTasks = None,
+    background_tasks: BackgroundTasks = None,  # type: ignore[assignment]  # FastAPI injects it
 ):
     _validate_similarity_anchor_params(
         similar_to_read=similar_to_read,
