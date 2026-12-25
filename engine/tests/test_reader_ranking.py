@@ -1,5 +1,7 @@
 """Guard the public benchmark against target leakage and pooled-reader metrics."""
 
+import csv
+import gzip
 from pathlib import Path
 import random
 import sys
@@ -185,3 +187,27 @@ def test_end_to_end_replay_uses_equal_eligibility_and_a_balanced_target_pool():
         assert 0 <= data["combined"] <= 1
         assert data["combined"] == data["local"]
         assert np.isfinite(data["v4"])
+
+
+def test_proxy_excludes_the_first_held_out_day_future_votes_and_all_eligible_readers(tmp_path):
+    catalog, history = _fixture()
+    samples = list(study.cases([history], catalog, 5, 1))
+    with gzip.open(tmp_path / "Books.csv.gz", "wt", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["user_id", "parent_asin", "rating", "timestamp"])
+        for i in range(5):
+            writer.writerow([f"early-{i}", "5", 5, 104 * study.DAY_MS])
+            if i != 0:
+                writer.writerow([f"early-{i}", "6", 5, 104 * study.DAY_MS])
+            writer.writerow([f"early-{i}", "7", 1, 105 * study.DAY_MS])
+            writer.writerow([f"early-{i}", "8", 1, 106 * study.DAY_MS])
+        for i in range(study.AMAZON_MIN_REVIEWS):
+            writer.writerow(["eligible", str(i), 1, 103 * study.DAY_MS])
+    proxy = study.catalog_proxy(tmp_path, samples)
+    assert proxy == {("5", 105): (5, 5)}
+    base = study.evaluate(samples, catalog, study.LocalHashingEmbedder(), True, 0)
+    report = study.evaluate(samples, catalog, study.LocalHashingEmbedder(), True, 0, proxy)
+    trial = report.pop("catalog_proxy")
+    assert report == base
+    assert trial["eligible_targets"] == 1
+    assert trial["metrics"]["auc_4plus"]["combined"] == base["metrics"]["auc_4plus"]["combined"]

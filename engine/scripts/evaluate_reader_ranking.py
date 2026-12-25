@@ -26,6 +26,7 @@ ENGINE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ENGINE), str(ENGINE / "scripts")]
 
 from afterword_engine.book_reference import REFERENCE_SHA256, ReaderProjection, load_book_reference
+from afterword_engine.catalog_ratings import parse_catalog_rating
 from afterword_engine.discovery_slate import diversify_discovery_slate
 from afterword_engine.embeddings import LocalHashingEmbedder
 from afterword_engine.identity import (
@@ -44,6 +45,7 @@ from goodbooks_data import books as reference_books, edition_topics, partition, 
 TARGETS = 24
 TOP = 8
 DAY_MS = 86_400_000
+AMAZON_MIN_REVIEWS = 49
 AMAZON_DIGESTS = {
     "Books.csv.gz": "28c5104d0c2f7a7e842da3431606e21a245d8fb317e3434cd20b5c5a7b521615",
     "meta_Books.jsonl.gz": "d41f2348d3e0f3099d2a7ee45b304970282199f92a7ccdfe8ba4b1f753009a10",
@@ -87,7 +89,7 @@ def amazon(directory, phase):
             if amazon_phase(identifier) != phase:
                 continue
             records = sorted((int(t), key, int(float(rating))) for _, key, rating, t in group)
-            if len(records) >= 49:
+            if len(records) >= AMAZON_MIN_REVIEWS:
                 histories[identifier] = records[:240]
     selected = [histories[i] for i in sorted(histories, key=reader_key)]
     wanted = {key for history in selected for _, key, _ in history}
@@ -108,6 +110,43 @@ def amazon(directory, phase):
                     "description": " ".join(str(s) for s in item.get("description") or [])[:600],
                 }
     return selected, catalog
+
+
+def catalog_proxy(directory, samples):
+    """Simulate an aggregate available before a reader's first held-out day.
+
+    The pinned CSV groups each reader contiguously. Only readers ineligible
+    for *all* evaluation groups contribute votes. Never use the all-time
+    average in the metadata file, which includes future and target reviews.
+    """
+    days = defaultdict(set)
+    for _, target in samples:
+        cutoff = min(stamp for stamp, _, _ in target) // DAY_MS
+        for _, key, _ in target:
+            days[key].add(cutoff)
+    votes = defaultdict(list)
+    with gzip.open(directory / "Books.csv.gz", "rt", encoding="utf-8", newline="") as handle:
+        rows = csv.reader(handle)
+        next(rows)
+        for _, group in groupby(rows, key=lambda r: r[0]):
+            records = list(group)
+            if len(records) >= AMAZON_MIN_REVIEWS:
+                continue
+            for _, key, rating, stamp in records:
+                if key in days:
+                    votes[key].append((int(stamp) // DAY_MS, int(float(rating))))
+    aggregates = {}
+    for key, events in votes.items():
+        events.sort()
+        count = total = 0
+        for day in sorted(days[key]):
+            while count < len(events) and events[count][0] < day:
+                total += events[count][1]
+                count += 1
+            pair = parse_catalog_rating(total / max(1, count), count)
+            if pair is not None:
+                aggregates[key, day] = (round(pair[0], 4), pair[1])
+    return aggregates
 
 
 def cases(histories, catalog, size, limit, since=None):
@@ -397,7 +436,7 @@ def similar(samples, catalog, model, use_subjects, bootstrap, seed_count):
     }
 
 
-def evaluate(samples, catalog, model, use_subjects, bootstrap):
+def evaluate(samples, catalog, model, use_subjects, bootstrap, proxy=None):
     if not samples:
         raise ValueError("No eligible readers at this cutoff")
     reference = load_book_reference()
@@ -411,6 +450,7 @@ def evaluate(samples, catalog, model, use_subjects, bootstrap):
     )
     observations = []
     coverage = Counter()
+    proxy_matches = 0
     prior = ReaderProjection.from_history(reference, (), np.empty(0))
     arms = ("v4", "local", "public", "combined")
     for history, target in samples:
@@ -445,15 +485,38 @@ def evaluate(samples, catalog, model, use_subjects, bootstrap):
             results["public"].append({**candidate, "score": round(50 + points, 1)})
         matches = [(c.get("book_reference") or {}).get("match", "none") for c in results["combined"]]
         coverage.update(matches)
+        if proxy is not None:
+            cutoff = min(stamp for stamp, _, _ in target) // DAY_MS
+            simulated = [item.copy() for item in candidates]
+            for i, (_, key, _) in enumerate(target):
+                pair = proxy.get((key, cutoff))
+                if pair is None or matches[i] == "work":
+                    continue
+                proxy_matches += 1
+                # Exercise the 4.4-centered scale, using only earlier Amazon
+                # reviews as the proxy. No Apple data or provider calls here.
+                simulated[i]["catalog_rating"] = {
+                    "provider": "apple_books", "average": pair[0], "count": pair[1],
+                }
+            results["with_proxy"] = rank_candidates_with_profile(
+                profile, simulated, vectors, publication_era=False, book_reference=reference,
+            )
         labels = np.array([rating for _, _, rating in target])
         observations.append({
             name: ordering_metrics(labels, ranked, vectors, unfamiliar, np.array(matches) == "none")
             for name, ranked in results.items()
         })
-    return {
+    group = {
         "readers": len(samples), "matches": dict(coverage),
         "metrics": summarize(observations, bootstrap, arms),
     }
+    if proxy is not None:
+        group["catalog_proxy"] = {
+            "source": "earlier Amazon reviews from ineligible readers",
+            "eligible_targets": proxy_matches,
+            "metrics": summarize(observations, bootstrap, ("combined", "with_proxy")),
+        }
+    return group
 
 
 def main():
@@ -468,6 +531,7 @@ def main():
     tasks = parser.add_mutually_exclusive_group()
     tasks.add_argument("--retrieval", action="store_true", help="Compare full-catalog retrieval on Goodbooks")
     tasks.add_argument("--similar", type=int, metavar="N", help="Test local Find similar from N past favorites")
+    tasks.add_argument("--catalog-proxy", action="store_true", help="Simulate dated aggregates on Amazon")
     parser.add_argument("--bge-cache", type=Path, help="Use a local FastEmbed BGE-small cache, offline")
     parser.add_argument("--since-year", type=int, help="Amazon only, use the last 24 eligible reviews from this year onward")
     args = parser.parse_args()
@@ -475,6 +539,8 @@ def main():
         parser.error("Invalid reader, history or bootstrap count")
     if args.retrieval and (args.dataset != "goodbooks" or args.bge_cache):
         parser.error("--retrieval requires Goodbooks and does not use an embedding model")
+    if args.catalog_proxy and args.dataset != "amazon":
+        parser.error("--catalog-proxy requires Amazon")
     if args.similar is not None and (args.bge_cache or not 1 <= args.similar <= min(args.history)):
         parser.error("--similar requires local word matching and 1 to --history seeds")
     since = None
@@ -499,14 +565,20 @@ def main():
         "book_reference_sha256": REFERENCE_SHA256, "targets_per_reader": TARGETS, "groups": {},
     }
     with threadpool_limits(limits=1):
-        for size in args.history:
-            samples = list(cases(histories, catalog, size, args.readers, since))
+        groups = {
+            size: list(cases(histories, catalog, size, args.readers, since)) for size in args.history
+        }
+        proxy = (
+            catalog_proxy(args.directory, (sample for group in groups.values() for sample in group))
+            if args.catalog_proxy else None
+        )
+        for size, samples in groups.items():
             if args.retrieval:
                 group = retrieve(samples, catalog, not args.no_read_subjects, args.bootstrap)
             elif args.similar:
                 group = similar(samples, catalog, model, not args.no_read_subjects, args.bootstrap, args.similar)
             else:
-                group = evaluate(samples, catalog, model, not args.no_read_subjects, args.bootstrap)
+                group = evaluate(samples, catalog, model, not args.no_read_subjects, args.bootstrap, proxy)
             result["groups"][size] = group
             print(f"Scored {group['readers']} readers at history {size}", file=sys.stderr)
     print(json.dumps(result, allow_nan=False, indent=2))
