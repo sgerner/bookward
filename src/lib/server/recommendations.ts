@@ -52,6 +52,7 @@ export type Recommendation = {
   first_publication_year?: number | null;
   page_count?: number | null;
   genres: string[];
+  genre_groups?: string[];
   series_label?: string | null;
   series_name?: string | null;
   series_volume?: string | null;
@@ -120,6 +121,7 @@ export type PageBook = {
   first_publication_year: number | null;
   page_count: number | null;
   genres: string[];
+  genre_groups?: string[];
   series_label: string | null;
   series_name: string | null;
   series_volume: string | null;
@@ -572,6 +574,7 @@ export function toPageBook(book: Recommendation): PageBook {
     ),
     page_count: normalizePageCount(book.page_count),
     genres,
+    genre_groups: book.genre_groups ?? [],
     series_label,
     series_name,
     series_volume,
