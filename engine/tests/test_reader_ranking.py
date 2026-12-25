@@ -115,13 +115,13 @@ def test_similarity_pool_excludes_known_editions_and_hides_labels():
     rated, hidden = next(study.cases([history], catalog, 5, 1))
     catalog["29"] = {**catalog["0"], "title": "Original Work 0 (Unabridged)"}
     catalog["30"] = {**catalog["8"], "title": "Original Work 8 (Unabridged)"}
-    base = study._similar_pool(rated, hidden, catalog, list(catalog), random.Random(221), extra=2)
+    base = study._mixed_pool(rated, hidden, catalog, list(catalog), random.Random(221), extra=2)
     assert len(base) == 26
     assert set(base) == {str(i) for i in range(5, 29)} | {"31", "32"}
     changed = [(None, key, 6 - rating) for _, key, rating in hidden]
-    assert base == study._similar_pool(rated, changed, catalog, list(catalog), random.Random(221), extra=2)
+    assert base == study._mixed_pool(rated, changed, catalog, list(catalog), random.Random(221), extra=2)
     with pytest.raises(ValueError, match="Too few distinct works"):
-        study._similar_pool(rated, hidden, catalog, list(catalog), random.Random(221))
+        study._mixed_pool(rated, hidden, catalog, list(catalog), random.Random(221))
 
 
 def test_similarity_benchmark_uses_only_favorites_and_no_unobserved_negatives(monkeypatch):
@@ -144,10 +144,15 @@ def test_similarity_benchmark_uses_only_favorites_and_no_unobserved_negatives(mo
         return np.arange(len(candidates), dtype=float)
 
     monkeypatch.setattr(study, "local_similarities", inspect)
-    result = study.similar(samples, catalog, study.LocalHashingEmbedder(), True, 0, 1)
+    result = study.mixed_ranking(samples, catalog, study.LocalHashingEmbedder(), True, 0, 1)
     assert result["readers"] == 8
     assert result["metrics"]["hits_1_2"]["combined"] == 0
     assert result["metrics"]["auc_4plus_rated_only"]["readers"] == 0
+    discovery = study.mixed_ranking(samples, catalog, study.LocalHashingEmbedder(), True, 0)
+    assert discovery["seeds"] is None and discovery["readers"] == 8
+    assert discovery["metrics"]["hits_1_2"]["v4"] == discovery["metrics"]["hits_1_2"]["combined"] == 0
+    assert discovery["metrics"]["list_size"]["combined"] == 8
+    assert discovery["metrics"]["auc_4plus_rated_only"]["readers"] == 0
 
 
 def test_temporal_cutoff_uses_latest_window_and_never_splits_a_day():

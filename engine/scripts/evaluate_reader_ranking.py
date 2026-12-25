@@ -350,7 +350,7 @@ def retrieve(samples, catalog, use_subjects, bootstrap):
     }
 
 
-def _similar_pool(history, target, catalog, population, rng, extra=96):
+def _mixed_pool(history, target, catalog, population, rng, extra=96):
     """Add distinct, unjudged works sampled at their observed frequency."""
     matcher = BookRowIdentityMatcher()
     for _, key, _ in (*history, *target):
@@ -370,14 +370,14 @@ def _similar_pool(history, target, catalog, population, rng, extra=96):
                     return sorted(keys, key=reader_key)
         tried = set(draw)
         remaining = [k for k in remaining if k not in tried]
-    raise ValueError("Too few distinct works for the similarity pool. Increase --readers.")
+    raise ValueError("Too few distinct works for the mixed pool. Increase --readers.")
 
 
-def similar(samples, catalog, model, use_subjects, bootstrap, seed_count):
-    """Compare Find similar for the most recent liked book or a list of favorites."""
+def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=None):
+    """Compare Discover or Find similar in a wider pool of unjudged alternatives."""
     reference = load_book_reference()
     if not samples or reference is None:
-        raise ValueError("Similarity evaluation requires eligible readers and the book reference")
+        raise ValueError("Mixed ranking requires eligible readers and the book reference")
     population = [key for _, target in samples for _, key, _ in target]
     vectors = _vectors(catalog, set(population), query=True, model=model)
     reads = _vectors(
@@ -386,16 +386,19 @@ def similar(samples, catalog, model, use_subjects, bootstrap, seed_count):
     rng = random.Random(2612)
     observations = []
     for history, target in samples:
-        favorites = [event for event in history if event[2] >= 4][-seed_count:]
-        if len(favorites) < seed_count:
-            continue
-        seeds, _ = _rows(favorites, [], catalog, use_subjects)
-        anchor = np.stack([reads[k] for _, k, _ in favorites]).mean(axis=0)
-        if not np.any(anchor):
-            continue
-        keys = _similar_pool(history, target, catalog, population, rng)
+        if seed_count:
+            favorites = [event for event in history if event[2] >= 4][-seed_count:]
+            if len(favorites) < seed_count:
+                continue
+            seeds, _ = _rows(favorites, [], catalog, use_subjects)
+            anchor = np.stack([reads[k] for _, k, _ in favorites]).mean(axis=0)
+            if not np.any(anchor):
+                continue
+        keys = _mixed_pool(history, target, catalog, population, rng)
         rated, candidates = _rows(history, [(None, k, None) for k in keys], catalog, use_subjects)
-        profile = prepare_read_profile(rated, [reads[k] for _, k, _ in history], exact_words=True)
+        profile = prepare_read_profile(
+            rated, [reads[k] for _, k, _ in history], exact_words=isinstance(model, LocalHashingEmbedder),
+        )
         query_vectors = np.stack([vectors[k] for k in keys])
         old = rank_candidates_with_profile(
             replace(profile, words=None), candidates, query_vectors,
@@ -404,14 +407,6 @@ def similar(samples, catalog, model, use_subjects, bootstrap, seed_count):
         current = rank_candidates_with_profile(
             profile, candidates, query_vectors, publication_era=False, book_reference=reference,
         )
-        raw = local_similarities(seeds, candidates, reference)
-        # Use each version's serving score as its secondary sort key. The
-        # old centroid length is constant across the entire query.
-        arms = {
-            "cosine": (query_vectors @ anchor, old),
-            "unadjusted": (raw, current),
-            "combined": (adjust_for_fit(raw, current), current),
-        }
         seen = set().union(*(book_row_author_identity_keys_readonly(catalog[k]) for _, k, _ in history))
         outcomes = {
             book_identity(catalog[k]["title"], catalog[k]["author"]): rating
@@ -420,6 +415,24 @@ def similar(samples, catalog, model, use_subjects, bootstrap, seed_count):
         positions = [keys.index(k) for _, k, _ in target]
         liked = np.array([rating >= 4 for _, _, rating in target])
         result = {}
+        if not seed_count:
+            vector_map = dict(enumerate(query_vectors, 1))
+            for name, ranked in (("v4", old), ("combined", current)):
+                slate, _ = diversify_discovery_slate(sorted(ranked, key=lambda r: -r["score"]), vector_map)
+                result[name] = retrieval_metrics(slate[:TOP], outcomes, seen)
+                result[name]["auc_4plus_rated_only"] = _auc(
+                    liked, np.array([ranked[p]["score"] for p in positions]),
+                )
+            observations.append(result)
+            continue
+        raw = local_similarities(seeds, candidates, reference)
+        # Use each version's serving score as its secondary sort key. The
+        # old centroid length is constant across the entire query.
+        arms = {
+            "cosine": (query_vectors @ anchor, old),
+            "unadjusted": (raw, current),
+            "combined": (adjust_for_fit(raw, current), current),
+        }
         for name, (similarities, scores) in arms.items():
             # Preserve ties on both keys when measuring AUC on rated books.
             order_keys = np.column_stack((similarities, [r["score"] for r in scores]))
@@ -432,7 +445,10 @@ def similar(samples, catalog, model, use_subjects, bootstrap, seed_count):
         raise ValueError("No readers with enough liked works")
     return {
         "readers": len(observations), "seeds": seed_count, "limit": TOP, "pool": TARGETS + 96,
-        "metrics": summarize(observations, bootstrap, ("cosine", "unadjusted", "combined")),
+        "metrics": summarize(
+            observations, bootstrap,
+            ("cosine", "unadjusted", "combined") if seed_count else ("v4", "combined"),
+        ),
     }
 
 
@@ -530,6 +546,7 @@ def main():
     parser.add_argument("--no-read-subjects", action="store_true")
     tasks = parser.add_mutually_exclusive_group()
     tasks.add_argument("--retrieval", action="store_true", help="Compare full-catalog retrieval on Goodbooks")
+    tasks.add_argument("--discovery", action="store_true", help="Mix 24 rated and 96 unjudged books in Discover")
     tasks.add_argument("--similar", type=int, metavar="N", help="Test local Find similar from N past favorites")
     tasks.add_argument("--catalog-proxy", action="store_true", help="Simulate dated aggregates on Amazon")
     parser.add_argument("--bge-cache", type=Path, help="Use a local FastEmbed BGE-small cache, offline")
@@ -560,7 +577,10 @@ def main():
     result = {
         "dataset": args.dataset, "phase": args.phase, "since_year": args.since_year,
         "embedding": None if args.retrieval else "bge-small-en-v1.5" if args.bge_cache else "hashing-768",
-        "task": "retrieval" if args.retrieval else "similar" if args.similar else "ranking",
+        "task": (
+            "retrieval" if args.retrieval else "similar" if args.similar
+            else "discovery" if args.discovery else "ranking"
+        ),
         "history_subjects": not args.no_read_subjects, "bootstrap": args.bootstrap,
         "book_reference_sha256": REFERENCE_SHA256, "targets_per_reader": TARGETS, "groups": {},
     }
@@ -575,8 +595,8 @@ def main():
         for size, samples in groups.items():
             if args.retrieval:
                 group = retrieve(samples, catalog, not args.no_read_subjects, args.bootstrap)
-            elif args.similar:
-                group = similar(samples, catalog, model, not args.no_read_subjects, args.bootstrap, args.similar)
+            elif args.similar or args.discovery:
+                group = mixed_ranking(samples, catalog, model, not args.no_read_subjects, args.bootstrap, args.similar)
             else:
                 group = evaluate(samples, catalog, model, not args.no_read_subjects, args.bootstrap, proxy)
             result["groups"][size] = group
