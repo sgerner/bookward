@@ -31,16 +31,20 @@ def _interest(rating: float) -> int:
     return 1 if rating >= 3.5 else -1 if rating <= 2.5 else 0
 
 
-def _series_key(book: Mapping[str, Any]) -> str:
+def _series(book: Mapping[str, Any]) -> tuple[str, int]:
     series = derive_series_metadata(book.get("title"), book.get("genres"))
-    return canonical_series_key(series.series_name)
+    volume = series.series_volume or ""
+    # Fractional volumes and generic "Book 2" labels cannot establish a
+    # whole-number sequence with a named series.
+    number = int(volume) if volume.isdecimal() and len(volume) <= 3 else 0
+    return canonical_series_key(series.series_name), number
 
 
 @dataclass(frozen=True, slots=True)
 class RatingPreferences:
     """Features aligned with the deduplicated, rated rows of a ReadProfile."""
 
-    series: tuple[str, ...]
+    series: tuple[tuple[str, int], ...]
     subjects: tuple[tuple[str, ...], ...]
     totals: Mapping[str, tuple[int, float, int]]
     titles: tuple[tuple[str, ...], ...]
@@ -55,7 +59,7 @@ class RatingPreferences:
         for i, read in enumerate(reads):
             if in_worker and i and i % 64 == 0:
                 time.sleep(0.0002)
-            series.append(_series_key(read))
+            series.append(_series(read))
             subjects.append(tuple(preference_subjects(read.get("catalog_subjects") or read.get("genres"))))
             titles.append(title_terms(read.get("title")) if exact_words else ())
         return cls._build(tuple(series), tuple(subjects), tuple(titles), ratings)
@@ -63,7 +67,7 @@ class RatingPreferences:
     @classmethod
     def _build(
         cls,
-        series: tuple[str, ...],
+        series: tuple[tuple[str, int], ...],
         subjects: tuple[tuple[str, ...], ...],
         titles: tuple[tuple[str, ...], ...],
         ratings: np.ndarray,
@@ -99,7 +103,7 @@ class RatingPreferences:
     ) -> tuple[float, str]:
         """Pool signed deviations, removing the target from every sufficient statistic."""
         size = len(ratings) - len(excluded)
-        if not size or (size < 2 and not local_interest):
+        if not size or (size < 2 and not local_interest and not author_indices):
             return 0.0, ""
         # A history can be all likes or all dislikes. Use the direction of
         # those ratings where semantics and co-reading evidence are missing.
@@ -115,11 +119,22 @@ class RatingPreferences:
             elif signs == {-1}:
                 author_points -= 4
         series_points = 0.0
-        if author_indices and (series := _series_key(candidate)):
-            same_series = [i for i in author_indices if self.series[i] == series]
+        continuation = False
+        if author_indices:
+            name, volume = _series(candidate)
+            same_series = [i for i in author_indices if name and self.series[i][0] == name]
             series_points = _SERIES_POINTS * sum(
                 float(ratings[i]) - mean for i in same_series
             ) / (len(same_series) + _AUTHOR_PRIOR)
+            # Give an adjacent sequel some priority over a later installment.
+            # Missing history does not establish that a reader skipped a book.
+            if volume > 1 and same_series:
+                continuation = (
+                    max(self.series[i][1] for i in same_series) == volume - 1
+                    and all(ratings[i] >= 3.5 for i in same_series if self.series[i][1] == volume - 1)
+                )
+                if continuation:
+                    series_points += 4
 
         topics: list[tuple[float, str]] = []
         interests: list[tuple[int, str]] = []
@@ -169,7 +184,9 @@ class RatingPreferences:
 
         # Use only the strongest agreeing reason. Author evidence also has
         # its own existing explanation in the neighborhood ranker.
-        if abs(subject_points) > max(abs(series_points), abs(author_points)) and subject_points * points > 0:
+        if continuation and points > 0 and series_points > 0:
+            reason = "You liked the previous numbered volume in this series"
+        elif abs(subject_points) > max(abs(series_points), abs(author_points)) and subject_points * points > 0:
             if abs(interest_points) > abs(relative_points):
                 _, label = max(
                     (item for item in interests if item[0] * points > 0),

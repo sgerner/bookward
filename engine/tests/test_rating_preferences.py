@@ -54,7 +54,7 @@ def test_mixed_author_ratings_are_separated_by_series_and_contributor():
     first = _query(title="Brick (Old Road, #2)", author="Jill North")
     second = _query(title="Queen (Dark Night, #2)", author="Jill North")
     unrelated = _query(title=first["title"], author="Pat Green")
-    assert _score(history, first)["score"] == 54
+    assert _score(history, first)["score"] == 58
     assert _score(history, second)["score"] == 30
     assert _score(history, unrelated)["score"] == 42
     assert any("this series" in reason for reason in _score(history, first)["explanation"])
@@ -62,6 +62,26 @@ def test_mixed_author_ratings_are_separated_by_series_and_contributor():
     history[0]["additional_authors"] = "Maya West"
     joint = {**first, "additional_authors": "Maya West"}
     assert _score(history, joint)["score"] == _score(history, first)["score"]
+
+
+def test_only_an_explicit_adjacent_sequel_to_a_liked_numbered_work_gets_priority():
+    author = "Kerry Stone"
+    first = _read(1, 4.5, title="Trail (The March, #1)", author=author)
+    second = _query(title="Foothills (The March, #2)", author=author)
+    later = _query(title="Upper Pass (The March, #4)", author=author)
+    interlude = _query(title="Brook (The March, #1.5)", author=author)
+    assert _score([first], second)["score"] == _score([first], later)["score"] + 4
+    assert _score([first], interlude)["score"] == _score([first], later)["score"]
+    for history in (
+        [{**first, "rating": 3}],
+        [{**first, "author": "A Different Author"}],
+        [{**first, "title": "Trail (Another Saga, #1)"}],
+        [{**first, "title": "Trail (The March, #1.5)"}],
+        [first, {**later, "rating": 5}],
+    ):
+        assert not any("previous numbered" in r for r in _score(history, second)["explanation"])
+    target = {**second, "rating": 1}
+    assert _score([first, target], second, exclude_candidate_identity=True) == _score([first], second)
 
 
 def test_no_new_topic_signal_from_singletons_formats_invalid_or_repeated_editions():
