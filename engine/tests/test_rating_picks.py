@@ -1,0 +1,168 @@
+"""Local discovery is explicit, profile-scoped and subject to the usual catalog gates."""
+
+import json
+
+from fastapi.testclient import TestClient
+import pytest
+
+from afterword_engine import main
+from afterword_engine.book_reference import load_book_reference
+from afterword_engine.config import settings
+from afterword_engine.database import (
+    add_content_warning_term, initialize, mute_author, mute_genre, mute_series,
+    row, rows, set_content_warning_mode, transaction,
+)
+from afterword_engine.identity import book_identity, derive_series_metadata, is_series_starter_volume
+from afterword_engine.rating_picks import PICK_LIMIT, suggest_books
+from afterword_engine.read_profile import prepare_read_profile
+from auth_helpers import authenticated_headers
+
+PREVIEW = "/api/sources/ratings/preview"
+IMPORT = "/api/sources/ratings"
+
+
+@pytest.fixture()
+def client():
+    initialize(seed_demo=False)
+    with transaction() as con:
+        con.executemany(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,?,'test')",
+            [
+                ("The Hobbit", "J.R.R. Tolkien", 5), ("Dune", "Frank Herbert", 5),
+                ("The Hunger Games", "Suzanne Collins", 4.5), ("Emma", "Jane Austen", 1),
+            ],
+        )
+    with TestClient(main.app, headers=authenticated_headers()) as instance:
+        yield instance
+
+
+def preview(client):
+    response = client.post(PREVIEW)
+    assert response.status_code == 200, response.text
+    return response.json()["items"]
+
+
+def _counts():
+    return {
+        table: row(f"SELECT COUNT(*) AS n FROM {table}")["n"]
+        for table in ("sources", "candidates", "jobs", "embeddings", "feedback")
+    }
+
+
+def test_preview_is_read_only_diverse_and_does_not_use_disliked_authors(client):
+    before = _counts()
+    items = preview(client)
+    assert len(items) == PICK_LIMIT
+    assert len({book["author"] for book in items}) == PICK_LIMIT
+    assert len({book["key"] for book in items}) == PICK_LIMIT
+    assert all(book["author"] != "Jane Austen" for book in items)
+    assert not {book["title"] for book in items} & {"The Hobbit", "Dune", "The Hunger Games", "Emma"}
+    for book in items:
+        volume = derive_series_metadata(book["title"]).series_volume
+        assert volume is None or is_series_starter_volume(volume)
+        assert set(book) == {"key", "title", "author", "genres", "matched_content_warnings"}
+    assert preview(client) == items
+    assert _counts() == before
+
+
+def test_shelves_excluded_and_unrated_reads_existing_candidates_and_mutes_all_apply(client):
+    items = preview(client)
+    with transaction() as con:
+        for book, rating, excluded in [(items[0], 5, 1), (items[1], None, 0)]:
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source,exclude_from_recommendations) VALUES(?,?,?,'test',?)",
+                (book["title"] + " (Unabridged)", book["author"], rating, excluded),
+            )
+        for shelf, item in zip(("to-read", "currently-reading", "did-not-finish"), items[2:5], strict=True):
+            con.execute(
+                "INSERT INTO goodreads_shelf_items(shelf,source,title,author) VALUES(?,'goodreads_csv',?,?)",
+                (shelf, item["title"], item["author"]),
+            )
+    imported = client.post("/api/sources/paste", json={"text": f"{items[5]['title']} by {items[5]['author']}"})
+    assert imported.status_code == 200
+    mute_author(items[6]["author"])
+    series_book = next(b for b in items[7:] if derive_series_metadata(b["title"]).series_name)
+    mute_series(derive_series_metadata(series_book["title"]).series_name, author=series_book["author"])
+    fresh = preview(client)
+    assert not {b["key"] for b in [*items[:7], series_book]} & {b["key"] for b in fresh}
+    assert items[6]["author"] not in {b["author"] for b in fresh}
+    genre = fresh[0]["genres"][0]
+    mute_genre(genre)
+    assert all(genre not in item["genres"] for item in preview(client))
+
+
+def test_flags_and_hide_mode_apply_to_book_topics(client):
+    book = preview(client)[0]
+    term = book["genres"][0]
+    add_content_warning_term(term)
+    assert term.casefold() in [w.casefold() for w in preview(client)[0]["matched_content_warnings"]]
+    set_content_warning_mode("hide")
+    assert book["key"] not in {item["key"] for item in preview(client)}
+
+
+def test_selected_books_only_are_imported_once_and_still_require_quality_review(client):
+    picks = preview(client)[:3]
+    payload = {"keys": [p["key"] for p in picks], "name": "  From   my ratings  "}
+    response = client.post(IMPORT, json=payload)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["imported"] == 3
+    assert data["source"]["name"] == "From my ratings"
+    assert data["source"]["lifecycle"] == "one_time"
+    assert data["source"]["last_status"] == "ok:3"
+    assert row("SELECT kind FROM jobs WHERE id=?", (data["job_id"],))["kind"] == "candidate_quality"
+    added = rows(
+        "SELECT c.title,c.author,c.status,c.genres,q.quality_status FROM candidates c "
+        "JOIN candidate_quality q ON q.candidate_id=c.id WHERE c.source_id=? ORDER BY c.id", (data["id"],)
+    )
+    assert [r["title"] for r in added] == [b["title"] for b in picks]
+    assert all(r["status"] == "new" and r["quality_status"] != "accepted" for r in added)
+    assert all(json.loads(r["genres"]) for r in added)
+    assert not set(payload["keys"]) & {p["key"] for p in preview(client)}
+    before = _counts()
+    assert client.post(IMPORT, json=payload).status_code == 409
+    assert _counts() == before
+
+
+def test_stale_or_forged_selections_are_rejected_as_a_unit(client, monkeypatch):
+    picks = preview(client)
+    keys = [p["key"] for p in picks[:2]]
+    mute_author(picks[1]["author"])
+    before = _counts()
+    for invalid, status in [
+        (keys, 409), ([keys[0], "f" * 20], 409), ([keys[0]] * 2, 409),
+        ([], 422), (["bad"], 422), ([keys[0]] * (PICK_LIMIT + 1), 422),
+    ]:
+        assert client.post(IMPORT, json={"keys": invalid}).status_code == status
+    monkeypatch.setattr(settings, "community_ratings_enabled", False)
+    assert client.post(PREVIEW).status_code == 409
+    assert client.post(IMPORT, json={"keys": [keys[0]]}).status_code == 409
+    assert _counts() == before
+
+
+def test_a_failed_queue_rolls_back_the_source_and_candidates(client, monkeypatch):
+    item = preview(client)[0]
+    before = _counts()
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("queue unavailable")
+
+    monkeypatch.setattr(main, "enqueue_followup_job", fail)
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        main.import_rating_list(main.RatingListIn(keys=[item["key"]]))
+    assert _counts() == before
+
+
+def test_no_unsupported_or_excluded_favorites_and_verified_subject_fallback(client):
+    with transaction() as con:
+        con.execute("UPDATE reads SET exclude_from_recommendations=1 WHERE rating>=4")
+    assert preview(client) == []
+    reference = load_book_reference()
+    read = {"title": "A New Title", "author": "An Unseen Author", "rating": 4.5}
+    profile = prepare_read_profile([read], [(0.0,)])
+    assert suggest_books(profile, reference, eligible=lambda _: True) == []
+    profile = prepare_read_profile([{**read, "catalog_subjects": ["mythology"]}], [(0.0,)])
+    picks = suggest_books(profile, reference, eligible=lambda _: True)
+    assert picks
+    assert all("mythology" in item["genres"] for item in picks)
+    assert len({book_identity(item["title"], item["author"]) for item in picks}) == len(picks)

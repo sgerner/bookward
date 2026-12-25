@@ -14411,6 +14411,8 @@ def _finalize_scanned_source_items(
     remaining_items: list[dict],
     raw_count: int,
     resolved_url: str | None = None,
+    *,
+    connection=None,
 ) -> None:
     candidate_url = (
         _can_promote_scanned_source_url(source, resolved_url)
@@ -14418,7 +14420,7 @@ def _finalize_scanned_source_items(
         else None
     )
     promoted_url: str | None = None
-    with transaction() as con:
+    with nullcontext(connection) if connection is not None else transaction() as con:
         _persist_scanned_candidate_items(con, source, remaining_items)
         seen = [
             normalize_key(item["title"], item.get("author", "Unknown author"))
@@ -15574,10 +15576,10 @@ def parse_pasted_book_list(raw_text: str, source_url: str = "") -> list[dict]:
     return parse_pasted_book_list_detailed(raw_text, source_url=source_url)["items"]
 
 
-def ingest_pasted_source(source: dict, items: list[dict]) -> int:
+def ingest_pasted_source(source: dict, items: list[dict], *, connection=None) -> int:
     """Persist parsed pasted-list items into candidates and update source status."""
     cleaned = _clean_parsed_subjects(items)
-    _finalize_scanned_source_items(source, cleaned, cleaned, len(cleaned))
+    _finalize_scanned_source_items(source, cleaned, cleaned, len(cleaned), connection=connection)
     return len(cleaned)
 
 

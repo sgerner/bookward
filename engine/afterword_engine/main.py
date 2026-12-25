@@ -36,6 +36,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from . import google_books_access, source_fetch_state
 from .book_reference import configured_book_reference
+from .rating_picks import PICK_LIMIT, rating_picks
 from .config import settings
 from .atom_feed import (
     ATOM_MEDIA_TYPE,
@@ -22861,10 +22862,27 @@ def preview_pasted_source(payload: PastedSourcePreviewIn):
     }
 
 
+def _import_book_list(con: sqlite3.Connection, name: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Create the list, its candidates and the quality job in one transaction."""
+    cursor = con.execute(
+        "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle,filters) VALUES(?,?,?,?,?,?,?)",
+        (name, f"pasted://{uuid.uuid4().hex}", "pasted", 1, 1.0, "one_time",
+         json.dumps(SourceFilters().model_dump())),
+    )
+    source_id = cursor.lastrowid
+    created = con.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
+    imported = ingest_pasted_source(dict(created), items, connection=con)
+    job_id = enqueue_followup_job("candidate_quality", connection=con)
+    updated = con.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
+    return {
+        "id": source_id, "imported": imported, "job_id": job_id,
+        "source": _serialize_source(updated),
+    }
+
+
 @app.post("/api/sources/paste")
 def add_pasted_source(payload: PastedSourceIn):
     label = " ".join(payload.name.split()).strip() or "Pasted list"
-    source_url = f"pasted://{uuid.uuid4().hex}"
     parsed = parse_pasted_book_list_detailed(payload.text, source_url="", max_skip_reasons=20)
     items = parsed["items"]
     if not items:
@@ -22873,27 +22891,53 @@ def add_pasted_source(payload: PastedSourceIn):
             "No books found in the pasted text. Try one book per line (for example: Title by Author).",
         )
     with transaction() as con:
-        cursor = con.execute(
-            "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle,filters) VALUES(?,?,?,?,?,?,?)",
-            (label, source_url, "pasted", 1, 1.0, "one_time", json.dumps(SourceFilters().model_dump())),
-        )
-        source_id = cursor.lastrowid
-        created = con.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
-    if created is None:
-        raise HTTPException(500, "Could not create pasted list source.")
-    source_dict = dict(created)
-    imported = ingest_pasted_source(source_dict, items)
-    job_id = enqueue_followup_job("candidate_quality")
-    updated = row("SELECT * FROM sources WHERE id=?", (source_id,))
+        result = _import_book_list(con, label, items)
     return {
-        "id": source_id,
-        "imported": imported,
+        **result,
         "skipped": parsed["skipped"],
         "skip_reasons": parsed["skip_reasons"],
         "total_lines": parsed["total_lines"],
-        "job_id": job_id,
-        "source": _serialize_source(updated) if updated else _serialize_source(created),
     }
+
+
+class RatingListIn(BaseModel):
+    name: str = Field(default="", max_length=100)
+    keys: list[Annotated[str, Field(pattern=r"^[a-f0-9]{20}$")]] = Field(
+        min_length=1, max_length=PICK_LIMIT
+    )
+
+
+def _preview_rating_picks(con: sqlite3.Connection) -> list[dict[str, Any]]:
+    if not settings.community_ratings_enabled:
+        raise HTTPException(409, "Community ratings are disabled for this installation.")
+    reference = configured_book_reference()
+    if reference is None:
+        raise HTTPException(503, "The local book reference is unavailable.")
+    _, reads = _load_recommendation_read_context(con)
+    return rating_picks(con, reference, reads, limit=min(PICK_LIMIT, settings.source_max_items))
+
+
+@app.post("/api/sources/ratings/preview")
+def preview_rating_list():
+    with connect() as con:
+        return {"items": _preview_rating_picks(con)}
+
+
+@app.post("/api/sources/ratings")
+def import_rating_list(payload: RatingListIn):
+    label = " ".join(payload.name.split()).strip() or "From my ratings"
+    with transaction() as con:
+        # Never import browser-supplied metadata or a stale suggestion. The
+        # selected titles must still be eligible for the active profile.
+        selected = set(payload.keys)
+        items = [
+            {"title": r["title"], "author": r["author"], "genres": r["genres"],
+             "description": "", "source_url": ""}
+            for r in _preview_rating_picks(con) if r["key"] in selected
+        ]
+        if len(items) != len(payload.keys):
+            raise HTTPException(409, "Your suggestions changed. Refresh the list and select books again.")
+        return _import_book_list(con, label, items)
 
 
 @app.post("/api/sources/{source_id}/append")

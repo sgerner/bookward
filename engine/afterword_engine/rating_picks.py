@@ -1,0 +1,164 @@
+"""Retrieve unseen books locally, before requesting any catalog enrichment."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from functools import lru_cache
+import hashlib
+from typing import Any
+
+import numpy as np
+
+from .book_reference import BookReference, ReaderProjection, REFERENCE_SHA256
+from .database import (
+    content_warning_mode, content_warning_terms_list, is_book_author_muted, is_book_genre_muted,
+    is_book_series_muted, matched_content_warnings, muted_author_keys, muted_genre_keys,
+    muted_series_list, private_settings,
+)
+from .identity import ReadIdentityIndex, is_series_starter_volume
+from .ranking import _single_thread_blas
+from .read_profile import ReadProfile, prepare_read_profile
+from .subjects import preference_subjects
+
+PICK_LIMIT = 20
+
+
+@lru_cache(maxsize=1)
+def _indexes(reference: BookReference) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    authors: dict[str, list[int]] = defaultdict(list)
+    topics: dict[str, list[int]] = defaultdict(list)
+    for i, book in enumerate(reference.books):
+        authors[book.identity.rpartition("\x1f")[2]].append(i)
+        for key in preference_subjects(book.subjects):
+            topics[key].append(i)
+    return (
+        {key: np.array(rows) for key, rows in authors.items()},
+        {key: np.array(rows) for key, rows in topics.items()},
+    )
+
+
+def _retrieval_scores(profile: ReadProfile, reference: BookReference) -> np.ndarray | None:
+    """Combine affinity for prior choices with predicted enjoyment and support."""
+    ratings = profile.rating_values
+    if not np.any(ratings >= 3.5):
+        return None
+    authors, topics = _indexes(reference)
+    mean = float(ratings.mean())
+    reader = ReaderProjection.from_history(reference, profile.history_identities, ratings)
+    # Co-reading is evidence of exposure, not approval. Treat a low rating
+    # as a counterexample, even when the reader usually gives low ratings.
+    observed = reader.ratings
+    weights = np.where(
+        observed >= 3.5, 1 + 0.35 * (observed - mean), np.where(observed <= 2.5, -0.3, 0)
+    )
+    size = len(reference.books)
+    if np.any(weights > 0):
+        x = reference.choice[reader.indices]
+        direction = np.linalg.solve(x.T @ x + 3 * np.eye(x.shape[1]), x.T @ weights)
+        affinity = reference.choice[:size] @ direction
+        affinity *= np.sqrt((len(observed) + 15) / (len(observed) + 5))
+    else:
+        # A newer or less widely read author may be entirely absent. In
+        # that case require a shared, verified interest before suggesting a work.
+        affinity = np.zeros(size)
+        if profile.preferences is not None:
+            for i, keys in enumerate(profile.preferences.subjects):
+                for key in keys:
+                    matches = topics.get(key)
+                    if matches is not None:
+                        if ratings[i] >= 3.5:
+                            affinity[matches] += 1 / np.sqrt(len(keys))
+                        elif ratings[i] <= 2.5:
+                            affinity[matches] -= 1 / np.sqrt(len(keys))
+        if not np.any(affinity > 0):
+            return None
+        affinity = np.where(affinity > 0, 0.4 * np.log1p(np.maximum(0, affinity)), -np.inf)
+    # Popularity is a retrieval prior only. It never enters the Discover score.
+    scores = affinity + 0.13 * np.log(reference.counts) + 0.2 * reader.estimate(slice(size))
+    for author, indices in profile.author_history_indices.items():
+        positions = authors.get(author)
+        if positions is None:
+            continue
+        values = ratings[list(indices)]
+        if np.all(values <= 2.5):
+            scores[positions] = -np.inf
+            continue
+        if np.any(values >= 3.5):
+            scores[positions] += 0.15
+        scores[positions] += 0.2 * (values - mean).sum() / (len(values) + 2)
+    return scores
+
+
+def suggest_books(
+    profile: ReadProfile, reference: BookReference, *,
+    eligible: Callable[[dict[str, Any]], bool], limit: int = PICK_LIMIT,
+) -> list[dict[str, Any]]:
+    """Return a reproducible, distinct-author shortlist with no known later volumes."""
+    if limit <= 0:
+        return []
+    with _single_thread_blas():
+        scores = _retrieval_scores(profile, reference)
+    if scores is None:
+        return []
+    picks: list[dict[str, Any]] = []
+    seen_authors: set[str] = set()
+    for index in np.argsort(-scores, kind="stable"):
+        if not np.isfinite(scores[index]):
+            break
+        book = reference.books[index]
+        if book.volume is not None and not is_series_starter_volume(book.volume):
+            continue
+        author = book.identity.rpartition("\x1f")[2]
+        if author in seen_authors:
+            continue
+        item = {"title": book.title, "author": book.author, "genres": list(book.subjects)}
+        if not eligible(item):
+            continue
+        item["key"] = hashlib.sha256(f"{REFERENCE_SHA256}:{book.identity}".encode()).hexdigest()[:20]
+        seen_authors.add(author)
+        picks.append(item)
+        if len(picks) == limit:
+            break
+    return picks
+
+
+def rating_picks(
+    connection: Any, reference: BookReference, reads: Sequence[Mapping[str, Any]], *,
+    limit: int = PICK_LIMIT,
+) -> list[dict[str, Any]]:
+    """Respect the active profile's entire library, catalog, shelves and Discover mutes."""
+    from .ingestion import attach_verified_read_subjects
+
+    rated = [dict(r) for r in reads if not r.get("exclude_from_recommendations") and r.get("rating")]
+    attach_verified_read_subjects(connection, rated)
+    # Only the deduplicated ratings and identities are needed. An inert
+    # column lets us reuse the same profile builder without an embedding call.
+    profile = prepare_read_profile(rated, [(0.0,)] * len(rated), retain_full_rows=False)
+    existing = ReadIdentityIndex.from_reads([
+        *reads,
+        *connection.execute("SELECT title, author FROM candidates"),
+        *connection.execute("SELECT title, author, additional_authors FROM goodreads_shelf_items"),
+    ])
+    private = private_settings(connection)
+    authors = muted_author_keys(connection=connection, private=private)
+    series = muted_series_list(connection=connection, private=private)
+    genres = muted_genre_keys(connection=connection, private=private)
+    terms = content_warning_terms_list(connection=connection, private=private)
+    hide_warnings = content_warning_mode(connection=connection, private=private) == "hide"
+
+    def eligible(item: dict[str, Any]) -> bool:
+        if (
+            existing.matches(item)
+            or is_book_author_muted(item, authors)
+            or is_book_series_muted(item, series)
+            or is_book_genre_muted(item, genres)
+        ):
+            return False
+        warnings = matched_content_warnings(item, terms)
+        if warnings and hide_warnings:
+            return False
+        item["matched_content_warnings"] = warnings
+        return True
+
+    return suggest_books(profile, reference, eligible=eligible, limit=limit)
