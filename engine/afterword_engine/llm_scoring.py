@@ -17,11 +17,17 @@ import re
 from typing import Any
 
 import anthropic
+import httpx2
 
 from .config import settings
 from .database import rows
 from .event_reversals import feedback_active_sql
-from .jobs import enqueue_job, fenced_write_transaction, run_fenced_write_stage
+from .jobs import (
+    current_job_stop_requested,
+    enqueue_job,
+    fenced_write_transaction,
+    run_fenced_write_stage,
+)
 from .profiles import auth_connect
 
 LOGGER = logging.getLogger(__name__)
@@ -356,6 +362,19 @@ def _load_work(
     return history, decisions, _pending_books(_history_size(history, decisions), model)
 
 
+PRE_TRANSMISSION_ERRORS = (
+    httpx2.ConnectError,
+    httpx2.ConnectTimeout,
+    httpx2.PoolTimeout,
+    httpx2.ProxyError,
+)
+
+
+def _is_pre_transmission_error(error: anthropic.APIConnectionError) -> bool:
+    """Return True when the transport failed before any request reached Anthropic."""
+    return isinstance(error.__cause__, PRE_TRANSMISSION_ERRORS)
+
+
 async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
     """Score pending books, save them, and queue one re-rank when any were saved."""
     if not scoring_enabled():
@@ -373,6 +392,9 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
         max_retries=0,
     ) as api:
         for start in range(0, len(pending), BATCH_SIZE):
+            if current_job_stop_requested():
+                result["stopped"] = True
+                break
             books = pending[start : start + BATCH_SIZE]
             request = build_request(model, history, decisions, books)
             month, reserved = _month(), _maximum_cost(request)
@@ -389,9 +411,30 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
                 raise RuntimeError(
                     f"LLM scoring request failed: HTTP {error.status_code}"
                 ) from None
-            except anthropic.APIConnectionError:
-                # A timed-out request may still be billed, so keep the reservation.
-                LOGGER.warning("LLM scoring request failed: connection error")
+            except anthropic.APIConnectionError as error:
+                cause = error.__cause__
+                cause_name = type(cause).__name__ if cause is not None else type(error).__name__
+                if _is_pre_transmission_error(error):
+                    # No request reached Anthropic, so refund the reservation.
+                    await asyncio.to_thread(adjust_spend, month, -reserved)
+                    LOGGER.warning(
+                        "LLM scoring request failed before reaching API (%s); reservation refunded",
+                        cause_name,
+                    )
+                    raise RuntimeError(
+                        "LLM scoring request failed: connection error before request was sent"
+                    ) from None
+                # A timed-out or dropped request may still be billed, so keep the reservation.
+                if isinstance(error, anthropic.APITimeoutError):
+                    LOGGER.warning(
+                        "LLM scoring request timed out (%s); budget reservation kept",
+                        cause_name,
+                    )
+                    raise RuntimeError("LLM scoring request failed: timeout") from None
+                LOGGER.warning(
+                    "LLM scoring request failed (%s); budget reservation kept",
+                    cause_name,
+                )
                 raise RuntimeError("LLM scoring request failed: connection error") from None
             cost = usage_cost(model, response.usage)
             await asyncio.to_thread(adjust_spend, month, cost - reserved)
