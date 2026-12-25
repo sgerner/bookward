@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 import hashlib
+import re
 from typing import Any
 
 import numpy as np
@@ -17,11 +18,15 @@ from .database import (
     muted_series_list, private_settings,
 )
 from .identity import ReadIdentityIndex, is_series_starter_volume
+from .quality import intrinsic_local_rejection_flags
 from .ranking import _single_thread_blas
 from .read_profile import ReadProfile, prepare_read_profile
 from .subjects import preference_subjects
 
 PICK_LIMIT = 20
+# A single title can name both a subseries starter and a later volume
+# in the parent series. The catalog badge only needs one of those numbers.
+_VOLUME_MARKERS = re.compile(r"(?:#\s*|\b(?:book|volume|vol\.?|part)\s+)(\d+(?:\.\d+)?)", re.I)
 
 
 @lru_cache(maxsize=1)
@@ -120,8 +125,10 @@ def select_books(
         author = book.identity.rpartition("\x1f")[2]
         if author in seen_authors:
             continue
+        if any(not is_series_starter_volume(n) for n in _VOLUME_MARKERS.findall(book.title)):
+            continue
         item = {"title": book.title, "author": book.author, "genres": list(book.subjects)}
-        if not eligible(item):
+        if intrinsic_local_rejection_flags(item) or not eligible(item):
             continue
         item["key"] = hashlib.sha256(f"{REFERENCE_SHA256}:{book.identity}".encode()).hexdigest()[:20]
         seen_authors.add(author)

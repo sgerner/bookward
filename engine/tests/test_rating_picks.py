@@ -3,6 +3,7 @@
 import json
 
 from fastapi.testclient import TestClient
+import numpy as np
 import pytest
 
 from afterword_engine import main
@@ -13,7 +14,7 @@ from afterword_engine.database import (
     row, rows, set_content_warning_mode, transaction,
 )
 from afterword_engine.identity import book_identity, derive_series_metadata, is_series_starter_volume
-from afterword_engine.rating_picks import PICK_LIMIT, suggest_books
+from afterword_engine.rating_picks import PICK_LIMIT, select_books, suggest_books
 from afterword_engine.read_profile import prepare_read_profile
 from auth_helpers import authenticated_headers
 
@@ -63,6 +64,20 @@ def test_preview_is_read_only_diverse_and_does_not_use_disliked_authors(client):
         assert set(book) == {"key", "title", "author", "genres", "matched_content_warnings"}
     assert preview(client) == items
     assert _counts() == before
+
+
+def test_ineligible_titles_and_later_volumes_do_not_consume_an_author_slot():
+    reference = load_book_reference()
+    choices = np.full(len(reference.books), -np.inf)
+    titles = (
+        "The Hunger Games Trilogy Boxset", "A Storm of Swords: Blood and Gold",
+        "Equal Rites (Discworld, #3", "The Hunger Games (The Hunger Games, #1)",
+    )
+    for pos, title in enumerate(titles):
+        idx = next(i for i, book in enumerate(reference.books) if book.title.startswith(title))
+        choices[idx] = 10 - pos
+    picks = select_books(reference, choices, eligible=lambda _: True, limit=4)
+    assert [book["title"] for book in picks] == [titles[-1]]
 
 
 def test_shelves_excluded_and_unrated_reads_existing_candidates_and_mutes_all_apply(client):
