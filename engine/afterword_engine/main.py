@@ -40,6 +40,7 @@ from .atom_feed import (
     ATOM_MEDIA_TYPE,
     compute_feed_etag,
     etag_matches,
+    is_feed_supported_saved_view,
     resolve_feed_saved_view,
     saved_view_query_kwargs,
     serialize_atom_feed,
@@ -58,7 +59,7 @@ from .opds_feed import (
     serialize_opensearch_description,
 )
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
-from .contrast import rank_contrast_recommendations
+from .contrast import load_contrast_read_rows, rank_contrast_recommendations
 from .dnf_reasons import (
     default_dnf_affects_taste,
     normalize_dnf_reason,
@@ -281,6 +282,10 @@ from .database import (
     unmute_author,
     unmute_genre,
     unmute_series,
+    GOODREADS_RSS_SETTINGS_GENERATION_KEY,
+    bump_goodreads_rss_settings_generation,
+    parse_goodreads_rss_settings_generation,
+    read_goodreads_rss_settings_generation,
     upsert_entity_note,
     upsert_read_completion,
     upsert_setting,
@@ -395,7 +400,6 @@ from .ingestion import (
     genres_match_source_filters,
     has_candidate_sources_table,
     import_csv,
-    import_goodreads_rss,
     preview_csv,
     validate_goodreads_rss_url,
     append_pasted_source,
@@ -501,7 +505,6 @@ from .digest import (
     digest_is_due,
     digest_preview,
     has_digest_channel_credentials,
-    is_digest_unsupported_semantic_preset,
     retry_delivery,
     safe_digest_settings,
     send_digest,
@@ -2182,7 +2185,15 @@ async def handle_job(kind: str):
         url = config.get("goodreads_rss_url", "").strip()
         if not url:
             return {"skipped": "not_configured"}
-        result = await _sync_goodreads_rss(url)
+        expected_generation = parse_goodreads_rss_settings_generation(
+            config.get(GOODREADS_RSS_SETTINGS_GENERATION_KEY)
+        )
+        result = await _sync_goodreads_rss(
+            url,
+            expected_generation=expected_generation,
+        )
+        if result.get("skipped"):
+            return result
         result["job_id"] = await asyncio.to_thread(
             enqueue_followup_job, "score"
         )
@@ -6928,44 +6939,7 @@ def _validate_contrast_sort_compatibility(
 
 def _load_contrast_read_rows(connection=None) -> list[dict[str, Any]]:
     """Load read history enriched with genres, publication years, moods, pace, and origin."""
-    fetch = (
-        (
-            lambda sql, values=(): [
-                dict(item) for item in connection.execute(sql, values).fetchall()
-            ]
-        )
-        if connection is not None
-        else rows
-    )
-    try:
-        read_items = fetch(
-            "SELECT r.id,r.title,r.author,r.additional_authors,r.rating,r.read_at,"
-            "r.isbn,r.openlibrary_work_id,r.exclude_from_recommendations,"
-            "r.moods,r.pace,r.original_language,r.country,"
-            "m.genres AS rm_genres,m.release_date AS rm_release_date "
-            "FROM reads r "
-            "LEFT JOIN read_metadata m ON m.read_id=r.id "
-            "ORDER BY COALESCE(r.read_at, r.created_at) DESC, r.id DESC"
-        )
-    except sqlite3.OperationalError as exc:
-        if "no such table: read_metadata" not in str(exc).casefold():
-            raise
-        read_items = fetch(
-            "SELECT id,title,author,additional_authors,rating,read_at,"
-            "isbn,openlibrary_work_id,exclude_from_recommendations,"
-            "moods,pace,original_language,country "
-            "FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC"
-        )
-    if read_items:
-        try:
-            if connection is not None:
-                attach_publication_years(connection, read_items, [])
-            else:
-                with connect() as pub_con:
-                    attach_publication_years(pub_con, read_items, [])
-        except Exception:
-            pass
-    return read_items
+    return load_contrast_read_rows(connection)
 
 
 def _format_recommendation_item(
@@ -11969,6 +11943,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         except sqlite3.OperationalError:
             fallback_read_cover_url = None
         completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
+        copies = list_book_copies(con, read_id=read_id)
         new_earliest_read_at = resolve_earliest_read_at(
             updated, earliest_completion_read_at_map(completions)
         )
@@ -12007,6 +11982,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             completions,
             fallback_cover_url_value=fallback_read_cover_url,
         ),
+        "copies": copies,
+        "copy_count": len(copies),
         "job_id": job_id,
     }
 
@@ -19198,6 +19175,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
             or last_verified_at_updated
         ):
             sync_primary_copy_from_parent(con, candidate_id=candidate_id)
+        copies = list_book_copies(con, candidate_id=candidate_id)
         status = str(existing["status"] or "")
         is_user_cover_now = (
             payload.cover_url is not None
@@ -19240,6 +19218,8 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         "inventory_status": next_inventory_status,
         "last_verified_at": next_last_verified_at,
         "cover_url": response_cover_url,
+        "copies": copies,
+        "copy_count": len(copies),
         "status": status,
         "job_id": None,
     }
@@ -22401,24 +22381,54 @@ async def goodreads_csv(
     )
 
 
+def _superseded_goodreads_rss_result() -> dict[str, Any]:
+    return {
+        "imported": 0,
+        "shelves": {},
+        "synced_at": "",
+        "skipped": "settings_changed",
+    }
+
+
 @fenced_async
-async def _sync_goodreads_rss(url: str):
+async def _sync_goodreads_rss(
+    url: str,
+    *,
+    expected_generation: int | None = None,
+):
+    if expected_generation is None:
+        expected_generation = await asyncio.to_thread(
+            read_goodreads_rss_settings_generation
+        )
     # Syncs run one at a time per profile so an older fetch cannot commit over a
     # newer one. This is a separate key from the import lock, which stays free
     # while Goodreads is being fetched.
     async with ingestion.serialize_profile_import(f"{profile_database_path()}#rss"):
-        return await _fetch_and_apply_goodreads_rss(url)
+        return await _fetch_and_apply_goodreads_rss(
+            url,
+            expected_generation=expected_generation,
+        )
 
 
-async def _fetch_and_apply_goodreads_rss(url: str):
+async def _fetch_and_apply_goodreads_rss(
+    url: str,
+    *,
+    expected_generation: int | None = None,
+):
+    if expected_generation is not None:
+        current_generation = await asyncio.to_thread(
+            read_goodreads_rss_settings_generation
+        )
+        if current_generation != expected_generation:
+            return _superseded_goodreads_rss_result()
     try:
         async with ingestion._source_client() as client:
-            read_result, shelf_results = await ingestion.gather_draining_on_cancel(
-                import_goodreads_rss(url, client=client),
+            read_payload, shelf_results = await ingestion.gather_draining_on_cancel(
+                ingestion._fetch_goodreads_reads(url, client=client),
                 ingestion._fetch_goodreads_shelves(url, client=client),
                 return_exceptions=True,
             )
-        for outcome in (read_result, shelf_results):
+        for outcome in (read_payload, shelf_results):
             if isinstance(
                 outcome,
                 (
@@ -22426,18 +22436,23 @@ async def _fetch_and_apply_goodreads_rss(url: str):
                     ProfileDeletedError,
                     ingestion.ImportQueueFullError,
                     asyncio.CancelledError,
+                    ingestion.GoodreadsRSSSyncSupersededError,
                 ),
             ):
                 raise outcome
-        if isinstance(read_result, BaseException):
-            raise read_result
+        if isinstance(read_payload, BaseException):
+            raise read_payload
         if isinstance(shelf_results, BaseException):
             raise shelf_results
-        count = read_result
         async with ingestion.serialize_profile_import():
-            shelves, synced_at = await ingestion.run_in_import_worker(
-                _complete_goodreads_rss_sync, shelf_results
+            count, shelves, synced_at = await ingestion.run_in_import_worker(
+                _complete_goodreads_rss_sync,
+                read_payload,
+                shelf_results,
+                expected_generation=expected_generation,
             )
+    except ingestion.GoodreadsRSSSyncSupersededError:
+        return _superseded_goodreads_rss_result()
     except (
         RestoreEpochError,
         ProfileDeletedError,
@@ -22449,50 +22464,82 @@ async def _fetch_and_apply_goodreads_rss(url: str):
         attempted_at = datetime.now(UTC).isoformat(timespec="seconds")
         message = safe_error_message(exc, limit=300)
         async with ingestion.serialize_profile_import():
-            await ingestion.run_in_import_worker(
-                _record_goodreads_rss_sync_failure, attempted_at, message
+            recorded = await ingestion.run_in_import_worker(
+                _record_goodreads_rss_sync_failure,
+                attempted_at,
+                message,
+                expected_generation=expected_generation,
             )
+        if recorded is False:
+            return _superseded_goodreads_rss_result()
         raise
     return {"imported": count, "shelves": shelves, "synced_at": synced_at}
 
 
-def _record_goodreads_rss_sync_failure(attempted_at: str, message: str) -> None:
-    upsert_settings(
-        {
-            "goodreads_rss_last_status": "failed",
-            "goodreads_rss_last_attempt_at": attempted_at,
-            "goodreads_rss_last_error": message,
-        }
-    )
+def _record_goodreads_rss_sync_failure(
+    attempted_at: str,
+    message: str,
+    *,
+    expected_generation: int | None = None,
+) -> bool:
+    with transaction() as con:
+        if (
+            expected_generation is not None
+            and read_goodreads_rss_settings_generation(con) != expected_generation
+        ):
+            return False
+        upsert_settings(
+            {
+                "goodreads_rss_last_status": "failed",
+                "goodreads_rss_last_attempt_at": attempted_at,
+                "goodreads_rss_last_error": message,
+            },
+            connection=con,
+        )
+    return True
 
 
 def _complete_goodreads_rss_sync(
+    read_payload: tuple[Callable[..., int], bytes],
     shelf_results: dict[str, ingestion.GoodreadsShelfFetchResult],
-) -> tuple[dict[str, int], str]:
-    shelves = ingestion._apply_goodreads_shelves(shelf_results)
-    synced_at = datetime.now(UTC).isoformat(timespec="seconds")
-    unavailable_shelves = [
-        shelf
-        for shelf, result in shelf_results.items()
-        if result == ingestion._UNAVAILABLE_GOODREADS_SHELF
-    ]
-    warning = ""
-    if unavailable_shelves:
-        shelf_list = " and ".join(unavailable_shelves)
-        warning = (
-            f"Goodreads retired shelf RSS feeds; kept your existing {shelf_list} "
-            "shelf items, and a CSV import will not remove them. To clear them, "
-            "choose Remove saved feed, then import a Goodreads CSV export."
+    *,
+    expected_generation: int | None = None,
+) -> tuple[int, dict[str, int], str]:
+    apply_reads, read_content = read_payload
+    with transaction() as con:
+        if (
+            expected_generation is not None
+            and read_goodreads_rss_settings_generation(con) != expected_generation
+        ):
+            raise ingestion.GoodreadsRSSSyncSupersededError(
+                "Goodreads RSS settings changed during sync"
+            )
+        count = apply_reads(read_content, connection=con)
+        shelves = ingestion._apply_goodreads_shelves(shelf_results, connection=con)
+        synced_at = datetime.now(UTC).isoformat(timespec="seconds")
+        unavailable_shelves = [
+            shelf
+            for shelf, result in shelf_results.items()
+            if result == ingestion._UNAVAILABLE_GOODREADS_SHELF
+        ]
+        warning = ""
+        if unavailable_shelves:
+            shelf_list = " and ".join(unavailable_shelves)
+            warning = (
+                f"Goodreads retired shelf RSS feeds; kept your existing {shelf_list} "
+                "shelf items, and a CSV import will not remove them. To clear them, "
+                "choose Remove saved feed, then import a Goodreads CSV export."
+            )
+        upsert_settings(
+            {
+                "goodreads_rss_last_sync_at": synced_at,
+                "goodreads_rss_last_status": "succeeded",
+                "goodreads_rss_last_attempt_at": synced_at,
+                "goodreads_rss_last_error": warning,
+            },
+            connection=con,
         )
-    upsert_settings(
-        {
-            "goodreads_rss_last_sync_at": synced_at,
-            "goodreads_rss_last_status": "succeeded",
-            "goodreads_rss_last_attempt_at": synced_at,
-            "goodreads_rss_last_error": warning,
-        }
-    )
-    return shelves, synced_at
+    return count, shelves, synced_at
 
 
 @app.put("/api/settings/goodreads-rss")
@@ -22518,6 +22565,8 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
             )
             previous_url = decoded_previous.strip()
         upsert_setting("goodreads_rss_url", url, connection=con)
+        if not url or had_unreadable_previous or previous_url != url:
+            bump_goodreads_rss_settings_generation(con)
         if not url or had_unreadable_previous or (previous_url and previous_url != url):
             previous_rss_shelves = ingestion.clear_goodreads_shelf_items(
                 con,
@@ -22545,8 +22594,12 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
 
 @app.post("/api/import/goodreads/rss")
 async def goodreads_rss(payload: UrlIn):
-    try: result = await _sync_goodreads_rss(str(payload.url))
-    except (ValueError,httpx.HTTPError) as exc: raise HTTPException(400,safe_error_message(exc))
+    try:
+        result = await _sync_goodreads_rss(str(payload.url))
+    except (ValueError, httpx.HTTPError) as exc:
+        raise HTTPException(400, safe_error_message(exc))
+    if result.get("skipped"):
+        return {**result, "job_id": None}
     job_id = await ingestion.run_in_import_worker(
         enqueue_followup_job, "score"
     )
@@ -26063,13 +26116,14 @@ def opds_saved_views_index(token: str, request: Request):
     presets = saved_filter_presets_list()
     entries: list[OpdsNavigationEntry] = []
     for preset in presets:
-        if is_digest_unsupported_semantic_preset(preset):
+        if not is_feed_supported_saved_view(preset):
             continue
         preset_id = str(preset.get("id") or "").strip()
         if not preset_id:
             continue
         preset_name = str(preset.get("name") or preset_id).strip() or preset_id
-        view_label = "Shortlist" if str(preset.get("view") or "") == "saved" else "Discover"
+        preset_view = str(preset.get("view") or "").strip().lower()
+        view_label = "Shortlist" if preset_view == "saved" else "Discover"
         entries.append(
             OpdsNavigationEntry(
                 entry_id=f"urn:bookward:opds:{profile_id}:nav:view:{preset_id}",
@@ -26659,14 +26713,34 @@ class SavedFilterPresetFiltersIn(BaseModel):
     tag: str = Field(default="", max_length=40)
     owned_only: bool = False
     book_format: str = Field(default="", max_length=32)
+    award: str = Field(default="", max_length=200)
+    honor_level: str = Field(default="", max_length=32)
     search_mode: str = Field(default="literal", max_length=32)
+    rating: str | None = Field(default=None, max_length=32)
+    year: str | int | None = None
+    author: str | None = Field(default=None, max_length=200)
+    series_key: str | None = Field(default=None, max_length=200)
+    source: str | None = Field(default=None, max_length=64)
+    exclusion: str | None = Field(default=None, max_length=32)
+    shelf_location: str | None = Field(default=None, max_length=120)
+    inventory_status: str | None = Field(default=None, max_length=32)
+    copy_condition: str | None = Field(default=None, max_length=32)
+    acquisition_source: str | None = Field(default=None, max_length=120)
+    recommended_by: str | None = Field(default=None, max_length=120)
+    on_loan_only: bool | None = None
+    on_hold_only: bool | None = None
+    pace: str | None = Field(default=None, max_length=32)
+    moods: list[str] | None = None
+    missing_metadata: str | None = Field(default=None, max_length=32)
+    setting_place: str | None = Field(default=None, max_length=120)
+    setting_period: str | None = Field(default=None, max_length=120)
 
 
 class SavedFilterPresetMutationIn(BaseModel):
-    operation: Literal["add", "delete"]
+    operation: Literal["add", "update", "delete"]
     id: str | None = None
     name: str | None = None
-    view: Literal["discover", "saved"] | None = None
+    view: Literal["discover", "saved", "history"] | None = None
     filters: SavedFilterPresetFiltersIn | None = None
 
 
@@ -26678,7 +26752,11 @@ def mutate_filter_presets(payload: SavedFilterPresetMutationIn):
             preset_id=payload.id,
             name=payload.name,
             view=payload.view,
-            filters=payload.filters.model_dump() if payload.filters is not None else None,
+            filters=(
+                payload.filters.model_dump(exclude_unset=True)
+                if payload.filters is not None
+                else None
+            ),
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
