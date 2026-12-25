@@ -620,6 +620,7 @@ from .llm_reranker import (
 
 rerank_with_llm_sync = _default_rerank_with_llm_sync
 from dataclasses import replace as dataclass_replace
+from .genres import genre_groups
 from .identity import (
     AsymmetricIdentityLookup,
     ReadIdentityIndex,
@@ -6686,13 +6687,12 @@ def feed_token_list():
 
 
 def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
-    seen: dict[str, str] = {}
+    """Curated genre filter values with at least one book among ``items``."""
+
+    groups: set[str] = set()
     for item in items:
-        for genre in normalize_subjects(_parse_json_list(item.get("genres")), limit=8):
-            cleaned = str(genre).strip()
-            if cleaned:
-                seen.setdefault(cleaned.casefold(), cleaned)
-    return sorted(seen.values(), key=lambda value: (value.casefold(), value))
+        groups.update(genre_groups(_parse_json_list(item.get("genres"))))
+    return sorted(groups)
 
 
 def _overview_recommendation_genres(
@@ -6978,6 +6978,7 @@ def _format_recommendation_item(
     else:
         formatted["known_author"] = bool(formatted.get("known_author", False))
     formatted["genres"] = normalize_subjects(raw_genres, limit=8)
+    formatted["genre_groups"] = list(genre_groups(raw_genres))
     formatted["setting_places"] = normalize_setting_facets(
         formatted.get("setting_places"), limit=METADATA_SETTING_PLACE_LIMIT
     )
@@ -9907,7 +9908,7 @@ def _overview_decision_archive_in_snapshot(
 
     page_ids: list[int] = []
     visible_count = 0
-    genre_names: dict[str, str] = {}
+    decision_genres: set[str] = set()
     cursor = connection.execute(query, params)
     while batch := cursor.fetchmany(256):
         for item in batch:
@@ -9926,10 +9927,7 @@ def _overview_decision_archive_in_snapshot(
             visible_count += 1
             if visible_count <= limit:
                 page_ids.append(int(item["id"]))
-            for genre in normalize_subjects(_parse_json_list(item["genres"]), limit=8):
-                cleaned = str(genre).strip()
-                if cleaned:
-                    genre_names.setdefault(cleaned.casefold(), cleaned)
+            decision_genres.update(genre_groups(_parse_json_list(item["genres"])))
 
     decisions: list[dict[str, Any]] = []
     if page_ids:
@@ -9963,10 +9961,7 @@ def _overview_decision_archive_in_snapshot(
         ):
             decisions.append(_format_recommendation_item(item))
 
-    decision_genres = sorted(
-        genre_names.values(), key=lambda value: (value.casefold(), value)
-    )
-    return decisions, visible_count > limit, decision_genres
+    return decisions, visible_count > limit, sorted(decision_genres)
 
 def _overview_job_state(connection) -> tuple[dict[str, bool], dict[str, object]]:
     rows = connection.execute(
@@ -17580,6 +17575,7 @@ def recommendation_list(
         raw_genres = _parse_json_list(item.get("genres"))
         item["_raw_genres"] = raw_genres
         item["genres"] = normalize_subjects(raw_genres, limit=8)
+        item["genre_groups"] = list(genre_groups(raw_genres))
         item["setting_places"] = normalize_setting_facets(
             item.get("setting_places"), limit=METADATA_SETTING_PLACE_LIMIT
         )

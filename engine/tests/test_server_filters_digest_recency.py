@@ -83,7 +83,7 @@ def test_overview_exposes_full_pool_genres_and_server_filters_beyond_page_one(da
                 author=f"Author {idx:02d}",
                 score=float(100 - idx),
                 genres=(
-                    ["Xenolinguistics", "Archive Science"]
+                    ["Xenolinguistics", "Horror"]
                     if is_deep_target
                     else ["Space Opera" if idx % 2 == 0 else "Epic Fantasy"]
                 ),
@@ -102,8 +102,7 @@ def test_overview_exposes_full_pool_genres_and_server_filters_beyond_page_one(da
         payload = overview.json()
         assert len(payload["recommendations"]) == 24
         assert payload["recommendations_has_more"] is True
-        assert "Xenolinguistics" in payload["recommendation_genres"]
-        assert "Archive Science" in payload["recommendation_genres"]
+        assert "group:Horror" in payload["recommendation_genres"]
         assert all(item["id"] != deep_target_id for item in payload["recommendations"])
 
         by_search = client.get(
@@ -120,6 +119,13 @@ def test_overview_exposes_full_pool_genres_and_server_filters_beyond_page_one(da
         assert [item["title"] for item in search_items] == [
             "Catalog Entry 35 Quasar Cipher"
         ]
+
+        by_group = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 8, "genre": "group:Horror"},
+        )
+        assert by_group.status_code == 200
+        assert [item["id"] for item in by_group.json()] == [deep_target_id]
 
         by_genre = client.get(
             "/api/recommendations",
@@ -403,14 +409,14 @@ def test_decision_archive_orders_newest_active_decision_first_and_filters_by_sta
             title="Low Score Latest Pass",
             author="Gamma Writer",
             score=41.0,
-            genres=["Solarpunk"],
+            genres=["Solarpunk", "Mystery"],
         )
         undone_id = _seed_candidate(
             con,
             title="Temporary Pass Undone",
             author="Delta Writer",
             score=88.0,
-            genres=["Noir"],
+            genres=["Horror"],
         )
 
     with TestClient(app, headers=authenticated_headers()) as client:
@@ -453,9 +459,9 @@ def test_decision_archive_orders_newest_active_decision_first_and_filters_by_sta
             high_score_id,
         ]
         assert overview["decision_genres"] == [
-            "Cyberpunk",
-            "Epic Fantasy",
-            "Solarpunk",
+            "group:Fantasy",
+            "group:Mystery & thriller",
+            "group:Science fiction",
         ]
 
         all_decisions = client.get(
@@ -510,21 +516,21 @@ def test_filtered_recommendations_diversify_after_filtering_preserve_pagination_
             title="Noir Repeat One",
             author="Noir Crowder",
             score=99.0,
-            genres=["Cyber Noir"],
+            genres=["Cyber Noir", "Mystery"],
         )
         c2 = _seed_candidate(
             con,
             title="Noir Repeat Two",
             author="Noir Crowder",
             score=98.5,
-            genres=["Cyber Noir"],
+            genres=["Cyber Noir", "Mystery"],
         )
         c3 = _seed_candidate(
             con,
             title="Noir Repeat Three",
             author="Noir Crowder",
             score=98.0,
-            genres=["Cyber Noir"],
+            genres=["Cyber Noir", "Mystery"],
         )
         # Seed Space Opera books: 3 books sharing contributor "A. B. Spacer" across initials,
         # role notes, and co-authors, followed by distinct Space Opera authors so post-filter
@@ -629,7 +635,10 @@ def test_filtered_recommendations_diversify_after_filtering_preserve_pagination_
         pool_summary=pool_summary,
     )
     assert pool_summary["recommended_total"] == len(all_ids)
-    assert pool_summary["recommendation_genres"] == ["Cyber Noir", "Space Opera"]
+    assert pool_summary["recommendation_genres"] == [
+        "group:Mystery & thriller",
+        "group:Science fiction",
+    ]
 
     # s1 is #1 in Space Opera, so it was NOT moved up in Space Opera and carries ZERO excluded-genre variety notes!
     assert filtered_full[0]["id"] == s1
@@ -1156,7 +1165,9 @@ def test_overview_decision_archive_summarizes_visible_rows_beyond_the_page(datab
                 title=f"Archive Entry {idx:02d}",
                 author=f"Archive Author {idx:02d}",
                 score=float(100 - idx),
-                genres=[f"Archive Genre {idx:02d}"],
+                # Only the last row, far beyond the page, is true crime; rows
+                # hidden from the archive carry genres that must not appear.
+                genres=[{1: "Horror", 2: "Humor", 3: "Romance", 28: "True crime"}.get(idx, "Fantasy")],
             )
             for idx in range(1, 29)
         ]
@@ -1207,9 +1218,7 @@ def test_overview_decision_archive_summarizes_visible_rows_beyond_the_page(datab
         payload = overview.json()
         assert [item["id"] for item in payload["decisions"]] == visible_ids[:2]
         assert payload["decisions_has_more"] is True
-        assert payload["decision_genres"] == [
-            f"Archive Genre {idx:02d}" for idx in range(4, 29)
-        ]
+        assert payload["decision_genres"] == ["group:Fantasy", "group:True crime"]
 
 
 def test_overview_decision_archive_preloads_enabled_cover_urls_without_per_row_connections(

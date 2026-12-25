@@ -38,6 +38,7 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
               published_on: '2025-02-01',
               published_kind: 'published',
               genres: ['Sci-Fi'],
+              genre_groups: ['group:Sci-Fi'],
               series_label: null,
               score: 96,
               metadata_confidence: 0.95,
@@ -61,6 +62,7 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
               published_on: '1969-03-01',
               published_kind: 'published',
               genres: ['Sci-Fi'],
+              genre_groups: ['group:Sci-Fi'],
               series_label: null,
               score: 94,
               metadata_confidence: 0.95,
@@ -84,6 +86,7 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
               published_on: '2019-03-26',
               published_kind: 'published',
               genres: ['Sci-Fi'],
+              genre_groups: ['group:Sci-Fi'],
               series_label: null,
               score: 92,
               metadata_confidence: 0.95,
@@ -107,6 +110,7 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
               published_on: '2020-09-15',
               published_kind: 'published',
               genres: ['Fantasy'],
+              genre_groups: ['group:Fantasy'],
               series_label: null,
               score: 91,
               metadata_confidence: 0.95,
@@ -130,6 +134,7 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
               published_on: '2014-09-09',
               published_kind: 'published',
               genres: ['Sci-Fi'],
+              genre_groups: ['group:Sci-Fi'],
               series_label: null,
               score: 95,
               metadata_confidence: 0.95,
@@ -173,7 +178,7 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
             recommendation_run_id: 'run-1',
             books,
             recommendations_has_more: false,
-            recommendation_genres: ['Fantasy', 'Sci-Fi'],
+            recommendation_genres: ['group:Fantasy', 'group:Sci-Fi'],
             decisions: [],
             decisions_has_more: false,
             decision_genres: [],
@@ -295,7 +300,7 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
         // 3. Filter to Sci-Fi and click Pick one for me
         sortSelect.value = 'oldest_saved';
         sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
-        genreSelect.value = 'Sci-Fi';
+        genreSelect.value = 'group:Sci-Fi';
         genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
         window.__flush();
 
@@ -328,7 +333,7 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
         // 6. Pick again, then switch genre filter to Fantasy -> picked Sci-Fi book leaves shortlistBooks -> spotlight clears automatically
         pickBtn.click();
         window.__flush();
-        genreSelect.value = 'Fantasy';
+        genreSelect.value = 'group:Fantasy';
         genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
         window.__flush();
         const spotlightAfterFilterOut = Boolean(document.querySelector('[data-shortlist-spotlight]'));
@@ -502,7 +507,7 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
 
           // 4. Apply genre filter hiding part of the shortlist:
           // global #N stays visible, Move up/down disabled, Move to top still enabled on non-#1
-          genreSelect.value = 'Sci-Fi';
+          genreSelect.value = 'group:Sci-Fi';
           genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
           window.__flush();
           const filteredGlobalValues = readInputs();
