@@ -40,6 +40,7 @@ from .atom_feed import (
     ATOM_MEDIA_TYPE,
     compute_feed_etag,
     etag_matches,
+    is_feed_supported_saved_view,
     resolve_feed_saved_view,
     saved_view_query_kwargs,
     serialize_atom_feed,
@@ -58,7 +59,7 @@ from .opds_feed import (
     serialize_opensearch_description,
 )
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
-from .contrast import rank_contrast_recommendations
+from .contrast import load_contrast_read_rows, rank_contrast_recommendations
 from .dnf_reasons import (
     default_dnf_affects_taste,
     normalize_dnf_reason,
@@ -498,7 +499,6 @@ from .digest import (
     digest_is_due,
     digest_preview,
     has_digest_channel_credentials,
-    is_digest_unsupported_semantic_preset,
     retry_delivery,
     safe_digest_settings,
     send_digest,
@@ -6904,44 +6904,7 @@ def _validate_contrast_sort_compatibility(
 
 def _load_contrast_read_rows(connection=None) -> list[dict[str, Any]]:
     """Load read history enriched with genres, publication years, moods, pace, and origin."""
-    fetch = (
-        (
-            lambda sql, values=(): [
-                dict(item) for item in connection.execute(sql, values).fetchall()
-            ]
-        )
-        if connection is not None
-        else rows
-    )
-    try:
-        read_items = fetch(
-            "SELECT r.id,r.title,r.author,r.additional_authors,r.rating,r.read_at,"
-            "r.isbn,r.openlibrary_work_id,r.exclude_from_recommendations,"
-            "r.moods,r.pace,r.original_language,r.country,"
-            "m.genres AS rm_genres,m.release_date AS rm_release_date "
-            "FROM reads r "
-            "LEFT JOIN read_metadata m ON m.read_id=r.id "
-            "ORDER BY COALESCE(r.read_at, r.created_at) DESC, r.id DESC"
-        )
-    except sqlite3.OperationalError as exc:
-        if "no such table: read_metadata" not in str(exc).casefold():
-            raise
-        read_items = fetch(
-            "SELECT id,title,author,additional_authors,rating,read_at,"
-            "isbn,openlibrary_work_id,exclude_from_recommendations,"
-            "moods,pace,original_language,country "
-            "FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC"
-        )
-    if read_items:
-        try:
-            if connection is not None:
-                attach_publication_years(connection, read_items, [])
-            else:
-                with connect() as pub_con:
-                    attach_publication_years(pub_con, read_items, [])
-        except Exception:
-            pass
-    return read_items
+    return load_contrast_read_rows(connection)
 
 
 def _format_recommendation_item(
@@ -11904,6 +11867,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             ).fetchone()
         )
         completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
+        copies = list_book_copies(con, read_id=read_id)
         new_earliest_read_at = resolve_earliest_read_at(
             updated, earliest_completion_read_at_map(completions)
         )
@@ -11938,6 +11902,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         job_id = None
     return {
         **_serialize_reading_history_read_row(updated, completions),
+        "copies": copies,
+        "copy_count": len(copies),
         "job_id": job_id,
     }
 
@@ -19050,6 +19016,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
             or last_verified_at_updated
         ):
             sync_primary_copy_from_parent(con, candidate_id=candidate_id)
+        copies = list_book_copies(con, candidate_id=candidate_id)
         status = str(existing["status"] or "")
     return {
         "id": candidate_id,
@@ -19070,6 +19037,8 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         "copy_condition": next_copy_condition,
         "inventory_status": next_inventory_status,
         "last_verified_at": next_last_verified_at,
+        "copies": copies,
+        "copy_count": len(copies),
         "status": status,
         "job_id": None,
     }
@@ -25845,13 +25814,14 @@ def opds_saved_views_index(token: str, request: Request):
     presets = saved_filter_presets_list()
     entries: list[OpdsNavigationEntry] = []
     for preset in presets:
-        if is_digest_unsupported_semantic_preset(preset):
+        if not is_feed_supported_saved_view(preset):
             continue
         preset_id = str(preset.get("id") or "").strip()
         if not preset_id:
             continue
         preset_name = str(preset.get("name") or preset_id).strip() or preset_id
-        view_label = "Shortlist" if str(preset.get("view") or "") == "saved" else "Discover"
+        preset_view = str(preset.get("view") or "").strip().lower()
+        view_label = "Shortlist" if preset_view == "saved" else "Discover"
         entries.append(
             OpdsNavigationEntry(
                 entry_id=f"urn:bookward:opds:{profile_id}:nav:view:{preset_id}",
@@ -26441,14 +26411,34 @@ class SavedFilterPresetFiltersIn(BaseModel):
     tag: str = Field(default="", max_length=40)
     owned_only: bool = False
     book_format: str = Field(default="", max_length=32)
+    award: str = Field(default="", max_length=200)
+    honor_level: str = Field(default="", max_length=32)
     search_mode: str = Field(default="literal", max_length=32)
+    rating: str | None = Field(default=None, max_length=32)
+    year: str | int | None = None
+    author: str | None = Field(default=None, max_length=200)
+    series_key: str | None = Field(default=None, max_length=200)
+    source: str | None = Field(default=None, max_length=64)
+    exclusion: str | None = Field(default=None, max_length=32)
+    shelf_location: str | None = Field(default=None, max_length=120)
+    inventory_status: str | None = Field(default=None, max_length=32)
+    copy_condition: str | None = Field(default=None, max_length=32)
+    acquisition_source: str | None = Field(default=None, max_length=120)
+    recommended_by: str | None = Field(default=None, max_length=120)
+    on_loan_only: bool | None = None
+    on_hold_only: bool | None = None
+    pace: str | None = Field(default=None, max_length=32)
+    moods: list[str] | None = None
+    missing_metadata: str | None = Field(default=None, max_length=32)
+    setting_place: str | None = Field(default=None, max_length=120)
+    setting_period: str | None = Field(default=None, max_length=120)
 
 
 class SavedFilterPresetMutationIn(BaseModel):
-    operation: Literal["add", "delete"]
+    operation: Literal["add", "update", "delete"]
     id: str | None = None
     name: str | None = None
-    view: Literal["discover", "saved"] | None = None
+    view: Literal["discover", "saved", "history"] | None = None
     filters: SavedFilterPresetFiltersIn | None = None
 
 
@@ -26460,7 +26450,11 @@ def mutate_filter_presets(payload: SavedFilterPresetMutationIn):
             preset_id=payload.id,
             name=payload.name,
             view=payload.view,
-            filters=payload.filters.model_dump() if payload.filters is not None else None,
+            filters=(
+                payload.filters.model_dump(exclude_unset=True)
+                if payload.filters is not None
+                else None
+            ),
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
