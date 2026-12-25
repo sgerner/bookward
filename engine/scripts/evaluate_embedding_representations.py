@@ -549,7 +549,7 @@ async def ollama_vectors(texts: list[str], *, model: str, expected_digest: str) 
     started = time.perf_counter()
     result: list[list[float]] = []
     memory_before: dict[str, int] = {}
-    async with httpx.AsyncClient(timeout=240) as client:
+    async with httpx.AsyncClient(timeout=240, trust_env=False) as client:
         tags = (await client.get("http://127.0.0.1:11434/api/tags")).raise_for_status()
         matches = [row for row in tags.json().get("models", []) if row.get("name") == model]
         if len(matches) != 1 or not str(matches[0].get("digest", "")).startswith(expected_digest[:12]):

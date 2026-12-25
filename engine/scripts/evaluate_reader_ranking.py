@@ -7,6 +7,7 @@ treated as a bad rating. See docs/reader-ranking.md for the study limitations.
 from __future__ import annotations
 
 import argparse
+import asyncio
 from bisect import bisect_left
 from collections import Counter, defaultdict
 import csv
@@ -247,7 +248,7 @@ def audit_cases(histories, catalog, limit, since, previous_limit):
 
 def _vectors(catalog, keys, *, query, model):
     """Embed only the text a serving call would receive. History subjects stay separate."""
-    unique = sorted(keys)
+    unique = sorted(set(keys))
     output = {}
     for start in range(0, len(unique), 512):
         batch = unique[start:start + 512]
@@ -258,6 +259,12 @@ def _vectors(catalog, keys, *, query, model):
         ]
         if isinstance(model, LocalHashingEmbedder):
             vectors = model._embed_numpy_sync(texts)
+        elif model == "qwen":
+            from evaluate_embedding_representations import QWEN_DIGEST, QWEN_MODEL, ollama_vectors
+
+            vectors, runtime = asyncio.run(ollama_vectors(texts, model=QWEN_MODEL, expected_digest=QWEN_DIGEST))
+            if runtime["digest"] != QWEN_DIGEST:
+                raise ValueError("Qwen model changed during evaluation")
         else:
             vectors = model.embed(texts, batch_size=64)
         output.update(zip(batch, vectors, strict=True))
@@ -702,12 +709,14 @@ def main():
     tasks.add_argument("--similar", type=int, metavar="N", help="Test local Find similar from N past favorites")
     tasks.add_argument("--reader-audit", action="store_true", help="Audit shuffled ratings on separate test readers")
     parser.add_argument("--catalog-proxy", action="store_true", help="Simulate dated aggregates on Amazon")
-    parser.add_argument("--bge-cache", type=Path, help="Use a local FastEmbed BGE-small cache, offline")
+    providers = parser.add_mutually_exclusive_group()
+    providers.add_argument("--bge-cache", type=Path, help="Use a local FastEmbed BGE-small cache, offline")
+    providers.add_argument("--qwen", action="store_true", help="Use the pinned Qwen 4B model on local Ollama")
     parser.add_argument("--since-year", type=int, help="Amazon only, use the last 24 eligible reviews from this year onward")
     args = parser.parse_args()
     if args.readers < 1 or args.bootstrap < 0 or min(args.history) < 1:
         parser.error("Invalid reader, history or bootstrap count")
-    if args.retrieval and args.bge_cache:
+    if args.retrieval and (args.bge_cache or args.qwen):
         parser.error("--retrieval does not use an embedding model")
     if args.compare_ease and (args.dataset != "goodbooks" or not args.retrieval):
         parser.error("--compare-ease requires goodbooks and --retrieval")
@@ -718,17 +727,24 @@ def main():
         parser.error("--reader-audit requires --phase test --history 25, no proxy and --since-year 2018 on Amazon")
     if args.catalog_proxy and (args.dataset != "amazon" or args.similar is not None):
         parser.error("--catalog-proxy requires Amazon ranking or discovery")
-    if args.similar is not None and (args.bge_cache or not 1 <= args.similar <= min(args.history)):
+    if args.similar is not None and (args.bge_cache or args.qwen or not 1 <= args.similar <= min(args.history)):
         parser.error("--similar requires local word matching and 1 to --history seeds")
     since = None
     if args.since_year is not None:
         if args.dataset != "amazon" or not 1970 <= args.since_year <= 2023:
             parser.error("--since-year requires Amazon and a year in 1970 through 2023")
         since = int(datetime(args.since_year, 1, 1, tzinfo=UTC).timestamp() * 1000)
-    if args.bge_cache is None:
+    if args.qwen:
+        from evaluate_embedding_representations import QWEN_DIGEST, QWEN_MODEL
+
+        model = "qwen"
+        embedding = QWEN_MODEL
+    elif args.bge_cache is None:
         model = LocalHashingEmbedder()
+        embedding = model.model
     else:
         from fastembed import TextEmbedding
+        embedding = "bge-small-en-v1.5"
         model = TextEmbedding(
             model_name="BAAI/bge-small-en-v1.5", cache_dir=str(args.bge_cache),
             local_files_only=True, threads=2,
@@ -736,7 +752,7 @@ def main():
     histories, catalog = (goodbooks if args.dataset == "goodbooks" else amazon)(args.directory, args.phase)
     result = {
         "dataset": args.dataset, "phase": args.phase, "since_year": args.since_year,
-        "embedding": None if args.retrieval else "bge-small-en-v1.5" if args.bge_cache else "hashing-768",
+        "embedding": None if args.retrieval else embedding,
         "task": (
             "retrieval" if args.retrieval else "similar" if args.similar
             else "discovery" if args.discovery else "reader_audit" if args.reader_audit else "ranking"
@@ -744,6 +760,8 @@ def main():
         "history_subjects": not args.no_read_subjects, "bootstrap": args.bootstrap,
         "book_reference_sha256": REFERENCE_SHA256, "targets_per_reader": TARGETS, "groups": {},
     }
+    if args.qwen:
+        result["embedding_digest"] = QWEN_DIGEST
     with threadpool_limits(limits=1):
         ease = full_ease(args.directory) if args.compare_ease else None
         if args.reader_audit:

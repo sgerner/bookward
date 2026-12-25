@@ -276,6 +276,31 @@ def test_audit_preserves_books_and_labels_and_measures_history_groups_separately
     assert report["metrics"]["auc_4plus_rated_only"]["readers"] == 0
 
 
+def test_qwen_uses_pinned_local_model_and_only_the_serving_text(monkeypatch):
+    import evaluate_embedding_representations as embeddings
+
+    catalog, _ = _fixture()
+    calls = []
+    digest = embeddings.QWEN_DIGEST
+
+    async def embed(texts, model, expected_digest):
+        assert (model, expected_digest) == (embeddings.QWEN_MODEL, embeddings.QWEN_DIGEST)
+        calls.append(texts)
+        return np.ones((len(texts), 2560)), {"digest": digest}
+
+    monkeypatch.setattr(embeddings, "ollama_vectors", embed)
+    reads = study._vectors(catalog, ["2", "1", "2"], query=False, model="qwen")
+    candidates = study._vectors(catalog, ["2"], query=True, model="qwen")
+    assert list(reads) == ["1", "2"]
+    assert list(candidates) == ["2"]
+    assert calls[0] == [study.document({"title": f"Original Work {i}", "author": f"Writer {i}", "rating": None})
+                        for i in (1, 2)]
+    assert calls[1] == [study.document(catalog["2"])]
+    digest = "different"
+    with pytest.raises(ValueError, match="Qwen model changed"):
+        study._vectors(catalog, ["2"], query=True, model="qwen")
+
+
 def test_reader_bootstrap_is_paired_and_skips_uninformative_auc_only():
     observations = [
         {
