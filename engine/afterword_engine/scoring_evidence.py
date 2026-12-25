@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -147,6 +148,84 @@ def compress_scoring_batch_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
     dict.__setitem__(evidence, "_payload_sha256", payload_sha256)
     dict.__setitem__(evidence, "_packed_source_raw_json", raw_json)
     return evidence
+
+
+def _same_pass(previous: dict[str, Any], current: dict[str, Any]) -> bool:
+    """Equal apart from the capture time and what the scorer itself wrote back.
+
+    Candidate inputs carry the row as the previous pass left it. Ignore only the
+    scorer's own changes there: its batch pointer, the score it stored, and its
+    new -> recommended promotion. Any other difference, including a status a
+    user changed, keeps the passes distinct.
+    """
+
+    previous.pop("captured_at", None)
+    current.pop("captured_at", None)
+    before = previous.pop("candidate_inputs", None) or []
+    after = current.pop("candidate_inputs", None) or []
+    if previous != current or len(before) != len(after):
+        return False
+    written = {
+        item.get("candidate_id"): item.get("score")
+        for item in previous.get("candidate_outputs") or []
+    }
+    for old, new in zip(before, after):
+        old, new = dict(old), dict(new)
+        old.pop("score_batch_id", None)
+        new.pop("score_batch_id", None)
+        old_score, new_score = old.pop("score", None), new.pop("score", None)
+        if new_score != old_score and new_score != written.get(new.get("id")):
+            return False
+        old_status, new_status = old.pop("status", None), new.pop("status", None)
+        if new_status != old_status and (old_status, new_status) != ("new", "recommended"):
+            return False
+        if old != new:
+            return False
+    return True
+
+
+def find_identical_scoring_batch(connection, evidence: Mapping[str, Any]) -> str | None:
+    """Return the latest batch id when it already records exactly this pass."""
+
+    raw_json = evidence.get("_raw_json")
+    if evidence.get("capture_status") != "complete" or not isinstance(raw_json, bytes):
+        return None
+    latest = connection.execute(
+        "SELECT id,schema_version,capture_status,payload_encoding,payload,payload_sha256,payload_bytes "
+        "FROM scoring_batches ORDER BY captured_at DESC,rowid DESC LIMIT 1"
+    ).fetchone()
+    if latest is None or latest["capture_status"] != "complete":
+        return None
+    try:
+        _, previous = _evidence_archive.unpack_verified_zlib_json(
+            latest,
+            supported_schemas=SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS,
+            artifact_label="scoring batch",
+        )
+        if not _same_pass(previous, json.loads(raw_json)):
+            return None
+    except Exception:
+        return None
+    return str(latest["id"])
+
+
+def index_reused_scoring_batch(
+    connection,
+    batch_id: str,
+    evidence: Mapping[str, Any],
+    candidate_match_keys: Mapping[int, Any] | None,
+) -> None:
+    """Add any shelf match keys this pass knows that the reused batch lacks."""
+
+    match_rows, _ = batch_payload_shelf_match_rows_with_status(
+        batch_id, evidence, candidate_match_keys=candidate_match_keys
+    )
+    if match_rows:
+        connection.executemany(
+            "INSERT OR IGNORE INTO scoring_batch_shelf_matches("
+            "key_kind,match_key,shelf_provider,batch_id,candidate_id) VALUES(?,?,?,?,?)",
+            match_rows,
+        )
 
 
 def _is_hex64(value: Any) -> bool:

@@ -2698,6 +2698,7 @@ def _create_snapshot_unlocked(*, trigger: str | None = None) -> Path:
         source = sqlite3.connect(source_uri, uri=True, timeout=30)
         target = sqlite3.connect(temporary, timeout=30)
         source.backup(target)
+        target.execute(_INTEGRITY_CHECK_CACHE_PRAGMA)
         integrity = target.execute("PRAGMA integrity_check").fetchone()
         if not integrity or integrity[0] != "ok":
             raise BackupError("SQLite could not verify the completed backup.")
@@ -3255,11 +3256,17 @@ def create_backup(
         raise BackupError(f"Backup failed: {detail}") from exc
 
 
+# integrity_check revisits index pages constantly. With SQLite's 2 MB default
+# cache it read a 2.2 GB profile database about 13 times over.
+_INTEGRITY_CHECK_CACHE_PRAGMA = "PRAGMA cache_size=-65536"
+
+
 def _validate_snapshot(path: Path) -> int:
     con = None
     try:
         uri = path.resolve().as_uri() + "?mode=ro"
         con = sqlite3.connect(uri, uri=True, timeout=30)
+        con.execute(_INTEGRITY_CHECK_CACHE_PRAGMA)
         integrity = con.execute("PRAGMA integrity_check").fetchone()
         if not integrity or integrity[0] != "ok":
             raise BackupError("This file is not a valid Bookward database backup.")

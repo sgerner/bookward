@@ -1573,10 +1573,14 @@ def queue_goodreads_rss_if_due(current_time=None):
             else ""
         )
         if last_scheduled_date == sync_date:
+            # Status list and created_at range keep this once-a-minute poll on
+            # idx_jobs_queue instead of reading every job row.
             scheduled = con.execute(
-                "SELECT id,status,attempts FROM jobs WHERE kind='goodreads_rss' "
-                "AND date(created_at)=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                (sync_date,),
+                "SELECT id,status,attempts FROM jobs "
+                "WHERE status IN ('queued','running','complete','failed') "
+                "AND created_at>=? AND created_at<? AND kind='goodreads_rss' "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (sync_date, (now.date() + timedelta(days=1)).isoformat()),
             ).fetchone()
             if scheduled:
                 if scheduled["status"] in {"queued", "running", "complete"}:

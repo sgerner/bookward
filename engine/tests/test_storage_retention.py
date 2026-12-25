@@ -707,6 +707,9 @@ def test_evidence_watermark_rotation_evicts_unattributed_and_protects_outcomes(
             con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (rec_id,)).fetchone()[0]
         )
         assert first_batch_id
+    # An identical pass reuses its batch, so change an input to supersede it.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET isbn13='9780000000002' WHERE id=?", (rec_id,))
     assert asyncio.run(score_all(embedder=embedder)) >= 1
     with connect() as con:
         active_batch_id = str(

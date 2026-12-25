@@ -1057,6 +1057,7 @@ def _compress_scoring_evidence_stage(
         from .scoring_evidence import (
             build_scoring_batch_evidence,
             compress_scoring_batch_evidence,
+            find_identical_scoring_batch,
         )
 
         evidence = build_scoring_batch_evidence(
@@ -1080,7 +1081,12 @@ def _compress_scoring_evidence_stage(
                 model_name,
             ),
         )
-        compress_scoring_batch_evidence(evidence)
+        with connect() as con:
+            reuse_batch_id = find_identical_scoring_batch(con, evidence)
+        if reuse_batch_id is None:
+            compress_scoring_batch_evidence(evidence)
+        else:
+            dict.__setitem__(evidence, "_reuse_batch_id", reuse_batch_id)
         return evidence, planned_written_ids, False
     except (
         RestoreEpochError,
@@ -1166,6 +1172,7 @@ def _persist_scores_stage(
             try:
                 from .scoring_evidence import (
                     build_scoring_batch_evidence,
+                    index_reused_scoring_batch,
                     persist_scoring_batch,
                 )
 
@@ -1204,12 +1211,24 @@ def _persist_scores_stage(
                         ),
                     )
                 verify_active_job_claim(con)
-                capture_status = persist_scoring_batch(
-                    con,
-                    batch_id=batch_id,
-                    evidence=evidence,
-                    candidate_match_keys=batch_index_keys_by_id,
-                )
+                reuse_batch_id = evidence.get("_reuse_batch_id")
+                latest = reuse_batch_id and con.execute(
+                    "SELECT id FROM scoring_batches ORDER BY captured_at DESC,rowid DESC LIMIT 1"
+                ).fetchone()
+                if latest and latest["id"] == reuse_batch_id:
+                    # Same inputs and outputs: point at the stored evidence.
+                    batch_id = reuse_batch_id
+                    index_reused_scoring_batch(
+                        con, batch_id, evidence, batch_index_keys_by_id
+                    )
+                    capture_status = "complete"
+                else:
+                    capture_status = persist_scoring_batch(
+                        con,
+                        batch_id=batch_id,
+                        evidence=evidence,
+                        candidate_match_keys=batch_index_keys_by_id,
+                    )
                 if capture_status in {"complete", "incomplete"}:
                     ordered_written_ids = sorted(written_ids)
                     for start in range(0, len(ordered_written_ids), 200):

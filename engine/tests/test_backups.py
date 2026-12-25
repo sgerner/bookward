@@ -7067,3 +7067,22 @@ def test_restore_auth_backup_handles_pre_feed_tokens_snapshot(database):
     assert profiles.authenticate_api_token(api_token) is None
 
 
+
+
+def test_profile_snapshot_checks_use_a_large_page_cache(database, monkeypatch):
+    statements: list[str] = []
+    real_connect = backups.sqlite3.connect
+
+    def tracing_connect(*args, **kwargs):
+        con = real_connect(*args, **kwargs)
+        con.set_trace_callback(statements.append)
+        return con
+
+    monkeypatch.setattr(backups.sqlite3, "connect", tracing_connect)
+    backups.create_backup()
+    backups._validate_snapshot(Path(settings.db))
+
+    checks = [i for i, sql in enumerate(statements) if sql == "PRAGMA integrity_check"]
+    assert len(checks) >= 2
+    for index in checks:
+        assert statements[index - 1] == backups._INTEGRITY_CHECK_CACHE_PRAGMA
