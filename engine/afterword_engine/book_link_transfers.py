@@ -13,7 +13,6 @@ from .book_copies import (
     book_copies_table_exists,
     copy_dedupe_key,
     ensure_primary_copy_materialized,
-    normalize_copy_isbn,
     sync_parent_from_primary_copy,
 )
 from .book_format import normalize_book_format
@@ -264,11 +263,6 @@ def transfer_book_copies_in_connection(
     if target_parent_row is None:
         return 0
     target_parent = dict(target_parent_row)
-    previous_target_read_isbn = (
-        normalize_copy_isbn(target_parent.get("isbn"))
-        if target_kind == "read"
-        else None
-    )
 
     target_kw: dict[str, int | None] = (
         {"read_id": clean_target_id, "candidate_id": None}
@@ -355,17 +349,7 @@ def transfer_book_copies_in_connection(
         target_keys_by_id[copy_id] = key
         transferred_copies += 1
 
-    synced_primary = sync_parent_from_primary_copy(con, **target_kw)
-    if (
-        target_kind == "read"
-        and synced_primary is not None
-        and synced_primary.get("isbn") is None
-        and previous_target_read_isbn is not None
-    ):
-        con.execute(
-            "UPDATE reads SET isbn = ? WHERE id = ?",
-            (previous_target_read_isbn, clean_target_id),
-        )
+    sync_parent_from_primary_copy(con, **target_kw)
 
     if source_kind == "candidate":
         sync_parent_from_primary_copy(con, candidate_id=clean_source_id)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
+from afterword_engine import database as db_module
 from auth_helpers import authenticated_headers
 from afterword_engine.book_format import (
     parse_book_formats,
@@ -716,7 +717,8 @@ def test_sibling_shortlist_and_ingestion_transitions_transfer_book_copies():
         assert remaining_on_cand == 0
 
 
-def test_migration_backfills_stranded_book_copies_and_skips_ambiguous_or_unmatched():
+def test_migration_backfills_stranded_book_copies_and_skips_ambiguous_or_unmatched(monkeypatch):
+    monkeypatch.setattr(db_module, "MIGRATIONS", [entry for entry in MIGRATIONS if entry[0] < STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_VERSION])
     initialize(seed_demo=False)
     assert MIGRATIONS[-1][0] >= STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_VERSION
 
@@ -777,6 +779,7 @@ def test_migration_backfills_stranded_book_copies_and_skips_ambiguous_or_unmatch
             inventory_status=None,
             last_verified_at=None,
         )
+        _seed_read_enrichment(con, read_identity)
         cand_identity = _insert_candidate(
             con,
             title="Project Hail Mary",
@@ -842,16 +845,24 @@ def test_migration_backfills_stranded_book_copies_and_skips_ambiguous_or_unmatch
             (cand_unmatched,),
         )
 
-        # Simulate an upgrading database at schema version 85 (before Migration 86).
-        con.execute(
-            "DELETE FROM schema_migrations WHERE version = ?",
-            (STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_VERSION,),
-        )
+        assert con.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == 85
+        source_id = con.execute(
+            "INSERT INTO sources(name, url, kind) VALUES(?,?,?)",
+            ("Upgrade Feed", "https://feed.example.org/rss.xml", "rss"),
+        ).lastrowid
+        con.execute("INSERT INTO source_fetch_state VALUES(?,?)", (source_id, "{}"))
 
-    # Running initialize() applies Migration 86 automatically.
+    monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS)
+    initialize(seed_demo=False)
     initialize(seed_demo=False)
 
     with connect() as con:
+        assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert not con.execute("PRAGMA foreign_key_check").fetchall()
+        assert con.execute(
+            "SELECT state FROM source_fetch_state WHERE source_id=?", (source_id,)
+        ).fetchone()[0] == "{}"
+        _assert_read_enrichment_intact(con, read_identity, expected_isbn="9780593135204")
         applied = con.execute(
             "SELECT 1 FROM schema_migrations WHERE version = ?",
             (STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_VERSION,),
