@@ -1938,6 +1938,10 @@
     new Set(profile.unreadable_secrets ?? []),
   );
   const hasUnreadableSecret = (key: string) => unreadableSecretSet.has(key);
+  const googleBooksKeySource = $derived(
+    profile.google_books_key_source ??
+      (profile.google_books_api_key_set ? "profile" : "none"),
+  );
   const hasUnreadableNyt = $derived(unreadableSecretSet.has("nyt_api_key"));
   const hasUnreadableLibraryThing = $derived(
     unreadableSecretSet.has("association_librarything_api_key"),
@@ -4121,14 +4125,16 @@
         </h2>
       </div>
       <span
-        class={`badge shrink-0 ${profile.google_books_api_key_set ? "preset-tonal-success" : "preset-tonal-surface"}`}
-        >{profile.google_books_api_key_set
-          ? "Configured"
-          : "Optional"}</span
+        class={`badge shrink-0 ${googleBooksKeySource === "none" ? "preset-tonal-surface" : "preset-tonal-success"}`}
+        >{googleBooksKeySource === "profile"
+          ? "Own key"
+          : googleBooksKeySource === "install"
+            ? "Install key"
+            : "Optional"}</span
       >
     </div>
     <p class="text-sm leading-6 text-surface-700-300">
-      Add a Google Books API key to prevent rate-limit throttling when verifying and enriching new book candidates.
+      A free key is optional. It adds Google Books descriptions, covers, dates and page counts to what Open Library and Apple Books provide.
       <a
         class="inline-flex min-h-6 items-center gap-1 font-medium text-primary-600-400 underline underline-offset-2"
         href="https://developers.google.com/books/docs/v1/using"
@@ -4136,6 +4142,13 @@
         rel="noopener noreferrer"
         >How to create a key <ExternalLink size={13} /></a
       >
+    </p>
+    <p class="mt-2 text-sm leading-6 text-surface-700-300">
+      {googleBooksKeySource === "profile"
+        ? "This profile is using its own key."
+        : googleBooksKeySource === "install"
+          ? "This profile is using the install-wide key. Save a key here to use your own instead."
+          : "This profile has no key, so Google Books is not used."}
     </p>
     {#if hasUnreadableSecret("association_google_books_api_key")}
       <p class="mt-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
@@ -4178,6 +4191,58 @@
           />{:else}<Check size={16} />{/if} Save Google Books key</button
       >
     </form>
+    {#if data.user?.role === "admin"}
+      <form
+        class="mt-6 space-y-4 border-t border-surface-300-700/50 pt-5"
+        method="POST"
+        action="?/configureInstallGoogleBooks"
+        aria-labelledby="settings-google-books-install-heading"
+        use:enhance={setPending("install-google-books")}
+      >
+        <ProfileField profileId={data.user?.profile_id} view={activeView} />
+        <h3 id="settings-google-books-install-heading" class="font-semibold text-surface-950-50">
+          Install-wide key
+        </h3>
+        <p class="text-sm leading-6 text-surface-700-300">
+          Used by every profile without its own key. {profile.google_books_install_key_set
+            ? "A key is saved."
+            : "No key is saved."}
+        </p>
+        {#if profile.google_books_install_key_unreadable}
+          <p class="border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+            The saved install-wide key could not be decrypted. Enter it again or clear it.
+          </p>
+        {/if}
+        <label class="block text-sm font-medium text-surface-800-200"
+          >Install-wide API key<input
+            class="input mt-2"
+            name="apiKey"
+            type="password"
+            autocomplete="off"
+            placeholder={profile.google_books_install_key_set
+              ? "Already configured"
+              : "AIza…"}
+          /></label
+        >
+        {#if profile.google_books_install_key_set || profile.google_books_install_key_unreadable}
+          <label
+            class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
+            ><input class="checkbox size-6 shrink-0" type="checkbox" name="clear" />
+            Clear install-wide key</label
+          >
+        {/if}
+        <button
+          class="btn btn-reflow min-h-11 w-full preset-tonal-primary"
+          type="submit"
+          aria-disabled={isPending("install-google-books")}
+          aria-busy={isPending("install-google-books")}
+          >{#if isPending("install-google-books")}<RefreshCw
+              size={16}
+              class="animate-spin"
+            />{:else}<Check size={16} />{/if} Save install-wide key</button
+        >
+      </form>
+    {/if}
   </section>
   <section
     id="catalog-audit-settings"
@@ -4331,9 +4396,7 @@
           <TriangleAlert size={16} class="mt-0.5 shrink-0" />
           <span class="min-w-0 flex-1 text-xs leading-5">
             {#if catalogOutageQuarantineCount > 0}
-              Catalog provider outage deferred {catalogOutageQuarantineCount} {catalogOutageQuarantineCount === 1 ? "book" : "books"}. {profile.google_books_api_key_set
-                ? "Retry now to re-verify."
-                : "Retry now or add a Google Books key."}
+              Catalog provider outage deferred {catalogOutageQuarantineCount} {catalogOutageQuarantineCount === 1 ? "book" : "books"}. Retry now.
             {:else}
               {catalogStatusCounts.quarantine} quarantined {catalogStatusCounts.quarantine === 1 ? "book" : "books"} waiting on the scheduled retry window.
             {/if}

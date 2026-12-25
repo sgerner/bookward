@@ -7,6 +7,7 @@ import httpx
 import respx
 from fastapi.testclient import TestClient
 
+import pytest
 from afterword_engine import covers, database as db_module, ingestion, profiles
 from afterword_engine.config import settings
 from afterword_engine.database import (
@@ -140,6 +141,7 @@ def test_open_library_enrichment_requests_and_parses_page_count():
     assert metadata["page_count"] == 196
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_google_books_enrichment_parses_positive_page_count_and_ignores_non_positive():
     respx.get(covers.OPEN_LIBRARY_SEARCH).mock(return_value=httpx.Response(200, json={"docs": []}))

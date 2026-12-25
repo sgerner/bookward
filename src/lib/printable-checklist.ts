@@ -1,3 +1,4 @@
+import { genreLabel } from "./genres.js";
 import type { ClipboardWriter } from "#lib/api-token-clipboard.js";
 import {
   formatBookFormatLabel,
@@ -224,9 +225,9 @@ export function formatShortlistFilterSummary(filters: {
 }): string {
   const parts: string[] = [`Sorted by ${formatShortlistSortLabel(filters.sort)}`];
   if (filters.search?.trim()) parts.push(`Search: "${filters.search.trim()}"`);
-  if (filters.genre?.trim()) parts.push(`Genre: ${filters.genre.trim()}`);
+  if (filters.genre?.trim()) parts.push(`Genre: ${genreLabel(filters.genre.trim())}`);
   if (filters.excludedGenres && filters.excludedGenres.length > 0) {
-    parts.push(`Excluding: ${filters.excludedGenres.join(", ")}`);
+    parts.push(`Excluding: ${filters.excludedGenres.map(genreLabel).join(", ")}`);
   }
   const includedTags =
     filters.tags && filters.tags.length > 0

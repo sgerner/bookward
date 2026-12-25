@@ -1974,6 +1974,25 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain('name="clearSmtpCredentials"');
   });
 
+  it("says which Google Books key applies and offers the install key to administrators only", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const settingsBody = async (role: "admin" | "user") => {
+      const raw = createPageData();
+      raw.user.role = role;
+      const data = await load({ url: mockPage.url, data: raw as never } as never);
+      return render(Page, { props: { data: data as never, form: null } }).body;
+    };
+
+    const admin = await settingsBody("admin");
+    expect(admin).toContain("This profile has no key, so Google Books is not used.");
+    expect(admin).toContain("?/configureInstallGoogleBooks");
+
+    const reader = await settingsBody("user");
+    expect(reader).toContain("?/configureGoogleBooks");
+    expect(reader).not.toContain("?/configureInstallGoogleBooks");
+  });
+
   it("renders deferred provider-outage badge, outage count, and Retry quarantined books callout in Settings alongside paused sweeps", async () => {
     mockPage.url = new URL("http://bookward.test/?view=settings");
     mockPage.shallow = null;
@@ -2028,7 +2047,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
       /4 accepted · 3 quarantined(?:<!--\[0?-->)? \(3 provider outage\)/,
     );
     expect(idleBody).toContain(
-      "Catalog provider outage deferred 3 books. Retry now or add a Google Books key.",
+      "Catalog provider outage deferred 3 books. Retry now.",
     );
     expect(idleBody).toContain("Retry quarantined books");
     expect(idleBody).toContain('name="retryQuarantined" value="true"');

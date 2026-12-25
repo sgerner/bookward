@@ -20,6 +20,7 @@ from urllib.parse import quote, urlencode
 import httpx
 
 from ..associations import Association, RateLimiter, select_seed_reads
+from .. import google_books_access
 from ..config import settings
 from ..identity import ReadIdentityIndex
 from ..isbn import isbn_parts, normalize_isbn_identifier
@@ -125,8 +126,9 @@ class GoogleBooksClient:
         if not path.startswith("/") or "//" in path:
             raise ValueError("Google Books path must be relative")
         query = dict(params or {})
-        if self.api_key:
-            query["key"] = self.api_key
+        if not google_books_access.available(self.api_key):
+            return {}
+        query["key"] = self.api_key
         cache_key = self._cache_key(path, {key: value for key, value in query.items() if key != "key"})
         cached = self.cache.get(cache_key)
         if cached is not None:
@@ -138,18 +140,23 @@ class GoogleBooksClient:
             nonlocal ttl
             ttl = min(_cache_ttl(response.headers), self.max_cache_ttl_seconds)
 
-        payload, _ = await fetch_pinned_association_json(
-            httpx.URL(GOOGLE_BOOKS_BASE).join(path),
-            provider=GOOGLE_BOOKS_PROVIDER,
-            request_key=cache_key,
-            source_label="Google Books",
-            params=query,
-            timeout_seconds=self.timeout_seconds,
-            max_bytes=settings.source_max_bytes,
-            user_agent=GOOGLE_BOOKS_USER_AGENT,
-            require_mapping=True,
-            on_response=_capture_ttl,
-        )
+        try:
+            payload, _ = await fetch_pinned_association_json(
+                httpx.URL(GOOGLE_BOOKS_BASE).join(path),
+                provider=GOOGLE_BOOKS_PROVIDER,
+                request_key=cache_key,
+                source_label="Google Books",
+                params=query,
+                timeout_seconds=self.timeout_seconds,
+                max_bytes=settings.source_max_bytes,
+                user_agent=GOOGLE_BOOKS_USER_AGENT,
+                require_mapping=True,
+                on_response=_capture_ttl,
+            )
+        except httpx.HTTPStatusError as exc:
+            if google_books_access.note_quota_response(self.api_key, exc.response):
+                return {}
+            raise
         if ttl > 0:
             self.cache.put(cache_key, dict(payload), ttl)
         return dict(payload)

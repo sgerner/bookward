@@ -381,6 +381,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 							published_on: '1969-03-01',
 							published_kind: 'published',
 							genres: ['Science Fiction'],
+							genre_groups: ['group:Science Fiction'],
 							score: 96,
 							metadata_confidence: 0.95,
 							reason: 'Strong thematic overlap with speculative anthropology.',
@@ -398,6 +399,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 							published_on: '2020-09-15',
 							published_kind: 'published',
 							genres: ['Fantasy'],
+							genre_groups: ['group:Fantasy'],
 							score: 91,
 							metadata_confidence: 0.92,
 							reason: 'Matches atmospheric literary fantasy.',
@@ -415,6 +417,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 							published_on: '2024-01-10',
 							published_kind: 'published',
 							genres: ['Science Fiction'],
+							genre_groups: ['group:Science Fiction'],
 							score: 95,
 							metadata_confidence: 0.9,
 							reason: 'Top shortlist score.',
@@ -432,6 +435,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 							published_on: '2013-10-01',
 							published_kind: 'published',
 							genres: ['Fantasy'],
+							genre_groups: ['group:Fantasy'],
 							score: 84,
 							metadata_confidence: 0.9,
 							reason: 'Second shortlist item alphabetically first.',
@@ -491,7 +495,8 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 							const items = discoverBooks.filter(
 								(b) =>
 									b.status === status &&
-									(!genre || b.genres.some((g) => g.toLowerCase() === genre)),
+									(!genre ||
+										[...b.genres, ...b.genre_groups].some((g) => g.toLowerCase() === genre)),
 							);
 							return new Response(JSON.stringify({ items, has_more: false }), {
 								status: 200,
@@ -517,7 +522,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 						recommendation_run_id: 'run-1',
 						books: discoverBooks,
 						recommendations_has_more: false,
-						recommendation_genres: ['Fantasy', 'Science Fiction'],
+						recommendation_genres: ['group:Fantasy', 'group:Science Fiction'],
 						decisions: [],
 						decisions_has_more: false,
 						decision_genres: [],
@@ -654,7 +659,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 		const filteredTitles = await session.evaluate<string[]>(`
 			(async () => {
 				const genreSelect = document.querySelector('main select');
-				genreSelect.value = 'Fantasy';
+				genreSelect.value = 'group:Fantasy';
 				genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
 				window.__flush();
 				await new Promise((r) => setTimeout(r, 260));
@@ -716,13 +721,15 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 			chipText: string | null;
 			afterConflictSelect: string[];
 			chipsAfterConflict: number;
+			rawSelection: string[];
+			afterClear: string;
 		}>(`
 			(() => {
 				const selects = Array.from(document.querySelectorAll('main select'));
 				const genreSelect = selects[0];
 				const excludeSelect = selects[1];
 
-				excludeSelect.value = 'Science Fiction';
+				excludeSelect.value = 'group:Science Fiction';
 				excludeSelect.dispatchEvent(new Event('change', { bubbles: true }));
 				window.__flush();
 
@@ -731,7 +738,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 				const chipText = chip?.textContent?.trim() ?? null;
 
 				// Selecting Science Fiction in the positive Genre select removes it from exclusions.
-				genreSelect.value = 'Science Fiction';
+				genreSelect.value = 'group:Science Fiction';
 				genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
 				window.__flush();
 
@@ -743,7 +750,19 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 				genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
 				window.__flush();
 
+				// A card chip sets a raw subject, which the curated list does not offer:
+				// it must still show as selected and be clearable.
+				document.querySelector('article button[aria-label="Fantasy filter"], article button[aria-label="Science Fiction filter"]').click();
+				window.__flush();
+				const rawSelection = [genreSelect.value, genreSelect.selectedOptions[0].textContent.trim()];
+				genreSelect.value = '';
+				genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+				const afterClear = genreSelect.value;
+
 				return {
+					rawSelection,
+					afterClear,
 					afterExclude,
 					chipText,
 					afterConflictSelect,
@@ -755,6 +774,9 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 		expect(shortlistExclusion.chipText).toContain('Science Fiction');
 		expect(shortlistExclusion.afterConflictSelect).toEqual(['Zebra Station']);
 		expect(shortlistExclusion.chipsAfterConflict).toBe(0);
+		expect(shortlistExclusion.rawSelection[0]).toMatch(/^(Fantasy|Science Fiction)$/);
+		expect(shortlistExclusion.rawSelection[1]).toBe(shortlistExclusion.rawSelection[0]);
+		expect(shortlistExclusion.afterClear).toBe('');
 
 		// 3. Reading History view: Rating & Sort LabeledSelects filter and re-order read books
 		const historyResult = await session.evaluate<{
