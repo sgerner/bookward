@@ -833,3 +833,33 @@ def test_saved_view_query_kwargs_covers_all_preset_filter_keys_and_normalizes_aw
         )
         assert normalized_kwargs["award"] is None
         assert normalized_kwargs["honor_level"] is None
+
+
+def test_atom_saved_view_feed_rejects_history_preset():
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        added = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Missing covers",
+                "view": "history",
+                "filters": {
+                    "owned_only": True,
+                    "missing_metadata": "cover_url",
+                },
+            },
+        )
+        assert added.status_code == 200, added.text
+        preset_id = added.json()["preset"]["id"]
+
+        feed_token = client.post(
+            "/api/settings/feed-tokens",
+            headers=headers,
+            json={"name": "Feed Reader"},
+        ).json()["token"]
+
+        resp = client.get(f"/feeds/{feed_token}/views/{preset_id}.atom")
+        assert resp.status_code == 400
+        assert "discover and shortlist" in resp.json()["detail"].lower()

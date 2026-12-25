@@ -7962,17 +7962,22 @@ def mutate_external_link_templates(
 
 
 SAVED_FILTER_PRESETS_SETTING_KEY = "saved_filter_presets"
-MAX_SAVED_FILTER_PRESETS = 12
+MAX_SAVED_FILTER_PRESETS = 24
 MAX_FILTER_PRESET_NAME_LENGTH = 40
 MAX_FILTER_PRESET_ID_LENGTH = 64
 MAX_FILTER_PRESET_SEARCH_LENGTH = 200
 MAX_FILTER_PRESET_GENRE_LENGTH = 100
 MAX_FILTER_PRESET_TAG_LENGTH = 40
 MAX_FILTER_PRESET_EXCLUDE_GENRES = 20
+MAX_FILTER_PRESET_TEXT_LENGTH = 120
+MAX_FILTER_PRESET_AUTHOR_LENGTH = 200
+MAX_FILTER_PRESET_SERIES_KEY_LENGTH = 200
+MAX_FILTER_PRESET_SOURCE_LENGTH = 64
 MIN_FILTER_PRESET_PUBLICATION_YEAR = 1000
 MAX_FILTER_PRESET_PUBLICATION_YEAR = 2100
-VALID_FILTER_PRESET_VIEWS = ("discover", "saved")
+VALID_FILTER_PRESET_VIEWS = ("discover", "saved", "history")
 VALID_FILTER_PRESET_LENGTHS = ("", "short", "medium", "long")
+VALID_FILTER_PRESET_HISTORY_LENGTHS = ("", "short", "medium", "long", "unknown")
 VALID_FILTER_PRESET_SERIES_MODES = ("all", "standalone", "started_series", "series_starter")
 VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = (
     "all",
@@ -7996,6 +8001,71 @@ VALID_FILTER_PRESET_SHORTLIST_SORTS = (
     "longest",
     "title",
     "author",
+)
+VALID_FILTER_PRESET_HISTORY_SORTS = (
+    "recent",
+    "oldest",
+    "score_high",
+    "score_low",
+    "rating_high",
+    "rating_low",
+    "title",
+    "author",
+)
+VALID_FILTER_PRESET_HISTORY_RATINGS = (
+    "all",
+    "rated",
+    "5",
+    "4",
+    "3",
+    "2",
+    "1",
+    "unrated",
+)
+VALID_FILTER_PRESET_HISTORY_EXCLUSIONS = ("all", "included", "excluded")
+VALID_FILTER_PRESET_HISTORY_INVENTORY_STATUSES = (
+    "all",
+    "unverified",
+    "present",
+    "missing",
+)
+VALID_FILTER_PRESET_HISTORY_COPY_CONDITIONS = (
+    "",
+    "fine",
+    "good",
+    "fair",
+    "worn",
+    "damaged",
+)
+VALID_FILTER_PRESET_HISTORY_PACES = ("", "slow", "medium", "fast")
+VALID_FILTER_PRESET_HISTORY_MOODS = (
+    "adventurous",
+    "challenging",
+    "dark",
+    "emotional",
+    "funny",
+    "hopeful",
+    "informative",
+    "inspiring",
+    "lighthearted",
+    "mysterious",
+    "reflective",
+    "relaxing",
+    "sad",
+    "tense",
+)
+VALID_FILTER_PRESET_HISTORY_MISSING_METADATA = (
+    "",
+    "any",
+    "page_count",
+    "audio_minutes",
+    "cover_url",
+    "isbn",
+    "genres",
+    "original_language",
+    "country",
+    "moods",
+    "pace",
 )
 _FILTER_PRESET_ID_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
 
@@ -8083,7 +8153,7 @@ def validate_saved_filter_preset(
 
     view = str(entry.get("view") or "").strip().lower()
     if view not in VALID_FILTER_PRESET_VIEWS:
-        raise ValueError("Saved view must target either discover or saved.")
+        raise ValueError("Saved view must target discover, saved, or history.")
 
     raw_filters = entry.get("filters")
     if raw_filters is None:
@@ -8135,7 +8205,14 @@ def validate_saved_filter_preset(
 
     length_raw = filters_map.get("length")
     length = str(length_raw).strip().lower() if isinstance(length_raw, str) else ""
-    if length not in VALID_FILTER_PRESET_LENGTHS:
+    if view == "history":
+        if length == "all":
+            length = ""
+        if length not in VALID_FILTER_PRESET_HISTORY_LENGTHS:
+            raise ValueError(
+                "Length filter must be empty, short, medium, long, or unknown."
+            )
+    elif length not in VALID_FILTER_PRESET_LENGTHS:
         raise ValueError("Length filter must be empty, short, medium, or long.")
 
     series_raw = filters_map.get("series_mode")
@@ -8170,12 +8247,12 @@ def validate_saved_filter_preset(
     tag_raw = filters_map.get("tag")
     tag = (
         str(tag_raw).strip()[:MAX_FILTER_PRESET_TAG_LENGTH]
-        if view == "saved" and isinstance(tag_raw, str)
+        if view in ("saved", "history") and isinstance(tag_raw, str)
         else ""
     )
 
     owned_only_raw = filters_map.get("owned_only")
-    if view == "saved":
+    if view in ("saved", "history"):
         if owned_only_raw is None:
             owned_only = False
         elif isinstance(owned_only_raw, bool):
@@ -8186,7 +8263,7 @@ def validate_saved_filter_preset(
         owned_only = False
 
     book_format_raw = filters_map.get("book_format")
-    if view == "saved":
+    if view in ("saved", "history"):
         if book_format_raw is None:
             book_format = ""
         elif isinstance(book_format_raw, str):
@@ -8249,7 +8326,7 @@ def validate_saved_filter_preset(
             sort_clean = sort_raw.strip().lower()
             if sort_clean in ("release_asc", "contrast"):
                 sort = sort_clean
-    else:
+    elif view == "saved":
         sort_raw = filters_map.get("sort")
         if sort_raw is None or (isinstance(sort_raw, str) and not sort_raw.strip()):
             sort = "score"
@@ -8260,30 +8337,256 @@ def validate_saved_filter_preset(
             sort = sort_clean
         else:
             raise ValueError("Choose a valid Shortlist sort order.")
+    else:
+        sort_raw = filters_map.get("sort")
+        if sort_raw is None or (isinstance(sort_raw, str) and not sort_raw.strip()):
+            sort = "recent"
+        elif isinstance(sort_raw, str):
+            sort_clean = sort_raw.strip().lower()
+            if sort_clean not in VALID_FILTER_PRESET_HISTORY_SORTS:
+                raise ValueError("Choose a valid Reading History sort order.")
+            sort = sort_clean
+        else:
+            raise ValueError("Choose a valid Reading History sort order.")
+
+    normalized_filters: dict[str, object] = {
+        "q": q,
+        "genre": genre,
+        "exclude_genres": exclude_genres,
+        "published_after": published_after,
+        "published_before": published_before,
+        "length": length,
+        "series_mode": series_mode,
+        "author_familiarity": author_familiarity,
+        "release_status": release_status,
+        "source_id": source_id,
+        "sort": sort,
+        "tag": tag,
+        "owned_only": owned_only,
+        "book_format": book_format,
+        "search_mode": search_mode,
+        "award": award,
+        "honor_level": honor_level,
+    }
+
+    if view == "history":
+        rating_raw = filters_map.get("rating")
+        if rating_raw is None or (isinstance(rating_raw, str) and not rating_raw.strip()):
+            rating = "all"
+        elif isinstance(rating_raw, str):
+            rating = rating_raw.strip().lower()
+            if rating not in VALID_FILTER_PRESET_HISTORY_RATINGS:
+                raise ValueError("Choose a valid Reading History rating filter.")
+        else:
+            raise ValueError("Choose a valid Reading History rating filter.")
+
+        year_raw = filters_map.get("year")
+        if year_raw is None or (isinstance(year_raw, str) and not year_raw.strip()):
+            year = "all"
+        elif isinstance(year_raw, bool):
+            raise ValueError("Year filter must be all, undated, or a four-digit year.")
+        elif isinstance(year_raw, int):
+            if year_raw < 1000 or year_raw > 9999:
+                raise ValueError("Year filter must be all, undated, or a four-digit year.")
+            year = str(year_raw)
+        elif isinstance(year_raw, str):
+            year_clean = year_raw.strip().lower()
+            if year_clean in ("all", "undated"):
+                year = year_clean
+            elif re.fullmatch(r"\d{4}", year_clean) and 1000 <= int(year_clean) <= 9999:
+                year = year_clean
+            else:
+                raise ValueError("Year filter must be all, undated, or a four-digit year.")
+        else:
+            raise ValueError("Year filter must be all, undated, or a four-digit year.")
+
+        author_raw = filters_map.get("author")
+        author = (
+            str(author_raw).strip()[:MAX_FILTER_PRESET_AUTHOR_LENGTH]
+            if isinstance(author_raw, str)
+            else ""
+        )
+
+        series_key_raw = filters_map.get("series_key")
+        series_key = (
+            str(series_key_raw).strip()[:MAX_FILTER_PRESET_SERIES_KEY_LENGTH]
+            if isinstance(series_key_raw, str)
+            else ""
+        )
+
+        source_raw = filters_map.get("source")
+        source_val = (
+            str(source_raw).strip()[:MAX_FILTER_PRESET_SOURCE_LENGTH]
+            if isinstance(source_raw, str) and source_raw.strip()
+            else "all"
+        )
+
+        exclusion_raw = filters_map.get("exclusion")
+        if exclusion_raw is None or (
+            isinstance(exclusion_raw, str) and not exclusion_raw.strip()
+        ):
+            exclusion = "all"
+        elif isinstance(exclusion_raw, str):
+            exclusion = exclusion_raw.strip().lower()
+            if exclusion not in VALID_FILTER_PRESET_HISTORY_EXCLUSIONS:
+                raise ValueError("Exclusion filter must be all, included, or excluded.")
+        else:
+            raise ValueError("Exclusion filter must be all, included, or excluded.")
+
+        shelf_raw = filters_map.get("shelf_location")
+        shelf_location = (
+            str(shelf_raw).strip()[:MAX_FILTER_PRESET_TEXT_LENGTH]
+            if isinstance(shelf_raw, str)
+            else ""
+        )
+
+        inventory_raw = filters_map.get("inventory_status")
+        if inventory_raw is None or (
+            isinstance(inventory_raw, str) and not inventory_raw.strip()
+        ):
+            inventory_status = "all"
+        elif isinstance(inventory_raw, str):
+            inventory_status = inventory_raw.strip().lower()
+            if inventory_status not in VALID_FILTER_PRESET_HISTORY_INVENTORY_STATUSES:
+                raise ValueError(
+                    "Inventory status filter must be all, unverified, present, or missing."
+                )
+        else:
+            raise ValueError(
+                "Inventory status filter must be all, unverified, present, or missing."
+            )
+
+        condition_raw = filters_map.get("copy_condition")
+        if condition_raw is None or (
+            isinstance(condition_raw, str) and not condition_raw.strip()
+        ):
+            copy_condition = ""
+        elif isinstance(condition_raw, str):
+            copy_condition = condition_raw.strip().lower()
+            if copy_condition not in VALID_FILTER_PRESET_HISTORY_COPY_CONDITIONS:
+                raise ValueError(
+                    "Copy condition filter must be empty, fine, good, fair, worn, or damaged."
+                )
+        else:
+            raise ValueError(
+                "Copy condition filter must be empty, fine, good, fair, worn, or damaged."
+            )
+
+        acq_raw = filters_map.get("acquisition_source")
+        acquisition_source = (
+            str(acq_raw).strip()[:MAX_FILTER_PRESET_TEXT_LENGTH]
+            if isinstance(acq_raw, str)
+            else ""
+        )
+
+        rec_by_raw = filters_map.get("recommended_by")
+        recommended_by = (
+            str(rec_by_raw).strip()[:MAX_FILTER_PRESET_TEXT_LENGTH]
+            if isinstance(rec_by_raw, str)
+            else ""
+        )
+
+        on_loan_raw = filters_map.get("on_loan_only")
+        if on_loan_raw is None:
+            on_loan_only = False
+        elif isinstance(on_loan_raw, bool):
+            on_loan_only = on_loan_raw
+        else:
+            raise ValueError("On-loan filter must be a boolean.")
+
+        on_hold_raw = filters_map.get("on_hold_only")
+        if on_hold_raw is None:
+            on_hold_only = False
+        elif isinstance(on_hold_raw, bool):
+            on_hold_only = on_hold_raw
+        else:
+            raise ValueError("On-hold filter must be a boolean.")
+
+        pace_raw = filters_map.get("pace")
+        if pace_raw is None or (isinstance(pace_raw, str) and not pace_raw.strip()):
+            pace = ""
+        elif isinstance(pace_raw, str):
+            pace = pace_raw.strip().lower()
+            if pace not in VALID_FILTER_PRESET_HISTORY_PACES:
+                raise ValueError("Pace filter must be empty, slow, medium, or fast.")
+        else:
+            raise ValueError("Pace filter must be empty, slow, medium, or fast.")
+
+        moods_raw = filters_map.get("moods")
+        moods: list[str] = []
+        if moods_raw is None:
+            moods = []
+        elif isinstance(moods_raw, list):
+            seen_moods: set[str] = set()
+            for item in moods_raw:
+                if not isinstance(item, str):
+                    raise ValueError("Moods filter must be a list of valid mood slugs.")
+                cleaned_mood = item.strip().lower()
+                if not cleaned_mood:
+                    continue
+                if cleaned_mood not in VALID_FILTER_PRESET_HISTORY_MOODS:
+                    raise ValueError("Moods filter must only contain valid mood slugs.")
+                if cleaned_mood not in seen_moods:
+                    seen_moods.add(cleaned_mood)
+                    moods.append(cleaned_mood)
+            moods.sort(key=VALID_FILTER_PRESET_HISTORY_MOODS.index)
+        else:
+            raise ValueError("Moods filter must be a list of valid mood slugs.")
+
+        missing_raw = filters_map.get("missing_metadata")
+        if missing_raw is None or (
+            isinstance(missing_raw, str) and not missing_raw.strip()
+        ):
+            missing_metadata = ""
+        elif isinstance(missing_raw, str):
+            missing_metadata = missing_raw.strip().lower()
+            if missing_metadata not in VALID_FILTER_PRESET_HISTORY_MISSING_METADATA:
+                raise ValueError("Choose a valid missing metadata filter.")
+        else:
+            raise ValueError("Choose a valid missing metadata filter.")
+
+        setting_place_raw = filters_map.get("setting_place")
+        setting_place = (
+            str(setting_place_raw).strip()[:MAX_FILTER_PRESET_TEXT_LENGTH]
+            if isinstance(setting_place_raw, str)
+            else ""
+        )
+
+        setting_period_raw = filters_map.get("setting_period")
+        setting_period = (
+            str(setting_period_raw).strip()[:MAX_FILTER_PRESET_TEXT_LENGTH]
+            if isinstance(setting_period_raw, str)
+            else ""
+        )
+
+        normalized_filters.update(
+            {
+                "rating": rating,
+                "year": year,
+                "author": author,
+                "series_key": series_key,
+                "source": source_val,
+                "exclusion": exclusion,
+                "shelf_location": shelf_location,
+                "inventory_status": inventory_status,
+                "copy_condition": copy_condition,
+                "acquisition_source": acquisition_source,
+                "recommended_by": recommended_by,
+                "on_loan_only": on_loan_only,
+                "on_hold_only": on_hold_only,
+                "pace": pace,
+                "moods": moods,
+                "missing_metadata": missing_metadata,
+                "setting_place": setting_place,
+                "setting_period": setting_period,
+            }
+        )
 
     return {
         "id": _normalize_filter_preset_id(entry.get("id"), name, index),
         "name": name,
         "view": view,
-        "filters": {
-            "q": q,
-            "genre": genre,
-            "exclude_genres": exclude_genres,
-            "published_after": published_after,
-            "published_before": published_before,
-            "length": length,
-            "series_mode": series_mode,
-            "author_familiarity": author_familiarity,
-            "release_status": release_status,
-            "source_id": source_id,
-            "sort": sort,
-            "tag": tag,
-            "owned_only": owned_only,
-            "book_format": book_format,
-            "search_mode": search_mode,
-            "award": award,
-            "honor_level": honor_level,
-        },
+        "filters": normalized_filters,
     }
 
 
@@ -8420,11 +8723,11 @@ def mutate_saved_filter_presets(
     filters: Mapping[str, object] | None = None,
     connection=None,
 ) -> tuple[dict[str, object] | None, list[dict[str, object]], bool]:
-    """Apply a single filter preset mutation (add, delete) atomically against current profile state."""
+    """Apply a single filter preset mutation (add, update, delete) atomically against current profile state."""
 
     op = str(operation or "").strip().lower()
-    if op not in {"add", "delete"}:
-        raise ValueError("Unsupported filter preset operation. Use add or delete.")
+    if op not in {"add", "update", "delete"}:
+        raise ValueError("Unsupported filter preset operation. Use add, update, or delete.")
 
     if op == "add":
         candidate = validate_saved_filter_preset(
@@ -8475,6 +8778,66 @@ def mutate_saved_filter_presets(
                 connection=con,
             )
             return added, updated, True
+
+        if op == "update":
+            target_index = -1
+            existing_target: dict[str, object] | None = None
+            for idx, item in enumerate(current):
+                if str(item["id"]) == target_id:
+                    target_index = idx
+                    existing_target = item
+                    break
+            if existing_target is None:
+                raise ValueError("Saved view not found.")
+
+            existing_view = str(existing_target["view"])
+            if view is not None and str(view).strip():
+                requested_view = str(view).strip().lower()
+                if requested_view != existing_view:
+                    raise ValueError("Saved view cannot change its target view.")
+
+            next_name = name if name is not None else str(existing_target["name"])
+            next_filters = (
+                filters
+                if isinstance(filters, Mapping)
+                else (
+                    existing_target["filters"]
+                    if isinstance(existing_target.get("filters"), Mapping)
+                    else {}
+                )
+            )
+            validated = validate_saved_filter_preset(
+                {
+                    "id": target_id,
+                    "name": next_name,
+                    "view": existing_view,
+                    "filters": next_filters,
+                },
+                index=target_index,
+            )
+            validated["id"] = target_id
+            next_name_norm = str(validated["name"]).casefold()
+            for other in current:
+                if (
+                    str(other["id"]) != target_id
+                    and str(other["view"]) == existing_view
+                    and str(other["name"]).casefold() == next_name_norm
+                ):
+                    raise ValueError(
+                        f'A saved view named "{validated["name"]}" already exists.'
+                    )
+            changed = validated != existing_target
+            updated = [
+                validated if idx == target_index else item
+                for idx, item in enumerate(current)
+            ]
+            if changed:
+                upsert_setting(
+                    SAVED_FILTER_PRESETS_SETTING_KEY,
+                    json.dumps(updated, separators=(",", ":")),
+                    connection=con,
+                )
+            return validated, updated, changed
 
         # op == "delete"
         removed: dict[str, object] | None = None

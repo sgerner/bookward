@@ -313,16 +313,21 @@ def resolve_feed_saved_view(
     preset_id: str,
     presets: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Find a saved view preset by ID and reject semantic-search presets.
+    """Find a saved view preset by ID and reject unsupported views or semantic presets.
 
     Raises:
         LookupError: if no preset matches ``preset_id``.
-        ValueError: if the matched preset uses semantic search with a query.
+        ValueError: if the matched preset targets an unsupported view or uses semantic search with a query.
     """
 
     clean_id = str(preset_id or "").strip()
     for item in presets:
         if str(item.get("id") or "").strip() == clean_id:
+            preset_view = str(item.get("view") or "").strip().lower()
+            if preset_view not in ("discover", "saved"):
+                raise ValueError(
+                    "Atom feeds only support Discover and Shortlist saved views."
+                )
             if is_digest_unsupported_semantic_preset(item):
                 raise ValueError(
                     "Atom feeds do not support saved views with semantic search queries."
@@ -339,6 +344,10 @@ def saved_view_query_kwargs(
     """Build ``tracked_recommendations_page`` kwargs and optional Shortlist tag filter."""
 
     view = str(preset.get("view") or "discover").strip().lower()
+    if view not in ("discover", "saved"):
+        raise ValueError(
+            "Atom feeds only support Discover and Shortlist saved views."
+        )
     raw_filters = preset.get("filters")
     filters = raw_filters if isinstance(raw_filters, Mapping) else {}
 

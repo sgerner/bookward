@@ -13177,6 +13177,118 @@ describe("page actions", () => {
     expect(engineCalls).toHaveLength(3);
   });
 
+  it("handles updateFilterPreset and Reading History saveFilterPreset actions", async () => {
+    const engineCalls: Array<{ url: string; method?: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/api/settings/filter-presets") && init?.method === "POST") {
+          const body = JSON.parse(String(init.body ?? "{}")) as {
+            operation?: string;
+            id?: string;
+            name?: string;
+            view?: string;
+            filters?: Record<string, unknown>;
+          };
+          engineCalls.push({ url, method: init.method, body });
+          const preset = {
+            id: body.id ?? "missing-covers",
+            name: body.name ?? "Missing covers",
+            view: body.view ?? "history",
+            filters: body.filters ?? {},
+          };
+          return new Response(
+            JSON.stringify({
+              changed: true,
+              preset,
+              saved_filter_presets: [preset],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const historyForm = new FormData();
+    historyForm.set("name", "Missing covers");
+    historyForm.set("view", "history");
+    historyForm.set(
+      "filters",
+      JSON.stringify({
+        owned_only: true,
+        missing_metadata: "cover_url",
+        rating: "5",
+      }),
+    );
+    const saveRes = (await actions.saveFilterPreset!({
+      request: new Request("http://localhost/?/saveFilterPreset", {
+        method: "POST",
+        body: historyForm,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: { profile?: { saved_filter_presets?: Array<{ id: string; view: string }> } };
+    };
+    expect(saveRes.message).toBe('Saved view "Missing covers".');
+    expect(saveRes.delta?.profile?.saved_filter_presets?.[0]?.view).toBe("history");
+    expect(engineCalls[0]?.body.operation).toBe("add");
+    expect(engineCalls[0]?.body.filters).toMatchObject({
+      owned_only: true,
+      missing_metadata: "cover_url",
+      rating: "5",
+    });
+
+    const updateForm = new FormData();
+    updateForm.set("id", "missing-covers");
+    updateForm.set("name", "Owned cover audit");
+    updateForm.set("view", "history");
+    updateForm.set(
+      "filters",
+      JSON.stringify({
+        owned_only: true,
+        missing_metadata: "page_count",
+      }),
+    );
+    const updateRes = (await actions.updateFilterPreset!({
+      request: new Request("http://localhost/?/updateFilterPreset", {
+        method: "POST",
+        body: updateForm,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: { profile?: { saved_filter_presets?: Array<{ id: string; name: string }> } };
+    };
+    expect(updateRes.message).toBe('Updated saved view "Owned cover audit".');
+    expect(updateRes.delta?.profile?.saved_filter_presets?.[0]?.name).toBe(
+      "Owned cover audit",
+    );
+    expect(engineCalls[1]?.body).toMatchObject({
+      operation: "update",
+      id: "missing-covers",
+      name: "Owned cover audit",
+      view: "history",
+    });
+
+    const missingIdForm = new FormData();
+    missingIdForm.set("name", "No ID");
+    missingIdForm.set("view", "history");
+    const missingIdRes = (await actions.updateFilterPreset!({
+      request: new Request("http://localhost/?/updateFilterPreset", {
+        method: "POST",
+        body: missingIdForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(missingIdRes.status).toBe(400);
+    expect(missingIdRes.data.message.toLowerCase()).toContain("id");
+  });
+
   it("handles saveReadingGoal form action for save, clear, and 400 validation errors", async () => {
     const engineCalls: Array<{ url: string; method?: string; body: Record<string, unknown> }> = [];
     const fetchMock = vi.fn(

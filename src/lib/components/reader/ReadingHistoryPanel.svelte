@@ -130,6 +130,13 @@
   } from "#lib/content-warnings.js";
   import FormField from "#lib/components/FormField.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
+  import SavedViewsBar from "./SavedViewsBar.svelte";
+  import {
+    normalizeFilterPresetFilters,
+    normalizeReadingHistorySort,
+    type SavedFilterPreset,
+    type SavedFilterPresetFilters,
+  } from "#lib/filter-presets.js";
   import { focusFirstInvalidControl } from "#lib/form-errors.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
@@ -470,6 +477,8 @@
     shortlistCount = 0,
     shortlistLoaded = true,
     duplicateReviewOpenRequestVersion = 0,
+    savedFilterPresets = [],
+    onSetSearch = undefined,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -554,6 +563,8 @@
     shortlistCount?: number;
     shortlistLoaded?: boolean;
     duplicateReviewOpenRequestVersion?: number;
+    savedFilterPresets?: readonly SavedFilterPreset[];
+    onSetSearch?: (query: string) => void;
   } = $props();
 
   let duplicateReviewOpen = $state(false);
@@ -4722,6 +4733,155 @@
     );
   });
 
+  const currentHistoryPresetFilters = $derived<SavedFilterPresetFilters>(
+    normalizeFilterPresetFilters("history", {
+      q: decisionsSearch,
+      genre: readingHistoryGenreFilter ?? "",
+      length:
+        readingHistoryLengthFilter === "all" ? "" : readingHistoryLengthFilter,
+      tag:
+        activeReadingHistoryTagFilter === "all"
+          ? ""
+          : activeReadingHistoryTagFilter,
+      owned_only: readingHistoryOwnedOnly,
+      book_format: readingHistoryFormatFilter,
+      sort: readingHistorySort,
+      rating: readingHistoryRatingFilter,
+      year: readingHistoryYearFilter,
+      author: readingHistoryAuthorFilter ?? "",
+      series_key: readingHistorySeriesFilter ?? "",
+      source: activeReadingHistorySourceFilter,
+      exclusion: readingHistoryExclusionFilter,
+      shelf_location: readingHistoryShelfFilter,
+      inventory_status: readingHistoryInventoryFilter,
+      copy_condition: readingHistoryConditionFilter,
+      acquisition_source: readingHistoryAcquisitionSourceFilter,
+      recommended_by: readingHistoryRecommendedByFilter,
+      on_loan_only: readingHistoryOnLoanOnly,
+      on_hold_only: readingHistoryOnHoldOnly,
+      pace: readingHistoryPaceFilter,
+      moods: readingHistoryMoodFilters,
+      missing_metadata: readingHistoryMissingFilter,
+      setting_place: readingHistorySettingPlaceFilter,
+      setting_period: readingHistorySettingPeriodFilter,
+    }),
+  );
+
+  function matchesHistoryPresetItem(
+    item: ReadingHistoryItem,
+    rawFilters: SavedFilterPresetFilters,
+  ): boolean {
+    const f = normalizeFilterPresetFilters("history", rawFilters);
+    const exclusion = f.exclusion ?? "all";
+    const excluded = Boolean(item.exclude_from_recommendations);
+    const matchesExclusion =
+      exclusion === "all" ||
+      (exclusion === "excluded" ? excluded : !excluded);
+    const lengthFilter: ReadingHistoryLengthFilter =
+      f.length === "" ? "all" : f.length;
+    const genreFilter = f.genre ? f.genre : null;
+    const authorFilter = f.author ? f.author : null;
+    const seriesFilter = f.series_key ? f.series_key : null;
+    const sourceFilter = f.source && f.source !== "all" ? f.source : "all";
+    const tagFilter = f.tag ? f.tag : "all";
+    const onLoanOnly = Boolean(f.on_loan_only);
+    const onHoldOnly = Boolean(f.on_hold_only);
+    const missingFilter = f.missing_metadata ?? "";
+    const inventoryFilter = f.inventory_status ?? "all";
+
+    return (
+      matchesReadingHistorySearch(item, f.q) &&
+      matchesRatingFilter(item, f.rating ?? "all") &&
+      matchesLengthFilter(item, lengthFilter) &&
+      matchesGenreFilter(item, genreFilter) &&
+      matchesAuthorFilter(item, authorFilter) &&
+      matchesYearFilter(item, f.year ?? "all") &&
+      (seriesFilter === null || item.series_key === seriesFilter) &&
+      matchesExclusion &&
+      (!f.owned_only || Boolean(item.owned)) &&
+      (!f.book_format ||
+        normalizeBookFormat(item.book_format) === f.book_format) &&
+      matchesMetadataFilter(item.shelf_location, f.shelf_location ?? "") &&
+      matchesCopyConditionFilter(item.copy_condition, f.copy_condition ?? "") &&
+      matchesMetadataFilter(
+        item.acquisition_source,
+        f.acquisition_source ?? "",
+      ) &&
+      matchesMetadataFilter(item.recommended_by, f.recommended_by ?? "") &&
+      ((!onLoanOnly && !onHoldOnly) ||
+        (onLoanOnly && onHoldOnly && Boolean(item.active_loan)) ||
+        (onHoldOnly && !onLoanOnly && isLibraryHold(item.active_loan)) ||
+        (onLoanOnly &&
+          !onHoldOnly &&
+          isBorrowedOrLentLoan(item.active_loan))) &&
+      matchesMoodsAndPaceFilter(item, f.moods ?? [], f.pace ?? "") &&
+      matchesSettingPlaceFilter(item.setting_places, f.setting_place ?? "") &&
+      matchesSettingPeriodFilter(
+        item.setting_periods,
+        f.setting_period ?? "",
+      ) &&
+      (sourceFilter === "all" || item.source === sourceFilter) &&
+      (tagFilter === "all" || hasPersonalTag(item.tags, tagFilter)) &&
+      (!missingFilter || matchesMissingMetadataFilter(item, missingFilter)) &&
+      (inventoryFilter === "all" ||
+        matchesInventoryStatusFilter(item.inventory_status, inventoryFilter))
+    );
+  }
+
+  const historyPresetCounts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    if (
+      readingHistoryState !== "ready" &&
+      synchronizedReadingHistory.length === 0
+    ) {
+      return counts;
+    }
+    for (const preset of savedFilterPresets) {
+      if (preset.view !== "history") continue;
+      let matched = 0;
+      for (const item of synchronizedReadingHistory) {
+        if (matchesHistoryPresetItem(item, preset.filters)) {
+          matched += 1;
+        }
+      }
+      counts.set(preset.id, matched);
+    }
+    return counts;
+  });
+
+  function applyHistoryFilterPreset(preset: SavedFilterPreset) {
+    if (preset.view !== "history") return;
+    const f = normalizeFilterPresetFilters("history", preset.filters);
+    onSetSearch?.(f.q);
+    readingHistoryRatingFilter = f.rating ?? "all";
+    readingHistoryLengthFilter = f.length === "" ? "all" : f.length;
+    readingHistoryGenreFilter = f.genre ? f.genre : null;
+    readingHistoryAuthorFilter = f.author ? f.author : null;
+    readingHistoryYearFilter = f.year ?? "all";
+    readingHistorySeriesFilter = f.series_key ? f.series_key : null;
+    readingHistorySourceFilter =
+      f.source && f.source !== "all" ? f.source : "all";
+    readingHistoryExclusionFilter = f.exclusion ?? "all";
+    readingHistoryTagFilter = f.tag ? f.tag : "all";
+    readingHistoryOwnedOnly = Boolean(f.owned_only);
+    readingHistoryFormatFilter = f.book_format;
+    readingHistoryShelfFilter = f.shelf_location ?? "";
+    readingHistoryInventoryFilter = f.inventory_status ?? "all";
+    readingHistoryConditionFilter = f.copy_condition ?? "";
+    readingHistoryAcquisitionSourceFilter = f.acquisition_source ?? "";
+    readingHistoryRecommendedByFilter = f.recommended_by ?? "";
+    readingHistoryOnLoanOnly = Boolean(f.on_loan_only);
+    readingHistoryOnHoldOnly = Boolean(f.on_hold_only);
+    readingHistoryPaceFilter = f.pace ?? "";
+    readingHistoryMoodFilters = [...(f.moods ?? [])];
+    readingHistoryMissingFilter = f.missing_metadata ?? "";
+    readingHistorySettingPlaceFilter = f.setting_place ?? "";
+    readingHistorySettingPeriodFilter = f.setting_period ?? "";
+    readingHistorySort = normalizeReadingHistorySort(f.sort);
+    immediate = false;
+    announceActionSuccess(`Applied "${preset.name}" view.`);
+  }
+
   const filteredReadingHistory = $derived(
     sortReadingHistory(
       matchingReadingHistory,
@@ -7187,6 +7347,16 @@
         </section>
       {/if}
     {/if}
+    <SavedViewsBar
+      view="history"
+      profileId={profileId ?? undefined}
+      allPresets={savedFilterPresets}
+      currentFilters={currentHistoryPresetFilters}
+      presetCounts={historyPresetCounts}
+      isPending={isPending ?? (() => false)}
+      setPending={setPending ?? (() => noopSubmit)}
+      onApply={applyHistoryFilterPreset}
+    />
     <div class={`mb-5 grid gap-3 ${readingHistoryTags.length > 0 ? "sm:grid-cols-2 lg:grid-cols-5" : "sm:grid-cols-2 lg:grid-cols-4"}`} role="group" aria-label="Filter and sort read books">
       <LabeledSelect
         id="reading-history-rating-filter"

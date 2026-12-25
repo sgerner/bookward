@@ -13,6 +13,7 @@ import {
 import {
   normalizeSavedFilterPresets,
   validateNewFilterPreset,
+  validateUpdatedFilterPreset,
   type SavedFilterPreset,
 } from "#lib/filter-presets.js";
 import { MAX_COUNTRY_LENGTH, MAX_ORIGINAL_LANGUAGE_LENGTH } from "#lib/world-coverage.js";
@@ -5340,6 +5341,75 @@ export const actions: Actions = {
       const addedName = saved?.preset?.name ?? check.name;
       return {
         message: `Saved view "${addedName}".`,
+        delta: {
+          profile: {
+            saved_filter_presets: presets,
+          },
+        },
+      };
+    } catch (error) {
+      const errMessage = message(error);
+      return fail(engineStatus(error), {
+        message: errMessage,
+        filterPresetFormError: errMessage,
+        filterPresetName: submittedName,
+      });
+    }
+  },
+  updateFilterPreset: async ({ request }) => {
+    const data = await request.formData();
+    const presetId = String(
+      data.get("id") ?? data.get("presetId") ?? "",
+    ).trim();
+    const rawName = data.get("name");
+    const rawView = data.get("view");
+    const rawFilters = data.get("filters");
+    const submittedName = typeof rawName === "string" ? rawName : "";
+    let parsedFilters: unknown = undefined;
+    if (typeof rawFilters === "string" && rawFilters.trim()) {
+      try {
+        parsedFilters = JSON.parse(rawFilters);
+      } catch {
+        return fail(400, {
+          message: "Saved view filters are invalid.",
+          filterPresetFormError: "Saved view filters are invalid.",
+          filterPresetName: submittedName,
+        });
+      }
+    }
+    const check = validateUpdatedFilterPreset({
+      id: presetId,
+      name: submittedName,
+      view: rawView,
+      filters: parsedFilters ?? {},
+    });
+    if (!check.ok) {
+      return fail(400, {
+        message: check.error,
+        filterPresetFormError: check.error,
+        filterPresetName: submittedName,
+      });
+    }
+    try {
+      const saved = await engine<{
+        preset?: SavedFilterPreset | null;
+        saved_filter_presets?: SavedFilterPreset[];
+      }>("/api/settings/filter-presets", {
+        method: "POST",
+        body: JSON.stringify({
+          operation: "update",
+          id: presetId,
+          name: check.name,
+          view: check.view,
+          ...(parsedFilters !== undefined ? { filters: check.filters } : {}),
+        }),
+      });
+      const presets = normalizeSavedFilterPresets(
+        saved?.saved_filter_presets ?? [],
+      );
+      const updatedName = saved?.preset?.name ?? check.name;
+      return {
+        message: `Updated saved view "${updatedName}".`,
         delta: {
           profile: {
             saved_filter_presets: presets,

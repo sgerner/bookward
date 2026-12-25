@@ -5,6 +5,7 @@ import {
   normalizeFilterPresetFilters,
   normalizeSavedFilterPresets,
   validateNewFilterPreset,
+  validateUpdatedFilterPreset,
   type SavedFilterPreset,
 } from "./filter-presets";
 
@@ -61,26 +62,26 @@ describe("filter-presets helpers", () => {
       expect(sameNameOtherView.filters.sort).toBeNull();
     }
 
-    const twelve: SavedFilterPreset[] = Array.from(
+    const atCap: SavedFilterPreset[] = Array.from(
       { length: MAX_SAVED_FILTER_PRESETS },
       (_, idx) => ({
         id: `preset-${idx + 1}`,
         name: `Preset ${idx + 1}`,
-        view: idx % 2 === 0 ? "discover" : "saved",
+        view: idx % 3 === 0 ? "discover" : idx % 3 === 1 ? "saved" : "history",
         filters: normalizeFilterPresetFilters(
-          idx % 2 === 0 ? "discover" : "saved",
+          idx % 3 === 0 ? "discover" : idx % 3 === 1 ? "saved" : "history",
           {},
         ),
       }),
     );
-    const thirteenth = validateNewFilterPreset({
-      name: "Preset 13",
+    const overCap = validateNewFilterPreset({
+      name: `Preset ${MAX_SAVED_FILTER_PRESETS + 1}`,
       view: "saved",
       filters: {},
-      existing: twelve,
+      existing: atCap,
     });
-    expect(thirteenth.ok).toBe(false);
-    if (!thirteenth.ok) expect(thirteenth.error).toContain("12");
+    expect(overCap.ok).toBe(false);
+    if (!overCap.ok) expect(overCap.error).toContain("24");
   });
 
   it("normalizes filters per view and matches active presets case-insensitively", () => {
@@ -537,5 +538,105 @@ describe("filter-presets helpers", () => {
         owned_only: true,
       }),
     ).toBe(false);
+  });
+
+  it("normalizes, matches, and validates Reading History presets and in-place updates", () => {
+    const validated = validateNewFilterPreset({
+      name: "Owned missing covers",
+      view: "history",
+      filters: {
+        q: "  clarke ",
+        genre: "Fantasy",
+        length: "unknown",
+        tag: "  re-read ",
+        owned_only: true,
+        book_format: "print",
+        sort: "rating_high",
+        rating: "5",
+        year: "2024",
+        author: "susanna clarke",
+        series_key: "house",
+        source: "goodreads",
+        exclusion: "excluded",
+        shelf_location: "Top shelf",
+        inventory_status: "missing",
+        copy_condition: "worn",
+        acquisition_source: "Bookshop",
+        recommended_by: "Alex",
+        on_loan_only: true,
+        on_hold_only: false,
+        pace: "slow",
+        moods: ["reflective", "mysterious", "reflective"],
+        missing_metadata: "cover_url",
+        setting_place: "London",
+        setting_period: "19th century",
+      },
+    });
+    expect(validated.ok).toBe(true);
+    if (!validated.ok) return;
+    expect(validated.view).toBe("history");
+    expect(validated.filters.length).toBe("unknown");
+    expect(validated.filters.moods).toEqual(["mysterious", "reflective"]);
+    expect(validated.filters.missing_metadata).toBe("cover_url");
+    expect(validated.filters.sort).toBe("rating_high");
+
+    const historyPreset: SavedFilterPreset = {
+      id: "owned-missing-covers",
+      name: validated.name,
+      view: "history",
+      filters: validated.filters,
+    };
+
+    expect(
+      doesPresetMatchCurrentFilters(historyPreset, {
+        ...historyPreset.filters,
+        q: "CLARKE",
+        shelf_location: "top shelf",
+        moods: ["reflective", "mysterious"],
+      }),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(historyPreset, {
+        ...historyPreset.filters,
+        missing_metadata: "page_count",
+      }),
+    ).toBe(false);
+    expect(
+      doesPresetMatchCurrentFilters(historyPreset, {
+        ...historyPreset.filters,
+        on_hold_only: true,
+      }),
+    ).toBe(false);
+
+    // Updating in place allows keeping own name even at max capacity, and rejects collisions with other presets
+    const atCap: SavedFilterPreset[] = [
+      historyPreset,
+      ...Array.from({ length: MAX_SAVED_FILTER_PRESETS - 1 }, (_, idx) => ({
+        id: `other-${idx + 1}`,
+        name: `Other ${idx + 1}`,
+        view: "history" as const,
+        filters: normalizeFilterPresetFilters("history", {}),
+      })),
+    ];
+    const selfRename = validateUpdatedFilterPreset({
+      id: historyPreset.id,
+      name: "Owned missing covers",
+      view: "history",
+      filters: { ...historyPreset.filters, missing_metadata: "page_count" },
+      existing: atCap,
+    });
+    expect(selfRename.ok).toBe(true);
+
+    const dupRename = validateUpdatedFilterPreset({
+      id: historyPreset.id,
+      name: "other 1",
+      view: "history",
+      filters: historyPreset.filters,
+      existing: atCap,
+    });
+    expect(dupRename.ok).toBe(false);
+    if (!dupRename.ok) {
+      expect(dupRename.error.toLowerCase()).toContain("already exists");
+    }
   });
 });

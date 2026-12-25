@@ -25858,14 +25858,34 @@ class SavedFilterPresetFiltersIn(BaseModel):
     tag: str = Field(default="", max_length=40)
     owned_only: bool = False
     book_format: str = Field(default="", max_length=32)
+    award: str = Field(default="", max_length=200)
+    honor_level: str = Field(default="", max_length=32)
     search_mode: str = Field(default="literal", max_length=32)
+    rating: str | None = Field(default=None, max_length=32)
+    year: str | int | None = None
+    author: str | None = Field(default=None, max_length=200)
+    series_key: str | None = Field(default=None, max_length=200)
+    source: str | None = Field(default=None, max_length=64)
+    exclusion: str | None = Field(default=None, max_length=32)
+    shelf_location: str | None = Field(default=None, max_length=120)
+    inventory_status: str | None = Field(default=None, max_length=32)
+    copy_condition: str | None = Field(default=None, max_length=32)
+    acquisition_source: str | None = Field(default=None, max_length=120)
+    recommended_by: str | None = Field(default=None, max_length=120)
+    on_loan_only: bool | None = None
+    on_hold_only: bool | None = None
+    pace: str | None = Field(default=None, max_length=32)
+    moods: list[str] | None = None
+    missing_metadata: str | None = Field(default=None, max_length=32)
+    setting_place: str | None = Field(default=None, max_length=120)
+    setting_period: str | None = Field(default=None, max_length=120)
 
 
 class SavedFilterPresetMutationIn(BaseModel):
-    operation: Literal["add", "delete"]
+    operation: Literal["add", "update", "delete"]
     id: str | None = None
     name: str | None = None
-    view: Literal["discover", "saved"] | None = None
+    view: Literal["discover", "saved", "history"] | None = None
     filters: SavedFilterPresetFiltersIn | None = None
 
 
@@ -25877,7 +25897,11 @@ def mutate_filter_presets(payload: SavedFilterPresetMutationIn):
             preset_id=payload.id,
             name=payload.name,
             view=payload.view,
-            filters=payload.filters.model_dump() if payload.filters is not None else None,
+            filters=(
+                payload.filters.model_dump(exclude_unset=True)
+                if payload.filters is not None
+                else None
+            ),
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
