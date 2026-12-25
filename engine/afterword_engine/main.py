@@ -22395,8 +22395,9 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
             )
             previous_url = decoded_previous.strip()
         upsert_setting("goodreads_rss_url", url, connection=con)
-        if not url or had_unreadable_previous or (previous_url and previous_url != url):
+        if not url or had_unreadable_previous or previous_url != url:
             bump_goodreads_rss_settings_generation(con)
+        if not url or had_unreadable_previous or (previous_url and previous_url != url):
             previous_rss_shelves = ingestion.clear_goodreads_shelf_items(
                 con,
                 sources=("goodreads_rss",),

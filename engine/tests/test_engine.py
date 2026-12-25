@@ -3535,15 +3535,18 @@ def test_sync_goodreads_rss_commits_when_same_url_resaved_mid_flight(
     assert configured["goodreads_rss_last_status"] == "succeeded"
 
 
+@pytest.mark.parametrize("initial_save", [False, True])
 def test_import_goodreads_rss_expected_generation_fences_stale_reads(
-    database, monkeypatch
+    database, monkeypatch, initial_save
 ):
     feed_url = "https://www.goodreads.com/review/list_rss/66666?key=direct&shelf=read"
-    main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=feed_url))
+    if not initial_save:
+        main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=feed_url))
     expected_gen = main.read_goodreads_rss_settings_generation()
 
     async def fake_fetch(_url: str, **_kwargs):
-        main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=""))
+        replacement = feed_url.replace("66666", "77777") if initial_save else ""
+        main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=replacement))
         return (
             _goodreads_rss_xml("Fenced Direct Read", "Direct Author", rating=4),
             "application/rss+xml",
