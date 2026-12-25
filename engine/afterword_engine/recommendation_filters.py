@@ -17,6 +17,7 @@ from typing import Any, Literal
 from .book_awards import format_award_display, normalize_honor_level_filter
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
 from .database import normalize_contributor_credit, rows
+from .genres import genre_groups
 from .identity import (
     ReadIdentityIndex,
     StartedSeriesIndex,
@@ -522,10 +523,19 @@ def _matches_recommendation_filter(
         return False
     raw_genres = _parse_json_list(item.get("genres"))
     genres = normalize_subjects(raw_genres, limit=8)
-    if genre_norm and not any(value.casefold() == genre_norm for value in genres):
-        return False
-    if excluded_norms and any(value.casefold() in excluded_norms for value in genres):
-        return False
+    if genre_norm or excluded_norms:
+        # A filter value is a raw subject or a curated "group:" genre.
+        groups = item.get("genre_groups")
+        if groups is None:
+            raw_subjects = item.get("_raw_genres")
+            groups = genre_groups(
+                raw_subjects if isinstance(raw_subjects, list) else raw_genres
+            )
+        labels = {value.casefold() for value in (*genres, *groups)}
+        if genre_norm and genre_norm not in labels:
+            return False
+        if not excluded_norms.isdisjoint(labels):
+            return False
     series_sources = (
         item["_raw_genres"]
         if isinstance(item.get("_raw_genres"), list)
