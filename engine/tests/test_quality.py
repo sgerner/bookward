@@ -118,6 +118,7 @@ def test_audit_accepts_catalog_match_and_persists_identifier(database):
     assert json.loads(description_source["source_payload"])["payload"]["opening_sentence"] == "A checked catalog summary."
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_audit_tries_source_isbn_before_title_author_search(database):
     candidate_id = add_candidate(
@@ -514,6 +515,7 @@ def test_audit_rejects_malformed_candidate_without_catalog_request(database):
     assert row("SELECT status FROM candidates WHERE id=?", (candidate_id,))["status"] == "rejected"
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_audit_circuit_breaks_google_books_rate_limit(database):
     first_id = add_candidate("Unmatched One", "Author One")
@@ -532,7 +534,7 @@ def test_audit_circuit_breaks_google_books_rate_limit(database):
     assert len(gb_route.calls) == 1
     for cid in (first_id, second_id):
         flags = json.loads(row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (cid,))["flags_json"])
-        assert "catalog_provider_rate_limited" in flags
+        assert "catalog_provider_rate_limited" not in flags
 
 
 @respx.mock
@@ -581,6 +583,7 @@ def test_audit_skips_disabled_source_candidates(database):
     assert disabled_cid not in selected_ids
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_audit_recovers_candidate_via_apple_books_when_google_books_rate_limited(database):
     candidate_id = add_candidate("Find Me Where It Ends", "Cassandra Khaw")
@@ -591,7 +594,7 @@ def test_audit_recovers_candidate_via_apple_books_when_google_books_rate_limited
             (QUALITY_VERSION, candidate_id),
         )
     respx.get(OPEN_LIBRARY_SEARCH).mock(return_value=httpx.Response(200, json={"docs": []}))
-    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(429))
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(503))
     respx.get(APPLE_BOOKS_SEARCH).mock(
         return_value=httpx.Response(
             200,
@@ -624,6 +627,7 @@ def test_audit_recovers_candidate_via_apple_books_when_google_books_rate_limited
     assert "600x600bb" in candidate["cover_url"]
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_google_books_override_preserves_openlibrary_work_id_for_read_overlap_dedupe(database):
     from afterword_engine.quality import _dedupe_and_hide
@@ -704,6 +708,7 @@ def test_google_books_override_preserves_openlibrary_work_id_for_read_overlap_de
     )
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_google_only_reissue_isbn_recovers_openlibrary_work_id_and_work_date_for_read_dedupe(database):
     from afterword_engine.database import persist_metadata_field_provenance
@@ -1356,6 +1361,7 @@ def test_audit_populates_missing_work_dates_and_preserves_source_and_mixed_prove
     ]
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_fetch_catalog_json_registers_trace_before_await_and_handles_json_edges():
     observed_mid_flight: list[dict[str, object]] = []
 
@@ -1416,13 +1422,14 @@ def test_fetch_catalog_json_registers_trace_before_await_and_handles_json_edges(
     asyncio.run(run())
 
 
+@pytest.mark.usefixtures("google_books_key")
 @pytest.mark.parametrize(
     ("provider_fn", "status_code", "payload", "expected_status"),
     [
         (_open_library_match, 429, {"error": "throttled"}, "rate_limited"),
         (_open_library_match, 403, {"error": "throttled"}, "credential_error"),
         (_open_library_match, 503, {"error": "throttled"}, "server_error"),
-        (_google_books_match, 429, {"error": "throttled"}, "rate_limited"),
+        (_google_books_match, 429, {"error": "throttled"}, "quota_paused"),
         (
             _google_books_match,
             403,
@@ -1433,7 +1440,7 @@ def test_fetch_catalog_json_registers_trace_before_await_and_handles_json_edges(
                     "errors": [{"reason": "rateLimitExceeded"}],
                 }
             },
-            "rate_limited",
+            "quota_paused",
         ),
         (
             _google_books_match,
@@ -1445,7 +1452,7 @@ def test_fetch_catalog_json_registers_trace_before_await_and_handles_json_edges(
                     "errors": [{"reason": "quotaExceeded"}],
                 }
             },
-            "rate_limited",
+            "quota_paused",
         ),
         (_google_books_match, 403, {"error": "throttled"}, "credential_error"),
         (_google_books_match, 503, {"error": "throttled"}, "server_error"),
@@ -1465,7 +1472,8 @@ def test_provider_match_rate_limit_status_sets(provider_fn, status_code, payload
             result = await provider_fn("A Book", "A Writer", client, trace=trace, **kwargs)
         assert result is None
         assert len(trace) == 1
-        assert trace[0]["http_status"] == status_code
+        if expected_status != "quota_paused":
+            assert trace[0]["http_status"] == status_code
         assert trace[0]["status"] == expected_status
         assert "secret-google-key" not in json.dumps(trace)
 
@@ -2588,6 +2596,7 @@ def test_audit_count_only_dry_run_time_budget_progress_and_endpoints(database, m
     assert "candidate_quality_recovery" in requeued
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_partial_outage_non_empty_surviving_description_preserves_existing_description(database):
     existing_cid = add_candidate("Home", "Marilynne Robinson", isbn13="9780312428549")
@@ -2990,6 +2999,7 @@ def test_audit_matches_apple_books_audiobooks_and_filters_container_genres(datab
     assert json.loads(generic_candidate["genres"]) == []
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_audit_dedupes_cross_feed_duplicates_sharing_apple_books_work_id(database):
     ebook_feed_id = add_candidate("Glass Peninsula", "Maren Solis")
@@ -3002,7 +3012,7 @@ def test_audit_dedupes_cross_feed_duplicates_sharing_apple_books_work_id(databas
         )
 
     respx.get(OPEN_LIBRARY_SEARCH).mock(return_value=httpx.Response(200, json={"docs": []}))
-    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(429))
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(503))
     respx.get(APPLE_BOOKS_SEARCH).mock(
         return_value=httpx.Response(
             200,
@@ -3049,6 +3059,7 @@ def test_audit_dedupes_cross_feed_duplicates_sharing_apple_books_work_id(databas
     assert audio_feed_id not in {item["id"] for item in recommendation_list(status="decisions", limit=None)}
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_audit_skips_apple_books_for_isbn_when_primaries_healthy_but_falls_back_during_outage(database):
     healthy_isbn_id = add_candidate(
@@ -3092,7 +3103,7 @@ def test_audit_skips_apple_books_for_isbn_when_primaries_healthy_but_falls_back_
                             "trackId": 6758952748,
                             "trackName": "Outage ISBN Candidate",
                             "artistName": "Cassandra Khaw",
-                            "description": "Matched via Apple fallback during Google Books 429.",
+                            "description": "Matched via Apple fallback during Google Books outage.",
                         }
                     ]
                 },
@@ -3126,7 +3137,7 @@ def test_audit_skips_apple_books_for_isbn_when_primaries_healthy_but_falls_back_
             (QUALITY_VERSION, outage_isbn_id),
         )
     ol_route.mock(return_value=httpx.Response(200, json={"docs": []}))
-    gb_route.mock(return_value=httpx.Response(429))
+    gb_route.mock(return_value=httpx.Response(503))
 
     outage_result = asyncio.run(audit_candidates(only_pending=True))
     outage_quality = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (outage_isbn_id,))
@@ -3351,6 +3362,7 @@ def test_audit_classifies_apple_books_429_and_503_as_retryable_outages(database)
     assert {first_429_id, second_429_id, service_503_id} <= due_ids
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_apple_books_outage_fallback_backfills_primary_identifiers_after_recovery(database):
     backfill_id = add_candidate("Recoverable Primary Work", "Clara Vance")
@@ -4923,6 +4935,7 @@ def test_title_similarity_blocks_cross_volume_matches_and_preserves_same_volume_
     assert _title_similarity("Caliban's War (The Expanse, #2)", "Caliban's War") >= 0.82
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_catalog_search_queries_preserve_volume_tokens_and_strip_format_noise():
     ol_queries: list[str] = []
     gb_queries: list[str] = []
@@ -6905,6 +6918,7 @@ def test_audit_persists_series_only_openlibrary_provenance_and_preserves_source_
     assert json.loads(after_reconcile["genres"]) == ["Literary fiction"]
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_audit_does_not_persist_series_tags_from_mismatched_isbn_openlibrary_record(database):
     candidate_id = add_candidate("The Hero of Ages", "Brandon Sanderson", isbn13="9780765316899")

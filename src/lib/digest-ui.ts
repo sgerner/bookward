@@ -1,4 +1,5 @@
 import type { SavedFilterPreset } from "./filter-presets.js";
+import { genreLabel } from "./genres.js";
 
 export type DigestChannel = "discord" | "email" | "webhook";
 export type WebhookFormat = "json" | "text";
@@ -361,8 +362,8 @@ export function formatDigestPresetSummary(preset: SavedFilterPreset): string {
     parts.push("Followed authors");
   if (f.series_mode === "standalone") parts.push("Standalone");
   else if (f.series_mode === "started_series") parts.push("Started series");
-  if (f.genre) parts.push(f.genre);
-  if (f.exclude_genres.length === 1) parts.push(`Excludes ${f.exclude_genres[0]}`);
+  if (f.genre) parts.push(genreLabel(f.genre));
+  if (f.exclude_genres.length === 1) parts.push(`Excludes ${genreLabel(f.exclude_genres[0])}`);
   else if (f.exclude_genres.length > 1)
     parts.push(`Excludes ${f.exclude_genres.length} genres`);
   if (f.length === "short") parts.push("Short (<300 pages)");

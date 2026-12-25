@@ -6,6 +6,7 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 
+from afterword_engine import google_books_access
 from afterword_engine import covers
 from afterword_engine import ingestion
 from afterword_engine.config import settings
@@ -730,6 +731,7 @@ def test_source_description_is_preserved_and_legacy_opening_upgrade_is_exact_rec
     assert curated_value["description"] == "Publisher copy that does not match the catalog opening."
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_metadata_resolver_uses_verified_per_field_fallback_and_merges_catalog_subjects():
     def handler(request):
         if request.url.host == "openlibrary.org" and request.url.path == "/search.json":
@@ -848,6 +850,7 @@ def test_configured_google_books_key_is_sent_but_never_added_to_provenance():
     assert metadata["metadata_provenance"]["fetch_trace"][-1]["provider"] == "google_books"
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_google_books_rate_limit_is_explicit_in_fetch_trace():
     def handler(request):
         if request.url.host == "openlibrary.org":
@@ -866,12 +869,12 @@ def test_google_books_rate_limit_is_explicit_in_fetch_trace():
         trace for trace in metadata["metadata_provenance"]["fetch_trace"]
         if trace["provider"] == "google_books"
     )
-    assert google_trace["status"] == "rate_limited"
-    assert google_trace["http_status"] == 429
+    assert google_trace["status"] == "quota_paused"
     assert "quota exceeded" not in json.dumps(metadata["metadata_provenance"])
 
 
-def test_quality_quarantines_rate_limited_lookup_as_provider_unavailable():
+@pytest.mark.usefixtures("google_books_key")
+def test_quality_does_not_flag_an_outage_when_google_refuses_for_quota():
     def handler(request):
         if request.url.host == "openlibrary.org":
             return httpx.Response(200, json={"docs": []})
@@ -895,15 +898,12 @@ def test_quality_quarantines_rate_limited_lookup_as_provider_unavailable():
     result = asyncio.run(run())
 
     assert result["quality_status"] == "quarantine"
-    assert "catalog_provider_unavailable" in result["flags"]
-    assert "catalog_provider_rate_limited" in result["flags"]
-    assert "catalog_unmatched" not in result["flags"]
+    assert "catalog_provider_rate_limited" not in result["flags"]
     trace = next(
         item for item in result["metadata_provenance"]["fetch_trace"]
         if item["provider"] == "google_books"
     )
-    assert trace["status"] == "rate_limited"
-    assert trace["http_status"] == 429
+    assert trace["status"] == "quota_paused"
 
 
 def _fallback_test_query(request):
@@ -940,6 +940,7 @@ def _fallback_test_record(provider):
     )
 
 
+@pytest.mark.usefixtures("google_books_key")
 @pytest.mark.parametrize("failing_provider", ["openlibrary", "google_books"])
 @pytest.mark.parametrize("failure", ["429", "500", "transport"])
 def test_quality_does_not_text_retry_an_unavailable_isbn_provider_but_uses_other_provider(
@@ -979,6 +980,7 @@ def test_quality_does_not_text_retry_an_unavailable_isbn_provider_but_uses_other
     assert (other_provider, "title") in calls
 
 
+@pytest.mark.usefixtures("google_books_key")
 @pytest.mark.parametrize("failing_provider", ["openlibrary", "google_books"])
 @pytest.mark.parametrize("failure", ["429", "500", "transport"])
 def test_metadata_resolver_does_not_text_retry_an_unavailable_isbn_provider(
@@ -1017,6 +1019,7 @@ def test_metadata_resolver_does_not_text_retry_an_unavailable_isbn_provider(
     assert (other_provider, "title") in calls
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_complete_existing_candidate_skips_redundant_title_provider_searches():
     requested_isbn = "9780307474278"
     seen = []
@@ -1283,6 +1286,7 @@ def test_openlibrary_release_date_provenance_tracks_actual_source_field(
         assert payload["publication_date_source_field"] == source_field
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_quality_release_date_ranking_preserves_openlibrary_year_precision():
     requested_isbn = "9780307474278"
     seen_queries: list[tuple[str, dict[str, list[str]]]] = []
@@ -1351,6 +1355,7 @@ def test_quality_release_date_ranking_preserves_openlibrary_year_precision():
     assert ol_payload["publication_date_source_field"] == ""
 
 
+@pytest.mark.usefixtures("google_books_key")
 @pytest.mark.parametrize(
     ("ol_doc_fields", "expected_date", "expected_kind", "expected_source_field"),
     [
@@ -1467,6 +1472,7 @@ def test_openlibrary_work_dates_outrank_storefront_edition_dates(
     assert cover_match["metadata_provenance"]["fields"]["release_date"]["source_field"] == expected_source_field
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_edition_release_dates_still_rank_by_precision_when_openlibrary_lacks_work_date():
     requested_isbn = "9780307474278"
 
@@ -1543,6 +1549,7 @@ def test_edition_release_dates_still_rank_by_precision_when_openlibrary_lacks_wo
     assert cover_match["release_date_provider"] in {"google_books", "apple_books"}
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_isbn_search_rejects_returned_identifiers_that_contradict_query():
     wrong_isbn = "9780061120084"
     requested_isbn = "9780307474278"
@@ -1787,6 +1794,7 @@ def test_resolve_catalog_match_prefers_verified_isbn_synopsis_and_blocks_foreign
     assert match["provider_lookup_unavailable"] is False
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_resolvers_call_google_books_without_waiting_on_openlibrary_slot_and_preserve_trace_order(
     monkeypatch,
 ):
@@ -1903,6 +1911,7 @@ def test_resolvers_call_google_books_without_waiting_on_openlibrary_slot_and_pre
     ]
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_provisional_isbn_skips_quality_fallback_and_runs_metadata_fallbacks_concurrently(
     monkeypatch,
 ):
@@ -2006,6 +2015,7 @@ def _without_fetched_at(value):
     return value
 
 
+@pytest.mark.usefixtures("google_books_key")
 @pytest.mark.parametrize("resolver_kind", ["quality", "covers"])
 def test_concurrent_workers_space_openlibrary_starts_with_fake_clock_without_blocking_google(
     monkeypatch, resolver_kind
@@ -2108,6 +2118,7 @@ def test_concurrent_workers_space_openlibrary_starts_with_fake_clock_without_blo
     assert ol_starts == [10.0 + offset for offset in range(expected_ol_starts)]
 
 
+@pytest.mark.usefixtures("google_books_key")
 @pytest.mark.parametrize(
     ("failing_provider", "failure_mode"),
     [
@@ -2195,9 +2206,13 @@ def test_concurrent_lookup_preserves_surviving_provider_when_other_fails(
         if failure_mode == "http_503"
         else "http_error"
     )
+    if failing_provider == "google_books" and failure_mode == "http_429":
+        expected_failure_status = "quota_paused"
     expected_audit_failure_status = expected_failure_status
     expected_audit_flags = (
-        ["catalog_provider_rate_limited", "catalog_provider_unavailable"]
+        []
+        if expected_failure_status == "quota_paused"
+        else ["catalog_provider_rate_limited", "catalog_provider_unavailable"]
         if failure_mode == "http_429"
         else ["catalog_provider_unavailable"]
     )
@@ -2264,10 +2279,12 @@ def test_concurrent_lookup_preserves_surviving_provider_when_other_fails(
                 )
             return first, second
 
+    google_books_access.reset_pauses()
     audit_result, skipped_followup = asyncio.run(run_audit())
     assert audit_result["quality_status"] == "accepted"
     assert audit_result["provider"] == expected_survivor
-    assert audit_result["provider_lookup_unavailable"] is True
+    paused = expected_failure_status == "quota_paused"
+    assert audit_result["provider_lookup_unavailable"] is not paused
     assert audit_result["flags"] == expected_audit_flags
     audit_traces = audit_result["metadata_provenance"]["fetch_trace"]
     assert [t["provider"] for t in audit_traces] == ["openlibrary", "google_books"]
@@ -2275,16 +2292,18 @@ def test_concurrent_lookup_preserves_surviving_provider_when_other_fails(
     assert failed_audit_trace["status"] == expected_audit_failure_status
     if skipped_followup is not None:
         assert skipped_followup["quality_status"] == "accepted"
-        assert skipped_followup["provider_lookup_unavailable"] is True
+        assert skipped_followup["provider_lookup_unavailable"] is not paused
         assert skipped_followup["flags"] == expected_audit_flags
         skipped_gb_trace = next(
             t for t in skipped_followup["metadata_provenance"]["fetch_trace"]
             if t["provider"] == "google_books"
         )
-        assert skipped_gb_trace["skipped"] is True
-        assert skipped_gb_trace["status"] == "rate_limited"
+        assert skipped_gb_trace["status"] == expected_audit_failure_status
+        if not paused:
+            assert skipped_gb_trace["skipped"] is True
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_metadata_lookup_strips_format_and_series_suffixes_while_preserving_verification():
     assert covers.METADATA_NORMALIZATION_VERSION == "catalog-metadata-v1"
     ol_titles: list[str] = []
@@ -2560,6 +2579,7 @@ def test_resolve_book_metadata_rejects_longer_spanish_record_for_english_book():
     assert secret_key not in json.dumps(metadata["metadata_provenance"])
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_resolve_book_metadata_rejects_longer_study_guide_and_avoids_local_quality_rejection(
     tmp_path, monkeypatch
 ):
@@ -2889,6 +2909,7 @@ def test_covers_folded_title_and_author_matching_predicates():
     assert not covers._author_matches("Herbert", ["Frank Herbert"])
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_catalog_lookups_strip_author_role_tags_and_match_folded_variants_and_share_cache():
     ol_author_params = []
     gb_queries = []

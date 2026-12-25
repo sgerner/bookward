@@ -24,6 +24,7 @@ from urllib.parse import urlencode, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from . import google_books_access
 from .catalog_guards import (
     catalog_derivative_subjects_conflict,
     catalog_language_allowed,
@@ -897,14 +898,18 @@ async def _lookup_google_books_record(
         "query_kind": "isbn" if isbn else "title_author",
         "status": "request_error",
     }
+    if not google_books_api_key:
+        return {}
     if not isbn and (not _normalized_title(title) or _is_unknown_cover_author(query_author)):
         trace["status"] = "skipped"
         return {"_fetch_trace": trace}
+    if not google_books_access.available(google_books_api_key):
+        trace["status"] = google_books_access.PAUSED_STATUS
+        return {"_fetch_trace": trace}
     params = {"q": f"isbn:{isbn}" if isbn else f"intitle:{query_title[:300]} inauthor:{query_author[:200]}", "maxResults": 5}
-    if google_books_api_key:
-        # Google Books accepts credentials as a query parameter. The URL is
-        # intentionally excluded from traces and logs so this stays private.
-        params["key"] = google_books_api_key
+    # Google Books accepts credentials as a query parameter. The URL is
+    # intentionally excluded from traces and logs so this stays private.
+    params["key"] = google_books_api_key
     try:
         if client is None:
             async with metadata_client() as owned_client:
@@ -933,6 +938,9 @@ async def _lookup_google_books_record(
                 content_type_error="Google Books returned an unsupported content type",
                 size_error="Google Books response is too large",
             )
+        if google_books_access.note_quota_response(google_books_api_key, response):
+            trace["status"] = google_books_access.PAUSED_STATUS
+            return {"_fetch_trace": trace}
         trace["http_status"] = response.status_code
         if response.is_error:
             trace["status"] = _classify_catalog_http_error(response)
@@ -1273,7 +1281,10 @@ async def resolve_book_metadata(
                 # is never accepted when its returned identifier disagrees.
                 # Do not repeat a failed provider request immediately with a
                 # broader query; it cannot recover from an outage in this job.
-                if isinstance(trace, dict) and trace.get("status") in _CATALOG_PROVIDER_FAILURE_STATUSES:
+                if isinstance(trace, dict) and (
+                    trace.get("status") in _CATALOG_PROVIDER_FAILURE_STATUSES
+                    or trace.get("status") == google_books_access.PAUSED_STATUS
+                ):
                     return None, provider_traces
                 record = await cached_lookup("")
                 trace = record.get("_fetch_trace")
@@ -2147,12 +2158,13 @@ async def _search_google_books_matches(
     client: httpx.AsyncClient,
     google_books_api_key: str = "",
 ) -> list[dict[str, object]]:
+    if not google_books_access.available(google_books_api_key):
+        return []
     params: dict[str, object] = {
         "q": f"isbn:{isbn_query}" if isbn_query else query[:300],
         "maxResults": max(limit, 8),
+        "key": google_books_api_key,
     }
-    if google_books_api_key:
-        params["key"] = google_books_api_key
     try:
         response = await stream_response_async(
             client,
@@ -2166,6 +2178,8 @@ async def _search_google_books_matches(
             content_type_error="Google Books returned an unsupported content type",
             size_error="Google Books response is too large",
         )
+        if google_books_access.note_quota_response(google_books_api_key, response):
+            return []
         if response.is_error:
             return []
         payload = response.json()

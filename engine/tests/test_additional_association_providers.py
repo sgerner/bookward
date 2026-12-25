@@ -332,6 +332,7 @@ def test_librarything_default_metadata_client_attributes_requests_without_consum
     assert metadata.call_count == 2
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_google_preview_honors_cache_control_without_sqlite_persistence(database, monkeypatch):
     public_dns(monkeypatch)
@@ -384,6 +385,7 @@ def test_google_preview_honors_cache_control_without_sqlite_persistence(database
     assert row("SELECT COUNT(*) count FROM association_evidence")["count"] == 0
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_google_no_cache_header_fetches_again(database, monkeypatch):
     public_dns(monkeypatch)
@@ -692,6 +694,7 @@ def test_fetch_pinned_association_json_enforces_guards_and_on_response_boundary(
     }
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_clients_preserve_byte_caps_mapping_guards_and_google_ttl_boundary(
     database, monkeypatch

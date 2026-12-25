@@ -265,6 +265,7 @@ def test_librarything_recommendations_does_not_stall_event_loop_under_write_lock
     assert max_lag_ms < 80.0, f"Event loop stalled for {max_lag_ms:.2f} ms under write lock"
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_preview_google_book_associations_does_not_stall_event_loop_under_write_lock(
     isolated_env, monkeypatch: pytest.MonkeyPatch
 ):

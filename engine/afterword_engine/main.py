@@ -21,7 +21,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, quote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from contextlib import asynccontextmanager, suppress
 import httpx
@@ -34,6 +34,7 @@ from fastapi.routing import APIRoute
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
+from . import google_books_access, source_fetch_state
 from .config import settings
 from .atom_feed import (
     ATOM_MEDIA_TYPE,
@@ -44,6 +45,17 @@ from .atom_feed import (
     serialize_atom_feed,
     shortlist_post_sort_for_preset,
     sort_shortlist_feed_items,
+)
+from .opds_feed import (
+    OPDS_ACQUISITION_LINK_TYPE,
+    OPDS_ACQUISITION_MEDIA_TYPE,
+    OPDS_NAVIGATION_LINK_TYPE,
+    OPDS_NAVIGATION_MEDIA_TYPE,
+    OPENSEARCH_MEDIA_TYPE,
+    OpdsNavigationEntry,
+    serialize_opds_acquisition_feed,
+    serialize_opds_navigation_feed,
+    serialize_opensearch_description,
 )
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
 from .contrast import rank_contrast_recommendations
@@ -486,6 +498,7 @@ from .digest import (
     digest_is_due,
     digest_preview,
     has_digest_channel_credentials,
+    is_digest_unsupported_semantic_preset,
     retry_delivery,
     safe_digest_settings,
     send_digest,
@@ -621,6 +634,7 @@ from .llm_reranker import (
 
 rerank_with_llm_sync = _default_rerank_with_llm_sync
 from dataclasses import replace as dataclass_replace
+from .genres import genre_groups
 from .identity import (
     AsymmetricIdentityLookup,
     ReadIdentityIndex,
@@ -2108,6 +2122,8 @@ def _record_source_scan_error(source_id: int, message: str) -> None:
 async def _score_all_for_current_settings() -> tuple[int, bool]:
     fresh_config = await asyncio.to_thread(private_settings)
     fresh_fence = embedding_target_fence_from_settings(fresh_config)
+    # Stays stale if scoring fails or is superseded, so the next sync retries.
+    await asyncio.to_thread(_set_scores_fresh, False)
     try:
         with embedding_target_fence_scope(fresh_fence):
             scored = await score_all(
@@ -2118,7 +2134,25 @@ async def _score_all_for_current_settings() -> tuple[int, bool]:
             )
     except EmbeddingTargetSupersededError:
         return 0, True
+    await asyncio.to_thread(_set_scores_fresh, True)
     return scored, False
+
+
+def _quality_statuses() -> list[tuple[int, str]]:
+    return [
+        (item["candidate_id"], item["quality_status"])
+        for item in rows(
+            "SELECT candidate_id,quality_status FROM candidate_quality ORDER BY candidate_id"
+        )
+    ]
+
+
+def _set_scores_fresh(fresh: bool) -> None:
+    with transaction() as con:
+        if fresh:
+            source_fetch_state.mark_scores_fresh(con)
+        else:
+            source_fetch_state.mark_scores_stale(con)
 
 
 @fenced_async
@@ -2192,9 +2226,10 @@ async def handle_job(kind: str):
         elif provider_name == "google_books":
             # Google results remain process-memory-only. The job records a
             # provider run and counts edges but never stores Google content.
-            assoc_provider = GoogleBooksAssociatedProvider(
-                config.get("association_google_books_api_key", "")
+            google_books_api_key, _source = await asyncio.to_thread(
+                google_books_access.effective_api_key
             )
+            assoc_provider = GoogleBooksAssociatedProvider(google_books_api_key)
             assoc_result = await run_association_provider(assoc_provider, reads, persist=False)
         else:
             raise ValueError("Unknown association provider")
@@ -2516,6 +2551,10 @@ async def handle_job(kind: str):
                 if item["lifecycle"] == "permanent" or not _one_time_source_completed(item)
             ]
         succeeded_source_ids: list[int] = []
+        sources_changed = False
+        statuses_before = await asyncio.to_thread(_quality_statuses)
+        if kind == "sync_due":
+            sources = [{**item, "_skip_unchanged": True} for item in sources]
         if sources:
             async with source_sync_context(len(sources)) as sync_batch:
                 async def _scan_synced_source(index: int, source: dict[str, Any]):
@@ -2548,6 +2587,10 @@ async def handle_job(kind: str):
                             task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
                     raise
+            sources_changed = any(
+                not source.get("_unchanged") and error is None
+                for source, (_, _, error) in zip(sources, results)
+            )
             for source_id, collected, error in results:
                 total += collected
                 if error is not None:
@@ -2579,7 +2622,23 @@ async def handle_job(kind: str):
             await asyncio.to_thread(_reset_synced_outage_quarantines, succeeded_source_ids)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         post_audit = await asyncio.to_thread(_enqueue_post_audit_jobs)
-        scored, score_superseded = await _score_all_for_current_settings()
+        # Compare net statuses: retrying an outage quarantine flips a book to
+        # pending and back, and re-audits count books whose status did not move.
+        inputs_changed = bool(
+            sources_changed
+            or metadata
+            or quality.get("deduped")
+            or quality.get("enriched")
+            or statuses_before != await asyncio.to_thread(_quality_statuses)
+        )
+        if (
+            kind == "sync_due"
+            and not inputs_changed
+            and await asyncio.to_thread(source_fetch_state.scores_are_fresh)
+        ):
+            scored, score_superseded = 0, False
+        else:
+            scored, score_superseded = await _score_all_for_current_settings()
         digest_job_id = (
             None
             if score_superseded
@@ -2690,6 +2749,7 @@ async def _engine_lifespan(app):
             LOGGER.exception("Could not initialize profile legacy during startup")
     try:
         migrate_auth_registry_key()
+        google_books_access.reseal_install_key()
     except Exception:
         LOGGER.exception("Could not initialize auth registry key during startup")
     for profile_id in identity_store.profile_ids():
@@ -6641,13 +6701,12 @@ def feed_token_list():
 
 
 def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
-    seen: dict[str, str] = {}
+    """Curated genre filter values with at least one book among ``items``."""
+
+    groups: set[str] = set()
     for item in items:
-        for genre in normalize_subjects(_parse_json_list(item.get("genres")), limit=8):
-            cleaned = str(genre).strip()
-            if cleaned:
-                seen.setdefault(cleaned.casefold(), cleaned)
-    return sorted(seen.values(), key=lambda value: (value.casefold(), value))
+        groups.update(genre_groups(_parse_json_list(item.get("genres"))))
+    return sorted(groups)
 
 
 def _overview_recommendation_genres(
@@ -6933,6 +6992,7 @@ def _format_recommendation_item(
     else:
         formatted["known_author"] = bool(formatted.get("known_author", False))
     formatted["genres"] = normalize_subjects(raw_genres, limit=8)
+    formatted["genre_groups"] = list(genre_groups(raw_genres))
     formatted["setting_places"] = normalize_setting_facets(
         formatted.get("setting_places"), limit=METADATA_SETTING_PLACE_LIMIT
     )
@@ -9862,7 +9922,7 @@ def _overview_decision_archive_in_snapshot(
 
     page_ids: list[int] = []
     visible_count = 0
-    genre_names: dict[str, str] = {}
+    decision_genres: set[str] = set()
     cursor = connection.execute(query, params)
     while batch := cursor.fetchmany(256):
         for item in batch:
@@ -9881,10 +9941,7 @@ def _overview_decision_archive_in_snapshot(
             visible_count += 1
             if visible_count <= limit:
                 page_ids.append(int(item["id"]))
-            for genre in normalize_subjects(_parse_json_list(item["genres"]), limit=8):
-                cleaned = str(genre).strip()
-                if cleaned:
-                    genre_names.setdefault(cleaned.casefold(), cleaned)
+            decision_genres.update(genre_groups(_parse_json_list(item["genres"])))
 
     decisions: list[dict[str, Any]] = []
     if page_ids:
@@ -9918,10 +9975,7 @@ def _overview_decision_archive_in_snapshot(
         ):
             decisions.append(_format_recommendation_item(item))
 
-    decision_genres = sorted(
-        genre_names.values(), key=lambda value: (value.casefold(), value)
-    )
-    return decisions, visible_count > limit, decision_genres
+    return decisions, visible_count > limit, sorted(decision_genres)
 
 def _overview_job_state(connection) -> tuple[dict[str, bool], dict[str, object]]:
     rows = connection.execute(
@@ -17535,6 +17589,7 @@ def recommendation_list(
         raw_genres = _parse_json_list(item.get("genres"))
         item["_raw_genres"] = raw_genres
         item["genres"] = normalize_subjects(raw_genres, limit=8)
+        item["genre_groups"] = list(genre_groups(raw_genres))
         item["setting_places"] = normalize_setting_facets(
             item.get("setting_places"), limit=METADATA_SETTING_PLACE_LIMIT
         )
@@ -22406,8 +22461,9 @@ async def search_check_book(
             400,
             "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
         )
-    private = await asyncio.to_thread(private_settings)
-    google_books_api_key = str(private.get("association_google_books_api_key") or "").strip()
+    google_books_api_key, _source = await asyncio.to_thread(
+        google_books_access.effective_api_key
+    )
     matches = await search_catalog_books(
         cleaned_query,
         limit=limit,
@@ -23181,94 +23237,6 @@ def update_nyt_settings(payload: NYTApiKeyIn):
     return {"saved": True, "api_key_set": bool(api_key)}
 
 
-def _clear_google_books_metadata_lockouts(con) -> bool:
-    requeued_fallbacks = con.execute(
-        """UPDATE candidate_quality
-        SET audited_at=NULL,
-            metadata_checked_at=NULL,
-            metadata_retry_status='',
-            updated_at=CURRENT_TIMESTAMP
-        WHERE quality_status='accepted'
-          AND flags_json LIKE '%catalog_primary_unavailable%'
-          AND (
-            metadata_retry_status IN ('google_books_transient', 'google_books_error')
-            OR provider='apple_books'
-          )
-          AND candidate_id IN (
-            SELECT id FROM candidates WHERE status!='rejected'
-          )"""
-    ).rowcount
-    con.execute(
-        """UPDATE candidate_quality
-        SET metadata_checked_at=NULL,
-            metadata_retry_status='',
-            updated_at=CURRENT_TIMESTAMP
-        WHERE metadata_checked_at IS NOT NULL
-          AND metadata_retry_status IN ('google_books_transient', 'google_books_error')
-          AND candidate_id IN (
-            SELECT id FROM candidates WHERE status!='rejected'
-          )"""
-    )
-    requeued_quarantines = con.execute(
-        """UPDATE candidate_quality
-        SET quality_status='pending',
-            metadata_retry_status='',
-            updated_at=CURRENT_TIMESTAMP
-        WHERE quality_status='quarantine'
-          AND metadata_retry_status IN ('google_books_transient', 'google_books_error')
-          AND (
-            flags_json LIKE '%catalog_provider_unavailable%'
-            OR flags_json LIKE '%catalog_provider_rate_limited%'
-          )
-          AND candidate_id IN (
-            SELECT id FROM candidates WHERE status!='rejected'
-          )"""
-    ).rowcount
-    con.execute(
-        """UPDATE read_metadata
-        SET metadata_checked_at=NULL
-        WHERE metadata_checked_at IS NOT NULL
-          AND (
-            description=''
-            OR cover_url='' OR cover_url LIKE '%/b/isbn/%'
-            OR cover_url LIKE 'https://placehold.co/%'
-            OR release_date=''
-            OR CASE WHEN json_valid(genres) THEN json_array_length(genres) ELSE 0 END=0
-          )
-          AND EXISTS (
-            SELECT 1
-            FROM json_each(
-              CASE
-                WHEN json_valid(metadata_provenance)
-                  AND json_type(metadata_provenance, '$.last_attempt.fetch_trace')='array'
-                THEN json_extract(metadata_provenance, '$.last_attempt.fetch_trace')
-                WHEN json_valid(metadata_provenance)
-                  AND json_type(metadata_provenance, '$.fetch_trace')='array'
-                THEN json_extract(metadata_provenance, '$.fetch_trace')
-                ELSE '[]'
-              END
-            )
-            WHERE json_extract(value, '$.provider')='google_books'
-              AND (
-                json_extract(value, '$.status') IN (
-                  'credential_error',
-                  'rate_limited',
-                  'server_error',
-                  'request_error',
-                  'timeout',
-                  'provider_unavailable'
-                )
-                OR json_extract(value, '$.http_status') IN (400, 401, 403, 408, 429)
-                OR (
-                  json_type(value, '$.http_status')='integer'
-                  AND json_extract(value, '$.http_status')>=500
-                )
-              )
-          )"""
-    )
-    return bool(requeued_fallbacks or requeued_quarantines)
-
-
 def _queue_google_books_metadata_recovery(*, requeued_quality: bool) -> dict[str, str | int | None]:
     job_ids: dict[str, str | int | None] = {
         "metadata": enqueue_job("metadata", dedupe=True),
@@ -23281,6 +23249,38 @@ def _queue_google_books_metadata_recovery(*, requeued_quality: bool) -> dict[str
         )
         job_ids["candidate_quality_recovery"] = recovery_job_id
     return job_ids
+
+
+@app.put("/admin/google-books-key")
+async def update_install_google_books_key(payload: GoogleBooksKeyIn, request: Request):
+    _require_admin(request)
+    api_key = "" if payload.clear else (payload.api_key or "").strip()
+    if not api_key and not payload.clear:
+        raise HTTPException(400, "Enter a Google Books API key.")
+    validation: dict[str, str] = {}
+    if api_key:
+        try:
+            validation = await validate_google_books_api_key(api_key)
+        except ValueError as exc:
+            raise HTTPException(400, safe_error_message(exc)) from exc
+    await asyncio.to_thread(google_books_access.save_install_key, api_key)
+    await asyncio.to_thread(
+        google_books_access.recover_profiles_using_install_key,
+        retry_sparse=bool(api_key),
+        queue=lambda requeued: _queue_google_books_metadata_recovery(
+            requeued_quality=requeued
+        ),
+    )
+    private = await asyncio.to_thread(private_settings)
+    return {
+        "saved": True,
+        **await asyncio.to_thread(_google_books_key_status, private, []),
+        **(
+            {"validation_warning": validation["warning"]}
+            if validation.get("warning")
+            else {}
+        ),
+    }
 
 
 @app.put("/api/settings/google-books")
@@ -23310,7 +23310,7 @@ async def update_google_books_settings(payload: GoogleBooksKeyIn):
                     "association_google_books_api_key", api_key, connection=con
                 )
             if submitted_new_key:
-                requeued_quality = _clear_google_books_metadata_lockouts(con)
+                requeued_quality = google_books_access.clear_metadata_lockouts(con, retry_sparse=True)
     job_ids = (
         _queue_google_books_metadata_recovery(requeued_quality=requeued_quality)
         if submitted_new_key
@@ -23319,6 +23319,13 @@ async def update_google_books_settings(payload: GoogleBooksKeyIn):
     return {
         "saved": True,
         "google_books_api_key_set": bool(api_key),
+        "google_books_key_source": (
+            "profile"
+            if api_key
+            else "install"
+            if google_books_access.read_install_key()[0]
+            else "none"
+        ),
         **({"job_ids": job_ids} if job_ids else {}),
         **(
             {
@@ -25167,7 +25174,7 @@ async def update_association_settings(payload: AssociationSettingsIn):
     with transaction() as con:
         upsert_settings(filtered_values, connection=con)
         if submitted_new_google_key:
-            requeued_quality = _clear_google_books_metadata_lockouts(con)
+            requeued_quality = google_books_access.clear_metadata_lockouts(con, retry_sparse=True)
     if submitted_new_google_key:
         _queue_google_books_metadata_recovery(requeued_quality=requeued_quality)
     return {
@@ -25212,16 +25219,16 @@ def run_associations(provider: str):
     return {"job_id": enqueue_job(f"association:{normalized}")}
 
 
-def _load_google_books_preview_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    return private_settings(), rows("SELECT * FROM reads ORDER BY id")
+def _load_google_books_preview_inputs() -> tuple[str, list[dict[str, Any]]]:
+    return google_books_access.effective_api_key()[0], rows("SELECT * FROM reads ORDER BY id")
 
 
 @app.post("/api/associations/google_books/preview")
 async def preview_google_book_associations():
     """Return ephemeral Google associations without writing provider content."""
 
-    config, reads = await asyncio.to_thread(_load_google_books_preview_inputs)
-    provider = GoogleBooksAssociatedProvider(config.get("association_google_books_api_key", ""))
+    api_key, reads = await asyncio.to_thread(_load_google_books_preview_inputs)
+    provider = GoogleBooksAssociatedProvider(api_key)
     try:
         associations = await provider.collect(reads)
     except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
@@ -25335,6 +25342,21 @@ def safe_llm_rerank_settings(connection=None, private=None) -> dict:
     }
 
 
+def _google_books_key_status(private, unreadable_secrets) -> dict[str, object]:
+    """Say which Google Books key applies, without ever returning one."""
+
+    install_key, unreadable = google_books_access.read_install_key()
+    own = bool(private.get("association_google_books_api_key"))
+    return {
+        "google_books_api_key_set": own,
+        "google_books_key_source": (
+            "profile" if own else "install" if install_key else "none"
+        ),
+        "google_books_install_key_set": bool(install_key),
+        "google_books_install_key_unreadable": unreadable,
+    }
+
+
 def safe_settings(
     *,
     include_api_tokens: bool = True,
@@ -25369,7 +25391,7 @@ def safe_settings(
         "goodreads_rss_last_error": private.get("goodreads_rss_last_error", ""),
         "librarr_media_type": media_type,
         "nyt_api_key_set": bool(private.get("nyt_api_key")),
-        "google_books_api_key_set": bool(private.get("association_google_books_api_key")),
+        **_google_books_key_status(private, unreadable_secrets),
         "source_sync_interval_hours": source_sync_interval_hours(private),
         "digest": digest,
         "associations": safe_association_settings(connection, private),
@@ -25496,6 +25518,35 @@ def revoke_feed_token(token_id: int):
     return _revoke_feed_token(token_id)
 
 
+def _render_xml_feed_response(
+    request: Request,
+    *,
+    xml_bytes: bytes,
+    media_type: str,
+) -> Response:
+    etag = compute_feed_etag(xml_bytes)
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "private, no-store",
+        "Referrer-Policy": "no-referrer",
+    }
+    if etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    if request.method.upper() == "HEAD":
+        return Response(
+            content=b"",
+            status_code=200,
+            media_type=media_type,
+            headers=headers,
+        )
+    return Response(
+        content=xml_bytes,
+        status_code=200,
+        media_type=media_type,
+        headers=headers,
+    )
+
+
 def _render_atom_feed_response(
     request: Request,
     *,
@@ -25511,26 +25562,10 @@ def _render_atom_feed_response(
         subtitle=subtitle,
         items=items,
     )
-    etag = compute_feed_etag(xml_bytes)
-    headers = {
-        "ETag": etag,
-        "Cache-Control": "private, no-store",
-        "Referrer-Policy": "no-referrer",
-    }
-    if etag_matches(request.headers.get("if-none-match"), etag):
-        return Response(status_code=304, headers=headers)
-    if request.method.upper() == "HEAD":
-        return Response(
-            content=b"",
-            status_code=200,
-            media_type=ATOM_MEDIA_TYPE,
-            headers=headers,
-        )
-    return Response(
-        content=xml_bytes,
-        status_code=200,
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
         media_type=ATOM_MEDIA_TYPE,
-        headers=headers,
     )
 
 
@@ -25623,6 +25658,547 @@ def atom_saved_view_feed(
         title=f"Bookward — {preset_name}",
         subtitle=f"Saved {view_label} view from Bookward.",
         items=items,
+    )
+
+
+def _opds_base_path(token: str) -> str:
+    return f"/feeds/{quote(token, safe='')}/opds"
+
+
+def _opds_read_item(item: Mapping[str, Any]) -> dict[str, Any]:
+    copy = dict(item)
+    copy["_opds_entry_kind"] = "read"
+    return copy
+
+
+def _opds_read_matches_query(item: Mapping[str, Any], needle: str) -> bool:
+    for field in ("title", "author", "additional_authors", "review", "isbn"):
+        if needle in str(item.get(field) or "").casefold():
+            return True
+    for list_field in ("genres", "tags"):
+        values = item.get(list_field)
+        if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
+            if any(needle in str(val).casefold() for val in values):
+                return True
+    return False
+
+
+@app.api_route("/feeds/{token}/opds", methods=["GET", "HEAD"])
+def opds_root_catalog(token: str, request: Request):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    entries = [
+        OpdsNavigationEntry(
+            entry_id=f"urn:bookward:opds:{profile_id}:nav:discover",
+            title="Discover",
+            href=f"{base}/discover",
+            link_type=OPDS_ACQUISITION_LINK_TYPE,
+            summary="Personalized book recommendations from Bookward Discover.",
+        ),
+        OpdsNavigationEntry(
+            entry_id=f"urn:bookward:opds:{profile_id}:nav:shortlist",
+            title="Shortlist",
+            href=f"{base}/shortlist",
+            link_type=OPDS_ACQUISITION_LINK_TYPE,
+            summary="Saved books on your Bookward Shortlist.",
+        ),
+        OpdsNavigationEntry(
+            entry_id=f"urn:bookward:opds:{profile_id}:nav:history",
+            title="Reading History",
+            href=f"{base}/history",
+            link_type=OPDS_ACQUISITION_LINK_TYPE,
+            summary="Books you have read and logged in Bookward.",
+        ),
+        OpdsNavigationEntry(
+            entry_id=f"urn:bookward:opds:{profile_id}:nav:views",
+            title="Saved Views",
+            href=f"{base}/views",
+            link_type=OPDS_NAVIGATION_LINK_TYPE,
+            summary="Browse your saved Discover and Shortlist filter views.",
+        ),
+        OpdsNavigationEntry(
+            entry_id=f"urn:bookward:opds:{profile_id}:nav:lists",
+            title="Custom Lists",
+            href=f"{base}/lists",
+            link_type=OPDS_NAVIGATION_LINK_TYPE,
+            summary="Browse your curated Bookward custom lists.",
+        ),
+        OpdsNavigationEntry(
+            entry_id=f"urn:bookward:opds:{profile_id}:nav:tags",
+            title="Tags",
+            href=f"{base}/tags",
+            link_type=OPDS_NAVIGATION_LINK_TYPE,
+            summary="Browse books grouped by your personal tags.",
+        ),
+    ]
+    xml_bytes = serialize_opds_navigation_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:root",
+        title="Bookward",
+        subtitle="Personal OPDS 1.2 book catalog from Bookward.",
+        entries=entries,
+        self_href=base,
+        start_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_NAVIGATION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/discover", methods=["GET", "HEAD"])
+def opds_discover_feed(
+    token: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    items, _run_id, _has_more = tracked_recommendations_page(
+        status="recommended",
+        limit=limit,
+        offset=0,
+        track=False,
+        track_impressions=False,
+    )
+    xml_bytes = serialize_opds_acquisition_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:discover",
+        title="Bookward — Discover",
+        subtitle="Personalized book recommendations from Bookward Discover.",
+        items=items,
+        self_href=f"{base}/discover",
+        start_href=base,
+        up_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_ACQUISITION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/shortlist", methods=["GET", "HEAD"])
+def opds_shortlist_feed(
+    token: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    items, _run_id, _has_more = tracked_recommendations_page(
+        status="saved",
+        limit=limit,
+        offset=0,
+        include_imported=True,
+        track=False,
+        track_impressions=False,
+    )
+    xml_bytes = serialize_opds_acquisition_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:shortlist",
+        title="Bookward — Shortlist",
+        subtitle="Saved books on your Bookward Shortlist.",
+        items=items,
+        self_href=f"{base}/shortlist",
+        start_href=base,
+        up_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_ACQUISITION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/history", methods=["GET", "HEAD"])
+def opds_reading_history_feed(
+    token: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    items = [_opds_read_item(item) for item in reading_history()[:limit]]
+    xml_bytes = serialize_opds_acquisition_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:history",
+        title="Bookward — Reading History",
+        subtitle="Books you have read and logged in Bookward.",
+        items=items,
+        self_href=f"{base}/history",
+        start_href=base,
+        up_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_ACQUISITION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/views", methods=["GET", "HEAD"])
+def opds_saved_views_index(token: str, request: Request):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    presets = saved_filter_presets_list()
+    entries: list[OpdsNavigationEntry] = []
+    for preset in presets:
+        if is_digest_unsupported_semantic_preset(preset):
+            continue
+        preset_id = str(preset.get("id") or "").strip()
+        if not preset_id:
+            continue
+        preset_name = str(preset.get("name") or preset_id).strip() or preset_id
+        view_label = "Shortlist" if str(preset.get("view") or "") == "saved" else "Discover"
+        entries.append(
+            OpdsNavigationEntry(
+                entry_id=f"urn:bookward:opds:{profile_id}:nav:view:{preset_id}",
+                title=preset_name,
+                href=f"{base}/views/{quote(preset_id, safe='')}",
+                link_type=OPDS_ACQUISITION_LINK_TYPE,
+                summary=f"Saved {view_label} view from Bookward.",
+            )
+        )
+    xml_bytes = serialize_opds_navigation_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:views",
+        title="Bookward — Saved Views",
+        subtitle="Non-semantic saved Discover and Shortlist views.",
+        entries=entries,
+        self_href=f"{base}/views",
+        start_href=base,
+        up_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_NAVIGATION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/views/{preset_id}", methods=["GET", "HEAD"])
+def opds_saved_view_feed(
+    token: str,
+    preset_id: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    presets = saved_filter_presets_list()
+    try:
+        preset = resolve_feed_saved_view(preset_id, presets)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    query_kwargs, tag_filter = saved_view_query_kwargs(preset, limit=limit)
+    post_sort = shortlist_post_sort_for_preset(preset)
+    items, _run_id, _has_more = tracked_recommendations_page(**query_kwargs)
+    if tag_filter:
+        tag_key = tag_filter.casefold()
+        items = [
+            item
+            for item in items
+            if any(
+                str(tag).strip().casefold() == tag_key
+                for tag in (item.get("tags") or [])
+            )
+        ]
+    if post_sort:
+        items = sort_shortlist_feed_items(items, post_sort)
+    if tag_filter or post_sort:
+        items = items[:limit]
+
+    resolved_id = str(preset["id"])
+    preset_name = str(preset.get("name") or resolved_id).strip() or resolved_id
+    view_label = "Shortlist" if str(preset.get("view") or "") == "saved" else "Discover"
+    xml_bytes = serialize_opds_acquisition_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:view:{resolved_id}",
+        title=f"Bookward — {preset_name}",
+        subtitle=f"Saved {view_label} view from Bookward.",
+        items=items,
+        self_href=f"{base}/views/{quote(resolved_id, safe='')}",
+        start_href=base,
+        up_href=f"{base}/views",
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_ACQUISITION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/lists", methods=["GET", "HEAD"])
+def opds_custom_lists_index(token: str, request: Request):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    with connect() as con:
+        custom_lists = list_custom_lists_in_connection(con)
+    entries: list[OpdsNavigationEntry] = []
+    for item in custom_lists:
+        list_id = int(item["id"])
+        name = str(item.get("name") or f"List {list_id}").strip() or f"List {list_id}"
+        desc = str(item.get("description") or "").strip()
+        count = int(item.get("item_count") or 0)
+        count_label = f"{count} {'book' if count == 1 else 'books'}"
+        summary = f"{desc} ({count_label})" if desc else count_label
+        entries.append(
+            OpdsNavigationEntry(
+                entry_id=f"urn:bookward:opds:{profile_id}:nav:list:{list_id}",
+                title=name,
+                href=f"{base}/lists/{list_id}",
+                link_type=OPDS_ACQUISITION_LINK_TYPE,
+                summary=summary,
+                updated=item.get("updated_at") or item.get("created_at"),
+            )
+        )
+    xml_bytes = serialize_opds_navigation_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:lists",
+        title="Bookward — Custom Lists",
+        subtitle="Your curated Bookward custom lists.",
+        entries=entries,
+        self_href=f"{base}/lists",
+        start_href=base,
+        up_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_NAVIGATION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/lists/{list_id}", methods=["GET", "HEAD"])
+def opds_custom_list_feed(
+    token: str,
+    list_id: int,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    if list_id <= 0:
+        raise HTTPException(404, "Custom list not found.")
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    with connect() as con:
+        try:
+            detail = get_custom_list_detail_in_connection(con, list_id)
+        except CustomListNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    list_name = str(detail.get("name") or f"List {list_id}").strip() or f"List {list_id}"
+    list_desc = str(detail.get("description") or "").strip() or "Custom list from Bookward."
+    items = list(detail.get("items") or [])[:limit]
+    xml_bytes = serialize_opds_acquisition_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:list:{list_id}",
+        title=f"Bookward — {list_name}",
+        subtitle=list_desc,
+        items=items,
+        self_href=f"{base}/lists/{list_id}",
+        start_href=base,
+        up_href=f"{base}/lists",
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_ACQUISITION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/tags", methods=["GET", "HEAD"])
+def opds_tags_index(token: str, request: Request):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    tags = summarize_personal_tags()
+    entries: list[OpdsNavigationEntry] = []
+    for tag_info in tags:
+        tag_name = str(tag_info.get("tag") or "").strip()
+        if not tag_name:
+            continue
+        total = int(str(tag_info.get("total_count") or 0))
+        summary = f"{total} {'book' if total == 1 else 'books'} tagged {tag_name}."
+        entries.append(
+            OpdsNavigationEntry(
+                entry_id=f"urn:bookward:opds:{profile_id}:nav:tag:{tag_name.casefold()}",
+                title=tag_name,
+                href=f"{base}/tags/{quote(tag_name, safe='')}",
+                link_type=OPDS_ACQUISITION_LINK_TYPE,
+                summary=summary,
+            )
+        )
+    xml_bytes = serialize_opds_navigation_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:tags",
+        title="Bookward — Tags",
+        subtitle="Browse books grouped by your personal tags.",
+        entries=entries,
+        self_href=f"{base}/tags",
+        start_href=base,
+        up_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_NAVIGATION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/tags/{tag}", methods=["GET", "HEAD"])
+def opds_tag_feed(
+    token: str,
+    tag: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    clean_tag = tag.strip()
+    if not clean_tag:
+        raise HTTPException(404, "Tag not found.")
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    tag_key = clean_tag.casefold()
+
+    shortlist_items, _run_id, _has_more = tracked_recommendations_page(
+        status="saved",
+        limit=None,
+        offset=0,
+        include_imported=True,
+        track=False,
+        track_impressions=False,
+    )
+    matched: list[dict[str, Any]] = [
+        item
+        for item in shortlist_items
+        if any(str(t).strip().casefold() == tag_key for t in (item.get("tags") or []))
+    ]
+    if len(matched) < limit:
+        for read_item in reading_history():
+            if any(
+                str(t).strip().casefold() == tag_key for t in (read_item.get("tags") or [])
+            ):
+                matched.append(_opds_read_item(read_item))
+                if len(matched) >= limit:
+                    break
+    matched = matched[:limit]
+
+    xml_bytes = serialize_opds_acquisition_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:tag:{tag_key}",
+        title=f"Bookward — Tag: {clean_tag}",
+        subtitle=f"Books tagged {clean_tag} in your Bookward catalog.",
+        items=matched,
+        self_href=f"{base}/tags/{quote(clean_tag, safe='')}",
+        start_href=base,
+        up_href=f"{base}/tags",
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_ACQUISITION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/opensearch.xml", methods=["GET", "HEAD"])
+def opds_opensearch_description(token: str, request: Request):
+    base = _opds_base_path(token)
+    xml_bytes = serialize_opensearch_description(
+        search_template=f"{base}/search?q={{searchTerms}}",
+        short_name="Bookward",
+        description="Search your Bookward catalog",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPENSEARCH_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/search", methods=["GET", "HEAD"])
+def opds_search_feed(
+    token: str,
+    request: Request,
+    q: str = "",
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    query_clean = q.strip()
+
+    results: list[dict[str, Any]] = []
+    if query_clean:
+        seen_candidate_ids: set[int] = set()
+        shortlist_hits, _run_id, _has_more = tracked_recommendations_page(
+            status="saved",
+            limit=limit,
+            offset=0,
+            search=query_clean,
+            search_mode="literal",
+            include_imported=True,
+            track=False,
+            track_impressions=False,
+        )
+        for item in shortlist_hits:
+            cid = item.get("id")
+            if isinstance(cid, int):
+                seen_candidate_ids.add(cid)
+            results.append(item)
+
+        if len(results) < limit:
+            discover_hits, _run_id, _has_more = tracked_recommendations_page(
+                status="recommended",
+                limit=limit,
+                offset=0,
+                search=query_clean,
+                search_mode="literal",
+                track=False,
+                track_impressions=False,
+            )
+            for item in discover_hits:
+                cid = item.get("id")
+                if isinstance(cid, int) and cid in seen_candidate_ids:
+                    continue
+                if isinstance(cid, int):
+                    seen_candidate_ids.add(cid)
+                results.append(item)
+                if len(results) >= limit:
+                    break
+
+        if len(results) < limit:
+            needle = query_clean.casefold()
+            for read_item in reading_history():
+                if _opds_read_matches_query(read_item, needle):
+                    results.append(_opds_read_item(read_item))
+                    if len(results) >= limit:
+                        break
+
+    self_href = (
+        f"{base}/search?q={quote(query_clean, safe='')}" if query_clean else f"{base}/search"
+    )
+    title = f"Bookward — Search: {query_clean}" if query_clean else "Bookward — Search"
+    subtitle = (
+        f"Search results for “{query_clean}” across your Bookward catalog."
+        if query_clean
+        else "Enter a search query to search your Bookward catalog."
+    )
+    xml_bytes = serialize_opds_acquisition_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:search:{query_clean.casefold()}",
+        title=title,
+        subtitle=subtitle,
+        items=results[:limit],
+        self_href=self_href,
+        start_href=base,
+        up_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_ACQUISITION_MEDIA_TYPE,
     )
 
 class MutedAuthorIn(BaseModel):

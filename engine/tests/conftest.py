@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterator
+import inspect
 import ipaddress
 from pathlib import Path
 import secrets
@@ -19,7 +20,8 @@ import httpcore._backends.anyio as httpcore_anyio
 import httpcore._backends.sync as httpcore_sync
 import pytest
 
-from afterword_engine import api_tokens, covers, profiles
+from afterword_engine import api_tokens, covers, google_books_access, profiles, quality
+from afterword_engine.association_sources import google_books
 from afterword_engine.config import settings
 
 pytest_plugins = ("pytester",)
@@ -104,6 +106,48 @@ def isolate_database_paths(tmp_path: Path) -> Iterator[None]:
         mp.setattr(settings, "db", str(tmp_path / "afterword.db"))
         mp.setattr(settings, "backup_dir", "")
         yield
+
+
+@pytest.fixture(autouse=True)
+def reset_google_books_pauses() -> Iterator[None]:
+    google_books_access.reset_pauses()
+    yield
+    google_books_access.reset_pauses()
+
+
+@pytest.fixture
+def google_books_key(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Configure Google Books, which is never called without a key."""
+    key = "test-google-books-key"
+    resolve = google_books_access.effective_api_key
+
+    def _effective(*args: Any, **kwargs: Any) -> tuple[str, str]:
+        found, source = resolve(*args, **kwargs)
+        return (found, source) if found else (key, "profile")
+
+    monkeypatch.setattr(google_books_access, "effective_api_key", _effective)
+    for function in (
+        covers._lookup_google_books_record,
+        covers._search_google_books_matches,
+        covers.search_catalog_books,
+        quality._google_books_match,
+        quality.resolve_catalog_match,
+    ):
+        monkeypatch.setitem(function.__kwdefaults__, "google_books_api_key", key)
+    monkeypatch.setattr(google_books.GoogleBooksClient.__init__, "__defaults__", (key,))
+    monkeypatch.setattr(quality._audit_one, "__defaults__", (key, None))
+    parameters = inspect.signature(covers.resolve_book_metadata).parameters.values()
+    monkeypatch.setattr(
+        covers.resolve_book_metadata,
+        "__defaults__",
+        tuple(
+            key if parameter.name == "google_books_api_key" else parameter.default
+            for parameter in parameters
+            if parameter.kind is parameter.POSITIONAL_OR_KEYWORD
+            and parameter.default is not parameter.empty
+        ),
+    )
+    return key
 
 
 @pytest.fixture(autouse=True)
