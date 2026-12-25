@@ -139,6 +139,7 @@ from .database import (
     persist_metadata_field_provenance,
     private_setting,
     purge_demo_reads,
+    read_goodreads_rss_settings_generation,
     recompute_candidate_sources,
     sync_read_from_completions,
     upsert_read_completion,
@@ -10323,20 +10324,37 @@ def _parse_goodreads_widget(content: bytes) -> list[dict[str, object]]:
     return entries
 
 
-def _apply_goodreads_read_widget(content: bytes, *, connection=None) -> int:
+def _apply_goodreads_read_widget(
+    content: bytes,
+    *,
+    connection=None,
+    expected_generation: int | None = None,
+) -> int:
     return _apply_goodreads_read_entries(
-        _parse_goodreads_widget(content), connection=connection
+        _parse_goodreads_widget(content),
+        connection=connection,
+        expected_generation=expected_generation,
     )
 
 
-def _apply_goodreads_read_rss(content: bytes, *, connection=None) -> int:
+def _apply_goodreads_read_rss(
+    content: bytes,
+    *,
+    connection=None,
+    expected_generation: int | None = None,
+) -> int:
     return _apply_goodreads_read_entries(
-        feedparser.parse(content).entries[:500], connection=connection
+        feedparser.parse(content).entries[:500],
+        connection=connection,
+        expected_generation=expected_generation,
     )
 
 
 def _apply_goodreads_read_entries(
-    entries: Sequence[Mapping[str, Any]], *, connection=None
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    connection=None,
+    expected_generation: int | None = None,
 ) -> int:
     parsed_reads: dict[tuple[str, ...], dict] = {}
     raw_read_keys: list[tuple[str, str]] = []
@@ -10372,17 +10390,39 @@ def _apply_goodreads_read_entries(
         else:
             parsed_reads[work_key] = row_entry
     count = len(parsed_reads)
-    _persist_imported_history(
-        read_count=count,
-        shelf_source="goodreads_rss",
-        parsed_reads=parsed_reads,
-        raw_read_keys=raw_read_keys,
-        connection=connection,
-    )
+    if expected_generation is not None:
+        context = nullcontext(connection) if connection is not None else transaction()
+        with context as con:
+            current_generation = read_goodreads_rss_settings_generation(con)
+            if current_generation != expected_generation:
+                raise GoodreadsRSSSyncSupersededError(
+                    f"Goodreads RSS settings generation changed ({expected_generation} -> {current_generation})"
+                )
+            _persist_imported_history(
+                read_count=count,
+                shelf_source="goodreads_rss",
+                parsed_reads=parsed_reads,
+                raw_read_keys=raw_read_keys,
+                connection=con,
+            )
+    else:
+        _persist_imported_history(
+            read_count=count,
+            shelf_source="goodreads_rss",
+            parsed_reads=parsed_reads,
+            raw_read_keys=raw_read_keys,
+            connection=connection,
+        )
     return count
 
 
-async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None):
+class GoodreadsRSSSyncSupersededError(Exception):
+    """Raised when Goodreads RSS settings changed while a sync was in flight."""
+
+
+async def _fetch_goodreads_reads(
+    url: str, client: httpx.AsyncClient | None = None
+) -> tuple[Callable[..., int], bytes]:
     with bind_request_restore_epoch():
         _check_fenced_restore_state(Path(profile_database_path()))
         url = validate_goodreads_rss_url(url)
@@ -10393,11 +10433,28 @@ async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None
                 raise
             # Goodreads retired its shelf RSS feeds in October 2026.
             content, _ = await fetch_bytes(goodreads_widget_url(url), client=client)
-            apply_fn = _apply_goodreads_read_widget
+            apply_fn: Callable[..., int] = _apply_goodreads_read_widget
         else:
             apply_fn = _apply_goodreads_read_rss
+        return apply_fn, content
+
+
+async def import_goodreads_rss(
+    url: str,
+    client: httpx.AsyncClient | None = None,
+    *,
+    expected_generation: int | None = None,
+):
+    with bind_request_restore_epoch():
+        apply_fn, content = await _fetch_goodreads_reads(url, client=client)
         async with serialize_profile_import():
-            return await run_in_import_worker(apply_fn, content)
+            if expected_generation is None:
+                return await run_in_import_worker(apply_fn, content)
+            return await run_in_import_worker(
+                apply_fn,
+                content,
+                expected_generation=expected_generation,
+            )
 
 
 def _schema_type_matches(value, *wanted):

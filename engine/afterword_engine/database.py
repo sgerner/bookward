@@ -6459,6 +6459,48 @@ def upsert_settings(
             con, values, include_updated_at=include_updated_at
         )
 
+GOODREADS_RSS_SETTINGS_GENERATION_KEY = "goodreads_rss_settings_generation"
+
+
+def parse_goodreads_rss_settings_generation(raw: object) -> int:
+    """Parse a stored Goodreads RSS settings generation counter."""
+
+    if raw is None:
+        return 0
+    try:
+        value = int(str(raw).strip() or "0")
+    except ValueError:
+        return 0
+    return max(0, value)
+
+
+def read_goodreads_rss_settings_generation(connection=None) -> int:
+    """Read the monotonic Goodreads RSS settings generation counter."""
+
+    query = "SELECT value FROM settings WHERE key=?"
+    if connection is not None:
+        record = connection.execute(
+            query, (GOODREADS_RSS_SETTINGS_GENERATION_KEY,)
+        ).fetchone()
+    else:
+        record = row(query, (GOODREADS_RSS_SETTINGS_GENERATION_KEY,))
+    if record is None:
+        return 0
+    return parse_goodreads_rss_settings_generation(record["value"])
+
+
+def bump_goodreads_rss_settings_generation(connection) -> int:
+    """Increment the Goodreads RSS settings generation counter on an open transaction."""
+
+    next_generation = read_goodreads_rss_settings_generation(connection) + 1
+    upsert_setting(
+        GOODREADS_RSS_SETTINGS_GENERATION_KEY,
+        str(next_generation),
+        connection=connection,
+    )
+    return next_generation
+
+
 MUTED_AUTHORS_SETTING_KEY = "muted_authors"
 FOLLOWED_AUTHORS_SETTING_KEY = "followed_authors"
 
