@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
-import hashlib
 import json
 import logging
 import sqlite3
@@ -34,6 +33,7 @@ _QUOTA_TIMEZONE = ZoneInfo("America/Los_Angeles")
 _SHORT_PAUSE_SECONDS = 60
 _MAX_SHORT_PAUSE_SECONDS = 3600
 
+# Kept in memory only, by API key.
 _paused_until: dict[str, float] = {}
 
 
@@ -133,12 +133,8 @@ def reseal_install_key() -> None:
             save_install_key(api_key)
 
 
-def _key_digest(api_key: str) -> str:
-    return hashlib.sha256(api_key.encode()).hexdigest()
-
-
 def available(api_key: str) -> bool:
-    return bool(api_key) and _paused_until.get(_key_digest(api_key), 0) <= time.time()
+    return bool(api_key) and _paused_until.get(api_key, 0) <= time.time()
 
 
 def reset_pauses() -> None:
@@ -178,13 +174,12 @@ def note_quota_response(api_key: str, response) -> bool:
         except ValueError:
             seconds = _SHORT_PAUSE_SECONDS
         until = now.timestamp() + min(max(seconds, 1), _MAX_SHORT_PAUSE_SECONDS)
-    digest = _key_digest(api_key)
     if available(api_key):
         LOGGER.warning(
             "Google Books quota reached; pausing requests for this key until %s",
             datetime.fromtimestamp(until, UTC).isoformat(timespec="seconds"),
         )
-    _paused_until[digest] = max(until, _paused_until.get(digest, 0))
+    _paused_until[api_key] = max(until, _paused_until.get(api_key, 0))
     return True
 
 

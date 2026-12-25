@@ -112,7 +112,7 @@ def test_daily_quota_pauses_the_key_until_pacific_midnight(database, monkeypatch
     # Nothing is due again before the reset, and everything is afterwards.
     assert candidate_quality_audit_remaining() == 0
     assert candidate_quality_audit_remaining(now=datetime.now(UTC) + timedelta(days=1)) == 5
-    reset_in = access._paused_until[access._key_digest("own-key")]
+    reset_in = access._paused_until["own-key"]
     assert reset_in == (access.last_quota_reset(datetime.now(UTC) + timedelta(days=1))).timestamp()
 
 
@@ -122,7 +122,7 @@ def test_short_rate_limit_honours_retry_after(database, monkeypatch):
     monkeypatch.setattr(access.time, "time", lambda: clock[0])
     response = httpx.Response(429, headers={"retry-after": "30"}, json={"error": {}})
     assert access.note_quota_response("k", response)
-    until = access._paused_until[access._key_digest("k")]
+    until = access._paused_until["k"]
     assert 25 <= until - datetime.now(UTC).timestamp() <= 31
     assert not access.note_quota_response("k", httpx.Response(403, json={"error": {}}))
 
