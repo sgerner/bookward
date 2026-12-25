@@ -273,6 +273,164 @@ def test_discover_embedding_models_pins_public_ip_and_parses_ollama_and_openai(
         assert sent.extensions["sni_hostname"] == "embeddings.example"
 
 
+@pytest.mark.parametrize(
+    ("raw_url", "expected_base"),
+    [
+        ("http://ollama:11434", "http://ollama:11434"),
+        ("http://ollama:11434/", "http://ollama:11434"),
+        ("http://ollama:11434/api/embed", "http://ollama:11434"),
+        ("http://ollama:11434/api/embed/", "http://ollama:11434"),
+        ("http://ollama:11434/api/embeddings", "http://ollama:11434"),
+        ("http://ollama:11434/api/tags", "http://ollama:11434"),
+        ("http://ollama:11434/v1/embeddings", "http://ollama:11434"),
+        ("http://ollama:11434/v1/models", "http://ollama:11434"),
+        ("http://ollama:11434/api", "http://ollama:11434"),
+        ("http://ollama:11434/v1", "http://ollama:11434"),
+        ("http://ollama:11434/v1/", "http://ollama:11434"),
+        ("http://ollama:11434/proxy", "http://ollama:11434/proxy"),
+        ("http://ollama:11434/proxy/api/embeddings", "http://ollama:11434/proxy"),
+        ("http://ollama:11434/proxy/v1/models/", "http://ollama:11434/proxy"),
+    ],
+)
+def test_ollama_discovery_and_embed_health_normalize_all_known_suffixes(
+    monkeypatch,
+    raw_url: str,
+    expected_base: str,
+):
+    import httpx
+    import respx
+
+    monkeypatch.setattr(embeddings.settings, "embedding_allowed_hosts", "ollama")
+
+    with respx.mock:
+        tags_route = respx.get(f"{expected_base}/api/tags").mock(
+            return_value=httpx.Response(
+                200,
+                json={"models": [{"name": "qwen3-embedding:0.6b"}]},
+            )
+        )
+        embed_route = respx.post(f"{expected_base}/api/embed").mock(
+            return_value=httpx.Response(
+                200,
+                json={"embeddings": [[0.1, 0.2, 0.3]]},
+            )
+        )
+
+        discovered = asyncio.run(
+            embeddings.discover_embedding_models(backend="ollama", url=raw_url)
+        )
+        assert [m["id"] for m in discovered] == ["qwen3-embedding:0.6b"]
+        assert tags_route.call_count == 1
+
+        health = asyncio.run(
+            OllamaEmbedder(raw_url, "qwen3-embedding:0.6b").health()
+        )
+        assert health["ok"] is True
+        assert health["dimensions"] == 3
+        assert embed_route.call_count == 1
+
+        discovery_req_url = str(tags_route.calls[0].request.url)
+        embed_req_url = str(embed_route.calls[0].request.url)
+        assert discovery_req_url.removesuffix("/api/tags") == embed_req_url.removesuffix(
+            "/api/embed"
+        )
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_base"),
+    [
+        ("http://vllm:8000", "http://vllm:8000/v1"),
+        ("http://vllm:8000/", "http://vllm:8000/v1"),
+        ("http://vllm:8000/v1", "http://vllm:8000/v1"),
+        ("http://vllm:8000/v1/", "http://vllm:8000/v1"),
+        ("http://vllm:8000/v1/embeddings", "http://vllm:8000/v1"),
+        ("http://vllm:8000/v1/embeddings/", "http://vllm:8000/v1"),
+        ("http://vllm:8000/v1/models", "http://vllm:8000/v1"),
+        ("http://vllm:8000/v1/models/", "http://vllm:8000/v1"),
+        ("http://vllm:8000/embeddings", "http://vllm:8000"),
+        ("http://vllm:8000/embeddings/", "http://vllm:8000"),
+        ("http://vllm:8000/models", "http://vllm:8000"),
+        ("http://vllm:8000/models/", "http://vllm:8000"),
+        ("http://vllm:8000/v2/models", "http://vllm:8000/v2"),
+        ("http://vllm:8000/v2/embeddings", "http://vllm:8000/v2"),
+        ("http://vllm:8000/proxy", "http://vllm:8000/proxy/v1"),
+        ("http://vllm:8000/proxy/v1", "http://vllm:8000/proxy/v1"),
+        ("http://vllm:8000/proxy/v1/models", "http://vllm:8000/proxy/v1"),
+        ("http://vllm:8000/proxy/v1/embeddings", "http://vllm:8000/proxy/v1"),
+        ("http://vllm:8000/proxy/models/", "http://vllm:8000/proxy"),
+    ],
+)
+def test_openai_compatible_discovery_and_embed_health_normalize_all_known_suffixes(
+    monkeypatch,
+    raw_url: str,
+    expected_base: str,
+):
+    import httpx
+    import respx
+
+    monkeypatch.setattr(embeddings.settings, "embedding_allowed_hosts", "vllm")
+
+    with respx.mock:
+        models_route = respx.get(f"{expected_base}/models").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": [{"id": "bge-m3"}]},
+            )
+        )
+        embed_route = respx.post(f"{expected_base}/embeddings").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": [{"index": 0, "embedding": [0.25, 0.75]}]},
+            )
+        )
+
+        discovered = asyncio.run(
+            embeddings.discover_embedding_models(
+                backend="openai-compatible", url=raw_url
+            )
+        )
+        assert [m["id"] for m in discovered] == ["bge-m3"]
+        assert models_route.call_count == 1
+
+        health = asyncio.run(
+            OpenAICompatibleEmbedder(raw_url, "bge-m3", "").health()
+        )
+        assert health["ok"] is True
+        assert health["dimensions"] == 2
+        assert embed_route.call_count == 1
+
+        discovery_req_url = str(models_route.calls[0].request.url)
+        embed_req_url = str(embed_route.calls[0].request.url)
+        assert discovery_req_url.removesuffix("/models") == embed_req_url.removesuffix(
+            "/embeddings"
+        )
+
+
+@pytest.mark.parametrize("backend", ["ollama", "openai-compatible"])
+@pytest.mark.parametrize(
+    "invalid_url",
+    [
+        "",
+        "   ",
+        "http://user:pass@ollama:11434/v1",
+        "http://ollama:11434/v1?api_version=1",
+        "http://ollama:11434/v1#section",
+        "ftp://ollama:11434/v1",
+    ],
+)
+def test_embed_base_and_suffix_rejects_invalid_urls(backend: str, invalid_url: str):
+    with pytest.raises(ValueError, match="Service URL must be a plain HTTP\\(S\\) origin"):
+        embeddings._embed_base_and_suffix(backend, invalid_url)
+
+    embedder = (
+        OllamaEmbedder(invalid_url, "qwen3-embedding:0.6b")
+        if backend == "ollama"
+        else OpenAICompatibleEmbedder(invalid_url, "bge-m3", "")
+    )
+    with pytest.raises(ValueError, match="Service URL must be a plain HTTP\\(S\\) origin"):
+        asyncio.run(embedder.embed(["probe"]))
+
+
 def _install_fake_fastembed(
     monkeypatch: pytest.MonkeyPatch,
     *,

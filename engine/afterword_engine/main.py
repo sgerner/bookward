@@ -21,7 +21,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, quote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from contextlib import asynccontextmanager, suppress
 import httpx
@@ -40,12 +40,26 @@ from .atom_feed import (
     ATOM_MEDIA_TYPE,
     compute_feed_etag,
     etag_matches,
+    is_feed_supported_saved_view,
     resolve_feed_saved_view,
     saved_view_query_kwargs,
     serialize_atom_feed,
+    shortlist_post_sort_for_preset,
+    sort_shortlist_feed_items,
+)
+from .opds_feed import (
+    OPDS_ACQUISITION_LINK_TYPE,
+    OPDS_ACQUISITION_MEDIA_TYPE,
+    OPDS_NAVIGATION_LINK_TYPE,
+    OPDS_NAVIGATION_MEDIA_TYPE,
+    OPENSEARCH_MEDIA_TYPE,
+    OpdsNavigationEntry,
+    serialize_opds_acquisition_feed,
+    serialize_opds_navigation_feed,
+    serialize_opensearch_description,
 )
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
-from .contrast import rank_contrast_recommendations
+from .contrast import load_contrast_read_rows, rank_contrast_recommendations
 from .dnf_reasons import (
     default_dnf_affects_taste,
     normalize_dnf_reason,
@@ -283,6 +297,10 @@ from .database import (
     unmute_author,
     unmute_genre,
     unmute_series,
+    GOODREADS_RSS_SETTINGS_GENERATION_KEY,
+    bump_goodreads_rss_settings_generation,
+    parse_goodreads_rss_settings_generation,
+    read_goodreads_rss_settings_generation,
     upsert_entity_note,
     upsert_read_completion,
     upsert_setting,
@@ -394,7 +412,6 @@ from .ingestion import (
     genres_match_source_filters,
     has_candidate_sources_table,
     import_csv,
-    import_goodreads_rss,
     preview_csv,
     validate_goodreads_rss_url,
     append_pasted_source,
@@ -2180,7 +2197,15 @@ async def handle_job(kind: str):
         url = config.get("goodreads_rss_url", "").strip()
         if not url:
             return {"skipped": "not_configured"}
-        result = await _sync_goodreads_rss(url)
+        expected_generation = parse_goodreads_rss_settings_generation(
+            config.get(GOODREADS_RSS_SETTINGS_GENERATION_KEY)
+        )
+        result = await _sync_goodreads_rss(
+            url,
+            expected_generation=expected_generation,
+        )
+        if result.get("skipped"):
+            return result
         result["job_id"] = await asyncio.to_thread(
             enqueue_followup_job, "score"
         )
@@ -6966,44 +6991,7 @@ def _validate_contrast_sort_compatibility(
 
 def _load_contrast_read_rows(connection=None) -> list[dict[str, Any]]:
     """Load read history enriched with genres, publication years, moods, pace, and origin."""
-    fetch = (
-        (
-            lambda sql, values=(): [
-                dict(item) for item in connection.execute(sql, values).fetchall()
-            ]
-        )
-        if connection is not None
-        else rows
-    )
-    try:
-        read_items = fetch(
-            "SELECT r.id,r.title,r.author,r.additional_authors,r.rating,r.read_at,"
-            "r.isbn,r.openlibrary_work_id,r.exclude_from_recommendations,"
-            "r.moods,r.pace,r.original_language,r.country,"
-            "m.genres AS rm_genres,m.release_date AS rm_release_date "
-            "FROM reads r "
-            "LEFT JOIN read_metadata m ON m.read_id=r.id "
-            "ORDER BY COALESCE(r.read_at, r.created_at) DESC, r.id DESC"
-        )
-    except sqlite3.OperationalError as exc:
-        if "no such table: read_metadata" not in str(exc).casefold():
-            raise
-        read_items = fetch(
-            "SELECT id,title,author,additional_authors,rating,read_at,"
-            "isbn,openlibrary_work_id,exclude_from_recommendations,"
-            "moods,pace,original_language,country "
-            "FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC"
-        )
-    if read_items:
-        try:
-            if connection is not None:
-                attach_publication_years(connection, read_items, [])
-            else:
-                with connect() as pub_con:
-                    attach_publication_years(pub_con, read_items, [])
-        except Exception:
-            pass
-    return read_items
+    return load_contrast_read_rows(connection)
 
 
 def _format_recommendation_item(
@@ -12114,6 +12102,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             ).fetchone()
         )
         completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
+        copies = list_book_copies(con, read_id=read_id)
         new_earliest_read_at = resolve_earliest_read_at(
             updated, earliest_completion_read_at_map(completions)
         )
@@ -12148,6 +12137,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         job_id = None
     return {
         **_serialize_reading_history_read_row(updated, completions),
+        "copies": copies,
+        "copy_count": len(copies),
         "job_id": job_id,
     }
 
@@ -19269,6 +19260,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
             or last_verified_at_updated
         ):
             sync_primary_copy_from_parent(con, candidate_id=candidate_id)
+        copies = list_book_copies(con, candidate_id=candidate_id)
         status = str(existing["status"] or "")
     return {
         "id": candidate_id,
@@ -19289,6 +19281,8 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         "copy_condition": next_copy_condition,
         "inventory_status": next_inventory_status,
         "last_verified_at": next_last_verified_at,
+        "copies": copies,
+        "copy_count": len(copies),
         "status": status,
         "job_id": None,
     }
@@ -22605,24 +22599,54 @@ async def goodreads_csv(
     )
 
 
+def _superseded_goodreads_rss_result() -> dict[str, Any]:
+    return {
+        "imported": 0,
+        "shelves": {},
+        "synced_at": "",
+        "skipped": "settings_changed",
+    }
+
+
 @fenced_async
-async def _sync_goodreads_rss(url: str):
+async def _sync_goodreads_rss(
+    url: str,
+    *,
+    expected_generation: int | None = None,
+):
+    if expected_generation is None:
+        expected_generation = await asyncio.to_thread(
+            read_goodreads_rss_settings_generation
+        )
     # Syncs run one at a time per profile so an older fetch cannot commit over a
     # newer one. This is a separate key from the import lock, which stays free
     # while Goodreads is being fetched.
     async with ingestion.serialize_profile_import(f"{profile_database_path()}#rss"):
-        return await _fetch_and_apply_goodreads_rss(url)
+        return await _fetch_and_apply_goodreads_rss(
+            url,
+            expected_generation=expected_generation,
+        )
 
 
-async def _fetch_and_apply_goodreads_rss(url: str):
+async def _fetch_and_apply_goodreads_rss(
+    url: str,
+    *,
+    expected_generation: int | None = None,
+):
+    if expected_generation is not None:
+        current_generation = await asyncio.to_thread(
+            read_goodreads_rss_settings_generation
+        )
+        if current_generation != expected_generation:
+            return _superseded_goodreads_rss_result()
     try:
         async with ingestion._source_client() as client:
-            read_result, shelf_results = await ingestion.gather_draining_on_cancel(
-                import_goodreads_rss(url, client=client),
+            read_payload, shelf_results = await ingestion.gather_draining_on_cancel(
+                ingestion._fetch_goodreads_reads(url, client=client),
                 ingestion._fetch_goodreads_shelves(url, client=client),
                 return_exceptions=True,
             )
-        for outcome in (read_result, shelf_results):
+        for outcome in (read_payload, shelf_results):
             if isinstance(
                 outcome,
                 (
@@ -22630,18 +22654,23 @@ async def _fetch_and_apply_goodreads_rss(url: str):
                     ProfileDeletedError,
                     ingestion.ImportQueueFullError,
                     asyncio.CancelledError,
+                    ingestion.GoodreadsRSSSyncSupersededError,
                 ),
             ):
                 raise outcome
-        if isinstance(read_result, BaseException):
-            raise read_result
+        if isinstance(read_payload, BaseException):
+            raise read_payload
         if isinstance(shelf_results, BaseException):
             raise shelf_results
-        count = read_result
         async with ingestion.serialize_profile_import():
-            shelves, synced_at = await ingestion.run_in_import_worker(
-                _complete_goodreads_rss_sync, shelf_results
+            count, shelves, synced_at = await ingestion.run_in_import_worker(
+                _complete_goodreads_rss_sync,
+                read_payload,
+                shelf_results,
+                expected_generation=expected_generation,
             )
+    except ingestion.GoodreadsRSSSyncSupersededError:
+        return _superseded_goodreads_rss_result()
     except (
         RestoreEpochError,
         ProfileDeletedError,
@@ -22653,50 +22682,82 @@ async def _fetch_and_apply_goodreads_rss(url: str):
         attempted_at = datetime.now(UTC).isoformat(timespec="seconds")
         message = safe_error_message(exc, limit=300)
         async with ingestion.serialize_profile_import():
-            await ingestion.run_in_import_worker(
-                _record_goodreads_rss_sync_failure, attempted_at, message
+            recorded = await ingestion.run_in_import_worker(
+                _record_goodreads_rss_sync_failure,
+                attempted_at,
+                message,
+                expected_generation=expected_generation,
             )
+        if recorded is False:
+            return _superseded_goodreads_rss_result()
         raise
     return {"imported": count, "shelves": shelves, "synced_at": synced_at}
 
 
-def _record_goodreads_rss_sync_failure(attempted_at: str, message: str) -> None:
-    upsert_settings(
-        {
-            "goodreads_rss_last_status": "failed",
-            "goodreads_rss_last_attempt_at": attempted_at,
-            "goodreads_rss_last_error": message,
-        }
-    )
+def _record_goodreads_rss_sync_failure(
+    attempted_at: str,
+    message: str,
+    *,
+    expected_generation: int | None = None,
+) -> bool:
+    with transaction() as con:
+        if (
+            expected_generation is not None
+            and read_goodreads_rss_settings_generation(con) != expected_generation
+        ):
+            return False
+        upsert_settings(
+            {
+                "goodreads_rss_last_status": "failed",
+                "goodreads_rss_last_attempt_at": attempted_at,
+                "goodreads_rss_last_error": message,
+            },
+            connection=con,
+        )
+    return True
 
 
 def _complete_goodreads_rss_sync(
+    read_payload: tuple[Callable[..., int], bytes],
     shelf_results: dict[str, ingestion.GoodreadsShelfFetchResult],
-) -> tuple[dict[str, int], str]:
-    shelves = ingestion._apply_goodreads_shelves(shelf_results)
-    synced_at = datetime.now(UTC).isoformat(timespec="seconds")
-    unavailable_shelves = [
-        shelf
-        for shelf, result in shelf_results.items()
-        if result == ingestion._UNAVAILABLE_GOODREADS_SHELF
-    ]
-    warning = ""
-    if unavailable_shelves:
-        shelf_list = " and ".join(unavailable_shelves)
-        warning = (
-            f"Goodreads retired shelf RSS feeds; kept your existing {shelf_list} "
-            "shelf items, and a CSV import will not remove them. To clear them, "
-            "choose Remove saved feed, then import a Goodreads CSV export."
+    *,
+    expected_generation: int | None = None,
+) -> tuple[int, dict[str, int], str]:
+    apply_reads, read_content = read_payload
+    with transaction() as con:
+        if (
+            expected_generation is not None
+            and read_goodreads_rss_settings_generation(con) != expected_generation
+        ):
+            raise ingestion.GoodreadsRSSSyncSupersededError(
+                "Goodreads RSS settings changed during sync"
+            )
+        count = apply_reads(read_content, connection=con)
+        shelves = ingestion._apply_goodreads_shelves(shelf_results, connection=con)
+        synced_at = datetime.now(UTC).isoformat(timespec="seconds")
+        unavailable_shelves = [
+            shelf
+            for shelf, result in shelf_results.items()
+            if result == ingestion._UNAVAILABLE_GOODREADS_SHELF
+        ]
+        warning = ""
+        if unavailable_shelves:
+            shelf_list = " and ".join(unavailable_shelves)
+            warning = (
+                f"Goodreads retired shelf RSS feeds; kept your existing {shelf_list} "
+                "shelf items, and a CSV import will not remove them. To clear them, "
+                "choose Remove saved feed, then import a Goodreads CSV export."
+            )
+        upsert_settings(
+            {
+                "goodreads_rss_last_sync_at": synced_at,
+                "goodreads_rss_last_status": "succeeded",
+                "goodreads_rss_last_attempt_at": synced_at,
+                "goodreads_rss_last_error": warning,
+            },
+            connection=con,
         )
-    upsert_settings(
-        {
-            "goodreads_rss_last_sync_at": synced_at,
-            "goodreads_rss_last_status": "succeeded",
-            "goodreads_rss_last_attempt_at": synced_at,
-            "goodreads_rss_last_error": warning,
-        }
-    )
-    return shelves, synced_at
+    return count, shelves, synced_at
 
 
 @app.put("/api/settings/goodreads-rss")
@@ -22722,6 +22783,8 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
             )
             previous_url = decoded_previous.strip()
         upsert_setting("goodreads_rss_url", url, connection=con)
+        if not url or had_unreadable_previous or previous_url != url:
+            bump_goodreads_rss_settings_generation(con)
         if not url or had_unreadable_previous or (previous_url and previous_url != url):
             previous_rss_shelves = ingestion.clear_goodreads_shelf_items(
                 con,
@@ -22749,8 +22812,12 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
 
 @app.post("/api/import/goodreads/rss")
 async def goodreads_rss(payload: UrlIn):
-    try: result = await _sync_goodreads_rss(str(payload.url))
-    except (ValueError,httpx.HTTPError) as exc: raise HTTPException(400,safe_error_message(exc))
+    try:
+        result = await _sync_goodreads_rss(str(payload.url))
+    except (ValueError, httpx.HTTPError) as exc:
+        raise HTTPException(400, safe_error_message(exc))
+    if result.get("skipped"):
+        return {**result, "job_id": None}
     job_id = await ingestion.run_in_import_worker(
         enqueue_followup_job, "score"
     )
@@ -25892,6 +25959,35 @@ def revoke_feed_token(token_id: int):
     return _revoke_feed_token(token_id)
 
 
+def _render_xml_feed_response(
+    request: Request,
+    *,
+    xml_bytes: bytes,
+    media_type: str,
+) -> Response:
+    etag = compute_feed_etag(xml_bytes)
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "private, no-store",
+        "Referrer-Policy": "no-referrer",
+    }
+    if etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    if request.method.upper() == "HEAD":
+        return Response(
+            content=b"",
+            status_code=200,
+            media_type=media_type,
+            headers=headers,
+        )
+    return Response(
+        content=xml_bytes,
+        status_code=200,
+        media_type=media_type,
+        headers=headers,
+    )
+
+
 def _render_atom_feed_response(
     request: Request,
     *,
@@ -25907,26 +26003,10 @@ def _render_atom_feed_response(
         subtitle=subtitle,
         items=items,
     )
-    etag = compute_feed_etag(xml_bytes)
-    headers = {
-        "ETag": etag,
-        "Cache-Control": "private, no-store",
-        "Referrer-Policy": "no-referrer",
-    }
-    if etag_matches(request.headers.get("if-none-match"), etag):
-        return Response(status_code=304, headers=headers)
-    if request.method.upper() == "HEAD":
-        return Response(
-            content=b"",
-            status_code=200,
-            media_type=ATOM_MEDIA_TYPE,
-            headers=headers,
-        )
-    return Response(
-        content=xml_bytes,
-        status_code=200,
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
         media_type=ATOM_MEDIA_TYPE,
-        headers=headers,
     )
 
 
@@ -25994,6 +26074,7 @@ def atom_saved_view_feed(
         raise HTTPException(400, str(exc)) from exc
 
     query_kwargs, tag_filter = saved_view_query_kwargs(preset, limit=limit)
+    post_sort = shortlist_post_sort_for_preset(preset)
     items, _run_id, _has_more = tracked_recommendations_page(**query_kwargs)
     if tag_filter:
         tag_key = tag_filter.casefold()
@@ -26004,7 +26085,11 @@ def atom_saved_view_feed(
                 str(tag).strip().casefold() == tag_key
                 for tag in (item.get("tags") or [])
             )
-        ][:limit]
+        ]
+    if post_sort:
+        items = sort_shortlist_feed_items(items, post_sort)
+    if tag_filter or post_sort:
+        items = items[:limit]
 
     preset_name = str(preset.get("name") or preset_id).strip() or preset_id
     view_label = "Shortlist" if str(preset.get("view") or "") == "saved" else "Discover"
@@ -26014,6 +26099,548 @@ def atom_saved_view_feed(
         title=f"Bookward — {preset_name}",
         subtitle=f"Saved {view_label} view from Bookward.",
         items=items,
+    )
+
+
+def _opds_base_path(token: str) -> str:
+    return f"/feeds/{quote(token, safe='')}/opds"
+
+
+def _opds_read_item(item: Mapping[str, Any]) -> dict[str, Any]:
+    copy = dict(item)
+    copy["_opds_entry_kind"] = "read"
+    return copy
+
+
+def _opds_read_matches_query(item: Mapping[str, Any], needle: str) -> bool:
+    for field in ("title", "author", "additional_authors", "review", "isbn"):
+        if needle in str(item.get(field) or "").casefold():
+            return True
+    for list_field in ("genres", "tags"):
+        values = item.get(list_field)
+        if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
+            if any(needle in str(val).casefold() for val in values):
+                return True
+    return False
+
+
+@app.api_route("/feeds/{token}/opds", methods=["GET", "HEAD"])
+def opds_root_catalog(token: str, request: Request):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    entries = [
+        OpdsNavigationEntry(
+            entry_id=f"urn:bookward:opds:{profile_id}:nav:discover",
+            title="Discover",
+            href=f"{base}/discover",
+            link_type=OPDS_ACQUISITION_LINK_TYPE,
+            summary="Personalized book recommendations from Bookward Discover.",
+        ),
+        OpdsNavigationEntry(
+            entry_id=f"urn:bookward:opds:{profile_id}:nav:shortlist",
+            title="Shortlist",
+            href=f"{base}/shortlist",
+            link_type=OPDS_ACQUISITION_LINK_TYPE,
+            summary="Saved books on your Bookward Shortlist.",
+        ),
+        OpdsNavigationEntry(
+            entry_id=f"urn:bookward:opds:{profile_id}:nav:history",
+            title="Reading History",
+            href=f"{base}/history",
+            link_type=OPDS_ACQUISITION_LINK_TYPE,
+            summary="Books you have read and logged in Bookward.",
+        ),
+        OpdsNavigationEntry(
+            entry_id=f"urn:bookward:opds:{profile_id}:nav:views",
+            title="Saved Views",
+            href=f"{base}/views",
+            link_type=OPDS_NAVIGATION_LINK_TYPE,
+            summary="Browse your saved Discover and Shortlist filter views.",
+        ),
+        OpdsNavigationEntry(
+            entry_id=f"urn:bookward:opds:{profile_id}:nav:lists",
+            title="Custom Lists",
+            href=f"{base}/lists",
+            link_type=OPDS_NAVIGATION_LINK_TYPE,
+            summary="Browse your curated Bookward custom lists.",
+        ),
+        OpdsNavigationEntry(
+            entry_id=f"urn:bookward:opds:{profile_id}:nav:tags",
+            title="Tags",
+            href=f"{base}/tags",
+            link_type=OPDS_NAVIGATION_LINK_TYPE,
+            summary="Browse books grouped by your personal tags.",
+        ),
+    ]
+    xml_bytes = serialize_opds_navigation_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:root",
+        title="Bookward",
+        subtitle="Personal OPDS 1.2 book catalog from Bookward.",
+        entries=entries,
+        self_href=base,
+        start_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_NAVIGATION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/discover", methods=["GET", "HEAD"])
+def opds_discover_feed(
+    token: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    items, _run_id, _has_more = tracked_recommendations_page(
+        status="recommended",
+        limit=limit,
+        offset=0,
+        track=False,
+        track_impressions=False,
+    )
+    xml_bytes = serialize_opds_acquisition_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:discover",
+        title="Bookward — Discover",
+        subtitle="Personalized book recommendations from Bookward Discover.",
+        items=items,
+        self_href=f"{base}/discover",
+        start_href=base,
+        up_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_ACQUISITION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/shortlist", methods=["GET", "HEAD"])
+def opds_shortlist_feed(
+    token: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    items, _run_id, _has_more = tracked_recommendations_page(
+        status="saved",
+        limit=limit,
+        offset=0,
+        include_imported=True,
+        track=False,
+        track_impressions=False,
+    )
+    xml_bytes = serialize_opds_acquisition_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:shortlist",
+        title="Bookward — Shortlist",
+        subtitle="Saved books on your Bookward Shortlist.",
+        items=items,
+        self_href=f"{base}/shortlist",
+        start_href=base,
+        up_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_ACQUISITION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/history", methods=["GET", "HEAD"])
+def opds_reading_history_feed(
+    token: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    items = [_opds_read_item(item) for item in reading_history()[:limit]]
+    xml_bytes = serialize_opds_acquisition_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:history",
+        title="Bookward — Reading History",
+        subtitle="Books you have read and logged in Bookward.",
+        items=items,
+        self_href=f"{base}/history",
+        start_href=base,
+        up_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_ACQUISITION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/views", methods=["GET", "HEAD"])
+def opds_saved_views_index(token: str, request: Request):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    presets = saved_filter_presets_list()
+    entries: list[OpdsNavigationEntry] = []
+    for preset in presets:
+        if not is_feed_supported_saved_view(preset):
+            continue
+        preset_id = str(preset.get("id") or "").strip()
+        if not preset_id:
+            continue
+        preset_name = str(preset.get("name") or preset_id).strip() or preset_id
+        preset_view = str(preset.get("view") or "").strip().lower()
+        view_label = "Shortlist" if preset_view == "saved" else "Discover"
+        entries.append(
+            OpdsNavigationEntry(
+                entry_id=f"urn:bookward:opds:{profile_id}:nav:view:{preset_id}",
+                title=preset_name,
+                href=f"{base}/views/{quote(preset_id, safe='')}",
+                link_type=OPDS_ACQUISITION_LINK_TYPE,
+                summary=f"Saved {view_label} view from Bookward.",
+            )
+        )
+    xml_bytes = serialize_opds_navigation_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:views",
+        title="Bookward — Saved Views",
+        subtitle="Non-semantic saved Discover and Shortlist views.",
+        entries=entries,
+        self_href=f"{base}/views",
+        start_href=base,
+        up_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_NAVIGATION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/views/{preset_id}", methods=["GET", "HEAD"])
+def opds_saved_view_feed(
+    token: str,
+    preset_id: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    presets = saved_filter_presets_list()
+    try:
+        preset = resolve_feed_saved_view(preset_id, presets)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    query_kwargs, tag_filter = saved_view_query_kwargs(preset, limit=limit)
+    post_sort = shortlist_post_sort_for_preset(preset)
+    items, _run_id, _has_more = tracked_recommendations_page(**query_kwargs)
+    if tag_filter:
+        tag_key = tag_filter.casefold()
+        items = [
+            item
+            for item in items
+            if any(
+                str(tag).strip().casefold() == tag_key
+                for tag in (item.get("tags") or [])
+            )
+        ]
+    if post_sort:
+        items = sort_shortlist_feed_items(items, post_sort)
+    if tag_filter or post_sort:
+        items = items[:limit]
+
+    resolved_id = str(preset["id"])
+    preset_name = str(preset.get("name") or resolved_id).strip() or resolved_id
+    view_label = "Shortlist" if str(preset.get("view") or "") == "saved" else "Discover"
+    xml_bytes = serialize_opds_acquisition_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:view:{resolved_id}",
+        title=f"Bookward — {preset_name}",
+        subtitle=f"Saved {view_label} view from Bookward.",
+        items=items,
+        self_href=f"{base}/views/{quote(resolved_id, safe='')}",
+        start_href=base,
+        up_href=f"{base}/views",
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_ACQUISITION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/lists", methods=["GET", "HEAD"])
+def opds_custom_lists_index(token: str, request: Request):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    with connect() as con:
+        custom_lists = list_custom_lists_in_connection(con)
+    entries: list[OpdsNavigationEntry] = []
+    for item in custom_lists:
+        list_id = int(item["id"])
+        name = str(item.get("name") or f"List {list_id}").strip() or f"List {list_id}"
+        desc = str(item.get("description") or "").strip()
+        count = int(item.get("item_count") or 0)
+        count_label = f"{count} {'book' if count == 1 else 'books'}"
+        summary = f"{desc} ({count_label})" if desc else count_label
+        entries.append(
+            OpdsNavigationEntry(
+                entry_id=f"urn:bookward:opds:{profile_id}:nav:list:{list_id}",
+                title=name,
+                href=f"{base}/lists/{list_id}",
+                link_type=OPDS_ACQUISITION_LINK_TYPE,
+                summary=summary,
+                updated=item.get("updated_at") or item.get("created_at"),
+            )
+        )
+    xml_bytes = serialize_opds_navigation_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:lists",
+        title="Bookward — Custom Lists",
+        subtitle="Your curated Bookward custom lists.",
+        entries=entries,
+        self_href=f"{base}/lists",
+        start_href=base,
+        up_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_NAVIGATION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/lists/{list_id}", methods=["GET", "HEAD"])
+def opds_custom_list_feed(
+    token: str,
+    list_id: int,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    if list_id <= 0:
+        raise HTTPException(404, "Custom list not found.")
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    with connect() as con:
+        try:
+            detail = get_custom_list_detail_in_connection(con, list_id)
+        except CustomListNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    list_name = str(detail.get("name") or f"List {list_id}").strip() or f"List {list_id}"
+    list_desc = str(detail.get("description") or "").strip() or "Custom list from Bookward."
+    items = list(detail.get("items") or [])[:limit]
+    xml_bytes = serialize_opds_acquisition_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:list:{list_id}",
+        title=f"Bookward — {list_name}",
+        subtitle=list_desc,
+        items=items,
+        self_href=f"{base}/lists/{list_id}",
+        start_href=base,
+        up_href=f"{base}/lists",
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_ACQUISITION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/tags", methods=["GET", "HEAD"])
+def opds_tags_index(token: str, request: Request):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    tags = summarize_personal_tags()
+    entries: list[OpdsNavigationEntry] = []
+    for tag_info in tags:
+        tag_name = str(tag_info.get("tag") or "").strip()
+        if not tag_name:
+            continue
+        total = int(str(tag_info.get("total_count") or 0))
+        summary = f"{total} {'book' if total == 1 else 'books'} tagged {tag_name}."
+        entries.append(
+            OpdsNavigationEntry(
+                entry_id=f"urn:bookward:opds:{profile_id}:nav:tag:{tag_name.casefold()}",
+                title=tag_name,
+                href=f"{base}/tags/{quote(tag_name, safe='')}",
+                link_type=OPDS_ACQUISITION_LINK_TYPE,
+                summary=summary,
+            )
+        )
+    xml_bytes = serialize_opds_navigation_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:tags",
+        title="Bookward — Tags",
+        subtitle="Browse books grouped by your personal tags.",
+        entries=entries,
+        self_href=f"{base}/tags",
+        start_href=base,
+        up_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_NAVIGATION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/tags/{tag}", methods=["GET", "HEAD"])
+def opds_tag_feed(
+    token: str,
+    tag: str,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    clean_tag = tag.strip()
+    if not clean_tag:
+        raise HTTPException(404, "Tag not found.")
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    tag_key = clean_tag.casefold()
+
+    shortlist_items, _run_id, _has_more = tracked_recommendations_page(
+        status="saved",
+        limit=None,
+        offset=0,
+        include_imported=True,
+        track=False,
+        track_impressions=False,
+    )
+    matched: list[dict[str, Any]] = [
+        item
+        for item in shortlist_items
+        if any(str(t).strip().casefold() == tag_key for t in (item.get("tags") or []))
+    ]
+    if len(matched) < limit:
+        for read_item in reading_history():
+            if any(
+                str(t).strip().casefold() == tag_key for t in (read_item.get("tags") or [])
+            ):
+                matched.append(_opds_read_item(read_item))
+                if len(matched) >= limit:
+                    break
+    matched = matched[:limit]
+
+    xml_bytes = serialize_opds_acquisition_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:tag:{tag_key}",
+        title=f"Bookward — Tag: {clean_tag}",
+        subtitle=f"Books tagged {clean_tag} in your Bookward catalog.",
+        items=matched,
+        self_href=f"{base}/tags/{quote(clean_tag, safe='')}",
+        start_href=base,
+        up_href=f"{base}/tags",
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_ACQUISITION_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/opensearch.xml", methods=["GET", "HEAD"])
+def opds_opensearch_description(token: str, request: Request):
+    base = _opds_base_path(token)
+    xml_bytes = serialize_opensearch_description(
+        search_template=f"{base}/search?q={{searchTerms}}",
+        short_name="Bookward",
+        description="Search your Bookward catalog",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPENSEARCH_MEDIA_TYPE,
+    )
+
+
+@app.api_route("/feeds/{token}/opds/search", methods=["GET", "HEAD"])
+def opds_search_feed(
+    token: str,
+    request: Request,
+    q: str = "",
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    profile_id = current_profile_id() or "legacy"
+    base = _opds_base_path(token)
+    query_clean = q.strip()
+
+    results: list[dict[str, Any]] = []
+    if query_clean:
+        seen_candidate_ids: set[int] = set()
+        shortlist_hits, _run_id, _has_more = tracked_recommendations_page(
+            status="saved",
+            limit=limit,
+            offset=0,
+            search=query_clean,
+            search_mode="literal",
+            include_imported=True,
+            track=False,
+            track_impressions=False,
+        )
+        for item in shortlist_hits:
+            cid = item.get("id")
+            if isinstance(cid, int):
+                seen_candidate_ids.add(cid)
+            results.append(item)
+
+        if len(results) < limit:
+            discover_hits, _run_id, _has_more = tracked_recommendations_page(
+                status="recommended",
+                limit=limit,
+                offset=0,
+                search=query_clean,
+                search_mode="literal",
+                track=False,
+                track_impressions=False,
+            )
+            for item in discover_hits:
+                cid = item.get("id")
+                if isinstance(cid, int) and cid in seen_candidate_ids:
+                    continue
+                if isinstance(cid, int):
+                    seen_candidate_ids.add(cid)
+                results.append(item)
+                if len(results) >= limit:
+                    break
+
+        if len(results) < limit:
+            needle = query_clean.casefold()
+            for read_item in reading_history():
+                if _opds_read_matches_query(read_item, needle):
+                    results.append(_opds_read_item(read_item))
+                    if len(results) >= limit:
+                        break
+
+    self_href = (
+        f"{base}/search?q={quote(query_clean, safe='')}" if query_clean else f"{base}/search"
+    )
+    title = f"Bookward — Search: {query_clean}" if query_clean else "Bookward — Search"
+    subtitle = (
+        f"Search results for “{query_clean}” across your Bookward catalog."
+        if query_clean
+        else "Enter a search query to search your Bookward catalog."
+    )
+    xml_bytes = serialize_opds_acquisition_feed(
+        feed_id=f"urn:bookward:opds:{profile_id}:search:{query_clean.casefold()}",
+        title=title,
+        subtitle=subtitle,
+        items=results[:limit],
+        self_href=self_href,
+        start_href=base,
+        up_href=base,
+        search_href=f"{base}/opensearch.xml",
+    )
+    return _render_xml_feed_response(
+        request,
+        xml_bytes=xml_bytes,
+        media_type=OPDS_ACQUISITION_MEDIA_TYPE,
     )
 
 class MutedAuthorIn(BaseModel):
@@ -26256,14 +26883,34 @@ class SavedFilterPresetFiltersIn(BaseModel):
     tag: str = Field(default="", max_length=40)
     owned_only: bool = False
     book_format: str = Field(default="", max_length=32)
+    award: str = Field(default="", max_length=200)
+    honor_level: str = Field(default="", max_length=32)
     search_mode: str = Field(default="literal", max_length=32)
+    rating: str | None = Field(default=None, max_length=32)
+    year: str | int | None = None
+    author: str | None = Field(default=None, max_length=200)
+    series_key: str | None = Field(default=None, max_length=200)
+    source: str | None = Field(default=None, max_length=64)
+    exclusion: str | None = Field(default=None, max_length=32)
+    shelf_location: str | None = Field(default=None, max_length=120)
+    inventory_status: str | None = Field(default=None, max_length=32)
+    copy_condition: str | None = Field(default=None, max_length=32)
+    acquisition_source: str | None = Field(default=None, max_length=120)
+    recommended_by: str | None = Field(default=None, max_length=120)
+    on_loan_only: bool | None = None
+    on_hold_only: bool | None = None
+    pace: str | None = Field(default=None, max_length=32)
+    moods: list[str] | None = None
+    missing_metadata: str | None = Field(default=None, max_length=32)
+    setting_place: str | None = Field(default=None, max_length=120)
+    setting_period: str | None = Field(default=None, max_length=120)
 
 
 class SavedFilterPresetMutationIn(BaseModel):
-    operation: Literal["add", "delete"]
+    operation: Literal["add", "update", "delete"]
     id: str | None = None
     name: str | None = None
-    view: Literal["discover", "saved"] | None = None
+    view: Literal["discover", "saved", "history"] | None = None
     filters: SavedFilterPresetFiltersIn | None = None
 
 
@@ -26275,7 +26922,11 @@ def mutate_filter_presets(payload: SavedFilterPresetMutationIn):
             preset_id=payload.id,
             name=payload.name,
             view=payload.view,
-            filters=payload.filters.model_dump() if payload.filters is not None else None,
+            filters=(
+                payload.filters.model_dump(exclude_unset=True)
+                if payload.filters is not None
+                else None
+            ),
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -26320,6 +26971,9 @@ class ReadingChallengeCreateIn(BaseModel):
     year: Any = None
     description: Any = ""
     prompts: list[Any] | None = None
+    layout_mode: Any = "list"
+    grid_size: Any = None
+    free_center: Any = False
 
 
 class ReadingChallengeUpdateIn(BaseModel):
@@ -26333,12 +26987,14 @@ class ChallengePromptCreateIn(BaseModel):
     title: Any = None
     candidate_id: Any = None
     read_id: Any = None
+    is_free_space: Any = False
 
 
 class ChallengePromptUpdateIn(BaseModel):
     title: Any = None
     candidate_id: Any = None
     read_id: Any = None
+    is_free_space: Any = None
 
 
 class ChallengePromptReorderIn(BaseModel):
@@ -26361,6 +27017,9 @@ def create_challenge_endpoint(payload: ReadingChallengeCreateIn):
             year=payload.year,
             description=payload.description,
             prompts=payload.prompts,
+            layout_mode=payload.layout_mode,
+            grid_size=payload.grid_size,
+            free_center=payload.free_center,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -26421,6 +27080,7 @@ def create_challenge_prompt_endpoint(
             title=payload.title,
             candidate_id=payload.candidate_id,
             read_id=payload.read_id,
+            is_free_space=payload.is_free_space,
         )
     except ChallengeNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -26470,6 +27130,8 @@ def update_challenge_prompt_endpoint(
             candidate_id_provided="candidate_id" in payload.model_fields_set,
             read_id=payload.read_id,
             read_id_provided="read_id" in payload.model_fields_set,
+            is_free_space=payload.is_free_space,
+            is_free_space_provided="is_free_space" in payload.model_fields_set,
         )
     except ChallengePromptNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
