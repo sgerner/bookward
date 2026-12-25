@@ -88,7 +88,7 @@ def test_edition_identifiers_require_a_valid_short_code_and_agreement_with_the_r
 
 def test_co_reading_links_predict_the_target_from_other_books_only():
     from scipy.sparse import csr_matrix
-    from build_book_reference import fit_links
+    from build_book_reference import ease_rows, fit_links
 
     # Compare the one-inverse implementation with a separate regression for
     # every possible target, removing the outcome column before the fit.
@@ -104,7 +104,10 @@ def test_co_reading_links_predict_the_target_from_other_books_only():
         expected[other, i] = np.linalg.solve(
             features.T @ features + 125 * np.eye(6), features.T @ x[:, i]
         )
-        expected[i, i] = -np.inf
+        expected[i, i] = 0
+    dense = np.stack(list(ease_rows(csr_matrix(x, dtype=np.float32))))
+    np.testing.assert_allclose(dense, expected, atol=1e-6)
+    np.fill_diagonal(expected, -np.inf)
     np.testing.assert_array_equal(links, np.argsort(-expected, axis=1)[:, :3])
     actual = (strengths / 255) ** 2
     np.testing.assert_allclose(

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from collections.abc import Iterator
 import hashlib
 import json
 from pathlib import Path
@@ -33,14 +34,14 @@ def training_data(directory: Path) -> np.ndarray:
     return votes[allowed[votes[:, 0]]]
 
 
-def fit_links(interactions: csr_matrix, limit: int = 24) -> tuple[np.ndarray, np.ndarray]:
-    """Fit a zero-diagonal ridge model of co-reading (EASE) for book affinity.
+def approval_weights(ratings: np.ndarray) -> np.ndarray:
+    """A neutral rating weakly indicates interest, a low rating is no endorsement."""
+    return np.where(ratings >= 4, 1.0, np.where(ratings == 3, 0.35, 0.0))
 
-    Each column predicts one book from the others. Keep a small, directed
-    list of positive associations per seed, never the dense fit or reader rows.
-    """
+
+def ease_rows(interactions: csr_matrix) -> Iterator[np.ndarray]:
+    """Fit a zero-diagonal ridge model. Each column predicts a book from the others."""
     size = interactions.shape[1]
-    limit = min(limit, size - 1)
     transposed = interactions.T.tocsr()
     gram = np.empty((size, size), dtype=np.float32, order="F")
     for start in range(0, size, 256):
@@ -53,12 +54,21 @@ def fit_links(interactions: csr_matrix, limit: int = 24) -> tuple[np.ndarray, np
     if info:
         raise ValueError("Could not fit co-reading model")
     diagonal = inverse.diagonal().copy()
-    indices = np.empty((size, limit), dtype="<u2")
-    strengths = np.empty((size, limit), dtype=np.uint8)
     for i in range(size):
         # The LAPACK result stores only the upper triangle.
         row = np.concatenate((inverse[:i, i], inverse[i, i:]))
         weights = -row / diagonal
+        weights[i] = 0
+        yield weights
+
+
+def fit_links(interactions: csr_matrix, limit: int = 24) -> tuple[np.ndarray, np.ndarray]:
+    """Keep only a short list of directed associations per seed for production."""
+    size = interactions.shape[1]
+    limit = min(limit, size - 1)
+    indices = np.empty((size, limit), dtype="<u2")
+    strengths = np.empty((size, limit), dtype=np.uint8)
+    for i, weights in enumerate(ease_rows(interactions)):
         weights[i] = -np.inf
         best = np.argsort(-weights, kind="stable")[:limit]
         indices[i] = best
@@ -126,10 +136,8 @@ def fit_factors(votes: np.ndarray, size: int) -> dict[str, np.ndarray]:
         vectors = normalize(svd.components_[selected].T * svd.singular_values_[selected])
         return np.rint(vectors * 127).astype(np.int8)
 
-    # A neutral rating weakly indicates interest, a low rating is no endorsement.
-    approval = np.where(ratings >= 4, 1.0, np.where(ratings == 3, 0.35, 0.0))
     links, strengths = fit_links(csr_matrix(
-        (approval, (readers, items)), shape=(len(reader_counts), size), dtype=np.float32,
+        (approval_weights(ratings), (readers, items)), shape=(len(reader_counts), size), dtype=np.float32,
     ))
     # Remove the leading co-reading dimension, which mostly encodes popularity.
     choice = factors(np.ones_like(errors), 1, 64)
@@ -145,7 +153,7 @@ def fit_factors(votes: np.ndarray, size: int) -> dict[str, np.ndarray]:
     }
 
 
-def build(directory: Path, target: Path) -> None:
+def reference_data(directory: Path) -> tuple[list, np.ndarray]:
     records = []
     topics = edition_topics(directory)
     for book_id, edition, title, author, isbn in books(directory):
@@ -168,6 +176,11 @@ def build(directory: Path, target: Path) -> None:
     records = [record for i, record in enumerate(records, start=1) if keep[i]]
     votes = votes[keep[votes[:, 1]]]
     votes[:, 1] = np.cumsum(keep)[votes[:, 1]]
+    return records, votes
+
+
+def build(directory: Path, target: Path) -> None:
+    records, votes = reference_data(directory)
     with threadpool_limits(limits=1):
         arrays = fit_factors(votes, len(records))
     metadata = {

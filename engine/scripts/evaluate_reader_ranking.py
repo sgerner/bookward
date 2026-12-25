@@ -329,14 +329,48 @@ def retrieval_metrics(picks, outcomes, seen_authors):
     }
 
 
-def retrieve(samples, catalog, use_subjects, bootstrap):
+def full_ease(directory):
+    """Fit the uncompressed comparator in memory using exactly the production training split."""
+    from scipy.sparse import csr_matrix
+    from build_book_reference import approval_weights, ease_rows, reference_data
+
+    reference = load_book_reference()
+    records, votes = reference_data(directory)
+    if reference is None or [row[2] for row in records] != [book.identity for book in reference.books]:
+        raise ValueError("The training catalog must match the bundled reference")
+    _, readers = np.unique(votes[:, 0], return_inverse=True)
+    interactions = csr_matrix(
+        (approval_weights(votes[:, 2]), (readers, votes[:, 1] - 1)),
+        shape=(int(readers.max()) + 1, len(records)), dtype=np.float32,
+    )
+    coefficients = np.empty((len(records), len(records)), dtype=np.float32)
+    for i, weights in enumerate(ease_rows(interactions)):
+        coefficients[i] = weights
+    return coefficients
+
+
+def ease_scores(profile, reference, coefficients):
+    """Use known works only. Fall back to popularity when there is no input."""
+    from build_book_reference import approval_weights
+
+    weights = approval_weights(profile.rating_values)
+    rows, values = [], []
+    for identity, weight in zip(profile.history_identities, weights, strict=True):
+        if weight and identity in reference.works:
+            rows.append(reference.works[identity])
+            values.append(weight)
+    return np.asarray(values) @ coefficients[rows] if rows else reference.counts
+
+
+def retrieve(samples, catalog, use_subjects, bootstrap, ease=None):
     """Search the whole reference without revealing which works were rated later."""
     reference = load_book_reference()
     if not samples or reference is None:
         raise ValueError("Retrieval requires eligible readers and the pinned public reference")
     observations = []
     coverage = Counter(total=0, in_reference=0, liked=0, liked_in_reference=0, readers_with_liked_match=0)
-    exposures = {"popular": Counter(), "personal": Counter()}
+    baseline = "popular" if ease is None else "ease"
+    exposures = {baseline: Counter(), "personal": Counter()}
     for history, target in samples:
         rated, _ = _rows(history, [], catalog, use_subjects)
         profile = prepare_read_profile(rated, [(0.0,)] * len(rated), retain_full_rows=False)
@@ -349,8 +383,9 @@ def retrieve(samples, catalog, use_subjects, bootstrap):
         def eligible(item):
             return not existing.matches(item) and not (book_row_author_identity_keys_readonly(item) & disliked)
 
+        scores = reference.counts if ease is None else ease_scores(profile, reference, ease)
         choices = {
-            "popular": select_books(reference, reference.counts, eligible=eligible, limit=PICK_LIMIT),
+            baseline: select_books(reference, scores, eligible=eligible, limit=PICK_LIMIT),
             "personal": suggest_books(profile, reference, eligible=eligible, limit=PICK_LIMIT),
         }
         for name, picks in choices.items():
@@ -379,9 +414,9 @@ def retrieve(samples, catalog, use_subjects, bootstrap):
     return {
         "readers": len(samples), "catalog": len(reference.books), "limit": PICK_LIMIT,
         "target_coverage": dict(coverage),
-        "metrics": summarize(observations, bootstrap, ("popular", "personal")),
+        "metrics": summarize(observations, bootstrap, (baseline, "personal")),
         "readers_with_picks": len(supported),
-        "when_supported": summarize(supported, bootstrap, ("popular", "personal")) if supported else {},
+        "when_supported": summarize(supported, bootstrap, (baseline, "personal")) if supported else {},
         "exposure": {
             name: {
                 "distinct_works": len(counts),
@@ -588,6 +623,7 @@ def main():
     parser.add_argument("--no-read-subjects", action="store_true")
     tasks = parser.add_mutually_exclusive_group()
     tasks.add_argument("--retrieval", action="store_true", help="Compare full backlist retrieval")
+    parser.add_argument("--compare-ease", action="store_true", help="Use full EASE instead of popularity")
     tasks.add_argument("--discovery", action="store_true", help="Mix 24 rated and 96 unjudged books in Discover")
     tasks.add_argument("--similar", type=int, metavar="N", help="Test local Find similar from N past favorites")
     parser.add_argument("--catalog-proxy", action="store_true", help="Simulate dated aggregates on Amazon")
@@ -598,6 +634,8 @@ def main():
         parser.error("Invalid reader, history or bootstrap count")
     if args.retrieval and args.bge_cache:
         parser.error("--retrieval does not use an embedding model")
+    if args.compare_ease and (args.dataset != "goodbooks" or not args.retrieval):
+        parser.error("--compare-ease requires goodbooks and --retrieval")
     if args.catalog_proxy and (args.dataset != "amazon" or args.similar is not None):
         parser.error("--catalog-proxy requires Amazon ranking or discovery")
     if args.similar is not None and (args.bge_cache or not 1 <= args.similar <= min(args.history)):
@@ -627,6 +665,7 @@ def main():
         "book_reference_sha256": REFERENCE_SHA256, "targets_per_reader": TARGETS, "groups": {},
     }
     with threadpool_limits(limits=1):
+        ease = full_ease(args.directory) if args.compare_ease else None
         groups = {
             size: list(cases(histories, catalog, size, args.readers, since)) for size in args.history
         }
@@ -636,7 +675,7 @@ def main():
         )
         for size, samples in groups.items():
             if args.retrieval:
-                group = retrieve(samples, catalog, not args.no_read_subjects, args.bootstrap)
+                group = retrieve(samples, catalog, not args.no_read_subjects, args.bootstrap, ease)
             elif args.similar or args.discovery:
                 group = mixed_ranking(
                     samples, catalog, model, not args.no_read_subjects, args.bootstrap, args.similar, proxy,

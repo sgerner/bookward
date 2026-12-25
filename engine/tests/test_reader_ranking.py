@@ -5,6 +5,7 @@ import gzip
 from pathlib import Path
 import random
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -110,6 +111,34 @@ def test_cross_catalog_retrieval_counts_unreachable_favorites_and_abstentions():
         "total": 24, "in_reference": 2, "liked": 9, "liked_in_reference": 1,
         "readers_with_liked_match": 1,
     }
+
+
+def test_dense_ease_scores_use_training_columns_and_prior_works_only(monkeypatch):
+    import build_book_reference as builder
+
+    keys = ["one", "two", "three"]
+    reference = SimpleNamespace(
+        books=[SimpleNamespace(identity=key) for key in keys],
+        works={key: i for i, key in enumerate(keys)},
+        counts=np.array([2, 2, 1]),
+    )
+    votes = np.array([[9, 1, 4], [9, 2, 5], [8, 1, 3], [8, 2, 2], [8, 3, 4]])
+    monkeypatch.setattr(study, "load_book_reference", lambda: reference)
+    monkeypatch.setattr(builder, "reference_data", lambda _: ([[None, None, k] for k in keys], votes))
+    coefficients = study.full_ease(None)
+    assert coefficients.shape == (3, 3)
+    profile = SimpleNamespace(
+        history_identities=["absent", "three", "one", "two"],
+        rating_values=np.array([5, 2, 4, 3]),
+    )
+    np.testing.assert_allclose(
+        study.ease_scores(profile, reference, coefficients), coefficients[0] + 0.35 * coefficients[1],
+    )
+    profile.rating_values = np.array([5, 2, 2, 1])
+    np.testing.assert_array_equal(study.ease_scores(profile, reference, coefficients), reference.counts)
+    keys.reverse()
+    with pytest.raises(ValueError, match="training catalog"):
+        study.full_ease(None)
 
 
 def test_distinct_works_randomized_ties_and_hidden_outcomes():
