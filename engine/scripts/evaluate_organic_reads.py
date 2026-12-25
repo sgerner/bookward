@@ -287,6 +287,15 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
             "COALESCE(q.isbn_verified, 0)" if "isbn_verified" in quality_cols else "NULL"
         )
         version_expr = "q.audit_version" if "audit_version" in quality_cols else "''"
+        # Older snapshots predate the compressed scoring archive.
+        archived_clause = (
+            "  OR EXISTS (SELECT 1 FROM scoring_batch_archive_keys k "
+            "WHERE k.kind = 'candidate' AND k.entity_id = c.id) "
+            if con.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'scoring_batch_archive_keys'"
+            ).fetchone()
+            else ""
+        )
         candidates = con.execute(
             "SELECT c.id, c.title, c.author, c.source_id, c.source_url, c.created_at, "
             "c.isbn13, c.isbn10, "
@@ -314,6 +323,7 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
             "  OR EXISTS (SELECT 1 FROM recommendation_evidence_exposures e WHERE e.candidate_id = c.id) "
             "  OR EXISTS (SELECT 1 FROM recommendation_run_evidence_candidates rc WHERE rc.candidate_id = c.id) "
             "  OR EXISTS (SELECT 1 FROM scoring_batch_candidates sbc WHERE sbc.candidate_id = c.id) "
+            f"{archived_clause}"
             "  OR EXISTS (SELECT 1 FROM feedback f WHERE f.candidate_id = c.id) "
             "  OR EXISTS (SELECT 1 FROM librarr_imports li WHERE li.candidate_id = c.id) "
             "  OR EXISTS (SELECT 1 FROM recommendation_events re WHERE re.candidate_id = c.id)"

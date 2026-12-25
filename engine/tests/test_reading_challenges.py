@@ -18,7 +18,7 @@ from afterword_engine.database import (
     FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION,
     READING_CHALLENGES_BINGO_MIGRATION_VERSION,
     READING_CHALLENGES_MIGRATION_VERSION,
-    SETTING_FACETS_MIGRATION_VERSION,
+    SCORING_ARCHIVE_MIGRATION_VERSION,
     connect,
     initialize,
     transaction,
@@ -1059,11 +1059,11 @@ def test_prompt_helpers_handle_serialization_and_missing_tables(tmp_path: Path) 
         assert restore_unshortlisted_candidate_prompts(con, 1, [1, 2]) == []
 
 
-def test_migration_82_upgrades_from_v81_preserving_list_challenges(
+def test_migration_84_upgrades_from_v83_preserving_list_challenges(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db_path = tmp_path / "upgrade-81-to-82.db"
+    db_path = tmp_path / "upgrade-83-to-84.db"
     monkeypatch.setattr(settings, "db", str(db_path))
     monkeypatch.setattr(settings, "backup_dir", "")
 
@@ -1071,7 +1071,7 @@ def test_migration_82_upgrades_from_v81_preserving_list_challenges(
     monkeypatch.setattr(
         db_module,
         "MIGRATIONS",
-        [entry for entry in full_migrations if entry[0] <= SETTING_FACETS_MIGRATION_VERSION],
+        [entry for entry in full_migrations if entry[0] <= SCORING_ARCHIVE_MIGRATION_VERSION],
     )
     initialize(seed_demo=False)
 
