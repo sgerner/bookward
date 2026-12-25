@@ -8,9 +8,14 @@ from afterword_engine.book_format import (
     parse_csv_book_formats,
     parse_csv_owned_copy_count,
 )
+from afterword_engine.book_link_transfers import (
+    backfill_stranded_book_copies_in_connection,
+    transfer_book_links_in_connection,
+)
 from afterword_engine.database import (
     BOOK_COPIES_MIGRATION_VERSION,
     MIGRATIONS,
+    STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_VERSION,
     connect,
     initialize,
     transaction,
@@ -424,3 +429,537 @@ def test_csv_parsing_and_import_creates_book_copies_for_multi_format_and_owned_c
             (single["id"],),
         ).fetchone()[0]
         assert single_copies == 0
+
+
+def test_mark_read_and_remove_read_preserve_multiple_book_copies_round_trip():
+    initialize(seed_demo=False)
+    client = TestClient(app, headers=authenticated_headers())
+    with transaction() as con:
+        cid = _insert_candidate(
+            con,
+            title="The Fifth Season",
+            author="N. K. Jemisin",
+            normalized_key="the fifth season::n k jemisin",
+            isbn13="9780316229296",
+            status="saved",
+            owned=1,
+            book_format="print",
+            shelf_location="Sci-Fi Shelf 1",
+            acquisition_source="Powell's",
+            acquired_at="2025-01-10",
+            purchase_price="$19.99",
+            copy_condition="fine",
+            inventory_status="present",
+            last_verified_at="2025-02-01",
+        )
+
+    # Add a second copy (ebook) -> materializes print primary + adds ebook secondary.
+    add_res = client.post(
+        f"/api/recommendations/{cid}/copies",
+        json={
+            "book_format": "ebook",
+            "isbn": "9780316229289",
+            "acquisition_source": "Kobo",
+            "purchase_price": "$11.99",
+            "note": "Travel edition",
+        },
+    )
+    assert add_res.status_code == 200
+    assert add_res.json()["copy_count"] == 2
+    primary_copy_id = add_res.json()["copies"][0]["id"]
+    upd_primary = client.put(
+        f"/api/recommendations/{cid}/copies/{primary_copy_id}",
+        json={"note": "Signed first printing"},
+    )
+    assert upd_primary.status_code == 200
+
+    # Mark Read -> copies move onto the new read, candidate has 0 stranded copies, reads.isbn preserved.
+    mark_res = client.post(
+        f"/api/recommendations/{cid}/read",
+        json={"rating": 5.0, "read_at": "2025-04-01"},
+    )
+    assert mark_res.status_code == 200
+    read_id = int(mark_res.json()["read_id"])
+    with connect() as con:
+        read_isbn = con.execute(
+            "SELECT isbn FROM reads WHERE id=?", (read_id,)
+        ).fetchone()[0]
+    assert read_isbn == "9780316229296"
+
+    read_copies_res = client.get(f"/api/reading-history/{read_id}/copies")
+    assert read_copies_res.status_code == 200
+    read_copies = read_copies_res.json()["copies"]
+    assert len(read_copies) == 2
+    assert read_copies[0]["is_primary"] is True
+    assert read_copies[0]["book_format"] == "print"
+    assert read_copies[0]["shelf_location"] == "Sci-Fi Shelf 1"
+    assert read_copies[0]["note"] == "Signed first printing"
+    assert read_copies[0]["candidate_id"] is None
+    assert read_copies[0]["read_id"] == read_id
+    assert read_copies[1]["is_primary"] is False
+    assert read_copies[1]["book_format"] == "ebook"
+    assert read_copies[1]["isbn"] == "9780316229289"
+    assert read_copies[1]["note"] == "Travel edition"
+    assert read_copies[1]["candidate_id"] is None
+    assert read_copies[1]["read_id"] == read_id
+
+    with connect() as con:
+        stranded = con.execute(
+            "SELECT COUNT(*) FROM book_copies WHERE candidate_id=?", (cid,)
+        ).fetchone()[0]
+    assert stranded == 0
+
+    # Remove Read back to Shortlist -> all 2 copies return to candidate (no orphan deletion).
+    undo_res = client.delete(
+        f"/api/reading-history/{read_id}",
+        params={"target_status": "shortlist"},
+    )
+    assert undo_res.status_code == 200
+
+    cand_copies_res = client.get(f"/api/recommendations/{cid}/copies")
+    assert cand_copies_res.status_code == 200
+    cand_copies = cand_copies_res.json()["copies"]
+    assert len(cand_copies) == 2
+    assert cand_copies[0]["is_primary"] is True
+    assert cand_copies[0]["book_format"] == "print"
+    assert cand_copies[0]["note"] == "Signed first printing"
+    assert cand_copies[0]["candidate_id"] == cid
+    assert cand_copies[0]["read_id"] is None
+    assert cand_copies[1]["is_primary"] is False
+    assert cand_copies[1]["book_format"] == "ebook"
+    assert cand_copies[1]["note"] == "Travel edition"
+
+    # Mark Read again, then Remove Read to Discover -> copies still preserved on candidate!
+    mark_again = client.post(
+        f"/api/recommendations/{cid}/read",
+        json={"rating": 4.5, "read_at": "2025-05-01"},
+    )
+    assert mark_again.status_code == 200
+    read_id_2 = int(mark_again.json()["read_id"])
+    assert client.get(f"/api/reading-history/{read_id_2}/copies").json()["copy_count"] == 2
+
+    discover_res = client.delete(
+        f"/api/reading-history/{read_id_2}",
+        params={"target_status": "discover"},
+    )
+    assert discover_res.status_code == 200
+    discover_copies = client.get(f"/api/recommendations/{cid}/copies").json()["copies"]
+    assert len(discover_copies) == 2
+    assert discover_copies[0]["note"] == "Signed first printing"
+    assert discover_copies[1]["note"] == "Travel edition"
+
+
+def test_mark_read_merges_copies_preserving_existing_target_primary_and_deduping():
+    initialize(seed_demo=False)
+    client = TestClient(app, headers=authenticated_headers())
+    with transaction() as con:
+        # Existing read with unmaterialized audiobook scalar metadata.
+        read_id = _insert_read(
+            con,
+            title="A Memory Called Empire",
+            author="Arkady Martine",
+            isbn="9781250186430",
+            owned=1,
+            book_format="audiobook",
+            shelf_location="Audible",
+            acquisition_source="Audible",
+        )
+        # Shortlisted candidate with 2 copies (one matching print, one duplicate audiobook).
+        cid = _insert_candidate(
+            con,
+            title="A Memory Called Empire",
+            author="Arkady Martine",
+            normalized_key="a memory called empire::arkady martine",
+            status="saved",
+            owned=1,
+            book_format="print",
+            shelf_location="Living Room",
+            acquisition_source="Bookshop",
+        )
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, is_primary, book_format, shelf_location, acquisition_source, note) "
+            "VALUES (?, 1, 'print', 'Living Room', 'Bookshop', 'Hardcover')",
+            (cid,),
+        )
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, is_primary, book_format, isbn, shelf_location, acquisition_source, "
+            "acquired_at, purchase_price, copy_condition, inventory_status, last_verified_at, note) "
+            "VALUES (?, 0, 'audiobook', '9781250186430', 'Audible', 'Audible', "
+            "'2024-06-15', '$24.00', 'fine', 'present', '2025-01-05', '')",
+            (cid,),
+        )
+
+    mark_res = client.post(
+        f"/api/recommendations/{cid}/read",
+        json={"rating": 5.0},
+    )
+    assert mark_res.status_code == 200
+    assert int(mark_res.json()["read_id"]) == read_id
+
+    copies = client.get(f"/api/reading-history/{read_id}/copies").json()["copies"]
+    # Existing read's audiobook was materialized as primary; duplicate audiobook dropped; print added as secondary.
+    assert len(copies) == 2
+    assert copies[0]["is_primary"] is True
+    assert copies[0]["book_format"] == "audiobook"
+    assert copies[0]["shelf_location"] == "Audible"
+    assert copies[1]["is_primary"] is False
+    assert copies[1]["book_format"] == "print"
+    assert copies[1]["note"] == "Hardcover"
+
+
+def test_sibling_shortlist_and_ingestion_transitions_transfer_book_copies():
+    initialize(seed_demo=False)
+    client = TestClient(app, headers=authenticated_headers())
+    with transaction() as con:
+        src_id = int(
+            con.execute(
+                "INSERT INTO sources (name, url, kind, enabled) VALUES ('Feed A', 'https://example.com/a', 'web', 1)"
+            ).lastrowid
+        )
+        cand_primary = _insert_candidate(
+            con,
+            title="The Goblin Emperor",
+            author="Katherine Addison",
+            normalized_key="the goblin emperor::katherine addison",
+            source_id=src_id,
+            status="saved",
+            owned=1,
+            book_format="print",
+            shelf_location="Fantasy A",
+        )
+        cand_sibling = _insert_candidate(
+            con,
+            title="The Goblin Emperor",
+            author="Katherine Addison",
+            normalized_key="the goblin emperor::katherine addison::2",
+            source_id=src_id,
+            status="saved",
+            owned=1,
+            book_format="ebook",
+            shelf_location="Kindle",
+        )
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, is_primary, book_format, shelf_location, note) "
+            "VALUES (?, 1, 'print', 'Fantasy A', 'Primary candidate copy')",
+            (cand_primary,),
+        )
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, is_primary, book_format, shelf_location, note) "
+            "VALUES (?, 1, 'ebook', 'Kindle', 'Sibling candidate copy')",
+            (cand_sibling,),
+        )
+
+    mark_res = client.post(
+        f"/api/recommendations/{cand_primary}/read",
+        json={"rating": 5.0},
+    )
+    assert mark_res.status_code == 200
+    read_id = int(mark_res.json()["read_id"])
+    copies = client.get(f"/api/reading-history/{read_id}/copies").json()["copies"]
+    assert len(copies) == 2
+    assert copies[0]["is_primary"] is True
+    assert copies[0]["note"] == "Primary candidate copy"
+    assert copies[1]["is_primary"] is False
+    assert copies[1]["note"] == "Sibling candidate copy"
+
+    # Ingestion transition (CSV import) transfers copies from matching shortlisted candidate.
+    with transaction() as con:
+        csv_cand = _insert_candidate(
+            con,
+            title="Children of Time",
+            author="Adrian Tchaikovsky",
+            normalized_key="children of time::adrian tchaikovsky",
+            isbn13="9780316452502",
+            status="saved",
+            owned=1,
+            book_format="print",
+            shelf_location="Sci-Fi B",
+        )
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, is_primary, book_format, shelf_location, note) "
+            "VALUES (?, 1, 'print', 'Sci-Fi B', 'Imported from shortlist')",
+            (csv_cand,),
+        )
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, is_primary, book_format, acquisition_source, note) "
+            "VALUES (?, 0, 'audiobook', 'Libro.fm', 'Audio copy')",
+            (csv_cand,),
+        )
+
+    csv_text = (
+        "Title,Author,Exclusive Shelf,My Rating,Date Read,ISBN13\n"
+        "Children of Time,Adrian Tchaikovsky,read,5,2025/06/01,9780316452502\n"
+    )
+    import_result = import_csv(csv_text.encode("utf-8"))
+    assert import_result["imported"] == 1
+
+    with connect() as con:
+        imported_read = con.execute(
+            "SELECT id, owned, book_format, shelf_location FROM reads WHERE title='Children of Time'"
+        ).fetchone()
+        assert imported_read is not None
+        assert imported_read["owned"] == 1
+        assert imported_read["book_format"] == "print"
+        assert imported_read["shelf_location"] == "Sci-Fi B"
+        imported_copies = con.execute(
+            "SELECT candidate_id, read_id, is_primary, book_format, note "
+            "FROM book_copies WHERE read_id=? ORDER BY is_primary DESC, id ASC",
+            (imported_read["id"],),
+        ).fetchall()
+        assert [tuple(r) for r in imported_copies] == [
+            (None, imported_read["id"], 1, "print", "Imported from shortlist"),
+            (None, imported_read["id"], 0, "audiobook", "Audio copy"),
+        ]
+        remaining_on_cand = con.execute(
+            "SELECT COUNT(*) FROM book_copies WHERE candidate_id=?", (csv_cand,)
+        ).fetchone()[0]
+        assert remaining_on_cand == 0
+
+
+def test_migration_backfills_stranded_book_copies_and_skips_ambiguous_or_unmatched():
+    initialize(seed_demo=False)
+    assert MIGRATIONS[-1][0] >= STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_VERSION
+
+    with transaction() as con:
+        # 1. Matched via recorded link event (even with different title spelling) + dedupe + preserve primary.
+        read_event = _insert_read(
+            con,
+            title="The Name of the Wind (10th Anniversary)",
+            author="Patrick Rothfuss",
+            isbn="9780756404741",
+            owned=1,
+            book_format="audiobook",
+            shelf_location="Audible",
+            acquisition_source="Audible",
+        )
+        con.execute(
+            "INSERT INTO book_copies (read_id, is_primary, book_format, shelf_location, note) "
+            "VALUES (?, 1, 'audiobook', 'Audible', 'Existing read primary')",
+            (read_event,),
+        )
+        cand_event = _insert_candidate(
+            con,
+            title="Completely Renamed Catalog Entry",
+            author="P. Rothfuss",
+            normalized_key="renamed::p rothfuss",
+            status="read",
+        )
+        con.execute(
+            "INSERT INTO recommendation_events (event_key, candidate_id, event_type, source) "
+            "VALUES (?, ?, 'read', 'manual')",
+            (f"manual-read:{cand_event}:{read_event:08d}", cand_event),
+        )
+        # One duplicate of existing primary, one distinct print copy.
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, is_primary, book_format, shelf_location, note) "
+            "VALUES (?, 1, 'audiobook', 'Audible', 'Existing read primary')",
+            (cand_event,),
+        )
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, is_primary, book_format, shelf_location, note) "
+            "VALUES (?, 0, 'print', 'Shelf C', 'Recovered via event')",
+            (cand_event,),
+        )
+
+        # 2. Matched via deterministic work identity fallback (no recommendation_events).
+        read_identity = _insert_read(
+            con,
+            title="Project Hail Mary",
+            author="Andy Weir",
+            isbn="9780593135204",
+            owned=0,
+            book_format=None,
+            shelf_location=None,
+            acquisition_source=None,
+            acquired_at=None,
+            purchase_price=None,
+            copy_condition=None,
+            inventory_status=None,
+            last_verified_at=None,
+        )
+        cand_identity = _insert_candidate(
+            con,
+            title="Project Hail Mary",
+            author="Andy Weir",
+            normalized_key="project hail mary::andy weir",
+            status="read",
+        )
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, is_primary, book_format, shelf_location, note) "
+            "VALUES (?, 1, 'print', 'Office Shelf', 'Recovered via identity')",
+            (cand_identity,),
+        )
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, is_primary, book_format, note) "
+            "VALUES (?, 0, 'ebook', 'Kindle copy')",
+            (cand_identity,),
+        )
+
+        # 3. Ambiguous candidate matching two distinct reads -> MUST be skipped!
+        _read_ambig_1 = _insert_read(
+            con,
+            title="Dune: Special Edition",
+            author="Frank Herbert",
+            isbn="9780441172719",
+            owned=0,
+            book_format=None,
+            shelf_location=None,
+        )
+        _read_ambig_2 = _insert_read(
+            con,
+            title="Dune",
+            author="Frank Herbert",
+            isbn="9780441172719",
+            owned=0,
+            book_format=None,
+            shelf_location=None,
+        )
+        cand_ambig = _insert_candidate(
+            con,
+            title="Dune",
+            author="Frank Herbert",
+            isbn13="9780441172719",
+            normalized_key="dune::frank herbert",
+            status="read",
+        )
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, is_primary, book_format, note) "
+            "VALUES (?, 1, 'print', 'Ambiguous copy')",
+            (cand_ambig,),
+        )
+
+        # 4. Unmatched candidate (zero reads match) -> MUST be skipped!
+        cand_unmatched = _insert_candidate(
+            con,
+            title="Nonexistent Read Book",
+            author="Unknown Author",
+            normalized_key="nonexistent read book::unknown author",
+            status="read",
+        )
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, is_primary, book_format, note) "
+            "VALUES (?, 1, 'print', 'Orphan candidate copy')",
+            (cand_unmatched,),
+        )
+
+        # Simulate an upgrading database at schema version 81 (before Migration 82).
+        con.execute(
+            "DELETE FROM schema_migrations WHERE version = ?",
+            (STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_VERSION,),
+        )
+
+    # Running initialize() applies Migration 82 automatically.
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        applied = con.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = ?",
+            (STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_VERSION,),
+        ).fetchone()
+        assert applied is not None
+
+        # 1. Event-matched read kept its original primary, deduped duplicate, added distinct copy.
+        ev_copies = con.execute(
+            "SELECT candidate_id, read_id, is_primary, book_format, note "
+            "FROM book_copies WHERE read_id=? ORDER BY is_primary DESC, id ASC",
+            (read_event,),
+        ).fetchall()
+        assert [tuple(r) for r in ev_copies] == [
+            (None, read_event, 1, "audiobook", "Existing read primary"),
+            (None, read_event, 0, "print", "Recovered via event"),
+        ]
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM book_copies WHERE candidate_id=?", (cand_event,)
+            ).fetchone()[0]
+            == 0
+        )
+
+        # 2. Identity-matched read received both copies, cleared candidate_id, synced scalars, kept isbn.
+        id_copies = con.execute(
+            "SELECT candidate_id, read_id, is_primary, book_format, note "
+            "FROM book_copies WHERE read_id=? ORDER BY is_primary DESC, id ASC",
+            (read_identity,),
+        ).fetchall()
+        assert [tuple(r) for r in id_copies] == [
+            (None, read_identity, 1, "print", "Recovered via identity"),
+            (None, read_identity, 0, "ebook", "Kindle copy"),
+        ]
+        id_read = con.execute(
+            "SELECT owned, book_format, shelf_location, isbn FROM reads WHERE id=?",
+            (read_identity,),
+        ).fetchone()
+        assert tuple(id_read) == (1, "print", "Office Shelf", "9780593135204")
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM book_copies WHERE candidate_id=?", (cand_identity,)
+            ).fetchone()[0]
+            == 0
+        )
+
+        # 3. Ambiguous candidate's copy left completely untouched.
+        ambig_copies = con.execute(
+            "SELECT candidate_id, read_id, note FROM book_copies WHERE candidate_id=?",
+            (cand_ambig,),
+        ).fetchall()
+        assert [tuple(r) for r in ambig_copies] == [(cand_ambig, None, "Ambiguous copy")]
+
+        # 4. Unmatched candidate's copy left completely untouched.
+        unmatched_copies = con.execute(
+            "SELECT candidate_id, read_id, note FROM book_copies WHERE candidate_id=?",
+            (cand_unmatched,),
+        ).fetchall()
+        assert [tuple(r) for r in unmatched_copies] == [
+            (cand_unmatched, None, "Orphan candidate copy")
+        ]
+
+    # Re-running the backfill helper directly is idempotent (no further reparenting).
+    with transaction() as con:
+        rerun_summary = backfill_stranded_book_copies_in_connection(con)
+        assert rerun_summary["reparented_candidates"] == 0
+        assert rerun_summary["reparented_copies"] == 0
+        assert rerun_summary["skipped_ambiguous"] == 1
+        assert rerun_summary["skipped_unmatched"] == 1
+
+
+def test_backfill_migration_clean_database_is_noop_and_link_transfer_reports_book_copies():
+    initialize(seed_demo=False)
+    with transaction() as con:
+        clean_summary = backfill_stranded_book_copies_in_connection(con)
+        assert clean_summary == {
+            "stranded_candidates": 0,
+            "reparented_candidates": 0,
+            "reparented_copies": 0,
+            "skipped_unmatched": 0,
+            "skipped_ambiguous": 0,
+        }
+
+        cid = _insert_candidate(
+            con,
+            title="Piranesi",
+            author="Susanna Clarke",
+            normalized_key="piranesi::susanna clarke",
+            status="saved",
+        )
+        rid = _insert_read(
+            con,
+            title="Piranesi",
+            author="Susanna Clarke",
+            owned=0,
+            book_format=None,
+            shelf_location=None,
+        )
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, is_primary, book_format, note) "
+            "VALUES (?, 1, 'print', 'First copy')",
+            (cid,),
+        )
+        summary = transfer_book_links_in_connection(
+            con,
+            source_kind="candidate",
+            source_id=cid,
+            target_kind="read",
+            target_id=rid,
+        )
+        assert summary["book_copies"] == 1
+

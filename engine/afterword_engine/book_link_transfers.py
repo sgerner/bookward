@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
+import json
+import re
 import sqlite3
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from .book_awards import award_dedupe_key
+from .book_copies import (
+    book_copies_table_exists,
+    copy_dedupe_key,
+    ensure_primary_copy_materialized,
+    normalize_copy_isbn,
+    sync_parent_from_primary_copy,
+)
+from .book_format import normalize_book_format
 from .book_loans import BookLoanTransferConflictError
 from .book_relationships import reparent_book_relationships_in_connection
 from .custom_lists import (
@@ -13,6 +24,15 @@ from .custom_lists import (
     MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
     CustomListNoteMergeConflictError,
     _compact_list_positions_in_connection,
+)
+from .shelf_acquisition import (
+    normalize_acquired_at,
+    normalize_acquisition_source,
+    normalize_copy_condition,
+    normalize_inventory_status,
+    normalize_last_verified_at,
+    normalize_purchase_price,
+    normalize_shelf_location,
 )
 
 BookLinkKind = Literal["candidate", "read"]
@@ -172,6 +192,185 @@ def _validate_book_loan_transfer(
         )
 
     return True, source_loan_id
+
+
+def _parent_scalar_copy_signature(
+    row: Mapping[str, Any],
+) -> tuple[
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+]:
+    """Return a canonical signature for copy-specific scalar fields shared by reads/candidates."""
+
+    def _norm_ci(val: str | None) -> str | None:
+        return val.casefold() if val is not None else None
+
+    return (
+        normalize_book_format(row.get("book_format")),
+        _norm_ci(normalize_shelf_location(row.get("shelf_location"))),
+        _norm_ci(normalize_acquisition_source(row.get("acquisition_source"))),
+        normalize_acquired_at(row.get("acquired_at")),
+        _norm_ci(normalize_purchase_price(row.get("purchase_price"))),
+        normalize_copy_condition(row.get("copy_condition")),
+        normalize_inventory_status(row.get("inventory_status")),
+        normalize_last_verified_at(row.get("last_verified_at")),
+    )
+
+
+def transfer_book_copies_in_connection(
+    con: sqlite3.Connection,
+    *,
+    source_kind: BookLinkKind,
+    source_id: int,
+    target_kind: BookLinkKind,
+    target_id: int,
+) -> int:
+    """Transfer, deduplicate, reconcile primary status, and sync scalar copy fields for book_copies.
+
+    Shared by live link transfers and the stranded-copies backfill migration.
+    """
+    if source_kind not in _VALID_KINDS or target_kind not in _VALID_KINDS:
+        raise ValueError("source_kind and target_kind must be 'candidate' or 'read'.")
+    if source_kind == target_kind:
+        raise ValueError("source_kind and target_kind must be different.")
+
+    clean_source_id = int(source_id)
+    clean_target_id = int(target_id)
+    if clean_source_id <= 0 or clean_target_id <= 0:
+        return 0
+    if not book_copies_table_exists(con):
+        return 0
+
+    source_col = _column_for_kind(source_kind)
+    target_col = _column_for_kind(target_kind)
+    source_rows = con.execute(
+        f"SELECT * FROM book_copies WHERE {source_col} = ? ORDER BY is_primary DESC, id ASC",
+        (clean_source_id,),
+    ).fetchall()
+    if not source_rows:
+        return 0
+
+    target_table = "reads" if target_kind == "read" else "candidates"
+    target_parent_row = con.execute(
+        f"SELECT * FROM {target_table} WHERE id = ?",
+        (clean_target_id,),
+    ).fetchone()
+    if target_parent_row is None:
+        return 0
+    target_parent = dict(target_parent_row)
+    previous_target_read_isbn = (
+        normalize_copy_isbn(target_parent.get("isbn"))
+        if target_kind == "read"
+        else None
+    )
+
+    target_kw: dict[str, int | None] = (
+        {"read_id": clean_target_id, "candidate_id": None}
+        if target_kind == "read"
+        else {"read_id": None, "candidate_id": clean_target_id}
+    )
+
+    existing_target_rows = con.execute(
+        f"SELECT * FROM book_copies WHERE {target_col} = ? ORDER BY is_primary DESC, id ASC",
+        (clean_target_id,),
+    ).fetchall()
+
+    if existing_target_rows:
+        ensure_primary_copy_materialized(con, **target_kw, force=False)
+        existing_target_rows = con.execute(
+            f"SELECT * FROM book_copies WHERE {target_col} = ? ORDER BY is_primary DESC, id ASC",
+            (clean_target_id,),
+        ).fetchall()
+    else:
+        source_table = "reads" if source_kind == "read" else "candidates"
+        source_parent_row = con.execute(
+            f"SELECT * FROM {source_table} WHERE id = ?",
+            (clean_source_id,),
+        ).fetchone()
+        target_sig = _parent_scalar_copy_signature(target_parent)
+        primary_source_sigs = {_parent_scalar_copy_signature(dict(source_rows[0]))}
+        if source_parent_row is not None:
+            primary_source_sigs.add(_parent_scalar_copy_signature(dict(source_parent_row)))
+        is_restorable_placeholder = (
+            target_kind == "candidate"
+            and str(target_parent.get("status") or "").strip().casefold()
+            in {"read", "hidden"}
+        )
+        if (
+            any(target_sig)
+            and not is_restorable_placeholder
+            and target_sig not in primary_source_sigs
+        ):
+            materialized = ensure_primary_copy_materialized(
+                con, **target_kw, force=False
+            )
+            if materialized is not None:
+                existing_target_rows = con.execute(
+                    f"SELECT * FROM book_copies WHERE {target_col} = ? "
+                    f"ORDER BY is_primary DESC, id ASC",
+                    (clean_target_id,),
+                ).fetchall()
+
+    target_keys_by_id = {
+        int(row["id"]): copy_dedupe_key(dict(row)) for row in existing_target_rows
+    }
+    target_keys = set(target_keys_by_id.values())
+    target_has_primary = any(bool(row["is_primary"]) for row in existing_target_rows)
+
+    transferred_copies = 0
+    for copy_row in source_rows:
+        copy_id = int(copy_row["id"])
+        copy_dict = dict(copy_row)
+        existing_target_fk = copy_dict.get(target_col)
+        if existing_target_fk is not None and int(existing_target_fk) == clean_target_id:
+            con.execute(
+                f"UPDATE book_copies SET {source_col} = NULL, updated_at = CURRENT_TIMESTAMP "
+                f"WHERE id = ?",
+                (copy_id,),
+            )
+            continue
+
+        key = copy_dedupe_key(copy_dict)
+        if key in target_keys:
+            con.execute("DELETE FROM book_copies WHERE id = ?", (copy_id,))
+            continue
+
+        next_is_primary = 0 if target_has_primary else 1
+        con.execute(
+            f"UPDATE book_copies "
+            f"SET {source_col} = NULL, {target_col} = ?, is_primary = ?, "
+            f"updated_at = CURRENT_TIMESTAMP "
+            f"WHERE id = ?",
+            (clean_target_id, next_is_primary, copy_id),
+        )
+        if next_is_primary == 1:
+            target_has_primary = True
+        target_keys.add(key)
+        target_keys_by_id[copy_id] = key
+        transferred_copies += 1
+
+    synced_primary = sync_parent_from_primary_copy(con, **target_kw)
+    if (
+        target_kind == "read"
+        and synced_primary is not None
+        and synced_primary.get("isbn") is None
+        and previous_target_read_isbn is not None
+    ):
+        con.execute(
+            "UPDATE reads SET isbn = ? WHERE id = ?",
+            (previous_target_read_isbn, clean_target_id),
+        )
+
+    if source_kind == "candidate":
+        sync_parent_from_primary_copy(con, candidate_id=clean_source_id)
+
+    return transferred_copies
 
 
 def transfer_book_links_in_connection(
@@ -440,10 +639,234 @@ def transfer_book_links_in_connection(
                     target_keys_by_id[award_id] = key
                     transferred_awards += 1
 
+    transferred_copies = transfer_book_copies_in_connection(
+        con,
+        source_kind=source_kind,
+        source_id=clean_source_id,
+        target_kind=target_kind,
+        target_id=clean_target_id,
+    )
+
     return {
         "custom_list_items": transferred_list_items,
         "reading_challenge_prompts": transferred_prompts,
         "book_loans": transferred_loans,
         "book_relationships": rel_transfer["moved"],
         "book_awards": transferred_awards,
+        "book_copies": transferred_copies,
     }
+
+
+_EVENT_KEY_READ_ID_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^read:(\d+)(?::|$)"),
+    re.compile(r"^manual-read:[^:]+:(\d+)$"),
+    re.compile(r"^attribution:read:(\d+):"),
+)
+
+
+def _extract_read_ids_from_event_row(event_key: Any, metadata: Any) -> set[int]:
+    """Extract positive integer read IDs referenced by a recommendation_events row."""
+    found: set[int] = set()
+    key_str = str(event_key or "").strip()
+    if key_str:
+        for pattern in _EVENT_KEY_READ_ID_PATTERNS:
+            match = pattern.match(key_str)
+            if match is not None:
+                parsed = int(match.group(1))
+                if parsed > 0:
+                    found.add(parsed)
+                break
+    if metadata:
+        try:
+            parsed_meta = json.loads(str(metadata))
+        except (TypeError, ValueError):
+            parsed_meta = None
+        if isinstance(parsed_meta, dict):
+            raw_rid = parsed_meta.get("read_id")
+            if isinstance(raw_rid, int) and not isinstance(raw_rid, bool) and raw_rid > 0:
+                found.add(raw_rid)
+    return found
+
+
+def backfill_stranded_book_copies_in_connection(
+    con: sqlite3.Connection,
+) -> dict[str, int]:
+    """Idempotently reparent book_copies stranded on status='read' candidates onto matching reads.
+
+    Matches candidates to existing reads using recorded link events first
+    (recommendation_outcomes and recommendation_events) and deterministic work
+    identity matching as a fallback. Candidates matching zero or multiple distinct
+    reads are skipped so copies are never attached to the wrong book.
+    """
+    summary = {
+        "stranded_candidates": 0,
+        "reparented_candidates": 0,
+        "reparented_copies": 0,
+        "skipped_unmatched": 0,
+        "skipped_ambiguous": 0,
+    }
+    previous_row_factory = con.row_factory
+    con.row_factory = sqlite3.Row
+    try:
+        if (
+            not _table_exists(con, "book_copies")
+            or not _table_exists(con, "candidates")
+            or not _table_exists(con, "reads")
+        ):
+            return summary
+
+        stranded_rows = con.execute(
+            "SELECT DISTINCT c.id "
+            "FROM book_copies bc "
+            "JOIN candidates c ON c.id = bc.candidate_id "
+            "WHERE bc.candidate_id IS NOT NULL "
+            "  AND bc.read_id IS NULL "
+            "  AND c.status = 'read' "
+            "ORDER BY c.id ASC"
+        ).fetchall()
+        stranded_candidate_ids = [int(row["id"]) for row in stranded_rows]
+        summary["stranded_candidates"] = len(stranded_candidate_ids)
+        if not stranded_candidate_ids:
+            return summary
+
+        read_rows = [
+            dict(row)
+            for row in con.execute("SELECT * FROM reads ORDER BY id ASC").fetchall()
+        ]
+        if not read_rows:
+            summary["skipped_unmatched"] = len(stranded_candidate_ids)
+            return summary
+        existing_read_ids = {int(row["id"]) for row in read_rows}
+
+        # Tier 1: Recorded candidate -> read link events.
+        event_matches_by_candidate: dict[int, set[int]] = {}
+        has_events = _table_exists(con, "recommendation_events")
+        has_outcomes = _table_exists(con, "recommendation_outcomes")
+
+        for start in range(0, len(stranded_candidate_ids), 400):
+            chunk = stranded_candidate_ids[start : start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            if has_events and has_outcomes:
+                for row in con.execute(
+                    f"SELECT e.candidate_id, o.read_id "
+                    f"FROM recommendation_outcomes o "
+                    f"JOIN recommendation_events e ON e.id = o.event_id "
+                    f"WHERE e.candidate_id IN ({placeholders}) "
+                    f"  AND o.read_id IS NOT NULL",
+                    chunk,
+                ).fetchall():
+                    cid = int(row["candidate_id"])
+                    rid = int(row["read_id"])
+                    if rid in existing_read_ids:
+                        event_matches_by_candidate.setdefault(cid, set()).add(rid)
+            if has_events:
+                for row in con.execute(
+                    f"SELECT candidate_id, event_key, metadata "
+                    f"FROM recommendation_events "
+                    f"WHERE candidate_id IN ({placeholders})",
+                    chunk,
+                ).fetchall():
+                    cid = int(row["candidate_id"])
+                    for rid in _extract_read_ids_from_event_row(
+                        row["event_key"], row["metadata"]
+                    ):
+                        if rid in existing_read_ids:
+                            event_matches_by_candidate.setdefault(cid, set()).add(rid)
+
+        resolved_targets: dict[int, int] = {}
+        fallback_candidate_ids: list[int] = []
+        for cid in stranded_candidate_ids:
+            matched_event_reads = event_matches_by_candidate.get(cid, set())
+            if len(matched_event_reads) == 1:
+                resolved_targets[cid] = next(iter(matched_event_reads))
+            elif len(matched_event_reads) > 1:
+                summary["skipped_ambiguous"] += 1
+            else:
+                fallback_candidate_ids.append(cid)
+
+        # Tier 2: Deterministic work identity matching fallback.
+        if fallback_candidate_ids:
+            from .identity import (
+                book_row_identity_match_keys,
+                candidate_quality_identity_projection,
+            )
+            from .ingestion import read_identity_rows_with_current_verified_work_ids
+            from .quality import _projected_verified_identity_row
+
+            metadata_rows: list[dict[str, Any]] = []
+            if _table_exists(con, "read_metadata"):
+                try:
+                    metadata_rows = [
+                        dict(row)
+                        for row in con.execute(
+                            "SELECT read_id, verified_work_id, identity_provider, "
+                            "identity_provider_id, identity_hash "
+                            "FROM read_metadata WHERE verified_work_id != ''"
+                        ).fetchall()
+                    ]
+                except sqlite3.OperationalError:
+                    metadata_rows = []
+
+            enriched_reads = read_identity_rows_with_current_verified_work_ids(
+                read_rows, metadata_rows
+            )
+            read_keys_by_id = {
+                int(item["id"]): book_row_identity_match_keys(item)
+                for item in enriched_reads
+            }
+
+            has_quality = _table_exists(con, "candidate_quality")
+            projection = (
+                candidate_quality_identity_projection(con) if has_quality else ""
+            )
+
+            candidates_by_id: dict[int, dict[str, Any]] = {}
+            for start in range(0, len(fallback_candidate_ids), 400):
+                chunk = fallback_candidate_ids[start : start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                if has_quality and projection:
+                    query = (
+                        f"SELECT c.*, {projection} "
+                        f"FROM candidates c "
+                        f"LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+                        f"WHERE c.id IN ({placeholders})"
+                    )
+                else:
+                    query = f"SELECT c.* FROM candidates c WHERE c.id IN ({placeholders})"
+                for row in con.execute(query, chunk).fetchall():
+                    candidates_by_id[int(row["id"])] = dict(row)
+
+            for cid in fallback_candidate_ids:
+                cand_row = candidates_by_id.get(cid)
+                if cand_row is None:
+                    summary["skipped_unmatched"] += 1
+                    continue
+                projected_cand = _projected_verified_identity_row(cand_row)
+                cand_keys = book_row_identity_match_keys(projected_cand)
+                matched_reads = [
+                    rid
+                    for rid, r_keys in read_keys_by_id.items()
+                    if r_keys.matches_index(cand_keys)
+                ]
+                if len(matched_reads) == 1:
+                    resolved_targets[cid] = matched_reads[0]
+                elif len(matched_reads) > 1:
+                    summary["skipped_ambiguous"] += 1
+                else:
+                    summary["skipped_unmatched"] += 1
+
+        for cid in sorted(resolved_targets):
+            target_read_id = resolved_targets[cid]
+            moved = transfer_book_copies_in_connection(
+                con,
+                source_kind="candidate",
+                source_id=cid,
+                target_kind="read",
+                target_id=target_read_id,
+            )
+            summary["reparented_candidates"] += 1
+            summary["reparented_copies"] += moved
+
+        return summary
+    finally:
+        con.row_factory = previous_row_factory
