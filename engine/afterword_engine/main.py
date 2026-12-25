@@ -383,7 +383,6 @@ from .ingestion import (
     genres_match_source_filters,
     has_candidate_sources_table,
     import_csv,
-    import_goodreads_rss,
     preview_csv,
     validate_goodreads_rss_url,
     append_pasted_source,
@@ -22238,13 +22237,6 @@ def _superseded_goodreads_rss_result() -> dict[str, Any]:
     }
 
 
-def _accepts_keyword_arg(fn: Callable[..., Any], name: str) -> bool:
-    params = inspect.signature(fn).parameters
-    return name in params or any(
-        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
-    )
-
-
 @fenced_async
 async def _sync_goodreads_rss(
     url: str,
@@ -22276,25 +22268,14 @@ async def _fetch_and_apply_goodreads_rss(
         )
         if current_generation != expected_generation:
             return _superseded_goodreads_rss_result()
-    defer_read_apply = (
-        import_goodreads_rss is ingestion.import_goodreads_rss
-        and _complete_goodreads_rss_sync is _DEFAULT_COMPLETE_GOODREADS_RSS_SYNC
-    )
     try:
         async with ingestion._source_client() as client:
-            if defer_read_apply:
-                read_coro: Any = ingestion._fetch_goodreads_reads(url, client=client)
-            else:
-                read_kwargs: dict[str, Any] = {}
-                if _accepts_keyword_arg(import_goodreads_rss, "expected_generation"):
-                    read_kwargs["expected_generation"] = expected_generation
-                read_coro = import_goodreads_rss(url, client=client, **read_kwargs)
-            read_result, shelf_results = await ingestion.gather_draining_on_cancel(
-                read_coro,
+            read_payload, shelf_results = await ingestion.gather_draining_on_cancel(
+                ingestion._fetch_goodreads_reads(url, client=client),
                 ingestion._fetch_goodreads_shelves(url, client=client),
                 return_exceptions=True,
             )
-        for outcome in (read_result, shelf_results):
+        for outcome in (read_payload, shelf_results):
             if isinstance(
                 outcome,
                 (
@@ -22306,35 +22287,17 @@ async def _fetch_and_apply_goodreads_rss(
                 ),
             ):
                 raise outcome
-        if isinstance(read_result, BaseException):
-            raise read_result
+        if isinstance(read_payload, BaseException):
+            raise read_payload
         if isinstance(shelf_results, BaseException):
             raise shelf_results
         async with ingestion.serialize_profile_import():
-            if defer_read_apply:
-                apply_fn, content = read_result
-                count = await ingestion.run_in_import_worker(
-                    apply_fn,
-                    content,
-                    expected_generation=expected_generation,
-                )
-                shelves, synced_at = await ingestion.run_in_import_worker(
-                    _complete_goodreads_rss_sync,
-                    shelf_results,
-                    expected_generation=expected_generation,
-                )
-            else:
-                count = read_result
-                complete_kwargs: dict[str, Any] = {}
-                if _accepts_keyword_arg(
-                    _complete_goodreads_rss_sync, "expected_generation"
-                ):
-                    complete_kwargs["expected_generation"] = expected_generation
-                shelves, synced_at = await ingestion.run_in_import_worker(
-                    _complete_goodreads_rss_sync,
-                    shelf_results,
-                    **complete_kwargs,
-                )
+            count, shelves, synced_at = await ingestion.run_in_import_worker(
+                _complete_goodreads_rss_sync,
+                read_payload,
+                shelf_results,
+                expected_generation=expected_generation,
+            )
     except ingestion.GoodreadsRSSSyncSupersededError:
         return _superseded_goodreads_rss_result()
     except (
@@ -22347,17 +22310,12 @@ async def _fetch_and_apply_goodreads_rss(
     except Exception as exc:
         attempted_at = datetime.now(UTC).isoformat(timespec="seconds")
         message = safe_error_message(exc, limit=300)
-        failure_kwargs: dict[str, Any] = {}
-        if _accepts_keyword_arg(
-            _record_goodreads_rss_sync_failure, "expected_generation"
-        ):
-            failure_kwargs["expected_generation"] = expected_generation
         async with ingestion.serialize_profile_import():
             recorded = await ingestion.run_in_import_worker(
                 _record_goodreads_rss_sync_failure,
                 attempted_at,
                 message,
-                **failure_kwargs,
+                expected_generation=expected_generation,
             )
         if recorded is False:
             return _superseded_goodreads_rss_result()
@@ -22389,10 +22347,12 @@ def _record_goodreads_rss_sync_failure(
 
 
 def _complete_goodreads_rss_sync(
+    read_payload: tuple[Callable[..., int], bytes],
     shelf_results: dict[str, ingestion.GoodreadsShelfFetchResult],
     *,
     expected_generation: int | None = None,
-) -> tuple[dict[str, int], str]:
+) -> tuple[int, dict[str, int], str]:
+    apply_reads, read_content = read_payload
     with transaction() as con:
         if (
             expected_generation is not None
@@ -22401,6 +22361,7 @@ def _complete_goodreads_rss_sync(
             raise ingestion.GoodreadsRSSSyncSupersededError(
                 "Goodreads RSS settings changed during sync"
             )
+        count = apply_reads(read_content, connection=con)
         shelves = ingestion._apply_goodreads_shelves(shelf_results, connection=con)
         synced_at = datetime.now(UTC).isoformat(timespec="seconds")
         unavailable_shelves = [
@@ -22425,10 +22386,7 @@ def _complete_goodreads_rss_sync(
             },
             connection=con,
         )
-    return shelves, synced_at
-
-
-_DEFAULT_COMPLETE_GOODREADS_RSS_SYNC = _complete_goodreads_rss_sync
+    return count, shelves, synced_at
 
 
 @app.put("/api/settings/goodreads-rss")
