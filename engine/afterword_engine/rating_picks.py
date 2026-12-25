@@ -63,6 +63,15 @@ def _retrieval_scores(profile: ReadProfile, reference: BookReference) -> np.ndar
         direction = np.linalg.solve(x.T @ x + 3 * np.eye(x.shape[1]), x.T @ weights)
         affinity = reference.choice[:size] @ direction
         affinity *= np.sqrt((len(observed) + 15) / (len(observed) + 5))
+        # Direct co-reading links complement the broad factors. Only exact
+        # works can supply a link. Repeated evidence has diminishing returns.
+        exact = reader.indices < size
+        seeds = reader.indices[exact]
+        support = reference.strengths[seeds] * weights[exact, None]
+        linked = np.bincount(
+            reference.links[seeds].ravel(), weights=support.ravel(), minlength=size,
+        )
+        affinity += 0.3 * np.arcsinh(5 * linked)
     else:
         # A newer or less widely read author may be entirely absent. In
         # that case require a shared, verified interest before suggesting a work.
@@ -79,8 +88,14 @@ def _retrieval_scores(profile: ReadProfile, reference: BookReference) -> np.ndar
         if not np.any(affinity > 0):
             return None
         affinity = np.where(affinity > 0, 0.4 * np.log1p(np.maximum(0, affinity)), -np.inf)
-    # Popularity is a retrieval prior only. It never enters the Discover score.
-    scores = affinity + 0.13 * np.log(reference.counts) + 0.2 * reader.estimate(slice(size))
+    # Rely less on popularity as the reader supplies more evidence. It never
+    # enters the Discover score. Penalize likely dislikes more than equally
+    # strong positive predictions contribute to the shortlist.
+    popularity = 0.13 / np.sqrt(1 + min(len(observed), 100) / 100)
+    prediction = reader.estimate(slice(size))
+    scores = affinity + popularity * np.log(reference.counts) + np.where(
+        prediction < 0, 0.6 * prediction, 0.25 * prediction
+    )
     for author, indices in profile.author_history_indices.items():
         positions = authors.get(author)
         if positions is None:

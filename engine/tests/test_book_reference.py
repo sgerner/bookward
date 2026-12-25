@@ -51,15 +51,46 @@ def test_pinned_book_artifact_has_only_aggregate_evidence_and_unique_work_keys()
     assert ref.counts.sum() == 4_009_930
     assert len(ref.books) + len(ref.authors) == len(ref.offsets)
     assert all(b.identity == book_identity(b.title, b.author) for b in ref.books)
-    for array in [ref.offsets, ref.counts, ref.choice, ref.residual]:
+    assert ref.links.shape == ref.strengths.shape == (len(ref.books), 24)
+    assert ref.links.max() < len(ref.books)
+    assert np.all(ref.links != np.arange(len(ref.books))[:, None])
+    assert np.all(np.diff(ref.strengths, axis=1) <= 0)
+    assert 0 <= ref.strengths.min() <= ref.strengths.max() <= 1
+    for array in [ref.offsets, ref.counts, ref.choice, ref.residual, ref.links, ref.strengths]:
         assert not array.flags.writeable
         assert np.isfinite(array).all()
     with np.load(book_reference._REFERENCE_PATH, allow_pickle=False) as archive:
-        assert set(archive) == {"metadata", "choice", "residual", "offsets", "counts"}
+        assert set(archive) == {"metadata", "choice", "residual", "offsets", "counts", "links", "strengths"}
         metadata = json.loads(archive["metadata"].tobytes())
     assert set(metadata) == {"books", "source", "url", "license", "readers", "changes"}
     assert metadata["license"].endswith("/by-sa/4.0/")
     assert metadata["readers"] == sum(partition(str(i)) == "train" for i in range(1, 53425))
+
+
+def test_co_reading_links_predict_the_target_from_other_books_only():
+    from scipy.sparse import csr_matrix
+    from build_book_reference import fit_links
+
+    # Compare the one-inverse implementation with a separate regression for
+    # every possible target, removing the outcome column before the fit.
+    rng = np.random.default_rng(91)
+    x = rng.choice([0.0, 0.35, 1.0], size=(300, 7), p=[0.74, 0.06, 0.2])
+    x[:90, 2:4] = 1.0
+    x[:60, 4] = 1.0
+    links, strengths = fit_links(csr_matrix(x, dtype=np.float32), limit=3)
+    expected = np.empty((7, 7))
+    for i in range(7):
+        other = np.arange(7) != i
+        features = x[:, other]
+        expected[other, i] = np.linalg.solve(
+            features.T @ features + 125 * np.eye(6), features.T @ x[:, i]
+        )
+        expected[i, i] = -np.inf
+    np.testing.assert_array_equal(links, np.argsort(-expected, axis=1)[:, :3])
+    actual = (strengths / 255) ** 2
+    np.testing.assert_allclose(
+        actual, np.take_along_axis(expected, links, axis=1).clip(0, 1), atol=0.004,
+    )
 
 
 def test_missing_or_changed_reference_falls_back_without_loading_pickle(tmp_path, monkeypatch):

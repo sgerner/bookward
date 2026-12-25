@@ -20,7 +20,7 @@ from .config import settings
 from .identity import book_identity
 
 LOGGER = logging.getLogger(__name__)
-REFERENCE_SHA256 = "c5264dc5822eaf34d551ee99954301a5946c46d14e9e405fe61f2e703fdbcd51"
+REFERENCE_SHA256 = "d4619d3ea08b79e025274de2b7b84f76ab2f25aca0201597ba2a89d37b9adc5a"
 _REFERENCE_PATH = Path(__file__).with_name("reference") / "goodbooks-v1.npz"
 
 
@@ -53,6 +53,8 @@ class BookReference:
     offsets: np.ndarray
     choice: np.ndarray
     residual: np.ndarray
+    links: np.ndarray
+    strengths: np.ndarray
 
     def match(self, identity: str) -> int | None:
         index = self.works.get(identity)
@@ -75,6 +77,8 @@ class BookReference:
             offsets = archive["offsets"].astype(np.float64) / 1000
             choice = archive["choice"].astype(np.float64) / 127
             residual = archive["residual"].astype(np.float64) / 127
+            links = archive["links"]
+            strengths = (archive["strengths"].astype(np.float64) / 255) ** 2
 
         works = {book.identity: i for i, book in enumerate(books)}
         groups: dict[str, list[int]] = defaultdict(list)
@@ -98,6 +102,7 @@ class BookReference:
         return cls(
             books, MappingProxyType(works), MappingProxyType(authors),
             _readonly(counts), with_authors(offsets), with_authors(choice), with_authors(residual),
+            _readonly(links), _readonly(strengths),
         )
 
 

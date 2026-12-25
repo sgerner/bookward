@@ -11,6 +11,8 @@ from pathlib import Path
 import sys
 
 import numpy as np
+from scipy.linalg import cho_factor
+from scipy.linalg.lapack import spotri
 from scipy.sparse import csr_matrix
 from sklearn.decomposition import TruncatedSVD
 from sklearn.preprocessing import normalize
@@ -29,6 +31,40 @@ def training_data(directory: Path) -> np.ndarray:
     )
     allowed = np.array([partition(str(i)) == "train" for i in range(votes[:, 0].max() + 1)])
     return votes[allowed[votes[:, 0]]]
+
+
+def fit_links(interactions: csr_matrix, limit: int = 24) -> tuple[np.ndarray, np.ndarray]:
+    """Fit a zero-diagonal ridge model of co-reading (EASE) for retrieval only.
+
+    Each column predicts one book from the others. Keep a small, directed
+    list of positive associations per seed, never the dense fit or reader rows.
+    """
+    size = interactions.shape[1]
+    limit = min(limit, size - 1)
+    transposed = interactions.T.tocsr()
+    gram = np.empty((size, size), dtype=np.float32, order="F")
+    for start in range(0, size, 256):
+        block = transposed[start:start + 256] @ interactions
+        gram[:, start:start + 256] = block.toarray().T
+    gram.flat[::size + 1] += 125
+    # Invert in place, keeping memory bounded to one dense matrix during the fit.
+    factor, _ = cho_factor(gram, overwrite_a=True)
+    inverse, info = spotri(factor, overwrite_c=True)
+    if info:
+        raise ValueError("Could not fit co-reading model")
+    diagonal = inverse.diagonal().copy()
+    indices = np.empty((size, limit), dtype="<u2")
+    strengths = np.empty((size, limit), dtype=np.uint8)
+    for i in range(size):
+        # The LAPACK result stores only the upper triangle.
+        row = np.concatenate((inverse[:i, i], inverse[i, i:]))
+        weights = -row / diagonal
+        weights[i] = -np.inf
+        best = np.argsort(-weights, kind="stable")[:limit]
+        indices[i] = best
+        # A square-root scale retains precision for weaker links.
+        strengths[i] = np.rint(255 * np.sqrt(np.clip(weights[best], 0, 1))).astype(np.uint8)
+    return indices, strengths
 
 
 def fit_factors(votes: np.ndarray, size: int) -> dict[str, np.ndarray]:
@@ -58,9 +94,16 @@ def fit_factors(votes: np.ndarray, size: int) -> dict[str, np.ndarray]:
         vectors = normalize(svd.components_[selected].T * svd.singular_values_[selected])
         return np.rint(vectors * 127).astype(np.int8)
 
+    # A neutral rating weakly indicates interest, a low rating is no endorsement.
+    approval = np.where(ratings >= 4, 1.0, np.where(ratings == 3, 0.35, 0.0))
+    links, strengths = fit_links(csr_matrix(
+        (approval, (readers, items)), shape=(len(reader_counts), size), dtype=np.float32,
+    ))
     return {
         "counts": counts.astype("<i4"),
         "offsets": np.rint(offsets * 1000).astype("<i2"),
+        "links": links,
+        "strengths": strengths,
         # Remove the leading co-reading dimension, which mostly encodes popularity.
         "choice": factors(np.ones_like(errors), 1, 64),
         "residual": factors(errors, 0, 32),
@@ -92,7 +135,7 @@ def build(directory: Path, target: Path) -> None:
         "source": "Goodbooks-10k v1.0 by Zygmunt Zając",
         "url": "https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0",
         "license": "https://creativecommons.org/licenses/by-sa/4.0/",
-        "changes": "Selected readers, normalized titles and authors, selected topics, fitted offsets and factors.",
+        "changes": "Selected readers, normalized titles and authors, selected topics, fitted offsets, factors and links.",
         "readers": len(np.unique(votes[:, 0])),
         "books": records,
     }
