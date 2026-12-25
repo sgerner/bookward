@@ -44,7 +44,7 @@ from .atom_feed import (
     serialize_atom_feed,
 )
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
-from .contrast import rank_contrast_recommendations
+from .contrast import load_contrast_read_rows, rank_contrast_recommendations
 from .dnf_reasons import (
     default_dnf_affects_taste,
     normalize_dnf_reason,
@@ -6843,44 +6843,7 @@ def _validate_contrast_sort_compatibility(
 
 def _load_contrast_read_rows(connection=None) -> list[dict[str, Any]]:
     """Load read history enriched with genres, publication years, moods, pace, and origin."""
-    fetch = (
-        (
-            lambda sql, values=(): [
-                dict(item) for item in connection.execute(sql, values).fetchall()
-            ]
-        )
-        if connection is not None
-        else rows
-    )
-    try:
-        read_items = fetch(
-            "SELECT r.id,r.title,r.author,r.additional_authors,r.rating,r.read_at,"
-            "r.isbn,r.openlibrary_work_id,r.exclude_from_recommendations,"
-            "r.moods,r.pace,r.original_language,r.country,"
-            "m.genres AS rm_genres,m.release_date AS rm_release_date "
-            "FROM reads r "
-            "LEFT JOIN read_metadata m ON m.read_id=r.id "
-            "ORDER BY COALESCE(r.read_at, r.created_at) DESC, r.id DESC"
-        )
-    except sqlite3.OperationalError as exc:
-        if "no such table: read_metadata" not in str(exc).casefold():
-            raise
-        read_items = fetch(
-            "SELECT id,title,author,additional_authors,rating,read_at,"
-            "isbn,openlibrary_work_id,exclude_from_recommendations,"
-            "moods,pace,original_language,country "
-            "FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC"
-        )
-    if read_items:
-        try:
-            if connection is not None:
-                attach_publication_years(connection, read_items, [])
-            else:
-                with connect() as pub_con:
-                    attach_publication_years(pub_con, read_items, [])
-        except Exception:
-            pass
-    return read_items
+    return load_contrast_read_rows(connection)
 
 
 def _format_recommendation_item(

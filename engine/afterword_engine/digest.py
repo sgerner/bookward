@@ -30,6 +30,7 @@ import httpx
 from .book_quotes import format_quote_location
 from .book_awards import fetch_awards_by_candidate_ids
 from .config import settings
+from .contrast import load_contrast_read_rows, rank_contrast_recommendations
 from .database import (
     SAVED_FILTER_PRESETS_SETTING_KEY,
     RestoreEpochError,
@@ -843,12 +844,15 @@ def _candidate_rows(
         started_series = StartedSeriesIndex.from_reads(
             projected_reads, muted_series=muted_series
         )
+    series_labels_hydrated = False
     if result and (muted_series or preset_series_mode is not None or preset_search):
         hydrate_recommendation_series_labels(
             result,
             started_series=started_series,
         )
+        series_labels_hydrated = True
     read_author_keys = read_index.read_author_keys
+    publication_years_attached = False
     if (
         preset_filters is not None
         and result
@@ -862,6 +866,7 @@ def _candidate_rows(
         try:
             with connect() as pub_con:
                 attach_publication_years(pub_con, [], result)
+            publication_years_attached = True
         except sqlite3.OperationalError:
             pass
     if (
@@ -972,21 +977,48 @@ def _candidate_rows(
                 continue
         selected.append(item)
         seen_candidates.add_keys(exact_keys, prefix_keys)
-        if preset_sort != "release_asc" and len(selected) >= config["maximum_books"]:
+        if (
+            preset_sort not in {"release_asc", "contrast"}
+            and len(selected) >= config["maximum_books"]
+        ):
             break
     if preset_sort == "release_asc":
         selected.sort(key=release_date_sort_key)
         selected = selected[: config["maximum_books"]]
+    elif preset_sort == "contrast":
+        if selected:
+            if not series_labels_hydrated:
+                hydrate_recommendation_series_labels(
+                    selected,
+                    started_series=started_series,
+                )
+            if not publication_years_attached:
+                try:
+                    with connect() as pub_con:
+                        attach_publication_years(pub_con, [], selected)
+                except sqlite3.OperationalError:
+                    pass
+            contrast_reads = load_contrast_read_rows()
+            selected = rank_contrast_recommendations(
+                selected,
+                contrast_reads,
+                cached_vectors=None,
+                slate_size=config["maximum_books"],
+            )[: config["maximum_books"]]
     result = selected
     for item in result:
         try:
             item["genres"] = json.loads(item.get("genres") or "[]")
         except (TypeError, json.JSONDecodeError):
             item["genres"] = []
-        try:
-            raw_explanation = json.loads(item.get("explanation") or "[]")
-        except (TypeError, json.JSONDecodeError):
-            raw_explanation = []
+        raw_explanation_value = item.get("explanation")
+        if isinstance(raw_explanation_value, list):
+            raw_explanation = raw_explanation_value
+        else:
+            try:
+                raw_explanation = json.loads(raw_explanation_value or "[]")
+            except (TypeError, json.JSONDecodeError):
+                raw_explanation = []
         from .ranking import normalize_explanation_items
 
         item["explanation"] = normalize_explanation_items(

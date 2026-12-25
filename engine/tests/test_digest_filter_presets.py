@@ -1386,3 +1386,258 @@ def test_edited_selected_preset_becoming_semantic_is_rejected_and_falls_back_saf
     assert result["items"] == 2
     assert "Bookward · new recommendations" in sent_discord[0]["content"]
     assert "Bookward · Space picks" not in sent_discord[0]["content"]
+
+
+def test_digest_contrast_sorts_before_maximum_books_truncation(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "digest-contrast.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM sources")
+
+        cur = con.execute(
+            "INSERT INTO sources(name, url, enabled) VALUES(?, ?, 1)",
+            ("Sci-Fi Feed", "https://example.com/scifi.xml"),
+        )
+        scifi_source_id = int(cur.lastrowid)
+        cur = con.execute(
+            "INSERT INTO sources(name, url, enabled) VALUES(?, ?, 1)",
+            ("Biography Feed", "https://example.com/bio.xml"),
+        )
+        bio_source_id = int(cur.lastrowid)
+
+        # Build a strong Science Fiction / Space Opera / 2020s / English / fast-paced reading rut.
+        for idx in range(5):
+            r_cur = con.execute(
+                "INSERT INTO reads("
+                "source, title, author, rating, read_at, moods, pace, original_language, country"
+                ") VALUES('manual', ?, ?, 5, ?, ?, 'fast', 'en', 'United States')",
+                (
+                    f"Space Rut Book {idx + 1}",
+                    f"Rut Author {idx + 1}",
+                    f"2025-01-0{idx + 1}",
+                    json.dumps(["adventurous", "tense"]),
+                ),
+            )
+            read_id = int(r_cur.lastrowid)
+            con.execute(
+                "INSERT INTO read_metadata("
+                "read_id, verified_work_id, identity_hash, genres, release_date"
+                ") VALUES(?, ?, ?, ?, ?)",
+                (
+                    read_id,
+                    f"ol:OL{read_id}W",
+                    f"hash-{read_id}",
+                    json.dumps(["Science Fiction", "Space Opera"]),
+                    "2023-05-01",
+                ),
+            )
+
+        candidates = [
+            (
+                scifi_source_id,
+                "In-Rut Space Opera",
+                "Nova Comfort",
+                "in-rut-space-opera::nova-comfort",
+                95.0,
+                json.dumps(["Science Fiction", "Space Opera"]),
+                json.dumps(["Matches your favorite genre"]),
+                "2024-06-01",
+                "day",
+                420,
+                "High-scoring comfort-zone space opera.",
+                json.dumps(["adventurous", "tense"]),
+                "fast",
+                "en",
+                "United States",
+            ),
+            (
+                scifi_source_id,
+                "Second In-Rut Space Opera",
+                "Orion Comfort",
+                "second-in-rut-space-opera::orion-comfort",
+                94.0,
+                json.dumps(["Science Fiction", "Space Opera"]),
+                json.dumps(["Matches your favorite genre"]),
+                "2025-02-01",
+                "day",
+                390,
+                "Another high-scoring comfort-zone space opera.",
+                json.dumps(["adventurous"]),
+                "fast",
+                "en",
+                "United States",
+            ),
+            (
+                bio_source_id,
+                "Out-of-Rut Biography",
+                "Haruki Stretch",
+                "out-of-rut-biography::haruki-stretch",
+                72.0,
+                json.dumps(["Biography", "History"]),
+                json.dumps(["Well-reviewed literary biography"]),
+                "1968-09-15",
+                "day",
+                310,
+                "Reflective 1960s biography translated from Japanese.",
+                json.dumps(["reflective"]),
+                "slow",
+                "ja",
+                "Japan",
+            ),
+        ]
+        for (
+            source_id,
+            title,
+            author,
+            norm_key,
+            score,
+            genres_json,
+            explanation_json,
+            release_date,
+            date_kind,
+            page_count,
+            description,
+            moods_json,
+            pace,
+            original_language,
+            country,
+        ) in candidates:
+            cur = con.execute(
+                "INSERT INTO candidates("
+                "source_id, title, author, normalized_key, score, status, genres, "
+                "explanation, release_date, date_kind, page_count, description, "
+                "moods, pace, original_language, country"
+                ") VALUES(?, ?, ?, ?, ?, 'recommended', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    source_id,
+                    title,
+                    author,
+                    norm_key,
+                    score,
+                    genres_json,
+                    explanation_json,
+                    release_date,
+                    date_kind,
+                    page_count,
+                    description,
+                    moods_json,
+                    pace,
+                    original_language,
+                    country,
+                ),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status) VALUES(?, 'accepted')",
+                (int(cur.lastrowid),),
+            )
+
+    preset, _, _ = mutate_saved_filter_presets(
+        "add",
+        name="Outside my rut",
+        view="discover",
+        filters={"sort": "contrast"},
+    )
+    assert preset is not None
+
+    values = {
+        **private_settings(),
+        "digest_minimum_score": "70",
+        "digest_maximum_books": "1",
+        "digest_only_new": "1",
+        "digest_filter_preset_id": str(preset["id"]),
+        "digest_channels": "discord,email,webhook",
+        "digest_webhook_format": "json",
+        "digest_email_to": "reader@example.com",
+        "digest_app_url": "https://books.example.com",
+    }
+
+    discover_items, *_ = main.tracked_recommendations_page(sort="contrast", limit=1)
+    assert [item["title"] for item in discover_items] == ["Out-of-Rut Biography"]
+
+    preview = digest.digest_preview(values)
+    assert [item["title"] for item in preview["items"]] == ["Out-of-Rut Biography"]
+    explanations = preview["items"][0]["explanation"]
+    assert isinstance(explanations, list)
+    assert len(explanations) >= 2
+    assert "Well-reviewed literary biography" in explanations
+    # At least one contrast reason should be prepended ahead of the stored explanation.
+    assert explanations[0] != "Well-reviewed literary biography"
+
+    sent_discord: list[dict] = []
+    sent_emails: list[tuple[str, str]] = []
+    sent_webhooks: list[dict] = []
+
+    async def fake_discord(_config, payload):
+        sent_discord.append(payload)
+
+    async def fake_email(_config, subject, body, _html=None):
+        sent_emails.append((subject, body))
+
+    async def fake_webhook(_config, payload):
+        sent_webhooks.append(payload)
+
+    monkeypatch.setattr(digest, "_send_discord", fake_discord)
+    monkeypatch.setattr(digest, "_send_email", fake_email)
+    monkeypatch.setattr(digest, "_send_webhook", fake_webhook)
+
+    result = asyncio.run(digest.send_digest(values))
+    assert result["status"] == "sent"
+    assert result["items"] == 1
+    assert [b["title"] for b in sent_webhooks[0]["body"]["books"]] == [
+        "Out-of-Rut Biography"
+    ]
+    assert "Out-of-Rut Biography" in sent_discord[0]["content"]
+    assert "In-Rut Space Opera" not in sent_discord[0]["content"]
+    assert "Out-of-Rut Biography" in sent_emails[0][1]
+    assert "In-Rut Space Opera" not in sent_emails[0][1]
+
+
+def test_digest_contrast_handles_empty_read_history_and_missing_read_metadata(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "digest-contrast-empty.db"))
+    _seed_test_catalog()
+
+    # Empty read history should fall back to catalog-level contrast diversity without error.
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM read_metadata")
+
+    preset, _, _ = mutate_saved_filter_presets(
+        "add",
+        name="Contrast empty reads",
+        view="discover",
+        filters={"sort": "contrast"},
+    )
+    assert preset is not None
+
+    values = {
+        **private_settings(),
+        "digest_minimum_score": "80",
+        "digest_maximum_books": "2",
+        "digest_only_new": "1",
+        "digest_filter_preset_id": str(preset["id"]),
+    }
+
+    preview = digest.digest_preview(values)
+    assert preview["count"] == 2
+    assert len(preview["items"]) == 2
+    assert all(isinstance(item["explanation"], list) for item in preview["items"])
+    assert any(item["explanation"] for item in preview["items"])
+
+    # Dropping read_metadata table with a read row present should also fall back cleanly.
+    with transaction() as con:
+        con.execute("DROP TABLE read_metadata")
+        con.execute(
+            "INSERT INTO reads(source, title, author, rating) VALUES('manual', ?, ?, 5)",
+            ("Legacy Read", "Legacy Author"),
+        )
+
+    preview_without_metadata = digest.digest_preview(values)
+    assert preview_without_metadata["count"] == 2
+    assert len(preview_without_metadata["items"]) == 2
+
