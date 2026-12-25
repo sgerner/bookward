@@ -196,7 +196,8 @@ BOOK_COPIES_MIGRATION_VERSION = 80
 SETTING_FACETS_MIGRATION_VERSION = 81
 SOURCE_FETCH_STATE_MIGRATION_VERSION = 82
 SCORING_ARCHIVE_MIGRATION_VERSION = 83
-CUSTOM_COVER_URL_MIGRATION_VERSION = 84
+READING_CHALLENGES_BINGO_MIGRATION_VERSION = 84
+CUSTOM_COVER_URL_MIGRATION_VERSION = 85
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3147,6 +3148,19 @@ MIGRATIONS = [
             UPDATE recommendation_evidence_budget
             SET used_bytes=MAX(0,used_bytes-OLD.stored_bytes) WHERE id=1;
         END;
+        """,
+    ),
+    (
+        READING_CHALLENGES_BINGO_MIGRATION_VERSION,
+        """
+        ALTER TABLE reading_challenges ADD COLUMN layout_mode TEXT NOT NULL DEFAULT 'list'
+            CHECK(layout_mode IN ('list', 'bingo'));
+        ALTER TABLE reading_challenges ADD COLUMN grid_size INTEGER
+            CHECK(grid_size IS NULL OR grid_size IN (3, 4, 5));
+        ALTER TABLE reading_challenges ADD COLUMN free_center INTEGER NOT NULL DEFAULT 0
+            CHECK(free_center IN (0, 1));
+        ALTER TABLE reading_challenge_prompts ADD COLUMN is_free_space INTEGER NOT NULL DEFAULT 0
+            CHECK(is_free_space IN (0, 1));
         """,
     ),
     (

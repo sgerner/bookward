@@ -1,6 +1,7 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import {
+    AlertTriangle,
     Archive,
     ArchiveRestore,
     ArrowDown,
@@ -8,21 +9,28 @@
     BookOpen,
     Check,
     ChevronDown,
+    LayoutGrid,
+    List,
     ListChecks,
     Pencil,
     Plus,
     RefreshCw,
+    Sparkles,
     Trash,
+    Trophy,
     X,
   } from "@lucide/svelte";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import type {
+    BingoGridSize,
     ChallengeShortlistOption,
     ReadingChallenge,
+    ReadingChallengeLayoutMode,
     ReadingChallengePrompt,
   } from "#lib/reading-challenges.js";
   import {
+    isPromptInCompletedBingoLine,
     normalizeChallengeShortlistOptions,
     normalizeReadingChallenges,
   } from "#lib/reading-challenges.js";
@@ -61,8 +69,12 @@
   let newYear = $state("");
   let newDescription = $state("");
   let newPromptsText = $state("");
+  let newLayoutMode = $state<ReadingChallengeLayoutMode>("list");
+  let newGridSize = $state<BingoGridSize>(5);
+  let newFreeCenter = $state(true);
   let formError = $state("");
   let pendingKey = $state<string | null>(null);
+  let bingoViewModes = $state<Record<number, "grid" | "list">>({});
 
   let editingChallengeId = $state<number | null>(null);
   let editChallengeTitle = $state("");
@@ -104,8 +116,48 @@
     newYear = defaultYear;
     newDescription = "";
     newPromptsText = "";
+    newLayoutMode = "list";
+    newGridSize = 5;
+    newFreeCenter = true;
     createFormOpen = true;
     sectionOpen = true;
+  }
+
+  function getChallengeViewMode(challenge: ReadingChallenge): "grid" | "list" {
+    if (challenge.layout_mode !== "bingo" || !challenge.grid_size) return "list";
+    return bingoViewModes[challenge.id] ?? "grid";
+  }
+
+  function toggleBingoViewMode(challengeId: number) {
+    const current = bingoViewModes[challengeId] ?? "grid";
+    bingoViewModes = {
+      ...bingoViewModes,
+      [challengeId]: current === "grid" ? "list" : "grid",
+    };
+  }
+
+  function hasDuplicateBooks(challenge: ReadingChallenge): boolean {
+    return (
+      challenge.duplicate_read_ids.length > 0 ||
+      challenge.duplicate_candidate_ids.length > 0
+    );
+  }
+
+  function wouldDuplicateInChallenge(
+    challenge: ReadingChallenge,
+    promptId: number,
+    selectedShortlistId: string,
+    selectedReadId: string,
+  ): boolean {
+    if (challenge.layout_mode !== "bingo") return false;
+    const candId = selectedShortlistId ? Number(selectedShortlistId) : null;
+    const readId = selectedReadId ? Number(selectedReadId) : null;
+    return challenge.prompts.some(
+      (p) =>
+        p.id !== promptId &&
+        ((candId !== null && p.candidate_id === candId) ||
+          (readId !== null && p.read_id === readId)),
+    );
   }
 
   function startEditChallenge(challenge: ReadingChallenge) {
@@ -284,6 +336,9 @@
             newYear = "";
             newDescription = "";
             newPromptsText = "";
+            newLayoutMode = "list";
+            newGridSize = 5;
+            newFreeCenter = true;
           })}
           data-create-challenge-form
           class="space-y-3 rounded-xl border border-surface-300-700/50 bg-surface-100-900/50 p-3"
@@ -335,9 +390,69 @@
               bind:value={newDescription}
             />
           </div>
+          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            <div class="flex flex-col gap-1">
+              <label for="new-challenge-layout" class="text-xs font-medium text-surface-700-300">
+                Challenge format
+              </label>
+              <select
+                id="new-challenge-layout"
+                name="layout_mode"
+                data-new-challenge-layout
+                class="select select-sm min-h-9 text-xs"
+                bind:value={newLayoutMode}
+              >
+                <option value="list">Prompt list</option>
+                <option value="bingo">Bingo board</option>
+              </select>
+            </div>
+            {#if newLayoutMode === "bingo"}
+              <div class="flex flex-col gap-1">
+                <label for="new-challenge-grid-size" class="text-xs font-medium text-surface-700-300">
+                  Board size
+                </label>
+                <select
+                  id="new-challenge-grid-size"
+                  name="grid_size"
+                  data-new-challenge-grid-size
+                  class="select select-sm min-h-9 text-xs"
+                  bind:value={newGridSize}
+                >
+                  <option value={3}>3×3 (9 squares)</option>
+                  <option value={4}>4×4 (16 squares)</option>
+                  <option value={5}>5×5 (25 squares)</option>
+                </select>
+              </div>
+              <div class="flex flex-col justify-end gap-1">
+                {#if newGridSize === 3 || newGridSize === 5}
+                  <label
+                    for="new-challenge-free-center"
+                    class="inline-flex min-h-9 cursor-pointer items-center gap-2 text-xs font-medium text-surface-800-200"
+                  >
+                    <input
+                      id="new-challenge-free-center"
+                      name="free_center"
+                      type="checkbox"
+                      value="1"
+                      data-new-challenge-free-center
+                      class="size-4 rounded border-surface-400-600"
+                      bind:checked={newFreeCenter}
+                    />
+                    <span>Center free space</span>
+                  </label>
+                {:else}
+                  <p class="min-h-9 py-2 text-[11px] text-surface-600-400">
+                    4×4 boards do not have a center square.
+                  </p>
+                {/if}
+              </div>
+            {/if}
+          </div>
           <div class="flex flex-col gap-1">
             <label for="new-challenge-prompts" class="text-xs font-medium text-surface-700-300">
-              Initial prompts (optional, one per line)
+              {newLayoutMode === "bingo"
+                ? `Square prompts (optional, one per line — auto-fills to ${newGridSize * newGridSize} squares)`
+                : "Initial prompts (optional, one per line)"}
             </label>
             <textarea
               id="new-challenge-prompts"
@@ -413,6 +528,16 @@
         <div class="space-y-3">
           {#each visibleChallenges as challenge (challenge.id)}
             {@const shownPrompts = filteredPrompts(challenge)}
+            {@const isBingo = challenge.layout_mode === "bingo" && challenge.grid_size !== null}
+            {@const viewMode = getChallengeViewMode(challenge)}
+            {@const editingGridPrompt =
+              isBingo && viewMode === "grid" && editingPromptId !== null
+                ? challenge.prompts.find((p) => p.id === editingPromptId) ?? null
+                : null}
+            {@const assigningGridPrompt =
+              isBingo && viewMode === "grid" && assigningPromptId !== null
+                ? challenge.prompts.find((p) => p.id === assigningPromptId) ?? null
+                : null}
             {@const percent =
               challenge.total_prompts > 0
                 ? Math.min(
@@ -491,6 +616,33 @@
                       <h4 class="text-sm font-semibold text-surface-950-50">
                         {challenge.title}
                       </h4>
+                      {#if isBingo && challenge.grid_size}
+                        <span
+                          class="rounded bg-secondary-500/20 px-1.5 py-0.5 text-[11px] font-medium text-secondary-700-300"
+                          data-bingo-layout-badge={challenge.id}
+                        >
+                          {challenge.grid_size}×{challenge.grid_size} Bingo
+                        </span>
+                      {/if}
+                      {#if challenge.bingo?.blackout}
+                        <span
+                          class="inline-flex items-center gap-1 rounded bg-success-500/20 px-1.5 py-0.5 text-[11px] font-semibold text-success-700-300"
+                          data-bingo-blackout-badge={challenge.id}
+                        >
+                          <Trophy size={11} aria-hidden="true" />
+                          <span>Blackout!</span>
+                        </span>
+                      {:else if challenge.bingo && challenge.bingo.total_bingos > 0}
+                        <span
+                          class="inline-flex items-center gap-1 rounded bg-primary-500/20 px-1.5 py-0.5 text-[11px] font-semibold text-primary-700-300 tabular-nums"
+                          data-bingo-count-badge={challenge.id}
+                        >
+                          <Trophy size={11} aria-hidden="true" />
+                          <span>
+                            {challenge.bingo.total_bingos} {challenge.bingo.total_bingos === 1 ? "bingo" : "bingos"}
+                          </span>
+                        </span>
+                      {/if}
                       {#if challenge.year}
                         <span class="rounded bg-surface-200-800 px-1.5 py-0.5 text-[11px] font-medium text-surface-700-300">
                           {challenge.year}
@@ -509,6 +661,25 @@
                     {/if}
                   </div>
                   <div class="flex flex-wrap items-center gap-1">
+                    {#if isBingo}
+                      <button
+                        type="button"
+                        data-bingo-view-toggle={challenge.id}
+                        class="btn btn-xs min-h-8 preset-tonal-surface"
+                        aria-label={viewMode === "grid"
+                          ? `Switch ${challenge.title} to compact list view`
+                          : `Switch ${challenge.title} to bingo grid view`}
+                        onclick={() => toggleBingoViewMode(challenge.id)}
+                      >
+                        {#if viewMode === "grid"}
+                          <List size={13} aria-hidden="true" />
+                          <span>List view</span>
+                        {:else}
+                          <LayoutGrid size={13} aria-hidden="true" />
+                          <span>Grid view</span>
+                        {/if}
+                      </button>
+                    {/if}
                     <button
                       type="button"
                       class="btn btn-icon btn-xs min-h-8 min-w-8 preset-tonal-surface"
@@ -574,7 +745,11 @@
                       class="font-medium text-surface-700-300 tabular-nums"
                       data-challenge-progress-label={challenge.id}
                     >
-                      {challenge.completed_prompts} / {challenge.total_prompts} {challenge.total_prompts === 1 ? "prompt" : "prompts"} completed
+                      {#if isBingo && challenge.bingo}
+                        {challenge.completed_prompts} / {challenge.total_prompts} squares completed · {challenge.bingo.total_bingos} {challenge.bingo.total_bingos === 1 ? "bingo" : "bingos"}{#if challenge.bingo.blackout} · Blackout{/if}
+                      {:else}
+                        {challenge.completed_prompts} / {challenge.total_prompts} {challenge.total_prompts === 1 ? "prompt" : "prompts"} completed
+                      {/if}
                     </span>
                     {#if challenge.planned_prompts > 0}
                       <span class="text-[11px] text-surface-600-400 tabular-nums">
@@ -595,10 +770,291 @@
                       style={`width: ${percent.toFixed(1)}%`}
                     ></div>
                   </div>
+                  {#if isBingo && hasDuplicateBooks(challenge)}
+                    <p
+                      data-bingo-duplicate-warning={challenge.id}
+                      class="flex items-center gap-1.5 rounded-lg border border-warning-500/40 bg-warning-500/10 px-2.5 py-1.5 text-[11px] font-medium text-warning-800-200"
+                    >
+                      <AlertTriangle size={13} class="shrink-0 text-warning-600-400" aria-hidden="true" />
+                      <span>
+                        One or more books are assigned to multiple squares on this board. Highlighted squares remain saved so you stay in control.
+                      </span>
+                    </p>
+                  {/if}
                 </div>
               {/if}
 
-              {#if shownPrompts.length === 0}
+              {#if isBingo && viewMode === "grid" && challenge.grid_size}
+                <div class="space-y-2.5">
+                  <div class="overflow-x-auto pb-1" data-bingo-board-scroll={challenge.id}>
+                    <div
+                      data-bingo-board={challenge.id}
+                      data-grid-size={challenge.grid_size}
+                      class="grid gap-1.5"
+                      style={`grid-template-columns: repeat(${challenge.grid_size}, minmax(6.75rem, 1fr));`}
+                    >
+                      {#each challenge.prompts as prompt (prompt.id)}
+                        {@const inBingoLine = isPromptInCompletedBingoLine(prompt, challenge.bingo)}
+                        {@const dimmed = incompleteOnly && prompt.completed}
+                        <div
+                          data-bingo-cell={prompt.id}
+                          data-prompt-status={prompt.status}
+                          data-in-bingo-line={inBingoLine ? "true" : "false"}
+                          data-free-space={prompt.is_free_space ? "true" : "false"}
+                          data-duplicate-book={prompt.is_duplicate_book ? "true" : "false"}
+                          class={`flex min-h-28 flex-col justify-between gap-1.5 rounded-lg border p-2 text-left transition-colors motion-reduce:transition-none ${
+                            inBingoLine
+                              ? "border-success-500 bg-success-500/15 ring-1 ring-success-500/60"
+                              : prompt.completed
+                                ? "border-success-500/50 bg-success-500/10"
+                                : prompt.planned_book
+                                  ? "border-primary-500/40 bg-primary-500/10"
+                                  : "border-surface-300-700/50 bg-surface-100-900/50"
+                          } ${dimmed ? "opacity-45" : ""}`}
+                        >
+                          <div class="space-y-1">
+                            <div class="flex flex-wrap items-center justify-between gap-1">
+                              <div class="flex flex-wrap items-center gap-1">
+                                {#if prompt.is_free_space}
+                                  <span
+                                    data-free-space-badge={prompt.id}
+                                    class="inline-flex items-center gap-0.5 rounded bg-success-500/20 px-1 py-0.5 text-[10px] font-semibold text-success-700-300"
+                                  >
+                                    <Sparkles size={10} aria-hidden="true" />
+                                    <span>Free</span>
+                                  </span>
+                                {:else if prompt.completed}
+                                  <span class="inline-flex items-center rounded bg-success-500/20 px-1 py-0.5 text-[10px] font-medium text-success-700-300">
+                                    <Check size={10} aria-hidden="true" />
+                                  </span>
+                                {:else if prompt.planned_book}
+                                  <span class="inline-flex items-center rounded bg-primary-500/20 px-1 py-0.5 text-[10px] font-medium text-primary-700-300">
+                                    Planned
+                                  </span>
+                                {/if}
+                                {#if prompt.is_duplicate_book}
+                                  <span
+                                    data-duplicate-book-badge={prompt.id}
+                                    title="This book is assigned to more than one square on this board"
+                                    class="inline-flex items-center gap-0.5 rounded bg-warning-500/20 px-1 py-0.5 text-[10px] font-semibold text-warning-800-200"
+                                  >
+                                    <AlertTriangle size={10} aria-hidden="true" />
+                                    <span>Dup</span>
+                                  </span>
+                                {/if}
+                              </div>
+                              {#if prompt.row !== null && prompt.col !== null}
+                                <span class="text-[10px] text-surface-500 tabular-nums">
+                                  R{prompt.row + 1}·C{prompt.col + 1}
+                                </span>
+                              {/if}
+                            </div>
+
+                            <p
+                              class="line-clamp-2 text-xs font-medium leading-snug text-surface-950-50"
+                              title={prompt.title}
+                            >
+                              {prompt.title}
+                            </p>
+
+                            {#if prompt.completed_book}
+                              <p
+                                class="line-clamp-2 text-[11px] leading-tight text-surface-700-300"
+                                title={`${prompt.completed_book.title}${prompt.completed_book.author ? ` by ${prompt.completed_book.author}` : ""}`}
+                              >
+                                <strong>{prompt.completed_book.title}</strong>
+                              </p>
+                            {:else if prompt.planned_book}
+                              <p
+                                class="line-clamp-2 text-[11px] leading-tight text-surface-600-400"
+                                title={`Planned: ${prompt.planned_book.title}`}
+                              >
+                                Planned: {prompt.planned_book.title}
+                              </p>
+                            {:else if prompt.is_free_space}
+                              <p class="text-[11px] text-success-700-300">
+                                Auto-completed
+                              </p>
+                            {:else}
+                              <p class="text-[11px] text-surface-500">
+                                Open square
+                              </p>
+                            {/if}
+                          </div>
+
+                          <div class="flex items-center justify-between gap-1 pt-1">
+                            <button
+                              type="button"
+                              data-prompt-assign-toggle={prompt.id}
+                              class="btn btn-xs min-h-7 flex-1 px-1.5 text-[11px] preset-tonal-secondary"
+                              aria-expanded={assigningPromptId === prompt.id}
+                              aria-label={prompt.completed_book || prompt.planned_book
+                                ? `Change book for ${prompt.title}`
+                                : `Assign book to ${prompt.title}`}
+                              onclick={() => startAssignPrompt(prompt)}
+                            >
+                              {prompt.completed_book || prompt.planned_book ? "Book" : "Assign"}
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-icon btn-xs min-h-7 min-w-7 preset-tonal-surface"
+                              aria-label={`Edit square ${prompt.title}`}
+                              title="Edit square title"
+                              onclick={() => startEditPrompt(prompt)}
+                            >
+                              <Pencil size={11} aria-hidden="true" />
+                            </button>
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  </div>
+
+                  {#if editingGridPrompt}
+                    <form
+                      method="POST"
+                      action="?/updateChallengePrompt"
+                      novalidate
+                      use:enhance={createSubmitEnhance(`edit-prompt-${editingGridPrompt.id}`, () => {
+                        editingPromptId = null;
+                      })}
+                      class="flex flex-wrap items-center gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 p-2.5"
+                    >
+                      <ProfileField {profileId} view={activeView} />
+                      <input type="hidden" name="challenge_id" value={challenge.id} />
+                      <input type="hidden" name="prompt_id" value={editingGridPrompt.id} />
+                      <label
+                        for={`grid-edit-prompt-${editingGridPrompt.id}`}
+                        class="text-xs font-medium text-surface-700-300"
+                      >
+                        Edit square{#if editingGridPrompt.row !== null && editingGridPrompt.col !== null} (R{editingGridPrompt.row + 1}·C{editingGridPrompt.col + 1}){/if}
+                      </label>
+                      <input
+                        id={`grid-edit-prompt-${editingGridPrompt.id}`}
+                        type="text"
+                        name="title"
+                        required
+                        maxlength="200"
+                        class="input input-sm min-h-8 flex-1"
+                        bind:value={editPromptTitle}
+                      />
+                      <button
+                        type="submit"
+                        class="btn btn-xs min-h-8 preset-filled-primary-500"
+                        aria-disabled={pendingKey !== null || undefined}
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-xs min-h-8 preset-tonal-surface"
+                        onclick={() => (editingPromptId = null)}
+                      >
+                        Cancel
+                      </button>
+                    </form>
+                  {/if}
+
+                  {#if assigningGridPrompt}
+                    {@const duplicateSelection = wouldDuplicateInChallenge(
+                      challenge,
+                      assigningGridPrompt.id,
+                      assignShortlistId,
+                      assignReadId,
+                    )}
+                    <form
+                      method="POST"
+                      action="?/updateChallengePrompt"
+                      use:enhance={createSubmitEnhance(`assign-books-${assigningGridPrompt.id}`, () => {
+                        assigningPromptId = null;
+                      })}
+                      data-prompt-assign-form={assigningGridPrompt.id}
+                      class="grid grid-cols-1 gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 p-2.5 sm:grid-cols-2"
+                    >
+                      <ProfileField {profileId} view={activeView} />
+                      <input type="hidden" name="challenge_id" value={challenge.id} />
+                      <input type="hidden" name="prompt_id" value={assigningGridPrompt.id} />
+                      <div class="flex items-center justify-between gap-2 sm:col-span-2">
+                        <p class="text-xs font-semibold text-surface-950-50">
+                          Assign book to: {assigningGridPrompt.title}
+                          {#if assigningGridPrompt.row !== null && assigningGridPrompt.col !== null}
+                            <span class="font-normal text-surface-600-400">
+                              (R{assigningGridPrompt.row + 1}·C{assigningGridPrompt.col + 1})
+                            </span>
+                          {/if}
+                        </p>
+                      </div>
+                      <div class="flex flex-col gap-1">
+                        <label
+                          for={`prompt-shortlist-${assigningGridPrompt.id}`}
+                          class="text-[11px] font-medium text-surface-700-300"
+                        >
+                          Planned book (Shortlist)
+                        </label>
+                        <select
+                          id={`prompt-shortlist-${assigningGridPrompt.id}`}
+                          name="candidate_id"
+                          class="select select-sm min-h-9 text-xs"
+                          bind:value={assignShortlistId}
+                        >
+                          <option value="">None</option>
+                          {#each shortlistBooks as book (book.id)}
+                            <option value={String(book.id)}>
+                              {book.title}{book.author ? ` — ${book.author}` : ""}
+                            </option>
+                          {/each}
+                        </select>
+                      </div>
+                      <div class="flex flex-col gap-1">
+                        <label
+                          for={`prompt-read-${assigningGridPrompt.id}`}
+                          class="text-[11px] font-medium text-surface-700-300"
+                        >
+                          Completed book (Reading History)
+                        </label>
+                        <select
+                          id={`prompt-read-${assigningGridPrompt.id}`}
+                          name="read_id"
+                          class="select select-sm min-h-9 text-xs"
+                          bind:value={assignReadId}
+                        >
+                          <option value="">None</option>
+                          {#each readBooks as book (book.id)}
+                            <option value={String(book.id)}>
+                              {book.title}{book.author ? ` — ${book.author}` : ""}
+                            </option>
+                          {/each}
+                        </select>
+                      </div>
+                      {#if duplicateSelection}
+                        <p
+                          class="flex items-center gap-1.5 text-[11px] font-medium text-warning-800-200 sm:col-span-2"
+                        >
+                          <AlertTriangle size={12} class="shrink-0 text-warning-600-400" aria-hidden="true" />
+                          <span>This book is already assigned to another square on this board. You can still save it.</span>
+                        </p>
+                      {/if}
+                      <div class="flex flex-wrap items-center gap-2 sm:col-span-2">
+                        <button
+                          type="submit"
+                          class="btn btn-xs min-h-8 preset-filled-primary-500"
+                          aria-disabled={pendingKey !== null || undefined}
+                          aria-busy={pendingKey === `assign-books-${assigningGridPrompt.id}` || undefined}
+                        >
+                          Save assignment
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-xs min-h-8 preset-tonal-surface"
+                          onclick={() => (assigningPromptId = null)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  {/if}
+                </div>
+              {:else if shownPrompts.length === 0}
                 <p class="text-xs text-surface-600-400">
                   {challenge.prompts.length === 0
                     ? "No prompts yet. Add your first prompt below."
@@ -608,10 +1064,16 @@
                 <ul class="space-y-1.5" data-challenge-prompts-list={challenge.id}>
                   {#each shownPrompts as prompt (prompt.id)}
                     {@const fullIndex = challenge.prompts.findIndex((p) => p.id === prompt.id)}
+                    {@const inBingoLine = isPromptInCompletedBingoLine(prompt, challenge.bingo)}
                     <li
                       data-challenge-prompt-row={prompt.id}
                       data-prompt-status={prompt.status}
-                      class="space-y-2 rounded-lg border border-surface-300-700/40 bg-surface-100-900/50 p-2.5"
+                      data-duplicate-book={prompt.is_duplicate_book ? "true" : "false"}
+                      class={`space-y-2 rounded-lg border p-2.5 ${
+                        inBingoLine
+                          ? "border-success-500/60 bg-success-500/10"
+                          : "border-surface-300-700/40 bg-surface-100-900/50"
+                      }`}
                     >
                       {#if editingPromptId === prompt.id}
                         <form
@@ -654,6 +1116,11 @@
                         <div class="flex flex-wrap items-start justify-between gap-2">
                           <div class="min-w-0 flex-1 space-y-1">
                             <div class="flex flex-wrap items-center gap-1.5">
+                              {#if prompt.row !== null && prompt.col !== null}
+                                <span class="rounded bg-surface-200-800 px-1.5 py-0.5 text-[10px] font-medium text-surface-600-400 tabular-nums">
+                                  R{prompt.row + 1}·C{prompt.col + 1}
+                                </span>
+                              {/if}
                               <span
                                 class={`inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium ${
                                   prompt.completed
@@ -663,12 +1130,23 @@
                                       : "bg-surface-200-800 text-surface-600-400"
                                 }`}
                               >
-                                {prompt.completed
-                                  ? "Completed"
-                                  : prompt.planned_book
-                                    ? "Planned"
-                                    : "Open"}
+                                {prompt.is_free_space
+                                  ? "Free space"
+                                  : prompt.completed
+                                    ? "Completed"
+                                    : prompt.planned_book
+                                      ? "Planned"
+                                      : "Open"}
                               </span>
+                              {#if prompt.is_duplicate_book}
+                                <span
+                                  data-duplicate-book-badge={prompt.id}
+                                  class="inline-flex items-center gap-1 rounded bg-warning-500/20 px-1.5 py-0.5 text-[11px] font-medium text-warning-800-200"
+                                >
+                                  <AlertTriangle size={11} aria-hidden="true" />
+                                  <span>Duplicate book</span>
+                                </span>
+                              {/if}
                               <span class="text-xs font-medium text-surface-950-50">
                                 {prompt.title}
                               </span>
@@ -903,46 +1381,48 @@
                 </ul>
               {/if}
 
-              <form
-                method="POST"
-                action="?/addChallengePrompt"
-                novalidate
-                use:enhance={createSubmitEnhance(`add-prompt-${challenge.id}`, () => {
-                  newPromptDrafts = { ...newPromptDrafts, [challenge.id]: "" };
-                })}
-                class="flex flex-wrap items-center gap-2 pt-1"
-              >
-                <ProfileField {profileId} view={activeView} />
-                <input type="hidden" name="challenge_id" value={challenge.id} />
-                <label for={`add-prompt-${challenge.id}`} class="sr-only">
-                  Add prompt to {challenge.title}
-                </label>
-                <input
-                  id={`add-prompt-${challenge.id}`}
-                  name="title"
-                  type="text"
-                  required
-                  maxlength="200"
-                  placeholder="Add a single-book prompt…"
-                  class="input input-sm min-h-9 flex-1 text-xs"
-                  value={newPromptDrafts[challenge.id] ?? ""}
-                  oninput={(event) => {
-                    newPromptDrafts = {
-                      ...newPromptDrafts,
-                      [challenge.id]: (event.currentTarget as HTMLInputElement).value,
-                    };
-                  }}
-                />
-                <button
-                  type="submit"
-                  class="btn btn-xs min-h-9 preset-tonal-primary"
-                  aria-disabled={pendingKey !== null || undefined}
-                  aria-busy={pendingKey === `add-prompt-${challenge.id}` || undefined}
+              {#if !isBingo || (challenge.grid_size !== null && challenge.prompts.length < challenge.grid_size * challenge.grid_size)}
+                <form
+                  method="POST"
+                  action="?/addChallengePrompt"
+                  novalidate
+                  use:enhance={createSubmitEnhance(`add-prompt-${challenge.id}`, () => {
+                    newPromptDrafts = { ...newPromptDrafts, [challenge.id]: "" };
+                  })}
+                  class="flex flex-wrap items-center gap-2 pt-1"
                 >
-                  <Plus size={13} aria-hidden="true" />
-                  <span>Add prompt</span>
-                </button>
-              </form>
+                  <ProfileField {profileId} view={activeView} />
+                  <input type="hidden" name="challenge_id" value={challenge.id} />
+                  <label for={`add-prompt-${challenge.id}`} class="sr-only">
+                    Add prompt to {challenge.title}
+                  </label>
+                  <input
+                    id={`add-prompt-${challenge.id}`}
+                    name="title"
+                    type="text"
+                    required
+                    maxlength="200"
+                    placeholder="Add a single-book prompt…"
+                    class="input input-sm min-h-9 flex-1 text-xs"
+                    value={newPromptDrafts[challenge.id] ?? ""}
+                    oninput={(event) => {
+                      newPromptDrafts = {
+                        ...newPromptDrafts,
+                        [challenge.id]: (event.currentTarget as HTMLInputElement).value,
+                      };
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    class="btn btn-xs min-h-9 preset-tonal-primary"
+                    aria-disabled={pendingKey !== null || undefined}
+                    aria-busy={pendingKey === `add-prompt-${challenge.id}` || undefined}
+                  >
+                    <Plus size={13} aria-hidden="true" />
+                    <span>Add prompt</span>
+                  </button>
+                </form>
+              {/if}
             </div>
           {/each}
         </div>

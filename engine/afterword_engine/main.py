@@ -26801,6 +26801,9 @@ class ReadingChallengeCreateIn(BaseModel):
     year: Any = None
     description: Any = ""
     prompts: list[Any] | None = None
+    layout_mode: Any = "list"
+    grid_size: Any = None
+    free_center: Any = False
 
 
 class ReadingChallengeUpdateIn(BaseModel):
@@ -26814,12 +26817,14 @@ class ChallengePromptCreateIn(BaseModel):
     title: Any = None
     candidate_id: Any = None
     read_id: Any = None
+    is_free_space: Any = False
 
 
 class ChallengePromptUpdateIn(BaseModel):
     title: Any = None
     candidate_id: Any = None
     read_id: Any = None
+    is_free_space: Any = None
 
 
 class ChallengePromptReorderIn(BaseModel):
@@ -26842,6 +26847,9 @@ def create_challenge_endpoint(payload: ReadingChallengeCreateIn):
             year=payload.year,
             description=payload.description,
             prompts=payload.prompts,
+            layout_mode=payload.layout_mode,
+            grid_size=payload.grid_size,
+            free_center=payload.free_center,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -26902,6 +26910,7 @@ def create_challenge_prompt_endpoint(
             title=payload.title,
             candidate_id=payload.candidate_id,
             read_id=payload.read_id,
+            is_free_space=payload.is_free_space,
         )
     except ChallengeNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -26951,6 +26960,8 @@ def update_challenge_prompt_endpoint(
             candidate_id_provided="candidate_id" in payload.model_fields_set,
             read_id=payload.read_id,
             read_id_provided="read_id" in payload.model_fields_set,
+            is_free_space=payload.is_free_space,
+            is_free_space_provided="is_free_space" in payload.model_fields_set,
         )
     except ChallengePromptNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc

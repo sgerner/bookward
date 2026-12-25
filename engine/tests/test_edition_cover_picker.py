@@ -32,7 +32,7 @@ def _provider_client(handler):
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
-def test_migration_v84_upgrades_and_preserves_source_state_and_scoring_archives(
+def test_migration_v85_upgrades_and_preserves_source_state_and_scoring_archives(
     tmp_path, monkeypatch
 ):
     db_path = tmp_path / "custom-cover-upgrade.db"
@@ -43,7 +43,7 @@ def test_migration_v84_upgrades_and_preserves_source_state_and_scoring_archives(
         for migration in MIGRATIONS
         if migration[0] < CUSTOM_COVER_URL_MIGRATION_VERSION
     ]
-    assert CUSTOM_COVER_URL_MIGRATION_VERSION == SCORING_ARCHIVE_MIGRATION_VERSION + 1
+    assert CUSTOM_COVER_URL_MIGRATION_VERSION == db_module.READING_CHALLENGES_BINGO_MIGRATION_VERSION + 1
     assert SOURCE_FETCH_STATE_MIGRATION_VERSION < SCORING_ARCHIVE_MIGRATION_VERSION
     monkeypatch.setattr(db_module, "MIGRATIONS", pre_upgrade_migrations)
     initialize(seed_demo=False)
@@ -59,7 +59,7 @@ def test_migration_v84_upgrades_and_preserves_source_state_and_scoring_archives(
         reads_cols_before = {
             r[1] for r in conn.execute("PRAGMA table_info(reads)").fetchall()
         }
-        assert version_before == SCORING_ARCHIVE_MIGRATION_VERSION
+        assert version_before == db_module.READING_CHALLENGES_BINGO_MIGRATION_VERSION
         assert "custom_cover_url" not in reads_cols_before
 
         conn.execute(
@@ -90,7 +90,7 @@ def test_migration_v84_upgrades_and_preserves_source_state_and_scoring_archives(
             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
-                "batch-pre-84",
+                "batch-pre-85",
                 archive_id,
                 0,
                 1,
@@ -111,6 +111,7 @@ def test_migration_v84_upgrades_and_preserves_source_state_and_scoring_archives(
                 "seg123",
             ),
         )
+        conn.execute("INSERT INTO reading_challenges (title) VALUES (?)", ("Existing challenge",))
         conn.commit()
         budget_before = conn.execute(
             "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
@@ -120,9 +121,13 @@ def test_migration_v84_upgrades_and_preserves_source_state_and_scoring_archives(
 
     monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS)
     initialize(seed_demo=False)
+    initialize(seed_demo=False)
 
     conn = sqlite3.connect(db_path)
     try:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+        assert conn.execute("SELECT title FROM reading_challenges").fetchone()[0] == "Existing challenge"
         version_after = conn.execute(
             "SELECT MAX(version) FROM schema_migrations"
         ).fetchone()[0]
@@ -145,7 +150,7 @@ def test_migration_v84_upgrades_and_preserves_source_state_and_scoring_archives(
         archived_batch = conn.execute(
             "SELECT archive_id, reason, payload_sha256 "
             "FROM scoring_batch_archived WHERE batch_id=?",
-            ("batch-pre-84",),
+            ("batch-pre-85",),
         ).fetchone()
         budget_after = conn.execute(
             "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"

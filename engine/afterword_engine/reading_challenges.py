@@ -13,6 +13,8 @@ MAX_CHALLENGE_TITLE_LENGTH = 120
 MAX_CHALLENGE_DESCRIPTION_LENGTH = 500
 MAX_PROMPT_TITLE_LENGTH = 200
 MAX_PROMPTS_PER_CHALLENGE = 200
+VALID_LAYOUT_MODES = ("list", "bingo")
+VALID_BINGO_GRID_SIZES = (3, 4, 5)
 
 
 class ChallengeNotFoundError(LookupError):
@@ -94,6 +96,134 @@ def _validate_optional_positive_int(raw: object, *, label: str) -> int | None:
     return value
 
 
+def _validate_layout_mode(raw: object) -> str:
+    if raw is None or raw == "":
+        return "list"
+    if not isinstance(raw, str):
+        raise ValueError("Layout mode must be 'list' or 'bingo'.")
+    normalized = raw.strip().lower()
+    if not normalized:
+        return "list"
+    if normalized not in VALID_LAYOUT_MODES:
+        raise ValueError("Layout mode must be 'list' or 'bingo'.")
+    return normalized
+
+
+def _validate_grid_size(raw: object, *, layout_mode: str) -> int | None:
+    if layout_mode != "bingo":
+        return None
+    if raw is None or raw == "":
+        return 5
+    if isinstance(raw, bool):
+        raise ValueError("Bingo grid size must be 3, 4, or 5.")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        trimmed = raw.strip()
+        if not trimmed:
+            return 5
+        if not trimmed.isascii() or not trimmed.isdigit():
+            raise ValueError("Bingo grid size must be 3, 4, or 5.")
+        value = int(trimmed)
+    else:
+        raise ValueError("Bingo grid size must be 3, 4, or 5.")
+    if value not in VALID_BINGO_GRID_SIZES:
+        raise ValueError("Bingo grid size must be 3, 4, or 5.")
+    return value
+
+
+def _validate_bool_flag(raw: object, *, label: str, default: bool = False) -> bool:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off"):
+            return False
+    raise ValueError(f"{label} must be a boolean.")
+
+
+def _validate_free_center(
+    raw: object,
+    *,
+    layout_mode: str,
+    grid_size: int | None,
+) -> bool:
+    if layout_mode != "bingo" or grid_size is None or grid_size % 2 == 0:
+        return False
+    return _validate_bool_flag(raw, label="Free center", default=False)
+
+
+def _compute_bingo_summary(
+    prompts: Sequence[dict[str, Any]],
+    grid_size: int,
+) -> dict[str, Any]:
+    total_cells = grid_size * grid_size
+    completed_by_pos: dict[int, bool] = {}
+    for prompt in prompts:
+        pos = int(prompt["position"])
+        if 0 <= pos < total_cells:
+            completed_by_pos[pos] = bool(prompt["completed"])
+
+    completed_rows: list[int] = []
+    for row in range(grid_size):
+        if all(completed_by_pos.get(row * grid_size + col, False) for col in range(grid_size)):
+            completed_rows.append(row)
+
+    completed_cols: list[int] = []
+    for col in range(grid_size):
+        if all(completed_by_pos.get(row * grid_size + col, False) for row in range(grid_size)):
+            completed_cols.append(col)
+
+    main_diagonal = all(
+        completed_by_pos.get(idx * grid_size + idx, False) for idx in range(grid_size)
+    )
+    anti_diagonal = all(
+        completed_by_pos.get(idx * grid_size + (grid_size - 1 - idx), False)
+        for idx in range(grid_size)
+    )
+    total_bingos = (
+        len(completed_rows)
+        + len(completed_cols)
+        + (1 if main_diagonal else 0)
+        + (1 if anti_diagonal else 0)
+    )
+    blackout = total_cells > 0 and all(
+        completed_by_pos.get(pos, False) for pos in range(total_cells)
+    )
+    return {
+        "grid_size": grid_size,
+        "completed_rows": completed_rows,
+        "completed_cols": completed_cols,
+        "main_diagonal": main_diagonal,
+        "anti_diagonal": anti_diagonal,
+        "total_bingos": total_bingos,
+        "blackout": blackout,
+    }
+
+
+def _compute_duplicate_books(
+    prompts: Sequence[dict[str, Any]],
+) -> tuple[list[int], list[int]]:
+    candidate_counts: dict[int, int] = {}
+    read_counts: dict[int, int] = {}
+    for prompt in prompts:
+        cid = prompt.get("candidate_id")
+        if isinstance(cid, int) and cid > 0:
+            candidate_counts[cid] = candidate_counts.get(cid, 0) + 1
+        rid = prompt.get("read_id")
+        if isinstance(rid, int) and rid > 0:
+            read_counts[rid] = read_counts.get(rid, 0) + 1
+    duplicate_candidate_ids = sorted(cid for cid, cnt in candidate_counts.items() if cnt > 1)
+    duplicate_read_ids = sorted(rid for rid, cnt in read_counts.items() if cnt > 1)
+    return duplicate_candidate_ids, duplicate_read_ids
+
+
 def _tables_exist(con: sqlite3.Connection) -> bool:
     row = con.execute(
         "SELECT COUNT(*) AS cnt FROM sqlite_master "
@@ -102,7 +232,11 @@ def _tables_exist(con: sqlite3.Connection) -> bool:
     return bool(row and int(row["cnt"]) == 2)
 
 
-def _serialize_prompt_row(row: sqlite3.Row) -> dict[str, Any]:
+def _serialize_prompt_row(
+    row: sqlite3.Row,
+    *,
+    grid_size: int | None = None,
+) -> dict[str, Any]:
     raw_candidate_id = row["candidate_id"]
     raw_read_id = row["read_id"]
     candidate_status = str(row["candidate_status"] or "")
@@ -117,6 +251,13 @@ def _serialize_prompt_row(row: sqlite3.Row) -> dict[str, Any]:
         if raw_read_id is not None and row["read_title"] is not None
         else None
     )
+    is_free_space = bool(row["is_free_space"])
+    position = int(row["position"] or 0)
+    grid_row: int | None = None
+    grid_col: int | None = None
+    if grid_size in VALID_BINGO_GRID_SIZES and 0 <= position < grid_size * grid_size:
+        grid_row = position // grid_size
+        grid_col = position % grid_size
 
     planned_book = (
         {
@@ -139,13 +280,17 @@ def _serialize_prompt_row(row: sqlite3.Row) -> dict[str, Any]:
         if read_id is not None
         else None
     )
-    completed = read_id is not None
+    completed = read_id is not None or is_free_space
     status = "completed" if completed else ("planned" if candidate_id is not None else "open")
     return {
         "id": int(row["id"]),
         "challenge_id": int(row["challenge_id"]),
         "title": str(row["title"] or ""),
-        "position": int(row["position"] or 0),
+        "position": position,
+        "row": grid_row,
+        "col": grid_col,
+        "is_free_space": is_free_space,
+        "is_duplicate_book": False,
         "candidate_id": candidate_id,
         "read_id": read_id,
         "status": status,
@@ -169,7 +314,8 @@ def list_reading_challenges(
             return []
         where_clause = "" if include_archived else "WHERE archived = 0 "
         challenge_rows = con.execute(
-            "SELECT id, title, year, description, archived, created_at, updated_at "
+            "SELECT id, title, year, description, archived, layout_mode, grid_size, free_center, "
+            "created_at, updated_at "
             f"FROM reading_challenges {where_clause}"
             "ORDER BY archived ASC, "
             "CASE WHEN year IS NULL OR TRIM(year) = '' THEN 1 ELSE 0 END ASC, "
@@ -179,10 +325,22 @@ def list_reading_challenges(
             return []
 
         challenge_ids = [int(item["id"]) for item in challenge_rows]
+        challenge_grid_sizes: dict[int, int | None] = {}
+        for crow in challenge_rows:
+            cid = int(crow["id"])
+            mode = str(crow["layout_mode"] or "list")
+            raw_size = crow["grid_size"]
+            size = (
+                int(raw_size)
+                if mode == "bingo" and raw_size is not None and int(raw_size) in VALID_BINGO_GRID_SIZES
+                else None
+            )
+            challenge_grid_sizes[cid] = size
+
         placeholders = ",".join("?" for _ in challenge_ids)
         prompt_rows = con.execute(
-            "SELECT p.id, p.challenge_id, p.title, p.position, p.candidate_id, p.read_id, "
-            "p.created_at, p.updated_at, "
+            "SELECT p.id, p.challenge_id, p.title, p.position, p.is_free_space, "
+            "p.candidate_id, p.read_id, p.created_at, p.updated_at, "
             "c.title AS candidate_title, c.author AS candidate_author, c.status AS candidate_status, "
             "r.title AS read_title, r.author AS read_author, r.rating AS read_rating, r.read_at AS read_at "
             "FROM reading_challenge_prompts p "
@@ -198,15 +356,35 @@ def list_reading_challenges(
         }
         for prow in prompt_rows:
             cid = int(prow["challenge_id"])
-            prompts_by_challenge.setdefault(cid, []).append(_serialize_prompt_row(prow))
+            prompts_by_challenge.setdefault(cid, []).append(
+                _serialize_prompt_row(prow, grid_size=challenge_grid_sizes.get(cid))
+            )
 
         challenges: list[dict[str, Any]] = []
         for crow in challenge_rows:
             cid = int(crow["id"])
             prompts = prompts_by_challenge.get(cid, [])
+            layout_mode = str(crow["layout_mode"] or "list")
+            if layout_mode not in VALID_LAYOUT_MODES:
+                layout_mode = "list"
+            grid_size = challenge_grid_sizes.get(cid)
+            free_center = bool(crow["free_center"]) if layout_mode == "bingo" else False
+            duplicate_candidate_ids, duplicate_read_ids = _compute_duplicate_books(prompts)
+            dup_cand_set = set(duplicate_candidate_ids)
+            dup_read_set = set(duplicate_read_ids)
+            for item in prompts:
+                item["is_duplicate_book"] = (
+                    (item["candidate_id"] in dup_cand_set)
+                    or (item["read_id"] in dup_read_set)
+                )
             completed_count = sum(1 for item in prompts if item["completed"])
             planned_count = sum(
                 1 for item in prompts if not item["completed"] and item["candidate_id"] is not None
+            )
+            bingo_summary = (
+                _compute_bingo_summary(prompts, grid_size)
+                if layout_mode == "bingo" and grid_size is not None
+                else None
             )
             challenges.append(
                 {
@@ -215,6 +393,12 @@ def list_reading_challenges(
                     "year": str(crow["year"]).strip() if crow["year"] else None,
                     "description": str(crow["description"] or ""),
                     "archived": bool(crow["archived"]),
+                    "layout_mode": layout_mode,
+                    "grid_size": grid_size,
+                    "free_center": free_center,
+                    "duplicate_candidate_ids": duplicate_candidate_ids,
+                    "duplicate_read_ids": duplicate_read_ids,
+                    "bingo": bingo_summary,
                     "total_prompts": len(prompts),
                     "completed_prompts": completed_count,
                     "planned_prompts": planned_count,
@@ -275,11 +459,13 @@ def _get_prompt_by_id(
     prompt_id: int,
 ) -> dict[str, Any]:
     row = con.execute(
-        "SELECT p.id, p.challenge_id, p.title, p.position, p.candidate_id, p.read_id, "
-        "p.created_at, p.updated_at, "
+        "SELECT p.id, p.challenge_id, p.title, p.position, p.is_free_space, "
+        "p.candidate_id, p.read_id, p.created_at, p.updated_at, "
+        "ch.layout_mode AS challenge_layout_mode, ch.grid_size AS challenge_grid_size, "
         "c.title AS candidate_title, c.author AS candidate_author, c.status AS candidate_status, "
         "r.title AS read_title, r.author AS read_author, r.rating AS read_rating, r.read_at AS read_at "
         "FROM reading_challenge_prompts p "
+        "JOIN reading_challenges ch ON ch.id = p.challenge_id "
         "LEFT JOIN candidates c ON c.id = p.candidate_id "
         "LEFT JOIN reads r ON r.id = p.read_id "
         "WHERE p.id = ? AND p.challenge_id = ?",
@@ -287,7 +473,15 @@ def _get_prompt_by_id(
     ).fetchone()
     if row is None:
         raise ChallengePromptNotFoundError("Challenge prompt not found.")
-    return _serialize_prompt_row(row)
+    raw_size = row["challenge_grid_size"]
+    grid_size = (
+        int(raw_size)
+        if str(row["challenge_layout_mode"] or "list") == "bingo"
+        and raw_size is not None
+        and int(raw_size) in VALID_BINGO_GRID_SIZES
+        else None
+    )
+    return _serialize_prompt_row(row, grid_size=grid_size)
 
 
 def _assert_candidate_exists(con: sqlite3.Connection, candidate_id: int) -> None:
@@ -313,11 +507,21 @@ def create_reading_challenge(
     year: object = None,
     description: object = "",
     prompts: Iterable[object] | None = None,
+    layout_mode: object = "list",
+    grid_size: object = None,
+    free_center: object = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Create a new reading challenge with optional initial prompts."""
+    """Create a new reading challenge with optional initial prompts or bingo board."""
     clean_title = _validate_challenge_title(title)
     clean_year = _validate_challenge_year(year)
     clean_description = _validate_challenge_description(description)
+    clean_layout_mode = _validate_layout_mode(layout_mode)
+    clean_grid_size = _validate_grid_size(grid_size, layout_mode=clean_layout_mode)
+    clean_free_center = _validate_free_center(
+        free_center,
+        layout_mode=clean_layout_mode,
+        grid_size=clean_grid_size,
+    )
 
     initial_prompts: list[str] = []
     if prompts is not None:
@@ -330,18 +534,57 @@ def create_reading_challenge(
                 f"A challenge can have at most {MAX_PROMPTS_PER_CHALLENGE} prompts."
             )
 
+    rows_to_insert: list[tuple[str, int, int]] = []
+    if clean_layout_mode == "bingo" and clean_grid_size is not None:
+        total_squares = clean_grid_size * clean_grid_size
+        if len(initial_prompts) > total_squares:
+            raise ValueError(
+                f"A {clean_grid_size}x{clean_grid_size} bingo board can have at most "
+                f"{total_squares} squares."
+            )
+        center_index = (
+            total_squares // 2
+            if clean_free_center and clean_grid_size % 2 == 1
+            else None
+        )
+        consume_all_in_order = len(initial_prompts) == total_squares
+        prompt_cursor = 0
+        for pos in range(total_squares):
+            is_center = center_index is not None and pos == center_index
+            if is_center and not consume_all_in_order:
+                rows_to_insert.append(("Free Space", pos, 1))
+            elif prompt_cursor < len(initial_prompts):
+                rows_to_insert.append(
+                    (initial_prompts[prompt_cursor], pos, 1 if is_center else 0)
+                )
+                prompt_cursor += 1
+            else:
+                rows_to_insert.append((f"Square {pos + 1}", pos, 1 if is_center else 0))
+    else:
+        for index, prompt_title in enumerate(initial_prompts):
+            rows_to_insert.append((prompt_title, index, 0))
+
     with transaction() as con:
         cur = con.execute(
-            "INSERT INTO reading_challenges (title, year, description, archived) "
-            "VALUES (?, ?, ?, 0)",
-            (clean_title, clean_year, clean_description),
+            "INSERT INTO reading_challenges "
+            "(title, year, description, archived, layout_mode, grid_size, free_center) "
+            "VALUES (?, ?, ?, 0, ?, ?, ?)",
+            (
+                clean_title,
+                clean_year,
+                clean_description,
+                clean_layout_mode,
+                clean_grid_size,
+                1 if clean_free_center else 0,
+            ),
         )
         challenge_id = int(cur.lastrowid or 0)
-        for index, prompt_title in enumerate(initial_prompts):
+        for prompt_title, position, is_free_space in rows_to_insert:
             con.execute(
-                "INSERT INTO reading_challenge_prompts (challenge_id, title, position) "
-                "VALUES (?, ?, ?)",
-                (challenge_id, prompt_title, index),
+                "INSERT INTO reading_challenge_prompts "
+                "(challenge_id, title, position, is_free_space) "
+                "VALUES (?, ?, ?, ?)",
+                (challenge_id, prompt_title, position, is_free_space),
             )
         all_challenges = list_reading_challenges(con, include_archived=True)
         created = next(item for item in all_challenges if item["id"] == challenge_id)
@@ -416,6 +659,7 @@ def create_challenge_prompt(
     title: object,
     candidate_id: object = None,
     read_id: object = None,
+    is_free_space: object = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Add a single-book prompt to an existing reading challenge."""
     clean_title = _validate_prompt_title(title)
@@ -423,6 +667,9 @@ def create_challenge_prompt(
         candidate_id, label="Shortlisted book ID"
     )
     clean_read_id = _validate_optional_positive_int(read_id, label="Read book ID")
+    clean_free_space = _validate_bool_flag(
+        is_free_space, label="Free space", default=False
+    )
 
     with transaction() as con:
         existing = con.execute(
@@ -449,17 +696,28 @@ def create_challenge_prompt(
 
         cur = con.execute(
             "INSERT INTO reading_challenge_prompts "
-            "(challenge_id, title, position, candidate_id, read_id) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (challenge_id, clean_title, next_pos, clean_candidate_id, clean_read_id),
+            "(challenge_id, title, position, is_free_space, candidate_id, read_id) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                challenge_id,
+                clean_title,
+                next_pos,
+                1 if clean_free_space else 0,
+                clean_candidate_id,
+                clean_read_id,
+            ),
         )
         prompt_id = int(cur.lastrowid or 0)
         con.execute(
             "UPDATE reading_challenges SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
             (challenge_id,),
         )
-        prompt = _get_prompt_by_id(con, challenge_id, prompt_id)
         all_challenges = list_reading_challenges(con, include_archived=True)
+        challenge = next(item for item in all_challenges if item["id"] == challenge_id)
+        prompt = next(
+            (p for p in challenge["prompts"] if p["id"] == prompt_id),
+            _get_prompt_by_id(con, challenge_id, prompt_id),
+        )
     return prompt, all_challenges
 
 
@@ -473,8 +731,10 @@ def update_challenge_prompt(
     candidate_id_provided: bool = False,
     read_id: object = None,
     read_id_provided: bool = False,
+    is_free_space: object = None,
+    is_free_space_provided: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Edit a prompt's title and/or assign or clear candidate_id and read_id."""
+    """Edit a prompt's title, free-space flag, and/or assign or clear candidate_id and read_id."""
     updates: list[str] = []
     params: list[Any] = []
     clean_candidate_id: int | None = None
@@ -493,6 +753,12 @@ def update_challenge_prompt(
         clean_read_id = _validate_optional_positive_int(read_id, label="Read book ID")
         updates.append("read_id = ?")
         params.append(clean_read_id)
+    if is_free_space_provided:
+        clean_free_space = _validate_bool_flag(
+            is_free_space, label="Free space", default=False
+        )
+        updates.append("is_free_space = ?")
+        params.append(1 if clean_free_space else 0)
 
     with transaction() as con:
         existing = con.execute(
@@ -517,8 +783,12 @@ def update_challenge_prompt(
                 "UPDATE reading_challenges SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                 (challenge_id,),
             )
-        prompt = _get_prompt_by_id(con, challenge_id, prompt_id)
         all_challenges = list_reading_challenges(con, include_archived=True)
+        challenge = next(item for item in all_challenges if item["id"] == challenge_id)
+        prompt = next(
+            (p for p in challenge["prompts"] if p["id"] == prompt_id),
+            _get_prompt_by_id(con, challenge_id, prompt_id),
+        )
     return prompt, all_challenges
 
 
@@ -775,6 +1045,9 @@ def build_challenges_export_payload(con: sqlite3.Connection) -> list[dict[str, A
                 {
                     "title": prompt["title"],
                     "position": prompt["position"],
+                    "row": prompt["row"],
+                    "col": prompt["col"],
+                    "is_free_space": prompt["is_free_space"],
                     "status": prompt["status"],
                     "completed": prompt["completed"],
                     "planned_book": (
@@ -803,6 +1076,10 @@ def build_challenges_export_payload(con: sqlite3.Connection) -> list[dict[str, A
                 "year": challenge["year"],
                 "description": challenge["description"],
                 "archived": challenge["archived"],
+                "layout_mode": challenge["layout_mode"],
+                "grid_size": challenge["grid_size"],
+                "free_center": challenge["free_center"],
+                "bingo": challenge["bingo"],
                 "total_prompts": challenge["total_prompts"],
                 "completed_prompts": challenge["completed_prompts"],
                 "planned_prompts": challenge["planned_prompts"],
