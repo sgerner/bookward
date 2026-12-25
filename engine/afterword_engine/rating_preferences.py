@@ -26,6 +26,10 @@ _SUBJECT_POINTS = 20
 _MAX_POINTS = 18
 
 
+def _interest(rating: float) -> int:
+    return 1 if rating >= 3.5 else -1 if rating <= 2.5 else 0
+
+
 def _series_key(book: Mapping[str, Any]) -> str:
     series = derive_series_metadata(book.get("title"), book.get("genres"))
     return canonical_series_key(series.series_name)
@@ -37,7 +41,7 @@ class RatingPreferences:
 
     series: tuple[str, ...]
     subjects: tuple[tuple[str, ...], ...]
-    totals: Mapping[str, tuple[int, float]]
+    totals: Mapping[str, tuple[int, float, int]]
 
     @classmethod
     def from_reads(cls, reads: Iterable[Mapping[str, Any]], ratings: np.ndarray) -> RatingPreferences:
@@ -57,11 +61,11 @@ class RatingPreferences:
         subjects: tuple[tuple[str, ...], ...],
         ratings: np.ndarray,
     ) -> RatingPreferences:
-        totals: dict[str, tuple[int, float]] = {}
+        totals: dict[str, tuple[int, float, int]] = {}
         for keys, rating in zip(subjects, ratings, strict=True):
             for key in keys:
-                count, total = totals.get(key, (0, 0.0))
-                totals[key] = count + 1, total + float(rating)
+                count, total, support = totals.get(key, (0, 0.0, 0))
+                totals[key] = count + 1, total + float(rating), support + _interest(rating)
         return cls(series, subjects, MappingProxyType(totals))
 
     def subset(self, indices: list[int], ratings: np.ndarray) -> RatingPreferences:
@@ -78,12 +82,25 @@ class RatingPreferences:
         mean: float,
         author_indices: Sequence[int],
         excluded: Sequence[int],
+        *,
+        local_interest: bool = False,
     ) -> tuple[float, str]:
         """Pool signed deviations, removing the target from every sufficient statistic."""
-        if len(ratings) - len(excluded) < 2:
+        size = len(ratings) - len(excluded)
+        if not size or (size < 2 and not local_interest):
             return 0.0, ""
+        # A short history can be all likes or all dislikes. Where neither
+        # semantics nor a co-reading match supplies interest evidence, use
+        # the direction of those ratings as well as their relative magnitude.
+        weight = math.sqrt(16 / (16 + size)) if local_interest else 0.0
         author = sum(float(ratings[i]) - mean for i in author_indices)
         author_points = _AUTHOR_POINTS * author / (len(author_indices) + _AUTHOR_PRIOR)
+        if weight and author_indices:
+            signs = {_interest(ratings[i]) for i in author_indices}
+            if 1 in signs and -1 not in signs:
+                author_points += 6 * weight
+            elif signs == {-1}:
+                author_points -= 4 * weight
         series_points = 0.0
         if author_indices and (series := _series_key(candidate)):
             same_series = [i for i in author_indices if self.series[i] == series]
@@ -92,21 +109,33 @@ class RatingPreferences:
             ) / (len(same_series) + _AUTHOR_PRIOR)
 
         topics: list[tuple[float, str]] = []
+        interests: list[tuple[int, str]] = []
+        topic_count = 0
         if self.totals:
             labels = candidate.get("genres") or candidate.get("catalog_subjects")
-            for key, label in preference_subjects(labels).items():
-                count, total = self.totals.get(key, (0, 0.0))
+            keys = preference_subjects(labels)
+            topic_count = len(keys)
+            for key, label in keys.items():
+                count, total, support = self.totals.get(key, (0, 0.0, 0))
                 for i in excluded:
                     if key in self.subjects[i]:
                         count -= 1
                         total -= float(ratings[i])
+                        support -= _interest(ratings[i])
+                if weight and support:
+                    interests.append((support, label))
                 if count >= 2:
                     delta = (total - mean * count) / (count + _SUBJECT_PRIOR)
                     topics.append((delta, label))
-        subject_points = (
+        relative_points = (
             _SUBJECT_POINTS * sum(delta for delta, _ in topics) / math.sqrt(len(topics))
             if topics else 0.0
         )
+        interest_points = 0.0
+        if interests:
+            net = sum(support for support, _ in interests) / math.sqrt(topic_count)
+            interest_points = weight * max(-6, min(6, 2.5 * math.asinh(net)))
+        subject_points = relative_points + interest_points
         points = author_points + series_points + subject_points
         points = min(_MAX_POINTS, max(-_MAX_POINTS, points))
         if abs(points) < 0.05:
@@ -115,15 +144,26 @@ class RatingPreferences:
         # Use only the strongest agreeing reason. Author evidence also has
         # its own existing explanation in the neighborhood ranker.
         if abs(subject_points) > max(abs(series_points), abs(author_points)) and subject_points * points > 0:
-            _, label = max(
-                (item for item in topics if item[0] * points > 0),
-                key=lambda item: abs(item[0]),
-            )
-            subject = resolve_subject_label(label)
-            reason = (
-                f'Your ratings for “{subject}” are above your average'
-                if points > 0 else f'Reduced: your ratings for “{subject}” are below your average'
-            )
+            if abs(interest_points) > abs(relative_points):
+                _, label = max(
+                    (item for item in interests if item[0] * points > 0),
+                    key=lambda item: abs(item[0]),
+                )
+                subject = resolve_subject_label(label)
+                reason = (
+                    f'You liked a book tagged “{subject}”'
+                    if points > 0 else f'Reduced: you rated a book tagged “{subject}” poorly'
+                )
+            else:
+                _, label = max(
+                    (item for item in topics if item[0] * points > 0),
+                    key=lambda item: abs(item[0]),
+                )
+                subject = resolve_subject_label(label)
+                reason = (
+                    f'Your ratings for “{subject}” are above your average'
+                    if points > 0 else f'Reduced: your ratings for “{subject}” are below your average'
+                )
         elif abs(series_points) >= abs(author_points) and series_points * points > 0:
             reason = (
                 "Your ratings for this series are above your average"

@@ -137,7 +137,7 @@ def test_title_and_author_match_is_stronger_than_author_proxy_and_respects_confi
     proxy = _rank(_HISTORY, {**_TARGET, "title": "An Unlisted Story"}, ref)
     assert direct["book_reference"]["match"] == "work"
     assert proxy["book_reference"]["match"] == "author"
-    assert 6 < direct["book_reference"]["points"] <= 18
+    assert 6 < direct["book_reference"]["points"] <= 22
     assert 0 < proxy["book_reference"]["points"] <= 6
     assert any("Community ratings for this book" in r for r in direct["explanation"])
     assert any("other books by this author" in r for r in proxy["explanation"])
@@ -162,6 +162,23 @@ def test_additional_catalog_average_never_duplicates_a_work_prior_or_changes_an_
         **_rank(_HISTORY, _TARGET, None, rating_preferences=False), "catalog_rating": rating,
     }
     assert any(r.startswith("Reduced: 1.00 out of 5") for r in _rank(_HISTORY, item, None)["explanation"])
+
+
+def test_one_favorite_has_reading_affinity_only_for_identified_works():
+    reference = load_book_reference()
+    identity = book_identity("Dune", "Frank Herbert")
+    favorite = ReaderProjection.from_history(reference, [identity], np.array([5.0]))
+    disliked = ReaderProjection.from_history(reference, [identity], np.array([1.0]))
+    assert disliked.affinity is None
+    seed = reference.works[identity]
+    related = int(reference.links[seed, 0])
+    book = reference.books[related]
+    query = {"title": book.title, "author": book.author}
+    assert favorite.affinity.score(reference, related) > 0
+    assert favorite.signal(query, ())["points"] > disliked.signal(query, ())["points"]
+    assert favorite.signal(query, [0]) == disliked.signal(query, ())
+    unseen = {**query, "title": "An Unpublished Manuscript"}
+    assert favorite.signal(unseen, ()) == disliked.signal(unseen, ())
 
 
 @pytest.mark.parametrize("target", [_TARGET, {**_TARGET, "title": "Another Unlisted Story"}])

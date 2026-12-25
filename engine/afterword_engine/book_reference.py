@@ -129,6 +129,43 @@ def _fit(vectors: np.ndarray, target: np.ndarray) -> np.ndarray:
 
 
 @dataclass(frozen=True, slots=True, eq=False)
+class ReadingAffinity:
+    """Co-reading predicts interest in a book separately from its likely rating."""
+
+    direction: np.ndarray
+    links: np.ndarray
+
+    @classmethod
+    def fit(
+        cls, reference: BookReference, indices: np.ndarray, ratings: np.ndarray,
+    ) -> ReadingAffinity | None:
+        if not np.any(ratings >= 3.5):
+            return None
+        # Co-reading is evidence of exposure, not approval. A disliked
+        # work should count against similar suggestions, even for a strict reader.
+        weights = np.where(
+            ratings >= 3.5,
+            1 + 0.35 * (ratings - ratings.mean()),
+            np.where(ratings <= 2.5, -0.3, 0),
+        )
+        x = reference.choice[indices]
+        direction = np.linalg.solve(x.T @ x + 3 * np.eye(x.shape[1]), x.T @ weights)
+        direction *= np.sqrt((len(ratings) + 15) / (len(ratings) + 5))
+        # Only exact works supply a direct link. Repeated links saturate.
+        size = len(reference.books)
+        exact = indices < size
+        seeds = indices[exact]
+        support = reference.strengths[seeds] * weights[exact, None]
+        linked = np.bincount(
+            reference.links[seeds].ravel(), weights=support.ravel(), minlength=size,
+        )
+        return cls(direction, 0.3 * np.arcsinh(5 * linked))
+
+    def score(self, reference: BookReference, index: int | slice) -> Any:
+        return reference.choice[index] @ self.direction + self.links[index]
+
+
+@dataclass(frozen=True, slots=True, eq=False)
 class ReaderProjection:
     """Predict deviations from public offsets using only this reader's prior ratings."""
 
@@ -138,6 +175,7 @@ class ReaderProjection:
     ratings: np.ndarray
     choice: np.ndarray
     residual: np.ndarray
+    affinity: ReadingAffinity | None
 
     @classmethod
     def from_history(
@@ -161,7 +199,8 @@ class ReaderProjection:
         else:
             choice = np.zeros(reference.choice.shape[1])
             residual = np.zeros(reference.residual.shape[1])
-        return cls(reference, positions, indices, ratings, choice, residual)
+        affinity = ReadingAffinity.fit(reference, indices, ratings)
+        return cls(reference, positions, indices, ratings, choice, residual, affinity)
 
     def _without(self, excluded: Sequence[int]) -> ReaderProjection:
         if not excluded:
@@ -188,10 +227,18 @@ class ReaderProjection:
         index = self.reference.match(key)
         if index is None:
             return None
-        value = float(self._without(excluded).estimate(index))
+        reader = self._without(excluded)
+        value = float(reader.estimate(index))
         exact = index < len(self.reference.books)
         strength, cap = (45, 18) if exact else (20, 6)
+        points = max(-cap, min(cap, value * strength))
+        if exact and reader.affinity is not None:
+            # Do not transfer a specific work's co-readership to an unknown
+            # book by the same author. Do not use popularity in Discover.
+            interest = float(reader.affinity.score(self.reference, index))
+            points += max(-8, min(12, 12 * interest))
+            points = max(-22, min(22, points))
         return {
             "match": "work" if exact else "author",
-            "points": round(max(-cap, min(cap, value * strength)), 4),
+            "points": round(points, 4),
         }

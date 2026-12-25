@@ -54,30 +54,13 @@ def _retrieval_scores(profile: ReadProfile, reference: BookReference) -> np.ndar
     authors, topics = _indexes(reference)
     mean = float(ratings.mean())
     reader = ReaderProjection.from_history(reference, profile.history_identities, ratings)
-    # Co-reading is evidence of exposure, not approval. Treat a low rating
-    # as a counterexample, even when the reader usually gives low ratings.
     observed = reader.ratings
-    weights = np.where(
-        observed >= 3.5, 1 + 0.35 * (observed - mean), np.where(observed <= 2.5, -0.3, 0)
-    )
     size = len(reference.books)
-    if np.any(weights > 0):
-        x = reference.choice[reader.indices]
-        direction = np.linalg.solve(x.T @ x + 3 * np.eye(x.shape[1]), x.T @ weights)
-        affinity = reference.choice[:size] @ direction
-        affinity *= np.sqrt((len(observed) + 15) / (len(observed) + 5))
-        # Direct co-reading links complement the broad factors. Only exact
-        # works can supply a link. Repeated evidence has diminishing returns.
-        exact = reader.indices < size
-        seeds = reader.indices[exact]
-        support = reference.strengths[seeds] * weights[exact, None]
-        linked = np.bincount(
-            reference.links[seeds].ravel(), weights=support.ravel(), minlength=size,
-        )
-        affinity += 0.3 * np.arcsinh(5 * linked)
+    if reader.affinity is not None:
+        affinity = reader.affinity.score(reference, slice(size))
         # With just one favorite, popular titles otherwise crowd out books
         # from the same subject area. Count shared topics at most once.
-        liked = reader.indices[weights > 0]
+        liked = reader.indices[observed >= 3.5]
         if len(liked) == 1 and liked[0] < size:
             seed = reference.books[liked[0]]
             shared = np.zeros(size, dtype=bool)

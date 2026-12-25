@@ -110,3 +110,29 @@ def test_many_overlapping_features_are_capped_before_catalog_shrinkage():
     evidence = RatingPreferences.from_reads(history, ratings)
     assert evidence.adjustment(_query(*labels), ratings, 3.0, (), ())[0] == 18
     assert evidence.adjustment(_query(*labels), ratings, 1.0, (), tuple(range(30))) == (0.0, "")
+
+
+def test_local_interest_uses_single_likes_and_dislikes_without_leaking_a_held_out_work():
+    query = _query("Birdwatching")
+    rows = [_read(1, 5, "Birdwatching"), _read(2, 1, "Birdwatching")]
+    wanted = _score(rows[:1], query, exact_words=True)
+    avoided = _score(rows[1:], query, exact_words=True)
+    balanced = _score(rows, query, exact_words=True)
+    assert wanted["score"] > balanced["score"] == 54 > avoided["score"]
+    assert any("liked a book tagged" in line for line in wanted["explanation"])
+    assert any("rated a book tagged" in line for line in avoided["explanation"])
+    assert _score(
+        [rows[0], {**query, "rating": 1}], query,
+        exact_words=True, exclude_candidate_identity=True,
+    ) == wanted
+    same_author = _query(author=rows[0]["author"])
+    assert _score(rows[:1], same_author, exact_words=True)["score"] > wanted["score"]
+    mixed = [rows[0], {**rows[1], "author": rows[0]["author"]}]
+    # The shared author name can still match in the text. Opposing ratings
+    # should contribute zero additional preference points.
+    ratings = np.array([5.0, 1.0])
+    features = RatingPreferences.from_reads(mixed, ratings)
+    assert features.adjustment(same_author, ratings, 3, (0, 1), (), local_interest=True) == (0, "")
+    assert any(
+        "mixed ratings" in reason for reason in _score(mixed, same_author, exact_words=True)["explanation"]
+    )

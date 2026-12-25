@@ -1031,13 +1031,6 @@ def rank_candidates_with_profile(
                 # Shrink only the evidence supplied by the neighborhood.
                 intercept = 42 if has_positives else 54
                 score = 54 + _LOCAL_WORD_WEIGHT * (score - intercept)
-            preference_points = 0.0
-            preference_reason = ""
-            if rating_preferences and n_eff >= 2 and read_profile.preferences is not None:
-                preference_points, preference_reason = read_profile.preferences.adjustment(
-                    candidate, rating_values, global_mean, author_indices, excluded_indices
-                )
-                score += preference_points
             # Archive the derived adjustment. Replay uses that value even
             # when the public reference is unavailable or has changed.
             reference_signal = None
@@ -1046,6 +1039,16 @@ def rank_candidates_with_profile(
                     reference_signal = projection.signal(candidate, excluded_indices)
                 elif replay_reference_signals:
                     reference_signal = candidate.get("book_reference")
+            has_work = reference_signal is not None and reference_signal["match"] == "work"
+            local_interest = rating_preferences and read_profile.words is not None and not has_work
+            preference_points = 0.0
+            preference_reason = ""
+            if rating_preferences and n_eff and read_profile.preferences is not None:
+                preference_points, preference_reason = read_profile.preferences.adjustment(
+                    candidate, rating_values, global_mean, author_indices, excluded_indices,
+                    local_interest=local_interest,
+                )
+                score += preference_points
             score += (float(candidate.get("source_weight") or 1) - 1) * 5
             metadata_confidence = _metadata_confidence(candidate)
             # Sparse catalog records produce weak text vectors. Shrink their
@@ -1057,7 +1060,7 @@ def rank_candidates_with_profile(
                 # For an exact title and author match, a short synopsis does
                 # not weaken the identity evidence behind public ratings.
                 confidence = metadata_confidence
-                if reference_signal["match"] == "work":
+                if has_work:
                     confidence = max(confidence, _catalog_identity_confidence(candidate) or 0.0)
                 reference_points = float(reference_signal["points"]) * confidence
                 score += reference_points
@@ -1067,7 +1070,7 @@ def rank_candidates_with_profile(
             catalog_rating = candidate.get("catalog_rating")
             if (
                 rating_preferences and n_eff and isinstance(catalog_rating, Mapping)
-                and (reference_signal is None or reference_signal["match"] != "work")
+                and not has_work
             ):
                 catalog_points, catalog_reason = rating_adjustment(catalog_rating)
                 score += catalog_points
@@ -1095,7 +1098,7 @@ def rank_candidates_with_profile(
             elif (
                 author_ratings
                 and all(rating <= NEGATIVE_RATING_MAX for rating in author_ratings)
-                and author_delta < 0
+                and (author_delta < 0 or (local_interest and preference_points < 0))
             ):
                 caveat_reasons.append(
                     "Reduced: you rated a book by this author poorly"

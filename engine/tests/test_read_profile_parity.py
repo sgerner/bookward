@@ -330,8 +330,14 @@ def _reference_rank_candidates(
             score = empty_score + 0.4 * (score - (42 if len(positive_values) else empty_score))
         # These scalar-reference cases have no catalog subjects or matching
         # series. Independently compute the v5 author component after exclusion.
-        if len(profile_indices) >= 2 and author_ratings:
+        if (len(profile_indices) >= 2 or exact_words) and author_ratings:
             delta = 18 * sum(r - global_mean for r in author_ratings) / (len(author_ratings) + 2)
+            if exact_words:
+                strength = 4 / (16 + len(profile_indices)) ** 0.5
+                if max(author_ratings) >= 3.5 and min(author_ratings) > 2.5:
+                    delta += 6 * strength
+                elif max(author_ratings) <= 2.5:
+                    delta -= 4 * strength
             if abs(delta) >= 0.05:
                 score += max(-18, min(18, delta))
         score += (float(candidate.get("source_weight") or 1) - 1) * 5
@@ -360,7 +366,7 @@ def _reference_rank_candidates(
         elif (
             author_ratings
             and all(r <= 2.5 for r in author_ratings)
-            and author_delta < 0
+            and (author_delta < 0 or exact_words)
         ):
             caveat_reasons.append(
                 "Reduced: you rated a book by this author poorly"
