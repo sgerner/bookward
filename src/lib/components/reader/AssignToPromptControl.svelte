@@ -1,6 +1,6 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
-  import { Check, ListChecks, RefreshCw, X } from "@lucide/svelte";
+  import { AlertTriangle, Check, ListChecks, RefreshCw, X } from "@lucide/svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import type {
@@ -51,6 +51,21 @@
     return mode === "shortlist"
       ? prompt.candidate_id === bookId
       : prompt.read_id === bookId;
+  }
+
+  function isBookDuplicatedInChallenge(challenge: ReadingChallenge): boolean {
+    return mode === "shortlist"
+      ? challenge.duplicate_candidate_ids.includes(bookId)
+      : challenge.duplicate_read_ids.includes(bookId);
+  }
+
+  function hasOtherAssignmentInChallenge(
+    challenge: ReadingChallenge,
+    excludePromptId: number,
+  ): boolean {
+    return challenge.prompts.some(
+      (prompt) => prompt.id !== excludePromptId && isAssignedToPrompt(prompt),
+    );
   }
 
   const assignedCount = $derived.by(() => {
@@ -287,22 +302,41 @@
 
         <div class="max-h-72 space-y-3 overflow-y-auto pr-0.5">
           {#each activeChallenges as challenge (challenge.id)}
+            {@const isBingo = challenge.layout_mode === "bingo"}
+            {@const bookDuplicatedHere = isBingo && isBookDuplicatedInChallenge(challenge)}
             <div class="space-y-1.5">
               <div class="flex items-center justify-between gap-2">
                 <p class="truncate text-xs font-semibold text-surface-800-200">
-                  {challenge.title}{#if challenge.year} ({challenge.year}){/if}
+                  {challenge.title}{#if challenge.year} ({challenge.year}){/if}{#if isBingo && challenge.grid_size} · {challenge.grid_size}×{challenge.grid_size} Bingo{/if}
                 </p>
                 <span class="shrink-0 text-[11px] text-surface-600-400 tabular-nums">
                   {challenge.completed_prompts}/{challenge.total_prompts}
                 </span>
               </div>
+              {#if bookDuplicatedHere}
+                <p
+                  data-assign-duplicate-warning={challenge.id}
+                  class="flex items-center gap-1 rounded-md border border-warning-500/40 bg-warning-500/10 px-2 py-1 text-[11px] font-medium text-warning-800-200"
+                >
+                  <AlertTriangle size={12} class="shrink-0 text-warning-600-400" aria-hidden="true" />
+                  <span>Assigned to multiple squares on this bingo board</span>
+                </p>
+              {/if}
               <ul class="space-y-1">
                 {#each challenge.prompts as prompt (prompt.id)}
                   {@const assigned = isAssignedToPrompt(prompt)}
                   {@const busy = pendingPromptId === prompt.id}
+                  {@const wouldDuplicate =
+                    isBingo && !assigned && hasOtherAssignmentInChallenge(challenge, prompt.id)}
+                  {@const isDuplicateHere = isBingo && assigned && bookDuplicatedHere}
                   <li class="flex items-center justify-between gap-2 rounded-lg border border-surface-300-700/40 bg-surface-100-900/60 px-2 py-1.5">
                     <div class="min-w-0 flex-1">
                       <p class="truncate text-xs font-medium text-surface-950-50" title={prompt.title}>
+                        {#if prompt.row !== null && prompt.col !== null}
+                          <span class="mr-1 text-[10px] font-normal text-surface-500 tabular-nums">
+                            R{prompt.row + 1}·C{prompt.col + 1}
+                          </span>
+                        {/if}
                         {prompt.title}
                       </p>
                       <p class="truncate text-[11px] text-surface-600-400">
@@ -310,10 +344,25 @@
                           Completed: {prompt.completed_book.title}
                         {:else if prompt.planned_book}
                           Planned: {prompt.planned_book.title}
+                        {:else if prompt.is_free_space}
+                          Free space (completed)
                         {:else}
                           Open prompt
                         {/if}
                       </p>
+                      {#if isDuplicateHere || wouldDuplicate}
+                        <p
+                          data-prompt-duplicate-warning={prompt.id}
+                          class="mt-0.5 flex items-center gap-1 text-[10px] font-medium text-warning-800-200"
+                        >
+                          <AlertTriangle size={10} class="shrink-0 text-warning-600-400" aria-hidden="true" />
+                          <span>
+                            {isDuplicateHere
+                              ? "Duplicate on this board"
+                              : "Already on this board (duplicate)"}
+                          </span>
+                        </p>
+                      {/if}
                     </div>
                     <form
                       method="POST"

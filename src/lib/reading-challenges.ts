@@ -16,12 +16,28 @@ export type ChallengeCompletedBookRef = {
 };
 
 export type ReadingChallengePromptStatus = "open" | "planned" | "completed";
+export type ReadingChallengeLayoutMode = "list" | "bingo";
+export type BingoGridSize = 3 | 4 | 5;
+
+export type ReadingChallengeBingoSummary = {
+  grid_size: BingoGridSize;
+  completed_rows: number[];
+  completed_cols: number[];
+  main_diagonal: boolean;
+  anti_diagonal: boolean;
+  total_bingos: number;
+  blackout: boolean;
+};
 
 export type ReadingChallengePrompt = {
   id: number;
   challenge_id: number;
   title: string;
   position: number;
+  row: number | null;
+  col: number | null;
+  is_free_space: boolean;
+  is_duplicate_book: boolean;
   candidate_id: number | null;
   read_id: number | null;
   status: ReadingChallengePromptStatus;
@@ -38,6 +54,12 @@ export type ReadingChallenge = {
   year: string | null;
   description: string;
   archived: boolean;
+  layout_mode: ReadingChallengeLayoutMode;
+  grid_size: BingoGridSize | null;
+  free_center: boolean;
+  duplicate_candidate_ids: number[];
+  duplicate_read_ids: number[];
+  bingo: ReadingChallengeBingoSummary | null;
   total_prompts: number;
   completed_prompts: number;
   planned_prompts: number;
@@ -56,6 +78,7 @@ export type ChallengeShortlistOption = {
 export const MAX_CHALLENGE_TITLE_LENGTH = 120;
 export const MAX_CHALLENGE_DESCRIPTION_LENGTH = 500;
 export const MAX_PROMPT_TITLE_LENGTH = 200;
+export const VALID_BINGO_GRID_SIZES: readonly BingoGridSize[] = [3, 4, 5];
 
 function toPositiveIntOrNull(value: unknown): number | null {
   if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
@@ -69,6 +92,98 @@ function toPositiveIntOrNull(value: unknown): number | null {
     }
   }
   return null;
+}
+
+function toBingoGridSizeOrNull(value: unknown): BingoGridSize | null {
+  const parsed = toPositiveIntOrNull(value);
+  if (parsed === 3 || parsed === 4 || parsed === 5) return parsed;
+  return null;
+}
+
+export function computeBingoSummary(
+  prompts: readonly ReadingChallengePrompt[],
+  gridSize: BingoGridSize,
+): ReadingChallengeBingoSummary {
+  const totalCells = gridSize * gridSize;
+  const completedByPos = new Map<number, boolean>();
+  for (const prompt of prompts) {
+    if (prompt.position >= 0 && prompt.position < totalCells) {
+      completedByPos.set(prompt.position, prompt.completed);
+    }
+  }
+
+  const completedRows: number[] = [];
+  for (let row = 0; row < gridSize; row += 1) {
+    let rowDone = true;
+    for (let col = 0; col < gridSize; col += 1) {
+      if (!completedByPos.get(row * gridSize + col)) {
+        rowDone = false;
+        break;
+      }
+    }
+    if (rowDone) completedRows.push(row);
+  }
+
+  const completedCols: number[] = [];
+  for (let col = 0; col < gridSize; col += 1) {
+    let colDone = true;
+    for (let row = 0; row < gridSize; row += 1) {
+      if (!completedByPos.get(row * gridSize + col)) {
+        colDone = false;
+        break;
+      }
+    }
+    if (colDone) completedCols.push(col);
+  }
+
+  let mainDiagonal = true;
+  let antiDiagonal = true;
+  for (let i = 0; i < gridSize; i += 1) {
+    if (!completedByPos.get(i * gridSize + i)) {
+      mainDiagonal = false;
+    }
+    if (!completedByPos.get(i * gridSize + (gridSize - 1 - i))) {
+      antiDiagonal = false;
+    }
+  }
+
+  const totalBingos =
+    completedRows.length +
+    completedCols.length +
+    (mainDiagonal ? 1 : 0) +
+    (antiDiagonal ? 1 : 0);
+
+  let blackout = totalCells > 0;
+  for (let pos = 0; pos < totalCells; pos += 1) {
+    if (!completedByPos.get(pos)) {
+      blackout = false;
+      break;
+    }
+  }
+
+  return {
+    grid_size: gridSize,
+    completed_rows: completedRows,
+    completed_cols: completedCols,
+    main_diagonal: mainDiagonal,
+    anti_diagonal: antiDiagonal,
+    total_bingos: totalBingos,
+    blackout,
+  };
+}
+
+export function isPromptInCompletedBingoLine(
+  prompt: Pick<ReadingChallengePrompt, "row" | "col">,
+  bingo: ReadingChallengeBingoSummary | null,
+): boolean {
+  if (!bingo || prompt.row === null || prompt.col === null) return false;
+  if (bingo.completed_rows.includes(prompt.row)) return true;
+  if (bingo.completed_cols.includes(prompt.col)) return true;
+  if (bingo.main_diagonal && prompt.row === prompt.col) return true;
+  if (bingo.anti_diagonal && prompt.row + prompt.col === bingo.grid_size - 1) {
+    return true;
+  }
+  return false;
 }
 
 export function normalizeChallengeShortlistOptions(
@@ -94,6 +209,7 @@ export function normalizeChallengeShortlistOptions(
 
 export function normalizeReadingChallengePrompt(
   raw: unknown,
+  gridSize: BingoGridSize | null = null,
 ): ReadingChallengePrompt | null {
   if (!raw || typeof raw !== "object") return null;
   const record = raw as Record<string, unknown>;
@@ -104,6 +220,7 @@ export function normalizeReadingChallengePrompt(
 
   const candidateId = toPositiveIntOrNull(record.candidate_id);
   const readId = toPositiveIntOrNull(record.read_id);
+  const isFreeSpace = Boolean(record.is_free_space);
 
   let plannedBook: ChallengePlannedBookRef | null = null;
   if (
@@ -150,7 +267,7 @@ export function normalizeReadingChallengePrompt(
     }
   }
 
-  const completed = readId !== null;
+  const completed = readId !== null || isFreeSpace;
   const status: ReadingChallengePromptStatus = completed
     ? "completed"
     : candidateId !== null
@@ -163,11 +280,22 @@ export function normalizeReadingChallengePrompt(
       ? rawPosition
       : 0;
 
+  let row: number | null = null;
+  let col: number | null = null;
+  if (gridSize !== null && position >= 0 && position < gridSize * gridSize) {
+    row = Math.floor(position / gridSize);
+    col = position % gridSize;
+  }
+
   return {
     id,
     challenge_id: challengeId,
     title,
     position,
+    row,
+    col,
+    is_free_space: isFreeSpace,
+    is_duplicate_book: Boolean(record.is_duplicate_book),
     candidate_id: candidateId,
     read_id: readId,
     status,
@@ -188,15 +316,66 @@ export function normalizeReadingChallenges(raw: unknown): ReadingChallenge[] {
     const id = toPositiveIntOrNull(record.id);
     const title = typeof record.title === "string" ? record.title.trim() : "";
     if (!id || !title) continue;
+
+    const rawLayoutMode =
+      typeof record.layout_mode === "string"
+        ? record.layout_mode.trim().toLowerCase()
+        : "list";
+    const gridSize =
+      rawLayoutMode === "bingo" ? toBingoGridSizeOrNull(record.grid_size) : null;
+    const layoutMode: ReadingChallengeLayoutMode =
+      rawLayoutMode === "bingo" && gridSize !== null ? "bingo" : "list";
+    const freeCenter =
+      layoutMode === "bingo" && gridSize !== null && gridSize % 2 === 1
+        ? Boolean(record.free_center)
+        : false;
+
     const rawPrompts = Array.isArray(record.prompts) ? record.prompts : [];
     const prompts = rawPrompts
-      .map(normalizeReadingChallengePrompt)
+      .map((item) => normalizeReadingChallengePrompt(item, gridSize))
       .filter((item): item is ReadingChallengePrompt => item !== null)
       .sort((a, b) => a.position - b.position || a.id - b.id);
-    const completedPrompts = prompts.filter((p) => p.completed).length;
-    const plannedPrompts = prompts.filter(
+
+    const candidateCounts = new Map<number, number>();
+    const readCounts = new Map<number, number>();
+    for (const p of prompts) {
+      if (p.candidate_id !== null) {
+        candidateCounts.set(
+          p.candidate_id,
+          (candidateCounts.get(p.candidate_id) ?? 0) + 1,
+        );
+      }
+      if (p.read_id !== null) {
+        readCounts.set(p.read_id, (readCounts.get(p.read_id) ?? 0) + 1);
+      }
+    }
+    const duplicateCandidateIds = Array.from(candidateCounts.entries())
+      .filter(([, cnt]) => cnt > 1)
+      .map(([cid]) => cid)
+      .sort((a, b) => a - b);
+    const duplicateReadIds = Array.from(readCounts.entries())
+      .filter(([, cnt]) => cnt > 1)
+      .map(([rid]) => rid)
+      .sort((a, b) => a - b);
+    const dupCandSet = new Set(duplicateCandidateIds);
+    const dupReadSet = new Set(duplicateReadIds);
+
+    const normalizedPrompts = prompts.map((p) => ({
+      ...p,
+      is_duplicate_book:
+        (p.candidate_id !== null && dupCandSet.has(p.candidate_id)) ||
+        (p.read_id !== null && dupReadSet.has(p.read_id)),
+    }));
+
+    const completedPrompts = normalizedPrompts.filter((p) => p.completed).length;
+    const plannedPrompts = normalizedPrompts.filter(
       (p) => !p.completed && p.candidate_id !== null,
     ).length;
+    const bingo =
+      layoutMode === "bingo" && gridSize !== null
+        ? computeBingoSummary(normalizedPrompts, gridSize)
+        : null;
+
     challenges.push({
       id,
       title,
@@ -204,10 +383,16 @@ export function normalizeReadingChallenges(raw: unknown): ReadingChallenge[] {
       description:
         typeof record.description === "string" ? record.description.trim() : "",
       archived: Boolean(record.archived),
-      total_prompts: prompts.length,
+      layout_mode: layoutMode,
+      grid_size: gridSize,
+      free_center: freeCenter,
+      duplicate_candidate_ids: duplicateCandidateIds,
+      duplicate_read_ids: duplicateReadIds,
+      bingo,
+      total_prompts: normalizedPrompts.length,
       completed_prompts: completedPrompts,
       planned_prompts: plannedPrompts,
-      prompts,
+      prompts: normalizedPrompts,
       created_at: typeof record.created_at === "string" ? record.created_at : "",
       updated_at: typeof record.updated_at === "string" ? record.updated_at : "",
     });
@@ -258,6 +443,57 @@ export function validateChallengeInput(params: {
     };
   }
   return { ok: true, title, year, description };
+}
+
+export function validateChallengeLayoutInput(params: {
+  layoutMode?: unknown;
+  gridSize?: unknown;
+  freeCenter?: unknown;
+}):
+  | {
+      ok: true;
+      layout_mode: ReadingChallengeLayoutMode;
+      grid_size: BingoGridSize | null;
+      free_center: boolean;
+    }
+  | { ok: false; error: string } {
+  const rawMode =
+    typeof params.layoutMode === "string"
+      ? params.layoutMode.trim().toLowerCase()
+      : "";
+  const layoutMode: ReadingChallengeLayoutMode =
+    !rawMode || rawMode === "list"
+      ? "list"
+      : rawMode === "bingo"
+        ? "bingo"
+        : ("invalid" as ReadingChallengeLayoutMode);
+  if (layoutMode !== "list" && layoutMode !== "bingo") {
+    return { ok: false, error: "Layout mode must be 'list' or 'bingo'." };
+  }
+  if (layoutMode === "list") {
+    return { ok: true, layout_mode: "list", grid_size: null, free_center: false };
+  }
+  const rawSize = params.gridSize;
+  const gridSize =
+    rawSize === undefined || rawSize === null || String(rawSize).trim() === ""
+      ? 5
+      : toBingoGridSizeOrNull(rawSize);
+  if (!gridSize) {
+    return { ok: false, error: "Bingo grid size must be 3, 4, or 5." };
+  }
+  const rawFree =
+    typeof params.freeCenter === "boolean"
+      ? params.freeCenter
+      : ["1", "true", "yes", "on"].includes(
+          String(params.freeCenter ?? "").trim().toLowerCase(),
+        );
+  const freeCenter = gridSize % 2 === 1 ? rawFree : false;
+  return {
+    ok: true,
+    layout_mode: "bingo",
+    grid_size: gridSize,
+    free_center: freeCenter,
+  };
 }
 
 export function validatePromptTitleInput(

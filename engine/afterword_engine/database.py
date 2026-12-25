@@ -194,6 +194,7 @@ LANGUAGE_COUNTRY_MIGRATION_VERSION = 78
 QUOTE_TAGS_AND_ENTITY_NOTES_MIGRATION_VERSION = 79
 BOOK_COPIES_MIGRATION_VERSION = 80
 SETTING_FACETS_MIGRATION_VERSION = 81
+READING_CHALLENGES_BINGO_MIGRATION_VERSION = 82
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3060,6 +3061,19 @@ MIGRATIONS = [
             CHECK(json_valid(setting_places));
         ALTER TABLE candidate_quality ADD COLUMN setting_periods TEXT NOT NULL DEFAULT '[]'
             CHECK(json_valid(setting_periods));
+        """,
+    ),
+    (
+        READING_CHALLENGES_BINGO_MIGRATION_VERSION,
+        """
+        ALTER TABLE reading_challenges ADD COLUMN layout_mode TEXT NOT NULL DEFAULT 'list'
+            CHECK(layout_mode IN ('list', 'bingo'));
+        ALTER TABLE reading_challenges ADD COLUMN grid_size INTEGER
+            CHECK(grid_size IS NULL OR grid_size IN (3, 4, 5));
+        ALTER TABLE reading_challenges ADD COLUMN free_center INTEGER NOT NULL DEFAULT 0
+            CHECK(free_center IN (0, 1));
+        ALTER TABLE reading_challenge_prompts ADD COLUMN is_free_space INTEGER NOT NULL DEFAULT 0
+            CHECK(is_free_space IN (0, 1));
         """,
     ),
 ]

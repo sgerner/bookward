@@ -16,7 +16,9 @@ from afterword_engine.database import (
     BOOK_QUOTES_MIGRATION_VERSION,
     BOOK_QUOTES_RESURFACE_MIGRATION_VERSION,
     FEEDBACK_CLEARED_CHALLENGE_PROMPT_IDS_MIGRATION_VERSION,
+    READING_CHALLENGES_BINGO_MIGRATION_VERSION,
     READING_CHALLENGES_MIGRATION_VERSION,
+    SETTING_FACETS_MIGRATION_VERSION,
     connect,
     initialize,
     transaction,
@@ -1055,5 +1057,340 @@ def test_prompt_helpers_handle_serialization_and_missing_tables(tmp_path: Path) 
         assert clear_unshortlisted_candidate_prompts(con, 1) == 0
         assert clear_unshortlisted_candidate_prompts_returning_ids(con, 1) == []
         assert restore_unshortlisted_candidate_prompts(con, 1, [1, 2]) == []
+
+
+def test_migration_82_upgrades_from_v81_preserving_list_challenges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "upgrade-81-to-82.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    full_migrations = list(MIGRATIONS)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [entry for entry in full_migrations if entry[0] <= SETTING_FACETS_MIGRATION_VERSION],
+    )
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        cur = con.execute(
+            "INSERT INTO reading_challenges (title, year, description, archived) "
+            "VALUES ('Legacy List', '2026', 'Pre-bingo', 0)"
+        )
+        cid = int(cur.lastrowid or 0)
+        con.execute(
+            "INSERT INTO reading_challenge_prompts (challenge_id, title, position) "
+            "VALUES (?, 'Legacy Prompt', 0)",
+            (cid,),
+        )
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        versions = {
+            int(row["version"])
+            for row in con.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+        assert READING_CHALLENGES_BINGO_MIGRATION_VERSION in versions
+        ch = con.execute(
+            "SELECT layout_mode, grid_size, free_center FROM reading_challenges WHERE id = ?",
+            (cid,),
+        ).fetchone()
+        assert ch is not None
+        assert ch["layout_mode"] == "list"
+        assert ch["grid_size"] is None
+        assert ch["free_center"] == 0
+        pr = con.execute(
+            "SELECT is_free_space FROM reading_challenge_prompts WHERE challenge_id = ?",
+            (cid,),
+        ).fetchone()
+        assert pr is not None
+        assert pr["is_free_space"] == 0
+
+
+def test_bingo_board_creation_sizes_free_center_and_validation(client: TestClient) -> None:
+    headers = authenticated_headers()
+
+    # 3x3 with free center and 2 initial prompts
+    resp3 = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "3x3 Mini Bingo",
+            "year": "2026",
+            "layout_mode": "bingo",
+            "grid_size": 3,
+            "free_center": True,
+            "prompts": ["Translated novel", "Debut author"],
+        },
+    )
+    assert resp3.status_code == 201, resp3.text
+    ch3 = resp3.json()["challenge"]
+    assert ch3["layout_mode"] == "bingo"
+    assert ch3["grid_size"] == 3
+    assert ch3["free_center"] is True
+    assert ch3["total_prompts"] == 9
+    assert ch3["completed_prompts"] == 1
+    assert ch3["prompts"][0]["title"] == "Translated novel"
+    assert (ch3["prompts"][0]["row"], ch3["prompts"][0]["col"]) == (0, 0)
+    assert ch3["prompts"][1]["title"] == "Debut author"
+    assert (ch3["prompts"][1]["row"], ch3["prompts"][1]["col"]) == (0, 1)
+    # Center square at index 4 -> (1, 1)
+    center = ch3["prompts"][4]
+    assert center["title"] == "Free Space"
+    assert center["is_free_space"] is True
+    assert center["completed"] is True
+    assert center["status"] == "completed"
+    assert center["read_id"] is None
+    assert (center["row"], center["col"]) == (1, 1)
+
+    # 4x4 ignores free_center (even grid has no center)
+    resp4 = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "4x4 Seasonal Bingo",
+            "layout_mode": "bingo",
+            "grid_size": 4,
+            "free_center": True,
+        },
+    )
+    assert resp4.status_code == 201, resp4.text
+    ch4 = resp4.json()["challenge"]
+    assert ch4["grid_size"] == 4
+    assert ch4["free_center"] is False
+    assert ch4["total_prompts"] == 16
+    assert ch4["completed_prompts"] == 0
+    assert all(not p["is_free_space"] for p in ch4["prompts"])
+    assert (ch4["prompts"][15]["row"], ch4["prompts"][15]["col"]) == (3, 3)
+
+    # 5x5 with free center -> 25 squares, center at index 12 -> (2, 2)
+    resp5 = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "2026 Speculative Bingo",
+            "layout_mode": "bingo",
+            "grid_size": 5,
+            "free_center": True,
+        },
+    )
+    assert resp5.status_code == 201, resp5.text
+    ch5 = resp5.json()["challenge"]
+    assert ch5["grid_size"] == 5
+    assert ch5["free_center"] is True
+    assert ch5["total_prompts"] == 25
+    assert ch5["completed_prompts"] == 1
+    assert ch5["prompts"][12]["is_free_space"] is True
+    assert (ch5["prompts"][12]["row"], ch5["prompts"][12]["col"]) == (2, 2)
+
+    # Validation errors
+    bad_size = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={"title": "Bad Grid", "layout_mode": "bingo", "grid_size": 6},
+    )
+    assert bad_size.status_code == 400
+
+    bad_mode = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={"title": "Bad Mode", "layout_mode": "kanban"},
+    )
+    assert bad_mode.status_code == 400
+
+    too_many = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "Overflow",
+            "layout_mode": "bingo",
+            "grid_size": 3,
+            "prompts": [f"P{i}" for i in range(10)],
+        },
+    )
+    assert too_many.status_code == 400
+
+
+def test_bingo_lines_diagonals_blackout_and_duplicate_books(client: TestClient) -> None:
+    headers = authenticated_headers()
+    reads = [
+        _insert_read(f"Bingo Read {i}", f"Author {i}")
+        for i in range(1, 10)
+    ]
+    cand_dup = _insert_candidate("Planned Twice", "Some Author", status="saved")
+
+    # Create a 3x3 bingo board with center free space (pos 4 already complete)
+    created = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "3x3 Line Test",
+            "layout_mode": "bingo",
+            "grid_size": 3,
+            "free_center": True,
+        },
+    ).json()["challenge"]
+    cid = created["id"]
+    pids = [p["id"] for p in created["prompts"]]
+    assert created["bingo"] == {
+        "grid_size": 3,
+        "completed_rows": [],
+        "completed_cols": [],
+        "main_diagonal": False,
+        "anti_diagonal": False,
+        "total_bingos": 0,
+        "blackout": False,
+    }
+
+    # Complete row 0 (positions 0, 1, 2)
+    for pos in (0, 1, 2):
+        resp = client.patch(
+            f"/api/challenges/{cid}/prompts/{pids[pos]}",
+            headers=headers,
+            json={"read_id": reads[pos]},
+        )
+        assert resp.status_code == 200, resp.text
+    ch = client.get("/api/challenges", headers=headers).json()["challenges"][0]
+    assert ch["bingo"]["completed_rows"] == [0]
+    assert ch["bingo"]["completed_cols"] == []
+    assert ch["bingo"]["main_diagonal"] is False
+    assert ch["bingo"]["anti_diagonal"] is False
+    assert ch["bingo"]["total_bingos"] == 1
+    assert ch["bingo"]["blackout"] is False
+
+    # Complete main diagonal using center free space (pos 0 already done, pos 4 free, add pos 8)
+    resp = client.patch(
+        f"/api/challenges/{cid}/prompts/{pids[8]}",
+        headers=headers,
+        json={"read_id": reads[8]},
+    )
+    assert resp.status_code == 200, resp.text
+    ch = client.get("/api/challenges", headers=headers).json()["challenges"][0]
+    assert ch["bingo"]["main_diagonal"] is True
+    assert ch["bingo"]["total_bingos"] == 2
+
+    # Complete anti-diagonal using center free space (pos 2 already done, pos 4 free, add pos 6)
+    # Also deliberately reuse reads[0] on pos 6 to test non-blocking duplicate_read_ids!
+    resp = client.patch(
+        f"/api/challenges/{cid}/prompts/{pids[6]}",
+        headers=headers,
+        json={"read_id": reads[0]},
+    )
+    assert resp.status_code == 200, resp.text
+    ch = client.get("/api/challenges", headers=headers).json()["challenges"][0]
+    assert ch["bingo"]["anti_diagonal"] is True
+    assert ch["bingo"]["total_bingos"] == 3
+    assert ch["duplicate_read_ids"] == [reads[0]]
+    assert ch["prompts"][0]["is_duplicate_book"] is True
+    assert ch["prompts"][6]["is_duplicate_book"] is True
+    assert ch["prompts"][1]["is_duplicate_book"] is False
+
+    # Plan same shortlist book on two open squares (pos 3 and pos 5) -> non-blocking duplicate_candidate_ids
+    for pos in (3, 5):
+        resp = client.patch(
+            f"/api/challenges/{cid}/prompts/{pids[pos]}",
+            headers=headers,
+            json={"candidate_id": cand_dup},
+        )
+        assert resp.status_code == 200, resp.text
+    ch = client.get("/api/challenges", headers=headers).json()["challenges"][0]
+    assert ch["duplicate_candidate_ids"] == [cand_dup]
+    assert ch["prompts"][3]["is_duplicate_book"] is True
+    assert ch["prompts"][5]["is_duplicate_book"] is True
+
+    # Complete remaining squares (pos 3, 5, 7) -> col 0, col 1, col 2, row 1, row 2 + blackout
+    for pos in (3, 5, 7):
+        resp = client.patch(
+            f"/api/challenges/{cid}/prompts/{pids[pos]}",
+            headers=headers,
+            json={"read_id": reads[pos]},
+        )
+        assert resp.status_code == 200, resp.text
+
+    ch = client.get("/api/challenges", headers=headers).json()["challenges"][0]
+    assert ch["completed_prompts"] == 9
+    assert ch["bingo"] == {
+        "grid_size": 3,
+        "completed_rows": [0, 1, 2],
+        "completed_cols": [0, 1, 2],
+        "main_diagonal": True,
+        "anti_diagonal": True,
+        "total_bingos": 8,
+        "blackout": True,
+    }
+
+    # Verify JSON export includes bingo layout metadata, free-space flags, and bingo summary
+    export_resp = client.get("/api/export/library?format=json", headers=headers)
+    assert export_resp.status_code == 200, export_resp.text
+    exported_ch = export_resp.json()["challenges"][0]
+    assert exported_ch["layout_mode"] == "bingo"
+    assert exported_ch["grid_size"] == 3
+    assert exported_ch["free_center"] is True
+    assert exported_ch["bingo"]["total_bingos"] == 8
+    assert exported_ch["bingo"]["blackout"] is True
+    assert exported_ch["prompts"][4]["is_free_space"] is True
+    assert (exported_ch["prompts"][4]["row"], exported_ch["prompts"][4]["col"]) == (1, 1)
+
+
+def test_bingo_squares_preserve_shortlist_promotion_and_undo(client: TestClient) -> None:
+    headers = authenticated_headers()
+    cand_id = _insert_candidate("The Left Hand of Darkness", "Ursula K. Le Guin", status="saved")
+
+    created = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "3x3 Promotion Bingo",
+            "layout_mode": "bingo",
+            "grid_size": 3,
+            "free_center": True,
+        },
+    ).json()["challenge"]
+    cid = created["id"]
+    p0_id = created["prompts"][0]["id"]
+
+    # Plan candidate on square 0
+    plan_resp = client.patch(
+        f"/api/challenges/{cid}/prompts/{p0_id}",
+        headers=headers,
+        json={"candidate_id": cand_id},
+    )
+    assert plan_resp.status_code == 200, plan_resp.text
+
+    # Unshortlist and undo restores square 0
+    rem = client.post(
+        f"/api/recommendations/{cand_id}/feedback",
+        headers=headers,
+        json={"action": "restore"},
+    )
+    assert rem.status_code == 200, rem.text
+    decision_id = rem.json()["decision_id"]
+    ch_after_rem = client.get("/api/challenges", headers=headers).json()["challenges"][0]
+    assert ch_after_rem["prompts"][0]["candidate_id"] is None
+
+    undo = client.post(
+        f"/api/recommendations/{cand_id}/undo",
+        headers=headers,
+        json={"decision_id": decision_id},
+    )
+    assert undo.status_code == 200, undo.text
+    ch_after_undo = client.get("/api/challenges", headers=headers).json()["challenges"][0]
+    assert ch_after_undo["prompts"][0]["candidate_id"] == cand_id
+
+    # Mark read promotes square 0 to completed
+    read_id = _insert_read("The Left Hand of Darkness", "Ursula K. Le Guin")
+    with transaction() as con:
+        promoted = promote_shortlist_prompts_to_read(con, [cand_id], read_id)
+    assert promoted == 1
+    ch_after_promo = client.get("/api/challenges", headers=headers).json()["challenges"][0]
+    assert ch_after_promo["prompts"][0]["read_id"] == read_id
+    assert ch_after_promo["prompts"][0]["candidate_id"] is None
+    assert ch_after_promo["prompts"][0]["completed"] is True
+
 
 

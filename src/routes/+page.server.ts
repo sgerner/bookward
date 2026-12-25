@@ -32,6 +32,7 @@ import {
   normalizeChallengeShortlistOptions,
   normalizeReadingChallenges,
   validateChallengeInput,
+  validateChallengeLayoutInput,
   validatePromptTitleInput,
   type ChallengeShortlistOption,
   type ReadingChallenge,
@@ -5460,6 +5461,17 @@ export const actions: Actions = {
     if (!check.ok) {
       return fail(400, { message: check.error, challengeFormError: check.error });
     }
+    const layoutCheck = validateChallengeLayoutInput({
+      layoutMode: data.has("layout_mode") ? String(data.get("layout_mode") ?? "") : "list",
+      gridSize: data.has("grid_size") ? String(data.get("grid_size") ?? "") : undefined,
+      freeCenter: data.has("free_center") ? String(data.get("free_center") ?? "") : false,
+    });
+    if (!layoutCheck.ok) {
+      return fail(400, {
+        message: layoutCheck.error,
+        challengeFormError: layoutCheck.error,
+      });
+    }
     const rawInitialPrompts = String(data.get("prompts") ?? "");
     const initialPrompts = rawInitialPrompts
       .split(/\r?\n/)
@@ -5476,6 +5488,13 @@ export const actions: Actions = {
           title: check.title,
           year: check.year,
           description: check.description,
+          layout_mode: layoutCheck.layout_mode,
+          ...(layoutCheck.layout_mode === "bingo"
+            ? {
+                grid_size: layoutCheck.grid_size,
+                free_center: layoutCheck.free_center,
+              }
+            : {}),
           ...(initialPrompts.length > 0 ? { prompts: initialPrompts } : {}),
         }),
       });
@@ -5646,6 +5665,10 @@ export const actions: Actions = {
         }
         payload.read_id = parsed.data;
       }
+    }
+    if (data.has("is_free_space")) {
+      const rawFree = String(data.get("is_free_space") ?? "").trim().toLowerCase();
+      payload.is_free_space = rawFree === "1" || rawFree === "true" || rawFree === "on";
     }
     try {
       const saved = await engine<{
