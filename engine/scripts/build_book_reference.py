@@ -67,6 +67,38 @@ def fit_links(interactions: csr_matrix, limit: int = 24) -> tuple[np.ndarray, np
     return indices, strengths
 
 
+def fit_audience(
+    readers: np.ndarray, items: np.ndarray, errors: np.ndarray, choice: np.ndarray,
+) -> np.ndarray:
+    """Learn which readers rate each work above or below its public offset.
+
+    Represent the audience by the other works on each reader's shelves.
+    Center each regression on the book's own audience, so an ordinary
+    reader of the book gets no further adjustment to its offset.
+    """
+    size, width = choice.shape
+    shelves = csr_matrix(
+        (np.ones(len(items)), (readers, items)), shape=(int(readers.max()) + 1, size),
+    )
+    histories = shelves @ choice
+    order = np.argsort(items, kind="stable")
+    boundaries = np.r_[0, np.cumsum(np.bincount(items, minlength=size))]
+    penalty = 40 * np.eye(width)
+    out = np.zeros((size, width + 1))
+    for i in range(size):
+        rows = order[boundaries[i]:boundaries[i + 1]]
+        if not len(rows):
+            continue
+        # Remove the target before normalizing every reader vector.
+        x = normalize(histories[readers[rows]] - choice[i])
+        center = x.mean(axis=0)
+        x -= center
+        weights = np.linalg.solve(x.T @ x + penalty, x.T @ errors[rows])
+        out[i, :-1] = weights
+        out[i, -1] = -center @ weights
+    return out
+
+
 def fit_factors(votes: np.ndarray, size: int) -> dict[str, np.ndarray]:
     """Use observed votes for offsets and two distinct low-rank item representations."""
     _, readers, reader_counts = np.unique(votes[:, 0], return_inverse=True, return_counts=True)
@@ -99,13 +131,16 @@ def fit_factors(votes: np.ndarray, size: int) -> dict[str, np.ndarray]:
     links, strengths = fit_links(csr_matrix(
         (approval, (readers, items)), shape=(len(reader_counts), size), dtype=np.float32,
     ))
+    # Remove the leading co-reading dimension, which mostly encodes popularity.
+    choice = factors(np.ones_like(errors), 1, 64)
+    audience = fit_audience(readers, items, errors, choice.astype(np.float64) / 127)
     return {
         "counts": counts.astype("<i4"),
         "offsets": np.rint(offsets * 1000).astype("<i2"),
         "links": links,
         "strengths": strengths,
-        # Remove the leading co-reading dimension, which mostly encodes popularity.
-        "choice": factors(np.ones_like(errors), 1, 64),
+        "choice": choice,
+        "audience": np.rint(audience * 100).clip(-127, 127).astype(np.int8),
         "residual": factors(errors, 0, 32),
     }
 
@@ -135,7 +170,7 @@ def build(directory: Path, target: Path) -> None:
         "source": "Goodbooks-10k v1.0 by Zygmunt Zając",
         "url": "https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0",
         "license": "https://creativecommons.org/licenses/by-sa/4.0/",
-        "changes": "Selected readers, normalized titles and authors, selected topics, fitted offsets, factors and links.",
+        "changes": "Selected readers, normalized titles and authors, selected topics, fitted offsets, factors, audience weights and links.",
         "readers": len(np.unique(votes[:, 0])),
         "books": records,
     }

@@ -21,7 +21,7 @@ from .config import settings
 from .identity import book_identity
 
 LOGGER = logging.getLogger(__name__)
-REFERENCE_SHA256 = "d4619d3ea08b79e025274de2b7b84f76ab2f25aca0201597ba2a89d37b9adc5a"
+REFERENCE_SHA256 = "1e50540de8e3ada28bcbb9b6675af5edef581e335b573528396f6961c96b60ef"
 _REFERENCE_PATH = Path(__file__).with_name("reference") / "goodbooks-v1.npz"
 
 
@@ -54,6 +54,7 @@ class BookReference:
     offsets: np.ndarray
     choice: np.ndarray
     residual: np.ndarray
+    audience: np.ndarray
     links: np.ndarray
     strengths: np.ndarray
 
@@ -78,6 +79,7 @@ class BookReference:
             offsets = archive["offsets"].astype(np.float64) / 1000
             choice = archive["choice"].astype(np.float64) / 127
             residual = archive["residual"].astype(np.float64) / 127
+            audience = archive["audience"].astype(np.float64) / 100
             links = archive["links"]
             strengths = (archive["strengths"].astype(np.float64) / 255) ** 2
 
@@ -103,7 +105,7 @@ class BookReference:
         return cls(
             books, MappingProxyType(works), MappingProxyType(authors),
             _readonly(counts), with_authors(offsets), with_authors(choice), with_authors(residual),
-            _readonly(links), _readonly(strengths),
+            _readonly(audience), _readonly(links), _readonly(strengths),
         )
 
 
@@ -179,6 +181,7 @@ class ReaderProjection:
     affinity: ReadingAffinity | None
     history_size: int
     work_count: int
+    audience: np.ndarray | None
 
     @classmethod
     def from_history(
@@ -204,8 +207,22 @@ class ReaderProjection:
             choice = np.zeros(reference.choice.shape[1])
             residual = np.zeros(reference.residual.shape[1])
         affinity = ReadingAffinity.fit(reference, indices, ratings)
-        work_count = int(np.count_nonzero(indices < len(reference.books)))
-        return cls(reference, positions, indices, ratings, choice, residual, affinity, history_size, work_count)
+        exact = indices < len(reference.books)
+        work_count = int(np.count_nonzero(exact))
+        audience = None
+        if np.any(ratings[exact] >= 3.5):
+            # Mirror the leave-one-out training representation. A work's
+            # presence describes exposure. Its rating enters the separate
+            # affinity and residual estimates above.
+            books = reference.choice[indices[exact]].sum(axis=0)
+            length = np.linalg.norm(books)
+            if length > 0:
+                audience = np.append(books / length, 1.0)
+                audience *= 25 * math.sqrt(work_count / (work_count + 4))
+        return cls(
+            reference, positions, indices, ratings, choice, residual, affinity,
+            history_size, work_count, audience,
+        )
 
     def _without(self, excluded: Sequence[int]) -> ReaderProjection:
         if not excluded:
@@ -245,6 +262,9 @@ class ReaderProjection:
             # book by the same author. Do not use popularity in Discover.
             interest = float(reader.affinity.score(self.reference, index))
             points += max(-8, min(12, 12 * interest))
+            if reader.audience is not None:
+                adjustment = float(self.reference.audience[index] @ reader.audience)
+                points += max(-8, min(8, adjustment))
             points = max(-22, min(22, points))
         # A reader whose library scarcely overlaps the reference should
         # still see their own favorites ahead of widely liked backlist books.

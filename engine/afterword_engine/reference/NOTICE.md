@@ -9,7 +9,7 @@ and this adaptation are licensed under
 Bookward selected a training subset of readers, normalized title and primary
 author identities, selected topic tags for discovery, estimated regularized
 rating offsets, and compressed co-reading and rating patterns into quantized
-factors and a short list of links per book. No individual
+factors, audience weights and a short list of links per book. No individual
 reader IDs or rating histories are included. The original authors do not
 endorse Bookward. The reference is supplied without warranties.
 
