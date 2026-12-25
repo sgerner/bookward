@@ -897,18 +897,32 @@ def test_atom_saved_view_feed_supports_multi_tag_intersections_and_exclusions():
                 "title": "France Cozy Match",
                 "author": "A. One",
                 "dedupe_key": "france-cozy-match::a-one",
+                "score": 82.0,
+                "page_count": 200,
                 "tags": ["France", "cozy"],
+            },
+            {
+                "title": "France Cozy Longer",
+                "author": "D. Four",
+                "dedupe_key": "france-cozy-longer::d-four",
+                "score": 90.0,
+                "page_count": 440,
+                "tags": ["france", "cozy"],
             },
             {
                 "title": "France Cozy Excluded",
                 "author": "B. Two",
                 "dedupe_key": "france-cozy-excluded::b-two",
+                "score": 99.0,
+                "page_count": 110,
                 "tags": ["france", "COZY", "DNF"],
             },
             {
                 "title": "France Only",
                 "author": "C. Three",
                 "dedupe_key": "france-only::c-three",
+                "score": 95.0,
+                "page_count": 140,
                 "tags": ["france"],
             },
         ],
@@ -923,6 +937,16 @@ def test_atom_saved_view_feed_supports_multi_tag_intersections_and_exclusions():
                     "filters": {
                         "tags": ["france", "cozy"],
                         "exclude_tags": ["dnf"],
+                    },
+                },
+                {
+                    "id": "multi-tag-intersect-exclude-shortest",
+                    "name": "France Cozy Not DNF Shortest",
+                    "view": "saved",
+                    "filters": {
+                        "tags": ["france", "cozy"],
+                        "exclude_tags": ["dnf"],
+                        "sort": "shortest",
                     },
                 },
                 {
@@ -952,7 +976,18 @@ def test_atom_saved_view_feed_supports_multi_tag_intersections_and_exclusions():
         entry.findtext("atom:title", namespaces=ATOM_NS)
         for entry in intersect_root.findall("atom:entry", ATOM_NS)
     ]
-    assert intersect_titles == ["France Cozy Match"]
+    assert intersect_titles == ["France Cozy Longer", "France Cozy Match"]
+
+    shortest_limit_resp = client.get(
+        f"/feeds/{token}/views/multi-tag-intersect-exclude-shortest.atom?limit=1"
+    )
+    assert shortest_limit_resp.status_code == 200
+    shortest_limit_root = ET.fromstring(shortest_limit_resp.content)
+    shortest_limit_titles = [
+        entry.findtext("atom:title", namespaces=ATOM_NS)
+        for entry in shortest_limit_root.findall("atom:entry", ATOM_NS)
+    ]
+    assert shortest_limit_titles == ["France Cozy Match"]
 
     exclude_resp = client.get(f"/feeds/{token}/views/exclude-only-dnf.atom")
     assert exclude_resp.status_code == 200
@@ -961,4 +996,19 @@ def test_atom_saved_view_feed_supports_multi_tag_intersections_and_exclusions():
         entry.findtext("atom:title", namespaces=ATOM_NS)
         for entry in exclude_root.findall("atom:entry", ATOM_NS)
     }
-    assert exclude_titles == {"France Cozy Match", "France Only"}
+    assert exclude_titles == {
+        "France Cozy Match",
+        "France Cozy Longer",
+        "France Only",
+    }
+
+    exclude_limit_resp = client.get(
+        f"/feeds/{token}/views/exclude-only-dnf.atom?limit=1"
+    )
+    assert exclude_limit_resp.status_code == 200
+    exclude_limit_root = ET.fromstring(exclude_limit_resp.content)
+    exclude_limit_titles = [
+        entry.findtext("atom:title", namespaces=ATOM_NS)
+        for entry in exclude_limit_root.findall("atom:entry", ATOM_NS)
+    ]
+    assert exclude_limit_titles == ["France Only"]
