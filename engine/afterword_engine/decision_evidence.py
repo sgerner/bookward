@@ -379,6 +379,7 @@ def _runtime_source_lineage() -> dict[str, Any]:
         "ranking.py",
         "read_profile.py",
         "rating_preferences.py",
+        "book_reference.py",
         "read_dates.py",
         "publication_era_signal.py",
         "publication_year_metadata.py",

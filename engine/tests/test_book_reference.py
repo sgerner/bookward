@@ -1,0 +1,178 @@
+"""The public reference must stay disjoint, optional, local and replayable."""
+
+import asyncio
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+
+from afterword_engine import book_reference
+from afterword_engine.book_reference import (
+    REFERENCE_SHA256, ReaderProjection, configured_book_reference, load_book_reference,
+)
+from afterword_engine.config import settings
+from afterword_engine.database import connect, initialize, transaction
+from afterword_engine.embeddings import LocalHashingEmbedder
+from afterword_engine.identity import book_identity
+from afterword_engine.ranking import rank_candidates
+from afterword_engine.scoring import score_all, score_single_book
+from afterword_engine.scoring_evidence import load_scoring_batch, verify_scoring_batch_replay
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from goodbooks_data import partition
+
+
+def _book(i, title, author, **extra):
+    return {"id": i, "title": title, "author": author, **extra}
+
+
+_HISTORY = [
+    _book(1, "The Hobbit", "J. R. R. Tolkien", rating=5),
+    _book(2, "Dune", "Frank Herbert", rating=4.5),
+    _book(3, "Emma", "Jane Austen", rating=1),
+    _book(4, "Persuasion", "Jane Austen", rating=0.5),
+]
+_TARGET = _book(10, "The Fellowship of the Ring", "J.R.R. Tolkien")
+
+
+def _rank(history, candidate, reference, **kwargs):
+    return rank_candidates(
+        history, [[0, 1]] * len(history), [candidate], [[1, 0]],
+        book_reference=reference, **kwargs,
+    )[0]
+
+
+def test_pinned_book_artifact_has_only_aggregate_evidence_and_unique_work_keys():
+    ref = load_book_reference()
+    assert len(ref.books) == len(ref.works) == 9981
+    assert ref.counts.min() >= 25
+    assert ref.counts.sum() == 4_009_930
+    assert len(ref.books) + len(ref.authors) == len(ref.offsets)
+    assert all(b.identity == book_identity(b.title, b.author) for b in ref.books)
+    for array in [ref.offsets, ref.counts, ref.choice, ref.residual]:
+        assert not array.flags.writeable
+        assert np.isfinite(array).all()
+    with np.load(book_reference._REFERENCE_PATH, allow_pickle=False) as archive:
+        assert set(archive) == {"metadata", "choice", "residual", "offsets", "counts"}
+        metadata = json.loads(archive["metadata"].tobytes())
+    assert set(metadata) == {"books", "source", "url", "license", "readers", "changes"}
+    assert metadata["license"].endswith("/by-sa/4.0/")
+    assert metadata["readers"] == sum(partition(str(i)) == "train" for i in range(1, 53425))
+
+
+def test_missing_or_changed_reference_falls_back_without_loading_pickle(tmp_path, monkeypatch):
+    path = tmp_path / "alternative.npz"
+    monkeypatch.setattr(book_reference, "_REFERENCE_PATH", path)
+    load_book_reference.cache_clear()
+    try:
+        assert configured_book_reference() is None
+        path.write_bytes(b"corrupt")
+        load_book_reference.cache_clear()
+        monkeypatch.setattr(np, "load", lambda *args, **kwargs: pytest.fail("unverified archive opened"))
+        assert configured_book_reference() is None
+        monkeypatch.setattr(settings, "community_ratings_enabled", False)
+        monkeypatch.setattr(book_reference, "load_book_reference", lambda: pytest.fail("disabled"))
+        assert configured_book_reference() is None
+    finally:
+        load_book_reference.cache_clear()
+
+
+def test_matched_work_changes_with_reader_and_never_changes_an_unmatched_book():
+    ref = load_book_reference()
+    ratings = np.array([r["rating"] for r in _HISTORY])
+    identities = [book_identity(r["title"], r["author"]) for r in _HISTORY]
+    idx = ref.match(book_identity(_TARGET["title"], _TARGET["author"]))
+    first = ReaderProjection.from_history(ref, identities, ratings)
+    other = ReaderProjection.from_history(ref, identities, 5.5 - ratings)
+    assert first.estimate(idx) > other.estimate(idx)
+    assert first.estimate(idx) > ref.offsets[idx]
+    assert _rank([], _TARGET, ref) == _rank([], _TARGET, None)
+    for unknown in (
+        _book(11, "The Fellowship of the Ring", "Miriam Unknownperson"),
+        _book(12, "A Work", "Unknown author"), _book(13, "A Work", "Tolkien"),
+    ):
+        assert _rank(_HISTORY, unknown, ref) == _rank(_HISTORY, unknown, None)
+    assert _rank(_HISTORY, _TARGET, ref, rating_preferences=False) == _rank(
+        _HISTORY, _TARGET, None, rating_preferences=False
+    )
+    assert "book_reference" not in _TARGET
+
+
+def test_title_and_author_match_is_stronger_than_author_proxy_and_respects_confidence():
+    ref = load_book_reference()
+    direct = _rank(_HISTORY, _TARGET, ref)
+    proxy = _rank(_HISTORY, {**_TARGET, "title": "An Unlisted Story"}, ref)
+    assert direct["book_reference"]["match"] == "work"
+    assert proxy["book_reference"]["match"] == "author"
+    assert 6 < direct["book_reference"]["points"] <= 18
+    assert 0 < proxy["book_reference"]["points"] <= 6
+    assert any("Community ratings for this book" in r for r in direct["explanation"])
+    assert any("other books by this author" in r for r in proxy["explanation"])
+    for conf in (0, 0.4, 1):
+        item = dict(_TARGET, catalog_confidence=conf)
+        baseline = _rank(_HISTORY, item, None)
+        hit = _rank(_HISTORY, item, ref)
+        assert hit["score"] - baseline["score"] == pytest.approx(
+            conf * hit["book_reference"]["points"], abs=0.101
+        )
+        if not conf:
+            assert not any("Community" in r for r in hit["explanation"])
+
+
+@pytest.mark.parametrize("target", [_TARGET, {**_TARGET, "title": "Another Unlisted Story"}])
+def test_community_fit_excludes_the_targets_rating_even_for_author_proxies(target):
+    ref = load_book_reference()
+    expected = _rank(_HISTORY, target, ref)
+    for rating in (0.5, 3, 5):
+        with_target = [*_HISTORY, dict(target, rating=rating)]
+        actual = _rank(with_target, target, ref, exclude_candidate_identity=True)
+        assert actual == expected
+        held_out = _rank([dict(target, rating=rating)], target, ref, exclude_candidate_identity=True)
+        assert held_out == _rank([], target, ref)
+
+
+def test_live_reference_and_exact_points_survive_archive_replay_with_model_disabled(monkeypatch):
+    initialize()
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.executemany(
+            "INSERT INTO reads(title,author,rating,source) VALUES(:title,:author,:rating,'test')",
+            _HISTORY,
+        )
+        source_id = con.execute("SELECT id FROM sources WHERE url='builtin://upcoming'").fetchone()[0]
+        con.execute(
+            "INSERT INTO candidates(title,author,status,normalized_key,source_id) "
+            "VALUES(?,?,'new','fellowship',?)",
+            (_TARGET["title"], _TARGET["author"], source_id),
+        )
+        con.execute("UPDATE candidate_quality SET quality_status='accepted',quality_score=1")
+
+    embedder = LocalHashingEmbedder()
+    assert asyncio.run(score_all(embedder=embedder)) == 1
+    with connect() as con:
+        item = con.execute("SELECT score,score_batch_id FROM candidates").fetchone()
+        evidence = load_scoring_batch(con, item["score_batch_id"])
+    assert evidence["capture_status"] == "complete"
+    decision = evidence["decision"]
+    assert decision["policy"]["book_reference_sha256"] == REFERENCE_SHA256
+    signal = decision["candidate_inputs"][0]["book_reference"]
+    assert signal["match"] == "work"
+    assert signal["points"] > 0
+    check = asyncio.run(score_single_book(
+        title=_TARGET["title"], author=_TARGET["author"], enrich=False, embedder=embedder,
+    ))
+    assert any("Community ratings" in r for r in check["explanation"])
+
+    monkeypatch.setattr(settings, "community_ratings_enabled", False)
+    monkeypatch.setattr(book_reference, "load_book_reference", lambda: pytest.fail("replay loaded model"))
+    assert verify_scoring_batch_replay(evidence)["matches_archived"] is True
+    assert asyncio.run(score_all(embedder=embedder)) == 1
+    with connect() as con:
+        updated = con.execute("SELECT score,score_batch_id FROM candidates").fetchone()
+        new_decision = load_scoring_batch(con, updated["score_batch_id"])["decision"]
+    assert updated["score"] < item["score"]
+    assert "book_reference" not in new_decision["candidate_inputs"][0]
+    assert new_decision["policy"]["book_reference_sha256"] is None

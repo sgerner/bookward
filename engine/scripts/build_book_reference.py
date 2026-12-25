@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Build the offline book factors from Goodbooks-10k v1.0. Never reads a Bookward database."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+from scipy.sparse import csr_matrix
+from sklearn.decomposition import TruncatedSVD
+from sklearn.preprocessing import normalize
+from threadpoolctl import threadpool_limits
+
+ENGINE = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ENGINE), str(ENGINE / "scripts")]
+
+from afterword_engine.identity import book_identity, derive_series_metadata
+from goodbooks_data import books, edition_topics, partition, verify_file
+
+
+def training_data(directory: Path) -> np.ndarray:
+    votes = np.loadtxt(
+        verify_file(directory, "ratings.csv"), dtype=np.int32, delimiter=",", skiprows=1
+    )
+    allowed = np.array([partition(str(i)) == "train" for i in range(votes[:, 0].max() + 1)])
+    return votes[allowed[votes[:, 0]]]
+
+
+def fit_factors(votes: np.ndarray, size: int) -> dict[str, np.ndarray]:
+    """Use observed votes for offsets and two distinct low-rank item representations."""
+    _, readers, reader_counts = np.unique(votes[:, 0], return_inverse=True, return_counts=True)
+    items = votes[:, 1] - 1
+    ratings = votes[:, 2].astype(np.float64)
+    counts = np.bincount(items, minlength=size)
+    mean = ratings.mean()
+    # Alternating ridge fits avoid treating an enthusiastic audience as an
+    # unusually good work. Shrink items supported by fewer ratings more.
+    offsets = np.zeros(size)
+    for _ in range(8):
+        reader_offsets = np.bincount(readers, ratings - mean - offsets[items]) / (reader_counts + 4)
+        offsets = np.bincount(
+            items, ratings - mean - reader_offsets[readers], minlength=size
+        ) / (counts + 15)
+    errors = ratings - mean - reader_offsets[readers] - offsets[items]
+
+    def factors(values, start, width):
+        interactions = csr_matrix(
+            (values / np.sqrt(counts[items] + 10), (readers, items)),
+            shape=(len(reader_counts), size), dtype=np.float32,
+        )
+        svd = TruncatedSVD(n_components=96, n_iter=8, random_state=2612).fit(interactions)
+        selected = slice(start, start + width)
+        vectors = normalize(svd.components_[selected].T * svd.singular_values_[selected])
+        return np.rint(vectors * 127).astype(np.int8)
+
+    return {
+        "counts": counts.astype("<i4"),
+        "offsets": np.rint(offsets * 1000).astype("<i2"),
+        # Remove the leading co-reading dimension, which mostly encodes popularity.
+        "choice": factors(np.ones_like(errors), 1, 64),
+        "residual": factors(errors, 0, 32),
+    }
+
+
+def build(directory: Path, target: Path) -> None:
+    records = []
+    topics = edition_topics(directory)
+    for book_id, edition, title, author in books(directory):
+        if book_id != len(records) + 1:
+            raise ValueError("Book IDs must be contiguous and start at one")
+        volume = derive_series_metadata(title).series_volume
+        records.append([title, author, book_identity(title, author), volume, topics.get(edition, [])])
+    votes = training_data(directory)
+    # Discard ambiguous identities and very thin items before fitting either matrix.
+    frequencies = Counter(record[2] for record in records)
+    support = np.bincount(votes[:, 1], minlength=len(records) + 1)
+    keep = np.array([False] + [
+        frequencies[key] == 1 and support[i] >= 25
+        for i, (_, _, key, _, _) in enumerate(records, start=1)
+    ])
+    records = [record for i, record in enumerate(records, start=1) if keep[i]]
+    votes = votes[keep[votes[:, 1]]]
+    votes[:, 1] = np.cumsum(keep)[votes[:, 1]]
+    with threadpool_limits(limits=1):
+        arrays = fit_factors(votes, len(records))
+    metadata = {
+        "source": "Goodbooks-10k v1.0 by Zygmunt Zając",
+        "url": "https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0",
+        "license": "https://creativecommons.org/licenses/by-sa/4.0/",
+        "changes": "Selected readers, normalized titles and authors, selected topics, fitted offsets and factors.",
+        "readers": len(np.unique(votes[:, 0])),
+        "books": records,
+    }
+    wire = json.dumps(metadata, ensure_ascii=False, separators=(",", ":")).encode()
+    with target.open("xb") as handle:
+        np.savez_compressed(handle, metadata=np.frombuffer(wire, dtype=np.uint8), **arrays)
+    print(f"{len(records)} books from {metadata['readers']} readers and {len(votes)} votes")
+    print(f"SHA-256 {hashlib.sha256(target.read_bytes()).hexdigest()}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path, help="Directory with the extracted Goodbooks CSV files")
+    parser.add_argument("output", type=Path, help="New .npz file, alongside a copy of reference/NOTICE.md")
+    args = parser.parse_args()
+    build(args.directory, args.output)

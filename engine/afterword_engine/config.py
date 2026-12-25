@@ -121,6 +121,7 @@ class Settings(BaseSettings):
     # Exploration is deliberately opt-in.  The ranking path and response
     # order remain deterministic until an operator enables this flag.
     exploration_enabled: bool = False
+    community_ratings_enabled: bool = True
     exploration_epsilon: float = 0.0
     exploration_stable_top_k: int = 4
     impression_fatigue_enabled: bool = True

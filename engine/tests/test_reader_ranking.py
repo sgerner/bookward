@@ -1,0 +1,87 @@
+"""Guard the public benchmark against target leakage and pooled-reader metrics."""
+
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import evaluate_reader_ranking as study
+import goodbooks_data
+
+
+def _fixture():
+    catalog = {
+        str(i): {
+            "title": f"Original Work {i}", "author": f"Writer {i}",
+            "description": "A public synopsis", "genres": ["Mystery"],
+        } for i in range(33)
+    }
+    history = [((100 + i) * study.DAY_MS, str(i), i % 5 + 1) for i in range(33)]
+    return catalog, history
+
+
+def test_reader_splits_are_disjoint_and_reproducible(monkeypatch):
+    for bucket, name in (
+        (0, "development"), (15, "development"), (16, "train"), (50, "train"),
+        (51, "validation"), (66, "validation"), (67, "train"), (101, "train"),
+        (102, "test"), (152, "test"), (153, "train"), (255, "train"),
+    ):
+        monkeypatch.setattr(goodbooks_data, "reader_key", lambda _, i=bucket: bytes([i]))
+        assert goodbooks_data.partition("reader") == name
+
+
+def test_distinct_works_randomized_ties_and_hidden_outcomes():
+    catalog, history = _fixture()
+    catalog["5"] = {**catalog["0"], "title": "Original Work 0 (Unabridged)"}
+    rated, hidden = next(study.cases([history], catalog, 5, 1))
+    assert [r[1] for r in rated] == [str(i) for i in range(5)]
+    assert {r[1] for r in hidden} == {str(i) for i in range(6, 30)}
+    assert hidden != sorted(hidden)
+    expected = study._rows(rated, hidden, catalog, True)
+    changed = [(t, k, 6 - r) for t, k, r in hidden]
+    assert study._rows(rated, changed, catalog, True) == expected
+    assert all("rating" not in c and "read_at" not in c for c in expected[1])
+    assert all("description" not in r and "genres" not in r for r in expected[0])
+    assert all(not r["catalog_subjects"] for r in study._rows(rated, hidden, catalog, False)[0])
+
+
+def test_temporal_cutoff_uses_latest_window_and_never_splits_a_day():
+    catalog, history = _fixture()
+    since = 109 * study.DAY_MS
+    rated, hidden = next(study.cases([history], catalog, 5, 1, since))
+    assert max(t for t, _, _ in rated) < since == min(t for t, _, _ in hidden)
+    assert not list(study.cases([history], catalog, 5, 1, since + 1))
+    history[8] = (since, "8", 2)
+    assert not list(study.cases([history], catalog, 5, 1, since))
+
+
+def test_reader_bootstrap_is_paired_and_skips_uninformative_auc_only():
+    observations = [
+        {
+            k: {"auc": None if i == 2 else i * 0.2 + delta, "top": i / 5 + delta}
+            for k, delta in (("v4", 0), ("local", 0.1), ("combined", 0.3))
+        } for i in range(3)
+    ]
+    report = study.summarize(observations, 256)
+    assert report == study.summarize(observations, 256)
+    assert report["auc"]["readers"] == 2
+    assert report["top"]["readers"] == 3
+    assert report["auc"]["vs_v4"]["ci95"] == pytest.approx([0.3, 0.3])
+    assert report["top"]["vs_local"]["ci95"] == pytest.approx([0.2, 0.2])
+
+
+def test_end_to_end_replay_uses_equal_eligibility_and_a_balanced_target_pool():
+    catalog, history = _fixture()
+    samples = list(study.cases([history], catalog, 5, 1))
+    report = study.evaluate(samples, catalog, study.LocalHashingEmbedder(), True, 0)
+    assert report["readers"] == 1
+    assert report["matches"] == {"none": 24}
+    assert report["metrics"]["auc_4plus"]["readers"] == 1
+    assert report["metrics"]["auc_4plus_no_reference"] == report["metrics"]["auc_4plus"]
+    for data in report["metrics"].values():
+        assert 0 <= data["combined"] <= 1
+        assert data["combined"] == data["local"]
+        assert np.isfinite(data["v4"])

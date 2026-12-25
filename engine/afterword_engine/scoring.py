@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 import numpy as np
 
+from .book_reference import configured_book_reference
 from .database import (
     JobClaimError,
     RestoreEpochError,
@@ -938,6 +939,7 @@ def _rank_scoring_candidates_stage(
         candidates,
         candidate_vectors,
         era_fit=resolved_era_fit,
+        book_reference=configured_book_reference(),
     )
     time.sleep(_WORKER_YIELD_SECONDS)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
@@ -2221,6 +2223,7 @@ async def score_single_book(
                 [candidate_vector],
                 exclude_candidate_identity=True,
                 era_fit=era_fit,
+                book_reference=await asyncio.to_thread(configured_book_reference),
             )
             scored = ranked[0] if ranked else scoring_item
             to_read_rows = library_ctx.get("to_read_rows")

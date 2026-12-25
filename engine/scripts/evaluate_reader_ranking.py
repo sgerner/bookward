@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Compare the local rankers on reader-disjoint, offline public rating histories.
+
+Only aggregate measurements leave the process. An unobserved book is never
+treated as a bad rating. See docs/reader-ranking.md for the study limitations.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+import csv
+from datetime import UTC, datetime
+import gzip
+from hashlib import sha256
+from itertools import groupby
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+from threadpoolctl import threadpool_limits
+
+ENGINE = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ENGINE), str(ENGINE / "scripts")]
+
+from afterword_engine.book_reference import REFERENCE_SHA256, load_book_reference
+from afterword_engine.discovery_slate import diversify_discovery_slate
+from afterword_engine.embeddings import LocalHashingEmbedder
+from afterword_engine.identity import (
+    BookRowIdentityMatcher, book_row_author_identity_keys_readonly, derive_series_metadata,
+)
+from afterword_engine.ranking import rank_candidates_with_profile
+from afterword_engine.read_profile import prepare_read_profile
+from afterword_engine.scoring import document
+from afterword_engine.subjects import normalize_subjects
+from evaluate_historical_ratings import _auc
+from goodbooks_data import books as reference_books, edition_topics, partition, reader_key, verify_file
+
+TARGETS = 24
+TOP = 8
+DAY_MS = 86_400_000
+AMAZON_DIGESTS = {
+    "Books.csv.gz": "28c5104d0c2f7a7e842da3431606e21a245d8fb317e3434cd20b5c5a7b521615",
+    "meta_Books.jsonl.gz": "d41f2348d3e0f3099d2a7ee45b304970282199f92a7ccdfe8ba4b1f753009a10",
+}
+
+def goodbooks(directory, phase):
+    topics = edition_topics(directory)
+    catalog = {
+        str(key): {"title": title, "author": author, "genres": topics.get(edition, []), "description": ""}
+        for key, edition, title, author in reference_books(directory)
+    }
+    histories = defaultdict(list)
+    included = {str(i) for i in range(1, 53425) if partition(str(i)) == phase}
+    with verify_file(directory, "ratings.csv").open(encoding="utf-8", newline="") as handle:
+        rows = csv.reader(handle)
+        next(rows)
+        for reader, key, rating in rows:
+            if reader in included and len(histories[reader]) < 160:
+                histories[reader].append((None, key, int(rating)))
+    return [histories[i] for i in sorted(histories, key=reader_key) if len(histories[i]) >= 49], catalog
+
+
+def amazon_phase(identifier: str) -> str:
+    bucket = reader_key(identifier)[0]
+    return "development" if bucket < 51 else "validation" if bucket < 102 else "test"
+
+
+def amazon(directory, phase):
+    for name, digest in AMAZON_DIGESTS.items():
+        with (directory / name).open("rb") as handle:
+            value = sha256()
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                value.update(block)
+        if value.hexdigest() != digest:
+            raise ValueError(f"Unexpected Amazon Reviews 2023 release for {name}")
+    histories = {}
+    with gzip.open(directory / "Books.csv.gz", "rt", encoding="utf-8", newline="") as handle:
+        rows = csv.reader(handle)
+        next(rows)
+        for identifier, group in groupby(rows, key=lambda r: r[0]):
+            if amazon_phase(identifier) != phase:
+                continue
+            records = sorted((int(t), key, int(float(rating))) for _, key, rating, t in group)
+            if len(records) >= 49:
+                histories[identifier] = records[:240]
+    selected = [histories[i] for i in sorted(histories, key=reader_key)]
+    wanted = {key for history in selected for _, key, _ in history}
+    catalog = {}
+    with gzip.open(directory / "meta_Books.jsonl.gz", "rt", encoding="utf-8") as handle:
+        for line in handle:
+            item = json.loads(line)
+            key = item.get("parent_asin")
+            if key not in wanted:
+                continue
+            author = item.get("author") or {}
+            name = author.get("name") if isinstance(author, dict) else None
+            title = (item.get("title") or "").strip()
+            if name and title:
+                catalog[key] = {
+                    "title": title[:512], "author": str(name)[:160],
+                    "genres": normalize_subjects([x for x in item.get("categories") or [] if x != "Books"]),
+                    "description": " ".join(str(s) for s in item.get("description") or [])[:600],
+                }
+    return selected, catalog
+
+
+def cases(histories, catalog, size, limit, since=None):
+    """Resolve editions before splitting. Never split a UTC day across history and targets."""
+    count = 0
+    for history in histories:
+        if len(history) < size + TARGETS:
+            continue
+        matcher = BookRowIdentityMatcher()
+        distinct = []
+        for event in history:
+            item = catalog.get(event[1])
+            if not item or matcher.matches(item):
+                continue
+            matcher.add(item)
+            distinct.append(event)
+            if since is None and len(distinct) == size + TARGETS:
+                break
+        if len(distinct) < size + TARGETS:
+            continue
+        window = distinct[-(size + TARGETS):]
+        start = window[size][0]
+        if since is not None and (start is None or start < since):
+            continue
+        if start is not None and window[size - 1][0] // DAY_MS == start // DAY_MS:
+            continue
+        # Tie order must reveal neither the held-out sequence nor popularity.
+        yield window[:size], sorted(window[size:], key=lambda event: reader_key(event[1]))
+        count += 1
+        if count == limit:
+            break
+
+
+def _vectors(catalog, keys, *, query, model):
+    """Embed only the text a serving call would receive. History subjects stay separate."""
+    unique = sorted(keys)
+    output = {}
+    for start in range(0, len(unique), 512):
+        batch = unique[start:start + 512]
+        texts = [
+            document(catalog[key] if query else {
+                "title": catalog[key]["title"], "author": catalog[key]["author"], "rating": None,
+            }) for key in batch
+        ]
+        if isinstance(model, LocalHashingEmbedder):
+            vectors = model._embed_numpy_sync(texts)
+        else:
+            vectors = model.embed(texts, batch_size=64)
+        output.update(zip(batch, vectors, strict=True))
+    return output
+
+
+def _rows(history, target, catalog, use_subjects):
+    rated = []
+    for i, (stamp, key, rating) in enumerate(history, 1):
+        item = catalog[key]
+        rated.append({
+            "id": i, "title": item["title"], "author": item["author"],
+            "rating": rating, "catalog_subjects": item["genres"] if use_subjects else [],
+            "read_at": datetime.fromtimestamp(stamp / 1000, UTC).date().isoformat() if stamp else None,
+        })
+    candidates = []
+    for i, (_, key, _) in enumerate(target, 1):
+        item = catalog[key]
+        candidates.append({
+            "id": i, "title": item["title"], "author": item["author"],
+            "genres": item["genres"], "description": item["description"],
+            "series_name": derive_series_metadata(item["title"]).series_name,
+            "catalog_confidence": 1.0, "status": "recommended",
+        })
+    return rated, candidates
+
+
+def ordering_metrics(labels, ranked, vectors, unfamiliar, unsupported):
+    scores = np.array([row["score"] for row in ranked])
+    ordered = sorted(ranked, key=lambda r: -r["score"])
+    slate, _ = diversify_discovery_slate(ordered, vectors)
+    weights = 1 / np.log2(np.arange(2, TOP + 2))
+    gain = 2.0 ** labels - 1
+    ideal = np.sort(gain)[::-1][:TOP] @ weights
+    metrics = {
+        "auc_4plus": _auc(labels >= 4, scores),
+        "auc_avoid_1_2": _auc(labels >= 3, scores),
+        "auc_5": _auc(labels == 5, scores),
+        "auc_4plus_new_author": _auc(labels[unfamiliar] >= 4, scores[unfamiliar]),
+        "auc_4plus_no_reference": _auc(labels[unsupported] >= 4, scores[unsupported]),
+    }
+    for prefix, result in (("raw", ordered), ("slate", slate)):
+        first = [r["id"] - 1 for r in result[:TOP]]
+        metrics.update({
+            f"{prefix}_ndcg8": (gain[first] @ weights) / ideal,
+            f"{prefix}_4plus_at8": np.mean(labels[first] >= 4),
+            f"{prefix}_5_at8": np.mean(labels[first] == 5),
+            f"{prefix}_1_2_at8": np.mean(labels[first] <= 2),
+        })
+    return metrics
+
+
+def summarize(rows, bootstrap):
+    """Macro-average per reader, pairing arms before sampling whole readers."""
+    rng = np.random.default_rng(2612)
+    result = {}
+    for metric in rows[0]["v4"]:
+        values = np.array([
+            [row[name][metric] for name in ("v4", "local", "combined")] for row in rows
+        ], dtype=np.float64)
+        values = values[np.isfinite(values).all(axis=1)]
+        if not len(values):
+            result[metric] = {"readers": 0}
+            continue
+        data = dict(zip(("v4", "local", "combined"), values.mean(axis=0)))
+        data["readers"] = len(values)
+        for name, compare in (("vs_v4", 0), ("vs_local", 1)):
+            delta = values[:, 2] - values[:, compare]
+            stats = {
+                "delta": delta.mean(), "increased": int((delta > 0).sum()),
+                "decreased": int((delta < 0).sum()),
+            }
+            if bootstrap:
+                draws = np.concatenate([
+                    rng.choice(delta, size=(min(128, bootstrap - i), len(delta))).mean(axis=1)
+                    for i in range(0, bootstrap, 128)
+                ])
+                stats["ci95"] = np.quantile(draws, [0.025, 0.975]).tolist()
+            data[name] = stats
+        result[metric] = data
+    return result
+
+
+def evaluate(samples, catalog, model, use_subjects, bootstrap):
+    if not samples:
+        raise ValueError("No eligible readers at this cutoff")
+    reference = load_book_reference()
+    if reference is None:
+        raise ValueError("Evaluation requires the pinned public reference")
+    history_vectors = _vectors(
+        catalog, {k for history, _ in samples for _, k, _ in history}, query=False, model=model
+    )
+    target_vectors = _vectors(
+        catalog, {k for _, target in samples for _, k, _ in target}, query=True, model=model
+    )
+    observations = []
+    coverage = Counter()
+    for history, target in samples:
+        rated, candidates = _rows(history, target, catalog, use_subjects)
+        profile = prepare_read_profile(rated, [history_vectors[key] for _, key, _ in history])
+        if profile.size != len(rated):
+            raise ValueError("Unexpected duplicate history work")
+        vectors = {i: target_vectors[k] for i, (_, k, _) in enumerate(target, 1)}
+        unfamiliar = np.array([
+            not (book_row_author_identity_keys_readonly(c) & profile.author_history_indices.keys())
+            for c in candidates
+        ])
+        results = {
+            name: rank_candidates_with_profile(
+                profile, candidates, vectors, publication_era=False, rating_preferences=name != "v4",
+                book_reference=reference if name == "combined" else None,
+            )
+            for name in ("v4", "local", "combined")
+        }
+        matches = [(c.get("book_reference") or {}).get("match", "none") for c in results["combined"]]
+        coverage.update(matches)
+        labels = np.array([rating for _, _, rating in target])
+        observations.append({
+            name: ordering_metrics(labels, ranked, vectors, unfamiliar, np.array(matches) == "none")
+            for name, ranked in results.items()
+        })
+    return {"readers": len(samples), "matches": dict(coverage), "metrics": summarize(observations, bootstrap)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dataset", choices=["goodbooks", "amazon"])
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--phase", choices=["development", "validation", "test"], default="development")
+    parser.add_argument("--history", type=int, nargs="+", default=[5, 25, 100])
+    parser.add_argument("--readers", type=int, default=1000)
+    parser.add_argument("--bootstrap", type=int, default=2000)
+    parser.add_argument("--no-read-subjects", action="store_true")
+    parser.add_argument("--bge-cache", type=Path, help="Use a local FastEmbed BGE-small cache, offline")
+    parser.add_argument("--since-year", type=int, help="Amazon only, use the last 24 eligible reviews from this year onward")
+    args = parser.parse_args()
+    if args.readers < 1 or args.bootstrap < 0 or min(args.history) < 1:
+        parser.error("Invalid reader, history or bootstrap count")
+    since = None
+    if args.since_year is not None:
+        if args.dataset != "amazon" or not 1970 <= args.since_year <= 2023:
+            parser.error("--since-year requires Amazon and a year in 1970 through 2023")
+        since = int(datetime(args.since_year, 1, 1, tzinfo=UTC).timestamp() * 1000)
+    if args.bge_cache is None:
+        model = LocalHashingEmbedder()
+    else:
+        from fastembed import TextEmbedding
+        model = TextEmbedding(
+            model_name="BAAI/bge-small-en-v1.5", cache_dir=str(args.bge_cache),
+            local_files_only=True, threads=2,
+        )
+    histories, catalog = (goodbooks if args.dataset == "goodbooks" else amazon)(args.directory, args.phase)
+    result = {
+        "dataset": args.dataset, "phase": args.phase, "since_year": args.since_year,
+        "embedding": "bge-small-en-v1.5" if args.bge_cache else "hashing-768",
+        "history_subjects": not args.no_read_subjects, "bootstrap": args.bootstrap,
+        "book_reference_sha256": REFERENCE_SHA256, "targets_per_reader": TARGETS, "groups": {},
+    }
+    with threadpool_limits(limits=1):
+        for size in args.history:
+            samples = list(cases(histories, catalog, size, args.readers, since))
+            result["groups"][size] = evaluate(
+                samples, catalog, model, not args.no_read_subjects, args.bootstrap
+            )
+            print(f"Scored {len(samples)} readers at history {size}", file=sys.stderr)
+    print(json.dumps(result, allow_nan=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

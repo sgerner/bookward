@@ -35,6 +35,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from . import google_books_access, source_fetch_state
+from .book_reference import configured_book_reference
 from .config import settings
 from .atom_feed import (
     ATOM_MEDIA_TYPE,
@@ -15292,6 +15293,7 @@ def _rank_and_format_reading_history_scores(
         virtual_candidates,
         candidate_vectors,
         exclude_candidate_identity=True,
+        book_reference=configured_book_reference(),
     )
     ranked_by_id = {int(item["id"]): item for item in ranked}
     return [

@@ -103,7 +103,7 @@ CANDIDATE_FIELDS = (
     "quality_isbn13", "quality_isbn10", "quality_isbn_verified", "quality_audit_version",
     "flags_json", "score_batch_id", "first_publication_year", "publication_work_id",
     "llm_predicted_rating", "llm_save_chance", "llm_rating_adjustment",
-    "llm_save_adjustment", "llm_adjustment",
+    "llm_save_adjustment", "llm_adjustment", "book_reference",
 )
 
 
@@ -429,10 +429,16 @@ def build_scoring_batch_evidence(
                 _snapshot(item, READ_FIELDS, state=raw_state)
             )
         rated_read_snapshots = _TrackedList(rated_read_snapshots_list, state=raw_state)
+        from .book_reference import REFERENCE_SHA256
+        has_reference = False
         candidate_snapshots_list: list[dict[str, Any]] = []
         for idx, item in enumerate(candidate_items):
             if in_worker and idx and idx % 64 == 0:
                 time.sleep(_WORKER_YIELD_SECONDS)
+            signal = output_by_id[int(item["id"])].get("book_reference")
+            if signal is not None:
+                item = {**item, "book_reference": signal}
+                has_reference = True
             candidate_snapshots_list.append(
                 _snapshot(item, CANDIDATE_FIELDS, state=raw_state)
             )
@@ -748,6 +754,7 @@ def build_scoring_batch_evidence(
             {
                 "name": "materialized_base_score",
                 "version": SCORING_POLICY_VERSION,
+                "book_reference_sha256": REFERENCE_SHA256 if has_reference else None,
                 "runtime_code_id": lineage["runtime_code_id"],
                 "source_hashes": lineage["source_hashes"],
                 "deployment_build_id": deployment_build_id,
@@ -1903,6 +1910,7 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
         candidate_inputs,
         candidate_vectors,
         rating_preferences=policy_version == SCORING_POLICY_VERSION,
+        replay_reference_signals=True,
     )
     replayed_outputs: list[dict[str, Any]] = []
     for candidate in ranked:
