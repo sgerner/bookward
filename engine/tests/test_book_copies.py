@@ -748,4 +748,3 @@ def test_candidate_metadata_save_returns_synced_copies_and_partial_copy_edit_pre
     assert note_body["copies"][0]["book_format"] == "audiobook"
     assert note_body["copies"][0]["copy_condition"] == "fine"
     assert note_body["copies"][0]["acquisition_source"] == "Local Indie"
-
