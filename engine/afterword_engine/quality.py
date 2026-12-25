@@ -30,6 +30,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 import httpx
 
+from . import google_books_access
 from .catalog_guards import (
     _DERIVATIVE_CATEGORY_PATTERNS,
     _FOREIGN_TITLE_LANGUAGE_PATTERNS,
@@ -1000,14 +1001,47 @@ async def _google_books_match(
     google_books_api_key: str = "",
     pollution_flags: set[str] | None = None,
 ) -> dict[str, Any] | None:
+    if not google_books_api_key:
+        return None
+
+    def _paused_trace() -> dict[str, Any]:
+        return {
+            "provider": "google_books",
+            "fetched_at": _utc_now(),
+            "query_kind": "isbn" if isbn else "title_author",
+            "status": google_books_access.PAUSED_STATUS,
+        }
+
+    if not google_books_access.available(google_books_api_key):
+        if trace is not None:
+            trace.append(_paused_trace())
+        return None
     query_title = _title_for_catalog_query(title) or title
     params = {
         "q": f"isbn:{isbn}" if isbn else f"intitle:{query_title[:300]} inauthor:{author[:200]}",
         "maxResults": CATALOG_LIMIT,
-    }
-    if google_books_api_key:
         # Do not include the request URL in fetch traces or exception text.
-        params["key"] = google_books_api_key
+        "key": google_books_api_key,
+    }
+    quota_refused = False
+
+    async def _request(active_client, url, *, params):
+        nonlocal quota_refused
+        response = await stream_response_async(
+            active_client,
+            "GET",
+            url,
+            params=params,
+            max_bytes=settings.source_max_bytes,
+            allowed_content_types=JSON_CONTENT_TYPES,
+            allow_missing_content_type=True,
+            raise_for_status=False,
+            content_type_error="Google Books returned an unsupported content type",
+            size_error="Google Books response is too large",
+        )
+        quota_refused = google_books_access.note_quota_response(google_books_api_key, response)
+        return response
+
     fetched = await _fetch_catalog_json(
         client,
         GOOGLE_BOOKS_SEARCH,
@@ -1015,8 +1049,12 @@ async def _google_books_match(
         query_kind="isbn" if isbn else "title_author",
         params=params,
         trace=trace,
-        rate_limit_statuses={429},
+        request=_request,
     )
+    if quota_refused:
+        if trace is not None:
+            trace[-1] = _paused_trace()
+        return None
     if fetched is None:
         return None
     payload, fetch_trace = fetched
@@ -1564,9 +1602,12 @@ async def resolve_catalog_match(
         )
 
         if not matches:
-            if provider_unavailable:
+            # Keep the trace for a paused Google key: that lookup is incomplete.
+            if provider_unavailable or _google_books_was_paused(
+                {"metadata_provenance": {"fetch_trace": fetch_trace}}
+            ):
                 return {
-                    "provider_lookup_unavailable": True,
+                    "provider_lookup_unavailable": provider_unavailable,
                     "provider_rate_limited": provider_rate_limited,
                     "quality_score": 0.0,
                     "title_match": 0.0,
@@ -2191,7 +2232,10 @@ async def _audit_one(
             "isbn_verified": isbn_verified,
         }
 
-    if author_defect and not provider_failed_transiently:
+    # A paused Google key is not an outage, but it cannot prove a book unknown:
+    # keep what was accepted and never reject on this lookup.
+    google_paused = bool(match) and _google_books_was_paused(match)
+    if author_defect and not provider_failed_transiently and not google_paused:
         failure_reason = (
             "catalog_match_ambiguous"
             if match and match.get("quality_score", 0)
@@ -2207,7 +2251,7 @@ async def _audit_one(
             **source_identifiers,
         }
 
-    if not match or provider_failed_transiently:
+    if not match or provider_failed_transiently or google_paused:
         unavailable = provider_failed_transiently
         failure_flags = ["catalog_provider_unavailable"]
         if provider_rate_limited:
@@ -2236,7 +2280,7 @@ async def _audit_one(
             or ""
         ).strip()
         if (
-            unavailable
+            (unavailable or google_paused)
             and existing_status == "accepted"
             and existing_version != "legacy-pending-audit-v1"
             and (
@@ -2286,7 +2330,9 @@ async def _audit_one(
                 "quality_status": "accepted",
                 "preserved_accepted_outage": True,
                 "quality_score": float(existing_score or 0.0),
-                "flags": sorted(set(flags + preserved_flags + failure_flags)),
+                "flags": sorted(
+                    set(flags + preserved_flags + (failure_flags if unavailable else []))
+                ),
                 "provider": existing_provider,
                 "provider_id": str(
                     candidate.get("_existing_provider_id")
@@ -2343,7 +2389,11 @@ async def _audit_one(
                     )
                 )
             ),
-            **({"metadata_provenance": match.get("metadata_provenance", {})} if unavailable else {}),
+            **(
+                {"metadata_provenance": match.get("metadata_provenance", {})}
+                if unavailable or google_paused
+                else {}
+            ),
             **source_identifiers,
         }
     return {
@@ -2507,6 +2557,16 @@ def _attach_catalog_provenance_flags(
     return candidates
 
 
+def _paused_before_reset_sql(now: datetime | None = None) -> str:
+    """Rows looked up while the Google key was paused, before the latest quota reset."""
+
+    reset = google_books_access.last_quota_reset(now).isoformat(timespec="seconds")
+    return (
+        f"(q.metadata_retry_status='{google_books_access.PAUSED_RETRY_STATUS}' "
+        f"AND julianday(COALESCE(q.audited_at,q.updated_at))<julianday('{reset}'))"
+    )
+
+
 def candidate_quality_audit_eligibility(
     now: datetime | None = None,
     *,
@@ -2563,7 +2623,8 @@ def candidate_quality_audit_eligibility(
         "AND COALESCE(q.work_id,'')='' AND COALESCE(q.provider_id,'')!='' "
         "AND (q.audited_at IS NULL OR julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?))) "
         "OR (q.quality_status='quarantine' "
-        "AND julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?)))"
+        "AND (julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?) "
+        f"OR {_paused_before_reset_sql(reference_time)})))"
     )
     return predicate, (
         QUALITY_VERSION,
@@ -2691,6 +2752,7 @@ def _due_candidate_quality_page_rows(
     audited_before: str | None = None,
     sweep_audited_before: str | None = None,
     gated_only: bool = False,
+    now: datetime | None = None,
     con=None,
 ) -> list[dict[str, Any]]:
     quality_version, outage_retry_before, _apple_retry_before, quarantine_cutoff = params
@@ -2734,7 +2796,8 @@ def _due_candidate_quality_page_rows(
         "COALESCE(q.openlibrary_work_id,'') AS q_openlibrary_work_id,"
         "q.audited_at AS q_audited_at,q.metadata_provider AS q_metadata_provider,"
         "CASE WHEN q.audited_at IS NULL OR julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?) THEN 1 ELSE 0 END AS outage_due,"
-        "CASE WHEN julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?) THEN 1 ELSE 0 END AS quarantine_due,"
+        "CASE WHEN julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?) "
+        f"OR {_paused_before_reset_sql(now)} THEN 1 ELSE 0 END AS quarantine_due,"
         "CASE WHEN q.quality_status='accepted' AND COALESCE(q.audit_version,'')!=? "
         "AND TRIM(COALESCE(q.provider,''), ' ' || char(9,10,13))='' "
         "AND TRIM(COALESCE(q.metadata_provider,''), ' ' || char(9,10,13))='' "
@@ -2842,6 +2905,7 @@ def _scan_due_candidate_quality(
             audited_before=effective_audited_before,
             sweep_audited_before=effective_sweep_cutoff,
             gated_only=True,
+            now=now,
             con=con,
         )
         if not page:
@@ -2958,6 +3022,7 @@ def candidate_quality_audit_candidates(
             page_size=page_size,
             last_id=last_id,
             audited_before=audited_before,
+            now=now,
             con=con,
         )
         if not page:
@@ -3551,6 +3616,15 @@ def _google_books_outage_retry_status(
     return retry_status
 
 
+def _google_books_was_paused(result: Mapping[str, Any]) -> bool:
+    provenance = result.get("metadata_provenance")
+    traces = provenance.get("fetch_trace") if isinstance(provenance, dict) else None
+    return isinstance(traces, list) and any(
+        isinstance(trace, dict) and trace.get("status") == google_books_access.PAUSED_STATUS
+        for trace in traces
+    )
+
+
 def _store_result(
     con,
     candidate: dict[str, Any],
@@ -3565,7 +3639,9 @@ def _store_result(
     audited_at = _utc_audit_timestamp()
 
     if plan["branch"] == "preserve_accepted_outage":
-        preserved_retry_status = _google_books_outage_retry_status(result, flags)
+        preserved_retry_status = _google_books_outage_retry_status(result, flags) or (
+            google_books_access.PAUSED_RETRY_STATUS if _google_books_was_paused(result) else ""
+        )
         con.execute(
             """UPDATE candidate_quality SET
                 flags_json=?,
@@ -3597,6 +3673,11 @@ def _store_result(
         status = plan["effective_status"]
         quarantine_retry_status = (
             _google_books_outage_retry_status(result, flags)
+            or (
+                google_books_access.PAUSED_RETRY_STATUS
+                if _google_books_was_paused(result)
+                else ""
+            )
             if status == "quarantine"
             else ""
         )
@@ -3737,6 +3818,8 @@ def _store_result(
         _google_books_outage_retry_status(result, flags)
         if is_transient_outage
         else ""
+    ) or (
+        google_books_access.PAUSED_RETRY_STATUS if _google_books_was_paused(result) else ""
     )
     initial_checked_at = None if is_transient_outage else audited_at
     initial_metadata_version = (
@@ -3787,7 +3870,7 @@ def _store_result(
             metadata_provider_id=excluded.metadata_provider_id,
             metadata_retry_status=CASE
                 WHEN excluded.metadata_retry_status!='' THEN excluded.metadata_retry_status
-                WHEN ?=0 AND candidate_quality.metadata_retry_status IN ('google_books_transient','google_books_error') THEN ''
+                WHEN ?=0 AND candidate_quality.metadata_retry_status IN ('google_books_transient','google_books_error','google_books_paused') THEN ''
                 ELSE candidate_quality.metadata_retry_status
             END,
             metadata_checked_at=CASE
@@ -5184,13 +5267,10 @@ def _select_audit_candidates_stage(
                 con=con,
             )
         if candidates:
-            if private_setting is _DEFAULT_PRIVATE_SETTING:
-                raw_api_key = private_setting(
-                    "association_google_books_api_key", "", connection=con
-                )
-            else:
-                raw_api_key = private_setting("association_google_books_api_key", "")
-            google_books_api_key = raw_api_key.strip()
+            google_books_api_key, _source = google_books_access.effective_api_key(
+                con if private_setting is _DEFAULT_PRIVATE_SETTING else None,
+                read_setting=private_setting,
+            )
         else:
             google_books_api_key = ""
         verify_connection_restore_fence(con, for_write=for_write)

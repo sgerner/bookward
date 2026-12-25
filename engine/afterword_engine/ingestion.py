@@ -36,6 +36,7 @@ from bs4 import (
     ProcessingInstruction,
     Tag,
 )
+from . import google_books_access
 from .author_releases import (
     AUTHOR_RELEASES_NAME,
     AUTHOR_RELEASES_URL,
@@ -6821,6 +6822,16 @@ def _read_metadata_attempt_is_due(read, retry_before):
         isinstance(attempt, dict)
         and attempt.get("attempt_status") == "work_title_variant"
     )
+    if (
+        attempted < google_books_access.last_quota_reset()
+        and isinstance(traces, list)
+        and any(
+            isinstance(trace, dict)
+            and trace.get("status") == google_books_access.PAUSED_STATUS
+            for trace in traces
+        )
+    ):
+        return True
     if current_work_id and not transient:
         if cached_work_id == current_work_id:
             source_payloads = provenance.get("source_payloads", []) if isinstance(provenance, dict) else []
@@ -7348,7 +7359,9 @@ def _load_due_read_metadata_batch(limit: int) -> tuple[list[dict], str]:
     batch = due[:batch_size]
     if not batch:
         return [], ""
-    google_books_api_key = private_setting("association_google_books_api_key", "").strip()
+    google_books_api_key, _source = google_books_access.effective_api_key(
+        read_setting=private_setting
+    )
     return batch, google_books_api_key
 
 
@@ -12148,11 +12161,11 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
         return []
     semaphore = asyncio.Semaphore(8)
     lookup_cache = {}
-    google_books_api_key = (
-        await asyncio.to_thread(private_setting, "association_google_books_api_key", "")
-        if profile_database_path().exists()
-        else ""
-    ).strip()
+    google_books_api_key = ""
+    if profile_database_path().exists():
+        google_books_api_key, _source = await asyncio.to_thread(
+            google_books_access.effective_api_key, read_setting=private_setting
+        )
     resolve_params = inspect.signature(resolve_book_metadata).parameters
     accepts_feed_url = "feed_url" in resolve_params or any(
         param.kind == inspect.Parameter.VAR_KEYWORD for param in resolve_params.values()
@@ -12919,10 +12932,13 @@ def _candidate_metadata_retry_status(item: dict) -> str:
     has_transient = False
     has_google_transient = False
     has_google_credential_error = False
+    google_paused = False
     for trace in traces:
         if not isinstance(trace, dict):
             continue
         is_google = trace.get("provider") == "google_books"
+        if trace.get("status") == google_books_access.PAUSED_STATUS:
+            google_paused = True
         if _trace_failure_is_transient(trace):
             has_transient = True
             if is_google:
@@ -12940,6 +12956,8 @@ def _candidate_metadata_retry_status(item: dict) -> str:
         return "transient"
     if has_google_credential_error:
         return "google_books_error"
+    if google_paused:
+        return google_books_access.PAUSED_RETRY_STATUS
     return ""
 
 
@@ -13091,6 +13109,7 @@ def candidate_metadata_refresh_remaining(
             OR q.metadata_checked_at IS NULL
             OR q.metadata_checked_at<=CASE
               WHEN q.metadata_retry_status IN ('transient','google_books_transient') THEN ?
+              WHEN q.metadata_retry_status='google_books_paused' THEN ?
               WHEN c.cover_url='' OR c.cover_url LIKE '%/b/isbn/%'
                 OR c.cover_url LIKE 'https://placehold.co/%'
               THEN ? ELSE ? END{corrupted_clause}
@@ -13100,6 +13119,7 @@ def candidate_metadata_refresh_remaining(
             *corrupted_ids,
             METADATA_NORMALIZATION_VERSION,
             transient_retry_before,
+            google_books_access.last_quota_reset(reference_time).isoformat(timespec="seconds"),
             cover_retry_before,
             retry_before,
             *corrupted_ids,
@@ -13136,6 +13156,10 @@ def candidate_untagged_and_awaiting_metadata_refresh(
         cutoff = (
             reference_time - timedelta(hours=CANDIDATE_METADATA_TRANSIENT_RETRY_HOURS)
         ).isoformat(timespec="seconds")
+    elif retry_status == google_books_access.PAUSED_RETRY_STATUS:
+        cutoff = google_books_access.last_quota_reset(reference_time).isoformat(
+            timespec="seconds"
+        )
     elif (
         not cover_url
         or "/b/isbn/" in cover_url
@@ -13182,6 +13206,7 @@ def _prepare_missing_candidate_metadata_inputs(
         "AND (q.metadata_version!=? OR q.metadata_checked_at IS NULL OR "
         "q.metadata_checked_at<=CASE "
         "WHEN q.metadata_retry_status IN ('transient','google_books_transient') THEN ? "
+        "WHEN q.metadata_retry_status='google_books_paused' THEN ? "
         "WHEN c.cover_url='' OR c.cover_url LIKE '%/b/isbn/%' "
         "OR c.cover_url LIKE 'https://placehold.co/%' THEN ? ELSE ? END) "
         "ORDER BY CASE WHEN q.metadata_version!=? THEN 0 ELSE 1 END,"
@@ -13193,6 +13218,7 @@ def _prepare_missing_candidate_metadata_inputs(
                 reference_time
                 - timedelta(hours=CANDIDATE_METADATA_TRANSIENT_RETRY_HOURS)
             ).isoformat(timespec="seconds"),
+            google_books_access.last_quota_reset(reference_time).isoformat(timespec="seconds"),
             (
                 reference_time
                 - timedelta(days=CANDIDATE_METADATA_COVER_RETRY_DAYS)
