@@ -1506,6 +1506,8 @@ def test_rated_read_vector_cache_stores_immutable_read_profile_without_full_rows
     assert cached_profile.neg_matrix.flags.writeable is False
     assert cached_profile.rating_values.flags.writeable is False
     assert cached_profile.read_ordinals.flags.writeable is False
+    assert cached_profile.words is not None
+    assert cached_profile.words._matrix.data.flags.writeable is False
 
 
 def test_reading_history_scores_additional_authors_invalidates_profile_cache_and_matches_coauthor_math(

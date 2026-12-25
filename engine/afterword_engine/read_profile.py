@@ -16,7 +16,7 @@ from .identity import (
     book_row_author_identity_keys_readonly,
     book_row_exact_and_prefix_match_keys,
 )
-from .lexical import WordHistory
+from .lexical import WordHistory, vectors_use_local_words
 from .rating_preferences import RatingPreferences
 from .read_dates import _parse_read_datetime, read_day as _read_day
 
@@ -512,13 +512,15 @@ def prepare_read_profile(
     read_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
     *,
     retain_full_rows: bool = True,
-    exact_words: bool = False,
+    exact_words: bool | None = None,
     skip_missing_vectors: bool = False,
     read_keys: Sequence[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None = None,
     legacy_author_keys: bool = False,
     legacy_read_identity: bool = False,
 ) -> ReadProfile:
     """Normalize read vectors, deduplicate exact and variant identities, and parse read dates once."""
+    if exact_words is None:
+        exact_words = not legacy_read_identity and not legacy_author_keys and vectors_use_local_words(read_vectors)
     resolved_reads, resolved_vectors, inferred_dims, resolved_keys = _resolve_read_inputs(
         reads,
         read_vectors,

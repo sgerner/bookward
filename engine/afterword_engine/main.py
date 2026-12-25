@@ -471,7 +471,6 @@ from .scoring import (
     score_single_book,
 )
 from .read_profile import ReadProfile, normalized_vector_matrix, prepare_read_profile
-from .lexical import uses_local_words
 from .ranking import (
     normalize_explanation_items,
     rank_candidates_with_profile,
@@ -14800,7 +14799,6 @@ def _prepare_and_digest_rated_read_profile(
         rated_reads,
         computed,
         retain_full_rows=False,
-        exact_words=uses_local_words(backend, model),
     )
     if isinstance(computed, list):
         while computed:

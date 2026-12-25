@@ -43,6 +43,13 @@ def uses_local_words(backend: object, model: object) -> bool:
     return backend == "local" and model == "hashing-768"
 
 
+def vectors_use_local_words(vectors: object) -> bool:
+    """Anonymous matrices have no known tokenizer. Only trust named cached vectors."""
+    return uses_local_words(
+        getattr(vectors, "embedding_backend", None), getattr(vectors, "embedding_model", None)
+    )
+
+
 @lru_cache(maxsize=1)
 def _analyzer():
     # Reuse the local provider's tokenizer, word pairs and stop word list.
@@ -70,6 +77,10 @@ class WordHistory:
 
     _vectorizer: Any
     _matrix: Any
+
+    def __post_init__(self) -> None:
+        for array in (self._matrix.data, self._matrix.indices, self._matrix.indptr):
+            array.setflags(write=False)
 
     @classmethod
     def from_reads(cls, rows: Iterable[Mapping[str, Any]]) -> WordHistory:
