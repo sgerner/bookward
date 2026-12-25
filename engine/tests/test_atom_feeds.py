@@ -9,7 +9,11 @@ from datetime import datetime, timedelta, UTC
 from fastapi.testclient import TestClient
 
 from afterword_engine import main, profiles
-from afterword_engine.atom_feed import ATOM_NAMESPACE, saved_view_query_kwargs
+from afterword_engine.atom_feed import (
+    ATOM_NAMESPACE,
+    saved_view_query_kwargs,
+    serialize_atom_feed,
+)
 from afterword_engine.database import (
     initialize,
     profile_scope,
@@ -833,3 +837,242 @@ def test_saved_view_query_kwargs_covers_all_preset_filter_keys_and_normalizes_aw
         )
         assert normalized_kwargs["award"] is None
         assert normalized_kwargs["honor_level"] is None
+
+
+def test_live_atom_feeds_include_series_and_explanation_summaries():
+    client = TestClient(main.app)
+    headers = authenticated_headers()
+    account = profiles.resolve_session(headers["x-bookward-session"])
+    assert account is not None
+    profile_id = account["profile_id"]
+
+    _seed_profile_books(
+        profile_id,
+        discover_books=[
+            {
+                "title": "The Nebula Gate (Starfall, #2)",
+                "author": "A. Vance",
+                "dedupe_key": "nebula-gate::a-vance",
+                "genres": ["Science Fiction", "Space Opera"],
+                "page_count": 480,
+                "description": "Second volume of the Starfall sequence.",
+                "reasons": [
+                    "Matches your Space Opera taste",
+                    "From an author\x00 you enjoyed\x07",
+                    "matches your space opera taste",
+                ],
+            },
+            {
+                "title": "Quiet Harbor",
+                "author": "M. Lin",
+                "dedupe_key": "quiet-harbor::m-lin",
+                "genres": ["Mystery"],
+                "page_count": 260,
+                "description": "Standalone coastal mystery.",
+                "reasons": [],
+            },
+        ],
+        shortlist_books=[
+            {
+                "title": "The Glass Archive (Archive Cycle, Book 1)",
+                "author": "N. Patel",
+                "dedupe_key": "glass-archive::n-patel",
+                "genres": ["Fantasy"],
+                "tags": ["cozy"],
+                "description": "First book in the Archive Cycle.",
+                "reasons": [
+                    "Saved from your autumn TBR",
+                    "Strong fantasy worldbuilding",
+                ],
+            },
+        ],
+    )
+
+    with profile_scope(profile_id):
+        save_saved_filter_presets(
+            [
+                {
+                    "id": "discover-space-opera",
+                    "name": "Space Opera",
+                    "view": "discover",
+                    "filters": {"genre": "Space Opera"},
+                },
+                {
+                    "id": "shortlist-cozy",
+                    "name": "Cozy Shortlist",
+                    "view": "saved",
+                    "filters": {"tag": "cozy"},
+                },
+            ]
+        )
+
+    feed_token = client.post(
+        "/api/settings/feed-tokens",
+        headers=headers,
+        json={"name": "Summary Reader"},
+    ).json()["token"]
+
+    def _entry_summaries(path: str) -> dict[str, str]:
+        resp = client.get(path)
+        assert resp.status_code == 200, resp.text
+        assert "\x00" not in resp.text
+        assert "\x07" not in resp.text
+        root = ET.fromstring(resp.content)
+        return {
+            (entry.findtext("atom:title", namespaces=ATOM_NS) or ""): (
+                entry.findtext("atom:summary", namespaces=ATOM_NS) or ""
+            )
+            for entry in root.findall("atom:entry", ATOM_NS)
+        }
+
+    discover_summaries = _entry_summaries(f"/feeds/{feed_token}/discover.atom")
+    nebula_summary = discover_summaries["The Nebula Gate (Starfall, #2)"]
+    assert "Series: Starfall #2" in nebula_summary
+    assert "Series: Starfall #2 #2" not in nebula_summary
+    assert (
+        "Why it matched: Matches your Space Opera taste; From an author you enjoyed"
+        in nebula_summary
+    )
+    assert nebula_summary.count("Space Opera taste") == 1
+
+    quiet_summary = discover_summaries["Quiet Harbor"]
+    assert "Series:" not in quiet_summary
+    assert "Why it matched:" not in quiet_summary
+
+    shortlist_summaries = _entry_summaries(f"/feeds/{feed_token}/shortlist.atom")
+    glass_summary = shortlist_summaries["The Glass Archive (Archive Cycle, Book 1)"]
+    assert "Series: Archive Cycle #1" in glass_summary
+    assert (
+        "Why it matched: Saved from your autumn TBR; Strong fantasy worldbuilding"
+        in glass_summary
+    )
+
+    discover_view_summaries = _entry_summaries(
+        f"/feeds/{feed_token}/views/discover-space-opera.atom"
+    )
+    assert list(discover_view_summaries.keys()) == ["The Nebula Gate (Starfall, #2)"]
+    assert "Series: Starfall #2" in discover_view_summaries["The Nebula Gate (Starfall, #2)"]
+    assert (
+        "Why it matched: Matches your Space Opera taste; From an author you enjoyed"
+        in discover_view_summaries["The Nebula Gate (Starfall, #2)"]
+    )
+
+    shortlist_view_summaries = _entry_summaries(
+        f"/feeds/{feed_token}/views/shortlist-cozy.atom"
+    )
+    assert list(shortlist_view_summaries.keys()) == [
+        "The Glass Archive (Archive Cycle, Book 1)"
+    ]
+    assert (
+        "Series: Archive Cycle #1"
+        in shortlist_view_summaries["The Glass Archive (Archive Cycle, Book 1)"]
+    )
+    assert (
+        "Why it matched: Saved from your autumn TBR; Strong fantasy worldbuilding"
+        in shortlist_view_summaries["The Glass Archive (Archive Cycle, Book 1)"]
+    )
+
+
+def test_serialize_atom_feed_summary_series_and_explanation_variants():
+    xml_bytes = serialize_atom_feed(
+        feed_id="urn:bookward:feed:test:variants",
+        title="Bookward — Variants",
+        subtitle="Direct serialization summary tests.",
+        items=[
+            {
+                "id": 1,
+                "title": "Live Series Label",
+                "author": "A. Author",
+                "series_label": "Starfall\x00 #2",
+                "series_name": "Starfall",
+                "series_volume": "2",
+                "explanation": [
+                    "Reason one\x07",
+                    "reason one",
+                    "Reason two",
+                    "Reason three",
+                    "Reason four",
+                    "Reason five",
+                ],
+                "reasons": ["Legacy reason ignored"],
+            },
+            {
+                "id": 2,
+                "title": "Volume Only Label",
+                "author": "B. Author",
+                "series_label": "Vol. 2",
+                "series_name": None,
+                "series_volume": "2",
+                "explanation": [],
+            },
+            {
+                "id": 3,
+                "title": "Live Name And Volume Fallback",
+                "author": "C. Author",
+                "series_label": "  \x00 ",
+                "series_name": "Wayfarers",
+                "series_volume": 3,
+                "explanation": [],
+                "reasons": ["Legacy fallback reason"],
+            },
+            {
+                "id": 4,
+                "title": "Legacy Series Keys",
+                "author": "D. Author",
+                "series": "Culture",
+                "series_position": "4",
+                "reasons": ["Classic space opera", "Recommended by club"],
+            },
+            {
+                "id": 5,
+                "title": "Standalone Book",
+                "author": "E. Author",
+                "series_label": None,
+                "series_name": None,
+                "series_volume": None,
+                "explanation": [],
+                "reasons": [],
+                "description": "Pure standalone novel.",
+            },
+        ],
+    )
+
+    xml_text = xml_bytes.decode("utf-8")
+    assert "\x00" not in xml_text
+    assert "\x07" not in xml_text
+    root = ET.fromstring(xml_bytes)
+    summaries = {
+        (entry.findtext("atom:title", namespaces=ATOM_NS) or ""): (
+            entry.findtext("atom:summary", namespaces=ATOM_NS) or ""
+        )
+        for entry in root.findall("atom:entry", ATOM_NS)
+    }
+
+    assert "Series: Starfall #2" in summaries["Live Series Label"]
+    assert "Series: Starfall #2 #2" not in summaries["Live Series Label"]
+    assert (
+        "Why it matched: Reason one; Reason two; Reason three; Reason four"
+        in summaries["Live Series Label"]
+    )
+    assert "Reason five" not in summaries["Live Series Label"]
+    assert "Legacy reason ignored" not in summaries["Live Series Label"]
+
+    assert "Series: Vol. 2" in summaries["Volume Only Label"]
+    assert "Why it matched:" not in summaries["Volume Only Label"]
+
+    assert "Series: Wayfarers #3" in summaries["Live Name And Volume Fallback"]
+    assert (
+        "Why it matched: Legacy fallback reason"
+        in summaries["Live Name And Volume Fallback"]
+    )
+
+    assert "Series: Culture #4" in summaries["Legacy Series Keys"]
+    assert (
+        "Why it matched: Classic space opera; Recommended by club"
+        in summaries["Legacy Series Keys"]
+    )
+
+    assert "Series:" not in summaries["Standalone Book"]
+    assert "Why it matched:" not in summaries["Standalone Book"]
+    assert "Pure standalone novel." in summaries["Standalone Book"]
+

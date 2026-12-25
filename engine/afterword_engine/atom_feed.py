@@ -141,12 +141,22 @@ def _build_entry_summary(item: Mapping[str, Any]) -> str:
     if isinstance(score, (int, float)) and not isinstance(score, bool):
         pct = round(score * 100) if 0 <= score <= 1 else round(score)
         meta_bits.append(f"Match score: {pct}%")
-    series_name = sanitize_xml_text(item.get("series")).strip()
-    if series_name:
-        series_pos = sanitize_xml_text(item.get("series_position")).strip()
-        meta_bits.append(
-            f"Series: {series_name} #{series_pos}" if series_pos else f"Series: {series_name}"
+    series_label = sanitize_xml_text(item.get("series_label")).strip()
+    if series_label:
+        meta_bits.append(f"Series: {series_label}")
+    else:
+        series_name = (
+            sanitize_xml_text(item.get("series_name")).strip()
+            or sanitize_xml_text(item.get("series")).strip()
         )
+        if series_name:
+            series_pos = (
+                sanitize_xml_text(item.get("series_volume")).strip()
+                or sanitize_xml_text(item.get("series_position")).strip()
+            )
+            meta_bits.append(
+                f"Series: {series_name} #{series_pos}" if series_pos else f"Series: {series_name}"
+            )
     page_count = item.get("page_count")
     if isinstance(page_count, int) and page_count > 0:
         meta_bits.append(f"{page_count} pages")
@@ -159,7 +169,7 @@ def _build_entry_summary(item: Mapping[str, Any]) -> str:
     if meta_bits:
         parts.append(" · ".join(meta_bits))
 
-    reasons = _string_list(item.get("reasons"))
+    reasons = _string_list(item.get("explanation")) or _string_list(item.get("reasons"))
     if reasons:
         parts.append("Why it matched: " + "; ".join(reasons[:4]))
 
