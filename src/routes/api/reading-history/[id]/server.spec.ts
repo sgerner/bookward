@@ -290,4 +290,79 @@ describe("PUT /api/reading-history/[id] proxy tags", () => {
     ).toBe(400);
     expect(mockedEngine).not.toHaveBeenCalled();
   });
+
+  it("forwards normalized copies and copy_count inside item", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 7,
+      title: "Dune",
+      author: "Frank Herbert",
+      rating: 5,
+      read_at: "2026-01-02",
+      source: "manual",
+      created_at: "2026-01-02T00:00:00Z",
+      shelf_location: "Study Shelf C",
+      copies: [
+        {
+          id: 12,
+          candidate_id: null,
+          read_id: 7,
+          is_primary: false,
+          book_format: "ebook",
+          isbn: null,
+          shelf_location: null,
+          acquisition_source: "Kobo",
+          acquired_at: null,
+          purchase_price: null,
+          copy_condition: null,
+          inventory_status: null,
+          last_verified_at: null,
+          note: "  Reader copy  ",
+          created_at: "2026-01-02T00:00:00Z",
+          updated_at: "2026-01-02T00:00:00Z",
+        },
+        {
+          id: 11,
+          candidate_id: null,
+          read_id: 7,
+          is_primary: true,
+          book_format: "Audiobook",
+          isbn: " 9780441013593 ",
+          shelf_location: "  Study Shelf C  ",
+          acquisition_source: "Libro.fm",
+          acquired_at: "2024-06-15",
+          purchase_price: "$24.00",
+          copy_condition: "good",
+          inventory_status: "present",
+          last_verified_at: "2025-01-05",
+          note: "",
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-03T00:00:00Z",
+        },
+      ],
+      copy_count: 2,
+      job_id: null,
+    });
+
+    const response = await PUT(
+      makeEvent("7", { shelf_location: "Study Shelf C" }),
+    );
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.job_id).toBeNull();
+    expect(body.item.copy_count).toBe(2);
+    expect(body.item.copies).toHaveLength(2);
+    expect(body.item.copies[0]).toMatchObject({
+      id: 11,
+      is_primary: true,
+      book_format: "audiobook",
+      isbn: "9780441013593",
+      shelf_location: "Study Shelf C",
+    });
+    expect(body.item.copies[1]).toMatchObject({
+      id: 12,
+      is_primary: false,
+      note: "Reader copy",
+    });
+  });
 });
