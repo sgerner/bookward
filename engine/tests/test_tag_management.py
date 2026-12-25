@@ -397,3 +397,106 @@ def test_delete_tag_removes_from_books_and_clears_presets_without_deleting_prese
         assert preset_by_id["book-club-view"]["filters"]["tag"] == "book-club"
         assert job_count == 0
         assert cache_clear_calls == []
+
+
+def test_multi_tag_and_exclude_tag_presets_summary_rename_and_delete(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "tags_multi_presets.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM candidates")
+            save_saved_filter_presets(
+                [
+                    {
+                        "id": "wwii-france",
+                        "name": "WWII France",
+                        "view": "saved",
+                        "filters": {
+                            "tags": ["france", "wwii"],
+                            "exclude_tags": ["fiction", "memoir"],
+                            "sort": "score",
+                        },
+                    },
+                    {
+                        "id": "no-fiction",
+                        "name": "No Fiction",
+                        "view": "saved",
+                        "filters": {
+                            "tags": ["history"],
+                            "exclude_tags": ["fiction"],
+                            "sort": "score",
+                        },
+                    },
+                ],
+                connection=con,
+            )
+            con.commit()
+
+        summary = client.get("/api/tags", headers=headers)
+        assert summary.status_code == 200
+        by_key = {entry["tag"].casefold(): entry for entry in summary.json()["tags"]}
+        assert by_key["france"]["preset_count"] == 1
+        assert by_key["wwii"]["preset_count"] == 1
+        assert by_key["fiction"]["preset_count"] == 2
+        assert by_key["memoir"]["preset_count"] == 1
+        assert by_key["history"]["preset_count"] == 1
+
+        # Rename an excluded tag ("fiction" -> "novels") updates both presets
+        rename_excl = client.post(
+            "/api/tags/rename",
+            json={"from_tag": "fiction", "to_tag": "novels"},
+            headers=headers,
+        )
+        assert rename_excl.status_code == 200
+        assert rename_excl.json()["updated_presets"] == 2
+        by_id = {p["id"]: p for p in rename_excl.json()["saved_filter_presets"]}
+        assert by_id["wwii-france"]["filters"]["exclude_tags"] == ["novels", "memoir"]
+        assert by_id["no-fiction"]["filters"]["exclude_tags"] == ["novels"]
+
+        # Merging an excluded tag ("memoir") into an included tag ("france") drops the conflict from exclude_tags
+        merge_conflict = client.post(
+            "/api/tags/rename",
+            json={"from_tag": "memoir", "to_tag": "france"},
+            headers=headers,
+        )
+        assert merge_conflict.status_code == 200
+        assert merge_conflict.json()["updated_presets"] == 1
+        by_id = {p["id"]: p for p in merge_conflict.json()["saved_filter_presets"]}
+        assert by_id["wwii-france"]["filters"]["tags"] == ["france", "wwii"]
+        assert by_id["wwii-france"]["filters"]["exclude_tags"] == ["novels"]
+
+        # Delete an included tag ("france") updates tags and shifts legacy tag mirror to "wwii"
+        del_inc = client.post(
+            "/api/tags/delete",
+            json={"tag": "france"},
+            headers=headers,
+        )
+        assert del_inc.status_code == 200
+        assert del_inc.json()["updated_presets"] == 1
+        by_id = {p["id"]: p for p in del_inc.json()["saved_filter_presets"]}
+        assert by_id["wwii-france"]["filters"]["tags"] == ["wwii"]
+        assert by_id["wwii-france"]["filters"]["tag"] == "wwii"
+        assert by_id["wwii-france"]["filters"]["exclude_tags"] == ["novels"]
+
+        # Delete an excluded tag ("novels") removes it from exclude_tags in both presets
+        del_excl = client.post(
+            "/api/tags/delete",
+            json={"tag": "novels"},
+            headers=headers,
+        )
+        assert del_excl.status_code == 200
+        assert del_excl.json()["updated_presets"] == 2
+        by_id = {p["id"]: p for p in del_excl.json()["saved_filter_presets"]}
+        assert by_id["wwii-france"]["filters"]["exclude_tags"] == []
+        assert by_id["no-fiction"]["filters"]["exclude_tags"] == []
+        remaining_by_key = {
+            entry["tag"].casefold(): entry for entry in del_excl.json()["tags"]
+        }
+        assert "novels" not in remaining_by_key
+        assert remaining_by_key["wwii"]["preset_count"] == 1
+        assert remaining_by_key["history"]["preset_count"] == 1

@@ -112,7 +112,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		expect(body).toContain('<label for="genre-filter" class="block">Genre');
 	});
 
-	it('wires all eighteen filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
+	it('wires all twenty filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
 		const pageOnlySource = readFileSync(
 			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
 			'utf8',
@@ -125,7 +125,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		);
 		const pageSource = `${pageOnlySource}\n${historyPanelMarkup}`;
 		const selects = collectLabeledSelects(parse(pageSource, { modern: true }).fragment);
-		expect(selects).toHaveLength(18);
+		expect(selects).toHaveLength(20);
 
 		const wiredBindings = selects.map((select) => {
 			expect(
@@ -177,7 +177,11 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 			},
 			{
 				label: 'Tag',
-				boundState: 'bind:value={() => savedTag, (next) => setSavedTag(next)}',
+				boundState: 'bind:value={() => savedIncludeTagSelectValue(), (next) => addSavedIncludedTag(next)}',
+			},
+			{
+				label: 'Exclude tag',
+				boundState: 'bind:value={() => savedExcludeTagSelectValue(), (next) => addSavedExcludedTag(next)}',
 			},
 			{
 				label: 'Length',
@@ -217,7 +221,16 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 			},
 			{ label: 'Rating', boundState: 'readingHistoryRatingFilter' },
 			{ label: 'Source', boundState: 'readingHistorySourceFilter' },
-			{ label: 'Tag', boundState: 'readingHistoryTagFilter' },
+			{
+				label: 'Tag',
+				boundState:
+					'bind:value={() => readingHistoryIncludeTagSelectValue(), (next) => addReadingHistoryIncludedTag(next)}',
+			},
+			{
+				label: 'Exclude tag',
+				boundState:
+					'bind:value={() => readingHistoryExcludeTagSelectValue(), (next) => addReadingHistoryExcludedTag(next)}',
+			},
 			{ label: 'Recommendations', boundState: 'readingHistoryExclusionFilter' },
 			{ label: 'Format', boundState: 'readingHistoryFormatFilter' },
 			{ label: 'Sort by', boundState: 'readingHistorySort' },

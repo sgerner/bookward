@@ -760,6 +760,8 @@ def test_saved_view_query_kwargs_covers_all_preset_filter_keys_and_normalizes_aw
                 "release_status": "upcoming",
                 "sort": "score",
                 "tag": "cozy",
+                "tags": ["cozy", "france"],
+                "exclude_tags": ["dnf"],
                 "owned_only": True,
                 "book_format": "ebook",
                 "search_mode": "literal",
@@ -784,6 +786,8 @@ def test_saved_view_query_kwargs_covers_all_preset_filter_keys_and_normalizes_aw
         "source_id",
         "sort",
         "tag",
+        "tags",
+        "exclude_tags",
         "owned_only",
         "book_format",
         "search_mode",
@@ -793,8 +797,11 @@ def test_saved_view_query_kwargs_covers_all_preset_filter_keys_and_normalizes_aw
     assert set(discover_preset["filters"].keys()) == expected_preset_filter_keys
     assert set(saved_preset["filters"].keys()) == expected_preset_filter_keys
 
-    discover_kwargs, discover_tag = saved_view_query_kwargs(discover_preset, limit=25)
-    assert discover_tag == ""
+    discover_kwargs, discover_tags, discover_exclude_tags = saved_view_query_kwargs(
+        discover_preset, limit=25
+    )
+    assert discover_tags == []
+    assert discover_exclude_tags == []
     assert discover_kwargs["status"] == "recommended"
     assert discover_kwargs["limit"] == 25
     assert discover_kwargs["search"] == "orbital"
@@ -812,14 +819,54 @@ def test_saved_view_query_kwargs_covers_all_preset_filter_keys_and_normalizes_aw
     assert discover_kwargs["award"] == "Hugo Award"
     assert discover_kwargs["honor_level"] == "winner"
 
-    saved_kwargs, saved_tag = saved_view_query_kwargs(saved_preset, limit=25)
-    assert saved_tag == "cozy"
+    saved_kwargs, saved_tags, saved_exclude_tags = saved_view_query_kwargs(
+        saved_preset, limit=25
+    )
+    assert saved_tags == ["cozy", "france"]
+    assert saved_exclude_tags == ["dnf"]
     assert saved_kwargs["status"] == "saved"
     assert saved_kwargs["limit"] is None
     assert saved_kwargs["owned_only"] is True
     assert saved_kwargs["book_format"] == "ebook"
     assert saved_kwargs["award"] == "Booker Prize"
     assert saved_kwargs["honor_level"] == "shortlist"
+
+    # Legacy single-tag fallback, exclude-only presets, and conflict deduplication.
+    legacy_kwargs, legacy_tags, legacy_exclude = saved_view_query_kwargs(
+        {"id": "legacy", "name": "Legacy", "view": "saved", "filters": {"tag": "cozy"}},
+        limit=25,
+    )
+    assert legacy_tags == ["cozy"]
+    assert legacy_exclude == []
+    assert legacy_kwargs["limit"] is None
+
+    exclude_only_kwargs, exclude_only_tags, exclude_only_exclude = (
+        saved_view_query_kwargs(
+            {
+                "id": "exclude-only",
+                "name": "Exclude Only",
+                "view": "saved",
+                "filters": {"tags": [], "exclude_tags": ["dnf"]},
+            },
+            limit=25,
+        )
+    )
+    assert exclude_only_tags == []
+    assert exclude_only_exclude == ["dnf"]
+    assert exclude_only_kwargs["limit"] is None
+
+    conflict_kwargs, conflict_tags, conflict_exclude = saved_view_query_kwargs(
+        {
+            "id": "conflict",
+            "name": "Conflict",
+            "view": "saved",
+            "filters": {"tags": ["cozy"], "exclude_tags": ["COZY", "dnf"]},
+        },
+        limit=25,
+    )
+    assert conflict_tags == ["cozy"]
+    assert conflict_exclude == ["dnf"]
+    assert conflict_kwargs["limit"] is None
 
     # Empty, whitespace-only, and "all" award/honor_level values normalize to None.
     for raw_award, raw_honor in [
@@ -829,7 +876,7 @@ def test_saved_view_query_kwargs_covers_all_preset_filter_keys_and_normalizes_aw
         ("  ALL  ", "  ALL "),
         (None, None),
     ]:
-        normalized_kwargs, _ = saved_view_query_kwargs(
+        normalized_kwargs, _, _ = saved_view_query_kwargs(
             {
                 "id": "norm-test",
                 "name": "Norm Test",
@@ -871,6 +918,137 @@ def test_atom_saved_view_feed_rejects_history_preset():
         assert resp.status_code == 400
         assert "discover and shortlist" in resp.json()["detail"].lower()
 
+def test_atom_saved_view_feed_supports_multi_tag_intersections_and_exclusions():
+    client = TestClient(main.app)
+    headers = authenticated_headers()
+    account = profiles.resolve_session(headers["x-bookward-session"])
+    assert account is not None
+    profile_id = account["profile_id"]
+
+    _seed_profile_books(
+        profile_id,
+        discover_books=[],
+        shortlist_books=[
+            {
+                "title": "France Cozy Match",
+                "author": "A. One",
+                "dedupe_key": "france-cozy-match::a-one",
+                "score": 82.0,
+                "page_count": 200,
+                "tags": ["France", "cozy"],
+            },
+            {
+                "title": "France Cozy Longer",
+                "author": "D. Four",
+                "dedupe_key": "france-cozy-longer::d-four",
+                "score": 90.0,
+                "page_count": 440,
+                "tags": ["france", "cozy"],
+            },
+            {
+                "title": "France Cozy Excluded",
+                "author": "B. Two",
+                "dedupe_key": "france-cozy-excluded::b-two",
+                "score": 99.0,
+                "page_count": 110,
+                "tags": ["france", "COZY", "DNF"],
+            },
+            {
+                "title": "France Only",
+                "author": "C. Three",
+                "dedupe_key": "france-only::c-three",
+                "score": 95.0,
+                "page_count": 140,
+                "tags": ["france"],
+            },
+        ],
+    )
+    with profile_scope(profile_id):
+        save_saved_filter_presets(
+            [
+                {
+                    "id": "multi-tag-intersect-exclude",
+                    "name": "France Cozy Not DNF",
+                    "view": "saved",
+                    "filters": {
+                        "tags": ["france", "cozy"],
+                        "exclude_tags": ["dnf"],
+                    },
+                },
+                {
+                    "id": "multi-tag-intersect-exclude-shortest",
+                    "name": "France Cozy Not DNF Shortest",
+                    "view": "saved",
+                    "filters": {
+                        "tags": ["france", "cozy"],
+                        "exclude_tags": ["dnf"],
+                        "sort": "shortest",
+                    },
+                },
+                {
+                    "id": "exclude-only-dnf",
+                    "name": "Shortlist Without DNF",
+                    "view": "saved",
+                    "filters": {
+                        "tags": [],
+                        "exclude_tags": ["dnf"],
+                    },
+                },
+            ]
+        )
+
+    token = client.post(
+        "/api/settings/feed-tokens",
+        headers=headers,
+        json={"name": "Multi-Tag Reader"},
+    ).json()["token"]
+
+    intersect_resp = client.get(
+        f"/feeds/{token}/views/multi-tag-intersect-exclude.atom"
+    )
+    assert intersect_resp.status_code == 200
+    intersect_root = ET.fromstring(intersect_resp.content)
+    intersect_titles = [
+        entry.findtext("atom:title", namespaces=ATOM_NS)
+        for entry in intersect_root.findall("atom:entry", ATOM_NS)
+    ]
+    assert intersect_titles == ["France Cozy Longer", "France Cozy Match"]
+
+    shortest_limit_resp = client.get(
+        f"/feeds/{token}/views/multi-tag-intersect-exclude-shortest.atom?limit=1"
+    )
+    assert shortest_limit_resp.status_code == 200
+    shortest_limit_root = ET.fromstring(shortest_limit_resp.content)
+    shortest_limit_titles = [
+        entry.findtext("atom:title", namespaces=ATOM_NS)
+        for entry in shortest_limit_root.findall("atom:entry", ATOM_NS)
+    ]
+    assert shortest_limit_titles == ["France Cozy Match"]
+
+    exclude_resp = client.get(f"/feeds/{token}/views/exclude-only-dnf.atom")
+    assert exclude_resp.status_code == 200
+    exclude_root = ET.fromstring(exclude_resp.content)
+    exclude_titles = {
+        entry.findtext("atom:title", namespaces=ATOM_NS)
+        for entry in exclude_root.findall("atom:entry", ATOM_NS)
+    }
+    assert exclude_titles == {
+        "France Cozy Match",
+        "France Cozy Longer",
+        "France Only",
+    }
+
+    exclude_limit_resp = client.get(
+        f"/feeds/{token}/views/exclude-only-dnf.atom?limit=1"
+    )
+    assert exclude_limit_resp.status_code == 200
+    exclude_limit_root = ET.fromstring(exclude_limit_resp.content)
+    exclude_limit_titles = [
+        entry.findtext("atom:title", namespaces=ATOM_NS)
+        for entry in exclude_limit_root.findall("atom:entry", ATOM_NS)
+    ]
+    assert exclude_limit_titles == ["France Only"]
+
 
 def test_saved_view_query_kwargs_normalizes_all_shortlist_sorts():
     backend_sorts = {"score", "release_asc"}
@@ -888,9 +1066,9 @@ def test_saved_view_query_kwargs_normalizes_all_shortlist_sorts():
             },
             index=0,
         )
-        kwargs, tag_filter = saved_view_query_kwargs(preset, limit=15)
+        kwargs, included, excluded = saved_view_query_kwargs(preset, limit=15)
         post_sort = shortlist_post_sort_for_preset(preset)
-        assert tag_filter == ""
+        assert not included and not excluded
         assert kwargs["status"] == "saved"
         if sort_name in backend_sorts:
             assert kwargs["sort"] == sort_name
@@ -908,7 +1086,7 @@ def test_saved_view_query_kwargs_normalizes_all_shortlist_sorts():
         "view": "saved",
         "filters": {"sort": "  CUSTOM  "},
     }
-    spaced_kwargs, _ = saved_view_query_kwargs(spaced_preset, limit=10)
+    spaced_kwargs, _, _ = saved_view_query_kwargs(spaced_preset, limit=10)
     assert spaced_kwargs["sort"] == "score"
     assert spaced_kwargs["limit"] is None
     assert shortlist_post_sort_for_preset(spaced_preset) == "custom"
@@ -921,7 +1099,7 @@ def test_saved_view_query_kwargs_normalizes_all_shortlist_sorts():
             "view": "saved",
             "filters": {"sort": unknown_sort},
         }
-        fb_kwargs, _ = saved_view_query_kwargs(fallback_preset, limit=12)
+        fb_kwargs, _, _ = saved_view_query_kwargs(fallback_preset, limit=12)
         assert fb_kwargs["sort"] == "score"
         assert fb_kwargs["limit"] == 12
         assert shortlist_post_sort_for_preset(fallback_preset) is None
@@ -934,7 +1112,7 @@ def test_saved_view_query_kwargs_normalizes_all_shortlist_sorts():
             "view": "discover",
             "filters": {"sort": discover_sort},
         }
-        d_kwargs, _ = saved_view_query_kwargs(discover_preset, limit=20)
+        d_kwargs, _, _ = saved_view_query_kwargs(discover_preset, limit=20)
         assert d_kwargs["sort"] == discover_sort
         assert d_kwargs["limit"] == 20
         assert shortlist_post_sort_for_preset(discover_preset) is None
