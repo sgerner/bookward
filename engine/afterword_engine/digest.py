@@ -665,6 +665,9 @@ def _valid_email(value: str) -> bool:
     return bool(sep and local and domain and not any(c.isspace() for c in address))
 
 
+_ISO_WEEK_PERIOD_RE = re.compile(r"\A([0-9]{4})-W([0-9]{2})\Z")
+
+
 def period_key(at: datetime | None = None, timezone_name: str = "UTC") -> str:
     at = at or datetime.now(UTC)
     try:
@@ -673,6 +676,38 @@ def period_key(at: datetime | None = None, timezone_name: str = "UTC") -> str:
         local = at.astimezone(UTC)
     year, week, _ = local.isocalendar()
     return f"{year}-W{week:02d}"
+
+
+def _parse_period_key(value: str | None) -> tuple[int, int] | None:
+    """Parse a strict ISO-week period key (YYYY-Www, weeks 01..53) into (year, week)."""
+
+    if not isinstance(value, str):
+        return None
+    match = _ISO_WEEK_PERIOD_RE.match(value)
+    if not match:
+        return None
+    year = int(match.group(1))
+    week = int(match.group(2))
+    if year < 1 or not (1 <= week <= 53):
+        return None
+    return (year, week)
+
+
+def _upsert_last_period_if_newer(key: str, connection: sqlite3.Connection) -> bool:
+    """Advance digest_last_period monotonically when key is a newer valid ISO week."""
+
+    incoming = _parse_period_key(key)
+    if incoming is None:
+        return False
+    current_row = connection.execute(
+        "SELECT value FROM settings WHERE key='digest_last_period'"
+    ).fetchone()
+    current_value = str(current_row[0] or "") if current_row is not None else ""
+    current = _parse_period_key(current_value)
+    if current is not None and incoming <= current:
+        return False
+    upsert_setting("digest_last_period", key, connection=connection)
+    return True
 
 
 def digest_is_due(values: dict | None = None, at: datetime | None = None) -> bool:
@@ -1644,7 +1679,7 @@ def _mark_period_sent(
             )
         if resurfaced_quote_id is not None and resurfaced_quote_id > 0:
             mark_quote_surfaced(con, resurfaced_quote_id)
-        upsert_setting("digest_last_period", key, connection=con)
+        _upsert_last_period_if_newer(key, con)
 
 
 @fenced_async
@@ -1778,7 +1813,8 @@ async def send_digest(
         # matches, preventing a tight loop until the next week. Manual runs keep
         # the weekly schedule armed for books that arrive later in the week.
         if automatic:
-            upsert_setting("digest_last_period", key)
+            with transaction() as con:
+                _upsert_last_period_if_newer(key, con)
         return {"status": "skipped", "reason": "no_new_recommendations", "period": key, "items": 0, "deliveries": []}
     if not channels:
         if (

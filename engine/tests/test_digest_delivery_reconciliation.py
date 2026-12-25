@@ -1,3 +1,5 @@
+import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -7,6 +9,7 @@ from afterword_engine.database import (
     RestoreEpochError,
     current_restore_epoch,
     initialize,
+    private_settings,
     row,
     transaction,
     upsert_setting,
@@ -524,3 +527,222 @@ def test_prune_operational_tables_prunes_reconciled_failed_deliveries():
     assert result["pruned_notification_deliveries"] == 1
     assert row("SELECT id FROM notification_deliveries WHERE id='del-old-reconciled'") is None
     assert row("SELECT id FROM notification_deliveries WHERE id='del-protected'") is not None
+
+
+def test_parse_period_key_and_monotonic_upsert_iso_week_ordering():
+    initialize(seed_demo=False)
+
+    assert digest._parse_period_key("2025-W52") == (2025, 52)
+    assert digest._parse_period_key("2026-W01") == (2026, 1)
+    assert digest._parse_period_key("2026-W53") == (2026, 53)
+    assert digest._parse_period_key("2027-W01") == (2027, 1)
+
+    for invalid in (
+        None,
+        "",
+        "2026-W00",
+        "2026-W54",
+        "0000-W01",
+        "2026-W1",
+        "2026-w01",
+        " 2026-W01",
+        "2026-W01\n",
+        "test-abcdef123456",
+        "legacy-period",
+        "\u0662\u0660\u0662\u0666-W01",
+    ):
+        assert digest._parse_period_key(invalid) is None
+
+    def current_last_period() -> str:
+        stored = row("SELECT value FROM settings WHERE key='digest_last_period'")
+        return str(stored["value"]) if stored is not None else ""
+
+    # Malformed or test keys never overwrite an empty stored value.
+    upsert_setting("digest_last_period", "")
+    with transaction() as con:
+        assert digest._upsert_last_period_if_newer("test-abcdef123456", con) is False
+        assert digest._upsert_last_period_if_newer("not-a-period", con) is False
+    assert current_last_period() == ""
+
+    # Missing row is populated by a valid incoming key.
+    with transaction() as con:
+        con.execute("DELETE FROM settings WHERE key='digest_last_period'")
+        assert digest._upsert_last_period_if_newer("2025-W52", con) is True
+    assert current_last_period() == "2025-W52"
+
+    # Malformed stored value is replaced by a valid incoming key.
+    upsert_setting("digest_last_period", "legacy-unparseable")
+    with transaction() as con:
+        assert digest._upsert_last_period_if_newer("2025-W52", con) is True
+    assert current_last_period() == "2025-W52"
+
+    # Year boundary progression (2025-W52 -> 2026-W01) succeeds; reverse is blocked.
+    with transaction() as con:
+        assert digest._upsert_last_period_if_newer("2026-W01", con) is True
+        assert digest._upsert_last_period_if_newer("2025-W52", con) is False
+    assert current_last_period() == "2026-W01"
+
+    # Normal forward progression and equal-period no-op.
+    with transaction() as con:
+        assert digest._upsert_last_period_if_newer("2026-W52", con) is True
+        assert digest._upsert_last_period_if_newer("2026-W52", con) is False
+        assert digest._upsert_last_period_if_newer("2026-W53", con) is True
+    assert current_last_period() == "2026-W53"
+
+    # 53-week ISO year boundary (2026-W53 -> 2027-W01) succeeds; reverse is blocked.
+    with transaction() as con:
+        assert digest._upsert_last_period_if_newer("2027-W01", con) is True
+        assert digest._upsert_last_period_if_newer("2026-W53", con) is False
+    assert current_last_period() == "2027-W01"
+
+    # Malformed or test keys never overwrite an existing valid period.
+    with transaction() as con:
+        assert digest._upsert_last_period_if_newer("test-abcdef123456", con) is False
+        assert digest._upsert_last_period_if_newer("2028-W99", con) is False
+        assert digest._upsert_last_period_if_newer("", con) is False
+    assert current_last_period() == "2027-W01"
+
+
+def test_retry_historical_delivery_preserves_newer_digest_last_period(monkeypatch):
+    initialize(seed_demo=False)
+    due_at = datetime(2026, 12, 21, 9, 30, tzinfo=UTC)  # Monday of 2026-W52
+    assert digest.period_key(due_at, "UTC") == "2026-W52"
+
+    upsert_setting("digest_enabled", "true")
+    upsert_setting("digest_channels", "discord,webhook")
+    upsert_setting("digest_day", "1")
+    upsert_setting("digest_time", "09:00")
+    upsert_setting("digest_timezone", "UTC")
+    upsert_setting("digest_webhook_url", "https://example.com/hook")
+    upsert_setting("digest_last_period", "2026-W52")
+
+    with transaction() as con:
+        cand_51_id = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,normalized_key) VALUES(?,?,?)",
+                ("Book Fifty-One", "Author A", "book-fifty-one::author-a"),
+            ).lastrowid
+        )
+        cand_50_id = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,normalized_key) VALUES(?,?,?)",
+                ("Book Fifty", "Author B", "book-fifty::author-b"),
+            ).lastrowid
+        )
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+                ("Read Book", "Author R", 5, "2026-01-01", "manual"),
+            ).lastrowid
+        )
+        quote_51_id = int(
+            con.execute(
+                "INSERT INTO book_quotes(read_id,quote_text) VALUES(?,?)",
+                (read_id, "Quote from week 51"),
+            ).lastrowid
+        )
+        quote_50_id = int(
+            con.execute(
+                "INSERT INTO book_quotes(read_id,quote_text) VALUES(?,?)",
+                (read_id, "Quote from week 50"),
+            ).lastrowid
+        )
+
+        # Current week 2026-W52 has discord sent but webhook absent so digest_is_due
+        # would flip to True if digest_last_period regressed.
+        _insert_delivery(
+            con,
+            "del-w52-discord",
+            period_key="2026-W52",
+            channel="discord",
+            status="sent",
+            attempts=1,
+            sent_at="2026-12-21 09:05:00",
+        )
+
+        # Historical weeks 2026-W51 and 2026-W50 have discord sent and webhook failed.
+        for period, cand_id, quote_id, suffix in (
+            ("2026-W51", cand_51_id, quote_51_id, "w51"),
+            ("2026-W50", cand_50_id, quote_50_id, "w50"),
+        ):
+            _insert_delivery(
+                con,
+                f"del-{suffix}-discord",
+                period_key=period,
+                channel="discord",
+                status="sent",
+                attempts=1,
+                sent_at="2026-12-14 09:05:00",
+            )
+            stored_payload = {
+                "period": period,
+                digest._DELIVERY_PAYLOAD_RESURFACED_QUOTE_ID_KEY: quote_id,
+            }
+            con.execute(
+                "INSERT INTO notification_deliveries("
+                "id,period_key,channel,status,recipient,payload,candidate_ids,attempts,error"
+                ") VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    f"del-{suffix}-webhook",
+                    period,
+                    "webhook",
+                    "failed",
+                    "https://example.com/hook",
+                    json.dumps(stored_payload),
+                    json.dumps([cand_id]),
+                    1,
+                    "Temporary outage",
+                ),
+            )
+
+    sent_payloads: list[dict] = []
+
+    async def fake_send_webhook(_config: dict, payload: dict) -> None:
+        sent_payloads.append(payload)
+
+    monkeypatch.setattr(digest, "_send_webhook", fake_send_webhook)
+
+    assert digest.digest_is_due(private_settings(), at=due_at) is False
+
+    for delivery_id in ("del-w51-webhook", "del-w50-webhook"):
+        result = asyncio.run(digest.retry_delivery(delivery_id, values=private_settings()))
+        assert result == {"id": delivery_id, "status": "sent"}
+        assert row("SELECT value FROM settings WHERE key='digest_last_period'")["value"] == "2026-W52"
+        assert digest.safe_digest_settings(private_settings())["last_period"] == "2026-W52"
+        assert digest.digest_is_due(private_settings(), at=due_at) is False
+
+    assert len(sent_payloads) == 2
+    assert row("SELECT first_period FROM digest_items WHERE candidate_id=?", (cand_51_id,)) == {
+        "first_period": "2026-W51"
+    }
+    assert row("SELECT first_period FROM digest_items WHERE candidate_id=?", (cand_50_id,)) == {
+        "first_period": "2026-W50"
+    }
+    assert row("SELECT last_surfaced_at FROM book_quotes WHERE id=?", (quote_51_id,))[
+        "last_surfaced_at"
+    ] is not None
+    assert row("SELECT last_surfaced_at FROM book_quotes WHERE id=?", (quote_50_id,))[
+        "last_surfaced_at"
+    ] is not None
+
+
+def test_automatic_send_digest_no_new_recommendations_is_monotonic(monkeypatch):
+    initialize(seed_demo=False)
+    upsert_setting("digest_last_period", "2026-W52")
+    values = {
+        "digest_enabled": "true",
+        "digest_channels": "webhook",
+        "digest_webhook_url": "https://example.com/hook",
+    }
+
+    monkeypatch.setattr(digest, "period_key", lambda **_kwargs: "2026-W51")
+    older_result = asyncio.run(digest.send_digest(values, automatic=True))
+    assert older_result["status"] == "skipped"
+    assert older_result["reason"] == "no_new_recommendations"
+    assert row("SELECT value FROM settings WHERE key='digest_last_period'")["value"] == "2026-W52"
+
+    monkeypatch.setattr(digest, "period_key", lambda **_kwargs: "2026-W53")
+    newer_result = asyncio.run(digest.send_digest(values, automatic=True))
+    assert newer_result["status"] == "skipped"
+    assert newer_result["reason"] == "no_new_recommendations"
+    assert row("SELECT value FROM settings WHERE key='digest_last_period'")["value"] == "2026-W53"
