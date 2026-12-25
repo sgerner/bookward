@@ -246,6 +246,7 @@ def test_stale_or_forged_selections_are_rejected_as_a_unit(client, monkeypatch):
     ]:
         assert client.post(IMPORT, json={"keys": invalid}).status_code == status
     monkeypatch.setattr(settings, "community_ratings_enabled", False)
+    assert main.safe_settings(include_api_tokens=False)["community_ratings_enabled"] is False
     assert client.post(PREVIEW).status_code == 409
     assert client.post(IMPORT, json={"keys": [keys[0]]}).status_code == 409
     assert _counts() == before

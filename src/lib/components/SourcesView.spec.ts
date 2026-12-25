@@ -96,12 +96,16 @@ const createReaderData = (sources: PageSource[]): ReaderPageData =>
     profile: baseProfile,
   }) as unknown as ReaderPageData;
 
-const renderSourcesView = (formState: FormState, sources: PageSource[] = [sampleSource]) =>
+const renderSourcesView = (
+  formState: FormState,
+  sources: PageSource[] = [sampleSource],
+  profile: PageProfile = baseProfile,
+) =>
   render(SourcesView, {
     props: {
       data: createReaderData(sources),
       sources,
-      profile: baseProfile,
+      profile,
       formState,
       activeView: "sources",
       defaultSourceEnabled: true,
@@ -508,6 +512,20 @@ describe("SourcesView OPML export scope & filtered bulk pause/resume controls", 
 });
 
 describe("SourcesView rating picks", () => {
+  it("omits the preview when community ratings are disabled and blocks stale results", () => {
+    const profile = { ...baseProfile, community_ratings_enabled: false };
+    const browse = renderSourcesView({ ratingPicks: [] }, [], profile);
+    expect(browse.body).toContain("Community ratings are disabled");
+    expect(browse.body).not.toContain("Preview suggestions");
+    const { body } = renderSourcesView(
+      { opmlImport: { imported: 0, duplicates: 0, skipped: 0, skipReasons: [] } },
+      [],
+      profile,
+    );
+    expect(body).toContain("import-mode-tab-paste");
+    expect(body).not.toContain("import-mode-tab-ratings");
+  });
+
   it("reviews titles, authors and flags before allowing any import", () => {
     const { body } = renderSourcesView({
       ratingPicks: [{

@@ -227,6 +227,7 @@ type Overview = {
     last_attempted_at?: string | null;
   }>;
   settings: {
+    community_ratings_enabled?: boolean;
     embedding_backend: string;
     embedding_model: string;
     embedding_url: string;
@@ -960,6 +961,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           default_source_enabled: 1,
           librar_url: "",
           librar_connected: 0,
+          community_ratings_enabled: false,
           embedding_backend: "local",
           embedding_model: "",
           embedding_url: "",

@@ -114,9 +114,12 @@ def _score_policy() -> str:
     # A scheduled sync must not reuse rankings made with an older policy,
     # or with a public reference that is now disabled or unavailable.
     from .book_reference import REFERENCE_SHA256, configured_book_reference
+    from .config import settings
     from .scoring_evidence import SCORING_POLICY_VERSION
 
-    reference = REFERENCE_SHA256 if configured_book_reference() is not None else "off"
+    reference = "off"
+    if settings.community_ratings_enabled:
+        reference = REFERENCE_SHA256 if configured_book_reference() is not None else "catalog"
     return f"{SCORING_POLICY_VERSION}:{reference}"
 
 

@@ -25701,6 +25701,7 @@ def safe_settings(
     result = {
         "embedding_backend": embedding_backend,
         "embedding_model": embedding_model,
+        "community_ratings_enabled": settings.community_ratings_enabled,
         "embedding_url": private.get("embedding_url", settings.embedding_url),
         "embedding_api_key_set": bool(private.get("embedding_api_key")),
         "librarr_url": private.get("librarr_url", ""),

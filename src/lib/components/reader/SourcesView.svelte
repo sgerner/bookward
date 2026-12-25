@@ -876,6 +876,11 @@
     { value: "url", label: "Web URL" },
     { value: "opml", label: "OPML" },
   ];
+  const visibleImportModes = $derived(
+    profile.community_ratings_enabled === false && importMode !== "ratings"
+      ? importModes.filter((mode) => mode.value !== "ratings")
+      : importModes,
+  );
 
   $effect(() => {
     const targetId =
@@ -1944,7 +1949,7 @@
           class={`mx-auto transition-[max-width] duration-200 ${importMode === "check" && (bookSearchResults.length > 0 || activeBookCheck) ? "max-w-5xl" : "max-w-2xl"}`}
         >
 <SegmentedTabs
-            tabs={importModes}
+            tabs={visibleImportModes}
             bind:value={importMode}
             ariaLabel="Import method"
             idPrefix="import-mode-tab"
@@ -2129,6 +2134,8 @@
                     </div>
                   </form>
                   </section>
+                {:else if importMode === "ratings" && profile.community_ratings_enabled === false}
+                  <InlineAlert message="Community ratings are disabled for this installation." />
                 {:else if importMode === "ratings"}
                   <section aria-labelledby="sources-ratings-heading" class="space-y-4 text-sm">
                     <div class="space-y-1.5">
