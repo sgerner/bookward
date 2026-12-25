@@ -6,6 +6,7 @@ import logging
 import re
 import shutil
 import sqlite3
+import threading
 from collections import namedtuple
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,7 +25,9 @@ from afterword_engine.database import (
     MIGRATIONS,
     OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION,
     SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION,
+    ProfileDeletedError,
     connect,
+    database_lock,
     initialize,
     transaction,
 )
@@ -2175,3 +2178,222 @@ def test_outcome_and_exposure_queries_use_migration_43_indexes(database):
             in history_evidence_delete_plan
         )
         assert "SCAN recommendation_evidence_outcomes" not in history_evidence_delete_plan
+
+
+def test_compact_database_fails_fast_when_profile_backup_lock_held(
+    tmp_path: Path, monkeypatch
+):
+    db_path = tmp_path / "compact-lock-busy.db"
+    backup_dir = tmp_path / "backups"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", str(backup_dir))
+    initialize(seed_demo=False)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hold_backup_lock() -> None:
+        with backups._profile_backup_lock(db_path):
+            entered.set()
+            release.wait(timeout=5.0)
+
+    holder = threading.Thread(target=hold_backup_lock, daemon=True)
+    holder.start()
+    assert entered.wait(timeout=2.0)
+
+    sqlite_touched = False
+    orig_backups_connect = backups.connect
+    orig_sqlite_connect = backups.sqlite3.connect
+
+    def guard_connect(*args, **kwargs):
+        nonlocal sqlite_touched
+        sqlite_touched = True
+        return orig_backups_connect(*args, **kwargs)
+
+    def guard_sqlite_connect(*args, **kwargs):
+        nonlocal sqlite_touched
+        sqlite_touched = True
+        return orig_sqlite_connect(*args, **kwargs)
+
+    try:
+        monkeypatch.setattr(backups, "connect", guard_connect)
+        monkeypatch.setattr(backups.sqlite3, "connect", guard_sqlite_connect)
+        with pytest.raises(
+            backups.BackupError, match="backup, restore, or compaction operation"
+        ):
+            backups.compact_database()
+        assert sqlite_touched is False
+
+        monkeypatch.setattr(backups, "connect", orig_backups_connect)
+        monkeypatch.setattr(backups.sqlite3, "connect", orig_sqlite_connect)
+        with TestClient(app, headers=authenticated_headers()) as client:
+            resp = client.post("/api/backups/compact", json={})
+            assert resp.status_code == 400
+            assert "backup, restore, or compaction operation" in resp.json()["detail"]
+    finally:
+        release.set()
+        holder.join(timeout=2.0)
+
+
+def test_compact_database_incremental_loop_respects_step_cap(
+    tmp_path: Path, monkeypatch
+):
+    db_path = tmp_path / "compact-step-cap.db"
+    backup_dir = tmp_path / "backups"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", str(backup_dir))
+    initialize(seed_demo=False)
+
+    monkeypatch.setattr(backups, "INCREMENTAL_VACUUM_MAX_STEPS", 4)
+    step_calls = 0
+
+    def fake_reclaim_step(live_path: Path, *, max_pages: int = backups.INCREMENTAL_VACUUM_STEP_PAGES) -> int:
+        nonlocal step_calls
+        step_calls += 1
+        assert live_path == db_path
+        return max_pages
+
+    monkeypatch.setattr(backups, "_reclaim_incremental_pages_step", fake_reclaim_step)
+
+    result = backups.compact_database()
+    assert step_calls == 4
+    assert result["migrated_auto_vacuum"] is False
+    assert result["auto_vacuum_mode"] == "incremental"
+    assert isinstance(result["status"], dict)
+    assert result["after_bytes"] == result["status"]["live_size_bytes"]
+
+
+def test_compact_database_stops_between_steps_on_stop_lock_restore_and_delete(
+    tmp_path: Path, monkeypatch
+):
+    db_path = tmp_path / "compact-interrupts.db"
+    backup_dir = tmp_path / "backups"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", str(backup_dir))
+    initialize(seed_demo=False)
+
+    monkeypatch.setattr(backups, "INCREMENTAL_VACUUM_MAX_STEPS", 10)
+    lock = database_lock(db_path)
+
+    # 1. Stop requested mid-loop
+    stop_flag = False
+    step_calls = 0
+    exclusive_entered = False
+    orig_enter = type(lock).__enter__
+
+    def track_enter(self):
+        nonlocal exclusive_entered
+        if self is lock:
+            exclusive_entered = True
+        return orig_enter(self)
+
+    def reclaim_then_stop(live_path: Path, *, max_pages: int = backups.INCREMENTAL_VACUUM_STEP_PAGES) -> int:
+        nonlocal step_calls, stop_flag
+        step_calls += 1
+        stop_flag = True
+        return max_pages
+
+    monkeypatch.setattr(type(lock), "__enter__", track_enter)
+    monkeypatch.setattr(backups, "_reclaim_incremental_pages_step", reclaim_then_stop)
+    monkeypatch.setattr(backups, "_backup_stop_requested", lambda _stop=None: stop_flag)
+
+    res = backups.compact_database()
+    assert step_calls == 1
+    assert exclusive_entered is False
+    assert isinstance(res["status"], dict)
+
+    # 2. database_lock.is_locked() becomes True mid-loop
+    monkeypatch.setattr(backups, "_backup_stop_requested", lambda _stop=None: False)
+    locked_flag = False
+    step_calls = 0
+    exclusive_entered = False
+
+    def reclaim_then_lock(live_path: Path, *, max_pages: int = backups.INCREMENTAL_VACUUM_STEP_PAGES) -> int:
+        nonlocal step_calls, locked_flag
+        step_calls += 1
+        locked_flag = True
+        return max_pages
+
+    monkeypatch.setattr(backups, "_reclaim_incremental_pages_step", reclaim_then_lock)
+    monkeypatch.setattr(lock, "is_locked", lambda: locked_flag)
+
+    res = backups.compact_database()
+    assert step_calls == 1
+    assert exclusive_entered is False
+    assert isinstance(res["status"], dict)
+
+    # 3. Restore journal appears mid-loop
+    monkeypatch.setattr(lock, "is_locked", lambda: False)
+    journal_flag = False
+    step_calls = 0
+    exclusive_entered = False
+
+    def reclaim_then_journal(live_path: Path, *, max_pages: int = backups.INCREMENTAL_VACUUM_STEP_PAGES) -> int:
+        nonlocal step_calls, journal_flag
+        step_calls += 1
+        journal_flag = True
+        return max_pages
+
+    monkeypatch.setattr(backups, "_reclaim_incremental_pages_step", reclaim_then_journal)
+    monkeypatch.setattr(backups, "_has_restore_journal", lambda *_a, **_kw: journal_flag)
+
+    res = backups.compact_database()
+    assert step_calls == 1
+    assert exclusive_entered is False
+    assert isinstance(res["status"], dict)
+
+    # 4. Profile deleted mid-loop
+    monkeypatch.setattr(backups, "_has_restore_journal", lambda *_a, **_kw: False)
+    deleted_flag = False
+    step_calls = 0
+    exclusive_entered = False
+
+    def reclaim_then_delete(live_path: Path, *, max_pages: int = backups.INCREMENTAL_VACUUM_STEP_PAGES) -> int:
+        nonlocal step_calls, deleted_flag
+        step_calls += 1
+        deleted_flag = True
+        return max_pages
+
+    monkeypatch.setattr(backups, "_reclaim_incremental_pages_step", reclaim_then_delete)
+    monkeypatch.setattr(backups, "is_database_deleted", lambda _p=None: deleted_flag)
+
+    with pytest.raises(ProfileDeletedError):
+        backups.compact_database()
+    assert step_calls == 1
+    assert exclusive_entered is False
+
+
+def test_compact_endpoint_computes_backup_status_once(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "compact-status-once.db"
+    backup_dir = tmp_path / "backups"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", str(backup_dir))
+    initialize(seed_demo=False)
+
+    orig_backup_status = backups.backup_status
+    status_calls = 0
+
+    def counted_backup_status() -> dict:
+        nonlocal status_calls
+        status_calls += 1
+        return orig_backup_status()
+
+    monkeypatch.setattr(backups, "backup_status", counted_backup_status)
+    monkeypatch.setattr(main_module, "backup_status", counted_backup_status)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        resp = client.post("/api/backups/compact", json={})
+        assert resp.status_code == 200, resp.text
+        payload = resp.json()
+
+    assert status_calls == 1
+    assert set(payload.keys()) >= {
+        "before_bytes",
+        "after_bytes",
+        "reclaimed_bytes",
+        "migrated_auto_vacuum",
+        "auto_vacuum_mode",
+        "status",
+    }
+    assert payload["after_bytes"] == payload["status"]["live_size_bytes"]
+

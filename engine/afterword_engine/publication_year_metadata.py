@@ -169,6 +169,7 @@ def _fetch_entity_ledger_rows(db, entity_type: str, entity_ids: Sequence[int]):
 def _fetch_read_metadata(db, read_ids: Sequence[int]):
     found: dict[int, dict[str, Any]] = {}
     in_worker = threading.current_thread() is not threading.main_thread()
+    include_identity_provider = True
     for start in range(0, len(read_ids), _QUERY_BATCH_SIZE):
         if in_worker and start:
             time.sleep(_WORKER_YIELD_SECONDS)
@@ -176,11 +177,30 @@ def _fetch_read_metadata(db, read_ids: Sequence[int]):
         if not batch:
             continue
         marks = ",".join("?" for _ in batch)
-        rows = db.execute(
-            "SELECT read_id,verified_work_id,identity_hash,release_date,metadata_provenance "
-            "FROM read_metadata WHERE read_id IN (" + marks + ")",
-            tuple(batch),
-        ).fetchall()
+        if include_identity_provider:
+            try:
+                rows = db.execute(
+                    "SELECT read_id,verified_work_id,identity_provider,"
+                    "identity_provider_id,identity_hash,release_date,metadata_provenance "
+                    "FROM read_metadata WHERE read_id IN (" + marks + ")",
+                    tuple(batch),
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                err = str(exc).casefold()
+                if "no such column:" not in err or "identity_provider" not in err:
+                    raise
+                include_identity_provider = False
+                rows = db.execute(
+                    "SELECT read_id,verified_work_id,identity_hash,release_date,metadata_provenance "
+                    "FROM read_metadata WHERE read_id IN (" + marks + ")",
+                    tuple(batch),
+                ).fetchall()
+        else:
+            rows = db.execute(
+                "SELECT read_id,verified_work_id,identity_hash,release_date,metadata_provenance "
+                "FROM read_metadata WHERE read_id IN (" + marks + ")",
+                tuple(batch),
+            ).fetchall()
         found.update({int(row["read_id"]): dict(row) for row in rows})
     return found
 
@@ -369,7 +389,21 @@ def attach_publication_years(
         if identity_matches and metadata is not None:
             work_id = _strict_work_id(metadata.get("verified_work_id"))
             current_work_id = book_openlibrary_work_id(read)
-            if work_id and (not current_work_id or current_work_id == work_id):
+            provider = str(metadata.get("identity_provider") or "").strip().casefold()
+            if provider:
+                provider_work_id = book_openlibrary_work_id(
+                    {"openlibrary_work_id": metadata.get("identity_provider_id") or ""}
+                )
+                provider_verified = (
+                    provider == "openlibrary" and provider_work_id == work_id
+                )
+            else:
+                provider_verified = read[PUBLICATION_YEAR_FIELD] is not None
+            if (
+                work_id
+                and provider_verified
+                and (not current_work_id or current_work_id == work_id)
+            ):
                 read["publication_work_id"] = work_id
     max_work_year = datetime.now(UTC).date().year + 1
     for idx, candidate in enumerate(mutable_candidates):

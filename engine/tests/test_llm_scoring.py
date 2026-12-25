@@ -1,12 +1,13 @@
 import asyncio
 import json
+import logging
 
 import anthropic
 import httpx2
 import numpy as np
 import pytest
 
-from afterword_engine import jobs, llm_scoring
+from afterword_engine import jobs, llm_scoring, profiles
 from afterword_engine.config import settings
 from afterword_engine.database import connect, initialize, rows, transaction
 from afterword_engine.main import handle_job
@@ -17,6 +18,7 @@ from afterword_engine.scoring_evidence import (
     load_scoring_batch,
     verify_scoring_batch_replay,
 )
+from afterword_engine.tenancy import profile_scope
 
 MODEL = "claude-sonnet-5-6"
 
@@ -61,13 +63,19 @@ def library(tmp_path, monkeypatch):
     return {row["title"]: row["id"] for row in rows("SELECT id,title FROM candidates")}
 
 
-def api(requests, ratings, *, status=200, stop_reason="end_turn", save=50):
+def api(requests, ratings, *, status=200, stop_reason="end_turn", save=50, on_request=None):
     def respond(request):
         requests.append(json.loads(request.content))
-        # A list gives one status per request; None drops the connection.
+        if on_request is not None:
+            on_request(len(requests))
+        # A list gives one status or exception per request; None drops the connection.
         code = status[len(requests) - 1] if isinstance(status, list) else status
         if code is None:
             raise httpx2.ConnectError("dropped")
+        if isinstance(code, BaseException):
+            raise code
+        if isinstance(code, type) and issubclass(code, BaseException):
+            raise code("dropped")
         if code != 200:
             return httpx2.Response(
                 code, json={"type": "error", "error": {"type": "x", "message": "x"}}
@@ -236,17 +244,205 @@ def run_job(monkeypatch, client):
 
 
 @pytest.mark.parametrize(
-    ("status", "error", "refunded"),
-    [(529, "HTTP 529", True), (None, "connection error", False)],
+    ("status", "error", "refunded", "log_fragment"),
+    [
+        (529, "HTTP 529", True, "HTTP 529"),
+        (
+            httpx2.ConnectError,
+            "connection error before request was sent",
+            True,
+            "reservation refunded",
+        ),
+        (
+            httpx2.ConnectTimeout,
+            "connection error before request was sent",
+            True,
+            "reservation refunded",
+        ),
+        (
+            httpx2.PoolTimeout,
+            "connection error before request was sent",
+            True,
+            "reservation refunded",
+        ),
+        (
+            httpx2.ProxyError,
+            "connection error before request was sent",
+            True,
+            "reservation refunded",
+        ),
+        (httpx2.ReadTimeout, "timeout", False, "budget reservation kept"),
+        (httpx2.WriteTimeout, "timeout", False, "budget reservation kept"),
+        (httpx2.ReadError, "connection error", False, "budget reservation kept"),
+        (httpx2.RemoteProtocolError, "connection error", False, "budget reservation kept"),
+    ],
 )
-def test_api_errors_fail_the_job_without_a_retry(library, monkeypatch, status, error, refunded):
+def test_api_errors_fail_the_job_without_a_retry(
+    library, monkeypatch, caplog, status, error, refunded, log_fragment
+):
     requests = []
-    job = run_job(monkeypatch, api(requests, [], status=status))
+    with caplog.at_level(logging.WARNING, logger=llm_scoring.LOGGER.name):
+        job = run_job(monkeypatch, api(requests, [], status=status))
     assert (job["status"], job["attempts"]) == ("failed", 1)
     assert error in job["error"]
     assert len(requests) == 1
-    # A rejected request is not billed; a dropped one may be.
+    # Rejected and pre-transmission failures are refunded; post-transmission ones keep the hold.
     assert (spent() == 0) is refunded
+    assert any(log_fragment in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("error_factory", "expected_error"),
+    [
+        (
+            lambda req: anthropic.APIConnectionError(request=req),
+            "connection error",
+        ),
+        (
+            lambda req: anthropic.APITimeoutError(request=req),
+            "timeout",
+        ),
+    ],
+)
+def test_unknown_cause_connection_errors_keep_reservation(
+    library, caplog, error_factory, expected_error
+):
+    req = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+
+    class UnknownCauseClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        class messages:
+            @staticmethod
+            async def create(**_kwargs):
+                raise error_factory(req)
+
+    with caplog.at_level(logging.WARNING, logger=llm_scoring.LOGGER.name):
+        with pytest.raises(RuntimeError, match=expected_error):
+            refresh(UnknownCauseClient())
+    assert spent() > 0
+    assert any("budget reservation kept" in record.getMessage() for record in caplog.records)
+
+
+def test_cancelled_in_flight_request_keeps_reservation(library):
+    class CancellingClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        class messages:
+            @staticmethod
+            async def create(**_kwargs):
+                raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        refresh(CancellingClient())
+    assert spent() > 0
+
+
+@pytest.mark.parametrize("exc_cls", [httpx2.ConnectError, httpx2.ConnectTimeout])
+def test_repeated_pre_transmission_errors_do_not_exhaust_budget_for_other_profiles(
+    library, monkeypatch, exc_cls
+):
+    monkeypatch.setattr(settings, "llm_scoring_monthly_budget_usd", 0.50)
+
+    other_account = profiles.create_account("second-reader", "password-for-second-reader")
+    other_profile_id = other_account["profile_id"]
+    with profile_scope(other_profile_id):
+        initialize()
+        with transaction() as con:
+            con.execute("DELETE FROM candidates")
+            source_id = con.execute(
+                "SELECT id FROM sources WHERE url='builtin://upcoming'"
+            ).fetchone()[0]
+            for index in range(25):
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,'test')",
+                    (
+                        f"Other Read {index}",
+                        f"Other Writer {index}",
+                        1 + index % 5,
+                        f"2025-02-{index + 1:02d}",
+                    ),
+                )
+            for name in ("Delta", "Epsilon", "Zeta"):
+                cursor = con.execute(
+                    "INSERT INTO candidates(title,author,description,genres,status,normalized_key,source_id) "
+                    "VALUES(?,?,?,?,'recommended',?,?)",
+                    (name, f"{name} Author", "A description.", '["Fiction"]', name, source_id),
+                )
+                con.execute(
+                    "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.85 "
+                    "WHERE candidate_id=?",
+                    (cursor.lastrowid,),
+                )
+
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="connection error before request was sent"):
+            refresh(api([], [], status=exc_cls))
+    assert spent() == 0.0
+
+    with profile_scope(other_profile_id):
+        requests = []
+        result = refresh(api(requests, [(1, 4.5), (2, 3.5), (3, 2.5)]))
+        assert result["scored"] == 3
+        assert len(requests) == 1
+        assert len(rows("SELECT 1 FROM predicted_ratings")) == 3
+    assert spent() > 0
+
+
+def test_refresh_stops_between_batches_when_worker_stop_requested(library, monkeypatch):
+    monkeypatch.setattr(llm_scoring, "BATCH_SIZE", 1)
+    requests = []
+    reserve_calls = 0
+    real_reserve_spend = llm_scoring.reserve_spend
+
+    def counting_reserve(month, amount):
+        nonlocal reserve_calls
+        reserve_calls += 1
+        return real_reserve_spend(month, amount)
+
+    monkeypatch.setattr(llm_scoring, "reserve_spend", counting_reserve)
+
+    async def run():
+        stop = asyncio.Event()
+        client = api(
+            requests,
+            [(1, 4.5)],
+            on_request=lambda count: stop.set() if count == 1 else None,
+        )
+        monkeypatch.setattr(llm_scoring.anthropic, "AsyncAnthropic", lambda **_: client)
+        job_id = jobs.enqueue_job(llm_scoring.JOB_KIND)
+        worker = asyncio.create_task(jobs.worker_loop(handle_job, stop, max_concurrency=1))
+        async with asyncio.timeout(10):
+            await worker
+        return rows("SELECT * FROM jobs WHERE id=?", (job_id,))[0]
+
+    job = asyncio.run(run())
+    assert job["status"] == "complete"
+    payload = json.loads(job["result"])
+    assert payload["stopped"] is True
+    assert payload["scored"] == 1
+    assert payload["score_job_id"]
+    assert len(requests) == 1
+    assert reserve_calls == 1
+    assert len(rows("SELECT 1 FROM predicted_ratings")) == 1
+    assert rows("SELECT 1 FROM jobs WHERE kind='score' AND status='queued'")
+
+
+def test_refresh_stops_before_first_batch_when_already_stopped(library, monkeypatch):
+    monkeypatch.setattr(llm_scoring, "current_job_stop_requested", lambda: True)
+    requests = []
+    result = refresh(api(requests, [(1, 4.5)]))
+    assert result == {"scored": 0, "usd": 0.0, "stopped": True}
+    assert requests == []
+    assert spent() == 0.0
 
 
 def test_a_later_batch_failure_keeps_the_earlier_batch(library, monkeypatch):
