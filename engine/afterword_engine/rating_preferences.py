@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from .identity import canonical_series_key, derive_series_metadata
+from .lexical import title_terms
 from .subjects import preference_subjects, resolve_subject_label
 
 
@@ -42,36 +43,47 @@ class RatingPreferences:
     series: tuple[str, ...]
     subjects: tuple[tuple[str, ...], ...]
     totals: Mapping[str, tuple[int, float, int]]
+    titles: tuple[tuple[str, ...], ...]
+    title_support: Mapping[str, int]
 
     @classmethod
-    def from_reads(cls, reads: Iterable[Mapping[str, Any]], ratings: np.ndarray) -> RatingPreferences:
-        series, subjects = [], []
+    def from_reads(
+        cls, reads: Iterable[Mapping[str, Any]], ratings: np.ndarray, *, exact_words: bool = False,
+    ) -> RatingPreferences:
+        series, subjects, titles = [], [], []
         in_worker = threading.current_thread() is not threading.main_thread()
         for i, read in enumerate(reads):
             if in_worker and i and i % 64 == 0:
                 time.sleep(0.0002)
             series.append(_series_key(read))
             subjects.append(tuple(preference_subjects(read.get("catalog_subjects") or read.get("genres"))))
-        return cls._build(tuple(series), tuple(subjects), ratings)
+            titles.append(title_terms(read.get("title")) if exact_words else ())
+        return cls._build(tuple(series), tuple(subjects), tuple(titles), ratings)
 
     @classmethod
     def _build(
         cls,
         series: tuple[str, ...],
         subjects: tuple[tuple[str, ...], ...],
+        titles: tuple[tuple[str, ...], ...],
         ratings: np.ndarray,
     ) -> RatingPreferences:
         totals: dict[str, tuple[int, float, int]] = {}
-        for keys, rating in zip(subjects, ratings, strict=True):
+        title_support: dict[str, int] = {}
+        for keys, terms, rating in zip(subjects, titles, ratings, strict=True):
+            sign = _interest(rating)
             for key in keys:
                 count, total, support = totals.get(key, (0, 0.0, 0))
-                totals[key] = count + 1, total + float(rating), support + _interest(rating)
-        return cls(series, subjects, MappingProxyType(totals))
+                totals[key] = count + 1, total + float(rating), support + sign
+            for term in terms:
+                title_support[term] = title_support.get(term, 0) + sign
+        return cls(series, subjects, MappingProxyType(totals), titles, MappingProxyType(title_support))
 
     def subset(self, indices: list[int], ratings: np.ndarray) -> RatingPreferences:
         return self._build(
             tuple(self.series[i] for i in indices),
             tuple(self.subjects[i] for i in indices),
+            tuple(self.titles[i] for i in indices),
             ratings,
         )
 
@@ -137,7 +149,20 @@ class RatingPreferences:
             net = sum(support for support, _ in interests) / math.sqrt(topic_count)
             interest_points = topic_weight * max(-6, min(6, 2.5 * math.asinh(net)))
         subject_points = relative_points + interest_points
-        points = author_points + series_points + subject_points
+        # Title-only imports can lack every subject. A shared title word
+        # still matters when a long candidate synopsis dilutes its cosine.
+        # Let this weak cue decay faster than an actual shared subject.
+        title_points = 0.0
+        if topic_weight and self.title_support and (terms := title_terms(candidate.get("title"))):
+            overlap = 0.0
+            for term in terms:
+                support = self.title_support.get(term, 0)
+                for i in excluded:
+                    if term in self.titles[i]:
+                        support -= _interest(ratings[i])
+                overlap += math.asinh(support)
+            title_points = topic_weight ** 2 * max(-6, min(6, 4 * overlap / math.sqrt(len(terms))))
+        points = author_points + series_points + subject_points + title_points
         points = min(_MAX_POINTS, max(-_MAX_POINTS, points))
         if abs(points) < 0.05:
             return 0.0, ""

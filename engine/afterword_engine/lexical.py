@@ -66,6 +66,21 @@ def word_weights(text: str) -> dict[str, float]:
     return {token: n / norm for token, n in counts.items()}
 
 
+_TITLE_NOISE = frozenset(
+    "book books kindle edition editions series novel novels volume complete trilogy saga stories "
+    "story author award bestselling best selling york times part fiction collection guide audio "
+    "audiobook unabridged paperback hardcover illustrated omnibus".split()
+)
+
+
+def title_terms(title: object) -> tuple[str, ...]:
+    """Distinct content words only, preserving order for deterministic sums."""
+    return tuple(dict.fromkeys(
+        token for token in _analyzer()(str(title or ""))
+        if len(token) >= 4 and token.isalpha() and token not in _TITLE_NOISE
+    ))
+
+
 def _terms(rows: Iterable[Mapping[str, Any]]):
     worker = threading.current_thread() is not threading.main_thread()
     for i, row in enumerate(rows):

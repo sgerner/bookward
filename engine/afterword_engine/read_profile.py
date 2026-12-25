@@ -815,7 +815,9 @@ def prepare_read_profile(
         history_read_ids=history_read_ids,
         history_row_keys=history_row_keys,
         history_matcher=history_matcher,
-        preferences=RatingPreferences.from_reads((entry[6] for entry in history), rating_values),
+        preferences=RatingPreferences.from_reads(
+            (entry[6] for entry in history), rating_values, exact_words=bool(exact_words),
+        ),
         words=WordHistory.from_reads(entry[6] for entry in history) if exact_words and history else None,
         contributor_keys=contributor_keys,
         legacy_author_keys=legacy_author_keys,

@@ -146,3 +146,27 @@ def test_local_interest_uses_single_likes_and_dislikes_without_leaking_a_held_ou
     assert any(
         "mixed ratings" in reason for reason in _score(mixed, same_author, exact_words=True)["explanation"]
     )
+
+
+def test_local_title_interest_ignores_editions_and_preserves_signed_support_and_exclusion():
+    rows = [
+        _read(1, 5, title="Gardening Basics (Kindle Edition)"),
+        _read(2, 1, title="Urban Gardening: A Novel"),
+    ]
+    ratings = np.array([5.0, 1.0])
+    query = _query(title="Gardening Gardening", description="Unrelated words " * 500)
+    features = RatingPreferences.from_reads(rows, ratings, exact_words=True)
+
+    def points(book, excluded=()):
+        return features.adjustment(book, ratings, 3, (), excluded, local_interest=True)[0]
+
+    assert points(query) == 0
+    assert 0 < points(query, (1,)) == -points(query, (0,)) < 6
+    assert points(query, (1,)) == points(_query(title="Gardening"), (1,))
+    assert points(_query(title="Kindle Edition"), (1,)) == points(_query(title="A Novel"), (0,)) == 0
+    assert features.adjustment(query, ratings, 3, (), (1,))[0] == 0
+    assert features.subset([0], ratings[:1]).adjustment(
+        query, ratings[:1], 5, (), (), local_interest=True,
+    )[0] == points(query, (1,))
+    with pytest.raises(TypeError):
+        features.title_support["gardening"] = 5

@@ -27,6 +27,7 @@ from afterword_engine.identity import (
     book_identity,
     book_identity_and_author_key,
 )
+from afterword_engine.lexical import title_terms
 from afterword_engine.publication_era_signal import fit_publication_era_signal
 from afterword_engine.ranking import (
     format_era_explanation,
@@ -329,15 +330,21 @@ def _reference_rank_candidates(
             # Only observed positive matches can add to the empty-history score.
             score = empty_score + 0.4 * (score - (42 if len(positive_values) else empty_score))
         # These scalar-reference cases have no catalog subjects or matching
-        # series. Independently compute the v5 author component after exclusion.
-        if (len(profile_indices) >= 2 or exact_words) and author_ratings:
+        # series. Independently compute author and title interest from the
+        # remaining rows instead of subtracting from the profile totals.
+        if len(profile_indices) >= 2 or (exact_words and len(profile_indices)):
             delta = 18 * sum(r - global_mean for r in author_ratings) / (len(author_ratings) + 2)
-            if exact_words:
-                strength = 4 / (16 + len(profile_indices)) ** 0.5
+            if exact_words and author_ratings:
                 if max(author_ratings) >= 3.5 and min(author_ratings) > 2.5:
-                    delta += 6 * strength
+                    delta += 6
                 elif max(author_ratings) <= 2.5:
-                    delta -= 4 * strength
+                    delta -= 4
+            if exact_words and (terms := title_terms(candidate.get("title"))):
+                overlap = sum(math.asinh(sum(
+                    1 if rating_values[i] >= 3.5 else -1 if rating_values[i] <= 2.5 else 0
+                    for i in profile_indices if term in title_terms(history[i][0].get("title"))
+                )) for term in terms)
+                delta += 16 / (16 + len(profile_indices)) * max(-6, min(6, 4 * overlap / len(terms) ** 0.5))
             if abs(delta) >= 0.05:
                 score += max(-18, min(18, delta))
         score += (float(candidate.get("source_weight") or 1) - 1) * 5
