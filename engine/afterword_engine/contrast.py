@@ -14,14 +14,17 @@ from __future__ import annotations
 import json
 import math
 import re
+import sqlite3
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any, TypeVar
 
 import numpy as np
 
+from .database import connect, rows
 from .identity import book_row_slate_author_keys_readonly, canonical_series_key
 from .mood_pace import normalize_moods, normalize_pace
+from .publication_year_metadata import attach_publication_years
 from .ranking import is_caveat_explanation, parse_read_explanation
 from .world_coverage import (
     country_to_region,
@@ -815,6 +818,47 @@ def _diversify_contrast_slate(
         _rotate_into_position(source_keys, pos, chosen_pos)
 
     return [entry[4] for entry in entries]
+
+
+def load_contrast_read_rows(
+    connection: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """Load read history enriched with genres, publication years, moods, pace, and origin."""
+
+    def _fetch(sql: str, values: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        if connection is not None:
+            return [dict(item) for item in connection.execute(sql, values).fetchall()]
+        return rows(sql, values)
+
+    try:
+        read_items = _fetch(
+            "SELECT r.id,r.title,r.author,r.additional_authors,r.rating,r.read_at,"
+            "r.isbn,r.openlibrary_work_id,r.exclude_from_recommendations,"
+            "r.moods,r.pace,r.original_language,r.country,"
+            "m.genres AS rm_genres,m.release_date AS rm_release_date "
+            "FROM reads r "
+            "LEFT JOIN read_metadata m ON m.read_id=r.id "
+            "ORDER BY COALESCE(r.read_at, r.created_at) DESC, r.id DESC"
+        )
+    except sqlite3.OperationalError as exc:
+        if "no such table: read_metadata" not in str(exc).casefold():
+            raise
+        read_items = _fetch(
+            "SELECT id,title,author,additional_authors,rating,read_at,"
+            "isbn,openlibrary_work_id,exclude_from_recommendations,"
+            "moods,pace,original_language,country "
+            "FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC"
+        )
+    if read_items:
+        try:
+            if connection is not None:
+                attach_publication_years(connection, read_items, [])
+            else:
+                with connect() as pub_con:
+                    attach_publication_years(pub_con, read_items, [])
+        except Exception:
+            pass
+    return read_items
 
 
 def rank_contrast_recommendations(

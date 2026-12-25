@@ -402,12 +402,15 @@ def sync_parent_from_primary_copy(
             ).fetchone()
         primary_dict = serialize_book_copy(dict(primary))
         if read_id is not None:
+            # Preserve the parent read's canonical ISBN when the primary copy
+            # has no ISBN so the source-identity trigger does not clear
+            # openlibrary_work_id, read_metadata, and provenance.
             con.execute(
                 """
                 UPDATE reads
                 SET owned=1,
                     book_format=?,
-                    isbn=?,
+                    isbn=COALESCE(?, isbn),
                     shelf_location=?,
                     acquisition_source=?,
                     acquired_at=?,
