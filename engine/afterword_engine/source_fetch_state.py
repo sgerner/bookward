@@ -19,6 +19,7 @@ FULL_SCAN_AFTER = timedelta(days=7)
 # Scores have time-dependent inputs, so an idle sync still rescores once a day.
 RESCORE_AFTER = timedelta(hours=23)
 _SCORED_AT = "scores_refreshed_at"
+_SCORED_POLICY = "scores_refreshed_policy"
 # Any change to the parsing or storing code invalidates what it produced before.
 _CODE_VERSION = hashlib.sha256(
     b"".join(
@@ -109,19 +110,36 @@ def record_unchanged(source: dict, state: dict[str, Any]) -> int:
     return state["count"]
 
 
+def _score_policy() -> str:
+    # A scheduled sync must not reuse rankings made with an older policy,
+    # or with a public reference that is now disabled or unavailable.
+    from .book_reference import REFERENCE_SHA256, configured_book_reference
+    from .scoring_evidence import SCORING_POLICY_VERSION
+
+    reference = REFERENCE_SHA256 if configured_book_reference() is not None else "off"
+    return f"{SCORING_POLICY_VERSION}:{reference}"
+
+
 def mark_scores_stale(con) -> None:
-    con.execute("DELETE FROM settings WHERE key=?", (_SCORED_AT,))
+    con.execute("DELETE FROM settings WHERE key IN (?,?)", (_SCORED_AT, _SCORED_POLICY))
 
 
 def mark_scores_fresh(con) -> None:
-    con.execute(
+    con.executemany(
         "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
-        (_SCORED_AT, datetime.now(UTC).isoformat()),
+        [(_SCORED_AT, datetime.now(UTC).isoformat()), (_SCORED_POLICY, _score_policy())],
     )
 
 
 def scores_are_fresh() -> bool:
-    found = rows("SELECT value FROM settings WHERE key=?", (_SCORED_AT,))
-    return bool(found) and (
-        datetime.now(UTC) - datetime.fromisoformat(found[0]["value"]) < RESCORE_AFTER
-    )
+    state = {
+        entry["key"]: entry["value"]
+        for entry in rows("SELECT key,value FROM settings WHERE key IN (?,?)", (_SCORED_AT, _SCORED_POLICY))
+    }
+    if not state.get(_SCORED_AT) or state.get(_SCORED_POLICY) != _score_policy():
+        return False
+    try:
+        age = datetime.now(UTC) - datetime.fromisoformat(state[_SCORED_AT])
+    except (TypeError, ValueError):
+        return False
+    return timedelta(0) <= age < RESCORE_AFTER
