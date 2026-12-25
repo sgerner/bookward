@@ -181,6 +181,30 @@ def test_one_favorite_has_reading_affinity_only_for_identified_works():
     assert favorite.signal(unseen, ()) == disliked.signal(unseen, ())
 
 
+def test_work_overlap_limits_backlist_promotions_without_weakening_cautions():
+    ref = load_book_reference()
+    matched = book_identity("Dune", "Frank Herbert")
+    proxy = book_identity("An Unpublished Manuscript", "Frank Herbert")
+    missing = book_identity("An Unlisted Work", "Unlisted Author")
+    full = ReaderProjection.from_history(ref, [matched], np.array([3.0]))
+    partial = ReaderProjection.from_history(ref, [matched, missing], np.array([3.0, 3.0]))
+    unrelated = ReaderProjection.from_history(ref, [missing], np.array([3.0]))
+    author_only = ReaderProjection.from_history(ref, [proxy], np.array([3.0]))
+    for candidate in (_TARGET, {**_TARGET, "title": "An Unlisted Story"}):
+        baseline = full.signal(candidate, ())["points"]
+        assert baseline > 0
+        scaled = partial.signal(candidate, ())["points"]
+        assert baseline > scaled > unrelated.signal(candidate, ())["points"]
+        assert author_only.signal(candidate, ())["points"] == pytest.approx(baseline / 4, abs=0.0001)
+        assert partial.signal(candidate, [0]) == unrelated.signal(candidate, ())
+        assert partial.signal(candidate, [1]) == full.signal(candidate, ())
+
+    low = ref.books[int(np.argmin(ref.offsets[:len(ref.books)]))]
+    query = {"title": low.title, "author": low.author}
+    assert full.signal(query, ())["points"] < 0
+    assert unrelated.signal(query, ()) == full.signal(query, ())
+
+
 @pytest.mark.parametrize("target", [_TARGET, {**_TARGET, "title": "Another Unlisted Story"}])
 def test_community_fit_excludes_the_targets_rating_even_for_author_proxies(target):
     ref = load_book_reference()

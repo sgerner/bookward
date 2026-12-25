@@ -89,18 +89,19 @@ class RatingPreferences:
         size = len(ratings) - len(excluded)
         if not size or (size < 2 and not local_interest):
             return 0.0, ""
-        # A short history can be all likes or all dislikes. Where neither
-        # semantics nor a co-reading match supplies interest evidence, use
-        # the direction of those ratings as well as their relative magnitude.
-        weight = math.sqrt(16 / (16 + size)) if local_interest else 0.0
+        # A history can be all likes or all dislikes. Use the direction of
+        # those ratings where semantics and co-reading evidence are missing.
+        # Broad topics become ubiquitous in large libraries. Direct evidence
+        # about a particular author still matters as a reader adds books.
+        topic_weight = math.sqrt(16 / (16 + size)) if local_interest else 0.0
         author = sum(float(ratings[i]) - mean for i in author_indices)
         author_points = _AUTHOR_POINTS * author / (len(author_indices) + _AUTHOR_PRIOR)
-        if weight and author_indices:
+        if local_interest and author_indices:
             signs = {_interest(ratings[i]) for i in author_indices}
             if 1 in signs and -1 not in signs:
-                author_points += 6 * weight
+                author_points += 6
             elif signs == {-1}:
-                author_points -= 4 * weight
+                author_points -= 4
         series_points = 0.0
         if author_indices and (series := _series_key(candidate)):
             same_series = [i for i in author_indices if self.series[i] == series]
@@ -122,7 +123,7 @@ class RatingPreferences:
                         count -= 1
                         total -= float(ratings[i])
                         support -= _interest(ratings[i])
-                if weight and support:
+                if topic_weight and support:
                     interests.append((support, label))
                 if count >= 2:
                     delta = (total - mean * count) / (count + _SUBJECT_PRIOR)
@@ -134,7 +135,7 @@ class RatingPreferences:
         interest_points = 0.0
         if interests:
             net = sum(support for support, _ in interests) / math.sqrt(topic_count)
-            interest_points = weight * max(-6, min(6, 2.5 * math.asinh(net)))
+            interest_points = topic_weight * max(-6, min(6, 2.5 * math.asinh(net)))
         subject_points = relative_points + interest_points
         points = author_points + series_points + subject_points
         points = min(_MAX_POINTS, max(-_MAX_POINTS, points))

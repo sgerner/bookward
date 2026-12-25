@@ -112,6 +112,16 @@ def test_many_overlapping_features_are_capped_before_catalog_shrinkage():
     assert evidence.adjustment(_query(*labels), ratings, 1.0, (), tuple(range(30))) == (0.0, "")
 
 
+def test_consistent_author_interest_survives_an_unrelated_all_favorites_history():
+    query = _query(author="Maya West")
+    for size in (1, 100):
+        ratings = np.full(size, 5.0)
+        reads = [{"title": str(i), "author": "Maya West" if not i else "Another Author"} for i in range(size)]
+        features = RatingPreferences.from_reads(reads, ratings)
+        assert features.adjustment(query, ratings, 5, (0,), (), local_interest=True) == (6, "")
+        assert features.adjustment(query, ratings, 5, (0,), ()) == (0, "")
+
+
 def test_local_interest_uses_single_likes_and_dislikes_without_leaking_a_held_out_work():
     query = _query("Birdwatching")
     rows = [_read(1, 5, "Birdwatching"), _read(2, 1, "Birdwatching")]

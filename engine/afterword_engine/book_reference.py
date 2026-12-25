@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import hashlib
 import io
 import json
 import logging
+import math
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -176,6 +177,8 @@ class ReaderProjection:
     choice: np.ndarray
     residual: np.ndarray
     affinity: ReadingAffinity | None
+    history_size: int
+    work_count: int
 
     @classmethod
     def from_history(
@@ -186,11 +189,12 @@ class ReaderProjection:
             dtype=np.int64, count=len(identities),
         )
         positions = np.flatnonzero(matches >= 0)
-        return cls._build(reference, positions, matches[positions], ratings[positions])
+        return cls._build(reference, positions, matches[positions], ratings[positions], len(identities))
 
     @classmethod
     def _build(
-        cls, reference: BookReference, positions: np.ndarray, indices: np.ndarray, ratings: np.ndarray
+        cls, reference: BookReference, positions: np.ndarray, indices: np.ndarray, ratings: np.ndarray,
+        history_size: int,
     ) -> ReaderProjection:
         if len(indices) >= 2:
             errors = ratings - reference.offsets[indices]
@@ -200,7 +204,8 @@ class ReaderProjection:
             choice = np.zeros(reference.choice.shape[1])
             residual = np.zeros(reference.residual.shape[1])
         affinity = ReadingAffinity.fit(reference, indices, ratings)
-        return cls(reference, positions, indices, ratings, choice, residual, affinity)
+        work_count = int(np.count_nonzero(indices < len(reference.books)))
+        return cls(reference, positions, indices, ratings, choice, residual, affinity, history_size, work_count)
 
     def _without(self, excluded: Sequence[int]) -> ReaderProjection:
         if not excluded:
@@ -208,9 +213,12 @@ class ReaderProjection:
         keep = self.positions != excluded[0]
         for i in excluded[1:]:
             keep &= self.positions != i
+        remaining = self.history_size - len(excluded)
         if keep.all():
-            return self
-        return self._build(self.reference, self.positions[keep], self.indices[keep], self.ratings[keep])
+            return replace(self, history_size=remaining)
+        return self._build(
+            self.reference, self.positions[keep], self.indices[keep], self.ratings[keep], remaining,
+        )
 
     def estimate(self, index: int | slice) -> Any:
         ref = self.reference
@@ -238,6 +246,11 @@ class ReaderProjection:
             interest = float(reader.affinity.score(self.reference, index))
             points += max(-8, min(12, 12 * interest))
             points = max(-22, min(22, points))
+        # A reader whose library scarcely overlaps the reference should
+        # still see their own favorites ahead of widely liked backlist books.
+        # Use only exact work matches for coverage. Retain cautions in full.
+        if points > 0 and reader.history_size:
+            points *= 0.25 + 0.75 * math.sqrt(reader.work_count / reader.history_size)
         return {
             "match": "work" if exact else "author",
             "points": round(points, 4),
