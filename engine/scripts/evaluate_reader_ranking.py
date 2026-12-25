@@ -31,7 +31,7 @@ from afterword_engine.catalog_ratings import parse_catalog_rating
 from afterword_engine.discovery_slate import diversify_discovery_slate
 from afterword_engine.embeddings import LocalHashingEmbedder
 from afterword_engine.identity import (
-    BookRowIdentityMatcher, book_identity, book_row_author_identity_keys_readonly,
+    BookRowIdentityMatcher, book_canonical_author_key, book_identity, book_row_author_identity_keys_readonly,
     derive_series_metadata,
 )
 from afterword_engine.ranking import _metadata_confidence, rank_candidates_with_profile
@@ -180,35 +180,69 @@ def _proxy_report(observations, bootstrap, hits):
     }
 
 
+def _distinct_works(history, catalog, first=None):
+    matcher = BookRowIdentityMatcher()
+    distinct = []
+    for event in history:
+        item = catalog.get(event[1])
+        if not item or matcher.matches(item):
+            continue
+        matcher.add(item)
+        distinct.append(event)
+        if len(distinct) == first:
+            break
+    return distinct
+
+
+def _window(distinct, size, since):
+    count = size + TARGETS
+    if len(distinct) < count:
+        return None
+    window = distinct[:count] if since is None else distinct[-count:]
+    start = window[size][0]
+    if since is not None and (start is None or start < since):
+        return None
+    if start is not None and window[size - 1][0] // DAY_MS == start // DAY_MS:
+        return None
+    # Tie order must reveal neither the held-out sequence nor popularity.
+    return window[:size], sorted(window[size:], key=lambda event: reader_key(event[1]))
+
+
 def cases(histories, catalog, size, limit, since=None):
     """Resolve editions before splitting. Never split a UTC day across history and targets."""
     count = 0
     for history in histories:
         if len(history) < size + TARGETS:
             continue
-        matcher = BookRowIdentityMatcher()
-        distinct = []
-        for event in history:
-            item = catalog.get(event[1])
-            if not item or matcher.matches(item):
-                continue
-            matcher.add(item)
-            distinct.append(event)
-            if since is None and len(distinct) == size + TARGETS:
-                break
-        if len(distinct) < size + TARGETS:
+        distinct = _distinct_works(history, catalog, size + TARGETS if since is None else None)
+        sample = _window(distinct, size, since)
+        if sample is None:
             continue
-        window = distinct[-(size + TARGETS):]
-        start = window[size][0]
-        if since is not None and (start is None or start < since):
-            continue
-        if start is not None and window[size - 1][0] // DAY_MS == start // DAY_MS:
-            continue
-        # Tie order must reveal neither the held-out sequence nor popularity.
-        yield window[:size], sorted(window[size:], key=lambda event: reader_key(event[1]))
+        yield sample
         count += 1
         if count == limit:
             break
+
+
+def audit_cases(histories, catalog, limit, since, previous_limit):
+    """Withhold everyone used by any history size of the main study."""
+    taken = Counter()
+    count = 0
+    for history in histories:
+        distinct = _distinct_works(history, catalog, 100 + TARGETS if since is None else None)
+        used = False
+        for size in (1, 5, 25, 100):
+            if taken[size] < previous_limit and _window(distinct, size, since) is not None:
+                taken[size] += 1
+                used = True
+        if used:
+            continue
+        sample = _window(distinct, 25, since)
+        if sample is not None:
+            yield sample
+            count += 1
+            if count == limit:
+                break
 
 
 def _vectors(catalog, keys, *, query, model):
@@ -451,7 +485,23 @@ def _mixed_pool(history, target, catalog, population, rng, extra=96):
     raise ValueError("Too few distinct works for the mixed pool. Increase --readers.")
 
 
-def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=None, proxy=None):
+def _history_groups(rated):
+    """Two independent groupings, determined only by the 25 supplied ratings."""
+    likes = sum(book["rating"] >= 4 for book in rated)
+    authors = {book_canonical_author_key(book["author"]) for book in rated}
+    return (
+        "likes_0_12" if likes <= 12 else "likes_13_22" if likes <= 22 else "likes_23_25",
+        "authors_1_17" if len(authors) <= 17 else "authors_18_25",
+    )
+
+
+def _shuffle_ratings(rated, rng):
+    labels = [book["rating"] for book in rated]
+    rng.shuffle(labels)
+    return [{**book, "rating": rating} for book, rating in zip(rated, labels, strict=True)]
+
+
+def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=None, proxy=None, *, audit=False):
     """Compare Discover or Find similar in a wider pool of unjudged alternatives."""
     reference = load_book_reference()
     if not samples or reference is None:
@@ -462,6 +512,8 @@ def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=N
         catalog, {k for history, _ in samples for _, k, _ in history}, query=False, model=model,
     )
     rng = random.Random(2612)
+    shuffle = random.Random(8181)
+    cohorts = defaultdict(list)
     observations = []
     proxy_matches = 0
     for history, target in samples:
@@ -497,6 +549,17 @@ def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=N
         if not seed_count:
             vector_map = dict(enumerate(query_vectors, 1))
             comparisons = {"v4": old, "combined": current}
+            if audit:
+                # Keep the exact same books, dates, subjects, rating distribution,
+                # community evidence and alternatives. Break only the link between
+                # a reader's books and the ratings they assigned to those books.
+                shuffled = prepare_read_profile(
+                    _shuffle_ratings(rated, shuffle), [reads[k] for _, k, _ in history],
+                    exact_words=isinstance(model, LocalHashingEmbedder),
+                )
+                comparisons["shuffled"] = rank_candidates_with_profile(
+                    shuffled, candidates, query_vectors, publication_era=False, book_reference=reference,
+                )
             if proxy is not None:
                 simulated, hits = _simulate_ratings(proxy, target, keys, candidates, current)
                 proxy_matches += hits
@@ -510,6 +573,9 @@ def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=N
                     liked, np.array([ranked[p]["score"] for p in positions]),
                 )
             observations.append(result)
+            if audit:
+                for cohort in _history_groups(rated):
+                    cohorts[cohort].append(result)
             continue
         raw = local_similarities(seeds, candidates, reference)
         # Use each version's serving score as its secondary sort key. The
@@ -529,13 +595,21 @@ def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=N
         observations.append(result)
     if not observations:
         raise ValueError("No readers with enough liked works")
+    if seed_count:
+        arms = ("cosine", "unadjusted", "combined")
+    elif audit:
+        arms = ("v4", "shuffled", "combined")
+    else:
+        arms = ("v4", "combined")
     group = {
         "readers": len(observations), "seeds": seed_count, "limit": TOP, "pool": TARGETS + 96,
-        "metrics": summarize(
-            observations, bootstrap,
-            ("cosine", "unadjusted", "combined") if seed_count else ("v4", "combined"),
-        ),
+        "metrics": summarize(observations, bootstrap, arms),
     }
+    if audit:
+        group["cohorts"] = {
+            name: {"readers": len(rows), "metrics": summarize(rows, bootstrap, arms)}
+            for name, rows in sorted(cohorts.items())
+        }
     if proxy is not None:
         group["catalog_proxy"] = _proxy_report(observations, bootstrap, proxy_matches)
     return group
@@ -626,6 +700,7 @@ def main():
     parser.add_argument("--compare-ease", action="store_true", help="Use full EASE instead of popularity")
     tasks.add_argument("--discovery", action="store_true", help="Mix 24 rated and 96 unjudged books in Discover")
     tasks.add_argument("--similar", type=int, metavar="N", help="Test local Find similar from N past favorites")
+    tasks.add_argument("--reader-audit", action="store_true", help="Audit shuffled ratings on separate test readers")
     parser.add_argument("--catalog-proxy", action="store_true", help="Simulate dated aggregates on Amazon")
     parser.add_argument("--bge-cache", type=Path, help="Use a local FastEmbed BGE-small cache, offline")
     parser.add_argument("--since-year", type=int, help="Amazon only, use the last 24 eligible reviews from this year onward")
@@ -636,6 +711,11 @@ def main():
         parser.error("--retrieval does not use an embedding model")
     if args.compare_ease and (args.dataset != "goodbooks" or not args.retrieval):
         parser.error("--compare-ease requires goodbooks and --retrieval")
+    if args.reader_audit and (
+        args.phase != "test" or args.history != [25] or args.catalog_proxy
+        or (args.dataset == "amazon" and args.since_year != 2018)
+    ):
+        parser.error("--reader-audit requires --phase test --history 25, no proxy and --since-year 2018 on Amazon")
     if args.catalog_proxy and (args.dataset != "amazon" or args.similar is not None):
         parser.error("--catalog-proxy requires Amazon ranking or discovery")
     if args.similar is not None and (args.bge_cache or not 1 <= args.similar <= min(args.history)):
@@ -659,16 +739,20 @@ def main():
         "embedding": None if args.retrieval else "bge-small-en-v1.5" if args.bge_cache else "hashing-768",
         "task": (
             "retrieval" if args.retrieval else "similar" if args.similar
-            else "discovery" if args.discovery else "ranking"
+            else "discovery" if args.discovery else "reader_audit" if args.reader_audit else "ranking"
         ),
         "history_subjects": not args.no_read_subjects, "bootstrap": args.bootstrap,
         "book_reference_sha256": REFERENCE_SHA256, "targets_per_reader": TARGETS, "groups": {},
     }
     with threadpool_limits(limits=1):
         ease = full_ease(args.directory) if args.compare_ease else None
-        groups = {
-            size: list(cases(histories, catalog, size, args.readers, since)) for size in args.history
-        }
+        if args.reader_audit:
+            previous_limit = 3000 if args.dataset == "goodbooks" else 2500
+            groups = {25: list(audit_cases(histories, catalog, args.readers, since, previous_limit))}
+        else:
+            groups = {
+                size: list(cases(histories, catalog, size, args.readers, since)) for size in args.history
+            }
         proxy = (
             catalog_proxy(args.directory, (sample for group in groups.values() for sample in group))
             if args.catalog_proxy else None
@@ -676,9 +760,10 @@ def main():
         for size, samples in groups.items():
             if args.retrieval:
                 group = retrieve(samples, catalog, not args.no_read_subjects, args.bootstrap, ease)
-            elif args.similar or args.discovery:
+            elif args.similar or args.discovery or args.reader_audit:
                 group = mixed_ranking(
                     samples, catalog, model, not args.no_read_subjects, args.bootstrap, args.similar, proxy,
+                    audit=args.reader_audit,
                 )
             else:
                 group = evaluate(samples, catalog, model, not args.no_read_subjects, args.bootstrap, proxy)

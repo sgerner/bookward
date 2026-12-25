@@ -228,6 +228,54 @@ def test_temporal_cutoff_uses_latest_window_and_never_splits_a_day():
     assert not list(study.cases([history], catalog, 5, 1, since))
 
 
+@pytest.mark.parametrize("since", [None, 1])
+def test_audit_readers_never_overlap_any_previous_history_group(since):
+    histories, catalog = [], {}
+    for i, length in enumerate([28, 48, 53, 130, 52, 125, 130]):
+        events = []
+        for j in range(length):
+            key = f"{i}-{j}"
+            catalog[key] = {"title": f"Book {key}", "author": f"Writer {i}"}
+            events.append(((j + 1) * study.DAY_MS, key, j % 5 + 1))
+        histories.append(events)
+    # The first eligible reader differs for each of 1, 5, 25 and 100.
+    for size in (1, 5, 25, 100):
+        assert len(list(study.cases(histories, catalog, size, 1, since))) == 1
+    actual = list(study.audit_cases(histories, catalog, 2, since, previous_limit=1))
+    assert actual == list(study.cases(histories[4:], catalog, 25, 2, since))
+
+
+def test_audit_preserves_books_and_labels_and_measures_history_groups_separately():
+    samples, catalog = [], {}
+    for reader, likes in enumerate([12, 13, 22, 23, 25, 25]):
+        events = []
+        for j in range(49):
+            key = f"{reader}-{j}"
+            catalog[key] = {
+                "title": f"Fixture {key}", "author": f"Writer {reader} {j % (17 + reader)}",
+                "genres": ["Mystery"], "description": "",
+            }
+            stars = (5 if j < likes else 2) if j < 25 else 5
+            events.append((None, key, stars))
+        samples.append((events[:25], events[25:]))
+    rated, _ = study._rows(*samples[0], catalog, True)
+    shuffled = study._shuffle_ratings(rated, random.Random(8181))
+    assert shuffled != rated
+    assert sorted(book["rating"] for book in shuffled) == sorted(book["rating"] for book in rated)
+    assert all({**a, "rating": b["rating"]} == b for a, b in zip(rated, shuffled, strict=True))
+    model = study.LocalHashingEmbedder()
+    base = study.mixed_ranking(samples, catalog, model, True, 0)
+    report = study.mixed_ranking(samples, catalog, model, True, 0, audit=True)
+    assert {k: g["readers"] for k, g in report["cohorts"].items()} == {
+        "likes_0_12": 1, "likes_13_22": 2, "likes_23_25": 3, "authors_1_17": 1, "authors_18_25": 5,
+    }
+    for name, measurement in base["metrics"].items():
+        for k, value in measurement.items():
+            assert report["metrics"][name][k] == value
+    assert report["metrics"]["hits_1_2"]["shuffled"] == 0
+    assert report["metrics"]["auc_4plus_rated_only"]["readers"] == 0
+
+
 def test_reader_bootstrap_is_paired_and_skips_uninformative_auc_only():
     observations = [
         {
