@@ -21,7 +21,7 @@ from .config import settings
 from .identity import book_identity
 
 LOGGER = logging.getLogger(__name__)
-REFERENCE_SHA256 = "1e50540de8e3ada28bcbb9b6675af5edef581e335b573528396f6961c96b60ef"
+REFERENCE_SHA256 = "62754ad8ff578bf94aebe51ed9173ac77e41888523249ffbe2d2aeca55a3155e"
 _REFERENCE_PATH = Path(__file__).with_name("reference") / "goodbooks-v1.npz"
 
 
@@ -41,6 +41,7 @@ class ReferenceBook:
     identity: str
     volume: str | None
     subjects: tuple[str, ...]
+    isbn13: str
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -72,8 +73,8 @@ class BookReference:
         with np.load(io.BytesIO(wire), allow_pickle=False) as archive:
             metadata = json.loads(archive["metadata"].tobytes())
             books = tuple(
-                ReferenceBook(title, author, identity, volume, tuple(tags))
-                for title, author, identity, volume, tags in metadata["books"]
+                ReferenceBook(title, author, identity, volume, tuple(tags), isbn)
+                for title, author, identity, volume, tags, isbn in metadata["books"]
             )
             counts = archive["counts"]
             offsets = archive["offsets"].astype(np.float64) / 1000

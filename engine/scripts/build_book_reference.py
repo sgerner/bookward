@@ -148,18 +148,22 @@ def fit_factors(votes: np.ndarray, size: int) -> dict[str, np.ndarray]:
 def build(directory: Path, target: Path) -> None:
     records = []
     topics = edition_topics(directory)
-    for book_id, edition, title, author in books(directory):
+    for book_id, edition, title, author, isbn in books(directory):
         if book_id != len(records) + 1:
             raise ValueError("Book IDs must be contiguous and start at one")
         volume = derive_series_metadata(title).series_volume
-        records.append([title, author, book_identity(title, author), volume, topics.get(edition, [])])
+        records.append([title, author, book_identity(title, author), volume, topics.get(edition, []), isbn])
     votes = training_data(directory)
     # Discard ambiguous identities and very thin items before fitting either matrix.
     frequencies = Counter(record[2] for record in records)
+    editions = Counter(record[5] for record in records)
+    for record in records:
+        if editions[record[5]] > 1:
+            record[5] = ""
     support = np.bincount(votes[:, 1], minlength=len(records) + 1)
     keep = np.array([False] + [
         frequencies[key] == 1 and support[i] >= 25
-        for i, (_, _, key, _, _) in enumerate(records, start=1)
+        for i, (_, _, key, _, _, _) in enumerate(records, start=1)
     ])
     records = [record for i, record in enumerate(records, start=1) if keep[i]]
     votes = votes[keep[votes[:, 1]]]
@@ -170,7 +174,7 @@ def build(directory: Path, target: Path) -> None:
         "source": "Goodbooks-10k v1.0 by Zygmunt Zając",
         "url": "https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0",
         "license": "https://creativecommons.org/licenses/by-sa/4.0/",
-        "changes": "Selected readers, normalized titles and authors, selected topics, fitted offsets, factors, audience weights and links.",
+        "changes": "Selected readers, normalized titles and authors, checked ISBNs, selected topics, fitted offsets, factors, audience weights and links.",
         "readers": len(np.unique(votes[:, 0])),
         "books": records,
     }

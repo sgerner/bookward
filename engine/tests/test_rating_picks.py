@@ -135,6 +135,39 @@ def test_shelves_excluded_and_unrated_reads_existing_candidates_and_mutes_all_ap
     assert all(genre not in item["genres"] for item in preview(client))
 
 
+def test_preview_rechecks_editions_across_reads_shelves_and_existing_candidates(client):
+    ref = load_book_reference()
+    editions = [
+        (item["key"], book.isbn13) for item in preview(client)
+        if (book := ref.books[ref.works[book_identity(item["title"], item["author"])]]).isbn13
+    ]
+    assert len(editions) >= 4
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,isbn,source) VALUES('Translated','Other Name',?,'test')",
+            (editions[0][1],),
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author,isbn) "
+            "VALUES('to-read','goodreads_csv','Another Translation','Other Name',?)",
+            (editions[1][1],),
+        )
+        for i in (2, 3):
+            cursor = con.execute(
+                "INSERT INTO candidates(title,author,normalized_key) VALUES(?,'Different Name',?)",
+                (f"Different Title {i}", f"different-{i}"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET isbn13=?,isbn_verified=?,quality_status='accepted',"
+                "audit_version='candidate-quality-v6' WHERE candidate_id=?",
+                (editions[i][1], int(i == 2), cursor.lastrowid),
+            )
+    fresh = {item["key"] for item in preview(client)}
+    assert all(key not in fresh for key, _ in editions[:3])
+    assert editions[3][0] in fresh
+    assert client.post(IMPORT, json={"keys": [editions[0][0]]}).status_code == 409
+
+
 def test_flags_and_hide_mode_apply_to_book_topics(client):
     book = preview(client)[0]
     term = book["genres"][0]

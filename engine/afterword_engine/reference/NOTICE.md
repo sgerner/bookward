@@ -7,7 +7,7 @@ and this adaptation are licensed under
 [Creative Commons Attribution-ShareAlike 4.0 International](https://creativecommons.org/licenses/by-sa/4.0/).
 
 Bookward selected a training subset of readers, normalized title and primary
-author identities, selected topic tags for discovery, estimated regularized
+author identities, checked edition ISBNs, selected topic tags for discovery, estimated regularized
 rating offsets, and compressed co-reading and rating patterns into quantized
 factors, audience weights and a short list of links per book. No individual
 reader IDs or rating histories are included. The original authors do not

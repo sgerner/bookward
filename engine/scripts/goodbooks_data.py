@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 import csv
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
+import re
+
+from afterword_engine.isbn import canonical_isbn
 
 # Never draw the popularity, rating or user identifiers from the title table.
 # Selection by hash is independent of the votes and of the order of readers in the CSV.
@@ -44,8 +48,26 @@ def partition(identifier: str) -> str:
     return "train"
 
 
+def edition_isbn(short: str, long: str) -> str:
+    """Use only a checked ISBN-10 corroborated by the release's ISBN-13.
+
+    Some ISBN-10 values lost leading zeroes. The other column was often
+    rounded to the nearest ten, so it cannot establish an ISBN on its own.
+    """
+    if not re.fullmatch(r"[0-9]{6,9}[0-9Xx]", short) or not short.strip("0"):
+        return ""
+    isbn = canonical_isbn(short.zfill(10))
+    if not isbn or not long:
+        return ""
+    if long.isdigit():
+        return isbn if isbn == long else ""
+    if not re.fullmatch(r"9\.\d{1,11}[Ee]\+12", long):
+        return ""
+    return isbn if abs(Decimal(long) - int(isbn)) <= 5 else ""
+
+
 def books(directory: Path):
-    """Yield a work ID, edition ID, title and primary contributor."""
+    """Yield work and edition IDs, title, primary contributor and optional ISBN."""
     with verify_file(directory, "books.csv").open(encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle):
             yield (
@@ -53,6 +75,7 @@ def books(directory: Path):
                 row["goodreads_book_id"],
                 " ".join(row["title"].split()),
                 " ".join(row["authors"].split(",")[0].split()),
+                edition_isbn(row["isbn"], row["isbn13"]),
             )
 
 

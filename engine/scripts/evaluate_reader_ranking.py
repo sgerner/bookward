@@ -56,7 +56,7 @@ def goodbooks(directory, phase):
     topics = edition_topics(directory)
     catalog = {
         str(key): {"title": title, "author": author, "genres": topics.get(edition, []), "description": ""}
-        for key, edition, title, author in reference_books(directory)
+        for key, edition, title, author, _ in reference_books(directory)
     }
     histories = defaultdict(list)
     included = {str(i) for i in range(1, 53425) if partition(str(i)) == phase}

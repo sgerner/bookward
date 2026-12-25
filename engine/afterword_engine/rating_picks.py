@@ -18,8 +18,11 @@ from .database import (
     is_book_series_muted, matched_content_warnings, muted_author_keys, muted_genre_keys,
     muted_series_list, private_settings,
 )
-from .identity import ReadIdentityIndex, book_identity, extract_series_info, is_series_starter_volume
-from .quality import intrinsic_local_rejection_flags
+from .identity import (
+    ReadIdentityIndex, book_identity, candidate_quality_identity_projection, extract_series_info,
+    is_series_starter_volume,
+)
+from .quality import _projected_verified_identity_row, intrinsic_local_rejection_flags
 from .ranking import _single_thread_blas
 from .read_profile import ReadProfile, prepare_read_profile
 from .subjects import preference_subjects, resolve_subject_label
@@ -139,9 +142,12 @@ def select_books(
             continue
         if any(not is_series_starter_volume(n) for n in _VOLUME_MARKERS.findall(book.title)):
             continue
-        item = {"title": book.title, "author": book.author, "genres": list(book.subjects)}
+        item = {"title": book.title, "author": book.author, "genres": list(book.subjects), "isbn13": book.isbn13}
         if intrinsic_local_rejection_flags(item) or not eligible(item):
             continue
+        # Use the reference edition only to catch known books. Importers
+        # verify their own editions through the usual catalog audit.
+        item.pop("isbn13")
         # A newly flagged book needs another review, even if it still has
         # the same position in the reader's preview.
         reviewed = json.dumps([REFERENCE_SHA256, book.identity, item.get("matched_content_warnings", [])])
@@ -210,10 +216,15 @@ def rating_picks(
     # Only the deduplicated ratings and identities are needed. An inert
     # column lets us reuse the same profile builder without an embedding call.
     profile = prepare_read_profile(rated, [(0.0,)] * len(rated), retain_full_rows=False)
+    projection = candidate_quality_identity_projection(connection)
+    candidates = connection.execute(
+        f"SELECT c.title,c.author,c.isbn13,c.isbn10,c.source_url,{projection} "
+        "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id"
+    )
     existing = ReadIdentityIndex.from_reads([
         *reads,
-        *connection.execute("SELECT title, author FROM candidates"),
-        *connection.execute("SELECT title, author, additional_authors FROM goodreads_shelf_items"),
+        *(_projected_verified_identity_row(dict(row)) for row in candidates),
+        *connection.execute("SELECT title, author, additional_authors, isbn FROM goodreads_shelf_items"),
     ])
     private = private_settings(connection)
     authors = muted_author_keys(connection=connection, private=private)

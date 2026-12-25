@@ -16,12 +16,13 @@ from afterword_engine.config import settings
 from afterword_engine.database import connect, initialize, transaction
 from afterword_engine.embeddings import LocalHashingEmbedder
 from afterword_engine.identity import book_identity
+from afterword_engine.isbn import canonical_isbn
 from afterword_engine.ranking import rank_candidates
 from afterword_engine.scoring import score_all, score_single_book
 from afterword_engine.scoring_evidence import load_scoring_batch, verify_scoring_batch_replay
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from goodbooks_data import partition
+from goodbooks_data import edition_isbn, partition
 
 
 def _book(i, title, author, **extra):
@@ -51,6 +52,9 @@ def test_pinned_book_artifact_has_only_aggregate_evidence_and_unique_work_keys()
     assert ref.counts.sum() == 4_009_930
     assert len(ref.books) + len(ref.authors) == len(ref.offsets)
     assert all(b.identity == book_identity(b.title, b.author) for b in ref.books)
+    editions = [b.isbn13 for b in ref.books if b.isbn13]
+    assert len(editions) == len(set(editions)) > 9000
+    assert all(len(value) == 13 and canonical_isbn(value) == value for value in editions)
     assert ref.audience.shape == (len(ref.books), ref.choice.shape[1] + 1)
     assert ref.links.shape == ref.strengths.shape == (len(ref.books), 24)
     assert ref.links.max() < len(ref.books)
@@ -68,6 +72,18 @@ def test_pinned_book_artifact_has_only_aggregate_evidence_and_unique_work_keys()
     assert set(metadata) == {"books", "source", "url", "license", "readers", "changes"}
     assert metadata["license"].endswith("/by-sa/4.0/")
     assert metadata["readers"] == sum(partition(str(i)) == "train" for i in range(1, 53425))
+
+
+def test_edition_identifiers_require_a_valid_short_code_and_agreement_with_the_release():
+    assert edition_isbn("439023483", "9.78043902348e+12") == "9780439023481"
+    assert edition_isbn("0439023483", "9780439023481") == "9780439023481"
+    for short, long in (
+        ("439023482", "9.78043902348e+12"), ("439023483", "9.78043902358e+12"),
+        ("", "9780439023481"), ("439023483", "9780439023480"), ("439023483", "NaN"),
+        ("0", "9780000000002"), ("439023483", ""), ("439023483", "unknown"),
+        ("439023483", "9.78e+1000000"), ("439023483", "9780439023480.0"),
+    ):
+        assert edition_isbn(short, long) == ""
 
 
 def test_co_reading_links_predict_the_target_from_other_books_only():
