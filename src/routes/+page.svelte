@@ -251,6 +251,7 @@
     isBookGenreMuted,
     isGenreMuted,
   } from "#lib/muted-genres.js";
+  import { bookGenreValues, genreLabel } from "#lib/genres.js";
   import {
     CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
     MAX_CONTENT_WARNINGS_NOTE_LENGTH,
@@ -3055,6 +3056,9 @@
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
+    const bookGenres = bookGenreValues(book).map((item) =>
+      item.trim().toLowerCase(),
+    );
     const excluded =
       excludedGenres.length > 0
         ? new Set(
@@ -3112,8 +3116,7 @@
         `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.original_language ?? ""} ${book.country ?? ""} ${(book.setting_places ?? []).join(" ")} ${(book.setting_periods ?? []).join(" ")} ${book.recommended_by ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
           .toLowerCase()
           .includes(query)) &&
-      (!genre ||
-        book.genres.some((item) => item.trim().toLowerCase() === genre)) &&
+      (!genre || bookGenres.includes(genre)) &&
       (!selectedTag.trim() || hasPersonalTag(tags, selectedTag)) &&
       (!ownedOnly || book.owned === true) &&
       (!selectedBookFormat ||
@@ -3125,7 +3128,7 @@
       }) &&
       (!excluded ||
         excluded.size === 0 ||
-        !book.genres.some((item) => excluded.has(item.trim().toLowerCase()))) &&
+        !bookGenres.some((item) => excluded.has(item))) &&
       (selectedSourceId === null || book.source_id === selectedSourceId) &&
       matchesBookLength(book.page_count, selectedLength) &&
       matchesTimeBudgetBucket(book, selectedTimeBudget, speedPreferences)
@@ -6464,15 +6467,15 @@
   );
   const discoverGenres = $derived(
     digestRequested
-      ? mergeGenres(...activeDigestReviewBooks.map((book) => book.genres))
+      ? mergeGenres(...activeDigestReviewBooks.map((book) => book.genre_groups ?? []))
       : mergeGenres(
           workspaceRecommendationGenres,
-          ...unfilteredDiscoverBooks.map((book) => book.genres),
-          ...filteredDiscoverBooks.map((book) => book.genres),
+          ...unfilteredDiscoverBooks.map((book) => book.genre_groups ?? []),
+          ...filteredDiscoverBooks.map((book) => book.genre_groups ?? []),
         ),
   );
   const savedGenres = $derived(
-    mergeGenres(...savedBooks.map((book) => book.genres)),
+    mergeGenres(...savedBooks.map((book) => book.genre_groups ?? [])),
   );
   const savedTags = $derived(collectUniqueTags(savedBooks));
   const candidateTagSuggestions = $derived(collectUniqueTags(allBooks));
@@ -6481,9 +6484,9 @@
       ? []
       : mergeGenres(
           workspaceDecisionGenres,
-          ...workspaceDecisions.map((book) => book.genres),
-          ...additionalDecisionBooks.map((book) => book.genres),
-          ...queriedDecisionBooks.map((book) => book.genres),
+          ...workspaceDecisions.map((book) => book.genre_groups ?? []),
+          ...additionalDecisionBooks.map((book) => book.genre_groups ?? []),
+          ...queriedDecisionBooks.map((book) => book.genre_groups ?? []),
         ),
   );
   function genresForView(view: FilterableView) {
@@ -15000,22 +15003,6 @@
   });
 
   $effect(() => {
-    if (!digestRequested) {
-      if (!hydratedSlices.discover) return;
-      if (
-        workspaceRecommendationGenres.length === 0 &&
-        unfilteredDiscoverBooks.length === 0
-      ) {
-        return;
-      }
-    }
-    const selected = discoverGenre.trim().toLowerCase();
-    if (selected && !discoverGenres.some((genre) => genre.toLowerCase() === selected)) {
-      discoverGenre = "";
-    }
-  });
-
-  $effect(() => {
     const selectedId = discoverSourceId;
     if (selectedId === null) return;
     if (discoverSources.some((source) => source.id === selectedId)) {
@@ -15086,26 +15073,10 @@
 
   $effect(() => {
     if (!hydratedSlices.saved) return;
-    const selected = savedGenre.trim().toLowerCase();
-    if (selected && !savedGenres.some((genre) => genre.toLowerCase() === selected)) {
-      savedGenre = "";
-    }
-  });
-
-  $effect(() => {
-    if (!hydratedSlices.saved) return;
     const selected = savedTag.trim().toLowerCase();
     if (selected && !savedTags.some((tag) => tag.toLowerCase() === selected)) {
       savedTag = "";
       syncViewFilterUrl("saved", { tag: "" });
-    }
-  });
-
-  $effect(() => {
-    if (decisionFilter === "read" || !hydratedSlices.decisions) return;
-    const selected = decisionsGenre.trim().toLowerCase();
-    if (selected && !decisionGenres.some((genre) => genre.toLowerCase() === selected)) {
-      decisionsGenre = "";
     }
   });
 
@@ -15988,6 +15959,10 @@
         {@const viewSearch = searchForView(view)}
         {@const viewGenre = genreForView(view)}
         {@const viewGenres = genresForView(view)}
+        {@const viewGenreOptions =
+          !viewGenre || viewGenres.some((genre) => genre.toLowerCase() === viewGenre.toLowerCase())
+            ? viewGenres
+            : [viewGenre, ...viewGenres]}
         {@const viewSupportsGenreExclusion =
           (view === "discover" && !digestVisible) || view === "saved"}
         {@const viewSupportsYearFilter =
@@ -16211,7 +16186,7 @@
                   </button>
                 {/if}
               </div>
-              {#if viewGenres.length && !(view === "decisions" && decisionFilter === "read")}
+              {#if viewGenreOptions.length && !(view === "decisions" && decisionFilter === "read")}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
                   selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
@@ -16220,7 +16195,7 @@
                   bind:value={() => viewGenre, (next) => setGenreForView(view, next)}
                 >
                   <option value="">All genres</option>
-                  {#each viewGenres as genre (genre)}<option value={genre} selected={viewGenre.toLowerCase() === genre.toLowerCase()}>{genre}</option>{/each}
+                  {#each viewGenreOptions as genre (genre)}<option value={genre} selected={viewGenre.toLowerCase() === genre.toLowerCase()}>{genreLabel(genre)}</option>{/each}
                 </LabeledSelect>
               {/if}
               {#if viewSupportsGenreExclusion && viewGenres.length}
@@ -16233,7 +16208,7 @@
                   bind:value={() => excludeGenreSelectValue(view), (next) => addExcludedGenreForView(view, next)}
                 >
                   <option value="">{viewAvailableExcludeGenres.length === 0 ? "All genres excluded" : viewExcludedGenres.length >= MAX_EXCLUDE_GENRES ? "Exclusion limit reached" : "Exclude a genre…"}</option>
-                  {#each viewAvailableExcludeGenres as genre (genre)}<option value={genre}>{genre}</option>{/each}
+                  {#each viewAvailableExcludeGenres as genre (genre)}<option value={genre}>{genreLabel(genre)}</option>{/each}
                 </LabeledSelect>
               {/if}
               {#if viewSupportsYearFilter}
@@ -17207,11 +17182,11 @@
                 <button
                   type="button"
                   data-excluded-genre-chip={excludedGenre}
-                  aria-label={`Remove excluded genre ${excludedGenre}`}
+                  aria-label={`Remove excluded genre ${genreLabel(excludedGenre)}`}
                   class="focus-ring inline-flex min-h-11 items-center gap-1.5 rounded-full preset-tonal-error px-3.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-85"
                   onclick={() => removeExcludedGenreForView(view, excludedGenre)}
                 >
-                  <span class="text-reflow">{excludedGenre}</span>
+                  <span class="text-reflow">{genreLabel(excludedGenre)}</span>
                   <X size={14} aria-hidden="true" />
                 </button>
               {/each}
@@ -17804,7 +17779,7 @@
             <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
               <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-primary-700-300">
                 <Sparkles size={14} aria-hidden="true" />
-                Picked from {shortlistBooks.length} {savedGenre ? `${savedGenre} ` : ""}{shortlistBooks.length === 1 ? "book" : "books"}{savedSearch.trim() ? " matching your search" : ""}
+                Picked from {shortlistBooks.length} {savedGenre ? `${genreLabel(savedGenre)} ` : ""}{shortlistBooks.length === 1 ? "book" : "books"}{savedSearch.trim() ? " matching your search" : ""}
               </span>
               <button
                 type="button"
