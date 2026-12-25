@@ -701,6 +701,7 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
         "review_dimensions",
         "active_loan",
         "awards",
+        "components",
         "copies",
         "copy_count",
         "content_warnings",

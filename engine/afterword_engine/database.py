@@ -199,8 +199,13 @@ SOURCE_FETCH_STATE_MIGRATION_VERSION = 82
 SCORING_ARCHIVE_MIGRATION_VERSION = 83
 READING_CHALLENGES_BINGO_MIGRATION_VERSION = 84
 CUSTOM_COVER_URL_MIGRATION_VERSION = 85
-PREDICTION_IDENTITY_MIGRATION_VERSION = 86
-CATALOG_RATING_MIGRATION_VERSION = 87
+STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_VERSION = 86
+STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_MARKER = (
+    "-- DYNAMIC_BACKFILL_STRANDED_BOOK_COPIES_V86"
+)
+BOOK_COMPONENTS_MIGRATION_VERSION = 87
+PREDICTION_IDENTITY_MIGRATION_VERSION = 88
+CATALOG_RATING_MIGRATION_VERSION = 89
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3173,6 +3178,45 @@ MIGRATIONS = [
         """,
     ),
     (
+        STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_VERSION,
+        STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_MARKER,
+    ),
+    (
+        BOOK_COMPONENTS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS book_components (
+            id INTEGER PRIMARY KEY,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            position INTEGER NOT NULL DEFAULT 1 CHECK(position >= 1),
+            title TEXT NOT NULL,
+            component_type TEXT CHECK(
+                component_type IS NULL
+                OR component_type IN ('story', 'novella', 'essay', 'poem', 'other')
+            ),
+            is_read INTEGER NOT NULL DEFAULT 0 CHECK(is_read IN (0, 1)),
+            completed_at TEXT,
+            rating REAL CHECK(
+                rating IS NULL OR (rating >= 0.25 AND rating <= 5.0)
+            ),
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_book_components_candidate_id
+            ON book_components(candidate_id, position, id);
+        CREATE INDEX IF NOT EXISTS idx_book_components_read_id
+            ON book_components(read_id, position, id);
+        -- Deleting the parent sets its foreign key to NULL; drop unowned rows.
+        CREATE TRIGGER IF NOT EXISTS trg_book_components_drop_orphans
+        AFTER UPDATE OF candidate_id, read_id ON book_components
+        WHEN NEW.candidate_id IS NULL AND NEW.read_id IS NULL
+        BEGIN
+            DELETE FROM book_components WHERE id = NEW.id;
+        END;
+        """,
+    ),
+    (
         PREDICTION_IDENTITY_MIGRATION_VERSION,
         """
         -- A catalog correction can replace the author without changing the row id.
@@ -5684,6 +5728,14 @@ def _apply_explanation_read_lineage_index_migration(
         con.execute(pending)
 
 
+def _backfill_stranded_book_copies_migration(con: sqlite3.Connection) -> None:
+    """Idempotently reparent book_copies stranded on status='read' candidates."""
+
+    from .book_link_transfers import backfill_stranded_book_copies_in_connection
+
+    backfill_stranded_book_copies_in_connection(con)
+
+
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     """Execute complete SQL statements on the caller's active transaction."""
 
@@ -5719,6 +5771,9 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         return
     if EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER in script:
         _apply_explanation_read_lineage_index_migration(con, script)
+        return
+    if STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_MARKER in script:
+        _backfill_stranded_book_copies_migration(con)
         return
     start = 0
     for index, character in enumerate(script):
@@ -6492,6 +6547,7 @@ CANDIDATE_USER_LINK_RETENTION_REFS: tuple[tuple[str, str], ...] = (
     ("book_loans", "candidate_id"),
     ("book_awards", "candidate_id"),
     ("book_copies", "candidate_id"),
+    ("book_components", "candidate_id"),
     ("book_relationships", "source_candidate_id"),
     ("book_relationships", "target_candidate_id"),
     ("reading_challenge_prompts", "candidate_id"),
@@ -9725,6 +9781,7 @@ _LEGACY_PERSONAL_TABLES = (
     "book_relationships",
     "book_awards",
     "book_copies",
+    "book_components",
     "predicted_ratings",
     "read_completions",
     "reads",
