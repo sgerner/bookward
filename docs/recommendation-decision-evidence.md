@@ -69,6 +69,17 @@ marks its run snapshot incomplete only when that snapshot cannot fit. SQLite
 page, index, and WAL overhead is outside this approximate logical-payload
 budget.
 
+Old scoring batches are compressed automatically on every install. Once 20
+batches that no candidate or run refers to have accumulated (the newest 20 always
+stay as they are), the background scheduler stores them as one LZMA archive and
+deletes the separate rows, one group per poll. Nothing is lost:
+`load_scoring_batch` returns an archived batch unchanged, erasure reaches inside
+archives (an archive holding an erased book or read is removed; its other batches
+are restored and compressed again later), their vectors are kept, and the budget
+counts an archive at its compressed size. Retention and rotation delete archives,
+oldest first, only when enabled. A database too old for incremental vacuum is
+compacted once, in the background, after the backlog has been converted.
+
 An intentional deletion must remove every archived copy that contains the
 deleted identity. Run snapshots keep normalized links to every referenced
 scoring batch so purging a batch also removes those run payloads, rather than

@@ -23,6 +23,7 @@ from .identity import (
     raw_isbn_disqualified,
 )
 from .isbn import normalize_isbn_identifier
+from .scoring_archive import has_archive_tables
 
 
 GOODREADS_SHELF_PROVIDER = "goodreads"
@@ -867,39 +868,38 @@ def query_scoring_batch_shelf_matches(
     providers: Sequence[str] | None = None,
     chunk_size: int = SHELF_MATCH_QUERY_CHUNK_SIZE,
 ) -> tuple[set[str], set[int]]:
-    """Query `scoring_batch_shelf_matches` in bounded chunks via its `WITHOUT ROWID` PK."""
+    """Query live and archived batch shelf matches in bounded chunks by key."""
 
     matched_batches: set[str] = set()
     matched_cids: set[int] = set()
     prov_tuple = tuple(dict.fromkeys(providers)) if providers is not None else None
     if prov_tuple is not None and not prov_tuple:
         return matched_batches, matched_cids
+    sources = ["SELECT batch_id, candidate_id FROM scoring_batch_shelf_matches s "]
+    if has_archive_tables(connection):
+        sources.append(
+            "SELECT m.batch_id, s.candidate_id FROM scoring_batch_archive_shelf_matches s "
+            "JOIN scoring_batch_archived m ON m.archive_id=s.archive_id "
+            "AND (s.mask >> m.position) & 1 "
+        )
     for start in range(0, len(encoded_keys), chunk_size):
         chunk = encoded_keys[start : start + chunk_size]
         if not chunk:
             continue
         marks = ",".join("?" for _ in chunk)
-        if prov_tuple is None:
-            sql = (
-                "SELECT batch_id, candidate_id FROM scoring_batch_shelf_matches "
-                f"WHERE key_kind=? AND match_key IN ({marks})"
-            )
-            params: tuple[Any, ...] = (key_kind, *chunk)
-        else:
-            pmarks = ",".join("?" for _ in prov_tuple)
-            sql = (
-                "SELECT batch_id, candidate_id FROM scoring_batch_shelf_matches "
-                f"WHERE key_kind=? AND match_key IN ({marks}) "
-                f"AND shelf_provider IN ({pmarks})"
-            )
-            params = (key_kind, *chunk, *prov_tuple)
-        for row in connection.execute(sql, params):
-            bid = row[0]
-            if bid:
-                matched_batches.add(str(bid))
-            cid = _positive_int(row[1])
-            if cid is not None:
-                matched_cids.add(cid)
+        where = f"WHERE s.key_kind=? AND s.match_key IN ({marks})"
+        params: tuple[Any, ...] = (key_kind, *chunk)
+        if prov_tuple is not None:
+            where += f" AND s.shelf_provider IN ({','.join('?' for _ in prov_tuple)})"
+            params += prov_tuple
+        for source in sources:
+            for row in connection.execute(source + where, params):
+                bid = row[0]
+                if bid:
+                    matched_batches.add(str(bid))
+                cid = _positive_int(row[1])
+                if cid is not None:
+                    matched_cids.add(cid)
     return matched_batches, matched_cids
 
 
