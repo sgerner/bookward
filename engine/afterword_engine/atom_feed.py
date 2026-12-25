@@ -338,6 +338,18 @@ def etag_matches(if_none_match: str | None, etag: str) -> bool:
     return False
 
 
+FEED_SUPPORTED_SAVED_VIEWS = frozenset({"discover", "saved"})
+
+
+def is_feed_supported_saved_view(preset: Mapping[str, Any]) -> bool:
+    """Return True if a saved filter preset is eligible for Atom/OPDS feeds."""
+
+    preset_view = str(preset.get("view") or "").strip().lower()
+    return preset_view in FEED_SUPPORTED_SAVED_VIEWS and not is_digest_unsupported_semantic_preset(
+        preset
+    )
+
+
 def resolve_feed_saved_view(
     preset_id: str,
     presets: Sequence[Mapping[str, Any]],
@@ -353,7 +365,7 @@ def resolve_feed_saved_view(
     for item in presets:
         if str(item.get("id") or "").strip() == clean_id:
             preset_view = str(item.get("view") or "").strip().lower()
-            if preset_view not in ("discover", "saved"):
+            if preset_view not in FEED_SUPPORTED_SAVED_VIEWS:
                 raise ValueError(
                     "Atom feeds only support Discover and Shortlist saved views."
                 )

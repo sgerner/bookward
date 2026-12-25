@@ -40,6 +40,7 @@ from .atom_feed import (
     ATOM_MEDIA_TYPE,
     compute_feed_etag,
     etag_matches,
+    is_feed_supported_saved_view,
     resolve_feed_saved_view,
     saved_view_query_kwargs,
     serialize_atom_feed,
@@ -498,7 +499,6 @@ from .digest import (
     digest_is_due,
     digest_preview,
     has_digest_channel_credentials,
-    is_digest_unsupported_semantic_preset,
     retry_delivery,
     safe_digest_settings,
     send_digest,
@@ -25845,13 +25845,14 @@ def opds_saved_views_index(token: str, request: Request):
     presets = saved_filter_presets_list()
     entries: list[OpdsNavigationEntry] = []
     for preset in presets:
-        if is_digest_unsupported_semantic_preset(preset):
+        if not is_feed_supported_saved_view(preset):
             continue
         preset_id = str(preset.get("id") or "").strip()
         if not preset_id:
             continue
         preset_name = str(preset.get("name") or preset_id).strip() or preset_id
-        view_label = "Shortlist" if str(preset.get("view") or "") == "saved" else "Discover"
+        preset_view = str(preset.get("view") or "").strip().lower()
+        view_label = "Shortlist" if preset_view == "saved" else "Discover"
         entries.append(
             OpdsNavigationEntry(
                 entry_id=f"urn:bookward:opds:{profile_id}:nav:view:{preset_id}",
