@@ -18,6 +18,7 @@ from afterword_engine import (
     learning,
     main,
     profiles,
+    scoring,
     scoring_evidence,
     shelf_evidence_index,
 )
@@ -518,3 +519,239 @@ def test_match_candidates_by_read_id_skips_invalid_ids_and_preserves_candidate_o
 
     assert identity.match_candidates_by_read_id([], candidates) == {}
     assert identity.match_candidates_by_read_id(reads, []) == {}
+
+
+FIFTH_SEASON_ISBN13 = "9780316229296"
+FIFTH_SEASON_WORK_ID = "/works/OL17352669W"
+DUNE_WORK_ID = "/works/OL893415W"
+
+
+def _insert_candidate_with_quality(
+    con: sqlite3.Connection,
+    *,
+    title: str,
+    author: str,
+    status: str,
+    raw_isbn13: str = "",
+    quality_status: str = "quarantine",
+    quality_isbn13: str = "",
+    quality_work_id: str = "",
+    quality_openlibrary_work_id: str = "",
+    quality_provider: str = "openlibrary",
+    isbn_verified: int = 0,
+    flags: list[str] | None = None,
+) -> int:
+    source_row = con.execute("SELECT id FROM sources LIMIT 1").fetchone()
+    if source_row is None:
+        source_id = int(
+            con.execute(
+                "INSERT INTO sources(name, kind, url, weight, enabled) VALUES(?,?,?,?,1)",
+                ("Test Feed", "rss", "https://example.invalid/feed.xml", 1.0),
+            ).lastrowid
+        )
+    else:
+        source_id = int(source_row["id"])
+
+    cand_id = int(
+        con.execute(
+            "INSERT INTO candidates("
+            "source_id, title, author, normalized_key, isbn13, status, score"
+            ") VALUES(?,?,?,?,?,?,?)",
+            (
+                source_id,
+                title,
+                author,
+                normalize_key(title, author),
+                raw_isbn13,
+                status,
+                80.0,
+            ),
+        ).lastrowid
+    )
+    con.execute(
+        "INSERT OR REPLACE INTO candidate_quality("
+        "candidate_id, quality_status, quality_score, flags_json, "
+        "openlibrary_work_id, work_id, provider, provider_id, "
+        "isbn13, isbn10, isbn_verified, audit_version"
+        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            cand_id,
+            quality_status,
+            0.0,
+            json.dumps(flags or []),
+            quality_openlibrary_work_id,
+            quality_work_id,
+            quality_provider,
+            quality_work_id,
+            quality_isbn13,
+            "",
+            isbn_verified,
+            "candidate-quality-v7",
+        ),
+    )
+    return cand_id
+
+
+@pytest.mark.parametrize("quality_status", ["quarantine", "rejected"])
+def test_check_book_ignores_unaccepted_quality_and_disqualified_raw_isbn(
+    database, quality_status
+):
+    with transaction() as con:
+        goblin_id = _insert_candidate_with_quality(
+            con,
+            title="The Goblin Emperor",
+            author="Katherine Addison",
+            status="saved",
+            raw_isbn13="",
+            quality_status=quality_status,
+            quality_isbn13=FIFTH_SEASON_ISBN13,
+            quality_work_id=FIFTH_SEASON_WORK_ID,
+            quality_openlibrary_work_id=FIFTH_SEASON_WORK_ID,
+            isbn_verified=0,
+        )
+        _insert_candidate_with_quality(
+            con,
+            title="An Unrelated Anthology",
+            author="Various Editors",
+            status="saved",
+            raw_isbn13=FIFTH_SEASON_ISBN13,
+            quality_status=quality_status,
+            flags=["corrupt_isbn"],
+        )
+
+    ctx = scoring._load_library_status_context([])
+
+    # Unrelated Check Book query for The Fifth Season must not match the quarantined/rejected candidates.
+    fifth_season_probe = {
+        "id": -1,
+        "title": "The Fifth Season",
+        "author": "N. K. Jemisin",
+        "isbn": FIFTH_SEASON_ISBN13,
+        "isbn13": FIFTH_SEASON_ISBN13,
+        "isbn10": "",
+        "openlibrary_work_id": FIFTH_SEASON_WORK_ID,
+        "source_url": "",
+        "genres": [],
+    }
+    status, rating, matched_row, matched_candidate_id = (
+        scoring._resolve_library_status_from_context(fifth_season_probe, ctx)
+    )
+    assert status is None
+    assert rating is None
+    assert matched_row is None
+    assert matched_candidate_id is None
+
+    # Legitimate title+author Check Book lookup for The Goblin Emperor still matches.
+    goblin_probe = {
+        "id": -1,
+        "title": "The Goblin Emperor",
+        "author": "Katherine Addison",
+        "isbn": "",
+        "isbn13": "",
+        "isbn10": "",
+        "openlibrary_work_id": "",
+        "source_url": "",
+        "genres": [],
+    }
+    goblin_status, _goblin_rating, _goblin_row, goblin_matched_id = (
+        scoring._resolve_library_status_from_context(goblin_probe, ctx)
+    )
+    assert goblin_status == "saved"
+    assert goblin_matched_id == goblin_id
+
+
+@pytest.mark.parametrize("quality_status", ["quarantine", "rejected"])
+@pytest.mark.parametrize("candidate_status", ["saved", "imported"])
+def test_shortlist_serving_with_none_identity_context_matches_identity_context(
+    database, quality_status, candidate_status
+):
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, isbn, source) "
+            "VALUES(?,?,?,?,?,?)",
+            ("Dune", "Frank Herbert", 5, "2026-01-10", DUNE_ISBN13, "goodreads_csv"),
+        )
+        piranesi_quality_collision_id = _insert_candidate_with_quality(
+            con,
+            title="Piranesi",
+            author="Susanna Clarke",
+            status=candidate_status,
+            raw_isbn13="",
+            quality_status=quality_status,
+            quality_isbn13=DUNE_ISBN13,
+            quality_work_id=DUNE_WORK_ID,
+            quality_openlibrary_work_id=DUNE_WORK_ID,
+            isbn_verified=0,
+        )
+        disqualified_raw_isbn_id = _insert_candidate_with_quality(
+            con,
+            title="The Left Hand of Darkness",
+            author="Ursula K. Le Guin",
+            status=candidate_status,
+            raw_isbn13=DUNE_ISBN13,
+            quality_status=quality_status,
+            flags=["identifier_mismatch"],
+        )
+
+    rows_without_context = main._eligible_recommendation_rows(
+        statuses=("saved", "imported"),
+        identity_context=None,
+        include_imported=True,
+    )
+    _read_index, shortlisted_index = main._recommendation_identity_context()
+
+    served_ids = {int(item["id"]) for item in rows_without_context}
+    assert served_ids == set(shortlisted_index.visible_shortlist_ids)
+    assert piranesi_quality_collision_id in served_ids
+    assert disqualified_raw_isbn_id in served_ids
+
+    # Returned API payload items preserve unprojected display metadata.
+    by_id = {int(item["id"]): item for item in rows_without_context}
+    assert by_id[disqualified_raw_isbn_id]["isbn13"] == DUNE_ISBN13
+    assert by_id[piranesi_quality_collision_id]["quality_isbn13"] == DUNE_ISBN13
+
+
+@pytest.mark.parametrize("quality_status", ["quarantine", "rejected"])
+@pytest.mark.parametrize("candidate_status", ["saved", "imported"])
+def test_scoring_inputs_stage_retains_unread_shortlist_with_unaccepted_quality_collision(
+    database, quality_status, candidate_status
+):
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, isbn, source) "
+            "VALUES(?,?,?,?,?,?)",
+            ("Dune", "Frank Herbert", 5, "2026-01-10", DUNE_ISBN13, "goodreads_csv"),
+        )
+        piranesi_id = _insert_candidate_with_quality(
+            con,
+            title="Piranesi",
+            author="Susanna Clarke",
+            status=candidate_status,
+            raw_isbn13="",
+            quality_status=quality_status,
+            quality_isbn13=DUNE_ISBN13,
+            quality_work_id=DUNE_WORK_ID,
+            quality_openlibrary_work_id=DUNE_WORK_ID,
+            isbn_verified=0,
+        )
+        disqualified_raw_id = _insert_candidate_with_quality(
+            con,
+            title="The Left Hand of Darkness",
+            author="Ursula K. Le Guin",
+            status=candidate_status,
+            raw_isbn13=DUNE_ISBN13,
+            quality_status=quality_status,
+            flags=["corrupt_isbn"],
+        )
+
+    stage_result = scoring._load_scoring_inputs_stage()
+    assert stage_result is not None
+    candidates = stage_result[3]
+    retained_by_id = {int(item["id"]): item for item in candidates}
+
+    assert piranesi_id in retained_by_id
+    assert disqualified_raw_id in retained_by_id
+    # Unprojected candidate metadata is preserved on the scoring candidate dicts.
+    assert retained_by_id[disqualified_raw_id]["isbn13"] == DUNE_ISBN13
+    assert retained_by_id[piranesi_id]["quality_isbn13"] == DUNE_ISBN13
+
