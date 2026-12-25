@@ -9,8 +9,14 @@ from datetime import datetime, timedelta, UTC
 from fastapi.testclient import TestClient
 
 from afterword_engine import main, profiles
-from afterword_engine.atom_feed import ATOM_NAMESPACE, saved_view_query_kwargs
+from afterword_engine.atom_feed import (
+    ATOM_NAMESPACE,
+    saved_view_query_kwargs,
+    shortlist_post_sort_for_preset,
+    sort_shortlist_feed_items,
+)
 from afterword_engine.database import (
+    VALID_FILTER_PRESET_SHORTLIST_SORTS,
     initialize,
     profile_scope,
     save_saved_filter_presets,
@@ -833,3 +839,334 @@ def test_saved_view_query_kwargs_covers_all_preset_filter_keys_and_normalizes_aw
         )
         assert normalized_kwargs["award"] is None
         assert normalized_kwargs["honor_level"] is None
+
+
+def test_saved_view_query_kwargs_normalizes_all_shortlist_sorts():
+    backend_sorts = {"score", "release_asc"}
+    post_sorts = set(VALID_FILTER_PRESET_SHORTLIST_SORTS) - backend_sorts
+    assert len(VALID_FILTER_PRESET_SHORTLIST_SORTS) == 11
+    assert len(post_sorts) == 9
+
+    for sort_name in VALID_FILTER_PRESET_SHORTLIST_SORTS:
+        preset = validate_saved_filter_preset(
+            {
+                "id": f"shortlist-{sort_name}",
+                "name": f"Shortlist {sort_name}",
+                "view": "saved",
+                "filters": {"sort": sort_name},
+            },
+            index=0,
+        )
+        kwargs, tag_filter = saved_view_query_kwargs(preset, limit=15)
+        post_sort = shortlist_post_sort_for_preset(preset)
+        assert tag_filter == ""
+        assert kwargs["status"] == "saved"
+        if sort_name in backend_sorts:
+            assert kwargs["sort"] == sort_name
+            assert kwargs["limit"] == 15
+            assert post_sort is None
+        else:
+            assert kwargs["sort"] == "score"
+            assert kwargs["limit"] is None
+            assert post_sort == sort_name
+
+    # Whitespace/uppercase Shortlist-only sort normalizes cleanly.
+    spaced_preset = {
+        "id": "spaced-custom",
+        "name": "Spaced Custom",
+        "view": "saved",
+        "filters": {"sort": "  CUSTOM  "},
+    }
+    spaced_kwargs, _ = saved_view_query_kwargs(spaced_preset, limit=10)
+    assert spaced_kwargs["sort"] == "score"
+    assert spaced_kwargs["limit"] is None
+    assert shortlist_post_sort_for_preset(spaced_preset) == "custom"
+
+    # Unrecognized or Discover-only sorts on a Shortlist preset fall back to score.
+    for unknown_sort in ("", "   ", None, "contrast", "future_sort_order"):
+        fallback_preset = {
+            "id": "fallback-shortlist",
+            "name": "Fallback Shortlist",
+            "view": "saved",
+            "filters": {"sort": unknown_sort},
+        }
+        fb_kwargs, _ = saved_view_query_kwargs(fallback_preset, limit=12)
+        assert fb_kwargs["sort"] == "score"
+        assert fb_kwargs["limit"] == 12
+        assert shortlist_post_sort_for_preset(fallback_preset) is None
+
+    # Discover presets keep existing sort passthrough behavior.
+    for discover_sort in ("score", "release_asc", "contrast"):
+        discover_preset = {
+            "id": f"discover-{discover_sort}",
+            "name": f"Discover {discover_sort}",
+            "view": "discover",
+            "filters": {"sort": discover_sort},
+        }
+        d_kwargs, _ = saved_view_query_kwargs(discover_preset, limit=20)
+        assert d_kwargs["sort"] == discover_sort
+        assert d_kwargs["limit"] == 20
+        assert shortlist_post_sort_for_preset(discover_preset) is None
+
+
+def test_sort_shortlist_feed_items_missing_values_and_tie_breakers():
+    items = [
+        {
+            "title": "Beta",
+            "author": "Z. Author",
+            "score": 80.0,
+            "shortlist_position": 2,
+            "saved_at": "2026-01-10 10:00:00",
+            "release_date": "2024-05",
+            "page_count": 300,
+        },
+        {
+            "title": "Alpha",
+            "author": "A. Author",
+            "score": 80.0,
+            "shortlist_position": None,
+            "saved_at": None,
+            "release_date": None,
+            "page_count": None,
+        },
+        {
+            "title": "Gamma",
+            "author": "A. Author",
+            "score": 95.0,
+            "shortlist_position": 0,  # invalid (< 1) -> treated as missing
+            "saved_at": "not-a-timestamp",
+            "release_date": "2025-02-30",  # invalid calendar date -> treated as missing
+            "page_count": 0,  # non-positive -> treated as missing
+        },
+        {
+            "title": "Delta",
+            "author": "M. Author",
+            "score": 70.0,
+            "shortlist_position": 1,
+            "saved_at": "2026-02-01T12:00:00Z",
+            "release_date": "2024",
+            "page_count": 180,
+        },
+        {
+            "title": "Epsilon",
+            "author": "m. author",
+            "score": 60.0,
+            "shortlist_position": True,  # bool -> treated as missing
+            "saved_at": "2026-01-01T08:00:00Z",
+            "release_date": "2024-05-15",
+            "page_count": True,  # bool -> treated as missing
+        },
+    ]
+
+    def _titles(sort_order: str) -> list[str]:
+        return [item["title"] for item in sort_shortlist_feed_items(items, sort_order)]
+
+    # Missing shortlist_position placed after valid positions, broken by score desc then title asc.
+    assert _titles("custom") == ["Delta", "Beta", "Gamma", "Alpha", "Epsilon"]
+    # Missing saved_at placed last for both oldest_saved and newest_saved.
+    assert _titles("oldest_saved") == ["Epsilon", "Beta", "Delta", "Gamma", "Alpha"]
+    assert _titles("newest_saved") == ["Delta", "Beta", "Epsilon", "Gamma", "Alpha"]
+    # Missing/invalid release_date placed last; partial dates use YYYY*10000 + MM*100 + DD.
+    assert _titles("published_oldest") == ["Delta", "Beta", "Epsilon", "Gamma", "Alpha"]
+    assert _titles("published_newest") == ["Epsilon", "Beta", "Delta", "Gamma", "Alpha"]
+    # Missing/non-positive/bool page_count placed last.
+    assert _titles("shortest") == ["Delta", "Beta", "Gamma", "Alpha", "Epsilon"]
+    assert _titles("longest") == ["Beta", "Delta", "Gamma", "Alpha", "Epsilon"]
+    assert _titles("title") == ["Alpha", "Beta", "Delta", "Epsilon", "Gamma"]
+    assert _titles("author") == ["Alpha", "Gamma", "Delta", "Epsilon", "Beta"]
+    # Unknown sort order returns input order unchanged.
+    assert _titles("unknown_sort") == [item["title"] for item in items]
+
+
+def test_shortlist_saved_view_atom_feeds_support_all_11_sorts_tags_and_limits(monkeypatch):
+    client = TestClient(main.app)
+    headers = authenticated_headers()
+    account = profiles.resolve_session(headers["x-bookward-session"])
+    assert account is not None
+    profile_id = account["profile_id"]
+
+    with profile_scope(profile_id):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute("DELETE FROM book_awards")
+            con.execute("DELETE FROM feedback")
+            con.execute("DELETE FROM candidates")
+            con.execute("DELETE FROM candidate_quality")
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM sources")
+            cur = con.execute(
+                "INSERT INTO sources(name, url, enabled) VALUES(?, ?, 1)",
+                ("Shortlist Sort Source", "https://example.com/shortlist-sorts.xml"),
+            )
+            source_id = int(cur.lastrowid)
+
+            books = [
+                {
+                    "title": "Zephyr",
+                    "author": "Clara Moss",
+                    "key": "zephyr::clara-moss",
+                    "score": 96.0,
+                    "release_date": "2024-03-10",
+                    "date_kind": "day",
+                    "page_count": 480,
+                    "shortlist_position": 3,
+                    "tags": ["cozy"],
+                    "saved_at": "2026-01-15T10:00:00Z",
+                    "created_at": "2026-01-01T00:00:00Z",
+                },
+                {
+                    "title": "Amber",
+                    "author": "Bram Lee",
+                    "key": "amber::bram-lee",
+                    "score": 82.0,
+                    "release_date": "2026-08-20",
+                    "date_kind": "day",
+                    "page_count": 210,
+                    "shortlist_position": 1,
+                    "tags": ["cozy"],
+                    "saved_at": "2026-01-05T10:00:00Z",
+                    "created_at": "2026-01-01T00:00:00Z",
+                },
+                {
+                    "title": "Harbor",
+                    "author": "Bram Lee",
+                    "key": "harbor::bram-lee",
+                    "score": 88.0,
+                    "release_date": "2025-06-01",
+                    "date_kind": "day",
+                    "page_count": 320,
+                    "shortlist_position": 2,
+                    "tags": ["club"],
+                    "saved_at": "2026-01-25T10:00:00Z",
+                    "created_at": "2026-01-01T00:00:00Z",
+                },
+                {
+                    "title": "Drift",
+                    "author": "Ada Vance",
+                    "key": "drift::ada-vance",
+                    "score": 75.0,
+                    "release_date": None,
+                    "date_kind": "",
+                    "page_count": None,
+                    "shortlist_position": None,
+                    "tags": ["cozy"],
+                    "saved_at": None,
+                    "created_at": "",
+                },
+            ]
+
+            for book in books:
+                cur = con.execute(
+                    """
+                    INSERT INTO candidates(
+                        source_id, title, author, normalized_key, score, genres,
+                        release_date, date_kind, page_count, description,
+                        source_url, status, explanation, tags, shortlist_position, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'saved', ?, ?, ?, ?)
+                    """,
+                    (
+                        source_id,
+                        book["title"],
+                        book["author"],
+                        book["key"],
+                        book["score"],
+                        json.dumps(["Fiction"]),
+                        book["release_date"],
+                        book["date_kind"],
+                        book["page_count"],
+                        "Shortlist sort test book.",
+                        f"https://example.com/{book['title'].lower()}",
+                        json.dumps(["Saved to Shortlist"]),
+                        json.dumps(book["tags"]),
+                        book["shortlist_position"],
+                        book["created_at"],
+                    ),
+                )
+                candidate_id = int(cur.lastrowid)
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status) VALUES(?, 'accepted')",
+                    (candidate_id,),
+                )
+                if book["saved_at"] is not None:
+                    con.execute(
+                        "INSERT INTO feedback(candidate_id, action, created_at) VALUES(?, 'save', ?)",
+                        (candidate_id, book["saved_at"]),
+                    )
+
+        presets = [
+            {
+                "id": f"sort-{sort_name}",
+                "name": f"Shortlist {sort_name}",
+                "view": "saved",
+                "filters": {"sort": sort_name},
+            }
+            for sort_name in VALID_FILTER_PRESET_SHORTLIST_SORTS
+        ]
+        presets.append(
+            {
+                "id": "cozy-shortest",
+                "name": "Cozy Shortest",
+                "view": "saved",
+                "filters": {"tag": "cozy", "sort": "shortest"},
+            }
+        )
+        save_saved_filter_presets(presets)
+
+    feed_token = client.post(
+        "/api/settings/feed-tokens",
+        headers=headers,
+        json={"name": "Shortlist Sort Reader"},
+    ).json()["token"]
+
+    def _entry_titles(preset_id: str, *, limit: int | None = None) -> list[str]:
+        url = f"/feeds/{feed_token}/views/{preset_id}.atom"
+        if limit is not None:
+            url = f"{url}?limit={limit}"
+        resp = client.get(url)
+        assert resp.status_code == 200, f"{preset_id} failed: {resp.status_code} {resp.text}"
+        root = ET.fromstring(resp.content)
+        return [
+            entry.find("atom:title", ATOM_NS).text
+            for entry in root.findall("atom:entry", ATOM_NS)
+        ]
+
+    expected_by_sort = {
+        "score": ["Zephyr", "Harbor", "Amber", "Drift"],
+        "release_asc": ["Zephyr", "Harbor", "Amber", "Drift"],
+        "custom": ["Amber", "Harbor", "Zephyr", "Drift"],
+        "oldest_saved": ["Amber", "Zephyr", "Harbor", "Drift"],
+        "newest_saved": ["Harbor", "Zephyr", "Amber", "Drift"],
+        "published_newest": ["Amber", "Harbor", "Zephyr", "Drift"],
+        "published_oldest": ["Zephyr", "Harbor", "Amber", "Drift"],
+        "shortest": ["Amber", "Harbor", "Zephyr", "Drift"],
+        "longest": ["Zephyr", "Harbor", "Amber", "Drift"],
+        "title": ["Amber", "Drift", "Harbor", "Zephyr"],
+        "author": ["Drift", "Amber", "Harbor", "Zephyr"],
+    }
+    assert set(expected_by_sort.keys()) == set(VALID_FILTER_PRESET_SHORTLIST_SORTS)
+    for sort_name, expected_titles in expected_by_sort.items():
+        assert _entry_titles(f"sort-{sort_name}") == expected_titles, sort_name
+
+    # Limit slicing runs AFTER Shortlist post-sorting (not before).
+    assert _entry_titles("sort-shortest", limit=2) == ["Amber", "Harbor"]
+    assert _entry_titles("sort-title", limit=2) == ["Amber", "Drift"]
+
+    # Tag filtering + Shortlist post-sorting + limit slicing compose cleanly.
+    assert _entry_titles("cozy-shortest") == ["Amber", "Zephyr", "Drift"]
+    assert _entry_titles("cozy-shortest", limit=2) == ["Amber", "Zephyr"]
+
+    # Unrecognized sort value stored on a Shortlist preset falls back to score instead of HTTP 400.
+    monkeypatch.setattr(
+        main,
+        "saved_filter_presets_list",
+        lambda: [
+            {
+                "id": "unknown-sort-view",
+                "name": "Unknown Sort View",
+                "view": "saved",
+                "filters": {"sort": "unsupported_future_sort"},
+            }
+        ],
+    )
+    assert _entry_titles("unknown-sort-view") == ["Zephyr", "Harbor", "Amber", "Drift"]
+

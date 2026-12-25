@@ -42,6 +42,8 @@ from .atom_feed import (
     resolve_feed_saved_view,
     saved_view_query_kwargs,
     serialize_atom_feed,
+    shortlist_post_sort_for_preset,
+    sort_shortlist_feed_items,
 )
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
 from .contrast import rank_contrast_recommendations
@@ -25596,6 +25598,7 @@ def atom_saved_view_feed(
         raise HTTPException(400, str(exc)) from exc
 
     query_kwargs, tag_filter = saved_view_query_kwargs(preset, limit=limit)
+    post_sort = shortlist_post_sort_for_preset(preset)
     items, _run_id, _has_more = tracked_recommendations_page(**query_kwargs)
     if tag_filter:
         tag_key = tag_filter.casefold()
@@ -25606,7 +25609,11 @@ def atom_saved_view_feed(
                 str(tag).strip().casefold() == tag_key
                 for tag in (item.get("tags") or [])
             )
-        ][:limit]
+        ]
+    if post_sort:
+        items = sort_shortlist_feed_items(items, post_sort)
+    if tag_filter or post_sort:
+        items = items[:limit]
 
     preset_name = str(preset.get("name") or preset_id).strip() or preset_id
     view_label = "Shortlist" if str(preset.get("view") or "") == "saved" else "Discover"
