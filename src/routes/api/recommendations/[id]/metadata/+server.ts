@@ -51,6 +51,7 @@ import {
   type BookPace,
 } from "#lib/mood-pace.js";
 import { parseCandidateId } from "#lib/reading-history-reviews.js";
+import { parseCoverUrlPayload } from "#lib/cover-url.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 
 type CandidateMetadataResponse = {
@@ -74,12 +75,13 @@ type CandidateMetadataResponse = {
   pace?: BookPace | null;
   copies?: BookCopy[];
   copy_count?: number;
+  cover_url?: string | null;
   status: string;
   job_id: string | null;
 };
 
 const METADATA_VALIDATION_MESSAGE =
-  "Provide at least one metadata field (owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, copy_condition, inventory_status, last_verified_at, or recommended_by).";
+  "Provide at least one metadata field (owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, copy_condition, inventory_status, last_verified_at, recommended_by, or cover_url).";
 
 const updateErrorMessage = (error: unknown) =>
   error instanceof Error
@@ -162,6 +164,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
   );
   const hasMoods = Object.prototype.hasOwnProperty.call(record, "moods");
   const hasPace = Object.prototype.hasOwnProperty.call(record, "pace");
+  const hasCoverUrl = Object.prototype.hasOwnProperty.call(record, "cover_url");
   if (
     !hasOwned &&
     !hasBookFormat &&
@@ -179,7 +182,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasLastVerifiedAt &&
     !hasRecommendedBy &&
     !hasMoods &&
-    !hasPace
+    !hasPace &&
+    !hasCoverUrl
   ) {
     return Response.json(
       { message: METADATA_VALIDATION_MESSAGE },
@@ -205,6 +209,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     recommended_by?: string | null;
     moods?: BookMood[];
     pace?: BookPace | null;
+    cover_url?: string | null;
   } = {};
 
   if (hasOwned) {
@@ -380,6 +385,14 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     payload.pace = parsedPace.value;
   }
 
+  if (hasCoverUrl) {
+    const parsedCoverUrl = parseCoverUrlPayload(record.cover_url);
+    if (!parsedCoverUrl.ok) {
+      return Response.json({ message: parsedCoverUrl.message }, { status: 400 });
+    }
+    payload.cover_url = parsedCoverUrl.value;
+  }
+
   try {
     const updated = await engine<CandidateMetadataResponse>(
       `/api/recommendations/${parsedId.value}/metadata`,
@@ -410,6 +423,9 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       pace: normalizePace(updated.pace),
       copies,
       copy_count: copies.length,
+      ...(Object.prototype.hasOwnProperty.call(updated, "cover_url")
+        ? { cover_url: updated.cover_url ?? null }
+        : {}),
       status: updated.status,
       job_id: updated.job_id ?? null,
     });

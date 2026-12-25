@@ -1191,4 +1191,159 @@ def test_opds_saved_views_index_omits_history_and_keeps_discover_and_shortlist_r
     assert "discover and shortlist" in history_view_resp.json()["detail"].lower()
     assert client.get(f"{base}/views/discover-semantic").status_code == 400
 
+def test_opds_saved_view_multi_tag_exclusion_does_not_displace_match_at_limit_one():
+    client = TestClient(main.app)
+    headers = authenticated_headers()
+    account = profiles.resolve_session(headers["x-bookward-session"])
+    assert account is not None
+    profile_id = account["profile_id"]
+
+    with profile_scope(profile_id):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute("DELETE FROM book_awards")
+            con.execute("DELETE FROM feedback")
+            con.execute("DELETE FROM candidates")
+            con.execute("DELETE FROM candidate_quality")
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM sources")
+            cur = con.execute(
+                "INSERT INTO sources(name, url, enabled) VALUES(?, ?, 1)",
+                ("OPDS Multi-Tag Source", "https://example.com/opds-multi-tag.xml"),
+            )
+            source_id = int(cur.lastrowid)
+
+            books = [
+                {
+                    "title": "Excluded Top Ranked",
+                    "author": "A. First",
+                    "key": "excluded-top-ranked::a-first",
+                    "score": 99.0,
+                    "page_count": 100,
+                    "shortlist_position": 1,
+                    "tags": ["France", "cozy", "DNF"],
+                },
+                {
+                    "title": "Missing Second Tag",
+                    "author": "B. Second",
+                    "key": "missing-second-tag::b-second",
+                    "score": 95.0,
+                    "page_count": 120,
+                    "shortlist_position": 4,
+                    "tags": ["france"],
+                },
+                {
+                    "title": "Matching Longer",
+                    "author": "C. Third",
+                    "key": "matching-longer::c-third",
+                    "score": 84.0,
+                    "page_count": 420,
+                    "shortlist_position": 3,
+                    "tags": ["france", "cozy"],
+                },
+                {
+                    "title": "Matching Shorter",
+                    "author": "D. Fourth",
+                    "key": "matching-shorter::d-fourth",
+                    "score": 72.0,
+                    "page_count": 190,
+                    "shortlist_position": 2,
+                    "tags": ["COZY", "france"],
+                },
+            ]
+
+            for book in books:
+                cur = con.execute(
+                    """
+                    INSERT INTO candidates(
+                        source_id, title, author, normalized_key, score, genres,
+                        release_date, date_kind, page_count, description,
+                        source_url, status, explanation, tags, shortlist_position, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, '2025-05-01', 'day', ?, ?, ?, 'saved', ?, ?, ?, '2026-01-01T00:00:00Z')
+                    """,
+                    (
+                        source_id,
+                        book["title"],
+                        book["author"],
+                        book["key"],
+                        book["score"],
+                        json.dumps(["Fiction"]),
+                        book["page_count"],
+                        "OPDS multi-tag exclusion test book.",
+                        f"https://example.com/{book['key'].split('::')[0]}",
+                        json.dumps(["Saved to Shortlist"]),
+                        json.dumps(book["tags"]),
+                        book["shortlist_position"],
+                    ),
+                )
+                candidate_id = int(cur.lastrowid)
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status) VALUES(?, 'accepted')",
+                    (candidate_id,),
+                )
+
+        save_saved_filter_presets(
+            [
+                {
+                    "id": "opds-exclude-only-score",
+                    "name": "Exclude DNF By Score",
+                    "view": "saved",
+                    "filters": {
+                        "tags": [],
+                        "exclude_tags": ["dnf"],
+                        "sort": "score",
+                    },
+                },
+                {
+                    "id": "opds-multi-tag-exclude-score",
+                    "name": "France Cozy Not DNF By Score",
+                    "view": "saved",
+                    "filters": {
+                        "tags": ["france", "cozy"],
+                        "exclude_tags": ["dnf"],
+                        "sort": "score",
+                    },
+                },
+                {
+                    "id": "opds-multi-tag-exclude-shortest",
+                    "name": "France Cozy Not DNF Shortest",
+                    "view": "saved",
+                    "filters": {
+                        "tags": ["france", "cozy"],
+                        "exclude_tags": ["dnf"],
+                        "sort": "shortest",
+                    },
+                },
+            ]
+        )
+
+    feed_token = client.post(
+        "/api/settings/feed-tokens",
+        headers=headers,
+        json={"name": "OPDS Multi-Tag Reader"},
+    ).json()["token"]
+
+    def _entry_titles(preset_id: str, *, limit: int | None = None) -> list[str]:
+        url = f"/feeds/{feed_token}/opds/views/{preset_id}"
+        if limit is not None:
+            url = f"{url}?limit={limit}"
+        resp = client.get(url)
+        assert resp.status_code == 200, f"{preset_id} failed: {resp.status_code} {resp.text}"
+        assert resp.headers["content-type"] == OPDS_ACQUISITION_MEDIA_TYPE
+        root = ET.fromstring(resp.content)
+        return [
+            entry.findtext("atom:title", namespaces=ATOM_NS) or ""
+            for entry in root.findall("atom:entry", ATOM_NS)
+        ]
+
+    # Excluded #1 high-ranked book must not displace matching books at limit=1.
+    assert _entry_titles("opds-exclude-only-score", limit=1) == ["Missing Second Tag"]
+    assert _entry_titles("opds-multi-tag-exclude-score", limit=1) == ["Matching Longer"]
+    assert _entry_titles("opds-multi-tag-exclude-shortest") == [
+        "Matching Shorter",
+        "Matching Longer",
+    ]
+    assert _entry_titles("opds-multi-tag-exclude-shortest", limit=1) == [
+        "Matching Shorter"
+    ]
 

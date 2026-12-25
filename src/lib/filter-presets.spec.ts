@@ -117,6 +117,8 @@ describe("filter-presets helpers", () => {
       source_id: null,
       sort: "oldest_saved",
       tag: "staff-picks",
+      tags: ["staff-picks"],
+      exclude_tags: [],
       owned_only: false,
       book_format: "",
       award: "",
@@ -155,6 +157,32 @@ describe("filter-presets helpers", () => {
       doesPresetMatchCurrentFilters(savedPreset, {
         ...savedPreset.filters,
         tag: "other-tag",
+      }),
+    ).toBe(false);
+
+    const multiTagPreset: SavedFilterPreset = {
+      id: "wwii-france",
+      name: "WWII France",
+      view: "saved",
+      filters: normalizeFilterPresetFilters("saved", {
+        tags: ["france", "wwii", "FRANCE"],
+        exclude_tags: ["fiction", "wwii", "memoir"],
+      }),
+    };
+    expect(multiTagPreset.filters.tags).toEqual(["france", "wwii"]);
+    expect(multiTagPreset.filters.exclude_tags).toEqual(["fiction", "memoir"]);
+    expect(multiTagPreset.filters.tag).toBe("france");
+    expect(
+      doesPresetMatchCurrentFilters(multiTagPreset, {
+        ...multiTagPreset.filters,
+        tags: ["WWII", "france"],
+        exclude_tags: ["MEMOIR", "fiction"],
+      }),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(multiTagPreset, {
+        ...multiTagPreset.filters,
+        exclude_tags: ["fiction"],
       }),
     ).toBe(false);
 
@@ -549,6 +577,8 @@ describe("filter-presets helpers", () => {
         genre: "Fantasy",
         length: "unknown",
         tag: "  re-read ",
+        tags: ["re-read", "classic"],
+        exclude_tags: ["fiction", "CLASSIC"],
         owned_only: true,
         book_format: "print",
         sort: "rating_high",
@@ -575,6 +605,8 @@ describe("filter-presets helpers", () => {
     expect(validated.ok).toBe(true);
     if (!validated.ok) return;
     expect(validated.view).toBe("history");
+    expect(validated.filters.tags).toEqual(["re-read", "classic"]);
+    expect(validated.filters.exclude_tags).toEqual(["fiction"]);
     expect(validated.filters.length).toBe("unknown");
     expect(validated.filters.moods).toEqual(["mysterious", "reflective"]);
     expect(validated.filters.missing_metadata).toBe("cover_url");
