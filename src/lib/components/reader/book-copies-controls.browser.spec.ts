@@ -38,8 +38,13 @@ describe("BookShelfAcquisitionControls Copies and Editions in Chromium", () => {
               },
             ]);
             let shelfLocation = $state<string | null>("Living Room");
+            const recordedCreates: BookCopyInput[] = [];
+            const recordedUpdates: Array<{ copyId: number; input: BookCopyInput }> = [];
+            (window as unknown as Record<string, unknown>).__recordedCreates = recordedCreates;
+            (window as unknown as Record<string, unknown>).__recordedUpdates = recordedUpdates;
 
             async function handleCreate(input: BookCopyInput): Promise<boolean> {
+              recordedCreates.push({ ...input });
               const id = nextId++;
               const isPrimary = Boolean(input.is_primary);
               const next: BookCopy = {
@@ -64,6 +69,29 @@ describe("BookShelfAcquisitionControls Copies and Editions in Chromium", () => {
                 ? [next, ...copies.map((c) => ({ ...c, is_primary: false }))]
                 : [...copies, next];
               if (isPrimary) shelfLocation = next.shelf_location;
+              return true;
+            }
+
+            async function handleUpdate(copyId: number, input: BookCopyInput): Promise<boolean> {
+              recordedUpdates.push({ copyId, input: { ...input } });
+              copies = copies.map((c) =>
+                c.id === copyId
+                  ? {
+                      ...c,
+                      ...("book_format" in input ? { book_format: input.book_format ?? null } : {}),
+                      ...("isbn" in input ? { isbn: input.isbn ?? null } : {}),
+                      ...("shelf_location" in input ? { shelf_location: input.shelf_location ?? null } : {}),
+                      ...("acquisition_source" in input ? { acquisition_source: input.acquisition_source ?? null } : {}),
+                      ...("acquired_at" in input ? { acquired_at: input.acquired_at ?? null } : {}),
+                      ...("purchase_price" in input ? { purchase_price: input.purchase_price ?? null } : {}),
+                      ...("copy_condition" in input ? { copy_condition: input.copy_condition ?? null } : {}),
+                      ...("note" in input ? { note: input.note ?? "" } : {}),
+                    }
+                  : c,
+              );
+              if (copies[0]?.id === copyId && "shelf_location" in input) {
+                shelfLocation = input.shelf_location ?? null;
+              }
               return true;
             }
 
@@ -95,7 +123,7 @@ describe("BookShelfAcquisitionControls Copies and Editions in Chromium", () => {
             copyCount={copies.length}
             onSave={async () => true}
             onCreateCopy={handleCreate}
-            onUpdateCopy={async () => true}
+            onUpdateCopy={handleUpdate}
             onPromoteCopy={handlePromote}
             onDeleteCopy={handleDelete}
           />
@@ -171,6 +199,22 @@ describe("BookShelfAcquisitionControls Copies and Editions in Chromium", () => {
       )
       .toBe("2 copies");
 
+    // Creating a new copy sends the full payload including is_primary.
+    const creates = await session.evaluate(`window.__recordedCreates`);
+    expect(creates).toEqual([
+      {
+        book_format: "audiobook",
+        isbn: null,
+        shelf_location: "Audio Library",
+        acquisition_source: null,
+        acquired_at: null,
+        purchase_price: null,
+        copy_condition: null,
+        note: "",
+        is_primary: false,
+      },
+    ]);
+
     // Promote copy 2 to primary -> shelf location badge updates to Audio Library
     await session.evaluate(
       `document.querySelector('[data-book-copy-promote="shortlist-42-2"]').click()`,
@@ -194,5 +238,104 @@ describe("BookShelfAcquisitionControls Copies and Editions in Chromium", () => {
         ),
       )
       .toBe(false);
+  });
+
+  it("submits only changed fields on copy edit, supports clearing fields, and closes without request on no-op", async () => {
+    // Open edit form for copy 1
+    await session.evaluate(
+      `document.querySelector('[data-book-copy-edit="shortlist-42-1"]').click()`,
+    );
+    await expect
+      .poll(() =>
+        session.evaluate(
+          `Boolean(document.querySelector('[data-book-copy-form="shortlist-42"]'))`,
+        ),
+      )
+      .toBe(true);
+
+    // Submit with no changes -> closes form without calling onUpdateCopy
+    await session.evaluate(
+      `document.querySelector('[data-book-copy-save="shortlist-42"]').click()`,
+    );
+    await expect
+      .poll(() =>
+        session.evaluate(
+          `Boolean(document.querySelector('[data-book-copy-form="shortlist-42"]'))`,
+        ),
+      )
+      .toBe(false);
+    expect(await session.evaluate(`window.__recordedUpdates`)).toEqual([]);
+
+    // Edit only note -> sends only { note } and omits unchanged shelf/format/condition/source
+    await session.evaluate(
+      `document.querySelector('[data-book-copy-edit="shortlist-42-1"]').click()`,
+    );
+    await expect
+      .poll(() =>
+        session.evaluate(
+          `Boolean(document.querySelector('[data-book-copy-form="shortlist-42"]'))`,
+        ),
+      )
+      .toBe(true);
+
+    await session.evaluate(`
+      (() => {
+        const note = document.querySelector('[data-book-copy-note-input="shortlist-42"]');
+        note.value = "Updated note only";
+        note.dispatchEvent(new Event("input", { bubbles: true }));
+        document.querySelector('[data-book-copy-save="shortlist-42"]').click();
+      })()
+    `);
+    await expect
+      .poll(() =>
+        session.evaluate(
+          `Boolean(document.querySelector('[data-book-copy-form="shortlist-42"]'))`,
+        ),
+      )
+      .toBe(false);
+    expect(await session.evaluate(`window.__recordedUpdates`)).toEqual([
+      {
+        copyId: 1,
+        input: { note: "Updated note only" },
+      },
+    ]);
+
+    // Clear shelf_location -> sends { shelf_location: null } only
+    await session.evaluate(
+      `document.querySelector('[data-book-copy-edit="shortlist-42-1"]').click()`,
+    );
+    await expect
+      .poll(() =>
+        session.evaluate(
+          `Boolean(document.querySelector('[data-book-copy-form="shortlist-42"]'))`,
+        ),
+      )
+      .toBe(true);
+
+    await session.evaluate(`
+      (() => {
+        const shelf = document.querySelector('[data-book-copy-shelf-input="shortlist-42"]');
+        shelf.value = "";
+        shelf.dispatchEvent(new Event("input", { bubbles: true }));
+        document.querySelector('[data-book-copy-save="shortlist-42"]').click();
+      })()
+    `);
+    await expect
+      .poll(() =>
+        session.evaluate(
+          `Boolean(document.querySelector('[data-book-copy-form="shortlist-42"]'))`,
+        ),
+      )
+      .toBe(false);
+    expect(await session.evaluate(`window.__recordedUpdates`)).toEqual([
+      {
+        copyId: 1,
+        input: { note: "Updated note only" },
+      },
+      {
+        copyId: 1,
+        input: { shelf_location: null },
+      },
+    ]);
   });
 });
