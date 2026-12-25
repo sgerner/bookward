@@ -493,9 +493,9 @@ def test_prepare_excludes_subtitle_alias_suffix_isbn_and_work_id_duplicates_and_
     observed_histories = []
     orig_rank = historical.rank_candidates
 
-    def spy_rank(history_rows, history_vecs, query_rows, query_vecs):
+    def spy_rank(history_rows, history_vecs, query_rows, query_vecs, **options):
         observed_histories.append(([r["id"] for r in query_rows], [h["id"] for h in history_rows]))
-        return orig_rank(history_rows, history_vecs, query_rows, query_vecs)
+        return orig_rank(history_rows, history_vecs, query_rows, query_vecs, **options)
 
     historical.rank_candidates = spy_rank
     try:

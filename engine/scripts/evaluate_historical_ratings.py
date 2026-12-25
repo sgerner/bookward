@@ -7,6 +7,7 @@ It does not measure retrieval of unread books. Only aggregate metrics are printe
 
 import argparse
 from bisect import bisect_left
+from datetime import date
 import json
 from pathlib import Path
 import sys
@@ -19,7 +20,9 @@ from sklearn.linear_model import Ridge
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from afterword_engine.book_reference import REFERENCE_SHA256, configured_book_reference
 from afterword_engine.identity import ReadIdentityIndex
+from afterword_engine.lexical import uses_local_words
 from afterword_engine.ranking import rank_candidates
 from evaluate_ranking import (
     HISTORY_MODES,
@@ -29,6 +32,11 @@ from evaluate_ranking import (
     prepare,
     tail_metrics_at_k,
 )
+
+# The Goodbooks-10k v1.0 release was published on 2017-09-19 at 18:42 UTC.
+# Hold out that entire day too. A current catalog snapshot cannot establish
+# which read subjects were verified when each historical decision was made.
+REFERENCE_RELEASE_DAY = date(2017, 9, 19)
 
 
 def whole_day_cuts(records, min_history=100):
@@ -53,7 +61,10 @@ def whole_day_cuts(records, min_history=100):
     return dates, cuts
 
 
-def replay(records, min_history=100, *, history_mode="expanding", cuts=None):
+def replay(
+    records, min_history=100, *, history_mode="expanding", cuts=None,
+    exact_words=False, book_reference=None,
+):
     """A target day's reads and cross-split duplicate editions never enter its history."""
     if history_mode not in HISTORY_MODES:
         raise ValueError(f"Unsupported history_mode {history_mode!r}; expected one of {HISTORY_MODES}")
@@ -86,11 +97,19 @@ def replay(records, min_history=100, *, history_mode="expanding", cuts=None):
         while stop < n and dates[stop] == dates[start]:
             stop += 1
         if history_end >= min_history:
-            history, query = items[:history_end], items[start:stop]
+            history = items[:history_end]
+            query = [
+                {k: v for k, v in item.items() if k not in {"rating", "read_at"}}
+                for item in items[start:stop]
+            ]
+            reference = book_reference if dates[start] > REFERENCE_RELEASE_DAY else None
             history_vectors, query_vectors = vectors[:history_end], vectors[start:stop]
             query_index = ReadIdentityIndex.from_reads(query)
             if not any(query_index.matches(item) for item in history):
-                ranked = rank_candidates(history, history_vectors, query, query_vectors)
+                ranked = rank_candidates(
+                    history, history_vectors, query, query_vectors,
+                    exact_words=exact_words, book_reference=reference,
+                )
                 by_id = {row["id"]: float(row["score"]) for row in ranked}
                 current[start:stop] = [by_id[item["id"]] for item in query]
                 earlier[start:stop] = baseline(history, history_vectors, query, query_vectors)
@@ -104,7 +123,10 @@ def replay(records, min_history=100, *, history_mode="expanding", cuts=None):
                         sub_history = [history[i] for i in keep]
                         sub_vectors = history_vectors[keep]
                         q_vec = query_vectors[offset : offset + 1]
-                        ranked = rank_candidates(sub_history, sub_vectors, [q_item], q_vec)
+                        ranked = rank_candidates(
+                            sub_history, sub_vectors, [q_item], q_vec,
+                            exact_words=exact_words, book_reference=reference,
+                        )
                         current[start + offset] = float(ranked[0]["score"])
                         earlier[start + offset] = float(
                             baseline(sub_history, sub_vectors, [q_item], q_vec)[0]
@@ -231,23 +253,20 @@ def raw_ranking_metrics(ratings, scores):
     }
 
 
-def evaluate(records, *, history_mode="expanding", min_history=100):
+def evaluate(records, *, history_mode="expanding", min_history=100, exact_words=False, book_reference=None):
     if history_mode not in HISTORY_MODES:
         raise ValueError(f"Unsupported history_mode {history_mode!r}; expected one of {HISTORY_MODES}")
     if min_history < 1:
         raise ValueError("min_history must be at least 1")
     _, (train_stop, validation_stop) = whole_day_cuts(records, min_history=min_history)
-    if history_mode == "expanding":
-        ratings, current, earlier, prior_mean, prior_median = (
-            replay(records) if min_history == 100 else replay(records, min_history=min_history)
-        )
-    else:
-        ratings, current, earlier, prior_mean, prior_median = replay(
-            records,
-            min_history=min_history,
-            history_mode=history_mode,
-            cuts=(train_stop, validation_stop),
-        )
+    ratings, current, earlier, prior_mean, prior_median = replay(
+        records,
+        min_history=min_history,
+        history_mode=history_mode,
+        cuts=(train_stop, validation_stop),
+        exact_words=exact_words,
+        book_reference=book_reference,
+    )
     usable = np.isfinite(current)
     train = np.flatnonzero(usable & (np.arange(len(records)) < train_stop))
     validation = np.arange(train_stop, validation_stop)
@@ -290,8 +309,14 @@ def evaluate(records, *, history_mode="expanding", min_history=100):
     return {
         "history_mode": history_mode,
         "protocol": protocol,
+        "exact_word_similarity": exact_words,
+        "reference_sha256": REFERENCE_SHA256 if book_reference is not None else None,
+        "reference_after_day": REFERENCE_RELEASE_DAY.isoformat() if book_reference is not None else None,
         "score_definitions": {
-            "current": "Current serving rank_candidates output; its kernel rating adjustment uses effective_sample_size / (effective_sample_size + 5).",
+            "current": (
+                "Current rank_candidates applied to historical read records, without present-day catalog "
+                "enrichment, source weights, paid predictions, or later save and pass decisions."
+            ),
             "earlier": "Original pre-neighborhood scorer from evaluate_ranking.baseline.",
         },
         "counts": {"train": int(len(train)), "validation": int(len(validation)), "test": int(len(test))},
@@ -331,6 +356,10 @@ def main():
     parser.add_argument("--backend")
     parser.add_argument("--model")
     parser.add_argument(
+        "--without-community-ratings", action="store_true",
+        help="Omit the bundled public reference even when enabled in the engine",
+    )
+    parser.add_argument(
         "--history-mode",
         choices=HISTORY_MODES,
         default="expanding",
@@ -348,7 +377,11 @@ def main():
     records, pair, excluded = prepare(
         load_corpus(args.corpus), args.backend, args.model, min_history=args.min_history
     )
-    result = evaluate(records, history_mode=args.history_mode, min_history=args.min_history)
+    result = evaluate(
+        records, history_mode=args.history_mode, min_history=args.min_history,
+        exact_words=uses_local_words(*pair),
+        book_reference=None if args.without_community_ratings else configured_book_reference(),
+    )
     result.update({"backend": pair[0], "model": pair[1], "works": len(records), "excluded": excluded})
     print(json.dumps(result, indent=2))
 
