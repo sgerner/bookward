@@ -15,7 +15,10 @@ from afterword_engine import profiles
 from afterword_engine.associations import Association, persist_associations
 from afterword_engine.config import settings
 from afterword_engine.database import (
+    CANDIDATE_USER_LINK_RETENTION_REFS,
     MIGRATIONS,
+    candidate_without_user_links_sql,
+    connect,
     demote_orphaned_recommended_candidates,
     initialize,
     normalize_key,
@@ -2041,4 +2044,79 @@ def test_recommendations_api_source_id_filter_and_pagination(database):
 
     bad_resp = client.get("/api/recommendations?status=recommended&source_id=0")
     assert bad_resp.status_code == 422
+
+
+def test_candidate_user_link_retention_covers_all_candidate_foreign_keys(database):
+    disposable_or_caller_guarded_refs = {
+        ("association_evidence", "candidate_id"),
+        ("candidate_quality", "candidate_id"),
+        ("candidate_sources", "candidate_id"),
+        ("digest_items", "candidate_id"),
+        ("predicted_ratings", "candidate_id"),
+        ("recommendation_events", "candidate_id"),
+        ("recommendation_impressions", "candidate_id"),
+    }
+    guarded_refs = set(CANDIDATE_USER_LINK_RETENTION_REFS)
+    assert guarded_refs.isdisjoint(disposable_or_caller_guarded_refs)
+
+    with connect() as con:
+        table_names = [
+            str(item["name"])
+            for item in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            ).fetchall()
+        ]
+        actual_refs = {
+            (table_name, str(fk["from"]))
+            for table_name in table_names
+            for fk in con.execute(f'PRAGMA foreign_key_list("{table_name}")').fetchall()
+            if fk["table"] == "candidates" and fk["to"] == "id"
+        }
+
+    known_refs = guarded_refs | disposable_or_caller_guarded_refs
+    unguarded = actual_refs - known_refs
+    stale = known_refs - actual_refs
+    assert not unguarded, (
+        "Foreign keys referencing candidates(id) must be guarded in "
+        "CANDIDATE_USER_LINK_RETENTION_REFS or explicitly listed as disposable "
+        f"cache/telemetry: {sorted(unguarded)}"
+    )
+    assert not stale, (
+        "Stale candidate foreign-key entries found in retention/disposable lists: "
+        f"{sorted(stale)}"
+    )
+
+
+def test_candidate_without_user_links_sql_handles_partial_schema_and_uses_indexes(database):
+    partial_con = sqlite3.connect(":memory:")
+    try:
+        partial_con.execute("CREATE TABLE candidates (id INTEGER PRIMARY KEY)")
+        assert candidate_without_user_links_sql(partial_con) == "1=1"
+        partial_con.execute("CREATE TABLE feedback (id INTEGER PRIMARY KEY, candidate_id INTEGER)")
+        partial_con.execute("INSERT INTO candidates(id) VALUES (1), (2)")
+        partial_con.execute("INSERT INTO feedback(candidate_id) VALUES (1)")
+        predicate = candidate_without_user_links_sql(partial_con)
+        assert "feedback.candidate_id" in predicate
+        assert "book_awards" not in predicate
+        unlinked = [
+            item[0]
+            for item in partial_con.execute(
+                f"SELECT id FROM candidates WHERE {predicate}"
+            ).fetchall()
+        ]
+        assert unlinked == [2]
+    finally:
+        partial_con.close()
+
+    with connect() as con:
+        predicate = candidate_without_user_links_sql(con)
+        plan_details = [
+            str(item["detail"])
+            for item in con.execute(
+                f"EXPLAIN QUERY PLAN SELECT id FROM candidates WHERE {predicate}"
+            ).fetchall()
+        ]
+    plan_text = "\n".join(plan_details)
+    assert "idx_book_relationships_source_candidate" in plan_text
+    assert "idx_book_relationships_target_candidate" in plan_text
 

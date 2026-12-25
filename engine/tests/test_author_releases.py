@@ -376,6 +376,112 @@ def test_pruning_keeps_listed_and_loaned_candidates(library, monkeypatch, keeps_
     assert row("SELECT candidate_id FROM book_loans") == {"candidate_id": loaned}
 
 
+@pytest.mark.parametrize("keeps_a_release", [False, True])
+def test_pruning_keeps_all_user_linked_candidates(library, monkeypatch, keeps_a_release):
+    monkeypatch.setattr(
+        "test_author_releases.RELEASES",
+        [
+            release(80, "OL1A", "Untouched Book", language=["eng"]),
+            release(81, "OL1A", "Listed Book", language=["eng"]),
+            release(82, "OL1A", "Loaned Book", language=["eng"]),
+            release(83, "OL1A", "Awarded Book", language=["eng"]),
+            release(84, "OL1A", "Copied Book", language=["eng"]),
+            release(85, "OL1A", "Related Source Book", language=["eng"]),
+            release(86, "OL1A", "Related Target Book", language=["eng"]),
+            release(87, "OL1A", "Challenge Book", language=["eng"]),
+        ],
+    )
+    _stub_enrichment(monkeypatch)
+    catalog(monkeypatch)
+    source = _author_releases_source()
+    assert asyncio.run(ingestion.scan_source(source)) == 8
+    ids = {c["title"]: c["id"] for c in rows("SELECT id, title FROM candidates")}
+    untouched = ids["Untouched Book"]
+    listed = ids["Listed Book"]
+    loaned = ids["Loaned Book"]
+    awarded = ids["Awarded Book"]
+    copied = ids["Copied Book"]
+    rel_source = ids["Related Source Book"]
+    rel_target = ids["Related Target Book"]
+    challenged = ids["Challenge Book"]
+    keep_ids = (listed, loaned, awarded, copied, rel_source, rel_target, challenged)
+
+    with transaction() as con:
+        read_id = con.execute("SELECT id FROM reads ORDER BY id LIMIT 1").fetchone()["id"]
+        list_id = con.execute("INSERT INTO custom_lists(name) VALUES('Keepers')").lastrowid
+        con.execute(
+            "INSERT INTO custom_list_items(list_id, candidate_id, position) VALUES(?, ?, 1)",
+            (list_id, listed),
+        )
+        con.execute(
+            "INSERT INTO book_loans(candidate_id, direction, counterparty, loaned_at) "
+            "VALUES(?, 'borrowed', 'Sam', '2026-01-01')",
+            (loaned,),
+        )
+        con.execute(
+            "INSERT INTO book_awards(candidate_id, award_name, honor_level) "
+            "VALUES(?, 'Hugo Award', 'winner')",
+            (awarded,),
+        )
+        con.execute(
+            "INSERT INTO book_copies(candidate_id, is_primary, book_format) "
+            "VALUES(?, 1, 'print')",
+            (copied,),
+        )
+        con.execute(
+            "INSERT INTO book_relationships(source_candidate_id, target_read_id, relationship_type) "
+            "VALUES(?, ?, 'companion')",
+            (rel_source, read_id),
+        )
+        con.execute(
+            "INSERT INTO book_relationships(source_read_id, target_candidate_id, relationship_type) "
+            "VALUES(?, ?, 'prequel')",
+            (read_id, rel_target),
+        )
+        challenge_id = con.execute(
+            "INSERT INTO reading_challenges(title, year) VALUES('2026 Challenge', '2026')"
+        ).lastrowid
+        con.execute(
+            "INSERT INTO reading_challenge_prompts(challenge_id, title, position, candidate_id) "
+            "VALUES(?, 'Award winner', 1, ?)",
+            (challenge_id, challenged),
+        )
+        for cid in (untouched, *keep_ids):
+            con.execute("UPDATE candidates SET status='recommended' WHERE id=?", (cid,))
+        con.execute("DELETE FROM reads WHERE ?=0 AND id != ?", (keeps_a_release, read_id))
+        if not keeps_a_release:
+            # Keep the read row used by book_relationships, but clear its work IDs/ratings so
+            # author_releases produces an empty scan without awaiting work IDs.
+            con.execute("UPDATE reads SET rating=1 WHERE id=?", (read_id,))
+
+    if keeps_a_release:
+        monkeypatch.setattr(
+            "test_author_releases.RELEASES",
+            [release(88, "OL1A", "Brand New Release", isbn=["9780306406157"])],
+        )
+
+    asyncio.run(ingestion.scan_source(source))
+
+    assert row("SELECT id FROM candidates WHERE id=?", (untouched,)) is None
+    for candidate_id in keep_ids:
+        assert row(
+            "SELECT status, source_id FROM candidates WHERE id=?", (candidate_id,)
+        ) == {"status": "new", "source_id": None}
+    assert row("SELECT candidate_id FROM custom_list_items") == {"candidate_id": listed}
+    assert row("SELECT candidate_id FROM book_loans") == {"candidate_id": loaned}
+    assert row("SELECT candidate_id FROM book_awards") == {"candidate_id": awarded}
+    assert row("SELECT candidate_id FROM book_copies") == {"candidate_id": copied}
+    assert {
+        (item["source_candidate_id"], item["target_candidate_id"])
+        for item in rows(
+            "SELECT source_candidate_id, target_candidate_id FROM book_relationships"
+        )
+    } == {(rel_source, None), (None, rel_target)}
+    assert row("SELECT candidate_id FROM reading_challenge_prompts") == {
+        "candidate_id": challenged
+    }
+
+
 def test_isbn_fallback_applies_only_when_language_metadata_is_absent(library, monkeypatch):
     monkeypatch.setattr(
         "test_author_releases.RELEASES",

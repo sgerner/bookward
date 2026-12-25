@@ -12,6 +12,7 @@ from .database import (
     JobClaimError,
     RestoreEpochError,
     SupersededEmbeddingTargetError,
+    candidate_without_user_links_sql,
     connect,
     fenced_async,
     rows,
@@ -1658,6 +1659,7 @@ def _prune_stale_checked_candidates(con) -> int:
         if has_llm_scores
         else ""
     )
+    user_links_guard = candidate_without_user_links_sql(con)
     stale_ids = [
         int(item["id"])
         for item in con.execute(
@@ -1669,8 +1671,7 @@ def _prune_stale_checked_candidates(con) -> int:
                   SELECT 1 FROM candidate_sources cs JOIN sources s ON s.id=cs.source_id
                   WHERE cs.candidate_id=candidates.id AND s.kind!=?
               )
-              AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.candidate_id=candidates.id)
-              AND NOT EXISTS (SELECT 1 FROM librarr_imports li WHERE li.candidate_id=candidates.id)
+              AND {user_links_guard}
               {llm_scores_guard}""",
             (
                 DORMANT_CHECK_STATUS,
