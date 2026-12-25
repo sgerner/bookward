@@ -154,13 +154,30 @@ def test_response_is_sent_first_and_shutdown_waits_for_evidence(monkeypatch, pat
     try:
         while not server.started:
             time.sleep(0.01)
-        url = f"http://127.0.0.1:{sock.getsockname()[1]}{path}"
-        body = httpx.get(url, headers=authenticated_headers(), timeout=5).json()
-        items = body if isinstance(body, list) else body["recommendations"]
-        run_id = items[0]["recommendation_run_id"]
+        base_url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        with httpx.Client(
+            base_url=base_url,
+            headers=authenticated_headers(),
+            limits=httpx.Limits(max_connections=1),
+            timeout=5,
+        ) as client:
+            first = client.get(path)
+            body = first.json()
+            items = body if isinstance(body, list) else body["recommendations"]
+            run_id = items[0]["recommendation_run_id"]
 
-        assert _slate(run_id) > 0
-        assert _evidence(run_id) is None
+            assert _slate(run_id) > 0
+            assert _evidence(run_id) is None
+
+            # The same keep-alive connection must not wait for the evidence.
+            for next_path in ("/auth/me", "/api/sources"):
+                following = client.get(next_path)
+                assert following.status_code == 200
+                assert (
+                    following.extensions["network_stream"]
+                    is first.extensions["network_stream"]
+                )
+            assert _evidence(run_id) is None
 
         server.should_exit = True
         thread.join(0.3)
