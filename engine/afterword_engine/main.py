@@ -40,6 +40,7 @@ from .atom_feed import (
     ATOM_MEDIA_TYPE,
     compute_feed_etag,
     etag_matches,
+    is_feed_supported_saved_view,
     resolve_feed_saved_view,
     saved_view_query_kwargs,
     serialize_atom_feed,
@@ -501,7 +502,6 @@ from .digest import (
     digest_is_due,
     digest_preview,
     has_digest_channel_credentials,
-    is_digest_unsupported_semantic_preset,
     retry_delivery,
     safe_digest_settings,
     send_digest,
@@ -25898,13 +25898,14 @@ def opds_saved_views_index(token: str, request: Request):
     presets = saved_filter_presets_list()
     entries: list[OpdsNavigationEntry] = []
     for preset in presets:
-        if is_digest_unsupported_semantic_preset(preset):
+        if not is_feed_supported_saved_view(preset):
             continue
         preset_id = str(preset.get("id") or "").strip()
         if not preset_id:
             continue
         preset_name = str(preset.get("name") or preset_id).strip() or preset_id
-        view_label = "Shortlist" if str(preset.get("view") or "") == "saved" else "Discover"
+        preset_view = str(preset.get("view") or "").strip().lower()
+        view_label = "Shortlist" if preset_view == "saved" else "Discover"
         entries.append(
             OpdsNavigationEntry(
                 entry_id=f"urn:bookward:opds:{profile_id}:nav:view:{preset_id}",
@@ -26494,14 +26495,34 @@ class SavedFilterPresetFiltersIn(BaseModel):
     tag: str = Field(default="", max_length=40)
     owned_only: bool = False
     book_format: str = Field(default="", max_length=32)
+    award: str = Field(default="", max_length=200)
+    honor_level: str = Field(default="", max_length=32)
     search_mode: str = Field(default="literal", max_length=32)
+    rating: str | None = Field(default=None, max_length=32)
+    year: str | int | None = None
+    author: str | None = Field(default=None, max_length=200)
+    series_key: str | None = Field(default=None, max_length=200)
+    source: str | None = Field(default=None, max_length=64)
+    exclusion: str | None = Field(default=None, max_length=32)
+    shelf_location: str | None = Field(default=None, max_length=120)
+    inventory_status: str | None = Field(default=None, max_length=32)
+    copy_condition: str | None = Field(default=None, max_length=32)
+    acquisition_source: str | None = Field(default=None, max_length=120)
+    recommended_by: str | None = Field(default=None, max_length=120)
+    on_loan_only: bool | None = None
+    on_hold_only: bool | None = None
+    pace: str | None = Field(default=None, max_length=32)
+    moods: list[str] | None = None
+    missing_metadata: str | None = Field(default=None, max_length=32)
+    setting_place: str | None = Field(default=None, max_length=120)
+    setting_period: str | None = Field(default=None, max_length=120)
 
 
 class SavedFilterPresetMutationIn(BaseModel):
-    operation: Literal["add", "delete"]
+    operation: Literal["add", "update", "delete"]
     id: str | None = None
     name: str | None = None
-    view: Literal["discover", "saved"] | None = None
+    view: Literal["discover", "saved", "history"] | None = None
     filters: SavedFilterPresetFiltersIn | None = None
 
 
@@ -26513,7 +26534,11 @@ def mutate_filter_presets(payload: SavedFilterPresetMutationIn):
             preset_id=payload.id,
             name=payload.name,
             view=payload.view,
-            filters=payload.filters.model_dump() if payload.filters is not None else None,
+            filters=(
+                payload.filters.model_dump(exclude_unset=True)
+                if payload.filters is not None
+                else None
+            ),
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

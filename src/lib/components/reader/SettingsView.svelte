@@ -1804,6 +1804,7 @@
   const feedSupportedSavedViews = $derived(
     normalizeSavedFilterPresets(profile.saved_filter_presets ?? []).filter(
       (preset) =>
+        (preset.view === "discover" || preset.view === "saved") &&
         !(
           preset.filters.search_mode === "semantic" &&
           preset.filters.q.trim().length > 0
