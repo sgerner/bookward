@@ -24,6 +24,7 @@ from time import monotonic
 from typing import Any, Literal
 from cryptography.fernet import Fernet, InvalidToken
 
+from . import scoring_archive
 from .config import settings
 from .database import (
     MIGRATIONS,
@@ -120,6 +121,7 @@ BACKUP_POLL_SECONDS = 60
 _AUTH_BACKUP_LOCK = threading.RLock()
 INCREMENTAL_VACUUM_STEP_PAGES = 4_096
 INCREMENTAL_VACUUM_MAX_STEPS = 64
+ARCHIVE_COMPACT_MIN_FREE_BYTES = 64 * 1024 * 1024
 MIN_VACUUM_FREE_SPACE_BYTES = 16 * 1024 * 1024
 RESTORE_FENCE_DETAIL = (
     "Profile database is unavailable because an interrupted restore has not been "
@@ -3050,6 +3052,56 @@ def run_scheduled_maintenance(*, now: datetime | None = None) -> dict:
     return maintenance
 
 
+def _compact_after_archiving() -> None:
+    """Shrink a file that cannot vacuum incrementally, once the backlog is archived.
+
+    Databases created before incremental vacuum keep freed pages forever. When
+    most of the file is free, rewriting the little that is left is quick, and it
+    switches the database to incremental vacuum so this does not happen again.
+    """
+
+    with connect() as con:
+        pragma = lambda name: int(con.execute(f"PRAGMA {name}").fetchone()[0] or 0)
+        free = pragma("freelist_count")
+        if (
+            pragma("auto_vacuum") == 2
+            or free * pragma("page_size") < ARCHIVE_COMPACT_MIN_FREE_BYTES
+            or free * 2 < pragma("page_count")
+            or con.execute("SELECT 1 FROM scoring_batch_archives LIMIT 1").fetchone() is None
+        ):
+            return
+    # Compaction refuses without this much room; wait quietly rather than log an
+    # error on every poll. The freed pages are reused in the meantime.
+    live_path = profile_database_path()
+    file_bytes = _file_size(live_path) + _file_size(Path(f"{live_path}-wal"))
+    if shutil.disk_usage(live_path.parent).free < file_bytes * 2:
+        return
+    compact_database()
+
+
+def run_scoring_archive_step() -> int:
+    """Compress one group of old scoring batches, then shrink the file."""
+
+    live_path = profile_database_path()
+    if is_database_deleted(live_path):
+        raise ProfileDeletedError("Profile has been deleted")
+    if not live_path.is_file() or live_path.is_symlink() or _has_restore_journal():
+        return 0
+    with connect() as con:
+        if not scoring_archive.has_archive_tables(con):
+            return 0
+    archived = scoring_archive.pack_next_group()
+    if not archived:
+        _compact_after_archiving()
+        return 0
+    for _ in range(INCREMENTAL_VACUUM_MAX_STEPS):
+        reclaimed = _reclaim_incremental_pages_step(live_path)
+        if reclaimed < INCREMENTAL_VACUUM_STEP_PAGES:
+            break
+    _checkpoint_wal_unlocked(live_path, mode="PASSIVE")
+    return archived
+
+
 def compact_database() -> dict:
     """Compact unused SQLite pages and truncate the WAL without deleting rows."""
 
@@ -4618,6 +4670,17 @@ def _run_scheduled_profile_backup(
             except Exception:
                 LOGGER.exception(
                     "Scheduled Bookward storage maintenance failed for profile %s",
+                    profile_id,
+                )
+            try:
+                # One group per poll keeps a large backlog from crowding out requests.
+                if not _backup_stop_requested(stop):
+                    run_scoring_archive_step()
+            except ProfileDeletedError:
+                raise
+            except Exception:
+                LOGGER.exception(
+                    "Compressing old scoring evidence failed for profile %s",
                     profile_id,
                 )
         if not interval_enabled or _backup_stop_requested(stop):

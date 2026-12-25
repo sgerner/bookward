@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 
 import numpy as np
 
+from . import scoring_archive
 from .config import settings
 from .database import connect, upsert_setting
 from .embeddings import content_hash
@@ -793,6 +794,9 @@ def _prune_unreferenced_evidence_vectors(connection) -> int:
         "WHERE r.artifact_hash=recommendation_evidence_vectors.artifact_hash) "
         "AND NOT EXISTS (SELECT 1 FROM scoring_batch_vectors s "
         "WHERE s.artifact_hash=recommendation_evidence_vectors.artifact_hash)"
+        + scoring_archive.unarchived_vector_sql(
+            connection, "recommendation_evidence_vectors.artifact_hash"
+        )
     )
     return max(0, int(cursor.rowcount or 0))
 
@@ -919,6 +923,19 @@ def rotate_recommendation_evidence_if_needed(
 
     while _evidence_used_bytes(connection) > target_bytes:
         unreferenced_batches = _unreferenced_scoring_batch_ids(connection, limit=16)
+        oldest_live = None
+        if unreferenced_batches:
+            oldest_live = connection.execute(
+                "SELECT captured_at FROM scoring_batches WHERE id=?",
+                (unreferenced_batches[0],),
+            ).fetchone()[0]
+        dropped = scoring_archive.delete_oldest_unreferenced_archive(
+            connection, not_newer_than=oldest_live
+        )
+        if dropped:
+            rotated_batches += dropped
+            removed_vectors += _prune_unreferenced_evidence_vectors(connection)
+            continue
         if not unreferenced_batches:
             break
         for batch_id in unreferenced_batches:
@@ -1036,6 +1053,7 @@ def evidence_budget_summary(connection=None) -> dict[str, Any]:
         batch_count = int(
             con.execute("SELECT COUNT(*) AS count FROM scoring_batches").fetchone()["count"]
         )
+        batch_count += len(scoring_archive.all_archived_batch_ids(con))
         ratio = round(min(1.0, used_bytes / quota_bytes), 4) if quota_bytes > 0 else 0.0
         if used_bytes >= quota_bytes:
             status = "exceeded"
@@ -3837,6 +3855,9 @@ def purge_recommendation_evidence(
                             break
 
     if candidates:
+        scoring_batch_ids.update(
+            scoring_archive.archived_batch_ids(connection, "candidate", candidates)
+        )
         if "scoring_batch_candidates" in existing_tables:
             scoring_batch_ids.update(
                 str(row[0])
@@ -3858,6 +3879,9 @@ def purge_recommendation_evidence(
                 if row[0]
             )
     if reads:
+        scoring_batch_ids.update(
+            scoring_archive.archived_batch_ids(connection, "read", reads)
+        )
         if "scoring_batch_reads" in existing_tables:
             for start in range(0, len(reads), 400):
                 batch = reads[start : start + 400]
@@ -4476,6 +4500,7 @@ def purge_recommendation_evidence(
             for row in connection.execute("SELECT id FROM scoring_batches")
             if row[0]
         )
+        scoring_batch_ids.update(scoring_archive.all_archived_batch_ids(connection))
     if (
         scoring_batch_ids
         and not should_preserve_runs
@@ -4494,7 +4519,7 @@ def purge_recommendation_evidence(
                 )
                 if row[0]
             )
-    removed_scoring_batches = 0
+    removed_ids: set[str] = set()
     if scoring_batch_ids and "scoring_batches" in existing_tables:
         score_batches = sorted(scoring_batch_ids)
         has_cand_score_batch = (
@@ -4507,11 +4532,11 @@ def purge_recommendation_evidence(
         for start in range(0, len(score_batches), 400):
             batch = score_batches[start : start + 400]
             batch_marks = ",".join("?" for _ in batch)
-            removed_scoring_batches += int(
-                connection.execute(
-                    f"SELECT COUNT(*) count FROM scoring_batches WHERE id IN ({batch_marks})",
-                    batch,
-                ).fetchone()[0]
+            removed_ids.update(
+                str(row[0])
+                for row in connection.execute(
+                    f"SELECT id FROM scoring_batches WHERE id IN ({batch_marks})", batch
+                )
             )
             if has_cand_score_batch:
                 connection.execute(
@@ -4527,6 +4552,9 @@ def purge_recommendation_evidence(
             connection.execute(
                 f"DELETE FROM scoring_batches WHERE id IN ({batch_marks})", batch
             )
+        # Last, so that the other batches of a rewritten archive return to live rows.
+        removed_ids |= scoring_archive.remove_archived_batches(connection, score_batches)
+    removed_scoring_batches = len(removed_ids)
 
     run_list = sorted(selected_runs)
     removed_runs = 0
@@ -4844,6 +4872,11 @@ def purge_recommendation_evidence(
                 "NOT EXISTS (SELECT 1 FROM scoring_batch_vectors s "
                 "WHERE s.artifact_hash=recommendation_evidence_vectors.artifact_hash)"
             )
+        unarchived = scoring_archive.unarchived_vector_sql(
+            connection, "recommendation_evidence_vectors.artifact_hash"
+        )
+        if unarchived:
+            vector_guards.append(unarchived.removeprefix(" AND "))
         where_clause = f" WHERE {' AND '.join(vector_guards)}" if vector_guards else ""
         removed_vectors = connection.execute(
             f"DELETE FROM recommendation_evidence_vectors{where_clause}"
