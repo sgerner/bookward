@@ -1,21 +1,29 @@
 """Local discovery is explicit, profile-scoped and subject to the usual catalog gates."""
 
+import asyncio
 import json
 
 from fastapi.testclient import TestClient
 import numpy as np
 import pytest
+import respx
 
 from afterword_engine import main
 from afterword_engine.book_reference import load_book_reference
 from afterword_engine.config import settings
+from afterword_engine.covers import GOOGLE_BOOKS_SEARCH, OPEN_LIBRARY_SEARCH
 from afterword_engine.database import (
-    add_content_warning_term, initialize, mute_author, mute_genre, mute_series,
+    add_content_warning_term, connect, initialize, mute_author, mute_genre, mute_series,
     row, rows, set_content_warning_mode, transaction,
 )
+from afterword_engine.decision_evidence import load_decision_evidence, verify_decision_evidence_replay
+from afterword_engine.embeddings import LocalHashingEmbedder
 from afterword_engine.identity import book_identity, derive_series_metadata, is_series_starter_volume
+from afterword_engine.quality import APPLE_BOOKS_SEARCH, audit_candidates
 from afterword_engine.rating_picks import PICK_LIMIT, select_books, suggest_books
 from afterword_engine.read_profile import prepare_read_profile
+from afterword_engine.scoring import score_all
+from afterword_engine.scoring_evidence import load_scoring_batch, verify_scoring_batch_replay
 from auth_helpers import authenticated_headers
 
 PREVIEW = "/api/sources/ratings/preview"
@@ -142,6 +150,55 @@ def test_flags_and_hide_mode_apply_to_book_topics(client):
     assert book["title"] not in {item["title"] for item in preview(client)}
     assert client.post(IMPORT, json={"keys": [flagged["key"]]}).status_code == 409
     assert _counts() == before
+
+
+def test_title_only_warning_also_requires_review_and_respects_hide_mode(client):
+    book = next(item for item in preview(client) if len(item["title"]) <= 40)
+    add_content_warning_term(book["title"])
+    flagged = next(item for item in preview(client) if item["title"] == book["title"])
+    assert flagged["key"] != book["key"]
+    assert flagged["matched_content_warnings"]
+    assert client.post(IMPORT, json={"keys": [book["key"]]}).status_code == 409
+    set_content_warning_mode("hide")
+    assert book["title"] not in {item["title"] for item in preview(client)}
+
+
+def test_reviewed_suggestion_requires_audit_and_replays_through_discover(client, monkeypatch):
+    pick = next(item for item in preview(client) if "(" not in item["title"])
+    response = client.post(IMPORT, json={"keys": [pick["key"]]})
+    assert response.status_code == 200
+    assert response.json()["imported"] == 1
+    url = "/api/recommendations?status=recommended"
+    assert client.get(url).json() == []
+    # Only ordinary catalog verification runs after selection. Keep the
+    # lookup offline and include a conflicting second population average.
+    with respx.mock(assert_all_called=False) as router:
+        router.get(OPEN_LIBRARY_SEARCH).respond(200, json={"docs": [{
+            "key": "/works/OL207W", "title": pick["title"], "author_name": [pick["author"]],
+            "description": "A verified synopsis.", "subject": pick["genres"],
+            "ratings_average": 1, "ratings_count": 200,
+        }]})
+        router.get(GOOGLE_BOOKS_SEARCH).respond(200, json={"items": []})
+        router.get(APPLE_BOOKS_SEARCH).respond(200, json={"results": []})
+        asyncio.run(audit_candidates(only_pending=True))
+    assert row("SELECT quality_status FROM candidate_quality")["quality_status"] == "accepted"
+    assert asyncio.run(score_all(embedder=LocalHashingEmbedder())) == 1
+    shown = client.get(url)
+    assert shown.status_code == 200
+    assert [item["title"] for item in shown.json()] == [pick["title"]]
+    run_id = shown.headers["X-Bookward-Recommendation-Run"]
+    with connect() as con:
+        batch_id = con.execute("SELECT score_batch_id FROM candidates").fetchone()[0]
+        batch = load_scoring_batch(con, batch_id)
+        run = load_decision_evidence(con, run_id)
+    active = batch["decision"]["candidate_inputs"][0]
+    assert active["book_reference"]["match"] == "work"
+    assert active["catalog_rating"]["average"] == 1
+    assert not any("Open Library ratings" in text for text in shown.json()[0]["explanation"])
+    assert run["decision"]["base_score_provenance"]["derivation_status"] == "complete"
+    monkeypatch.setattr(settings, "community_ratings_enabled", False)
+    assert verify_scoring_batch_replay(batch)["matches_archived"]
+    assert verify_decision_evidence_replay(run)["matches_archived"]
 
 
 def test_single_nonfiction_favorite_keeps_the_first_picks_on_topic():

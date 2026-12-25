@@ -229,10 +229,15 @@ def rating_picks(
             or is_book_genre_muted(item, genres)
         )
 
+    def warning_labels(item: dict[str, Any]) -> list[str]:
+        # No synopsis is available before import. Check the visible title
+        # as well as all of the known topics, including for supporting reads.
+        return matched_content_warnings({**item, "description": item["title"]}, terms)
+
     def eligible(item: dict[str, Any]) -> bool:
         if existing.matches(item) or muted(item):
             return False
-        warnings = matched_content_warnings(item, terms)
+        warnings = warning_labels(item)
         if warnings and hide_warnings:
             return False
         item["matched_content_warnings"] = warnings
@@ -241,7 +246,7 @@ def rating_picks(
     picks = suggest_books(profile, reference, eligible=eligible, limit=limit)
 
     def may_name(item: dict[str, Any]) -> bool:
-        return not muted(item) and not matched_content_warnings({**item, "description": item["title"]}, terms)
+        return not muted(item) and not warning_labels(item)
 
     _explain_picks(picks, profile, reference, may_name)
     return picks

@@ -1552,13 +1552,18 @@ def test_runtime_source_lineage_covers_ranking_modules_and_tracks_stage_edits(
     decision_evidence_module._runtime_source_lineage.cache_clear()
     try:
         lineage = decision_evidence_module._runtime_source_lineage()
-        assert len(lineage["source_hashes"]) == 26
+        assert len(lineage["source_hashes"]) == 31
         assert {
             "impression_fatigue.py",
             "llm_reranker.py",
             "read_profile.py",
             "rating_preferences.py",
             "book_reference.py",
+            "catalog_ratings.py",
+            "rating_picks.py",
+            "similar_books.py",
+            "quality.py",
+            "llm_scoring.py",
             "lexical.py",
             "read_dates.py",
             "run_metadata.py",

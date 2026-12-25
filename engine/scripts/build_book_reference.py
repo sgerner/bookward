@@ -34,7 +34,7 @@ def training_data(directory: Path) -> np.ndarray:
 
 
 def fit_links(interactions: csr_matrix, limit: int = 24) -> tuple[np.ndarray, np.ndarray]:
-    """Fit a zero-diagonal ridge model of co-reading (EASE) for retrieval only.
+    """Fit a zero-diagonal ridge model of co-reading (EASE) for book affinity.
 
     Each column predicts one book from the others. Keep a small, directed
     list of positive associations per seed, never the dense fit or reader rows.
