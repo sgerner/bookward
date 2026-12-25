@@ -13,6 +13,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from . import scoring_archive
 from .database import connect, transaction, upsert_setting
 from .decision_evidence import (
     STORAGE_RETENTION_ENABLED_KEY,
@@ -286,10 +287,14 @@ def prune_unattributed_telemetry(
     pruned_batches = runner.drain(
         _delete_unreferenced_batches, limit=min(runner.batch_size, 64)
     )
+    pruned_batches += runner.drain(
+        lambda con, limit: scoring_archive.delete_oldest_unreferenced_archive(con),
+        limit=1,
+    )
 
     pruned_vectors = runner.drain(
         lambda con, limit: con.execute(
-            """
+            f"""
             DELETE FROM recommendation_evidence_vectors
             WHERE artifact_hash IN (
                 SELECT v.artifact_hash
@@ -301,7 +306,7 @@ def prune_unattributed_telemetry(
                   AND NOT EXISTS (
                     SELECT 1 FROM scoring_batch_vectors s
                     WHERE s.artifact_hash = v.artifact_hash
-                )
+                ){scoring_archive.unarchived_vector_sql(con, "v.artifact_hash")}
                 LIMIT ?
             )
             """,

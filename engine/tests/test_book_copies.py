@@ -842,13 +842,13 @@ def test_migration_backfills_stranded_book_copies_and_skips_ambiguous_or_unmatch
             (cand_unmatched,),
         )
 
-        # Simulate an upgrading database at schema version 82 (before Migration 83).
+        # Simulate an upgrading database at schema version 83 (before Migration 84).
         con.execute(
             "DELETE FROM schema_migrations WHERE version = ?",
             (STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_VERSION,),
         )
 
-    # Running initialize() applies Migration 83 automatically.
+    # Running initialize() applies Migration 84 automatically.
     initialize(seed_demo=False)
 
     with connect() as con:
