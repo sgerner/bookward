@@ -15,6 +15,7 @@ from afterword_engine.book_components import (
     normalize_component_rating,
     normalize_component_type,
 )
+from afterword_engine.book_link_transfers import transfer_book_links_in_connection
 from afterword_engine.database import (
     BOOK_COMPONENTS_MIGRATION_VERSION,
     MIGRATIONS,
@@ -97,6 +98,29 @@ def _seed_read(
                 ),
             ).lastrowid
         )
+
+
+def test_component_upgrade_preserves_profile_on_replay(monkeypatch):
+    from afterword_engine import database as db
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "MIGRATIONS", [m for m in MIGRATIONS if m[0] < 87])
+        initialize(seed_demo=False)
+        rid = _seed_read(title="Existing anthology", author="Existing author")
+        with transaction() as con:
+            assert con.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == 86
+            con.execute("INSERT INTO reading_challenges(title) VALUES ('Existing challenge')")
+            con.execute("INSERT INTO book_copies(read_id, is_primary, note) VALUES (?, 1, 'Legacy')", (rid,))
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+    with connect() as con:
+        assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert not con.execute("PRAGMA foreign_key_check").fetchall()
+        assert con.execute("SELECT count(*) FROM schema_migrations WHERE version=87").fetchone()[0] == 1
+        assert con.execute("SELECT title FROM reads WHERE id=?", (rid,)).fetchone()[0] == "Existing anthology"
+        assert con.execute("SELECT note FROM book_copies WHERE read_id=?", (rid,)).fetchone()[0] == "Legacy"
+        assert con.execute("SELECT title FROM reading_challenges").fetchone()[0] == "Existing challenge"
+        assert not list_book_components(con, read_id=rid)
 
 
 def test_migration_and_orphan_cleanup_trigger(database):
@@ -382,6 +406,87 @@ def test_shortlist_to_read_and_reverse_transfers_components(database):
     assert restored_comps[1]["note"] == "Devastating."
 
 
+def test_component_transfer_merges_metadata_and_retains_conflicts(database):
+    _, candidate_id = _seed_source_and_candidate(
+        title="Transfer Anthology", author="Transfer Author"
+    )
+    read_id = _seed_read(title="Transfer Anthology", author="Transfer Author")
+    with transaction() as con:
+        create_book_component(
+            con,
+            read_id=read_id,
+            title="Compatible Story",
+            component_type="story",
+            is_read=False,
+        )
+        create_book_component(
+            con,
+            candidate_id=candidate_id,
+            title="Compatible Story",
+            component_type="story",
+            is_read=True,
+            completed_at="2026-02-14",
+            rating=4.5,
+            note="Completed source note.",
+        )
+        create_book_component(
+            con,
+            read_id=read_id,
+            title="Conflicting Story",
+            component_type="story",
+            is_read=False,
+            rating=3.0,
+            note="Target note.",
+        )
+        create_book_component(
+            con,
+            candidate_id=candidate_id,
+            title="Conflicting Story",
+            component_type="story",
+            is_read=True,
+            completed_at="2026-02-15",
+            rating=4.0,
+            note="Source note.",
+        )
+        transfer_book_links_in_connection(
+            con,
+            source_kind="candidate",
+            source_id=candidate_id,
+            target_kind="read",
+            target_id=read_id,
+        )
+
+    with connect() as con:
+        components = list_book_components(con, read_id=read_id)
+    compatible = next(c for c in components if c["title"] == "Compatible Story")
+    assert compatible["is_read"] is True
+    assert compatible["completed_at"] == "2026-02-14"
+    assert compatible["rating"] == 4.5
+    assert compatible["note"] == "Completed source note."
+
+    conflicting = [c for c in components if c["title"] == "Conflicting Story"]
+    assert len(conflicting) == 2
+    assert {
+        (c["is_read"], c["completed_at"], c["rating"], c["note"])
+        for c in conflicting
+    } == {
+        (False, None, 3.0, "Target note."),
+        (True, "2026-02-15", 4.0, "Source note."),
+    }
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE book_components SET candidate_id=? WHERE id=?",
+            (candidate_id, compatible["id"]),
+        )
+        transfer_book_links_in_connection(
+            con, source_kind="read", source_id=read_id,
+            target_kind="candidate", target_id=candidate_id,
+        )
+        restored = list_book_components(con, candidate_id=candidate_id)
+    assert {c["id"] for c in restored} == {c["id"] for c in components}
+
+
 def test_duplicate_read_merge_reparents_components(database):
     keeper_id = _seed_read(title="Ficciones", author="Jorge Luis Borges", rating=5.0)
     dup_id = _seed_read(title="Ficciones (Paperback)", author="Jorge Luis Borges", rating=4.5)
@@ -391,8 +496,7 @@ def test_duplicate_read_merge_reparents_components(database):
             read_id=keeper_id,
             title="The Library of Babel",
             component_type="story",
-            is_read=True,
-            rating=5.0,
+            is_read=False,
         )
         create_book_component(
             con,
@@ -400,7 +504,18 @@ def test_duplicate_read_merge_reparents_components(database):
             title="The Library of Babel",
             component_type="story",
             is_read=True,
+            completed_at="2026-04-01",
             rating=4.0,
+            note="Completed source note.",
+        )
+        create_book_component(
+            con,
+            read_id=keeper_id,
+            title="The Garden of Forking Paths",
+            component_type="story",
+            is_read=False,
+            rating=3.0,
+            note="Keeper note.",
         )
         create_book_component(
             con,
@@ -408,8 +523,9 @@ def test_duplicate_read_merge_reparents_components(database):
             title="The Garden of Forking Paths",
             component_type="story",
             is_read=True,
-            rating=5.0,
-            note="Labyrinthine.",
+            completed_at="2026-04-02",
+            rating=4.0,
+            note="Absorbed note.",
         )
 
     with transaction() as con:
@@ -420,9 +536,20 @@ def test_duplicate_read_merge_reparents_components(database):
     assert [c["title"] for c in merged] == [
         "The Library of Babel",
         "The Garden of Forking Paths",
+        "The Garden of Forking Paths",
     ]
-    assert [c["position"] for c in merged] == [1, 2]
-    assert merged[1]["note"] == "Labyrinthine."
+    assert [c["position"] for c in merged] == [1, 2, 3]
+    assert merged[0]["is_read"] is True
+    assert merged[0]["completed_at"] == "2026-04-01"
+    assert merged[0]["rating"] == 4.0
+    assert merged[0]["note"] == "Completed source note."
+    assert {
+        (c["is_read"], c["completed_at"], c["rating"], c["note"])
+        for c in merged[1:]
+    } == {
+        (False, None, 3.0, "Keeper note."),
+        (True, "2026-04-02", 4.0, "Absorbed note."),
+    }
 
 
 def test_components_do_not_affect_book_count_or_recommendation_scoring(database):

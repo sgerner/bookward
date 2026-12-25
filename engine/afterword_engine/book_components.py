@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -144,6 +144,59 @@ def component_dedupe_key(component: dict[str, Any]) -> tuple[str, str]:
     title = _collapse_whitespace(str(component.get("title") or "")).casefold()
     ctype = str(component.get("component_type") or "").strip().lower()
     return (title, ctype)
+
+
+def merge_component_metadata_if_compatible(
+    con: sqlite3.Connection,
+    target_component_id: int,
+    source_component: Mapping[str, Any],
+) -> bool:
+    """Merge a matching component when no completion data would be lost."""
+    target_row = con.execute(
+        "SELECT is_read, completed_at, rating, note "
+        "FROM book_components WHERE id=?",
+        (int(target_component_id),),
+    ).fetchone()
+    if target_row is None:
+        return False
+
+    target_completed_at = target_row["completed_at"]
+    source_completed_at = source_component.get("completed_at")
+    if (
+        target_completed_at
+        and source_completed_at
+        and str(target_completed_at) != str(source_completed_at)
+    ):
+        return False
+
+    target_rating = target_row["rating"]
+    source_rating = source_component.get("rating")
+    if (
+        target_rating is not None
+        and source_rating is not None
+        and float(target_rating) != float(source_rating)
+    ):
+        return False
+
+    target_note = str(target_row["note"] or "").strip()
+    source_note = str(source_component.get("note") or "").strip()
+    if target_note and source_note and target_note != source_note:
+        return False
+    merged_note = target_note or source_note
+
+    con.execute(
+        "UPDATE book_components "
+        "SET is_read=?, completed_at=?, rating=?, note=?, "
+        "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        (
+            1 if bool(target_row["is_read"]) or bool(source_component.get("is_read")) else 0,
+            target_completed_at or source_completed_at,
+            target_rating if target_rating is not None else source_rating,
+            merged_note,
+            int(target_component_id),
+        ),
+    )
+    return True
 
 
 def _book_components_table_exists(con: sqlite3.Connection) -> bool:

@@ -10,7 +10,11 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .book_awards import award_dedupe_key, fetch_awards_by_read_ids
-from .book_components import component_dedupe_key, fetch_components_by_read_ids
+from .book_components import (
+    component_dedupe_key,
+    fetch_components_by_read_ids,
+    merge_component_metadata_if_compatible,
+)
 from .book_copies import (
     book_copies_table_exists,
     copy_dedupe_key,
@@ -1375,9 +1379,11 @@ def merge_reading_history_entries(
             con, [keeper_id, *absorbed_ids]
         )
         keeper_components = components_by_read.get(keeper_id, [])
-        seen_components = {
-            component_dedupe_key(component) for component in keeper_components
-        }
+        components_by_key: dict[tuple[str, str], list[int]] = {}
+        for component in keeper_components:
+            components_by_key.setdefault(
+                component_dedupe_key(component), []
+            ).append(int(component["id"]))
         next_position = max(
             (int(component["position"]) for component in keeper_components),
             default=0,
@@ -1385,13 +1391,17 @@ def merge_reading_history_entries(
         for absorbed_id in absorbed_ids:
             for component in components_by_read.get(absorbed_id, []):
                 comp_key = component_dedupe_key(component)
-                if comp_key in seen_components:
+                matching_target_ids = components_by_key.get(comp_key, [])
+                merged = any(
+                    merge_component_metadata_if_compatible(con, target_id, component)
+                    for target_id in matching_target_ids
+                )
+                if merged:
                     con.execute(
                         "DELETE FROM book_components WHERE id=?",
                         (component["id"],),
                     )
                     continue
-                seen_components.add(comp_key)
                 next_position += 1
                 con.execute(
                     "UPDATE book_components "
@@ -1399,6 +1409,7 @@ def merge_reading_history_entries(
                     "WHERE id=?",
                     (keeper_id, next_position, component["id"]),
                 )
+                components_by_key.setdefault(comp_key, []).append(int(component["id"]))
 
     # 2c-ter. Re-parent existing book_copies and convert distinct absorbed scalar copy metadata into child copies.
     if has_book_copies_table:
