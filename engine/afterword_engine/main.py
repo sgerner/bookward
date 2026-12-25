@@ -34,6 +34,7 @@ from fastapi.routing import APIRoute
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
+from . import source_fetch_state
 from .config import settings
 from .atom_feed import (
     ATOM_MEDIA_TYPE,
@@ -2106,6 +2107,8 @@ def _record_source_scan_error(source_id: int, message: str) -> None:
 async def _score_all_for_current_settings() -> tuple[int, bool]:
     fresh_config = await asyncio.to_thread(private_settings)
     fresh_fence = embedding_target_fence_from_settings(fresh_config)
+    # Stays stale if scoring fails or is superseded, so the next sync retries.
+    await asyncio.to_thread(_set_scores_fresh, False)
     try:
         with embedding_target_fence_scope(fresh_fence):
             scored = await score_all(
@@ -2116,7 +2119,25 @@ async def _score_all_for_current_settings() -> tuple[int, bool]:
             )
     except EmbeddingTargetSupersededError:
         return 0, True
+    await asyncio.to_thread(_set_scores_fresh, True)
     return scored, False
+
+
+def _quality_statuses() -> list[tuple[int, str]]:
+    return [
+        (item["candidate_id"], item["quality_status"])
+        for item in rows(
+            "SELECT candidate_id,quality_status FROM candidate_quality ORDER BY candidate_id"
+        )
+    ]
+
+
+def _set_scores_fresh(fresh: bool) -> None:
+    with transaction() as con:
+        if fresh:
+            source_fetch_state.mark_scores_fresh(con)
+        else:
+            source_fetch_state.mark_scores_stale(con)
 
 
 @fenced_async
@@ -2514,6 +2535,10 @@ async def handle_job(kind: str):
                 if item["lifecycle"] == "permanent" or not _one_time_source_completed(item)
             ]
         succeeded_source_ids: list[int] = []
+        sources_changed = False
+        statuses_before = await asyncio.to_thread(_quality_statuses)
+        if kind == "sync_due":
+            sources = [{**item, "_skip_unchanged": True} for item in sources]
         if sources:
             async with source_sync_context(len(sources)) as sync_batch:
                 async def _scan_synced_source(index: int, source: dict[str, Any]):
@@ -2546,6 +2571,10 @@ async def handle_job(kind: str):
                             task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
                     raise
+            sources_changed = any(
+                not source.get("_unchanged") and error is None
+                for source, (_, _, error) in zip(sources, results)
+            )
             for source_id, collected, error in results:
                 total += collected
                 if error is not None:
@@ -2577,7 +2606,23 @@ async def handle_job(kind: str):
             await asyncio.to_thread(_reset_synced_outage_quarantines, succeeded_source_ids)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         post_audit = await asyncio.to_thread(_enqueue_post_audit_jobs)
-        scored, score_superseded = await _score_all_for_current_settings()
+        # Compare net statuses: retrying an outage quarantine flips a book to
+        # pending and back, and re-audits count books whose status did not move.
+        inputs_changed = bool(
+            sources_changed
+            or metadata
+            or quality.get("deduped")
+            or quality.get("enriched")
+            or statuses_before != await asyncio.to_thread(_quality_statuses)
+        )
+        if (
+            kind == "sync_due"
+            and not inputs_changed
+            and await asyncio.to_thread(source_fetch_state.scores_are_fresh)
+        ):
+            scored, score_superseded = 0, False
+        else:
+            scored, score_superseded = await _score_all_for_current_settings()
         digest_job_id = (
             None
             if score_superseded
