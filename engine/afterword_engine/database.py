@@ -194,6 +194,7 @@ LANGUAGE_COUNTRY_MIGRATION_VERSION = 78
 QUOTE_TAGS_AND_ENTITY_NOTES_MIGRATION_VERSION = 79
 BOOK_COPIES_MIGRATION_VERSION = 80
 SETTING_FACETS_MIGRATION_VERSION = 81
+SOURCE_FETCH_STATE_MIGRATION_VERSION = 82
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3060,6 +3061,15 @@ MIGRATIONS = [
             CHECK(json_valid(setting_places));
         ALTER TABLE candidate_quality ADD COLUMN setting_periods TEXT NOT NULL DEFAULT '[]'
             CHECK(json_valid(setting_periods));
+        """,
+    ),
+    (
+        SOURCE_FETCH_STATE_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS source_fetch_state (
+            source_id INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+            state TEXT NOT NULL CHECK(json_valid(state))
+        );
         """,
     ),
 ]
@@ -9068,6 +9078,7 @@ _LEGACY_PERSONAL_TABLES = (
     "read_completions",
     "reads",
     "candidate_sources",
+    "source_fetch_state",
     "candidates",
     "sources",
     "settings",
