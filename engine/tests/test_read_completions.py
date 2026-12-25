@@ -12,6 +12,10 @@ from afterword_engine.database import (
     initialize,
 )
 from afterword_engine.main import app
+from afterword_engine.ranking import (
+    format_negative_read_explanation,
+    format_positive_read_explanation,
+)
 from auth_helpers import authenticated_headers
 
 
@@ -388,3 +392,403 @@ def test_put_reading_history_reconciles_reads_when_newest_completion_moves_earli
             assert row["read_at"] == "2024-06-08"
             assert row["rating"] == 4.0
             assert row["review"] == "First read review"
+
+
+def _seed_read_with_completions(
+    con,
+    *,
+    title: str,
+    author: str,
+    completions: list[tuple[str, float | None, str]],
+) -> tuple[int, list[int]]:
+    """Insert a read row synced to the newest completion and return (read_id, completion_ids)."""
+    latest_read_at, latest_rating, latest_review = max(
+        completions, key=lambda item: item[0]
+    )
+    cur = con.execute(
+        "INSERT INTO reads(title, author, rating, read_at, source, review) "
+        "VALUES(?, ?, ?, ?, ?, ?)",
+        (title, author, latest_rating, latest_read_at, "manual", latest_review),
+    )
+    read_id = int(cur.lastrowid or 0)
+    completion_ids: list[int] = []
+    for read_at, rating, review in completions:
+        comp_cur = con.execute(
+            "INSERT INTO read_completions(read_id, read_at, rating, review, source) "
+            "VALUES(?, ?, ?, ?, ?)",
+            (read_id, read_at, rating, review, "manual"),
+        )
+        completion_ids.append(int(comp_cur.lastrowid or 0))
+    return read_id, completion_ids
+
+
+def _seed_candidate(
+    con,
+    *,
+    source_id: int,
+    title: str,
+    author: str,
+    explanation: list[str],
+    normalized_key: str,
+    status: str = "recommended",
+) -> int:
+    cur = con.execute(
+        "INSERT INTO candidates("
+        "title, author, description, source_id, score, explanation, status, normalized_key"
+        ") VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            title,
+            author,
+            f"Description for {title}",
+            source_id,
+            82.0,
+            json.dumps(explanation),
+            status,
+            normalized_key,
+        ),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def _candidate_explanation(con, candidate_id: int) -> list[str]:
+    row = con.execute(
+        "SELECT explanation FROM candidates WHERE id=?",
+        (candidate_id,),
+    ).fetchone()
+    assert row is not None
+    return json.loads(row["explanation"])
+
+
+def test_completion_mutations_scrub_stale_explanations_when_rating_changes(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "completions_scrub.db"))
+    with TestClient(app) as client:
+        client.headers.update(authenticated_headers())
+        with connect() as con:
+            enabled_source_id = int(
+                con.execute(
+                    "INSERT INTO sources(name, url, kind, enabled) VALUES(?, ?, 'web', 1)",
+                    ("Enabled Feed", "https://example.test/enabled"),
+                ).lastrowid
+                or 0
+            )
+            disabled_source_id = int(
+                con.execute(
+                    "INSERT INTO sources(name, url, kind, enabled) VALUES(?, ?, 'web', 0)",
+                    ("Disabled Feed", "https://example.test/disabled"),
+                ).lastrowid
+                or 0
+            )
+
+            r_create, _ = _seed_read_with_completions(
+                con,
+                title="Create Drop",
+                author="Author Create",
+                completions=[("2025-01-10", 5.0, "Loved first read")],
+            )
+            r_update, update_comp_ids = _seed_read_with_completions(
+                con,
+                title="Update Drop",
+                author="Author Update",
+                completions=[("2025-02-10", 5.0, "Loved first read")],
+            )
+            r_delete, delete_comp_ids = _seed_read_with_completions(
+                con,
+                title="Delete Drop",
+                author="Author Delete",
+                completions=[
+                    ("2024-01-10", 1.0, "Disliked first read"),
+                    ("2025-03-10", 5.0, "Loved reread"),
+                ],
+            )
+
+            create_rec_id = _seed_candidate(
+                con,
+                source_id=enabled_source_id,
+                title="Rec Create",
+                author="Author Create",
+                explanation=[
+                    format_positive_read_explanation("Create Drop"),
+                    "You rated a book by this author highly",
+                    "From Test Feed",
+                ],
+                normalized_key="rec-create|author-create",
+                status="recommended",
+            )
+            create_dormant_id = _seed_candidate(
+                con,
+                source_id=enabled_source_id,
+                title="Dormant Create",
+                author="Author Create",
+                explanation=[
+                    format_positive_read_explanation("Create Drop"),
+                    "You rated a book by this author highly",
+                    "From Test Feed",
+                ],
+                normalized_key="dormant-create|author-create",
+                status="dormant_check",
+            )
+            create_disabled_id = _seed_candidate(
+                con,
+                source_id=disabled_source_id,
+                title="Disabled Create",
+                author="Author Create",
+                explanation=[
+                    format_positive_read_explanation("Create Drop"),
+                    "You rated a book by this author highly",
+                    "From Test Feed",
+                ],
+                normalized_key="disabled-create|author-create",
+                status="recommended",
+            )
+
+            update_rec_id = _seed_candidate(
+                con,
+                source_id=enabled_source_id,
+                title="Rec Update",
+                author="Author Update",
+                explanation=[
+                    format_positive_read_explanation("Update Drop"),
+                    "You rated a book by this author highly",
+                    "From Test Feed",
+                ],
+                normalized_key="rec-update|author-update",
+                status="recommended",
+            )
+            update_hidden_id = _seed_candidate(
+                con,
+                source_id=enabled_source_id,
+                title="Hidden Update",
+                author="Author Update",
+                explanation=[
+                    format_positive_read_explanation("Update Drop"),
+                    "You rated a book by this author highly",
+                    "From Test Feed",
+                ],
+                normalized_key="hidden-update|author-update",
+                status="hidden",
+            )
+
+            delete_rec_id = _seed_candidate(
+                con,
+                source_id=enabled_source_id,
+                title="Rec Delete",
+                author="Author Delete",
+                explanation=[
+                    format_positive_read_explanation("Delete Drop"),
+                    "You rated a book by this author highly",
+                    "From Test Feed",
+                ],
+                normalized_key="rec-delete|author-delete",
+                status="recommended",
+            )
+            delete_dormant_id = _seed_candidate(
+                con,
+                source_id=enabled_source_id,
+                title="Dormant Delete",
+                author="Author Delete",
+                explanation=[
+                    format_positive_read_explanation("Delete Drop"),
+                    "You rated a book by this author highly",
+                    "From Test Feed",
+                ],
+                normalized_key="dormant-delete|author-delete",
+                status="dormant_check",
+            )
+            con.commit()
+
+        # 1. POST newer 1-star completion downgrades reads.rating from 5 -> 1
+        post_resp = client.post(
+            f"/api/reading-history/{r_create}/completions",
+            json={"read_at": "2026-01-15", "rating": 1, "timezone": "UTC"},
+        )
+        assert post_resp.status_code == 201
+        assert post_resp.json()["item"]["rating"] == 1
+
+        # 2. PUT newest completion downgrades reads.rating from 5 -> 1
+        put_resp = client.put(
+            f"/api/reading-history/{r_update}/completions/{update_comp_ids[0]}",
+            json={"rating": 1},
+        )
+        assert put_resp.status_code == 200
+        assert put_resp.json()["item"]["rating"] == 1
+
+        # 3. DELETE newest 5-star completion falls back to older 1-star completion
+        delete_resp = client.delete(
+            f"/api/reading-history/{r_delete}/completions/{delete_comp_ids[1]}"
+        )
+        assert delete_resp.status_code == 200
+        assert delete_resp.json()["item"]["rating"] == 1
+
+        with connect() as con:
+            for cid in (
+                create_rec_id,
+                create_dormant_id,
+                create_disabled_id,
+                update_rec_id,
+                update_hidden_id,
+                delete_rec_id,
+                delete_dormant_id,
+            ):
+                assert _candidate_explanation(con, cid) == ["From Test Feed"]
+
+            # Seed negative citations on r_update candidates and verify upgrading 1 -> 5 scrubs them too
+            negative_reasons = [
+                format_negative_read_explanation(1.0, "Update Drop"),
+                "Reduced: you rated a book by this author poorly",
+                "From Test Feed",
+            ]
+            con.execute(
+                "UPDATE candidates SET explanation=? WHERE id IN (?, ?)",
+                (json.dumps(negative_reasons), update_rec_id, update_hidden_id),
+            )
+            con.commit()
+
+        upgrade_resp = client.put(
+            f"/api/reading-history/{r_update}/completions/{update_comp_ids[0]}",
+            json={"rating": 5},
+        )
+        assert upgrade_resp.status_code == 200
+        assert upgrade_resp.json()["item"]["rating"] == 5
+
+        with connect() as con:
+            assert _candidate_explanation(con, update_rec_id) == ["From Test Feed"]
+            assert _candidate_explanation(con, update_hidden_id) == ["From Test Feed"]
+
+
+def test_completion_mutations_preserve_explanations_when_rating_unchanged_or_backed(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "completions_preserve.db"))
+    with TestClient(app) as client:
+        client.headers.update(authenticated_headers())
+        with connect() as con:
+            source_id = int(
+                con.execute(
+                    "INSERT INTO sources(name, url, kind, enabled) VALUES(?, ?, 'web', 1)",
+                    ("Enabled Feed", "https://example.test/enabled"),
+                ).lastrowid
+                or 0
+            )
+
+            r_unchanged, unchanged_comp_ids = _seed_read_with_completions(
+                con,
+                title="Unchanged Book",
+                author="Author Unchanged",
+                completions=[("2025-06-01", 5.0, "Great read")],
+            )
+            r_backed_drop, _ = _seed_read_with_completions(
+                con,
+                title="Shared Title",
+                author="Author Shared One",
+                completions=[("2025-05-01", 5.0, "First book")],
+            )
+            _seed_read_with_completions(
+                con,
+                title="Shared Title",
+                author="Author Shared Two",
+                completions=[("2025-05-02", 5.0, "Second book with same title")],
+            )
+            r_sibling_drop, sibling_comp_ids = _seed_read_with_completions(
+                con,
+                title="Sibling Drop",
+                author="Author Sibling",
+                completions=[("2025-05-01", 5.0, "Great")],
+            )
+            _seed_read_with_completions(
+                con,
+                title="Sibling Stay",
+                author="Author Sibling",
+                completions=[("2025-05-02", 5.0, "Still great")],
+            )
+
+            unchanged_reasons = [
+                format_positive_read_explanation("Unchanged Book"),
+                "You rated a book by this author highly",
+                "From Test Feed",
+            ]
+            unchanged_cand_id = _seed_candidate(
+                con,
+                source_id=source_id,
+                title="Rec Unchanged",
+                author="Author Unchanged",
+                explanation=unchanged_reasons,
+                normalized_key="rec-unchanged|author-unchanged",
+            )
+            backed_cand_id = _seed_candidate(
+                con,
+                source_id=source_id,
+                title="Rec Shared",
+                author="Author Shared One",
+                explanation=[
+                    format_positive_read_explanation("Shared Title"),
+                    "You rated a book by this author highly",
+                    "From Test Feed",
+                ],
+                normalized_key="rec-shared|author-shared-one",
+            )
+            sibling_cand_id = _seed_candidate(
+                con,
+                source_id=source_id,
+                title="Rec Sibling",
+                author="Author Sibling",
+                explanation=[
+                    format_positive_read_explanation("Sibling Drop"),
+                    format_positive_read_explanation("Sibling Stay"),
+                    "You rated a book by this author highly",
+                    "This author has mixed ratings in your reading history",
+                    "From Test Feed",
+                ],
+                normalized_key="rec-sibling|author-sibling",
+            )
+            con.commit()
+
+        # Adding an older completion with a different rating leaves reads.rating unchanged
+        older_resp = client.post(
+            f"/api/reading-history/{r_unchanged}/completions",
+            json={"read_at": "2022-01-01", "rating": 1, "timezone": "UTC"},
+        )
+        assert older_resp.status_code == 201
+        older_comp_id = older_resp.json()["completion"]["id"]
+
+        # Editing review text only leaves reads.rating unchanged
+        review_resp = client.put(
+            f"/api/reading-history/{r_unchanged}/completions/{unchanged_comp_ids[0]}",
+            json={"review": "Updated note only"},
+        )
+        assert review_resp.status_code == 200
+
+        # Deleting the older completion leaves reads.rating unchanged
+        del_older_resp = client.delete(
+            f"/api/reading-history/{r_unchanged}/completions/{older_comp_id}"
+        )
+        assert del_older_resp.status_code == 200
+
+        # Downgrading r_backed_drop keeps the title citation backed by the second active read
+        # while scrubbing the unbacked positive author citation for Author Shared One
+        backed_post_resp = client.post(
+            f"/api/reading-history/{r_backed_drop}/completions",
+            json={"read_at": "2026-01-01", "rating": 1, "timezone": "UTC"},
+        )
+        assert backed_post_resp.status_code == 201
+
+        # Downgrading r_sibling_drop scrubs Sibling Drop and pure-positive author bullet,
+        # while keeping Sibling Stay and the mixed-ratings author bullet backed by Sibling Stay
+        sibling_put_resp = client.put(
+            f"/api/reading-history/{r_sibling_drop}/completions/{sibling_comp_ids[0]}",
+            json={"rating": 1},
+        )
+        assert sibling_put_resp.status_code == 200
+
+        with connect() as con:
+            assert _candidate_explanation(con, unchanged_cand_id) == unchanged_reasons
+            assert _candidate_explanation(con, backed_cand_id) == [
+                format_positive_read_explanation("Shared Title"),
+                "From Test Feed",
+            ]
+            assert _candidate_explanation(con, sibling_cand_id) == [
+                format_positive_read_explanation("Sibling Stay"),
+                "This author has mixed ratings in your reading history",
+                "From Test Feed",
+            ]
