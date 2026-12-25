@@ -7,10 +7,14 @@ import {
   PERSONAL_TAG_DUPLICATE_VALIDATION_MESSAGE,
   PERSONAL_TAG_EMPTY_VALIDATION_MESSAGE,
   PERSONAL_TAG_LENGTH_VALIDATION_MESSAGE,
+  addExcludedTagFilter,
+  addIncludedTagFilter,
   addPersonalTag,
   collectUniqueTags,
   hasPersonalTag,
+  matchesPersonalTagFilters,
   normalizePersonalTag,
+  normalizePersonalTagFilterLists,
   normalizePersonalTags,
   parsePersonalTagsPayload,
   parseSinglePersonalTagPayload,
@@ -143,5 +147,73 @@ describe("personal-tags helpers", () => {
         "sci-fi",
       ),
     ).toEqual(["sci-fi", "book-club"]);
+  });
+
+  it("matches multi-tag AND intersections and -tag exclusions case-insensitively", () => {
+    const bookTags = ["france", "wwii", "history"];
+    expect(
+      matchesPersonalTagFilters(bookTags, {
+        tags: ["FRANCE", "wwii"],
+        excludeTags: ["fiction"],
+      }),
+    ).toBe(true);
+    expect(
+      matchesPersonalTagFilters(bookTags, {
+        tags: ["france", "wwii"],
+        excludeTags: ["HISTORY"],
+      }),
+    ).toBe(false);
+    expect(
+      matchesPersonalTagFilters(bookTags, {
+        tags: ["france", "memoir"],
+      }),
+    ).toBe(false);
+    expect(
+      matchesPersonalTagFilters([], {
+        excludeTags: ["fiction"],
+      }),
+    ).toBe(true);
+    expect(
+      matchesPersonalTagFilters(undefined, {
+        tags: ["france"],
+      }),
+    ).toBe(false);
+  });
+
+  it("deduplicates conflicts between included and excluded tag filters and enforces caps", () => {
+    expect(
+      normalizePersonalTagFilterLists(
+        ["  france ", "WWII", "france"],
+        ["fiction", "wwii", "FICTION"],
+      ),
+    ).toEqual({
+      tags: ["france", "WWII"],
+      excludeTags: ["fiction"],
+    });
+
+    const movedToInclude = addIncludedTagFilter(
+      ["france"],
+      ["wwii", "fiction"],
+      "WWII",
+    );
+    expect(movedToInclude).toEqual({
+      tags: ["france", "WWII"],
+      excludeTags: ["fiction"],
+    });
+
+    const movedToExclude = addExcludedTagFilter(
+      ["france", "wwii"],
+      ["fiction"],
+      "france",
+    );
+    expect(movedToExclude).toEqual({
+      tags: ["wwii"],
+      excludeTags: ["fiction", "france"],
+    });
+
+    const many = Array.from({ length: MAX_PERSONAL_TAGS + 5 }, (_, idx) => `tag-${idx}`);
+    const capped = normalizePersonalTagFilterLists(many, many.map((t) => `ex-${t}`));
+    expect(capped.tags).toHaveLength(MAX_PERSONAL_TAGS);
+    expect(capped.excludeTags).toHaveLength(MAX_PERSONAL_TAGS);
   });
 });
