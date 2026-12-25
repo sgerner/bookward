@@ -325,7 +325,9 @@ def _reference_rank_candidates(
         recency_strength = 20 * min(1.0, len(profile_indices) / 100)
         score += recency_strength * (recent_rating - kernel_rating)
         if exact_words and len(profile_indices):
-            score = 50 + 0.4 * (score - 50)
+            empty_score = 42 + 48 * 0.25
+            # Only observed positive matches can add to the empty-history score.
+            score = empty_score + 0.4 * (score - (42 if len(positive_values) else empty_score))
         # These scalar-reference cases have no catalog subjects or matching
         # series. Independently compute the v5 author component after exclusion.
         if len(profile_indices) >= 2 and author_ratings:

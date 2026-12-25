@@ -1024,10 +1024,12 @@ def rank_candidates_with_profile(
             recency_strength = _RECENCY_SCORE_PER_STAR * history_scale
             score += recency_strength * (recent_rating - kernel_rating)
             if read_profile.words is not None and n_eff:
-                # Even a genuine shared word is weak evidence of taste. Pull
-                # lexical neighbors toward neutral before adding structured
-                # ratings, source weights and any independently saved scores.
-                score = 50 + _LOCAL_WORD_WEIGHT * (score - 50)
+                # No shared words give no evidence either way. Preserve the
+                # empty-history baseline (42 + 48 * 0.25) as the first liked
+                # book replaces the vector fallback with sparse word matches.
+                # Shrink only the evidence supplied by the neighborhood.
+                intercept = 42 if has_positives else 54
+                score = 54 + _LOCAL_WORD_WEIGHT * (score - intercept)
             preference_points = 0.0
             preference_reason = ""
             if rating_preferences and n_eff >= 2 and read_profile.preferences is not None:

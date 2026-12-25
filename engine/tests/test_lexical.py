@@ -28,6 +28,21 @@ def test_hash_collisions_can_never_supply_a_lexical_neighbor_or_explanation():
     assert any("Lighthouse" in line for line in result[1]["explanation"])
 
 
+def test_first_rating_moves_a_weak_word_match_in_the_right_direction_only():
+    queries = [
+        {"title": "Lighthouse", "description": "Seaside village " * 120},
+        {"title": "City Streets"},
+    ]
+    empty = rank_candidates([], [], queries, [[1], [1]], exact_words=True)
+    for stars in (1, 3, 5):
+        result = rank_candidates(
+            [{"title": "Lighthouse", "rating": stars}], [[1]],
+            queries, [[1], [1]], exact_words=True,
+        )
+        assert result[1] == empty[1]
+        assert np.sign(result[0]["score"] - empty[0]["score"]) == np.sign(stars - 3)
+
+
 def test_exact_sparse_counts_equal_full_cosines_with_novel_words_and_repetitions():
     history = [
         {"title": "A Word", "rating": 5}, {"title": "Word Word", "rating": 4},
