@@ -172,6 +172,7 @@
   let ratingPicks = $state<RatingPick[] | null>(untrack(() => formStateProp?.ratingPicks ?? null));
   let selectedRatingBooks = $state<string[]>([]);
   let ratingListName = $state("");
+  let ratingListNameEl = $state<HTMLInputElement | null>(null);
   const ratingPicksBusy = $derived(
     isPending("ratings-preview") || isPending("paste-source") || isPending("paste-source-preview"),
   );
@@ -2193,15 +2194,21 @@
                           <p class="text-reflow text-xs text-surface-600-400" id="rating-warning-coverage">
                             Content warnings here can only check titles and available tags.
                           </p>
-                          <div class="flex flex-wrap items-center justify-between gap-x-2">
+                          <div class="flex flex-wrap items-center gap-x-3">
                             <span class="font-medium tabular-nums">{selectionSummary}</span>
                             <button
                               type="button"
-                              class="min-h-11 underline underline-offset-2"
+                              class="ms-auto min-h-11 underline underline-offset-2"
                               onclick={() => (selectedRatingBooks = selectedRatingBooks.length
                                 ? []
                                 : (ratingPicks ?? []).map((book) => book.key))}
                             >{selectedRatingBooks.length ? "Clear selection" : "Select all"}</button>
+                            <button
+                              type="button"
+                              class="min-h-11 font-medium text-primary-600-400 underline underline-offset-2"
+                              aria-controls="rating-list-name"
+                              onclick={() => ratingListNameEl?.focus()}
+                            >Go to import</button>
                           </div>
                           <ul class="divide-y divide-surface-200-800 border-y border-surface-200-800">
                             {#each ratingPicks as book (book.key)}
@@ -2237,10 +2244,12 @@
                         <label class="block font-medium">
                           List name
                           <input
+                            id="rating-list-name"
                             class="input mt-1.5 w-full min-w-0 max-w-full"
                             name="name"
                             maxlength={100}
                             placeholder="From my ratings"
+                            bind:this={ratingListNameEl}
                             bind:value={ratingListName}
                             disabled={ratingPicksBusy}
                           />
@@ -2257,7 +2266,11 @@
                           aria-busy={isPending("paste-source")}
                         >
                           <BookCheck size={16} />
-                          Import selected books
+                          {#if selectedRatingBooks.length}
+                            Import {selectedRatingBooks.length} {selectedRatingBooks.length === 1 ? "book" : "books"}
+                          {:else}
+                            Import selected books
+                          {/if}
                         </button>
                       </form>
                     {:else if ratingPicks}

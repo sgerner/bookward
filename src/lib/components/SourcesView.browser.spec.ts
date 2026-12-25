@@ -577,8 +577,11 @@ describe("SourcesView triage layout, counts, and focus recovery in Chromium", ()
         const overflow = document.documentElement.scrollWidth - window.innerWidth;
         await click("fieldset button");
         const all = selected();
+        const importAll = document.querySelector(submit).textContent.trim();
         await click("fieldset button");
         await click(check);
+        await click('button[aria-controls="rating-list-name"]');
+        const shortcut = [document.activeElement?.id, document.querySelector(submit).textContent.trim(), selected()];
         response = { ratingPicksError: true, error: true, message: "Your suggestions changed." };
         await click(submit);
         const posted = sent;
@@ -591,12 +594,14 @@ describe("SourcesView triage layout, counts, and focus recovery in Chromium", ()
         await click(submit);
         const success = !document.querySelector(check);
         await click("#import-mode-tab-paste");
-        return { initial, overflow, all, posted, failed, refreshed, success, draft: document.querySelector('textarea[name="text"]').value };
+        return { initial, overflow, all, importAll, shortcut, posted, failed, refreshed, success, draft: document.querySelector('textarea[name="text"]').value };
       })()
     `);
     expect(result.initial).toEqual([true, 0]);
     expect(result.overflow).toBeLessThanOrEqual(1);
     expect(result.all).toBe(2);
+    expect(result.importAll).toBe("Import 2 books");
+    expect(result.shortcut).toEqual(["rating-list-name", "Import 1 book", 1]);
     expect(result.posted).toEqual([
       ["__profile_id", "profile-1"], ["view", "sources"], ["fromRatings", "1"],
       ["ratingBook", "a".repeat(20)], ["name", ""],
