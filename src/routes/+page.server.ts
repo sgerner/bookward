@@ -13,6 +13,7 @@ import {
 import {
   normalizeSavedFilterPresets,
   validateNewFilterPreset,
+  validateUpdatedFilterPreset,
   type SavedFilterPreset,
 } from "#lib/filter-presets.js";
 import { MAX_COUNTRY_LENGTH, MAX_ORIGINAL_LANGUAGE_LENGTH } from "#lib/world-coverage.js";
@@ -32,6 +33,7 @@ import {
   normalizeChallengeShortlistOptions,
   normalizeReadingChallenges,
   validateChallengeInput,
+  validateChallengeLayoutInput,
   validatePromptTitleInput,
   type ChallengeShortlistOption,
   type ReadingChallenge,
@@ -5361,6 +5363,75 @@ export const actions: Actions = {
       });
     }
   },
+  updateFilterPreset: async ({ request }) => {
+    const data = await request.formData();
+    const presetId = String(
+      data.get("id") ?? data.get("presetId") ?? "",
+    ).trim();
+    const rawName = data.get("name");
+    const rawView = data.get("view");
+    const rawFilters = data.get("filters");
+    const submittedName = typeof rawName === "string" ? rawName : "";
+    let parsedFilters: unknown = undefined;
+    if (typeof rawFilters === "string" && rawFilters.trim()) {
+      try {
+        parsedFilters = JSON.parse(rawFilters);
+      } catch {
+        return fail(400, {
+          message: "Saved view filters are invalid.",
+          filterPresetFormError: "Saved view filters are invalid.",
+          filterPresetName: submittedName,
+        });
+      }
+    }
+    const check = validateUpdatedFilterPreset({
+      id: presetId,
+      name: submittedName,
+      view: rawView,
+      filters: parsedFilters ?? {},
+    });
+    if (!check.ok) {
+      return fail(400, {
+        message: check.error,
+        filterPresetFormError: check.error,
+        filterPresetName: submittedName,
+      });
+    }
+    try {
+      const saved = await engine<{
+        preset?: SavedFilterPreset | null;
+        saved_filter_presets?: SavedFilterPreset[];
+      }>("/api/settings/filter-presets", {
+        method: "POST",
+        body: JSON.stringify({
+          operation: "update",
+          id: presetId,
+          name: check.name,
+          view: check.view,
+          ...(parsedFilters !== undefined ? { filters: check.filters } : {}),
+        }),
+      });
+      const presets = normalizeSavedFilterPresets(
+        saved?.saved_filter_presets ?? [],
+      );
+      const updatedName = saved?.preset?.name ?? check.name;
+      return {
+        message: `Updated saved view "${updatedName}".`,
+        delta: {
+          profile: {
+            saved_filter_presets: presets,
+          },
+        },
+      };
+    } catch (error) {
+      const errMessage = message(error);
+      return fail(engineStatus(error), {
+        message: errMessage,
+        filterPresetFormError: errMessage,
+        filterPresetName: submittedName,
+      });
+    }
+  },
   deleteFilterPreset: async ({ request }) => {
     const data = await request.formData();
     const presetId = String(
@@ -5466,6 +5537,17 @@ export const actions: Actions = {
     if (!check.ok) {
       return fail(400, { message: check.error, challengeFormError: check.error });
     }
+    const layoutCheck = validateChallengeLayoutInput({
+      layoutMode: data.has("layout_mode") ? String(data.get("layout_mode") ?? "") : "list",
+      gridSize: data.has("grid_size") ? String(data.get("grid_size") ?? "") : undefined,
+      freeCenter: data.has("free_center") ? String(data.get("free_center") ?? "") : false,
+    });
+    if (!layoutCheck.ok) {
+      return fail(400, {
+        message: layoutCheck.error,
+        challengeFormError: layoutCheck.error,
+      });
+    }
     const rawInitialPrompts = String(data.get("prompts") ?? "");
     const initialPrompts = rawInitialPrompts
       .split(/\r?\n/)
@@ -5482,6 +5564,13 @@ export const actions: Actions = {
           title: check.title,
           year: check.year,
           description: check.description,
+          layout_mode: layoutCheck.layout_mode,
+          ...(layoutCheck.layout_mode === "bingo"
+            ? {
+                grid_size: layoutCheck.grid_size,
+                free_center: layoutCheck.free_center,
+              }
+            : {}),
           ...(initialPrompts.length > 0 ? { prompts: initialPrompts } : {}),
         }),
       });
@@ -5652,6 +5741,10 @@ export const actions: Actions = {
         }
         payload.read_id = parsed.data;
       }
+    }
+    if (data.has("is_free_space")) {
+      const rawFree = String(data.get("is_free_space") ?? "").trim().toLowerCase();
+      payload.is_free_space = rawFree === "1" || rawFree === "true" || rawFree === "on";
     }
     try {
       const saved = await engine<{

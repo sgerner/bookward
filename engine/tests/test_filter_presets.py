@@ -214,35 +214,52 @@ def test_filter_presets_validation_rejects_empty_long_duplicate_and_invalid_filt
         assert other_view.json()["preset"]["id"] == "quick-sci-fi-2"
 
 
-def test_filter_presets_enforces_max_twelve_presets_per_profile():
+def test_filter_presets_enforces_max_twenty_four_presets_per_profile():
     with TestClient(main.app) as client:
         headers = authenticated_headers()
-        for idx in range(1, 13):
+        views = ("discover", "saved", "history")
+        for idx in range(1, 25):
             res = client.post(
                 "/api/settings/filter-presets",
                 headers=headers,
                 json={
                     "operation": "add",
                     "name": f"Preset {idx}",
-                    "view": "discover" if idx % 2 else "saved",
+                    "view": views[(idx - 1) % 3],
                     "filters": {"length": "short"},
                 },
             )
             assert res.status_code == 200
             assert len(res.json()["saved_filter_presets"]) == idx
 
-        thirteenth = client.post(
+        twenty_fifth = client.post(
             "/api/settings/filter-presets",
             headers=headers,
             json={
                 "operation": "add",
-                "name": "Preset 13",
+                "name": "Preset 25",
                 "view": "discover",
                 "filters": {},
             },
         )
-        assert thirteenth.status_code == 400
-        assert "12" in thirteenth.json()["detail"]
+        assert twenty_fifth.status_code == 400
+        assert "24" in twenty_fifth.json()["detail"]
+
+        # Updating an existing preset at max capacity still succeeds
+        updated_at_cap = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "update",
+                "id": "preset-1",
+                "name": "Preset 1 Renamed",
+                "view": "discover",
+                "filters": {"length": "long"},
+            },
+        )
+        assert updated_at_cap.status_code == 200
+        assert updated_at_cap.json()["preset"]["name"] == "Preset 1 Renamed"
+        assert len(updated_at_cap.json()["saved_filter_presets"]) == 24
 
 
 def test_filter_presets_are_isolated_per_profile():
@@ -513,3 +530,253 @@ def test_filter_presets_persist_owned_format_and_search_mode_with_validation():
     assert legacy_parsed[0]["filters"]["owned_only"] is False
     assert legacy_parsed[0]["filters"]["book_format"] == ""
     assert legacy_parsed[0]["filters"]["search_mode"] == "literal"
+
+
+def test_filter_presets_history_view_round_trip_and_validation():
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        added = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Owned missing covers",
+                "view": "history",
+                "filters": {
+                    "q": "  le guin ",
+                    "genre": "Sci-Fi",
+                    "length": "unknown",
+                    "tag": "  favorites ",
+                    "owned_only": True,
+                    "book_format": "print",
+                    "sort": "rating_high",
+                    "rating": "5",
+                    "year": "2024",
+                    "author": "ursula k. le guin",
+                    "series_key": "earthsea",
+                    "source": "goodreads",
+                    "exclusion": "excluded",
+                    "shelf_location": "Living room A2",
+                    "inventory_status": "missing",
+                    "copy_condition": "worn",
+                    "acquisition_source": "Powell's",
+                    "recommended_by": "Sam",
+                    "on_loan_only": True,
+                    "on_hold_only": False,
+                    "pace": "slow",
+                    "moods": ["reflective", "dark", "reflective"],
+                    "missing_metadata": "cover_url",
+                    "setting_place": "Archipelago",
+                    "setting_period": "Ancient",
+                },
+            },
+        )
+        assert added.status_code == 200, added.text
+        preset = added.json()["preset"]
+        assert preset["id"] == "owned-missing-covers"
+        assert preset["view"] == "history"
+        assert preset["filters"] == {
+            "q": "le guin",
+            "genre": "Sci-Fi",
+            "exclude_genres": [],
+            "published_after": None,
+            "published_before": None,
+            "length": "unknown",
+            "series_mode": "all",
+            "author_familiarity": "all",
+            "release_status": "all",
+            "source_id": None,
+            "sort": "rating_high",
+            "tag": "favorites",
+            "owned_only": True,
+            "book_format": "print",
+            "search_mode": "literal",
+            "award": "",
+            "honor_level": "",
+            "rating": "5",
+            "year": "2024",
+            "author": "ursula k. le guin",
+            "series_key": "earthsea",
+            "source": "goodreads",
+            "exclusion": "excluded",
+            "shelf_location": "Living room A2",
+            "inventory_status": "missing",
+            "copy_condition": "worn",
+            "acquisition_source": "Powell's",
+            "recommended_by": "Sam",
+            "on_loan_only": True,
+            "on_hold_only": False,
+            "pace": "slow",
+            "moods": ["dark", "reflective"],
+            "missing_metadata": "cover_url",
+            "setting_place": "Archipelago",
+            "setting_period": "Ancient",
+        }
+
+        reloaded = client.get("/api/settings", headers=headers)
+        assert reloaded.status_code == 200
+        assert reloaded.json()["saved_filter_presets"] == [preset]
+
+        # Reject invalid history-specific fields
+        invalid_cases = [
+            {"rating": "6"},
+            {"year": "202"},
+            {"exclusion": "maybe"},
+            {"inventory_status": "lost"},
+            {"copy_condition": "mint"},
+            {"pace": "turbo"},
+            {"moods": ["nonexistent"]},
+            {"missing_metadata": "synopsis"},
+            {"sort": "oldest_saved"},
+            {"length": "giant"},
+        ]
+        for idx, bad_filters in enumerate(invalid_cases):
+            bad_res = client.post(
+                "/api/settings/filter-presets",
+                headers=headers,
+                json={
+                    "operation": "add",
+                    "name": f"Bad history {idx}",
+                    "view": "history",
+                    "filters": bad_filters,
+                },
+            )
+            assert bad_res.status_code == 400, (bad_filters, bad_res.text)
+
+
+def test_filter_presets_update_in_place_rename_and_overwrite():
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        first = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json=_discover_preset_payload("Sci-Fi picks"),
+        )
+        second = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Missing pages",
+                "view": "history",
+                "filters": {"owned_only": True, "missing_metadata": "page_count"},
+            },
+        )
+        assert first.status_code == 200
+        assert second.status_code == 200
+        discover_id = first.json()["preset"]["id"]
+        history_id = second.json()["preset"]["id"]
+
+        # Rename and add an excluded genre on Discover preset while preserving ID and order
+        updated_discover = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "update",
+                "id": discover_id,
+                "name": "Sci-Fi no thriller",
+                "view": "discover",
+                "filters": {
+                    **first.json()["preset"]["filters"],
+                    "exclude_genres": ["Horror", "Romance", "Thriller"],
+                },
+            },
+        )
+        assert updated_discover.status_code == 200, updated_discover.text
+        body = updated_discover.json()
+        assert body["changed"] is True
+        assert body["preset"]["id"] == discover_id
+        assert body["preset"]["name"] == "Sci-Fi no thriller"
+        assert body["preset"]["filters"]["exclude_genres"] == [
+            "Horror",
+            "Romance",
+            "Thriller",
+        ]
+        assert [p["id"] for p in body["saved_filter_presets"]] == [
+            discover_id,
+            history_id,
+        ]
+
+        # Rename-only update on History preset (omitting filters preserves existing filters)
+        renamed_history = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "update",
+                "id": history_id,
+                "name": "Audit pages",
+            },
+        )
+        assert renamed_history.status_code == 200
+        assert renamed_history.json()["changed"] is True
+        assert renamed_history.json()["preset"]["id"] == history_id
+        assert renamed_history.json()["preset"]["name"] == "Audit pages"
+        assert renamed_history.json()["preset"]["filters"]["owned_only"] is True
+        assert (
+            renamed_history.json()["preset"]["filters"]["missing_metadata"]
+            == "page_count"
+        )
+
+        # No-op update returns changed=False
+        noop = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "update",
+                "id": history_id,
+                "name": "Audit pages",
+            },
+        )
+        assert noop.status_code == 200
+        assert noop.json()["changed"] is False
+
+        # Changing view is rejected
+        wrong_view = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "update",
+                "id": history_id,
+                "name": "Audit pages",
+                "view": "discover",
+            },
+        )
+        assert wrong_view.status_code == 400
+
+        # Missing ID is rejected
+        missing = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "update",
+                "id": "no-such-preset",
+                "name": "Renamed",
+            },
+        )
+        assert missing.status_code == 400
+        assert "not found" in missing.json()["detail"].lower()
+
+        # Duplicate name within same view is rejected
+        third = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Five stars",
+                "view": "history",
+                "filters": {"rating": "5"},
+            },
+        )
+        assert third.status_code == 200
+        dup = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "update",
+                "id": third.json()["preset"]["id"],
+                "name": "audit pages",
+                "view": "history",
+            },
+        )
+        assert dup.status_code == 400
+        assert "already exists" in dup.json()["detail"].lower()

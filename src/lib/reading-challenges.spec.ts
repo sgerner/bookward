@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  isPromptInCompletedBingoLine,
   normalizeChallengeShortlistOptions,
   normalizeReadingChallenges,
   validateChallengeInput,
+  validateChallengeLayoutInput,
   validatePromptTitleInput,
 } from "./reading-challenges.js";
 
@@ -98,5 +100,114 @@ describe("reading-challenges helpers", () => {
     ).toEqual([
       { id: 1, title: "Piranesi", author: "Susanna Clarke", status: "saved" },
     ]);
+  });
+
+  it("normalizes bingo metadata, free space, lines, blackout, and duplicate books", () => {
+    const prompts = Array.from({ length: 9 }, (_, pos) => ({
+      id: 100 + pos,
+      challenge_id: 5,
+      title: pos === 4 ? "Free Space" : `Square ${pos + 1}`,
+      position: pos,
+      is_free_space: pos === 4,
+      candidate_id: pos === 3 || pos === 5 ? 40 : null,
+      read_id: pos === 0 || pos === 1 || pos === 2 || pos === 8 ? (pos === 8 ? 10 : 10 + pos) : null,
+      planned_book:
+        pos === 3 || pos === 5
+          ? { id: 40, title: "Shared Shortlist", author: "Author", status: "saved" }
+          : null,
+      completed_book:
+        pos === 0 || pos === 1 || pos === 2 || pos === 8
+          ? {
+              id: pos === 8 ? 10 : 10 + pos,
+              title: pos === 8 || pos === 0 ? "Shared Read" : `Read ${pos}`,
+              author: "Author",
+              rating: 4,
+              read_at: "2026-03-01",
+            }
+          : null,
+    }));
+
+    const [bingoChallenge] = normalizeReadingChallenges([
+      {
+        id: 5,
+        title: "2026 Speculative Bingo",
+        year: "2026",
+        layout_mode: "bingo",
+        grid_size: 3,
+        free_center: true,
+        prompts,
+      },
+    ]);
+
+    expect(bingoChallenge.layout_mode).toBe("bingo");
+    expect(bingoChallenge.grid_size).toBe(3);
+    expect(bingoChallenge.free_center).toBe(true);
+    expect(bingoChallenge.completed_prompts).toBe(5);
+    expect(bingoChallenge.planned_prompts).toBe(2);
+    expect(bingoChallenge.duplicate_read_ids).toEqual([10]);
+    expect(bingoChallenge.duplicate_candidate_ids).toEqual([40]);
+    expect(bingoChallenge.prompts[0].is_duplicate_book).toBe(true);
+    expect(bingoChallenge.prompts[8].is_duplicate_book).toBe(true);
+    expect(bingoChallenge.prompts[3].is_duplicate_book).toBe(true);
+    expect(bingoChallenge.prompts[1].is_duplicate_book).toBe(false);
+    expect(bingoChallenge.prompts[4].is_free_space).toBe(true);
+    expect(bingoChallenge.prompts[4].completed).toBe(true);
+    expect(bingoChallenge.prompts[4].row).toBe(1);
+    expect(bingoChallenge.prompts[4].col).toBe(1);
+    expect(bingoChallenge.bingo).toEqual({
+      grid_size: 3,
+      completed_rows: [0],
+      completed_cols: [],
+      main_diagonal: true,
+      anti_diagonal: false,
+      total_bingos: 2,
+      blackout: false,
+    });
+    expect(isPromptInCompletedBingoLine(bingoChallenge.prompts[0], bingoChallenge.bingo)).toBe(true);
+    expect(isPromptInCompletedBingoLine(bingoChallenge.prompts[4], bingoChallenge.bingo)).toBe(true);
+    expect(isPromptInCompletedBingoLine(bingoChallenge.prompts[3], bingoChallenge.bingo)).toBe(false);
+  });
+
+  it("validates challenge layout inputs for list and bingo modes", () => {
+    expect(validateChallengeLayoutInput({})).toEqual({
+      ok: true,
+      layout_mode: "list",
+      grid_size: null,
+      free_center: false,
+    });
+    expect(
+      validateChallengeLayoutInput({
+        layoutMode: "bingo",
+        gridSize: "5",
+        freeCenter: "1",
+      }),
+    ).toEqual({
+      ok: true,
+      layout_mode: "bingo",
+      grid_size: 5,
+      free_center: true,
+    });
+    expect(
+      validateChallengeLayoutInput({
+        layoutMode: "bingo",
+        gridSize: 4,
+        freeCenter: true,
+      }),
+    ).toEqual({
+      ok: true,
+      layout_mode: "bingo",
+      grid_size: 4,
+      free_center: false,
+    });
+    expect(
+      validateChallengeLayoutInput({ layoutMode: "bingo", gridSize: 6 }),
+    ).toEqual({
+      ok: false,
+      error: "Bingo grid size must be 3, 4, or 5.",
+    });
+    expect(validateChallengeLayoutInput({ layoutMode: "invalid" })).toEqual({
+      ok: false,
+      error: "Layout mode must be 'list' or 'bingo'.",
+    });
   });
 });
