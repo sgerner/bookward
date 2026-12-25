@@ -826,7 +826,10 @@ def load_verified_vectors(
     link_table: str,
     owner_column: str,
     artifact_label: str,
+    links: Iterable[tuple[str, int, str]] | None = None,
 ) -> list[dict[str, Any]]:
+    """Verify an owner's vectors; `links` replaces its rows in the link table."""
+
     _, select_linked_batch_sql = _ALLOWED_VECTOR_LINK_TABLES[(link_table, owner_column)]
     label_cap = _capitalize_label(artifact_label)
     parsed_descriptors: list[tuple[dict[str, Any], str, int, str]] = []
@@ -844,6 +847,21 @@ def load_verified_vectors(
             unique_hashes.append(artifact_hash)
 
     linked_rows: dict[tuple[str, int, str], Any] = {}
+    if links is not None:
+        artifacts: dict[str, Any] = {}
+        for start in range(0, len(unique_hashes), _VECTOR_HASH_QUERY_CHUNK_SIZE):
+            batch_hashes = unique_hashes[start : start + _VECTOR_HASH_QUERY_CHUNK_SIZE]
+            marks = ",".join("?" for _ in batch_hashes)
+            for row in connection.execute(
+                "SELECT artifact_hash,backend,model,dimensions,encoding,vector "
+                f"FROM recommendation_evidence_vectors WHERE artifact_hash IN ({marks})",
+                batch_hashes,
+            ):
+                artifacts[str(row["artifact_hash"])] = row
+        for entity_type, entity_id, artifact_hash in links:
+            if artifact_hash in artifacts:
+                linked_rows[(entity_type, entity_id, artifact_hash)] = artifacts[artifact_hash]
+        unique_hashes = []
     for start in range(0, len(unique_hashes), _VECTOR_HASH_QUERY_CHUNK_SIZE):
         batch_hashes = unique_hashes[start : start + _VECTOR_HASH_QUERY_CHUNK_SIZE]
         marks = ",".join("?" for _ in batch_hashes)

@@ -17,6 +17,7 @@ import numpy as np
 
 from . import decision_evidence as _decision_evidence
 from . import evidence_archive as _evidence_archive
+from . import scoring_archive
 from .database import (
     JobClaimError,
     RestoreEpochError,
@@ -1558,8 +1559,12 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
         "FROM scoring_batches WHERE id=?",
         (batch_id,),
     ).fetchone()
+    archived_links = None
     if row is None:
-        return None
+        archived = scoring_archive.load_archived_batch(connection, batch_id)
+        if archived is None:
+            return None
+        row, archived_links = archived
     stored_backend = safe_lineage_identifier(row["embedding_backend"], fallback="") if row["embedding_backend"] else ""
     stored_model = safe_lineage_identifier(row["embedding_model"], fallback="") if row["embedding_model"] else ""
     result = {
@@ -1644,15 +1649,22 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
         link_table="scoring_batch_vectors",
         owner_column="batch_id",
         artifact_label="scoring batch",
+        links=None if archived_links is None else archived_links["vectors"],
     )
-    candidates = [
-        dict(item)
-        for item in connection.execute(
-            "SELECT candidate_id,score,identity_hash,input_content_hash "
-            "FROM scoring_batch_candidates WHERE batch_id=? ORDER BY rowid",
-            (batch_id,),
-        ).fetchall()
-    ]
+    if archived_links is None:
+        candidates = [
+            dict(item)
+            for item in connection.execute(
+                "SELECT candidate_id,score,identity_hash,input_content_hash "
+                "FROM scoring_batch_candidates WHERE batch_id=? ORDER BY rowid",
+                (batch_id,),
+            ).fetchall()
+        ]
+    else:
+        candidates = [
+            dict(zip(("candidate_id", "score", "identity_hash", "input_content_hash"), item))
+            for item in archived_links["candidates"]
+        ]
     if len(candidates) != int(row["candidate_count"]):
         raise ValueError("Scoring batch candidate count does not match")
     outputs = payload.get("candidate_outputs")
@@ -1706,10 +1718,14 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
     if len(payload.get("read_history", [])) != int(row["read_count"]):
         raise ValueError("Scoring batch read count does not match")
     linked_reads = {
-        int(item["read_id"])
-        for item in connection.execute(
-            "SELECT read_id FROM scoring_batch_reads WHERE batch_id=?", (batch_id,)
-        ).fetchall()
+        int(item[0])
+        for item in (
+            connection.execute(
+                "SELECT read_id FROM scoring_batch_reads WHERE batch_id=?", (batch_id,)
+            ).fetchall()
+            if archived_links is None
+            else archived_links["reads"]
+        )
     }
     try:
         history_ids = [int(item["id"]) for item in payload.get("read_history", [])]
