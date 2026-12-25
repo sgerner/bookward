@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from contextlib import asynccontextmanager, suppress
 import httpx
 import numpy as np
-from fastapi import APIRouter, Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -518,6 +518,7 @@ from .learning import (
     reconcile_read_outcomes_in_connection,
     record_event_in_connection,
     record_events,
+    run_evidence_after_response,
     resolve_preceding_discover_impression_in_connection,
     restore_event_outcome_in_connection,
     select_best_candidate_for_read_in_connection,
@@ -10348,18 +10349,20 @@ def overview(
     track_impressions: Annotated[bool, Query()] = True,
     slice_only: Annotated[bool, Query()] = False,
     include_recommendation_genres: Annotated[bool, Query()] = False,
+    background_tasks: BackgroundTasks = None,
 ):
-    return overview_payload(
-        recommendation_limit=recommendation_limit,
-        decision_limit=decision_limit,
-        view=view,
-        filter=filter,
-        exclude_genre=exclude_genre,
-        track_recommendations=track_recommendations,
-        track_impressions=track_impressions,
-        slice_only=slice_only,
-        include_recommendation_genres=include_recommendation_genres,
-    )
+    with run_evidence_after_response(background_tasks):
+        return overview_payload(
+            recommendation_limit=recommendation_limit,
+            decision_limit=decision_limit,
+            view=view,
+            filter=filter,
+            exclude_genre=exclude_genre,
+            track_recommendations=track_recommendations,
+            track_impressions=track_impressions,
+            slice_only=slice_only,
+            include_recommendation_genres=include_recommendation_genres,
+        )
 
 
 _OVERLAP_REJECTION_FLAGS = frozenset(
@@ -17623,6 +17626,7 @@ def recommendations(
             pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
         ),
     ] = None,
+    background_tasks: BackgroundTasks = None,
 ):
     _validate_similarity_anchor_params(
         similar_to_read=similar_to_read,
@@ -17671,44 +17675,45 @@ def recommendations(
         page_summary["semantic_search"] = semantic_meta
         if semantic_query_vector is not None:
             effective_search_mode = "semantic"
-    values, run_id, has_more = tracked_recommendations_page(
-        status=status,
-        limit=limit,
-        offset=offset,
-        search=search,
-        search_mode=effective_search_mode,
-        semantic_query_vector=semantic_query_vector,
-        semantic_target_fence=semantic_target_fence,
-        genre=genre,
-        exclude_genres=clean_exclude_genres,
-        source_id=source_id,
-        length=clean_length,
-        series_mode=series_mode,
-        author_familiarity=author_familiarity,
-        similar_to_read=similar_to_read,
-        similar_to_candidate=similar_to_candidate,
-        similar_to_list=similar_to_list,
-        published_after=clean_published_after,
-        published_before=clean_published_before,
-        release_status=clean_release_status,
-        owned_only=owned_only,
-        book_format=clean_book_format,
-        narrator=clean_narrator,
-        translator=clean_translator,
-        translated_only=translated_only,
-        original_language=clean_original_language,
-        country=clean_country,
-        setting_place=clean_setting_place,
-        setting_period=clean_setting_period,
-        on_loan_only=on_loan_only,
-        on_hold_only=on_hold_only,
-        award=clean_award,
-        honor_level=clean_honor_level,
-        sort=clean_sort,
-        include_imported=status in {"saved", "imported", "all"},
-        page_summary=page_summary,
-        seed_run_id=seed_run_id,
-    )
+    with run_evidence_after_response(background_tasks):
+        values, run_id, has_more = tracked_recommendations_page(
+            status=status,
+            limit=limit,
+            offset=offset,
+            search=search,
+            search_mode=effective_search_mode,
+            semantic_query_vector=semantic_query_vector,
+            semantic_target_fence=semantic_target_fence,
+            genre=genre,
+            exclude_genres=clean_exclude_genres,
+            source_id=source_id,
+            length=clean_length,
+            series_mode=series_mode,
+            author_familiarity=author_familiarity,
+            similar_to_read=similar_to_read,
+            similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
+            published_after=clean_published_after,
+            published_before=clean_published_before,
+            release_status=clean_release_status,
+            owned_only=owned_only,
+            book_format=clean_book_format,
+            narrator=clean_narrator,
+            translator=clean_translator,
+            translated_only=translated_only,
+            original_language=clean_original_language,
+            country=clean_country,
+            setting_place=clean_setting_place,
+            setting_period=clean_setting_period,
+            on_loan_only=on_loan_only,
+            on_hold_only=on_hold_only,
+            award=clean_award,
+            honor_level=clean_honor_level,
+            sort=clean_sort,
+            include_imported=status in {"saved", "imported", "all"},
+            page_summary=page_summary,
+            seed_run_id=seed_run_id,
+        )
     shortlist_ids = [
         int(item["id"])
         for item in values

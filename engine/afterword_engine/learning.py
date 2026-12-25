@@ -8,6 +8,7 @@ treating a missing action as a negative label.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -18,16 +19,22 @@ import threading
 import uuid
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from starlette.background import BackgroundTasks
+
 from .database import (
     IMPRESSION_EFFECTIVE_US_SQL,
     IMPRESSION_PRESENTED_US_SQL,
+    RestoreEpochError,
     fetch_earliest_read_at_map,
+    read_restore_epoch,
     resolve_earliest_read_at,
     transaction,
 )
@@ -41,6 +48,7 @@ from .decision_evidence import (
     archive_recommendation_event,
     archive_recommendation_outcome,
     archive_served_exposures,
+    evidence_erasure_count,
     next_recommendation_evidence_revision,
     persist_run_evidence,
 )
@@ -60,7 +68,7 @@ from .run_metadata import (
     is_discovery_exposure_snapshot,
     is_discovery_run_metadata,
 )
-from .tenancy import current_profile_id, profile_database_path
+from .tenancy import ProfileDeletedError, current_profile_id, profile_database_path
 
 
 LOGGER = logging.getLogger(__name__)
@@ -234,6 +242,76 @@ def _discover_impression_sql(alias: str = "recommendation_impressions") -> str:
 
 _DISCOVER_IMPRESSION_SQL = _discover_impression_sql()
 
+_EVIDENCE_TASKS: ContextVar[BackgroundTasks | None] = ContextVar(
+    "bookward_evidence_tasks", default=None
+)
+
+
+@contextmanager
+def run_evidence_after_response(tasks: BackgroundTasks | None):
+    """Let runs created in this block write their replay evidence after the response."""
+
+    token = _EVIDENCE_TASKS.set(tasks)
+    try:
+        yield
+    finally:
+        _EVIDENCE_TASKS.reset(token)
+
+
+def _persist_evidence(
+    con,
+    run_id: str,
+    evidence: Mapping[str, Any],
+    candidate_match_keys: Mapping[int, Any],
+) -> None:
+    try:
+        con.execute("SAVEPOINT persist_decision_evidence")
+        persist_run_evidence(
+            con,
+            run_id=run_id,
+            evidence=evidence,
+            candidate_match_keys=candidate_match_keys,
+        )
+        con.execute("RELEASE SAVEPOINT persist_decision_evidence")
+    except Exception:
+        con.execute("ROLLBACK TO SAVEPOINT persist_decision_evidence")
+        con.execute("RELEASE SAVEPOINT persist_decision_evidence")
+        LOGGER.warning("Recommendation decision evidence persistence failed")
+
+
+def _persist_evidence_later(
+    run_id: str,
+    evidence: Mapping[str, Any],
+    candidate_match_keys: Mapping[int, Any],
+    restore_epoch: int,
+    erasures: int,
+) -> None:
+    """Write evidence in its own transaction, unless the data it describes is gone."""
+
+    try:
+        with transaction() as con:
+            if (
+                read_restore_epoch(con) != restore_epoch
+                or con.execute(
+                    "SELECT 1 FROM recommendation_runs WHERE id=?", (run_id,)
+                ).fetchone()
+                is None
+            ):
+                return
+            if evidence_erasure_count() != erasures:
+                evidence = {
+                    "capture_status": "incomplete",
+                    "reason": "erased_before_capture",
+                    "captured_at": evidence.get("captured_at"),
+                }
+            _persist_evidence(con, run_id, evidence, candidate_match_keys)
+    except (ProfileDeletedError, RestoreEpochError):
+        LOGGER.info("Profile changed before recommendation evidence was written")
+    except Exception:
+        LOGGER.warning(
+            "Recommendation decision evidence persistence failed", exc_info=True
+        )
+
 
 def create_recommendation_run(
     recommendations: Iterable[dict[str, Any]],
@@ -378,20 +456,28 @@ def create_recommendation_run(
             con.execute("ROLLBACK TO SAVEPOINT archive_served_exposures")
             con.execute("RELEASE SAVEPOINT archive_served_exposures")
             LOGGER.warning("Recommendation exposure archive failed; serving telemetry continues")
+        # Paging replays an applied LLM rerank from this evidence, so it cannot
+        # wait in that case.
+        tasks = _EVIDENCE_TASKS.get()
+        if tasks is not None and llm_rerank_state and llm_rerank_state.get("applied"):
+            tasks = None
         if decision_evidence is not None:
-            try:
-                con.execute("SAVEPOINT persist_decision_evidence")
-                persist_run_evidence(
-                    con,
-                    run_id=resolved_run_id,
-                    evidence=decision_evidence,
-                    candidate_match_keys=shared_match_keys,
+            if tasks is None:
+                _persist_evidence(
+                    con, resolved_run_id, decision_evidence, shared_match_keys
                 )
-                con.execute("RELEASE SAVEPOINT persist_decision_evidence")
-            except Exception:
-                con.execute("ROLLBACK TO SAVEPOINT persist_decision_evidence")
-                con.execute("RELEASE SAVEPOINT persist_decision_evidence")
-                LOGGER.warning("Recommendation decision evidence persistence failed")
+            else:
+                fence = (read_restore_epoch(con), evidence_erasure_count())
+    if tasks is not None and decision_evidence is not None:
+        # Carries the profile scope and restore fence over to the task.
+        tasks.add_task(
+            contextvars.copy_context().run,
+            _persist_evidence_later,
+            resolved_run_id,
+            decision_evidence,
+            shared_match_keys,
+            *fence,
+        )
     return resolved_run_id
 
 

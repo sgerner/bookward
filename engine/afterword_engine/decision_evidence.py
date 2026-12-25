@@ -3293,6 +3293,15 @@ def _schedule_rescore_if_needed(connection) -> None:
     schedule_eager_rescore_if_needed(connection=connection)
 
 
+# Counts erasures so evidence captured before one is never written after it.
+# One engine process owns the databases, so this needs no persistence.
+_erasure_count = 0
+
+
+def evidence_erasure_count() -> int:
+    return _erasure_count
+
+
 def purge_recommendation_evidence(
     connection,
     *,
@@ -3326,6 +3335,8 @@ def purge_recommendation_evidence(
     also being reset) in the same outer transaction.
     """
 
+    global _erasure_count
+    _erasure_count += 1
     candidates = sorted({int(item) for item in candidate_ids if int(item) > 0})
     reads = sorted({int(item) for item in read_ids if int(item) > 0})
     explicit_runs = {str(item) for item in run_ids if item}
