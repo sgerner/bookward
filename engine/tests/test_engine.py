@@ -2771,7 +2771,7 @@ def test_goodreads_rss_failure_is_persisted_for_settings(database, monkeypatch):
     async def fail(_url, client=None):
         raise RuntimeError("feed unavailable")
 
-    monkeypatch.setattr("afterword_engine.main.import_goodreads_rss", fail)
+    monkeypatch.setattr(ingestion, "_fetch_goodreads_reads", fail)
     with pytest.raises(RuntimeError, match="feed unavailable"):
         asyncio.run(main._sync_goodreads_rss("https://www.goodreads.com/feed"))
 
@@ -3030,8 +3030,7 @@ def test_sync_goodreads_rss_releases_import_lock_during_http_and_serializes_comm
     assert result["imported"] == 1
     assert result["shelves"] == {"to-read": 1, "currently-reading": 0}
     assert events[:2] == ["concurrent_lock:acquired", "concurrent_lock:releasing"]
-    assert "worker:_apply_goodreads_read_rss" in events[2:]
-    assert "worker:_complete_goodreads_rss_sync" in events[2:]
+    assert events[2:] == ["worker:_complete_goodreads_rss_sync"]
     assert (
         row("SELECT COUNT(*) count FROM reads WHERE title='Synced While Unlocked'")["count"]
         == 1
@@ -3232,8 +3231,8 @@ def test_sync_goodreads_rss_applies_overlapping_syncs_in_start_order(
         release_old_fetch = asyncio.Event()
         old_fetch_started = asyncio.Event()
 
-        async def import_reads(_url, client=None):
-            return 0
+        async def fetch_reads(_url, client=None):
+            return (lambda _content, *, connection=None: 0, b"")
 
         async def fetch_shelves(url, client=None):
             if url == "old":
@@ -3241,11 +3240,11 @@ def test_sync_goodreads_rss_applies_overlapping_syncs_in_start_order(
                 await release_old_fetch.wait()
             return url
 
-        def complete(fetched):
+        def complete(_read_payload, fetched, *, expected_generation=None):
             applied.append(fetched)
-            return {}, ""
+            return 0, {}, ""
 
-        monkeypatch.setattr(main, "import_goodreads_rss", import_reads)
+        monkeypatch.setattr(ingestion, "_fetch_goodreads_reads", fetch_reads)
         monkeypatch.setattr(ingestion, "_fetch_goodreads_shelves", fetch_shelves)
         monkeypatch.setattr(main, "_complete_goodreads_rss_sync", complete)
 
@@ -3259,6 +3258,470 @@ def test_sync_goodreads_rss_applies_overlapping_syncs_in_start_order(
 
     asyncio.run(scenario())
     assert applied == ["old", "new"]
+
+
+def _goodreads_rss_xml(title: str, author: str, *, rating: int | None = None) -> bytes:
+    rating_tag = f"<user_rating>{rating}</user_rating>" if rating is not None else ""
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<rss version=\"2.0\"><channel><item>"
+        f"<title>{title}</title>"
+        f"<author_name>{author}</author_name>"
+        f"{rating_tag}"
+        "</item></channel></rss>"
+    ).encode("utf-8")
+
+
+def _patch_goodreads_mock_transport(monkeypatch, handler):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    def fake_source_client() -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            timeout=settings.source_timeout_seconds,
+            follow_redirects=False,
+            trust_env=False,
+        )
+
+    monkeypatch.setattr(ingestion, "_source_client", fake_source_client)
+
+
+def test_sync_goodreads_rss_discards_stale_writes_when_url_removed_mid_flight(
+    database, monkeypatch
+):
+    feed_url = "https://www.goodreads.com/review/list_rss/11111?key=old&shelf=read"
+    main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=feed_url))
+
+    async def scenario():
+        fetch_started = asyncio.Event()
+        release_fetch = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            shelf = request.url.params.get("shelf")
+            if shelf == "read":
+                fetch_started.set()
+                await release_fetch.wait()
+                return httpx.Response(
+                    200,
+                    content=_goodreads_rss_xml("Ghost Read", "Old Author", rating=5),
+                    headers={"content-type": "application/rss+xml"},
+                )
+            if shelf == "to-read":
+                await release_fetch.wait()
+                return httpx.Response(
+                    200,
+                    content=_goodreads_rss_xml("Ghost Shelf", "Old Author"),
+                    headers={"content-type": "application/rss+xml"},
+                )
+            return httpx.Response(404, content=b"Not Found")
+
+        _patch_goodreads_mock_transport(monkeypatch, handler)
+
+        sync_task = asyncio.create_task(main.handle_job("goodreads_rss"))
+        await asyncio.wait_for(fetch_started.wait(), timeout=2.0)
+
+        # Removing the saved feed must not block on the in-flight HTTP fetch.
+        update_result = main.update_goodreads_rss_settings(
+            main.GoodreadsRSSSettingsIn(url="")
+        )
+        assert update_result == {"saved": True, "configured": False}
+
+        release_fetch.set()
+        return await asyncio.wait_for(sync_task, timeout=2.0)
+
+    result = asyncio.run(scenario())
+    assert result == {
+        "imported": 0,
+        "shelves": {},
+        "synced_at": "",
+        "skipped": "settings_changed",
+    }
+    assert (
+        row("SELECT COUNT(*) count FROM reads WHERE source='goodreads_rss'")["count"]
+        == 0
+    )
+    assert row("SELECT COUNT(*) count FROM goodreads_shelf_items")["count"] == 0
+    assert row("SELECT COUNT(*) count FROM jobs WHERE kind='score'")["count"] == 0
+    configured = safe_settings(include_api_tokens=False)
+    assert configured["goodreads_rss_url"] == ""
+    assert configured["goodreads_rss_last_status"] == ""
+    assert configured["goodreads_rss_last_sync_at"] == ""
+    assert configured["goodreads_rss_last_attempt_at"] == ""
+    assert configured["goodreads_rss_last_error"] == ""
+
+
+def test_sync_goodreads_rss_discards_http_503_error_when_url_removed_mid_flight(
+    database, monkeypatch
+):
+    feed_url = "https://www.goodreads.com/review/list_rss/22222?key=old&shelf=read"
+    main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=feed_url))
+
+    async def scenario():
+        fetch_started = asyncio.Event()
+        release_fetch = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            shelf = request.url.params.get("shelf")
+            if shelf == "read":
+                fetch_started.set()
+            await release_fetch.wait()
+            return httpx.Response(503, content=b"Service Unavailable")
+
+        _patch_goodreads_mock_transport(monkeypatch, handler)
+
+        route_task = asyncio.create_task(
+            main.goodreads_rss(main.UrlIn(url=feed_url))
+        )
+        await asyncio.wait_for(fetch_started.wait(), timeout=2.0)
+
+        main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=""))
+        release_fetch.set()
+        return await asyncio.wait_for(route_task, timeout=2.0)
+
+    result = asyncio.run(scenario())
+    assert result == {
+        "imported": 0,
+        "shelves": {},
+        "synced_at": "",
+        "skipped": "settings_changed",
+        "job_id": None,
+    }
+    assert (
+        row("SELECT COUNT(*) count FROM reads WHERE source='goodreads_rss'")["count"]
+        == 0
+    )
+    assert row("SELECT COUNT(*) count FROM goodreads_shelf_items")["count"] == 0
+    assert row("SELECT COUNT(*) count FROM jobs WHERE kind='score'")["count"] == 0
+    configured = safe_settings(include_api_tokens=False)
+    assert configured["goodreads_rss_url"] == ""
+    assert configured["goodreads_rss_last_status"] == ""
+    assert configured["goodreads_rss_last_attempt_at"] == ""
+    assert configured["goodreads_rss_last_error"] == ""
+
+
+def test_sync_goodreads_rss_discards_old_feed_when_url_replaced_mid_flight(
+    database, monkeypatch
+):
+    old_url = "https://www.goodreads.com/review/list_rss/33333?key=old&shelf=read"
+    new_url = "https://www.goodreads.com/review/list_rss/44444?key=new&shelf=read"
+    main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=old_url))
+
+    async def scenario():
+        old_fetch_started = asyncio.Event()
+        release_old_fetch = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            shelf = request.url.params.get("shelf")
+            if "/33333" in request.url.path:
+                if shelf == "read":
+                    old_fetch_started.set()
+                    await release_old_fetch.wait()
+                    return httpx.Response(
+                        200,
+                        content=_goodreads_rss_xml("Old Feed Read", "Old Author", rating=4),
+                        headers={"content-type": "application/rss+xml"},
+                    )
+                if shelf == "to-read":
+                    await release_old_fetch.wait()
+                    return httpx.Response(
+                        200,
+                        content=_goodreads_rss_xml("Old Feed Shelf", "Old Author"),
+                        headers={"content-type": "application/rss+xml"},
+                    )
+                return httpx.Response(404, content=b"Not Found")
+            if "/44444" in request.url.path:
+                if shelf == "read":
+                    return httpx.Response(
+                        200,
+                        content=_goodreads_rss_xml("New Feed Read", "New Author", rating=5),
+                        headers={"content-type": "application/rss+xml"},
+                    )
+                if shelf == "to-read":
+                    return httpx.Response(
+                        200,
+                        content=_goodreads_rss_xml("New Feed Shelf", "New Author"),
+                        headers={"content-type": "application/rss+xml"},
+                    )
+                return httpx.Response(404, content=b"Not Found")
+            raise AssertionError(f"Unexpected request URL: {request.url}")
+
+        _patch_goodreads_mock_transport(monkeypatch, handler)
+
+        old_sync = asyncio.create_task(main._sync_goodreads_rss(old_url))
+        await asyncio.wait_for(old_fetch_started.wait(), timeout=2.0)
+
+        main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=new_url))
+        new_sync = asyncio.create_task(main._sync_goodreads_rss(new_url))
+
+        release_old_fetch.set()
+        return await asyncio.wait_for(asyncio.gather(old_sync, new_sync), timeout=2.0)
+
+    old_result, new_result = asyncio.run(scenario())
+    assert old_result["skipped"] == "settings_changed"
+    assert "skipped" not in new_result
+    assert new_result["imported"] == 1
+    assert new_result["shelves"] == {"to-read": 1, "currently-reading": 0}
+
+    assert [r["title"] for r in rows("SELECT title FROM reads ORDER BY title")] == [
+        "New Feed Read"
+    ]
+    assert [
+        r["title"]
+        for r in rows("SELECT title FROM goodreads_shelf_items ORDER BY title")
+    ] == ["New Feed Shelf"]
+    configured = safe_settings(include_api_tokens=False)
+    assert configured["goodreads_rss_url"] == new_url
+    assert configured["goodreads_rss_last_status"] == "succeeded"
+
+
+def test_sync_goodreads_rss_commits_when_same_url_resaved_mid_flight(
+    database, monkeypatch
+):
+    feed_url = "https://www.goodreads.com/review/list_rss/55555?key=same&shelf=read"
+    main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=feed_url))
+    gen_before = main.read_goodreads_rss_settings_generation()
+
+    async def scenario():
+        fetch_started = asyncio.Event()
+        release_fetch = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            shelf = request.url.params.get("shelf")
+            if shelf == "read":
+                fetch_started.set()
+                await release_fetch.wait()
+                return httpx.Response(
+                    200,
+                    content=_goodreads_rss_xml("Kept Read", "Same Author", rating=5),
+                    headers={"content-type": "application/rss+xml"},
+                )
+            if shelf == "to-read":
+                await release_fetch.wait()
+                return httpx.Response(
+                    200,
+                    content=_goodreads_rss_xml("Kept Shelf", "Same Author"),
+                    headers={"content-type": "application/rss+xml"},
+                )
+            return httpx.Response(404, content=b"Not Found")
+
+        _patch_goodreads_mock_transport(monkeypatch, handler)
+
+        sync_task = asyncio.create_task(main.handle_job("goodreads_rss"))
+        await asyncio.wait_for(fetch_started.wait(), timeout=2.0)
+
+        # Re-saving the unchanged URL must not bump generation or supersede the sync.
+        main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=feed_url))
+        assert main.read_goodreads_rss_settings_generation() == gen_before
+
+        release_fetch.set()
+        return await asyncio.wait_for(sync_task, timeout=2.0)
+
+    result = asyncio.run(scenario())
+    assert "skipped" not in result
+    assert result["imported"] == 1
+    assert result["shelves"] == {"to-read": 1, "currently-reading": 0}
+    assert result["job_id"]
+    assert [r["title"] for r in rows("SELECT title FROM reads")] == ["Kept Read"]
+    assert [r["title"] for r in rows("SELECT title FROM goodreads_shelf_items")] == [
+        "Kept Shelf"
+    ]
+    configured = safe_settings(include_api_tokens=False)
+    assert configured["goodreads_rss_last_status"] == "succeeded"
+
+
+@pytest.mark.parametrize("initial_save", [False, True])
+def test_import_goodreads_rss_expected_generation_fences_stale_reads(
+    database, monkeypatch, initial_save
+):
+    feed_url = "https://www.goodreads.com/review/list_rss/66666?key=direct&shelf=read"
+    if not initial_save:
+        main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=feed_url))
+    expected_gen = main.read_goodreads_rss_settings_generation()
+
+    async def fake_fetch(_url: str, **_kwargs):
+        replacement = feed_url.replace("66666", "77777") if initial_save else ""
+        main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=replacement))
+        return (
+            _goodreads_rss_xml("Fenced Direct Read", "Direct Author", rating=4),
+            "application/rss+xml",
+        )
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_fetch)
+
+    with pytest.raises(ingestion.GoodreadsRSSSyncSupersededError):
+        asyncio.run(
+            import_goodreads_rss(feed_url, expected_generation=expected_gen)
+        )
+    assert (
+        row("SELECT COUNT(*) count FROM reads WHERE source='goodreads_rss'")["count"]
+        == 0
+    )
+
+
+def test_sync_goodreads_rss_discards_reads_when_settings_update_between_read_and_shelf_http(
+    database, monkeypatch
+):
+    feed_url = "https://www.goodreads.com/review/list_rss/77777?key=boundary&shelf=read"
+    main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=feed_url))
+
+    async def scenario():
+        read_fetch_completed = asyncio.Event()
+        release_shelf_fetch = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            shelf = request.url.params.get("shelf")
+            if shelf == "read":
+                read_fetch_completed.set()
+                return httpx.Response(
+                    200,
+                    content=_goodreads_rss_xml("Boundary HTTP Read", "Boundary Author", rating=5),
+                    headers={"content-type": "application/rss+xml"},
+                )
+            if shelf == "to-read":
+                await release_shelf_fetch.wait()
+                return httpx.Response(
+                    200,
+                    content=_goodreads_rss_xml("Boundary HTTP Shelf", "Boundary Author"),
+                    headers={"content-type": "application/rss+xml"},
+                )
+            return httpx.Response(404, content=b"Not Found")
+
+        _patch_goodreads_mock_transport(monkeypatch, handler)
+
+        sync_task = asyncio.create_task(main.handle_job("goodreads_rss"))
+        await asyncio.wait_for(read_fetch_completed.wait(), timeout=2.0)
+
+        # Read HTTP already completed while shelf HTTP is still in flight;
+        # updating settings must not block and must fence the entire commit.
+        update_result = main.update_goodreads_rss_settings(
+            main.GoodreadsRSSSettingsIn(url="")
+        )
+        assert update_result == {"saved": True, "configured": False}
+
+        release_shelf_fetch.set()
+        return await asyncio.wait_for(sync_task, timeout=2.0)
+
+    result = asyncio.run(scenario())
+    assert result == {
+        "imported": 0,
+        "shelves": {},
+        "synced_at": "",
+        "skipped": "settings_changed",
+    }
+    assert (
+        row("SELECT COUNT(*) count FROM reads WHERE source='goodreads_rss'")["count"]
+        == 0
+    )
+    assert row("SELECT COUNT(*) count FROM goodreads_shelf_items")["count"] == 0
+    assert row("SELECT COUNT(*) count FROM jobs WHERE kind='score'")["count"] == 0
+    configured = safe_settings(include_api_tokens=False)
+    assert configured["goodreads_rss_url"] == ""
+    assert configured["goodreads_rss_last_status"] == ""
+    assert configured["goodreads_rss_last_sync_at"] == ""
+    assert configured["goodreads_rss_last_attempt_at"] == ""
+    assert configured["goodreads_rss_last_error"] == ""
+
+
+def test_sync_goodreads_rss_prevents_settings_interleave_at_read_shelf_commit_boundary(
+    database, monkeypatch
+):
+    import contextvars
+    import threading
+
+    feed_url = "https://www.goodreads.com/review/list_rss/88888?key=atomic&shelf=read"
+    main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=feed_url))
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        shelf = request.url.params.get("shelf")
+        if shelf == "read":
+            return httpx.Response(
+                200,
+                content=_goodreads_rss_xml("Atomic Read", "Atomic Author", rating=5),
+                headers={"content-type": "application/rss+xml"},
+            )
+        if shelf == "to-read":
+            return httpx.Response(
+                200,
+                content=_goodreads_rss_xml("Atomic Shelf", "Atomic Author"),
+                headers={"content-type": "application/rss+xml"},
+            )
+        return httpx.Response(404, content=b"Not Found")
+
+    _patch_goodreads_mock_transport(monkeypatch, handler)
+
+    read_connections: list[object] = []
+    shelf_connections: list[object] = []
+    put_started = threading.Event()
+    put_finished = threading.Event()
+    put_errors: list[BaseException] = []
+    put_interleaved_at_boundary: list[bool] = []
+    put_thread_holder: list[threading.Thread] = []
+
+    original_apply_reads = ingestion._apply_goodreads_read_rss
+    original_apply_shelves = ingestion._apply_goodreads_shelves
+
+    def run_settings_put() -> None:
+        put_started.set()
+        try:
+            main.update_goodreads_rss_settings(main.GoodreadsRSSSettingsIn(url=""))
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            put_errors.append(exc)
+        finally:
+            put_finished.set()
+
+    def wrapped_apply_reads(content: bytes, *, connection=None, expected_generation=None):
+        read_connections.append(connection)
+        count = original_apply_reads(
+            content,
+            connection=connection,
+            expected_generation=expected_generation,
+        )
+        # Attempt a concurrent settings PUT right after reads are applied and
+        # before shelves are applied. Because both share one BEGIN IMMEDIATE
+        # transaction, the PUT must wait for the shared commit rather than
+        # advancing the generation between reads and shelves.
+        ctx = contextvars.copy_context()
+        put_thread = threading.Thread(target=ctx.run, args=(run_settings_put,))
+        put_thread_holder.append(put_thread)
+        put_thread.start()
+        assert put_started.wait(timeout=2.0)
+        put_interleaved_at_boundary.append(put_finished.wait(timeout=0.05))
+        return count
+
+    def wrapped_apply_shelves(fetched_shelves, shelves=ingestion.DEFAULT_GOODREADS_SHELVES, *, connection=None):
+        shelf_connections.append(connection)
+        return original_apply_shelves(fetched_shelves, shelves=shelves, connection=connection)
+
+    monkeypatch.setattr(ingestion, "_apply_goodreads_read_rss", wrapped_apply_reads)
+    monkeypatch.setattr(ingestion, "_apply_goodreads_shelves", wrapped_apply_shelves)
+
+    result = asyncio.run(main._sync_goodreads_rss(feed_url))
+    assert len(put_thread_holder) == 1
+    put_thread_holder[0].join(timeout=2.0)
+    assert not put_thread_holder[0].is_alive()
+    assert put_errors == []
+
+    # Reads and shelves must have executed on the exact same open SQLite connection,
+    # preventing the settings PUT from interleaving between them.
+    assert len(read_connections) == 1 and read_connections[0] is not None
+    assert shelf_connections == read_connections
+    assert put_interleaved_at_boundary == [False]
+    assert "skipped" not in result
+    assert result["imported"] == 1
+    assert result["shelves"] == {"to-read": 1, "currently-reading": 0}
+    assert result["synced_at"]
+
+    # After the shared commit completed, the waiting settings PUT ran cleanly.
+    configured = safe_settings(include_api_tokens=False)
+    assert configured["goodreads_rss_url"] == ""
+    assert configured["goodreads_rss_last_status"] == ""
+    assert row("SELECT COUNT(*) count FROM goodreads_shelf_items")["count"] == 0
 
 
 def test_goodreads_csv_import_is_idempotent(database):
