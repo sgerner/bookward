@@ -1075,7 +1075,10 @@ def test_migration_84_upgrades_from_v83_preserving_list_challenges(
     )
     initialize(seed_demo=False)
 
+    read_id = _insert_read("Legacy read", "Existing author")
+    candidate_id = _insert_candidate("Legacy shortlist", "Existing author")
     with transaction() as con:
+        assert con.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == 83
         cur = con.execute(
             "INSERT INTO reading_challenges (title, year, description, archived) "
             "VALUES ('Legacy List', '2026', 'Pre-bingo', 0)"
@@ -1090,7 +1093,26 @@ def test_migration_84_upgrades_from_v83_preserving_list_challenges(
     monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
     initialize(seed_demo=False)
 
+    # Replay startup against the upgraded profile before checking retained data.
+    initialize(seed_demo=False)
     with connect() as con:
+        assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert not con.execute("PRAGMA foreign_key_check").fetchall()
+        assert con.execute(
+            "SELECT count(*) FROM schema_migrations WHERE version = 84"
+        ).fetchone()[0] == 1
+        assert con.execute(
+            "SELECT title FROM reads WHERE id = ?", (read_id,)
+        ).fetchone()[0] == "Legacy read"
+        assert con.execute(
+            "SELECT title FROM candidates WHERE id = ?", (candidate_id,)
+        ).fetchone()[0] == "Legacy shortlist"
+        assert con.execute(
+            "SELECT title FROM reading_challenges WHERE id = ?", (cid,)
+        ).fetchone()[0] == "Legacy List"
+        assert con.execute(
+            "SELECT title FROM reading_challenge_prompts WHERE challenge_id = ?", (cid,)
+        ).fetchone()[0] == "Legacy Prompt"
         versions = {
             int(row["version"])
             for row in con.execute("SELECT version FROM schema_migrations").fetchall()
