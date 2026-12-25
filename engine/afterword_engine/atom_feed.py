@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .digest import is_digest_unsupported_semantic_preset
+from .personal_tags import normalize_personal_tags, normalize_single_personal_tag
 
 ATOM_NAMESPACE = "http://www.w3.org/2005/Atom"
 ATOM_MEDIA_TYPE = "application/atom+xml; charset=utf-8"
@@ -331,12 +332,37 @@ def resolve_feed_saved_view(
     raise LookupError("Saved view not found.")
 
 
+def matches_saved_view_tag_filters(
+    item_tags: Sequence[object] | None,
+    included_tags: Sequence[str],
+    excluded_tags: Sequence[str],
+) -> bool:
+    """Return True when item_tags satisfy AND-included and NOT-excluded tag filters."""
+
+    if not included_tags and not excluded_tags:
+        return True
+    normalized_item_tags = {
+        str(tag).strip().casefold()
+        for tag in (item_tags or [])
+        if str(tag).strip()
+    }
+    if included_tags and not all(
+        tag.casefold() in normalized_item_tags for tag in included_tags
+    ):
+        return False
+    if excluded_tags and any(
+        tag.casefold() in normalized_item_tags for tag in excluded_tags
+    ):
+        return False
+    return True
+
+
 def saved_view_query_kwargs(
     preset: Mapping[str, Any],
     *,
     limit: int,
-) -> tuple[dict[str, Any], str]:
-    """Build ``tracked_recommendations_page`` kwargs and optional Shortlist tag filter."""
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Build ``tracked_recommendations_page`` kwargs and Shortlist included/excluded tag filters."""
 
     view = str(preset.get("view") or "discover").strip().lower()
     raw_filters = preset.get("filters")
@@ -380,11 +406,29 @@ def saved_view_query_kwargs(
     sort_raw = str(filters.get("sort") or "").strip().lower()
     owned_only = bool(filters.get("owned_only")) if view == "saved" else False
     book_format_raw = str(filters.get("book_format") or "").strip().lower() if view == "saved" else ""
-    tag_filter = str(filters.get("tag") or "").strip() if view == "saved" else ""
+    included_tags: list[str] = []
+    excluded_tags: list[str] = []
+    if view == "saved":
+        tags_raw = filters.get("tags")
+        tag_raw = filters.get("tag")
+        exclude_tags_raw = filters.get("exclude_tags")
+        if isinstance(tags_raw, Sequence) and not isinstance(tags_raw, (str, bytes)):
+            included_tags = normalize_personal_tags(list(tags_raw))
+        elif isinstance(tag_raw, str) and normalize_single_personal_tag(tag_raw):
+            included_tags = normalize_personal_tags([tag_raw])
+        included_keys = {tag.casefold() for tag in included_tags}
+        if isinstance(exclude_tags_raw, Sequence) and not isinstance(
+            exclude_tags_raw, (str, bytes)
+        ):
+            excluded_tags = [
+                tag
+                for tag in normalize_personal_tags(list(exclude_tags_raw))
+                if tag.casefold() not in included_keys
+            ]
 
     kwargs: dict[str, Any] = {
         "status": "saved" if view == "saved" else "recommended",
-        "limit": None if tag_filter else limit,
+        "limit": None if (included_tags or excluded_tags) else limit,
         "offset": 0,
         "search": search_raw or None,
         "search_mode": "literal",
@@ -414,4 +458,4 @@ def saved_view_query_kwargs(
         "track": False,
         "track_impressions": False,
     }
-    return kwargs, tag_filter
+    return kwargs, included_tags, excluded_tags

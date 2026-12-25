@@ -40,6 +40,7 @@ from .atom_feed import (
     ATOM_MEDIA_TYPE,
     compute_feed_etag,
     etag_matches,
+    matches_saved_view_tag_filters,
     resolve_feed_saved_view,
     saved_view_query_kwargs,
     serialize_atom_feed,
@@ -25605,16 +25606,16 @@ def atom_saved_view_feed(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    query_kwargs, tag_filter = saved_view_query_kwargs(preset, limit=limit)
+    query_kwargs, included_tags, excluded_tags = saved_view_query_kwargs(
+        preset, limit=limit
+    )
     items, _run_id, _has_more = tracked_recommendations_page(**query_kwargs)
-    if tag_filter:
-        tag_key = tag_filter.casefold()
+    if included_tags or excluded_tags:
         items = [
             item
             for item in items
-            if any(
-                str(tag).strip().casefold() == tag_key
-                for tag in (item.get("tags") or [])
+            if matches_saved_view_tag_filters(
+                item.get("tags"), included_tags, excluded_tags
             )
         ][:limit]
 
