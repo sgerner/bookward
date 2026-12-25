@@ -5264,6 +5264,8 @@
         last_verified_at?: string | null;
         moods?: BookMood[];
         pace?: BookPace | null;
+        copies?: unknown;
+        copy_count?: number;
         message?: string;
         detail?: string;
       };
@@ -5384,6 +5386,12 @@
         bookPaceOverrides = {
           ...bookPaceOverrides,
           [book.id]: normalizePace(payload.pace),
+        };
+      }
+      if (Array.isArray(payload.copies)) {
+        bookCopyOverrides = {
+          ...bookCopyOverrides,
+          [book.id]: normalizeBookCopies(payload.copies),
         };
       }
       if (patch.inventory_status !== undefined) {

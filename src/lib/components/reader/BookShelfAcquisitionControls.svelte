@@ -99,9 +99,21 @@
   let draftCopyCondition = $state("");
   let localError = $state("");
 
+  type EditableCopyFields = {
+    book_format: BookFormat | null;
+    isbn: string | null;
+    shelf_location: string | null;
+    acquisition_source: string | null;
+    acquired_at: string | null;
+    purchase_price: string | null;
+    copy_condition: CopyCondition | null;
+    note: string;
+  };
+
   let copiesPanelOpen = $state(false);
   let copyFormOpen = $state(false);
   let editingCopyId = $state<number | null>(null);
+  let editingCopyBaseline = $state<EditableCopyFields | null>(null);
   let draftCopyFormat = $state("");
   let draftCopyIsbn = $state("");
   let draftCopyShelf = $state("");
@@ -121,6 +133,7 @@
     if (copiesPending) return;
     localCopyError = "";
     editingCopyId = null;
+    editingCopyBaseline = null;
     draftCopyFormat = "";
     draftCopyIsbn = "";
     draftCopyShelf = "";
@@ -137,6 +150,16 @@
     if (copiesPending) return;
     localCopyError = "";
     editingCopyId = copy.id;
+    editingCopyBaseline = {
+      book_format: copy.book_format ?? null,
+      isbn: copy.isbn ?? null,
+      shelf_location: copy.shelf_location ?? null,
+      acquisition_source: copy.acquisition_source ?? null,
+      acquired_at: copy.acquired_at ?? null,
+      purchase_price: copy.purchase_price ?? null,
+      copy_condition: copy.copy_condition ?? null,
+      note: copy.note ?? "",
+    };
     draftCopyFormat = copy.book_format ?? "";
     draftCopyIsbn = copy.isbn ?? "";
     draftCopyShelf = copy.shelf_location ?? "";
@@ -153,6 +176,7 @@
     if (copiesPending) return;
     localCopyError = "";
     editingCopyId = null;
+    editingCopyBaseline = null;
     copyFormOpen = false;
   }
 
@@ -202,7 +226,7 @@
       return;
     }
 
-    const input: BookCopyInput = {
+    const parsedFields: EditableCopyFields = {
       book_format: fmtRes.value,
       isbn: isbnRes.value,
       shelf_location: shelfRes.value,
@@ -211,18 +235,81 @@
       purchase_price: priceRes.value,
       copy_condition: condRes.value,
       note: noteRes.value,
-      ...(editingCopyId === null ? { is_primary: draftCopyMakePrimary } : {}),
     };
 
-    const ok =
-      editingCopyId !== null && onUpdateCopy
-        ? await onUpdateCopy(editingCopyId, input)
-        : onCreateCopy
-          ? await onCreateCopy(input)
-          : false;
+    let ok = false;
+    if (editingCopyId !== null) {
+      const patch: BookCopyInput = {};
+      if (
+        !editingCopyBaseline ||
+        parsedFields.book_format !== editingCopyBaseline.book_format
+      ) {
+        patch.book_format = parsedFields.book_format;
+      }
+      if (
+        !editingCopyBaseline ||
+        parsedFields.isbn !== editingCopyBaseline.isbn
+      ) {
+        patch.isbn = parsedFields.isbn;
+      }
+      if (
+        !editingCopyBaseline ||
+        parsedFields.shelf_location !== editingCopyBaseline.shelf_location
+      ) {
+        patch.shelf_location = parsedFields.shelf_location;
+      }
+      if (
+        !editingCopyBaseline ||
+        parsedFields.acquisition_source !== editingCopyBaseline.acquisition_source
+      ) {
+        patch.acquisition_source = parsedFields.acquisition_source;
+      }
+      if (
+        !editingCopyBaseline ||
+        parsedFields.acquired_at !== editingCopyBaseline.acquired_at
+      ) {
+        patch.acquired_at = parsedFields.acquired_at;
+      }
+      if (
+        !editingCopyBaseline ||
+        parsedFields.purchase_price !== editingCopyBaseline.purchase_price
+      ) {
+        patch.purchase_price = parsedFields.purchase_price;
+      }
+      if (
+        !editingCopyBaseline ||
+        parsedFields.copy_condition !== editingCopyBaseline.copy_condition
+      ) {
+        patch.copy_condition = parsedFields.copy_condition;
+      }
+      if (
+        !editingCopyBaseline ||
+        parsedFields.note !== editingCopyBaseline.note
+      ) {
+        patch.note = parsedFields.note;
+      }
+
+      if (Object.keys(patch).length === 0) {
+        copyFormOpen = false;
+        editingCopyId = null;
+        editingCopyBaseline = null;
+        localCopyError = "";
+        return;
+      }
+
+      ok = onUpdateCopy ? await onUpdateCopy(editingCopyId, patch) : false;
+    } else {
+      const input: BookCopyInput = {
+        ...parsedFields,
+        is_primary: draftCopyMakePrimary,
+      };
+      ok = onCreateCopy ? await onCreateCopy(input) : false;
+    }
+
     if (ok) {
       copyFormOpen = false;
       editingCopyId = null;
+      editingCopyBaseline = null;
       localCopyError = "";
     }
   }
@@ -240,6 +327,7 @@
     if (ok && editingCopyId === copyId) {
       copyFormOpen = false;
       editingCopyId = null;
+      editingCopyBaseline = null;
     }
   }
 

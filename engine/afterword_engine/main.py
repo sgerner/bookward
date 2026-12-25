@@ -11848,6 +11848,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             ).fetchone()
         )
         completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
+        copies = list_book_copies(con, read_id=read_id)
         new_earliest_read_at = resolve_earliest_read_at(
             updated, earliest_completion_read_at_map(completions)
         )
@@ -11882,6 +11883,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         job_id = None
     return {
         **_serialize_reading_history_read_row(updated, completions),
+        "copies": copies,
+        "copy_count": len(copies),
         "job_id": job_id,
     }
 
@@ -18993,6 +18996,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
             or last_verified_at_updated
         ):
             sync_primary_copy_from_parent(con, candidate_id=candidate_id)
+        copies = list_book_copies(con, candidate_id=candidate_id)
         status = str(existing["status"] or "")
     return {
         "id": candidate_id,
@@ -19013,6 +19017,8 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         "copy_condition": next_copy_condition,
         "inventory_status": next_inventory_status,
         "last_verified_at": next_last_verified_at,
+        "copies": copies,
+        "copy_count": len(copies),
         "status": status,
         "job_id": None,
     }

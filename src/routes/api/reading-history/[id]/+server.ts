@@ -48,6 +48,10 @@ import {
   parseReviewDimensionsPayload,
   type ReviewDimensions,
 } from "#lib/review-dimensions.js";
+import {
+  normalizeBookCopies,
+  type BookCopy,
+} from "#lib/book-copies.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 import type { ReadCompletion } from "#lib/components/reader/types.js";
 
@@ -84,6 +88,8 @@ type ReadingHistoryRatingResponse = {
   pace?: BookPace | null;
   content_warnings?: string | null;
   completions?: ReadCompletion[];
+  copies?: BookCopy[];
+  copy_count?: number;
   job_id: string | null;
 };
 
@@ -471,7 +477,18 @@ export const PUT: RequestHandler = async ({ params, request }) => {
         body: JSON.stringify(payload),
       },
     );
-    const { job_id = null, ...item } = updated;
+    const { job_id = null, ...rawItem } = updated;
+    const item =
+      "copies" in rawItem
+        ? (() => {
+            const copies = normalizeBookCopies(rawItem.copies);
+            return {
+              ...rawItem,
+              copies,
+              copy_count: copies.length,
+            };
+          })()
+        : rawItem;
     return Response.json({ item, job_id });
   } catch (error) {
     return Response.json({ message: updateErrorMessage(error) }, { status: engineStatus(error) });

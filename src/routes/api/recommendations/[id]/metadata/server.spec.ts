@@ -65,6 +65,8 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       recommended_by: null,
       moods: [],
       pace: null,
+      copies: [],
+      copy_count: 0,
       status: "saved",
       job_id: null,
     });
@@ -116,6 +118,8 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       recommended_by: null,
       moods: [],
       pace: null,
+      copies: [],
+      copy_count: 0,
       status: "saved",
       job_id: null,
     });
@@ -175,6 +179,8 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       recommended_by: null,
       moods: [],
       pace: null,
+      copies: [],
+      copy_count: 0,
       status: "saved",
       job_id: null,
     });
@@ -477,6 +483,77 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       moods: ["dark", "mysterious"],
       pace: "slow",
       job_id: null,
+    });
+  });
+
+  it("forwards normalized copies and copy_count returned by the engine", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 14,
+      owned: true,
+      book_format: "print",
+      shelf_location: "Hallway Bookcase",
+      copies: [
+        {
+          id: 22,
+          candidate_id: 14,
+          read_id: null,
+          is_primary: false,
+          book_format: "ebook",
+          isbn: null,
+          shelf_location: null,
+          acquisition_source: "Kobo",
+          acquired_at: null,
+          purchase_price: null,
+          copy_condition: null,
+          inventory_status: null,
+          last_verified_at: null,
+          note: "  Travel copy  ",
+          created_at: "2026-01-02T00:00:00Z",
+          updated_at: "2026-01-02T00:00:00Z",
+        },
+        {
+          id: 21,
+          candidate_id: 14,
+          read_id: null,
+          is_primary: true,
+          book_format: "Print",
+          isbn: " 9781635575637 ",
+          shelf_location: "  Hallway Bookcase  ",
+          acquisition_source: "Local Shop",
+          acquired_at: "2025-02-01",
+          purchase_price: "$18.00",
+          copy_condition: "fine",
+          inventory_status: "present",
+          last_verified_at: "2025-02-10",
+          note: "",
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-03T00:00:00Z",
+        },
+      ],
+      copy_count: 2,
+      status: "saved",
+      job_id: null,
+    });
+
+    const response = await PUT(
+      makeEvent("14", { shelf_location: "Hallway Bookcase" }),
+    );
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.copy_count).toBe(2);
+    expect(body.copies).toHaveLength(2);
+    expect(body.copies[0]).toMatchObject({
+      id: 21,
+      is_primary: true,
+      book_format: "print",
+      isbn: "9781635575637",
+      shelf_location: "Hallway Bookcase",
+    });
+    expect(body.copies[1]).toMatchObject({
+      id: 22,
+      is_primary: false,
+      note: "Travel copy",
     });
   });
 
