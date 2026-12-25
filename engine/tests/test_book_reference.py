@@ -152,6 +152,18 @@ def test_title_and_author_match_is_stronger_than_author_proxy_and_respects_confi
             assert not any("Community" in r for r in hit["explanation"])
 
 
+def test_additional_catalog_average_never_duplicates_a_work_prior_or_changes_an_empty_profile():
+    ref = load_book_reference()
+    rating = {"provider": "openlibrary", "average": 1, "count": 500}
+    item = {**_TARGET, "catalog_rating": rating}
+    assert _rank(_HISTORY, item, ref) == {**_rank(_HISTORY, _TARGET, ref), "catalog_rating": rating}
+    assert _rank([], item, None) == {**_rank([], _TARGET, None), "catalog_rating": rating}
+    assert _rank(_HISTORY, item, None, rating_preferences=False) == {
+        **_rank(_HISTORY, _TARGET, None, rating_preferences=False), "catalog_rating": rating,
+    }
+    assert any(r.startswith("Reduced: 1.00 out of 5") for r in _rank(_HISTORY, item, None)["explanation"])
+
+
 @pytest.mark.parametrize("target", [_TARGET, {**_TARGET, "title": "Another Unlisted Story"}])
 def test_community_fit_excludes_the_targets_rating_even_for_author_proxies(target):
     ref = load_book_reference()

@@ -200,6 +200,7 @@ SCORING_ARCHIVE_MIGRATION_VERSION = 83
 READING_CHALLENGES_BINGO_MIGRATION_VERSION = 84
 CUSTOM_COVER_URL_MIGRATION_VERSION = 85
 PREDICTION_IDENTITY_MIGRATION_VERSION = 86
+CATALOG_RATING_MIGRATION_VERSION = 87
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3183,6 +3184,13 @@ MIGRATIONS = [
         BEGIN
             DELETE FROM predicted_ratings WHERE candidate_id=OLD.id;
         END;
+        """,
+    ),
+    (
+        CATALOG_RATING_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidate_quality ADD COLUMN catalog_rating TEXT
+            CHECK(catalog_rating IS NULL OR json_valid(catalog_rating));
         """,
     ),
 ]

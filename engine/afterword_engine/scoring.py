@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 import numpy as np
 
 from .book_reference import configured_book_reference
+from .catalog_ratings import attach_catalog_rating
 from .database import (
     JobClaimError,
     RestoreEpochError,
@@ -625,6 +626,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         "COALESCE(q.work_id, '') AS quality_work_id, "
         "COALESCE(q.provider, '') AS quality_provider, "
         "COALESCE(q.provider_id, '') AS quality_provider_id, "
+        "q.catalog_rating AS _catalog_rating, "
         "COALESCE(q.isbn13, '') AS quality_isbn13, "
         "COALESCE(q.isbn10, '') AS quality_isbn10, "
         "COALESCE(q.isbn_verified, 0) AS quality_isbn_verified, "
@@ -779,6 +781,10 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         verify_active_job_claim(con)
         attach_verified_read_subjects(con, reads)
         attach_publication_years(con, reads, candidates)
+        for candidate in candidates:
+            if candidate.get("_catalog_rating"):
+                attach_catalog_rating(candidate, candidate)
+            candidate.pop("_catalog_rating", None)
         attach_llm_scores(candidates)
         shelf_rows = con.execute(
             "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
@@ -2037,6 +2043,15 @@ def _prepare_single_book_publication_years(
             scoring_item["id"] = int(existing["id"])
             if not scoring_item.get("release_date") and existing["release_date"]:
                 scoring_item["release_date"] = existing["release_date"]
+            quality = con.execute(
+                "SELECT quality_status,quality_score AS catalog_confidence,provider AS quality_provider,"
+                "provider_id AS quality_provider_id,work_id AS quality_work_id,"
+                "openlibrary_work_id AS quality_openlibrary_work_id,catalog_rating AS _catalog_rating "
+                "FROM candidate_quality WHERE candidate_id=? AND catalog_rating IS NOT NULL",
+                (scoring_item["id"],),
+            ).fetchone()
+            if quality:
+                attach_catalog_rating(scoring_item, dict(quality))
         attach_verified_read_subjects(con, rated_reads)
         attach_publication_years(con, rated_reads, [scoring_item])
     return scoring_item

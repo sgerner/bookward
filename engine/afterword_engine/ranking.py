@@ -13,6 +13,7 @@ from typing import Any, Literal
 import numpy as np
 
 from .book_reference import BookReference, ReaderProjection
+from .catalog_ratings import rating_adjustment
 from .identity import (
     _author_identity_keys_readonly,
     _clean_author_display,
@@ -1060,6 +1061,16 @@ def rank_candidates_with_profile(
                     confidence = max(confidence, _catalog_identity_confidence(candidate) or 0.0)
                 reference_points = float(reference_signal["points"]) * confidence
                 score += reference_points
+            # Do not count a second population average for a work that
+            # already has its own community estimate.
+            catalog_points, catalog_reason = 0.0, ""
+            catalog_rating = candidate.get("catalog_rating")
+            if (
+                rating_preferences and n_eff and isinstance(catalog_rating, Mapping)
+                and (reference_signal is None or reference_signal["match"] != "work")
+            ):
+                catalog_points, catalog_reason = rating_adjustment(catalog_rating)
+                score += catalog_points
             era_adjustment = (
                 era_fit.adjustment(candidate.get("first_publication_year"))
                 if era_fit is not None
@@ -1107,6 +1118,11 @@ def rank_candidates_with_profile(
                     positive_reasons.append(f"Community ratings for {evidence} suggest a closer match")
                 else:
                     caveat_reasons.append(f"Reduced: community ratings for {evidence} suggest a weaker match")
+
+            if catalog_points >= 1:
+                positive_reasons.append(catalog_reason)
+            elif catalog_points <= -1:
+                caveat_reasons.append(f"Reduced: {catalog_reason}")
 
             if has_positives and actual_positive_max > _POSITIVE_EXPLANATION_MIN_SIMILARITY:
                 positive_reasons.append(
