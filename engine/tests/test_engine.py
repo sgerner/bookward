@@ -4,6 +4,7 @@ import socket
 from datetime import UTC, datetime, timedelta
 import stat
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -4715,7 +4716,7 @@ def test_tracked_recommendations_defers_url_formatting_until_after_pagination(da
     assert urlparse_calls == 8
 
     # Non-discovery +1 lookahead formats only the returned cap, never the extra lookahead row
-    with main_module.transaction() as con:
+    with main.transaction() as con:
         extra_rejected = con.execute(
             """INSERT INTO candidates(
                 title,author,description,cover_url,source_url,source_id,
@@ -11380,3 +11381,31 @@ def test_toggle_association_source_enqueues_score_job_and_promotes_candidates(da
         disable_data = disable_resp.json()
         assert disable_data["enabled"] == 0
         assert disable_data["job_id"] is None
+
+
+def test_goodreads_rss_daily_lookup_does_not_scan_job_history(database, monkeypatch):
+    statements = []
+    real_transaction = main.transaction
+
+    @contextmanager
+    def tracing_transaction():
+        with real_transaction() as con:
+            con.set_trace_callback(statements.append)
+            yield con
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('goodreads_rss_url',?,1)",
+            ("https://www.goodreads.com/review/list_rss/test",),
+        )
+    now = datetime.now(UTC).replace(hour=3, minute=0, second=0, microsecond=0)
+    job_id = queue_goodreads_rss_if_due(now)
+    with transaction() as con:
+        con.execute("UPDATE jobs SET status='complete' WHERE id=?", (job_id,))
+
+    monkeypatch.setattr(main, "transaction", tracing_transaction)
+    assert queue_goodreads_rss_if_due(now) is None
+    lookup = next(s for s in statements if "created_at>=" in s)
+    with engine_database.connect() as con:
+        plan = [step[3] for step in con.execute(f"EXPLAIN QUERY PLAN {lookup}")]
+    assert any("idx_jobs_queue" in step and "created_at" in step for step in plan)
