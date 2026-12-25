@@ -297,6 +297,7 @@
   import ExternalLookupControl from "./ExternalLookupControl.svelte";
   import BookLoanControls from "./BookLoanControls.svelte";
   import BookAwardControls from "./BookAwardControls.svelte";
+  import BookComponentsControl from "./BookComponentsControl.svelte";
   import BookShelfAcquisitionControls from "./BookShelfAcquisitionControls.svelte";
   import BookMoodPaceControls from "./BookMoodPaceControls.svelte";
   import {
@@ -311,6 +312,11 @@
     type BookAward,
     type BookAwardInput,
   } from "#lib/book-awards.js";
+  import {
+    normalizeBookComponents,
+    type BookComponent,
+    type BookComponentInput,
+  } from "#lib/book-components.js";
   import BookReviewDimensionsControls from "./BookReviewDimensionsControls.svelte";
   import {
     MOOD_OPTIONS,
@@ -876,6 +882,8 @@
   let readLoanErrors = $state<Record<number, string>>({});
   let pendingReadAwardIds = $state<Set<number>>(new Set());
   let readAwardErrors = $state<Record<number, string>>({});
+  let pendingReadComponentIds = $state<Set<number>>(new Set());
+  let readComponentErrors = $state<Record<number, string>>({});
   let pendingReadCopyIds = $state<Set<number>>(new Set());
   let readCopyErrors = $state<Record<number, string>>({});
   let readingHistorySort = $state<ReadingHistorySort>("recent");
@@ -3669,6 +3677,123 @@
     }
   }
 
+  async function mutateReadComponents(
+    item: ReadingHistoryItem,
+    url: string,
+    method: "POST" | "PUT" | "DELETE",
+    successMessage: string,
+    fallbackError: string,
+    body?: BookComponentInput | { ordered_ids: number[] },
+  ): Promise<boolean> {
+    if (pendingReadComponentIds.has(item.id)) return false;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const nextPending = new Set(pendingReadComponentIds);
+    nextPending.add(item.id);
+    pendingReadComponentIds = nextPending;
+    if (item.id in readComponentErrors) {
+      const nextErrors = { ...readComponentErrors };
+      delete nextErrors[item.id];
+      readComponentErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(url, {
+        method,
+        headers: {
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          ...profileHeaders,
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        components?: BookComponent[];
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(payloadErrorMessage(payload, fallbackError));
+      }
+      const nextComponents = normalizeBookComponents(payload.components);
+      markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
+        components: nextComponents,
+      });
+      announceActionSuccess(successMessage);
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const errorMessage = clientFetchErrorMessage(error, fallbackError);
+      readComponentErrors = { ...readComponentErrors, [item.id]: errorMessage };
+      announceActionError(errorMessage);
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingReadComponentIds);
+        remaining.delete(item.id);
+        pendingReadComponentIds = remaining;
+      }
+    }
+  }
+
+  function createReadComponent(
+    item: ReadingHistoryItem,
+    input: BookComponentInput,
+  ): Promise<boolean> {
+    return mutateReadComponents(
+      item,
+      `/api/reading-history/${item.id}/components`,
+      "POST",
+      `Added "${input.title}" to ${item.title}.`,
+      "Book component could not be saved.",
+      input,
+    );
+  }
+
+  function updateReadComponent(
+    item: ReadingHistoryItem,
+    componentId: number,
+    input: BookComponentInput,
+  ): Promise<boolean> {
+    return mutateReadComponents(
+      item,
+      `/api/reading-history/${item.id}/components/${componentId}`,
+      "PUT",
+      `Updated "${input.title}" in ${item.title}.`,
+      "Book component could not be updated.",
+      input,
+    );
+  }
+
+  function reorderReadComponents(
+    item: ReadingHistoryItem,
+    orderedIds: number[],
+  ): Promise<boolean> {
+    return mutateReadComponents(
+      item,
+      `/api/reading-history/${item.id}/components/reorder`,
+      "PUT",
+      `Reordered contents for ${item.title}.`,
+      "Book contents could not be reordered.",
+      { ordered_ids: orderedIds },
+    );
+  }
+
+  function deleteReadComponent(
+    item: ReadingHistoryItem,
+    componentId: number,
+  ): Promise<boolean> {
+    return mutateReadComponents(
+      item,
+      `/api/reading-history/${item.id}/components/${componentId}`,
+      "DELETE",
+      `Removed piece from ${item.title}.`,
+      "Book component could not be deleted.",
+    );
+  }
+
   async function mutateReadCopy(
     item: ReadingHistoryItem,
     url: string,
@@ -5959,6 +6084,8 @@
       readLoanErrors = {};
       pendingReadAwardIds = new Set();
       readAwardErrors = {};
+      pendingReadComponentIds = new Set();
+      readComponentErrors = {};
       pendingReadCopyIds = new Set();
       readCopyErrors = {};
       expandedReadingDetails = [];
@@ -9018,6 +9145,21 @@
                 onCreate={(input) => createReadAward(item, input)}
                 onUpdate={(awardId, input) => updateReadAward(item, awardId, input)}
                 onDelete={(awardId) => deleteReadAward(item, awardId)}
+              />
+              <BookComponentsControl
+                itemId={item.id}
+                scope="history"
+                bookTitle={item.title}
+                components={item.components ?? []}
+                pending={pendingReadComponentIds.has(item.id)}
+                error={readComponentErrors[item.id] ?? ""}
+                onCreate={(input) => createReadComponent(item, input)}
+                onUpdate={(componentId, input) =>
+                  updateReadComponent(item, componentId, input)}
+                onReorder={(orderedIds) =>
+                  reorderReadComponents(item, orderedIds)}
+                onDelete={(componentId) =>
+                  deleteReadComponent(item, componentId)}
               />
             </div>
             <div

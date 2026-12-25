@@ -120,6 +120,21 @@ from .book_awards import (
     normalize_honor_level,
     update_book_award,
 )
+from .book_components import (
+    create_book_component,
+    delete_book_component,
+    fetch_components_by_candidate_ids,
+    fetch_components_by_read_ids,
+    list_book_components,
+    normalize_component_completed_at,
+    normalize_component_is_read,
+    normalize_component_note,
+    normalize_component_rating,
+    normalize_component_title,
+    normalize_component_type,
+    reorder_book_components,
+    update_book_component,
+)
 from .book_copies import (
     create_book_copy,
     delete_book_copy,
@@ -5062,6 +5077,67 @@ class BookAwardIn(BaseModel):
             return normalize_award_category(value)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+
+
+class BookComponentIn(BaseModel):
+    title: str
+    component_type: str | None = None
+    is_read: bool = False
+    completed_at: str | None = None
+    rating: float | int | str | None = None
+    note: str | None = ""
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def validate_title(cls, value: Any) -> str:
+        try:
+            return normalize_component_title(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("component_type", mode="before")
+    @classmethod
+    def validate_component_type(cls, value: Any) -> str | None:
+        try:
+            return normalize_component_type(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("is_read", mode="before")
+    @classmethod
+    def validate_is_read(cls, value: Any) -> bool:
+        try:
+            return normalize_component_is_read(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("completed_at", mode="before")
+    @classmethod
+    def validate_completed_at(cls, value: Any) -> str | None:
+        try:
+            return normalize_component_completed_at(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("rating", mode="before")
+    @classmethod
+    def validate_rating(cls, value: Any) -> float | None:
+        try:
+            return normalize_component_rating(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def validate_note(cls, value: Any) -> str:
+        try:
+            return normalize_component_note(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+class BookComponentReorderIn(BaseModel):
+    ordered_ids: list[int]
 
 
 class BookCopyIn(BaseModel):
@@ -10611,6 +10687,10 @@ def reading_history():
             connection,
             [int(raw["id"]) for raw in raw_reads],
         )
+        components_by_read_id = fetch_components_by_read_ids(
+            connection,
+            [int(raw["id"]) for raw in raw_reads],
+        )
         preceding_impression_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
         items = []
         for raw in raw_reads:
@@ -10738,6 +10818,7 @@ def reading_history():
                     "active_loan": active_loans_by_read_id.get(read_id),
                     "awards": awards_by_read_id.get(read_id, []),
                     "copies": copies_by_read_id.get(read_id, []),
+                    "components": components_by_read_id.get(read_id, []),
                     "copy_count": len(copies_by_read_id.get(read_id, [])),
                     "content_warnings": _normalize_content_warnings_note(
                         raw.get("content_warnings")
@@ -11431,6 +11512,149 @@ def delete_reading_history_award(read_id: int, award_id: int):
         "id": read_id,
         "deleted_id": award_id,
         "awards": awards,
+        "job_id": None,
+    }
+
+
+@app.get("/api/reading-history/{read_id}/components")
+def list_reading_history_components(read_id: int):
+    """List anthology/collection components attached to a read entry."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with connect() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        components = list_book_components(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "components": components,
+    }
+
+
+@app.post("/api/reading-history/{read_id}/components")
+def create_reading_history_component(read_id: int, payload: BookComponentIn):
+    """Add an anthology component to a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        component = create_book_component(
+            con,
+            read_id=read_id,
+            title=payload.title,
+            component_type=payload.component_type,
+            is_read=payload.is_read,
+            completed_at=payload.completed_at,
+            rating=payload.rating,
+            note=payload.note or "",
+        )
+        components = list_book_components(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "component": component,
+        "components": components,
+        "job_id": None,
+    }
+
+
+@app.put("/api/reading-history/{read_id}/components/reorder")
+def reorder_reading_history_components(
+    read_id: int, payload: BookComponentReorderIn
+):
+    """Reorder anthology components attached to a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        try:
+            components = reorder_book_components(
+                con,
+                payload.ordered_ids,
+                read_id=read_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    return {
+        "id": read_id,
+        "components": components,
+        "job_id": None,
+    }
+
+
+@app.put("/api/reading-history/{read_id}/components/{component_id}")
+def update_reading_history_component(
+    read_id: int, component_id: int, payload: BookComponentIn
+):
+    """Update an anthology component on a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    if component_id <= 0:
+        raise HTTPException(404, "Component not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        updated = update_book_component(
+            con,
+            component_id,
+            read_id=read_id,
+            title=payload.title,
+            component_type=payload.component_type,
+            is_read=payload.is_read,
+            completed_at=payload.completed_at,
+            rating=payload.rating,
+            note=payload.note or "",
+        )
+        if updated is None:
+            raise HTTPException(404, "Component not found")
+        components = list_book_components(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "component": updated,
+        "components": components,
+        "job_id": None,
+    }
+
+
+@app.delete("/api/reading-history/{read_id}/components/{component_id}")
+def delete_reading_history_component(read_id: int, component_id: int):
+    """Delete an anthology component from a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    if component_id <= 0:
+        raise HTTPException(404, "Component not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        deleted = delete_book_component(con, component_id, read_id=read_id)
+        if not deleted:
+            raise HTTPException(404, "Component not found")
+        components = list_book_components(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "deleted_id": component_id,
+        "components": components,
         "job_id": None,
     }
 
@@ -16891,6 +17115,9 @@ def _eligible_recommendation_rows(
                 copies_by_cid = fetch_copies_by_candidate_ids(
                     connection, visible_ids
                 )
+                components_by_cid = fetch_components_by_candidate_ids(
+                    connection, visible_ids
+                )
             else:
                 with connect() as pub_con:
                     attach_publication_years(pub_con, [], visible)
@@ -16903,6 +17130,9 @@ def _eligible_recommendation_rows(
                     copies_by_cid = fetch_copies_by_candidate_ids(
                         pub_con, visible_ids
                     )
+                    components_by_cid = fetch_components_by_candidate_ids(
+                        pub_con, visible_ids
+                    )
             for item in visible:
                 cid = int(item["id"]) if item.get("id") is not None else None
                 item["active_loan"] = (
@@ -16912,6 +17142,9 @@ def _eligible_recommendation_rows(
                 item_copies = copies_by_cid.get(cid, []) if cid is not None else []
                 item["copies"] = item_copies
                 item["copy_count"] = len(item_copies)
+                item["components"] = (
+                    components_by_cid.get(cid, []) if cid is not None else []
+                )
     return visible
 
 
@@ -19221,6 +19454,161 @@ def delete_candidate_award(candidate_id: int, award_id: int):
         "id": candidate_id,
         "deleted_id": award_id,
         "awards": awards,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.get("/api/recommendations/{candidate_id}/components")
+def list_candidate_components(candidate_id: int):
+    """List anthology/collection components attached to a candidate."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with connect() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        components = list_book_components(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "components": components,
+        "status": status,
+    }
+
+
+@app.post("/api/recommendations/{candidate_id}/components")
+def create_candidate_component(candidate_id: int, payload: BookComponentIn):
+    """Add an anthology component to a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        component = create_book_component(
+            con,
+            candidate_id=candidate_id,
+            title=payload.title,
+            component_type=payload.component_type,
+            is_read=payload.is_read,
+            completed_at=payload.completed_at,
+            rating=payload.rating,
+            note=payload.note or "",
+        )
+        components = list_book_components(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "component": component,
+        "components": components,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.put("/api/recommendations/{candidate_id}/components/reorder")
+def reorder_candidate_components(
+    candidate_id: int, payload: BookComponentReorderIn
+):
+    """Reorder anthology components attached to a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        try:
+            components = reorder_book_components(
+                con,
+                payload.ordered_ids,
+                candidate_id=candidate_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "components": components,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.put("/api/recommendations/{candidate_id}/components/{component_id}")
+def update_candidate_component(
+    candidate_id: int, component_id: int, payload: BookComponentIn
+):
+    """Update an anthology component on a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    if component_id <= 0:
+        raise HTTPException(404, "Component not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        updated = update_book_component(
+            con,
+            component_id,
+            candidate_id=candidate_id,
+            title=payload.title,
+            component_type=payload.component_type,
+            is_read=payload.is_read,
+            completed_at=payload.completed_at,
+            rating=payload.rating,
+            note=payload.note or "",
+        )
+        if updated is None:
+            raise HTTPException(404, "Component not found")
+        components = list_book_components(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "component": updated,
+        "components": components,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.delete("/api/recommendations/{candidate_id}/components/{component_id}")
+def delete_candidate_component(candidate_id: int, component_id: int):
+    """Delete an anthology component from a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    if component_id <= 0:
+        raise HTTPException(404, "Component not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        deleted = delete_book_component(
+            con, component_id, candidate_id=candidate_id
+        )
+        if not deleted:
+            raise HTTPException(404, "Component not found")
+        components = list_book_components(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "deleted_id": component_id,
+        "components": components,
         "status": status,
         "job_id": None,
     }

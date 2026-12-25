@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .book_awards import award_dedupe_key, fetch_awards_by_read_ids
+from .book_components import component_dedupe_key, fetch_components_by_read_ids
 from .book_copies import (
     book_copies_table_exists,
     copy_dedupe_key,
@@ -1366,6 +1367,37 @@ def merge_reading_history_entries(
                 con.execute(
                     "UPDATE book_awards SET read_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (keeper_id, award["id"]),
+                )
+
+    # 2c-quater. Re-parent book_components (dropping exact duplicates and preserving order).
+    if _table_exists(con, "book_components"):
+        components_by_read = fetch_components_by_read_ids(
+            con, [keeper_id, *absorbed_ids]
+        )
+        keeper_components = components_by_read.get(keeper_id, [])
+        seen_components = {
+            component_dedupe_key(component) for component in keeper_components
+        }
+        next_position = max(
+            (int(component["position"]) for component in keeper_components),
+            default=0,
+        )
+        for absorbed_id in absorbed_ids:
+            for component in components_by_read.get(absorbed_id, []):
+                comp_key = component_dedupe_key(component)
+                if comp_key in seen_components:
+                    con.execute(
+                        "DELETE FROM book_components WHERE id=?",
+                        (component["id"],),
+                    )
+                    continue
+                seen_components.add(comp_key)
+                next_position += 1
+                con.execute(
+                    "UPDATE book_components "
+                    "SET read_id=?, position=?, updated_at=CURRENT_TIMESTAMP "
+                    "WHERE id=?",
+                    (keeper_id, next_position, component["id"]),
                 )
 
     # 2c-ter. Re-parent existing book_copies and convert distinct absorbed scalar copy metadata into child copies.

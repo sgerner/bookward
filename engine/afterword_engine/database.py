@@ -194,6 +194,7 @@ LANGUAGE_COUNTRY_MIGRATION_VERSION = 78
 QUOTE_TAGS_AND_ENTITY_NOTES_MIGRATION_VERSION = 79
 BOOK_COPIES_MIGRATION_VERSION = 80
 SETTING_FACETS_MIGRATION_VERSION = 81
+BOOK_COMPONENTS_MIGRATION_VERSION = 82
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3060,6 +3061,41 @@ MIGRATIONS = [
             CHECK(json_valid(setting_places));
         ALTER TABLE candidate_quality ADD COLUMN setting_periods TEXT NOT NULL DEFAULT '[]'
             CHECK(json_valid(setting_periods));
+        """,
+    ),
+    (
+        BOOK_COMPONENTS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS book_components (
+            id INTEGER PRIMARY KEY,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            position INTEGER NOT NULL DEFAULT 1 CHECK(position >= 1),
+            title TEXT NOT NULL,
+            component_type TEXT CHECK(
+                component_type IS NULL
+                OR component_type IN ('story', 'novella', 'essay', 'poem', 'other')
+            ),
+            is_read INTEGER NOT NULL DEFAULT 0 CHECK(is_read IN (0, 1)),
+            completed_at TEXT,
+            rating REAL CHECK(
+                rating IS NULL OR (rating >= 0.25 AND rating <= 5.0)
+            ),
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_book_components_candidate_id
+            ON book_components(candidate_id, position, id);
+        CREATE INDEX IF NOT EXISTS idx_book_components_read_id
+            ON book_components(read_id, position, id);
+        -- Deleting the parent sets its foreign key to NULL; drop unowned rows.
+        CREATE TRIGGER IF NOT EXISTS trg_book_components_drop_orphans
+        AFTER UPDATE OF candidate_id, read_id ON book_components
+        WHEN NEW.candidate_id IS NULL AND NEW.read_id IS NULL
+        BEGIN
+            DELETE FROM book_components WHERE id = NEW.id;
+        END;
         """,
     ),
 ]
@@ -6303,6 +6339,7 @@ CANDIDATE_USER_LINK_RETENTION_REFS: tuple[tuple[str, str], ...] = (
     ("book_loans", "candidate_id"),
     ("book_awards", "candidate_id"),
     ("book_copies", "candidate_id"),
+    ("book_components", "candidate_id"),
     ("book_relationships", "source_candidate_id"),
     ("book_relationships", "target_candidate_id"),
     ("reading_challenge_prompts", "candidate_id"),
@@ -9064,6 +9101,7 @@ _LEGACY_PERSONAL_TABLES = (
     "book_relationships",
     "book_awards",
     "book_copies",
+    "book_components",
     "predicted_ratings",
     "read_completions",
     "reads",

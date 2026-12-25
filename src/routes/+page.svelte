@@ -133,6 +133,7 @@
   } from "#lib/book-loans.js";
   import BookLoanControls from "#lib/components/reader/BookLoanControls.svelte";
   import BookAwardControls from "#lib/components/reader/BookAwardControls.svelte";
+  import BookComponentsControl from "#lib/components/reader/BookComponentsControl.svelte";
   import BookShelfAcquisitionControls from "#lib/components/reader/BookShelfAcquisitionControls.svelte";
   import BookMoodPaceControls from "#lib/components/reader/BookMoodPaceControls.svelte";
   import {
@@ -153,6 +154,11 @@
     type BookAwardInput,
     type HonorLevelFilter,
   } from "#lib/book-awards.js";
+  import {
+    normalizeBookComponents,
+    type BookComponent,
+    type BookComponentInput,
+  } from "#lib/book-components.js";
   import {
     MOOD_OPTIONS,
     PACE_OPTIONS,
@@ -1997,6 +2003,7 @@
   let dnfRevisitLaterOnly = $state(false);
   let bookLoanOverrides = $state<Record<number, BookLoan | null>>({});
   let bookAwardOverrides = $state<Record<number, BookAward[]>>({});
+  let bookComponentOverrides = $state<Record<number, BookComponent[]>>({});
   let bookCopyOverrides = $state<Record<number, BookCopy[]>>({});
   let pendingBookMetadataIds = $state<Set<number>>(new Set());
   let bookMetadataErrors = $state<Record<number, string>>({});
@@ -2004,6 +2011,8 @@
   let bookLoanErrors = $state<Record<number, string>>({});
   let pendingBookAwardIds = $state<Set<number>>(new Set());
   let bookAwardErrors = $state<Record<number, string>>({});
+  let pendingBookComponentIds = $state<Set<number>>(new Set());
+  let bookComponentErrors = $state<Record<number, string>>({});
   let pendingBookCopyIds = $state<Set<number>>(new Set());
   let bookCopyErrors = $state<Record<number, string>>({});
   let bookMetadataEpoch = 0;
@@ -3151,6 +3160,10 @@
       book.id in bookAwardOverrides ? bookAwardOverrides[book.id] : undefined;
     const copyOverride =
       book.id in bookCopyOverrides ? bookCopyOverrides[book.id] : undefined;
+    const componentOverride =
+      book.id in bookComponentOverrides
+        ? bookComponentOverrides[book.id]
+        : undefined;
     const contentWarningsOverride =
       book.id in bookContentWarningsOverrides
         ? bookContentWarningsOverrides[book.id]
@@ -3176,6 +3189,7 @@
       loanOverride === undefined &&
       awardOverride === undefined &&
       copyOverride === undefined &&
+      componentOverride === undefined &&
       contentWarningsOverride === undefined
         ? book
         : {
@@ -3224,6 +3238,9 @@
             ...(awardOverride !== undefined ? { awards: awardOverride } : {}),
             ...(copyOverride !== undefined
               ? { copies: copyOverride, copy_count: copyOverride.length }
+              : {}),
+            ...(componentOverride !== undefined
+              ? { components: componentOverride }
               : {}),
             ...(contentWarningsOverride !== undefined
               ? { content_warnings: contentWarningsOverride }
@@ -3285,6 +3302,10 @@
       book.id in bookAwardOverrides ? bookAwardOverrides[book.id] : undefined;
     const copyOverride =
       book.id in bookCopyOverrides ? bookCopyOverrides[book.id] : undefined;
+    const componentOverride =
+      book.id in bookComponentOverrides
+        ? bookComponentOverrides[book.id]
+        : undefined;
     const contentWarningsOverride =
       book.id in bookContentWarningsOverrides
         ? bookContentWarningsOverrides[book.id]
@@ -3310,6 +3331,7 @@
       loanOverride === undefined &&
       awardOverride === undefined &&
       copyOverride === undefined &&
+      componentOverride === undefined &&
       contentWarningsOverride === undefined
         ? book
         : {
@@ -3358,6 +3380,9 @@
             ...(awardOverride !== undefined ? { awards: awardOverride } : {}),
             ...(copyOverride !== undefined
               ? { copies: copyOverride, copy_count: copyOverride.length }
+              : {}),
+            ...(componentOverride !== undefined
+              ? { components: componentOverride }
               : {}),
             ...(contentWarningsOverride !== undefined
               ? { content_warnings: contentWarningsOverride }
@@ -3443,6 +3468,7 @@
     dnfRevisitLaterOnly = false;
     bookLoanOverrides = {};
     bookAwardOverrides = {};
+    bookComponentOverrides = {};
     bookCopyOverrides = {};
     pendingBookMetadataIds = new Set();
     bookMetadataErrors = {};
@@ -3450,6 +3476,8 @@
     bookLoanErrors = {};
     pendingBookAwardIds = new Set();
     bookAwardErrors = {};
+    pendingBookComponentIds = new Set();
+    bookComponentErrors = {};
     pendingBookCopyIds = new Set();
     bookCopyErrors = {};
     shortlistSelectMode = false;
@@ -5868,6 +5896,116 @@
         pendingBookAwardIds = remaining;
       }
     }
+  }
+
+  async function mutateBookComponents(
+    book: PageBook,
+    url: string,
+    method: "POST" | "PUT" | "DELETE",
+    fallbackError: string,
+    body?: BookComponentInput | { ordered_ids: number[] },
+  ): Promise<boolean> {
+    if (pendingBookComponentIds.has(book.id)) return false;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookComponentIds);
+    nextPending.add(book.id);
+    pendingBookComponentIds = nextPending;
+    if (book.id in bookComponentErrors) {
+      const nextErrors = { ...bookComponentErrors };
+      delete nextErrors[book.id];
+      bookComponentErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(url, {
+        method,
+        headers: {
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          ...profileHeaders,
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        components?: BookComponent[];
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(payloadErrorMessage(payload, fallbackError));
+      }
+      bookComponentOverrides = {
+        ...bookComponentOverrides,
+        [book.id]: normalizeBookComponents(payload.components),
+      };
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const message = clientFetchErrorMessage(error, fallbackError);
+      bookComponentErrors = { ...bookComponentErrors, [book.id]: message };
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookComponentIds);
+        remaining.delete(book.id);
+        pendingBookComponentIds = remaining;
+      }
+    }
+  }
+
+  function createBookComponent(
+    book: PageBook,
+    input: BookComponentInput,
+  ): Promise<boolean> {
+    return mutateBookComponents(
+      book,
+      `/api/recommendations/${book.id}/components`,
+      "POST",
+      "Book component could not be saved.",
+      input,
+    );
+  }
+
+  function updateBookComponent(
+    book: PageBook,
+    componentId: number,
+    input: BookComponentInput,
+  ): Promise<boolean> {
+    return mutateBookComponents(
+      book,
+      `/api/recommendations/${book.id}/components/${componentId}`,
+      "PUT",
+      "Book component could not be updated.",
+      input,
+    );
+  }
+
+  function reorderBookComponents(
+    book: PageBook,
+    orderedIds: number[],
+  ): Promise<boolean> {
+    return mutateBookComponents(
+      book,
+      `/api/recommendations/${book.id}/components/reorder`,
+      "PUT",
+      "Book contents could not be reordered.",
+      { ordered_ids: orderedIds },
+    );
+  }
+
+  function deleteBookComponent(
+    book: PageBook,
+    componentId: number,
+  ): Promise<boolean> {
+    return mutateBookComponents(
+      book,
+      `/api/recommendations/${book.id}/components/${componentId}`,
+      "DELETE",
+      "Book component could not be deleted.",
+    );
   }
 
   function applyBookCopySyncPayload(
@@ -18471,6 +18609,21 @@
                       onCreate={(input) => createBookAward(book, input)}
                       onUpdate={(awardId, input) => updateBookAward(book, awardId, input)}
                       onDelete={(awardId) => deleteBookAward(book, awardId)}
+                    />
+                    <BookComponentsControl
+                      itemId={book.id}
+                      scope="shortlist"
+                      bookTitle={book.title}
+                      components={book.components ?? []}
+                      pending={pendingBookComponentIds.has(book.id)}
+                      error={bookComponentErrors[book.id] ?? ""}
+                      onCreate={(input) => createBookComponent(book, input)}
+                      onUpdate={(componentId, input) =>
+                        updateBookComponent(book, componentId, input)}
+                      onReorder={(orderedIds) =>
+                        reorderBookComponents(book, orderedIds)}
+                      onDelete={(componentId) =>
+                        deleteBookComponent(book, componentId)}
                     />
                   </div>
                   {@const showBookAudioDuration =
