@@ -2210,6 +2210,9 @@
                                     {#if book.genres.length}
                                       <span class="block text-xs text-surface-600-400">{book.genres.slice(0, 3).join(" · ")}</span>
                                     {/if}
+                                    {#if book.reason}
+                                      <span class="block text-surface-700-300">{book.reason}</span>
+                                    {/if}
                                     {#if book.matched_content_warnings.length}
                                       <span class="block font-medium text-warning-700-300">
                                         Flagged for {book.matched_content_warnings.join(", ")}

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 import hashlib
@@ -18,11 +18,11 @@ from .database import (
     is_book_series_muted, matched_content_warnings, muted_author_keys, muted_genre_keys,
     muted_series_list, private_settings,
 )
-from .identity import ReadIdentityIndex, is_series_starter_volume
+from .identity import ReadIdentityIndex, book_identity, extract_series_info, is_series_starter_volume
 from .quality import intrinsic_local_rejection_flags
 from .ranking import _single_thread_blas
 from .read_profile import ReadProfile, prepare_read_profile
-from .subjects import preference_subjects
+from .subjects import preference_subjects, resolve_subject_label
 
 PICK_LIMIT = 20
 # A single title can name both a subseries starter and a later volume
@@ -168,6 +168,53 @@ def select_books(
     return picks
 
 
+def _explain_picks(
+    picks: list[dict[str, Any]], profile: ReadProfile, reference: BookReference,
+    may_name: Callable[[dict[str, Any]], bool],
+) -> None:
+    """Show one checkable connection, never the private read row or its notes."""
+    if not picks:
+        return
+    selected = {
+        reference.works[book_identity(p["title"], p["author"])]: p for p in picks
+    }
+    linked: dict[int, tuple[float, str]] = {}
+    topics: Counter[str] = Counter()
+    for i in profile.positive_history_indices:
+        labels = set(profile.preferences.subjects[i]) if profile.preferences is not None else set()
+        seed = reference.works.get(profile.history_identities[i])
+        if seed is not None:
+            book = reference.books[seed]
+            labels.update(preference_subjects(book.subjects))
+            # Only use an actual positive link between two identified works.
+            # An author-only match cannot establish which title was read.
+            for dest, strength in zip(reference.links[seed], reference.strengths[seed], strict=True):
+                if dest not in selected or strength <= linked.get(dest, (0, ""))[0]:
+                    continue
+                if not may_name({"title": book.title, "author": book.author, "genres": list(book.subjects)}):
+                    break
+                linked[int(dest)] = (float(strength), extract_series_info(book.title).base_title)
+        topics.update(labels)
+
+    for idx, pick in selected.items():
+        author = reference.books[idx].identity.rpartition("\x1f")[2]
+        ratings = [profile.rating_values[i] for i in profile.author_history_indices.get(author, ())]
+        if ratings and max(ratings) >= 3.5:
+            pick["reason"] = (
+                "Your ratings for this author are mixed." if min(ratings) <= 2.5
+                else "You rated another book by this author highly."
+            )
+        elif idx in linked and linked[idx][1]:
+            pick["reason"] = f'Linked to “{linked[idx][1]}” through community ratings.'
+        else:
+            subjects = preference_subjects(pick["genres"])
+            shared = max(subjects, key=lambda key: topics[key], default="")
+            pick["reason"] = (
+                f'Shares the “{resolve_subject_label(subjects[shared])}” tag with a favorite.'
+                if topics[shared] else ""
+            )
+
+
 def rating_picks(
     connection: Any, reference: BookReference, reads: Sequence[Mapping[str, Any]], *,
     limit: int = PICK_LIMIT,
@@ -192,13 +239,15 @@ def rating_picks(
     terms = content_warning_terms_list(connection=connection, private=private)
     hide_warnings = content_warning_mode(connection=connection, private=private) == "hide"
 
-    def eligible(item: dict[str, Any]) -> bool:
-        if (
-            existing.matches(item)
-            or is_book_author_muted(item, authors)
+    def muted(item: dict[str, Any]) -> bool:
+        return (
+            is_book_author_muted(item, authors)
             or is_book_series_muted(item, series)
             or is_book_genre_muted(item, genres)
-        ):
+        )
+
+    def eligible(item: dict[str, Any]) -> bool:
+        if existing.matches(item) or muted(item):
             return False
         warnings = matched_content_warnings(item, terms)
         if warnings and hide_warnings:
@@ -206,4 +255,10 @@ def rating_picks(
         item["matched_content_warnings"] = warnings
         return True
 
-    return suggest_books(profile, reference, eligible=eligible, limit=limit)
+    picks = suggest_books(profile, reference, eligible=eligible, limit=limit)
+
+    def may_name(item: dict[str, Any]) -> bool:
+        return not muted(item) and not matched_content_warnings({**item, "description": item["title"]}, terms)
+
+    _explain_picks(picks, profile, reference, may_name)
+    return picks

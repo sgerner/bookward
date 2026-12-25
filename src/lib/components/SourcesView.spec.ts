@@ -512,12 +512,14 @@ describe("SourcesView rating picks", () => {
     const { body } = renderSourcesView({
       ratingPicks: [{
         key: "a".repeat(20), title: "Earth & Sky", author: "A. Reader",
+        reason: "Linked to “Wind & Water” through community ratings.",
         genres: ["fantasy", "classics"], matched_content_warnings: ["war"],
       }],
     });
     expect(body).toContain('action="?/previewRatingPicks"');
     expect(body).toContain('aria-labelledby="import-mode-tab-ratings"');
     expect(body).toContain("Earth &amp; Sky");
+    expect(body).toContain("Linked to “Wind &amp; Water” through community ratings.");
     expect(body).toContain("A. Reader");
     expect(body).toContain("fantasy · classics");
     expect(body).toContain("Flagged for war");

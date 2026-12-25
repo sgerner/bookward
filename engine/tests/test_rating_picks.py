@@ -61,9 +61,30 @@ def test_preview_is_read_only_diverse_and_does_not_use_disliked_authors(client):
     for book in items:
         volume = derive_series_metadata(book["title"]).series_volume
         assert volume is None or is_series_starter_volume(volume)
-        assert set(book) == {"key", "title", "author", "genres", "matched_content_warnings"}
+        assert set(book) == {"key", "title", "author", "genres", "matched_content_warnings", "reason"}
     assert preview(client) == items
     assert _counts() == before
+
+
+def test_named_preview_reasons_are_backed_by_a_link_and_respect_private_filters(client):
+    ref = load_book_reference()
+    items = preview(client)
+    seed = ref.works[book_identity("Dune", "Frank Herbert")]
+    linked = [p for p in items if "“Dune”" in p["reason"]]
+    assert linked
+    for pick in linked:
+        target = ref.works[book_identity(pick["title"], pick["author"])]
+        assert ref.strengths[seed, ref.links[seed] == target].item() > 0
+    assert all("Emma" not in p["reason"] for p in items)
+    assert any("by this author" in p["reason"] for p in items)
+    assert any("tag with a favorite" in p["reason"] for p in items)
+    mute_author("Frank Herbert")
+    assert all("“Dune”" not in p["reason"] for p in preview(client))
+    add_content_warning_term("Hunger Games")
+    assert all("“The Hunger Games”" not in p["reason"] for p in preview(client))
+    with transaction() as con:
+        con.execute("UPDATE reads SET exclude_from_recommendations=1 WHERE title='The Hobbit'")
+    assert all("“The Hobbit”" not in p["reason"] for p in preview(client))
 
 
 def test_ineligible_titles_and_later_volumes_do_not_consume_an_author_slot():

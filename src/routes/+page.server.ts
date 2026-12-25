@@ -1497,6 +1497,7 @@ const ratingPicks = z.array(z.object({
   key: ratingKey,
   title: z.string().min(1),
   author: z.string().min(1),
+  reason: z.string().optional(),
   genres: z.array(z.string()),
   matched_content_warnings: z.array(z.string()),
 })).max(20);

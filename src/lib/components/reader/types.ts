@@ -120,6 +120,7 @@ export type RatingPick = {
   key: string;
   title: string;
   author: string;
+  reason?: string;
   genres: string[];
   matched_content_warnings: string[];
 };

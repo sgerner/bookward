@@ -550,6 +550,7 @@ describe("SourcesView triage layout, counts, and focus recovery in Chromium", ()
         };
         const picks = ["a", "b"].map((letter) => ({
           title: "Book " + letter.repeat(110), author: "A. Reader", key: letter.repeat(20),
+          reason: "Linked to “" + letter.repeat(150) + "” through community ratings.",
           genres: ["classic"], matched_content_warnings: ["war"],
         }));
         let sent;

@@ -11658,6 +11658,7 @@ describe("page actions", () => {
   it("previews rating picks server-side and sends only selected keys and the list name for import", async () => {
     const book = {
       key: "0123456789abcdef0123", title: "Dune", author: "Frank Herbert",
+      reason: "You rated another book by this author highly.",
       genres: ["science fiction"], matched_content_warnings: ["war"],
     };
     const fetchMock = vi.fn()
