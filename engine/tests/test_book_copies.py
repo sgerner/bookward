@@ -424,3 +424,215 @@ def test_csv_parsing_and_import_creates_book_copies_for_multi_format_and_owned_c
             (single["id"],),
         ).fetchone()[0]
         assert single_copies == 0
+
+
+def _seed_read_enrichment(
+    con,
+    read_id: int,
+    *,
+    work_id: str = "/works/OL893415W",
+) -> None:
+    con.execute(
+        "UPDATE reads SET openlibrary_work_id=? WHERE id=?",
+        (work_id, read_id),
+    )
+    con.execute(
+        """
+        INSERT INTO read_metadata (
+            read_id, verified_work_id, identity_provider, identity_provider_id,
+            identity_hash, description
+        )
+        VALUES (?, ?, 'openlibrary', ?, 'hash-dune', 'Desert planet epic')
+        """,
+        (read_id, work_id, work_id),
+    )
+    con.execute(
+        """
+        INSERT INTO metadata_field_provenance (
+            entity_type, entity_id, field, provider, provider_id, confidence
+        )
+        VALUES ('read', ?, 'description', 'openlibrary', ?, 0.95)
+        """,
+        (read_id, work_id),
+    )
+
+
+def _assert_read_enrichment_intact(
+    con,
+    read_id: int,
+    *,
+    expected_isbn: str,
+    expected_work_id: str = "/works/OL893415W",
+) -> None:
+    row = con.execute(
+        "SELECT isbn, openlibrary_work_id FROM reads WHERE id=?",
+        (read_id,),
+    ).fetchone()
+    assert row is not None
+    assert row["isbn"] == expected_isbn
+    assert row["openlibrary_work_id"] == expected_work_id
+    meta_count = con.execute(
+        "SELECT COUNT(*) FROM read_metadata WHERE read_id=?",
+        (read_id,),
+    ).fetchone()[0]
+    prov_count = con.execute(
+        "SELECT COUNT(*) FROM metadata_field_provenance "
+        "WHERE entity_type='read' AND entity_id=?",
+        (read_id,),
+    ).fetchone()[0]
+    assert meta_count == 1
+    assert prov_count == 1
+
+
+def test_promoting_isbnless_secondary_copy_preserves_read_isbn_and_enrichment():
+    initialize(seed_demo=False)
+    client = TestClient(app, headers=authenticated_headers())
+    with transaction() as con:
+        read_id = _insert_read(con, isbn="9780441013593")
+        _seed_read_enrichment(con, read_id)
+
+    create_res = client.post(
+        f"/api/reading-history/{read_id}/copies",
+        json={
+            "book_format": "audiobook",
+            "acquisition_source": "Libro.fm",
+        },
+    )
+    assert create_res.status_code == 200
+    secondary = create_res.json()["copies"][1]
+    assert secondary["isbn"] is None
+
+    promote_res = client.post(
+        f"/api/reading-history/{read_id}/copies/{secondary['id']}/promote"
+    )
+    assert promote_res.status_code == 200
+    assert promote_res.json()["book_format"] == "audiobook"
+    assert promote_res.json()["acquisition_source"] == "Libro.fm"
+
+    with connect() as con:
+        _assert_read_enrichment_intact(con, read_id, expected_isbn="9780441013593")
+
+
+def test_deleting_primary_copy_auto_promoting_isbnless_copy_preserves_read_isbn_and_enrichment():
+    initialize(seed_demo=False)
+    client = TestClient(app, headers=authenticated_headers())
+    with transaction() as con:
+        read_id = _insert_read(con, isbn="9780441013593")
+        _seed_read_enrichment(con, read_id)
+
+    create_res = client.post(
+        f"/api/reading-history/{read_id}/copies",
+        json={
+            "book_format": "ebook",
+            "acquisition_source": "Kobo",
+        },
+    )
+    assert create_res.status_code == 200
+    copies = create_res.json()["copies"]
+    primary, secondary = copies[0], copies[1]
+    assert primary["isbn"] == "9780441013593"
+    assert secondary["isbn"] is None
+
+    del_res = client.delete(
+        f"/api/reading-history/{read_id}/copies/{primary['id']}"
+    )
+    assert del_res.status_code == 200
+    assert del_res.json()["copy_count"] == 1
+    assert del_res.json()["copies"][0]["id"] == secondary["id"]
+    assert del_res.json()["copies"][0]["is_primary"] is True
+    assert del_res.json()["book_format"] == "ebook"
+
+    with connect() as con:
+        _assert_read_enrichment_intact(con, read_id, expected_isbn="9780441013593")
+
+
+def test_creating_isbnless_primary_copy_preserves_read_isbn_and_enrichment():
+    initialize(seed_demo=False)
+    client = TestClient(app, headers=authenticated_headers())
+    with transaction() as con:
+        read_id = _insert_read(con, isbn="9780441013593")
+        _seed_read_enrichment(con, read_id)
+
+    create_res = client.post(
+        f"/api/reading-history/{read_id}/copies",
+        json={
+            "book_format": "audiobook",
+            "acquisition_source": "Audible",
+            "is_primary": True,
+        },
+    )
+    assert create_res.status_code == 200
+    primary = create_res.json()["copies"][0]
+    assert primary["is_primary"] is True
+    assert primary["book_format"] == "audiobook"
+    assert primary["isbn"] is None
+
+    with connect() as con:
+        _assert_read_enrichment_intact(con, read_id, expected_isbn="9780441013593")
+
+
+def test_clearing_primary_copy_isbn_preserves_read_isbn_while_non_empty_isbn_updates():
+    initialize(seed_demo=False)
+    client = TestClient(app, headers=authenticated_headers())
+    with transaction() as con:
+        read_id = _insert_read(con, isbn="9780441013593")
+        _seed_read_enrichment(con, read_id)
+
+    create_res = client.post(
+        f"/api/reading-history/{read_id}/copies",
+        json={
+            "book_format": "ebook",
+            "isbn": "9780441172719",
+        },
+    )
+    assert create_res.status_code == 200
+    primary, secondary = create_res.json()["copies"]
+
+    # Clearing isbn on the primary copy leaves reads.isbn and enrichment intact.
+    clear_res = client.put(
+        f"/api/reading-history/{read_id}/copies/{primary['id']}",
+        json={
+            "isbn": None,
+            "shelf_location": "Den",
+        },
+    )
+    assert clear_res.status_code == 200
+    assert clear_res.json()["copy"]["isbn"] is None
+    assert clear_res.json()["isbn"] == "9780441013593"
+    assert clear_res.json()["shelf_location"] == "Den"
+    with connect() as con:
+        _assert_read_enrichment_intact(con, read_id, expected_isbn="9780441013593")
+        shelf = con.execute(
+            "SELECT shelf_location FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()["shelf_location"]
+        assert shelf == "Den"
+
+    # Promoting a copy with a different non-empty ISBN still propagates the ISBN.
+    promote_res = client.post(
+        f"/api/reading-history/{read_id}/copies/{secondary['id']}/promote"
+    )
+    assert promote_res.status_code == 200
+    with connect() as con:
+        row = con.execute(
+            "SELECT isbn, openlibrary_work_id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        assert row["isbn"] == "9780441172719"
+        assert row["openlibrary_work_id"] == ""
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM read_metadata WHERE read_id=?",
+                (read_id,),
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM metadata_field_provenance "
+                "WHERE entity_type='read' AND entity_id=?",
+                (read_id,),
+            ).fetchone()[0]
+            == 0
+        )
+
