@@ -2136,8 +2136,8 @@
                         Find books like your favorites
                       </h2>
                       <p class="text-reflow text-surface-700-300">
-                        Preview older titles based on books you rated at least 3½ stars.
-                        Your ratings stay on this server.
+                        Find older titles using books you rated at least 3½ stars.
+                        This preview runs on your server.
                       </p>
                     </div>
                     <form method="POST" action="?/previewRatingPicks" use:enhance={setPending("ratings-preview")}>
@@ -2170,6 +2170,8 @@
                       </div>
                     {/if}
                     {#if ratingPicks?.length}
+                      {@const selectionSummary = `${selectedRatingBooks.length} of ${ratingPicks.length} selected`}
+                      <StatusRegion message={selectionSummary} paused={activeView !== "sources"} />
                       <form
                         class="space-y-4"
                         method="POST"
@@ -2179,12 +2181,13 @@
                       >
                         <ProfileField profileId={data.user?.profile_id} view={activeView} />
                         <input type="hidden" name="fromRatings" value="1" />
-                        <fieldset class="min-w-0" disabled={ratingPicksBusy}>
+                        <fieldset class="min-w-0" disabled={ratingPicksBusy} aria-describedby="rating-warning-coverage">
                           <legend class="sr-only">Choose books to import</legend>
+                          <p class="text-reflow text-xs text-surface-600-400" id="rating-warning-coverage">
+                            Content warnings here can only check titles and available tags.
+                          </p>
                           <div class="flex flex-wrap items-center justify-between gap-x-2">
-                            <span class="font-medium tabular-nums" role="status">
-                              {selectedRatingBooks.length} of {ratingPicks.length} selected
-                            </span>
+                            <span class="font-medium tabular-nums">{selectionSummary}</span>
                             <button
                               type="button"
                               class="min-h-11 underline underline-offset-2"
@@ -2255,9 +2258,19 @@
                     {/if}
                     <p class="text-reflow text-xs text-surface-600-400">
                       Based on
-                      <a class="underline" rel="noreferrer" href="https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0">Goodbooks-10k</a>
+                      <a
+                        class="inline-flex min-h-6 items-center font-medium text-primary-600-400 underline underline-offset-2"
+                        href="https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >Goodbooks-10k</a>
                       by Zygmunt Zając, adapted under
-                      <a class="underline" rel="noreferrer" href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>.
+                      <a
+                        class="inline-flex min-h-6 items-center font-medium text-primary-600-400 underline underline-offset-2"
+                        href="https://creativecommons.org/licenses/by-sa/4.0/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >CC BY-SA 4.0</a>.
                     </p>
                   </section>
                 {:else if importMode === "check"}
