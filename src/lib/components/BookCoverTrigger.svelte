@@ -77,7 +77,7 @@
 		<button
 			type="button"
 			data-book-cover-edit-trigger
-			class="focus-ring hidden min-h-9 min-w-9 items-center justify-center rounded-lg border border-surface-300-700/70 bg-surface-50/90 p-1.5 text-surface-900 shadow-sm backdrop-blur-xs transition hover:bg-surface-100 dark:bg-surface-950/85 dark:text-surface-50 dark:hover:bg-surface-900 sm:absolute sm:top-2 sm:right-2 sm:z-30 sm:inline-flex"
+			class="focus-ring-inset hidden min-h-9 min-w-9 items-center justify-center rounded-lg border border-surface-300-700/70 bg-surface-50/90 p-1.5 text-surface-900 shadow-sm backdrop-blur-xs transition hover:bg-surface-100 dark:bg-surface-950/85 dark:text-surface-50 dark:hover:bg-surface-900 sm:absolute sm:top-2 sm:right-2 sm:z-30 sm:inline-flex"
 			aria-label={`Change cover for ${title}`}
 			title={`Change cover for ${title}`}
 			aria-expanded={editCoverExpanded}

@@ -15645,6 +15645,35 @@ def _enabled_candidate_cover_urls_by_id(
     return {cid: tuple(urls) for cid, urls in urls_by_candidate.items() if urls}
 
 
+def _user_cover_candidate_ids(
+    candidate_ids: Sequence[int],
+    *,
+    connection=None,
+) -> set[int]:
+    unique_ids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
+    if not unique_ids:
+        return set()
+    user_ids: set[int] = set()
+    try:
+        for start in range(0, len(unique_ids), 400):
+            batch = unique_ids[start : start + 400]
+            placeholders = ",".join("?" for _ in batch)
+            sql = (
+                "SELECT DISTINCT entity_id FROM metadata_field_provenance "
+                f"WHERE entity_type='candidate' AND field='cover_url' AND provider='user' AND entity_id IN ({placeholders})"
+            )
+            fetched = (
+                connection.execute(sql, tuple(batch)).fetchall()
+                if connection is not None
+                else rows(sql, tuple(batch))
+            )
+            for prov in fetched:
+                user_ids.add(int(prov["entity_id"]))
+    except sqlite3.OperationalError:
+        return set()
+    return user_ids
+
+
 def _attach_enabled_candidate_cover_urls(
     items: list[dict[str, Any]],
     *,
@@ -15662,10 +15691,15 @@ def _attach_enabled_candidate_cover_urls(
     cover_urls_by_id = _enabled_candidate_cover_urls_by_id(
         candidate_ids, connection=connection
     )
+    user_cover_ids = _user_cover_candidate_ids(
+        candidate_ids, connection=connection
+    )
     for item in items:
         raw_id = item.get("id")
         if raw_id is not None:
-            item["_enabled_cover_urls"] = cover_urls_by_id.get(int(raw_id), ())
+            cid = int(raw_id)
+            item["_enabled_cover_urls"] = cover_urls_by_id.get(cid, ())
+            item["_has_user_cover"] = cid in user_cover_ids
     return items
 
 
@@ -17374,30 +17408,23 @@ def _format_recommendation_urls(items):
                     source_urls_by_id[int(src["id"])] = str(src["url"] or "")
         except sqlite3.OperationalError:
             source_urls_by_id = {}
-    user_cover_candidate_ids: set[int] = set()
-    all_candidate_ids = [
-        int(item["id"]) for item in items if item.get("id") is not None
+    unhydrated_user_cover_ids = [
+        int(item["id"])
+        for item in items
+        if item.get("id") is not None and "_has_user_cover" not in item
     ]
-    if all_candidate_ids:
-        unique_candidate_ids = list(dict.fromkeys(all_candidate_ids))
-        try:
-            for start in range(0, len(unique_candidate_ids), 400):
-                batch = unique_candidate_ids[start : start + 400]
-                placeholders = ",".join("?" for _ in batch)
-                for prov in rows(
-                    "SELECT DISTINCT entity_id FROM metadata_field_provenance "
-                    f"WHERE entity_type='candidate' AND field='cover_url' AND provider='user' AND entity_id IN ({placeholders})",
-                    tuple(batch),
-                ):
-                    user_cover_candidate_ids.add(int(prov["entity_id"]))
-        except sqlite3.OperationalError:
-            user_cover_candidate_ids = set()
+    user_cover_candidate_ids = (
+        _user_cover_candidate_ids(unhydrated_user_cover_ids)
+        if unhydrated_user_cover_ids
+        else set()
+    )
     for item in items:
         source_url = item.get("source_url", "")
         source_is_enabled = bool(item.get("source_enabled", 1))
         primary_feed_url = item.pop("_source_feed_url", None)
         eligible_feed_url = item.pop("_eligible_source_feed_url", None)
         enabled_cover_urls = item.pop("_enabled_cover_urls", None)
+        has_user_cover = item.pop("_has_user_cover", None)
         if enabled_cover_urls is None and item.get("id") is not None:
             enabled_cover_urls = fallback_cover_urls_by_id.get(int(item["id"]), ())
         explicit_feed_url = item.get("source_feed_url", "") if source_is_enabled else ""
@@ -17420,7 +17447,9 @@ def _format_recommendation_urls(items):
             )
         )
         item_id = item.get("id")
-        if item_id is not None and int(item_id) in user_cover_candidate_ids:
+        if has_user_cover is None and item_id is not None:
+            has_user_cover = int(item_id) in user_cover_candidate_ids
+        if has_user_cover:
             custom_url = user_safe_cover_url(item.get("cover_url", ""))
             item["cover_url"] = custom_url or fallback_cover_url(
                 item["title"],
