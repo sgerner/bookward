@@ -335,6 +335,7 @@ def retrieve(samples, catalog, use_subjects, bootstrap):
     if not samples or reference is None:
         raise ValueError("Retrieval requires eligible readers and the pinned public reference")
     observations = []
+    coverage = Counter(total=0, in_reference=0, liked=0, liked_in_reference=0, readers_with_liked_match=0)
     exposures = {"popular": Counter(), "personal": Counter()}
     for history, target in samples:
         rated, _ = _rows(history, [], catalog, use_subjects)
@@ -358,6 +359,16 @@ def retrieve(samples, catalog, use_subjects, bootstrap):
             book_identity(catalog[key]["title"], catalog[key]["author"]): rating
             for _, key, rating in target
         }
+        # A fixed backlist has limited reach on newer catalogs. Report this
+        # ceiling before eligibility filters, without conditioning who counts
+        # in the comparison on the presence of a future hit.
+        matched = outcomes.keys() & reference.works.keys()
+        matched_likes = sum(outcomes[key] >= 4 for key in matched)
+        coverage.update(
+            total=len(outcomes), in_reference=len(matched),
+            liked=sum(rating >= 4 for rating in outcomes.values()), liked_in_reference=matched_likes,
+            readers_with_liked_match=int(matched_likes > 0),
+        )
         observations.append({
             name: retrieval_metrics(picks, outcomes, profile.author_history_indices.keys())
             for name, picks in choices.items()
@@ -367,6 +378,7 @@ def retrieve(samples, catalog, use_subjects, bootstrap):
     supported = [r for r in observations if r["personal"]["list_size"]]
     return {
         "readers": len(samples), "catalog": len(reference.books), "limit": PICK_LIMIT,
+        "target_coverage": dict(coverage),
         "metrics": summarize(observations, bootstrap, ("popular", "personal")),
         "readers_with_picks": len(supported),
         "when_supported": summarize(supported, bootstrap, ("popular", "personal")) if supported else {},
@@ -575,7 +587,7 @@ def main():
     parser.add_argument("--bootstrap", type=int, default=2000)
     parser.add_argument("--no-read-subjects", action="store_true")
     tasks = parser.add_mutually_exclusive_group()
-    tasks.add_argument("--retrieval", action="store_true", help="Compare full-catalog retrieval on Goodbooks")
+    tasks.add_argument("--retrieval", action="store_true", help="Compare full backlist retrieval")
     tasks.add_argument("--discovery", action="store_true", help="Mix 24 rated and 96 unjudged books in Discover")
     tasks.add_argument("--similar", type=int, metavar="N", help="Test local Find similar from N past favorites")
     parser.add_argument("--catalog-proxy", action="store_true", help="Simulate dated aggregates on Amazon")
@@ -584,8 +596,8 @@ def main():
     args = parser.parse_args()
     if args.readers < 1 or args.bootstrap < 0 or min(args.history) < 1:
         parser.error("Invalid reader, history or bootstrap count")
-    if args.retrieval and (args.dataset != "goodbooks" or args.bge_cache):
-        parser.error("--retrieval requires Goodbooks and does not use an embedding model")
+    if args.retrieval and args.bge_cache:
+        parser.error("--retrieval does not use an embedding model")
     if args.catalog_proxy and (args.dataset != "amazon" or args.similar is not None):
         parser.error("--catalog-proxy requires Amazon ranking or discovery")
     if args.similar is not None and (args.bge_cache or not 1 <= args.similar <= min(args.history)):

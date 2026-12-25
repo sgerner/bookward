@@ -34,18 +34,22 @@ _VOLUME_MARKERS = re.compile(r"(?:#\s*|\b(?:book|volume|vol\.?|part)\s+)(\d+(?:\
 
 
 @lru_cache(maxsize=1)
-def _indexes(reference: BookReference) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+def _indexes(reference: BookReference) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], np.ndarray]:
     authors: dict[str, list[int]] = defaultdict(list)
     topics: dict[str, list[int]] = defaultdict(list)
+    lengths = np.zeros(len(reference.books))
     for i, book in enumerate(reference.books):
         authors[book.identity.rpartition("\x1f")[2]].append(i)
-        for key in preference_subjects(book.subjects):
+        labels = preference_subjects(book.subjects)
+        for key in labels:
             topics[key].append(i)
         if "nonfiction" in book.subjects:
             topics["nonfiction"].append(i)
+        lengths[i] = len(labels) + ("nonfiction" in book.subjects)
     return (
         {key: np.array(rows) for key, rows in authors.items()},
         {key: np.array(rows) for key, rows in topics.items()},
+        np.sqrt(np.maximum(lengths, 1)),
     )
 
 
@@ -54,24 +58,26 @@ def _retrieval_scores(profile: ReadProfile, reference: BookReference) -> np.ndar
     ratings = profile.rating_values
     if not np.any(ratings >= 3.5):
         return None
-    authors, topics = _indexes(reference)
+    authors, topics, topic_norms = _indexes(reference)
     mean = float(ratings.mean())
     reader = ReaderProjection.from_history(reference, profile.history_identities, ratings)
     observed = reader.ratings
     size = len(reference.books)
     if reader.affinity is not None:
         affinity = reader.affinity.score(reference, slice(size))
-        # With just one favorite, popular titles otherwise crowd out books
-        # from the same subject area. Count shared topics at most once.
+        # With just one favorite, popular titles can crowd out close matches.
+        # Normalize the overlap so a long list of tags is not an advantage.
         liked = reader.indices[observed >= 3.5]
         if len(liked) == 1 and liked[0] < size:
             seed = reference.books[liked[0]]
-            shared = np.zeros(size, dtype=bool)
+            shared = np.zeros(size)
             for key in preference_subjects(seed.subjects):
-                shared[topics[key]] = True
-            affinity += 0.08 * (reference.choice[:size] @ reference.choice[liked[0]] + shared)
+                shared[topics[key]] += 1
+            affinity += 0.08 * (reference.choice[:size] @ reference.choice[liked[0]] + (shared > 0))
             if "nonfiction" in seed.subjects:
-                affinity[topics["nonfiction"]] += 0.08
+                shared[topics["nonfiction"]] += 1
+                affinity[topics["nonfiction"]] += 0.13
+            affinity += 0.13 * shared / (topic_norms[liked[0]] * topic_norms)
     else:
         # A newer or less widely read author may be entirely absent. In
         # that case require a shared, verified interest before suggesting a work.
