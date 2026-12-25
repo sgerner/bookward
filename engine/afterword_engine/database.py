@@ -199,6 +199,10 @@ SOURCE_FETCH_STATE_MIGRATION_VERSION = 82
 SCORING_ARCHIVE_MIGRATION_VERSION = 83
 READING_CHALLENGES_BINGO_MIGRATION_VERSION = 84
 CUSTOM_COVER_URL_MIGRATION_VERSION = 85
+STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_VERSION = 86
+STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_MARKER = (
+    "-- DYNAMIC_BACKFILL_STRANDED_BOOK_COPIES_V86"
+)
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3170,6 +3174,10 @@ MIGRATIONS = [
         ALTER TABLE reads ADD COLUMN custom_cover_url TEXT;
         """,
     ),
+    (
+        STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_VERSION,
+        STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_MARKER,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -5661,6 +5669,14 @@ def _apply_explanation_read_lineage_index_migration(
         con.execute(pending)
 
 
+def _backfill_stranded_book_copies_migration(con: sqlite3.Connection) -> None:
+    """Idempotently reparent book_copies stranded on status='read' candidates."""
+
+    from .book_link_transfers import backfill_stranded_book_copies_in_connection
+
+    backfill_stranded_book_copies_in_connection(con)
+
+
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     """Execute complete SQL statements on the caller's active transaction."""
 
@@ -5696,6 +5712,9 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         return
     if EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER in script:
         _apply_explanation_read_lineage_index_migration(con, script)
+        return
+    if STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_MARKER in script:
+        _backfill_stranded_book_copies_migration(con)
         return
     start = 0
     for index, character in enumerate(script):
