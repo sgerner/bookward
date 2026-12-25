@@ -194,6 +194,7 @@ LANGUAGE_COUNTRY_MIGRATION_VERSION = 78
 QUOTE_TAGS_AND_ENTITY_NOTES_MIGRATION_VERSION = 79
 BOOK_COPIES_MIGRATION_VERSION = 80
 SETTING_FACETS_MIGRATION_VERSION = 81
+CUSTOM_COVER_URL_MIGRATION_VERSION = 82
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3062,6 +3063,12 @@ MIGRATIONS = [
             CHECK(json_valid(setting_periods));
         """,
     ),
+    (
+        CUSTOM_COVER_URL_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN custom_cover_url TEXT;
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -5834,12 +5841,25 @@ def initialize(*, seed_demo: bool = True):
                 source_value = canonical_book_source_url(item["title"], item["author"], current["source_url"] or item.get("source_url", ""))
                 if source_value and source_value != current["source_url"]:
                     con.execute("UPDATE candidates SET source_url=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (source_value, current["id"]))
-            if current and (is_weak_cover_url(current["cover_url"]) or current["cover_url"].startswith("https://placehold.co/")) and not is_weak_cover_url(item.get("cover_url", "")):
+            if current and (is_weak_cover_url(current["cover_url"]) or current["cover_url"].startswith("https://placehold.co/")) and not is_weak_cover_url(item.get("cover_url", "")) and not candidate_has_user_cover(con, int(current["id"])):
                 con.execute("UPDATE candidates SET cover_url=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (fallback_cover_url(item["title"], item["author"], item.get("cover_url", ""), item.get("source_url", "")), current["id"]))
         _backfill_source_isbns(con)
         _repair_legacy_pasted_source_urls(con)
         promote_enabled_checked_candidates(con)
     _restrict_database_files()
+
+
+def candidate_has_user_cover(con: sqlite3.Connection, candidate_id: int) -> bool:
+    """Return True when a candidate's cover_url has explicit user provenance."""
+    if not _table_exists(con, "metadata_field_provenance"):
+        return False
+    row = con.execute(
+        "SELECT 1 FROM metadata_field_provenance "
+        "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url' AND provider='user' "
+        "LIMIT 1",
+        (int(candidate_id),),
+    ).fetchone()
+    return row is not None
 
 
 _CANDIDATE_SOURCE_PRIORITY_ORDER = """

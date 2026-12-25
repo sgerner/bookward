@@ -3201,13 +3201,16 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
         (candidate_id,),
     ).fetchall()
     source_provenance_fields: set[str] = set()
+    user_provenance_fields: set[str] = set()
     catalog_provenance_fields: set[str] = set()
     catalog_recorded_genres: list[str] = []
     source_recorded_genres: list[str] = []
     for prov_row in provenance_rows:
         field_name = str(prov_row["field"] or "")
         provider_name = str(prov_row["provider"] or "")
-        if provider_name in _NON_CATALOG_PROVIDERS:
+        if provider_name == "user":
+            user_provenance_fields.add(field_name)
+        elif provider_name in _NON_CATALOG_PROVIDERS:
             source_provenance_fields.add(field_name)
             if field_name == "genres":
                 source_recorded_genres.extend(_provenance_payload_genres(prov_row["source_payload"]))
@@ -3232,8 +3235,11 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
         "description" not in source_provenance_fields
         and "description" in catalog_provenance_fields
     )
+    is_user_cover = "cover_url" in user_provenance_fields
     is_catalog_cover = (
-        "cover_url" not in source_provenance_fields and "cover_url" in catalog_provenance_fields
+        not is_user_cover
+        and "cover_url" not in source_provenance_fields
+        and "cover_url" in catalog_provenance_fields
     )
     is_catalog_date = "release_date" not in source_provenance_fields and (
         "release_date" in catalog_provenance_fields or existing_date_kind == "catalog"
@@ -3364,7 +3370,10 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
         next_description = description if store_description else existing_description
 
     cover_url = str(result.get("cover_url") or "")
-    if transient_outage and is_catalog_cover and existing_cover:
+    if is_user_cover:
+        store_cover = False
+        next_cover = existing_cover
+    elif transient_outage and is_catalog_cover and existing_cover:
         store_cover = False
         next_cover = existing_cover
     elif is_catalog_cover:
@@ -3683,7 +3692,7 @@ def _store_result(
             con.execute(
                 "DELETE FROM metadata_field_provenance "
                 "WHERE entity_type='candidate' AND entity_id=? "
-                "AND provider NOT IN ('source','penguinrandomhouse')",
+                "AND provider NOT IN ('source','penguinrandomhouse','user')",
                 (candidate_id,),
             )
         return False
@@ -3904,7 +3913,7 @@ def _store_result(
         con.execute(
             "DELETE FROM metadata_field_provenance "
             "WHERE entity_type='candidate' AND entity_id=? AND field=? "
-            "AND provider NOT IN ('source','penguinrandomhouse')",
+            "AND provider NOT IN ('source','penguinrandomhouse','user')",
             (candidate_id, field),
         )
 

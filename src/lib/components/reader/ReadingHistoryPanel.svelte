@@ -221,6 +221,7 @@
     matchesReadingHistorySearch,
     normalizeContributorCredit,
   } from "#lib/reading-history-metadata.js";
+  import { normalizeCoverUrl } from "#lib/cover-url.js";
   import {
     COMMON_COUNTRY_OPTIONS,
     COMMON_LANGUAGE_OPTIONS,
@@ -297,6 +298,7 @@
   import ExternalLookupControl from "./ExternalLookupControl.svelte";
   import BookLoanControls from "./BookLoanControls.svelte";
   import BookAwardControls from "./BookAwardControls.svelte";
+  import BookCoverPicker from "./BookCoverPicker.svelte";
   import BookShelfAcquisitionControls from "./BookShelfAcquisitionControls.svelte";
   import BookMoodPaceControls from "./BookMoodPaceControls.svelte";
   import {
@@ -2967,6 +2969,7 @@
       moods?: BookMood[];
       pace?: BookPace | null;
       review_dimensions?: ReviewDimensions;
+      cover_url?: string | null;
     },
   ): Promise<boolean> {
     if (pendingReadMetadataIds.has(item.id)) return false;
@@ -3012,6 +3015,7 @@
           moods?: BookMood[];
           pace?: BookPace | null;
           review_dimensions?: ReviewDimensions;
+          cover_url?: string | null;
         };
         message?: string;
         detail?: string;
@@ -3133,6 +3137,12 @@
           : patch.review_dimensions !== undefined
             ? normalizeReviewDimensions(patch.review_dimensions)
             : normalizeReviewDimensions(item.review_dimensions);
+      const persistedCoverUrl =
+        payload.item && "cover_url" in payload.item
+          ? normalizeCoverUrl(payload.item.cover_url)
+          : patch.cover_url !== undefined
+            ? normalizeCoverUrl(patch.cover_url)
+            : normalizeCoverUrl(item.cover_url);
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         owned: persistedOwned,
         book_format: persistedFormat,
@@ -3152,8 +3162,15 @@
         moods: persistedMoods,
         pace: persistedPace,
         review_dimensions: persistedReviewDimensions,
+        cover_url: persistedCoverUrl,
       });
-      if (patch.owned !== undefined) {
+      if (patch.cover_url !== undefined) {
+        announceActionSuccess(
+          patch.cover_url !== null
+            ? `Updated cover for ${item.title}.`
+            : `Reset cover for ${item.title} to automatic.`,
+        );
+      } else if (patch.owned !== undefined) {
         announceActionSuccess(
           persistedOwned
             ? `Marked ${item.title} as owned.`
@@ -8680,6 +8697,21 @@
                   aria-label={`Select ${item.title}`}
                 />
               </label>
+            {:else if item.cover_url}
+              <span class="relative grid h-12 w-8 shrink-0 place-items-center overflow-hidden rounded preset-tonal-primary shadow-xs">
+                <BookOpen size={14} aria-hidden="true" />
+                <img
+                  src={item.cover_url}
+                  alt=""
+                  width="32"
+                  height="48"
+                  loading="lazy"
+                  decoding="async"
+                  data-read-cover-img={item.id}
+                  class="absolute inset-0 h-full w-full object-cover"
+                  onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
+                />
+              </span>
             {:else}
               <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary"><BookOpen size={16} /></span>
             {/if}
@@ -9018,6 +9050,19 @@
                 onCreate={(input) => createReadAward(item, input)}
                 onUpdate={(awardId, input) => updateReadAward(item, awardId, input)}
                 onDelete={(awardId) => deleteReadAward(item, awardId)}
+              />
+              <BookCoverPicker
+                itemId={item.id}
+                scope="history"
+                bookTitle={item.title}
+                bookAuthor={item.author ?? ""}
+                isbn={item.isbn ?? null}
+                coverUrl={item.cover_url ?? null}
+                pending={readMetaPending}
+                error={readMetaError}
+                {profileHeaders}
+                onSave={(nextCoverUrl) =>
+                  persistReadOwnedAndFormat(item, { cover_url: nextCoverUrl })}
               />
             </div>
             <div

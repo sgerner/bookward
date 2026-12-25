@@ -480,6 +480,67 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
     });
   });
 
+  it("forwards valid cover_url updates, clears blanks to null, and rejects invalid cover URLs", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 14,
+      owned: false,
+      book_format: null,
+      cover_url: "https://covers.openlibrary.org/b/id/4242-L.jpg",
+      status: "saved",
+      job_id: null,
+    });
+
+    const response = await PUT(
+      makeEvent("14", {
+        cover_url: "  https://covers.openlibrary.org/b/id/4242-L.jpg  ",
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngine).toHaveBeenCalledWith(
+      "/api/recommendations/14/metadata",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          cover_url: "https://covers.openlibrary.org/b/id/4242-L.jpg",
+        }),
+      },
+    );
+    expect(await response.json()).toMatchObject({
+      id: 14,
+      cover_url: "https://covers.openlibrary.org/b/id/4242-L.jpg",
+    });
+
+    mockedEngine.mockResolvedValueOnce({
+      id: 14,
+      owned: false,
+      book_format: null,
+      cover_url: null,
+      status: "saved",
+      job_id: null,
+    });
+    const resetResp = await PUT(makeEvent("14", { cover_url: "" }));
+    expect(resetResp.status).toBe(200);
+    expect(mockedEngine).toHaveBeenLastCalledWith(
+      "/api/recommendations/14/metadata",
+      {
+        method: "PUT",
+        body: JSON.stringify({ cover_url: null }),
+      },
+    );
+
+    mockedEngine.mockReset();
+    expect(
+      (await PUT(makeEvent("14", { cover_url: "http://example.org/a.jpg" })))
+        .status,
+    ).toBe(400);
+    expect(
+      (await PUT(makeEvent("14", { cover_url: "https://127.0.0.1/a.jpg" })))
+        .status,
+    ).toBe(400);
+    expect(mockedEngine).not.toHaveBeenCalled();
+  });
+
   it("forwards upstream engine errors with mapped status code", async () => {
     mockedEngine.mockReset();
     mockedEngineStatus.mockReturnValueOnce(404);

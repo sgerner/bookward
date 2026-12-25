@@ -365,8 +365,11 @@ from .covers import (
     fallback_cover_url,
     normalize_setting_facets,
     parse_page_count,
+    search_alternate_covers,
     search_catalog_books,
+    user_safe_cover_url,
     validate_google_books_api_key,
+    validate_user_cover_url,
 )
 from . import ingestion
 from .ingestion import (
@@ -4888,6 +4891,13 @@ def _validate_country_http(value: Any) -> str | None:
         raise HTTPException(400, str(exc)) from exc
 
 
+def _validate_cover_url_http(value: Any) -> str | None:
+    try:
+        return validate_user_cover_url(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 class CandidateMetadataIn(BaseModel):
     owned: bool | None = None
     book_format: str | None = None
@@ -4906,6 +4916,7 @@ class CandidateMetadataIn(BaseModel):
     copy_condition: str | None = None
     inventory_status: str | None = None
     last_verified_at: str | None = None
+    cover_url: str | None = None
 
     @field_validator("owned", mode="before")
     @classmethod
@@ -4994,6 +5005,11 @@ class CandidateMetadataIn(BaseModel):
     def validate_last_verified_at(cls, value: Any) -> str | None:
         return _validate_last_verified_at_http(value)
 
+    @field_validator("cover_url", mode="before")
+    @classmethod
+    def validate_cover_url(cls, value: Any) -> str | None:
+        return _validate_cover_url_http(value)
+
     @model_validator(mode="after")
     def require_metadata_field(self) -> "CandidateMetadataIn":
         if not (
@@ -5015,12 +5031,13 @@ class CandidateMetadataIn(BaseModel):
                 "copy_condition",
                 "inventory_status",
                 "last_verified_at",
+                "cover_url",
             }
             & self.model_fields_set
         ):
             raise HTTPException(
                 400,
-                "Provide owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, copy_condition, inventory_status, or last_verified_at to update",
+                "Provide owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, copy_condition, inventory_status, last_verified_at, or cover_url to update",
             )
         return self
 
@@ -5609,6 +5626,7 @@ class ReadingHistoryRatingIn(BaseModel):
     copy_condition: str | None = None
     inventory_status: str | None = None
     last_verified_at: str | None = None
+    cover_url: str | None = None
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -5743,6 +5761,11 @@ class ReadingHistoryRatingIn(BaseModel):
     def validate_last_verified_at(cls, value: Any) -> str | None:
         return _validate_last_verified_at_http(value)
 
+    @field_validator("cover_url", mode="before")
+    @classmethod
+    def validate_cover_url(cls, value: Any) -> str | None:
+        return _validate_cover_url_http(value)
+
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadingHistoryRatingIn":
         if not (
@@ -5771,11 +5794,12 @@ class ReadingHistoryRatingIn(BaseModel):
                 "copy_condition",
                 "inventory_status",
                 "last_verified_at",
+                "cover_url",
             }
             & self.model_fields_set
         ):
             raise ValueError(
-                "Provide rating, read_at, review, review_dimensions, exclude_from_recommendations, tags, owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, copy_condition, inventory_status, or last_verified_at to update"
+                "Provide rating, read_at, review, review_dimensions, exclude_from_recommendations, tags, owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, copy_condition, inventory_status, last_verified_at, or cover_url to update"
             )
         return self
 
@@ -10490,6 +10514,16 @@ def reading_history():
         .replace("id DESC", "r.id DESC")
     )
     with connect() as connection:
+        reads_columns = {
+            str(col["name"])
+            for col in connection.execute("PRAGMA table_info(reads)").fetchall()
+        }
+        custom_cover_select_prefixed = (
+            "r.custom_cover_url," if "custom_cover_url" in reads_columns else "NULL AS custom_cover_url,"
+        )
+        custom_cover_select_plain = (
+            "custom_cover_url," if "custom_cover_url" in reads_columns else "NULL AS custom_cover_url,"
+        )
         try:
             raw_reads = [
                 dict(item)
@@ -10501,7 +10535,7 @@ def reading_history():
                     "r.owned,r.book_format,r.narrator,r.translator,r.original_language,r.country,r.content_warnings,"
                     "r.shelf_location,r.acquisition_source,r.acquired_at,r.purchase_price,r.recommended_by,"
                     "r.copy_condition,r.inventory_status,r.last_verified_at,"
-                    "r.moods,r.pace,"
+                    f"r.moods,r.pace,{custom_cover_select_prefixed}"
                     "m.read_id AS rm_read_id,"
                     "m.verified_work_id AS rm_verified_work_id,"
                     "m.identity_provider AS rm_identity_provider,"
@@ -10526,7 +10560,7 @@ def reading_history():
                     "openlibrary_work_id,additional_authors,review,review_dimensions,"
                     "exclude_from_recommendations,tags,page_count,audio_minutes,owned,book_format,narrator,translator,original_language,country,content_warnings,"
                     "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,"
-                    "copy_condition,inventory_status,last_verified_at,moods,pace FROM reads "
+                    f"copy_condition,inventory_status,last_verified_at,moods,pace,{custom_cover_select_plain}NULL AS rm_read_id FROM reads "
                     f"ORDER BY {READS_RECENT_ORDER_SQL}"
                 ).fetchall()
             ]
@@ -10673,8 +10707,10 @@ def reading_history():
                 if verified_meta is not None
                 else []
             )
+            custom_cover_url = user_safe_cover_url(raw.get("custom_cover_url")) or None
             verified_cover_url = (
-                verified_meta["cover_url"] if verified_meta is not None else None
+                custom_cover_url
+                or (verified_meta["cover_url"] if verified_meta is not None else None)
             )
             series_meta = derive_series_metadata(raw.get("title"))
             series_key = (
@@ -11648,6 +11684,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     copy_condition_updated = "copy_condition" in payload.model_fields_set
     inventory_status_updated = "inventory_status" in payload.model_fields_set
     last_verified_at_updated = "last_verified_at" in payload.model_fields_set
+    cover_url_updated = "cover_url" in payload.model_fields_set
     affects_scoring = rating_updated or read_at_updated or exclude_updated
     normalized_read_at = (
         _normalize_read_at_input(payload.read_at, payload.timezone)
@@ -11777,6 +11814,16 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             if pace_updated
             else normalize_pace(existing["pace"])
         )
+        existing_custom_cover = (
+            user_safe_cover_url(existing["custom_cover_url"]) or None
+            if "custom_cover_url" in existing.keys()
+            else None
+        )
+        new_custom_cover_url = (
+            payload.cover_url
+            if cover_url_updated
+            else existing_custom_cover
+        )
         new_source = str(existing["source"] or "manual")
         if new_source == "demo":
             new_source = "manual_history"
@@ -11786,7 +11833,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             "UPDATE reads SET rating=?, read_at=?, source=?, review=?, review_dimensions=?, "
             "exclude_from_recommendations=?, tags=?, owned=?, book_format=?, "
             "narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, content_warnings=?, shelf_location=?, acquisition_source=?, "
-            "acquired_at=?, purchase_price=?, recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, moods=?, pace=? WHERE id=?",
+            "acquired_at=?, purchase_price=?, recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, moods=?, pace=?, custom_cover_url=? WHERE id=?",
             (
                 new_rating,
                 new_read_at,
@@ -11813,6 +11860,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 new_last_verified_at,
                 new_moods_json,
                 new_pace,
+                new_custom_cover_url,
                 read_id,
             ),
         )
@@ -11847,6 +11895,23 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 (read_id,),
             ).fetchone()
         )
+        fallback_read_cover_url: str | None = None
+        try:
+            rm_row = con.execute(
+                "SELECT read_id AS rm_read_id, verified_work_id AS rm_verified_work_id, "
+                "identity_provider AS rm_identity_provider, identity_provider_id AS rm_identity_provider_id, "
+                "identity_hash AS rm_identity_hash, description AS rm_description, genres AS rm_genres, "
+                "cover_url AS rm_cover_url FROM read_metadata WHERE read_id=?",
+                (read_id,),
+            ).fetchone()
+            if rm_row is not None:
+                verified_rm = _verified_read_metadata_for_scoring(
+                    {**updated, **dict(rm_row)}
+                )
+                if verified_rm is not None:
+                    fallback_read_cover_url = verified_rm.get("cover_url")
+        except sqlite3.OperationalError:
+            fallback_read_cover_url = None
         completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
         new_earliest_read_at = resolve_earliest_read_at(
             updated, earliest_completion_read_at_map(completions)
@@ -11881,7 +11946,11 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     else:
         job_id = None
     return {
-        **_serialize_reading_history_read_row(updated, completions),
+        **_serialize_reading_history_read_row(
+            updated,
+            completions,
+            fallback_cover_url_value=fallback_read_cover_url,
+        ),
         "job_id": job_id,
     }
 
@@ -12183,12 +12252,17 @@ def merge_reading_history(payload: ReadingHistoryMergeIn):
 def _serialize_reading_history_read_row(
     updated: dict[str, Any],
     completions: list[dict[str, Any]],
+    *,
+    fallback_cover_url_value: str | None = None,
 ) -> dict[str, Any]:
     raw_rating = updated.get("rating")
     normalized_rating = (
         int(raw_rating)
         if raw_rating is not None and float(raw_rating).is_integer()
         else raw_rating
+    )
+    resolved_cover_url = (
+        user_safe_cover_url(updated.get("custom_cover_url")) or fallback_cover_url_value
     )
     return {
         "id": int(updated["id"]),
@@ -12232,6 +12306,7 @@ def _serialize_reading_history_read_row(
         "content_warnings": _normalize_content_warnings_note(
             updated.get("content_warnings")
         ),
+        "cover_url": resolved_cover_url,
         "completions": completions,
     }
 
@@ -14895,9 +14970,10 @@ def _verified_read_metadata_for_scoring(
         )
         if provider_id and canonical_meta_work_id != canonical_provider_work_id:
             return None
+    custom_cover_url = user_safe_cover_url(read.get("custom_cover_url")) or None
     raw_cover_url = str(read.get("rm_cover_url") or "").strip()
-    verified_cover_url: str | None = None
-    if raw_cover_url:
+    verified_cover_url: str | None = custom_cover_url
+    if not verified_cover_url and raw_cover_url:
         try:
             parsed_cover = urlparse(raw_cover_url)
             if parsed_cover.scheme.lower() in {"http", "https"} and parsed_cover.hostname:
@@ -17265,6 +17341,24 @@ def _format_recommendation_urls(items):
                     source_urls_by_id[int(src["id"])] = str(src["url"] or "")
         except sqlite3.OperationalError:
             source_urls_by_id = {}
+    user_cover_candidate_ids: set[int] = set()
+    all_candidate_ids = [
+        int(item["id"]) for item in items if item.get("id") is not None
+    ]
+    if all_candidate_ids:
+        unique_candidate_ids = list(dict.fromkeys(all_candidate_ids))
+        try:
+            for start in range(0, len(unique_candidate_ids), 400):
+                batch = unique_candidate_ids[start : start + 400]
+                placeholders = ",".join("?" for _ in batch)
+                for prov in rows(
+                    "SELECT DISTINCT entity_id FROM metadata_field_provenance "
+                    f"WHERE entity_type='candidate' AND field='cover_url' AND provider='user' AND entity_id IN ({placeholders})",
+                    tuple(batch),
+                ):
+                    user_cover_candidate_ids.add(int(prov["entity_id"]))
+        except sqlite3.OperationalError:
+            user_cover_candidate_ids = set()
     for item in items:
         source_url = item.get("source_url", "")
         source_is_enabled = bool(item.get("source_enabled", 1))
@@ -17292,13 +17386,24 @@ def _format_recommendation_urls(items):
                 if candidate_url
             )
         )
-        item["cover_url"] = fallback_cover_url(
-            item["title"],
-            item["author"],
-            item.get("cover_url", ""),
-            source_url if source_is_enabled else "",
-            feed_urls[0] if len(feed_urls) == 1 else feed_urls,
-        )
+        item_id = item.get("id")
+        if item_id is not None and int(item_id) in user_cover_candidate_ids:
+            custom_url = user_safe_cover_url(item.get("cover_url", ""))
+            item["cover_url"] = custom_url or fallback_cover_url(
+                item["title"],
+                item["author"],
+                item.get("cover_url", ""),
+                source_url if source_is_enabled else "",
+                feed_urls[0] if len(feed_urls) == 1 else feed_urls,
+            )
+        else:
+            item["cover_url"] = fallback_cover_url(
+                item["title"],
+                item["author"],
+                item.get("cover_url", ""),
+                source_url if source_is_enabled else "",
+                feed_urls[0] if len(feed_urls) == 1 else feed_urls,
+            )
         item["source_url"] = canonical_book_source_url(
             item["title"],
             item["author"],
@@ -18859,9 +18964,10 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     copy_condition_updated = "copy_condition" in payload.model_fields_set
     inventory_status_updated = "inventory_status" in payload.model_fields_set
     last_verified_at_updated = "last_verified_at" in payload.model_fields_set
+    cover_url_updated = "cover_url" in payload.model_fields_set
     with transaction() as con:
         existing = con.execute(
-            "SELECT id, status, owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, "
+            "SELECT id, title, author, cover_url, source_url, status, owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, "
             "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, "
             "copy_condition, inventory_status, last_verified_at "
             "FROM candidates WHERE id=?",
@@ -18955,10 +19061,51 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
             if last_verified_at_updated
             else normalize_last_verified_at(existing["last_verified_at"])
         )
+        next_cover_url = str(existing["cover_url"] or "")
+        if cover_url_updated:
+            if payload.cover_url is not None:
+                next_cover_url = payload.cover_url
+                con.execute(
+                    """INSERT INTO metadata_field_provenance(
+                        entity_type,entity_id,field,provider,provider_id,confidence,source_payload,verified_at
+                    ) VALUES('candidate',?,'cover_url','user','manual',1.0,?,CURRENT_TIMESTAMP)
+                    ON CONFLICT(entity_type,entity_id,field,provider,provider_id) DO UPDATE SET
+                        confidence=excluded.confidence,
+                        source_payload=excluded.source_payload,
+                        verified_at=CURRENT_TIMESTAMP""",
+                    (
+                        candidate_id,
+                        json.dumps({"cover_url": next_cover_url}, ensure_ascii=False, separators=(",", ":")),
+                    ),
+                )
+            else:
+                con.execute(
+                    "DELETE FROM metadata_field_provenance "
+                    "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url' AND provider='user'",
+                    (candidate_id,),
+                )
+                restored_cover = ""
+                prior_prov_rows = con.execute(
+                    "SELECT source_payload FROM metadata_field_provenance "
+                    "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url' AND provider!='user' "
+                    "ORDER BY verified_at DESC, id DESC",
+                    (candidate_id,),
+                ).fetchall()
+                for prov_row in prior_prov_rows:
+                    try:
+                        prov_payload = json.loads(str(prov_row["source_payload"] or "{}"))
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        prov_payload = {}
+                    if isinstance(prov_payload, dict):
+                        candidate_restored = str(prov_payload.get("cover_url") or "").strip()
+                        if candidate_restored:
+                            restored_cover = candidate_restored
+                            break
+                next_cover_url = restored_cover
         con.execute(
             "UPDATE candidates SET owned=?, book_format=?, moods=?, pace=?, narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, "
             "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, "
-            "copy_condition=?, inventory_status=?, last_verified_at=?, "
+            "copy_condition=?, inventory_status=?, last_verified_at=?, cover_url=?, "
             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (
                 next_owned,
@@ -18978,6 +19125,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
                 next_copy_condition,
                 next_inventory_status,
                 next_last_verified_at,
+                next_cover_url,
                 candidate_id,
             ),
         )
@@ -18994,6 +19142,27 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         ):
             sync_primary_copy_from_parent(con, candidate_id=candidate_id)
         status = str(existing["status"] or "")
+        is_user_cover_now = (
+            payload.cover_url is not None
+            if cover_url_updated
+            else bool(
+                con.execute(
+                    "SELECT 1 FROM metadata_field_provenance "
+                    "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url' AND provider='user' LIMIT 1",
+                    (candidate_id,),
+                ).fetchone()
+            )
+        )
+        response_cover_url = (
+            user_safe_cover_url(next_cover_url)
+            if is_user_cover_now
+            else fallback_cover_url(
+                str(existing["title"] or ""),
+                str(existing["author"] or ""),
+                next_cover_url,
+                str(existing["source_url"] or ""),
+            )
+        )
     return {
         "id": candidate_id,
         "owned": bool(next_owned),
@@ -19013,6 +19182,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         "copy_condition": next_copy_condition,
         "inventory_status": next_inventory_status,
         "last_verified_at": next_last_verified_at,
+        "cover_url": response_cover_url,
         "status": status,
         "job_id": None,
     }
@@ -22415,6 +22585,55 @@ async def search_check_book(
     return {
         "query": cleaned_query,
         "results": annotated,
+    }
+
+
+@app.get("/api/covers/search")
+async def search_covers(
+    q: Annotated[str, Query(max_length=300)] = "",
+    title: Annotated[str, Query(max_length=300)] = "",
+    author: Annotated[str, Query(max_length=200)] = "",
+    isbn: Annotated[str, Query(max_length=32)] = "",
+    openlibrary_work_id: Annotated[str, Query(max_length=100)] = "",
+    limit: Annotated[int, Query(ge=1, le=24)] = 12,
+):
+    """Search Open Library and Google Books for deduplicated alternate edition covers."""
+    cleaned_query = " ".join(q.split()).strip()
+    cleaned_title = " ".join(title.split()).strip()
+    cleaned_author = " ".join(author.split()).strip()
+    cleaned_isbn = isbn.strip()
+    cleaned_work_id = openlibrary_work_id.strip()
+    if not any((cleaned_query, cleaned_title, cleaned_isbn, cleaned_work_id)):
+        raise HTTPException(
+            400,
+            "Provide a title, author, ISBN, search query, or Open Library work ID.",
+        )
+    if cleaned_isbn and not canonical_isbn(cleaned_isbn):
+        raise HTTPException(
+            400,
+            "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
+        )
+    if cleaned_query and looks_like_isbn_query(cleaned_query) and not canonical_isbn(cleaned_query):
+        raise HTTPException(
+            400,
+            "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
+        )
+    private = await asyncio.to_thread(private_settings)
+    google_books_api_key = str(
+        private.get("association_google_books_api_key") or ""
+    ).strip()
+    results = await search_alternate_covers(
+        cleaned_query,
+        title=cleaned_title,
+        author=cleaned_author,
+        isbn=cleaned_isbn,
+        openlibrary_work_id=cleaned_work_id,
+        limit=limit,
+        google_books_api_key=google_books_api_key,
+    )
+    return {
+        "query": cleaned_query or cleaned_isbn or " ".join(part for part in (cleaned_title, cleaned_author) if part).strip(),
+        "results": results,
     }
 
 

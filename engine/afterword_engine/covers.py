@@ -401,6 +401,84 @@ def safe_cover_url(
     return _safe_parsed_cover_url(_parse_cover_url(value), source_url, feed_url)
 
 
+MAX_USER_COVER_URL_LENGTH = 1000
+
+
+def validate_user_cover_url(value: object) -> str | None:
+    """Validate a user-supplied custom cover URL.
+
+    Returns ``None`` when ``value`` is ``None`` or blank (meaning reset to
+    automatic cover selection).  Non-empty values must be public HTTPS URLs
+    without embedded credentials, localhost/internal targets, or raw IP
+    addresses.  The engine never fetches these URLs server-side.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("cover_url must be a valid HTTPS URL or null.")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_USER_COVER_URL_LENGTH:
+        raise ValueError(
+            f"cover_url must be {MAX_USER_COVER_URL_LENGTH:,} characters or fewer."
+        )
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("cover_url must be a valid HTTPS URL without whitespace or control characters.")
+    parsed = _parse_cover_url(cleaned)
+    if parsed is None:
+        raise ValueError("cover_url must be a valid HTTPS URL.")
+    if parsed.scheme.casefold() != "https":
+        raise ValueError("cover_url must use https://.")
+    if (
+        parsed.username
+        or parsed.password
+        or b"@" in parsed.netloc
+        or "@" in (urlparse(cleaned).netloc or "")
+    ):
+        raise ValueError("cover_url must not include embedded credentials.")
+    if not parsed.host:
+        raise ValueError("cover_url must include a public hostname.")
+    host = parsed.host.casefold().rstrip(".")
+    bare_host = host.strip("[]")
+    if (
+        not bare_host
+        or bare_host == "localhost"
+        or bare_host.endswith(".localhost")
+    ):
+        raise ValueError("cover_url must not target localhost.")
+    try:
+        ipaddress.ip_address(bare_host)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("cover_url must use a domain name rather than a raw IP address.")
+    domain, _, suffix = bare_host.rpartition(".")
+    if (
+        not domain
+        or not suffix
+        or suffix.isdecimal()
+        or suffix in {"local", "localhost", "internal"}
+    ):
+        raise ValueError("cover_url must use a public domain name.")
+    if all(
+        part.isdecimal() or part.startswith(("0x", "0X"))
+        for part in bare_host.split(".")
+        if part
+    ):
+        raise ValueError("cover_url must use a domain name rather than a raw IP address.")
+    serialized = str(parsed)
+    return str(parsed.copy_with(fragment=None)) if "#" in serialized else serialized
+
+
+def user_safe_cover_url(value: object) -> str:
+    """Return a validated user-supplied HTTPS cover URL or an empty string."""
+    try:
+        return validate_user_cover_url(value) or ""
+    except ValueError:
+        return ""
+
+
 def _usable_cover_url(
     supplied: object,
     source_url: str | Iterable[str] = "",
@@ -2310,4 +2388,218 @@ async def search_catalog_books(
             by_title_author[ta_key] = entry
 
     return deduped[:bounded_limit]
+
+
+def _normalized_cover_dedupe_key(url: str) -> str:
+    parsed = _parse_cover_url(url)
+    if parsed is None:
+        return url.strip()
+    normalized = parsed.copy_with(
+        scheme=parsed.scheme.casefold(),
+        host=(parsed.host or "").casefold().rstrip("."),
+        fragment=None,
+    )
+    return str(normalized)
+
+
+async def _fetch_openlibrary_work_covers(
+    work_id: str,
+    client: httpx.AsyncClient,
+    *,
+    limit: int = 12,
+) -> list[dict[str, object]]:
+    """Fetch all valid cover artwork URLs listed on an Open Library work record."""
+    normalized_id = _normalized_openlibrary_work_id(work_id)
+    if not normalized_id:
+        return []
+    canonical_work_path = f"/works/{normalized_id}"
+    try:
+        response = await _openlibrary_request(
+            client, f"{OPEN_LIBRARY_WEB}{canonical_work_path}.json"
+        )
+        if response.is_error:
+            return []
+        payload = response.json()
+    except Exception:
+        return []
+    if not isinstance(payload, dict):
+        return []
+    raw_covers = payload.get("covers")
+    if not isinstance(raw_covers, list):
+        return []
+    work_title = _clean_metadata_text(payload.get("title"), 300)
+    results: list[dict[str, object]] = []
+    for raw_cover_id in raw_covers:
+        cover_url = cover_url_from_open_library(raw_cover_id)
+        if not cover_url or is_weak_cover_url(cover_url):
+            continue
+        results.append(
+            {
+                "cover_url": cover_url,
+                "provider": "openlibrary",
+                "provider_id": canonical_work_path,
+                "label": "Open Library edition",
+                "title": work_title,
+                "author": "",
+                "isbn": None,
+                "publish_year": None,
+            }
+        )
+        if len(results) >= limit:
+            break
+    return results
+
+
+async def search_alternate_covers(
+    query: str = "",
+    *,
+    title: str = "",
+    author: str = "",
+    isbn: str = "",
+    openlibrary_work_id: str = "",
+    limit: int = 12,
+    client: httpx.AsyncClient | None = None,
+    google_books_api_key: str = "",
+) -> list[dict[str, object]]:
+    """Return deduplicated alternate edition cover URLs from Open Library and Google Books."""
+    cleaned_query = " ".join(str(query or "").split()).strip()
+    cleaned_title = " ".join(str(title or "").split()).strip()
+    cleaned_author = " ".join(str(author or "").split()).strip()
+    cleaned_isbn = str(isbn or "").strip()
+    cleaned_work_id = _normalized_openlibrary_work_id(openlibrary_work_id)
+    bounded_limit = max(1, min(int(limit), 24))
+
+    isbn13_q, isbn10_q = isbn_parts(cleaned_isbn or cleaned_query)
+    isbn_query = isbn13_q or isbn10_q
+    effective_query = (
+        cleaned_query
+        or isbn_query
+        or " ".join(part for part in (cleaned_title, cleaned_author) if part).strip()
+    )
+    if not effective_query and not cleaned_work_id:
+        return []
+
+    async def _run(active_client: httpx.AsyncClient) -> list[dict[str, object]]:
+        work_covers: list[dict[str, object]] = []
+        if cleaned_work_id:
+            work_covers = await _fetch_openlibrary_work_covers(
+                cleaned_work_id,
+                active_client,
+                limit=bounded_limit,
+            )
+        ol_matches: list[dict[str, object]] = []
+        gb_matches: list[dict[str, object]] = []
+        if effective_query:
+            ol_matches, gb_matches = await asyncio.gather(
+                _search_open_library_matches(
+                    effective_query,
+                    isbn_query=isbn_query,
+                    limit=min(bounded_limit, 10),
+                    client=active_client,
+                ),
+                _search_google_books_matches(
+                    effective_query,
+                    isbn_query=isbn_query,
+                    limit=min(bounded_limit, 10),
+                    client=active_client,
+                    google_books_api_key=google_books_api_key,
+                ),
+            )
+        # If no explicit Open Library work ID was supplied, expand the top
+        # matching Open Library work so readers see all edition covers for it.
+        if not cleaned_work_id and ol_matches:
+            for match in ol_matches:
+                candidate_work_id = _normalized_openlibrary_work_id(
+                    match.get("openlibrary_work_id") or match.get("provider_id")
+                )
+                if not candidate_work_id:
+                    continue
+                if cleaned_title and not _title_matches(
+                    cleaned_title, match.get("title")
+                ):
+                    continue
+                work_covers = await _fetch_openlibrary_work_covers(
+                    candidate_work_id,
+                    active_client,
+                    limit=bounded_limit,
+                )
+                if work_covers:
+                    break
+
+        combined: list[dict[str, object]] = []
+        seen_urls: set[str] = set()
+
+        def _append_option(
+            raw_url: object,
+            *,
+            provider: str,
+            provider_id: str = "",
+            label: str = "",
+            item_title: object = "",
+            item_author: object = "",
+            item_isbn: object = None,
+            publish_year: object = None,
+        ) -> None:
+            if len(combined) >= bounded_limit:
+                return
+            safe_url = safe_cover_url(raw_url)
+            if not safe_url or is_weak_cover_url(safe_url):
+                return
+            dedupe_key = _normalized_cover_dedupe_key(safe_url)
+            if dedupe_key in seen_urls:
+                return
+            seen_urls.add(dedupe_key)
+            combined.append(
+                {
+                    "cover_url": safe_url,
+                    "provider": provider,
+                    "provider_id": provider_id,
+                    "label": label,
+                    "title": str(item_title or "").strip(),
+                    "author": str(item_author or "").strip(),
+                    "isbn": str(item_isbn or "").strip() or None,
+                    "publish_year": publish_year if isinstance(publish_year, int) else None,
+                }
+            )
+
+        for option in work_covers:
+            _append_option(
+                option.get("cover_url"),
+                provider="openlibrary",
+                provider_id=str(option.get("provider_id") or ""),
+                label=str(option.get("label") or "Open Library edition"),
+                item_title=option.get("title") or cleaned_title,
+                item_author=option.get("author") or cleaned_author,
+                item_isbn=option.get("isbn"),
+                publish_year=option.get("publish_year"),
+            )
+        for match in ol_matches:
+            _append_option(
+                match.get("cover_url"),
+                provider="openlibrary",
+                provider_id=str(match.get("provider_id") or ""),
+                label="Open Library",
+                item_title=match.get("title"),
+                item_author=match.get("author"),
+                item_isbn=match.get("isbn13") or match.get("isbn10"),
+                publish_year=match.get("publish_year"),
+            )
+        for match in gb_matches:
+            _append_option(
+                match.get("cover_url"),
+                provider="google_books",
+                provider_id=str(match.get("provider_id") or ""),
+                label="Google Books",
+                item_title=match.get("title"),
+                item_author=match.get("author"),
+                item_isbn=match.get("isbn13") or match.get("isbn10"),
+                publish_year=match.get("publish_year"),
+            )
+        return combined
+
+    if client is None:
+        async with metadata_client() as owned_client:
+            return await _run(owned_client)
+    return await _run(client)
+
 

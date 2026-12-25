@@ -127,6 +127,7 @@ from .database import (
     RestoreEpochError,
     _CANDIDATE_SOURCE_PRIORITY_ORDER,
     bind_request_restore_epoch,
+    candidate_has_user_cover,
     candidate_without_user_links_sql,
     database_lock,
     demote_orphaned_recommended_candidates,
@@ -7382,7 +7383,7 @@ def _persist_read_metadata_attempt(
         existing = con.execute("SELECT * FROM read_metadata WHERE read_id=?", (read_id,)).fetchone()
         if existing and existing["identity_hash"] != identity_hash:
             con.execute(
-                "DELETE FROM metadata_field_provenance WHERE entity_type='read' AND entity_id=?",
+                "DELETE FROM metadata_field_provenance WHERE entity_type='read' AND entity_id=? AND provider!='user'",
                 (read_id,),
             )
             con.execute("DELETE FROM read_metadata WHERE read_id=?", (read_id,))
@@ -13267,8 +13268,10 @@ def _persist_missing_candidate_metadata(
             )
             metadata_provider = str(item.get("_metadata_provider", "") or "")
             metadata_provider_id = str(item.get("_metadata_provider_id", "") or "")
+            has_user_cover = candidate_has_user_cover(con, int(item["id"]))
             cover_changed = bool(
-                cover_url
+                not has_user_cover
+                and cover_url
                 and not is_weak_cover_url(cover_url)
                 and (
                     not previous.get("cover_url")
@@ -13653,11 +13656,12 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             for prov in existing_cover_prov_rows
             if str(prov["provider"] or "").strip()
         }
+        existing_has_user_cover = "user" in existing_cover_providers
         existing_has_catalog_cover = any(
-            provider not in {"source", "penguinrandomhouse"}
+            provider not in {"source", "penguinrandomhouse", "user"}
             for provider in existing_cover_providers
         )
-        if not has_incoming_real_cover:
+        if existing_has_user_cover or not has_incoming_real_cover:
             allow_cover_update = False
         elif not has_existing_real_cover:
             allow_cover_update = True

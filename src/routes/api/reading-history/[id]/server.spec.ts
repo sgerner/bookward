@@ -290,4 +290,65 @@ describe("PUT /api/reading-history/[id] proxy tags", () => {
     ).toBe(400);
     expect(mockedEngine).not.toHaveBeenCalled();
   });
+
+  it("forwards valid cover_url updates, clears blanks to null, and rejects invalid cover URLs", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 7,
+      title: "Dune",
+      author: "Frank Herbert",
+      rating: 5,
+      read_at: "2026-01-02",
+      source: "manual",
+      created_at: "2026-01-02T00:00:00Z",
+      cover_url: "https://covers.openlibrary.org/b/id/7777-L.jpg",
+      job_id: null,
+    });
+
+    const response = await PUT(
+      makeEvent("7", {
+        cover_url: " https://covers.openlibrary.org/b/id/7777-L.jpg ",
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngine).toHaveBeenCalledWith("/api/reading-history/7", {
+      method: "PUT",
+      body: JSON.stringify({
+        cover_url: "https://covers.openlibrary.org/b/id/7777-L.jpg",
+      }),
+    });
+    const body = await response.json();
+    expect(body.item.cover_url).toBe(
+      "https://covers.openlibrary.org/b/id/7777-L.jpg",
+    );
+
+    mockedEngine.mockResolvedValueOnce({
+      id: 7,
+      title: "Dune",
+      author: "Frank Herbert",
+      rating: 5,
+      read_at: "2026-01-02",
+      source: "manual",
+      created_at: "2026-01-02T00:00:00Z",
+      cover_url: null,
+      job_id: null,
+    });
+    const resetResp = await PUT(makeEvent("7", { cover_url: null }));
+    expect(resetResp.status).toBe(200);
+    expect(mockedEngine).toHaveBeenLastCalledWith("/api/reading-history/7", {
+      method: "PUT",
+      body: JSON.stringify({ cover_url: null }),
+    });
+
+    mockedEngine.mockReset();
+    expect(
+      (await PUT(makeEvent("7", { cover_url: "http://example.org/cover.jpg" })))
+        .status,
+    ).toBe(400);
+    expect(
+      (await PUT(makeEvent("7", { cover_url: "https://localhost/cover.jpg" })))
+        .status,
+    ).toBe(400);
+    expect(mockedEngine).not.toHaveBeenCalled();
+  });
 });

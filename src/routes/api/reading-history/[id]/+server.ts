@@ -44,6 +44,7 @@ import {
   type BookPace,
 } from "#lib/mood-pace.js";
 import { parsePersonalTagsPayload } from "#lib/personal-tags.js";
+import { parseCoverUrlPayload } from "#lib/cover-url.js";
 import {
   parseReviewDimensionsPayload,
   type ReviewDimensions,
@@ -83,6 +84,7 @@ type ReadingHistoryRatingResponse = {
   moods?: BookMood[];
   pace?: BookPace | null;
   content_warnings?: string | null;
+  cover_url?: string | null;
   completions?: ReadCompletion[];
   job_id: string | null;
 };
@@ -190,6 +192,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
   );
   const hasMoods = Object.prototype.hasOwnProperty.call(record, "moods");
   const hasPace = Object.prototype.hasOwnProperty.call(record, "pace");
+  const hasCoverUrl = Object.prototype.hasOwnProperty.call(record, "cover_url");
   if (
     !hasRating &&
     !hasReadAt &&
@@ -214,7 +217,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasCountry &&
     !hasAudioMinutes &&
     !hasMoods &&
-    !hasPace
+    !hasPace &&
+    !hasCoverUrl
   ) {
     return Response.json({ message: RATING_VALIDATION_MESSAGE }, { status: 400 });
   }
@@ -244,6 +248,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     audio_minutes?: number | null;
     moods?: BookMood[];
     pace?: BookPace | null;
+    cover_url?: string | null;
     timezone?: string;
   } = {};
   if (hasRating) {
@@ -460,6 +465,13 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       return Response.json({ message: parsedPace.message }, { status: 400 });
     }
     payload.pace = parsedPace.value;
+  }
+  if (hasCoverUrl) {
+    const parsedCoverUrl = parseCoverUrlPayload(record.cover_url);
+    if (!parsedCoverUrl.ok) {
+      return Response.json({ message: parsedCoverUrl.message }, { status: 400 });
+    }
+    payload.cover_url = parsedCoverUrl.value;
   }
   if (timezone) payload.timezone = timezone;
 

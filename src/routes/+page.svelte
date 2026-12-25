@@ -133,6 +133,8 @@
   } from "#lib/book-loans.js";
   import BookLoanControls from "#lib/components/reader/BookLoanControls.svelte";
   import BookAwardControls from "#lib/components/reader/BookAwardControls.svelte";
+  import BookCoverPicker from "#lib/components/reader/BookCoverPicker.svelte";
+  import { normalizeCoverUrl } from "#lib/cover-url.js";
   import BookShelfAcquisitionControls from "#lib/components/reader/BookShelfAcquisitionControls.svelte";
   import BookMoodPaceControls from "#lib/components/reader/BookMoodPaceControls.svelte";
   import {
@@ -1988,6 +1990,8 @@
   >({});
   let bookMoodsOverrides = $state<Record<number, BookMood[]>>({});
   let bookPaceOverrides = $state<Record<number, BookPace | null>>({});
+  let bookCoverUrlOverrides = $state<Record<number, string>>({});
+  let openCoverPickerBookId = $state<number | null>(null);
   let bookDnfOverrides = $state<
     Record<number, { dnf_reason: DnfReason | null; affects_taste: boolean | null }>
   >({});
@@ -3155,6 +3159,10 @@
       book.id in bookContentWarningsOverrides
         ? bookContentWarningsOverrides[book.id]
         : undefined;
+    const coverUrlOverride =
+      book.id in bookCoverUrlOverrides
+        ? bookCoverUrlOverrides[book.id]
+        : undefined;
     const patched =
       status === undefined &&
       note === undefined &&
@@ -3176,7 +3184,8 @@
       loanOverride === undefined &&
       awardOverride === undefined &&
       copyOverride === undefined &&
-      contentWarningsOverride === undefined
+      contentWarningsOverride === undefined &&
+      coverUrlOverride === undefined
         ? book
         : {
             ...book,
@@ -3214,6 +3223,9 @@
               : {}),
             ...(moodsOverride !== undefined ? { moods: moodsOverride } : {}),
             ...(paceOverride !== undefined ? { pace: paceOverride } : {}),
+            ...(coverUrlOverride !== undefined
+              ? { cover_url: coverUrlOverride }
+              : {}),
             ...(dnfOverride !== undefined
               ? {
                   dnf_reason: dnfOverride.dnf_reason,
@@ -3289,6 +3301,10 @@
       book.id in bookContentWarningsOverrides
         ? bookContentWarningsOverrides[book.id]
         : undefined;
+    const coverUrlOverride =
+      book.id in bookCoverUrlOverrides
+        ? bookCoverUrlOverrides[book.id]
+        : undefined;
     const nextBook =
       status === undefined &&
       note === undefined &&
@@ -3310,7 +3326,8 @@
       loanOverride === undefined &&
       awardOverride === undefined &&
       copyOverride === undefined &&
-      contentWarningsOverride === undefined
+      contentWarningsOverride === undefined &&
+      coverUrlOverride === undefined
         ? book
         : {
             ...book,
@@ -3348,6 +3365,9 @@
               : {}),
             ...(moodsOverride !== undefined ? { moods: moodsOverride } : {}),
             ...(paceOverride !== undefined ? { pace: paceOverride } : {}),
+            ...(coverUrlOverride !== undefined
+              ? { cover_url: coverUrlOverride }
+              : {}),
             ...(dnfOverride !== undefined
               ? {
                   dnf_reason: dnfOverride.dnf_reason,
@@ -3436,6 +3456,8 @@
     bookShelfAcquisitionOverrides = {};
     bookMoodsOverrides = {};
     bookPaceOverrides = {};
+    bookCoverUrlOverrides = {};
+    openCoverPickerBookId = null;
     bookDnfOverrides = {};
     openDnfSelectorBookId = null;
     dnfDraftReason = null;
@@ -5103,6 +5125,7 @@
       last_verified_at?: string | null;
       moods?: BookMood[];
       pace?: BookPace | null;
+      cover_url?: string | null;
     },
   ): Promise<boolean> {
     if (pendingBookMetadataIds.has(book.id)) return false;
@@ -5133,6 +5156,8 @@
     const prevMoodsOverride = bookMoodsOverrides[book.id];
     const hadPaceOverride = book.id in bookPaceOverrides;
     const prevPaceOverride = bookPaceOverrides[book.id];
+    const hadCoverUrlOverride = book.id in bookCoverUrlOverrides;
+    const prevCoverUrlOverride = bookCoverUrlOverrides[book.id];
     const hasShelfAcquisitionPatch =
       patch.shelf_location !== undefined ||
       patch.acquisition_source !== undefined ||
@@ -5236,6 +5261,12 @@
         [book.id]: normalizePace(patch.pace),
       };
     }
+    if (patch.cover_url !== undefined) {
+      bookCoverUrlOverrides = {
+        ...bookCoverUrlOverrides,
+        [book.id]: normalizeCoverUrl(patch.cover_url) ?? "",
+      };
+    }
 
     try {
       const response = await fetch(`/api/recommendations/${book.id}/metadata`, {
@@ -5264,6 +5295,7 @@
         last_verified_at?: string | null;
         moods?: BookMood[];
         pace?: BookPace | null;
+        cover_url?: string | null;
         message?: string;
         detail?: string;
       };
@@ -5386,7 +5418,19 @@
           [book.id]: normalizePace(payload.pace),
         };
       }
-      if (patch.inventory_status !== undefined) {
+      if ("cover_url" in payload) {
+        bookCoverUrlOverrides = {
+          ...bookCoverUrlOverrides,
+          [book.id]: normalizeCoverUrl(payload.cover_url) ?? "",
+        };
+      }
+      if (patch.cover_url !== undefined) {
+        announceActionSuccess(
+          patch.cover_url !== null
+            ? `Updated cover for ${book.title}.`
+            : `Reset cover for ${book.title} to automatic.`,
+        );
+      } else if (patch.inventory_status !== undefined) {
         announceActionSuccess(
           patch.inventory_status === "present"
             ? `Verified ${book.title} present on shelf.`
@@ -5475,6 +5519,12 @@
         if (hadPaceOverride) rolledBack[book.id] = prevPaceOverride;
         else delete rolledBack[book.id];
         bookPaceOverrides = rolledBack;
+      }
+      if (patch.cover_url !== undefined) {
+        const rolledBack = { ...bookCoverUrlOverrides };
+        if (hadCoverUrlOverride) rolledBack[book.id] = prevCoverUrlOverride;
+        else delete rolledBack[book.id];
+        bookCoverUrlOverrides = rolledBack;
       }
       const message = clientFetchErrorMessage(
         error,
@@ -17809,6 +17859,12 @@
                       ariaControls={`book-rationale-${book.id}`}
                       class="aspect-[2/3] self-start"
                       onclick={() => toggleRecommendationDetails(book.id)}
+                      onEditCover={() => {
+                        openCoverPickerBookId =
+                          openCoverPickerBookId === book.id ? null : book.id;
+                      }}
+                      editCoverExpanded={openCoverPickerBookId === book.id}
+                      editCoverControls={`cover-picker-recommendation-${book.id}`}
                     >
                       {#if book.cover_url}<img
                           class="absolute inset-0 h-full w-full scale-105 object-cover opacity-75 blur-[2px] sm:scale-100 sm:opacity-100 sm:blur-none sm:transition sm:duration-500 sm:group-hover:scale-[1.05]"
@@ -18646,6 +18702,28 @@
                     <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{bookMetaError}</p>
                   {/if}
                 {/if}
+                <BookCoverPicker
+                  itemId={book.id}
+                  scope="recommendation"
+                  bookTitle={book.title}
+                  bookAuthor={book.author}
+                  isbn={book.isbn13 ?? book.isbn10 ?? null}
+                  coverUrl={book.cover_url || null}
+                  pending={pendingBookMetadataIds.has(book.id)}
+                  error={bookMetadataErrors[book.id] ?? ""}
+                  {profileHeaders}
+                  open={openCoverPickerBookId === book.id}
+                  triggerClass="sm:hidden"
+                  onOpenChange={(nextOpen) => {
+                    openCoverPickerBookId = nextOpen
+                      ? book.id
+                      : openCoverPickerBookId === book.id
+                        ? null
+                        : openCoverPickerBookId;
+                  }}
+                  onSave={(nextCoverUrl) =>
+                    updateBookOwnedAndFormat(book, { cover_url: nextCoverUrl })}
+                />
                 {#if book.status === "saved" || book.status === "imported" || book.status === "maybe_later" || book.status === "rejected" || book.status === "dnf"}
                   {@const savedNote = book.note ?? ""}
                   {@const noteEditorOpen = openBookNoteIds.has(book.id)}
