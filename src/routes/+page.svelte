@@ -44,6 +44,7 @@
     Tag,
     ThumbsDown,
     TriangleAlert,
+    Trophy,
     Upload,
     UserCheck,
     UserMinus,
@@ -465,6 +466,7 @@
   } from "#lib/components/reader/types.js";
   import type AuthorBacklistModalType from "#lib/components/reader/AuthorBacklistModal.svelte";
   import type BookCompareModalType from "#lib/components/reader/BookCompareModal.svelte";
+  import type ShortlistBracketModalType from "#lib/components/reader/ShortlistBracketModal.svelte";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
   import {
     MAX_COMPARE_BOOKS,
@@ -472,6 +474,11 @@
     canCompareBookCount,
     resolveComparedBooks,
   } from "#lib/book-compare.js";
+  import {
+    MAX_BRACKET_BOOKS,
+    MIN_BRACKET_BOOKS,
+    canBracketBookCount,
+  } from "#lib/shortlist-bracket.js";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
   import AssignToPromptControl from "#lib/components/reader/AssignToPromptControl.svelte";
@@ -692,6 +699,7 @@
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
   let AuthorBacklistModalComponent = $state<typeof AuthorBacklistModalType | null>(null);
   let BookCompareModalComponent = $state<typeof BookCompareModalType | null>(null);
+  let ShortlistBracketModalComponent = $state<typeof ShortlistBracketModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
   type AuthorModalTarget = { author: string; key?: string | null };
@@ -709,6 +717,7 @@
   let markReadModalPromise: Promise<typeof MarkReadModalType> | null = null;
   let authorBacklistModalPromise: Promise<typeof AuthorBacklistModalType> | null = null;
   let bookCompareModalPromise: Promise<typeof BookCompareModalType> | null = null;
+  let shortlistBracketModalPromise: Promise<typeof ShortlistBracketModalType> | null = null;
   let librarrModalPromise: Promise<typeof LibrarrModalType> | null = null;
 
   function loadSourcesView() {
@@ -832,6 +841,24 @@
         throw error;
       });
     return bookCompareModalPromise;
+  }
+
+  function loadShortlistBracketModal() {
+    if (ShortlistBracketModalComponent) {
+      return Promise.resolve(ShortlistBracketModalComponent);
+    }
+    shortlistBracketModalPromise ??= import(
+      "#lib/components/reader/ShortlistBracketModal.svelte"
+    )
+      .then((mod) => {
+        ShortlistBracketModalComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        shortlistBracketModalPromise = null;
+        throw error;
+      });
+    return shortlistBracketModalPromise;
   }
 
   function openAuthorBacklistModal(
@@ -1914,6 +1941,8 @@
   let shortlistBulkBarEl = $state<HTMLElement | null>(null);
   let shortlistBulkSelectAllButtonEl = $state<HTMLButtonElement | null>(null);
   let shortlistBulkCompareButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBracketButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkBracketButtonEl = $state<HTMLButtonElement | null>(null);
   let shortlistBulkClearButtonEl = $state<HTMLButtonElement | null>(null);
   let shortlistBulkDoneButtonEl = $state<HTMLButtonElement | null>(null);
   let shortlistBulkUndoCounter = 0;
@@ -1922,6 +1951,11 @@
   let compareModalOpener = $state<Element | null>(null);
   let compareModalError = $state("");
   let compareModalErrorBookId = $state<number | null>(null);
+  let bracketModalOpen = $state(false);
+  let bracketModalLaunchMode = $state<"toolbar" | "selection">("toolbar");
+  let bracketModalSelectedIds = $state<number[]>([]);
+  let bracketModalOpener = $state<Element | null>(null);
+  let bracketModalError = $state("");
   let apiTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
   let revealedApiToken = $state<string | null>(null);
   let feedTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
@@ -12541,9 +12575,23 @@
   const canCompareSelectedShortlist = $derived(
     canCompareBookCount(selectedShortlistCount),
   );
+  const canBracketSelectedShortlist = $derived(
+    canBracketBookCount(selectedShortlistCount),
+  );
   const comparedBooks = $derived(
     resolveComparedBooks(shortlistBooks, comparedBookIds),
   );
+  const bracketSelectedBooks = $derived.by(() => {
+    if (bracketModalSelectedIds.length === 0) return [] as PageBook[];
+    const idSet = new Set<number>(bracketModalSelectedIds);
+    const resolved: PageBook[] = [];
+    for (const book of shortlistBooks) {
+      if (!idSet.has(book.id)) continue;
+      resolved.push(book);
+      if (resolved.length >= MAX_BRACKET_BOOKS) break;
+    }
+    return resolved;
+  });
   const selectedShortlistTags = $derived.by(() => {
     if (!selectedShortlistIds.size) return [] as string[];
     const selectedBooks = shortlistBooks.filter((book) =>
@@ -12553,7 +12601,7 @@
   });
 
   $effect(() => {
-    if (activeView !== "saved" && (shortlistSelectMode || selectedShortlistIds.size > 0 || compareModalOpen)) {
+    if (activeView !== "saved" && (shortlistSelectMode || selectedShortlistIds.size > 0 || compareModalOpen || bracketModalOpen)) {
       shortlistSelectMode = false;
       selectedShortlistIds = new Set();
       shortlistBulkTagInput = "";
@@ -12566,6 +12614,10 @@
       compareModalOpener = null;
       compareModalError = "";
       compareModalErrorBookId = null;
+      bracketModalOpen = false;
+      bracketModalSelectedIds = [];
+      bracketModalOpener = null;
+      bracketModalError = "";
     }
   });
 
@@ -12657,6 +12709,101 @@
     const target = comparedBooks.find((candidate) => candidate.id === book.id);
     if (!target) return;
     closeBookCompareModal();
+    await tick();
+    openMarkRead(target);
+  }
+
+  function resolveShortlistBracketFallback(): HTMLElement | null {
+    if (
+      bracketModalLaunchMode === "selection" &&
+      shortlistBulkBracketButtonEl !== null &&
+      !shortlistBulkBracketButtonEl.disabled
+    ) {
+      return shortlistBulkBracketButtonEl;
+    }
+    if (
+      shortlistBracketButtonEl !== null &&
+      !shortlistBracketButtonEl.disabled
+    ) {
+      return shortlistBracketButtonEl;
+    }
+    return pickOneButtonEl ?? shortlistBulkDoneButtonEl ?? shortlistSelectToggleButtonEl;
+  }
+
+  function openShortlistBracketFromToolbar() {
+    if (shortlistBooks.length < MIN_BRACKET_BOOKS) return;
+    bracketModalError = "";
+    shortlistPositionAnnouncement = "";
+    bracketModalLaunchMode = "toolbar";
+    bracketModalSelectedIds = [];
+    bracketModalOpener =
+      shortlistBracketButtonEl ??
+      (typeof document !== "undefined" ? document.activeElement : null);
+    bracketModalOpen = true;
+    if (!ShortlistBracketModalComponent) {
+      void loadShortlistBracketModal().catch(() => {
+        bracketModalOpen = false;
+        announceActionError("Shortlist bracket dialog could not be loaded.");
+      });
+    }
+  }
+
+  function openShortlistBracketFromSelection() {
+    const selectedInOrder = shortlistBooks.filter((book) =>
+      selectedShortlistIds.has(book.id),
+    );
+    if (!canBracketBookCount(selectedInOrder.length)) {
+      shortlistBulkError = `Select between ${MIN_BRACKET_BOOKS} and ${MAX_BRACKET_BOOKS} books to start a bracket.`;
+      return;
+    }
+    shortlistBulkError = "";
+    bracketModalError = "";
+    shortlistPositionAnnouncement = "";
+    bracketModalLaunchMode = "selection";
+    bracketModalSelectedIds = selectedInOrder
+      .slice(0, MAX_BRACKET_BOOKS)
+      .map((book) => book.id);
+    bracketModalOpener =
+      shortlistBulkBracketButtonEl ??
+      (typeof document !== "undefined" ? document.activeElement : null);
+    bracketModalOpen = true;
+    if (!ShortlistBracketModalComponent) {
+      void loadShortlistBracketModal().catch(() => {
+        bracketModalOpen = false;
+        bracketModalSelectedIds = [];
+        shortlistBulkError = "Shortlist bracket dialog could not be loaded.";
+        announceActionError(shortlistBulkError);
+      });
+    }
+  }
+
+  function closeShortlistBracketModal() {
+    bracketModalOpen = false;
+    bracketModalSelectedIds = [];
+    bracketModalOpener = null;
+    bracketModalError = "";
+  }
+
+  function handleBracketMoveToTop(book: { id: number }) {
+    const target = shortlistBooks.find((candidate) => candidate.id === book.id);
+    if (!target) return;
+    bracketModalError = "";
+    return updateShortlistPosition(target, 1, "top", {
+      restoreCardFocus: false,
+      onError: (message) => {
+        if (bracketModalOpen) {
+          bracketModalError = message;
+        } else {
+          announceActionError(message);
+        }
+      },
+    });
+  }
+
+  async function handleBracketMarkRead(book: { id: number }) {
+    const target = shortlistBooks.find((candidate) => candidate.id === book.id);
+    if (!target) return;
+    closeShortlistBracketModal();
     await tick();
     openMarkRead(target);
   }
@@ -15538,6 +15685,7 @@
             (markReadBook && MarkReadModalComponent) ||
               (authorModalTarget && AuthorBacklistModalComponent) ||
               (compareModalOpen && BookCompareModalComponent) ||
+              (bracketModalOpen && ShortlistBracketModalComponent) ||
               (librarrSearchOpen && LibrarrModalComponent) ||
               (removeReadItem && RemoveReadModalComponent),
           )}
@@ -16773,6 +16921,19 @@
                 >
                   <Shuffle size={15} aria-hidden="true" /> Pick one for me
                 </button>
+                <button
+                  bind:this={shortlistBracketButtonEl}
+                  type="button"
+                  data-shortlist-bracket-btn
+                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-secondary"
+                  disabled={shortlistBooks.length < MIN_BRACKET_BOOKS}
+                  title={shortlistBooks.length < MIN_BRACKET_BOOKS
+                    ? `Shortlist at least ${MIN_BRACKET_BOOKS} books to start a bracket`
+                    : "Narrow your shortlist with a head-to-head bracket"}
+                  onclick={openShortlistBracketFromToolbar}
+                >
+                  <Trophy size={15} aria-hidden="true" /> Bracket
+                </button>
                 {#if shortlistBooks.length > 0}
                   <button
                     bind:this={shortlistSelectToggleButtonEl}
@@ -17385,6 +17546,20 @@
                 >
                   <Columns2 size={14} aria-hidden="true" />
                   <span>Compare ({selectedShortlistCount})</span>
+                </button>
+                <button
+                  bind:this={shortlistBulkBracketButtonEl}
+                  type="button"
+                  data-shortlist-bulk-bracket-btn
+                  class={`btn btn-sm btn-reflow min-h-9 ${canBracketSelectedShortlist ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                  disabled={shortlistBulkPending || !canBracketSelectedShortlist}
+                  title={canBracketSelectedShortlist
+                    ? `Start a head-to-head bracket with ${selectedShortlistCount} selected books`
+                    : `Select ${MIN_BRACKET_BOOKS} to ${MAX_BRACKET_BOOKS} books to start a bracket`}
+                  onclick={openShortlistBracketFromSelection}
+                >
+                  <Trophy size={14} aria-hidden="true" />
+                  <span>Start bracket ({selectedShortlistCount})</span>
                 </button>
                 {#if selectedShortlistCount > 0}
                   <button
@@ -20035,6 +20210,27 @@
       onMarkRead={handleCompareMarkRead}
       onRemoveBook={removeBookFromCompare}
       onClose={closeBookCompareModal}
+    />
+  {/if}
+  {#if bracketModalOpen && ShortlistBracketModalComponent}
+    {@const ShortlistBracketModal = ShortlistBracketModalComponent}
+    <ShortlistBracketModal
+      open={bracketModalOpen}
+      shortlistBooks={shortlistBooks}
+      initialSelectedBooks={bracketSelectedBooks}
+      launchMode={bracketModalLaunchMode}
+      shortlistPositionsById={globalShortlistPositionById}
+      today={todayIsoDate}
+      speedPreferences={readingSpeedPreferences}
+      pendingPosition={pendingShortlistPosition}
+      actionError={bracketModalError}
+      statusAnnouncement={shortlistPositionAnnouncement}
+      statusAnnouncementKey={`shortlist-position-${shortlistPositionAnnouncementSeq}`}
+      opener={bracketModalOpener}
+      fallback={resolveShortlistBracketFallback}
+      onMoveToTop={handleBracketMoveToTop}
+      onMarkRead={handleBracketMarkRead}
+      onClose={closeShortlistBracketModal}
     />
   {/if}
   {#if authorModalTarget && AuthorBacklistModalComponent}
