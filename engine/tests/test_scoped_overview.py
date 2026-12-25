@@ -299,9 +299,9 @@ def test_non_discover_views_skip_runs_llm_write_transactions_and_reuse_one_conne
         assert len(payload["decisions"]) == 2
         assert payload["decisions_has_more"] is True
         assert set(payload["decision_genres"]) == {
-            "Biography",
-            "Literary Fiction",
-            "Thriller",
+            "group:Biography & memoir",
+            "group:Literary fiction",
+            "group:Mystery & thriller",
         }
         assert payload["history"] == []
     elif view == "decisions" and params.get("filter") == "read":
@@ -353,9 +353,8 @@ def test_discover_view_and_parameterless_overview_preserve_contracts(
         assert discover["recommendations"][0]["status"] == "recommended"
         assert discover["recommendations_has_more"] is True
         assert set(discover["recommendation_genres"]) == {
-            "Fantasy",
-            "Science Fiction",
-            "Space Opera",
+            "group:Fantasy",
+            "group:Science fiction",
         }
         assert discover["decisions"] == []
         assert discover["history"] == []
@@ -711,9 +710,8 @@ def test_discover_overview_exclude_genre_filters_books_impressions_and_keeps_ful
     payload = res.json()
     assert [item["id"] for item in payload["recommendations"]] == [rec_1]
     assert set(payload["recommendation_genres"]) == {
-        "Fantasy",
-        "Science Fiction",
-        "Space Opera",
+        "group:Fantasy",
+        "group:Science fiction",
     }
     assert len(payload["recommendation_run_id"]) >= 8
     assert payload["hydrated"]["discover"] is True
@@ -751,9 +749,8 @@ def test_discover_overview_exclude_genre_empty_result_and_validation_and_non_dis
         assert empty_payload["recommendations"] == []
         assert empty_payload["recommendations_has_more"] is False
         assert set(empty_payload["recommendation_genres"]) == {
-            "Fantasy",
-            "Science Fiction",
-            "Space Opera",
+            "group:Fantasy",
+            "group:Science fiction",
         }
         assert _table_counts()["recommendation_impressions"] == 0
 
@@ -901,9 +898,8 @@ def test_sources_overview_opt_in_recommendation_genres_is_lightweight_and_filter
         "history": False,
     }
     assert opt_in_payload["recommendation_genres"] == [
-        "Fantasy",
-        "Science Fiction",
-        "Space Opera",
+        "group:Fantasy",
+        "group:Science fiction",
     ]
 
     assert default_res.status_code == 200
@@ -943,7 +939,7 @@ def test_sources_overview_opt_in_recommendation_genres_matches_discover_parity_a
             score=93.0,
             source_id=disabled_source_id,
             status="recommended",
-            genres=["Solarpunk"],
+            genres=["Young Adult"],
         )
         con.execute(
             "INSERT INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
@@ -968,7 +964,7 @@ def test_sources_overview_opt_in_recommendation_genres_matches_discover_parity_a
             score=92.0,
             source_id=enabled_source_id,
             status="recommended",
-            genres=["Leaked Read Genre"],
+            genres=["Horror"],
         )
 
         # 3. Shortlist overlap -> suppressed (matches "Saved Book One" / "Saved Author").
@@ -979,7 +975,7 @@ def test_sources_overview_opt_in_recommendation_genres_matches_discover_parity_a
             score=91.5,
             source_id=enabled_source_id,
             status="recommended",
-            genres=["Leaked Shortlist Genre"],
+            genres=["Romance"],
         )
 
         # 4. Active decision overlap -> suppressed (matches "Rejected Book One" / "Rejected Author One").
@@ -990,7 +986,7 @@ def test_sources_overview_opt_in_recommendation_genres_matches_discover_parity_a
             score=90.5,
             source_id=enabled_source_id,
             status="recommended",
-            genres=["Leaked Decision Genre"],
+            genres=["Humor"],
         )
 
         # 5. Suppressed shelf overlap -> suppressed.
@@ -1005,7 +1001,7 @@ def test_sources_overview_opt_in_recommendation_genres_matches_discover_parity_a
             score=90.0,
             source_id=enabled_source_id,
             status="recommended",
-            genres=["Leaked Shelf Genre"],
+            genres=["True crime"],
         )
 
         # 6. Muted author -> suppressed.
@@ -1016,7 +1012,7 @@ def test_sources_overview_opt_in_recommendation_genres_matches_discover_parity_a
             score=89.5,
             source_id=enabled_source_id,
             status="recommended",
-            genres=["Leaked Muted Author Genre"],
+            genres=["Travel"],
         )
 
         # 7. Muted series -> suppressed.
@@ -1027,7 +1023,7 @@ def test_sources_overview_opt_in_recommendation_genres_matches_discover_parity_a
             score=89.0,
             source_id=enabled_source_id,
             status="recommended",
-            genres=["Leaked Muted Series Genre"],
+            genres=["Short stories"],
         )
 
         # 8. Muted genre -> suppressed.
@@ -1038,7 +1034,7 @@ def test_sources_overview_opt_in_recommendation_genres_matches_discover_parity_a
             score=88.5,
             source_id=enabled_source_id,
             status="recommended",
-            genres=["Banned Cozy", "Leaked Companion Genre"],
+            genres=["Banned Cozy", "Cooking"],
         )
 
         # 9. Hide-mode content warning -> suppressed.
@@ -1049,7 +1045,7 @@ def test_sources_overview_opt_in_recommendation_genres_matches_discover_parity_a
             score=88.0,
             source_id=enabled_source_id,
             status="recommended",
-            genres=["Leaked Warning Genre"],
+            genres=["LGBT"],
         )
         con.execute(
             "UPDATE candidates SET content_warnings=? WHERE id=?",
@@ -1157,10 +1153,9 @@ def test_sources_overview_opt_in_recommendation_genres_matches_discover_parity_a
     opt_in_genres = opt_in_res.json()["recommendation_genres"]
     assert opt_in_genres == discover_genres
     assert opt_in_genres == [
-        "Fantasy",
-        "Science Fiction",
-        "Solarpunk",
-        "Space Opera",
+        "group:Fantasy",
+        "group:Science fiction",
+        "group:Young adult",
     ]
     assert default_res.status_code == 200
     assert default_res.json()["recommendation_genres"] == []
@@ -1193,7 +1188,7 @@ def test_sources_overview_opt_in_recommendation_genres_preserves_duplicate_work_
             score=94.0,
             source_id=default_source_id,
             status="recommended",
-            genres=["Lower ID Newer Feedback Genre"],
+            genres=["Horror"],
         )
         higher_id = _seed_candidate(
             con,
@@ -1202,7 +1197,7 @@ def test_sources_overview_opt_in_recommendation_genres_preserves_duplicate_work_
             score=94.0,
             source_id=default_source_id,
             status="recommended",
-            genres=["Higher ID Older Feedback Genre"],
+            genres=["Romance"],
         )
         assert lower_id < higher_id
 
@@ -1269,8 +1264,8 @@ def test_sources_overview_opt_in_recommendation_genres_preserves_duplicate_work_
     assert opt_in_res.status_code == 200
     opt_in_genres = opt_in_res.json()["recommendation_genres"]
     assert opt_in_genres == discover_genres
-    assert "Lower ID Newer Feedback Genre" in opt_in_genres
-    assert "Higher ID Older Feedback Genre" not in opt_in_genres
+    assert "group:Horror" in opt_in_genres
+    assert "group:Romance" not in opt_in_genres
     assert enrichment_calls == []
 
 

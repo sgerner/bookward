@@ -202,6 +202,7 @@ describe("page actions", () => {
       "cover_url",
       "explanation",
       "first_publication_year",
+      "genre_groups",
       "genres",
       "id",
       "inventory_status",
@@ -352,6 +353,7 @@ describe("page actions", () => {
         first_publication_year: null,
         page_count: null,
         genres: ["Science Fiction"],
+        genre_groups: [],
         series_label: null,
         series_name: null,
         series_volume: null,
@@ -414,6 +416,7 @@ describe("page actions", () => {
         first_publication_year: null,
         page_count: null,
         genres: ["Fantasy"],
+        genre_groups: [],
         series_label: null,
         series_name: null,
         series_volume: null,
@@ -2221,6 +2224,48 @@ describe("page actions", () => {
         profile: { google_books_api_key_set: true },
       },
       job_ids: ["11", "12"],
+    });
+  });
+
+  it("saves and clears the install-wide Google Books key", async () => {
+    const fetchMock = vi.fn().mockImplementation(async (_url, init) => {
+      const { clear } = JSON.parse(String(init.body));
+      return new Response(
+        JSON.stringify({
+          saved: true,
+          google_books_key_source: clear ? "none" : "install",
+          google_books_install_key_set: !clear,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const submit = (body: FormData) =>
+      actions.configureInstallGoogleBooks!({
+        request: new Request("http://afterword.test", { method: "POST", body }),
+      } as never);
+
+    expect(await submit(new FormData())).toMatchObject({ status: 400 });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const save = new FormData();
+    save.set("apiKey", acceptedFixtureApiKey);
+    expect(await submit(save)).toEqual({
+      message: "Install-wide Google Books key saved.",
+      delta: {
+        profile: {
+          google_books_key_source: "install",
+          google_books_install_key_set: true,
+          google_books_install_key_unreadable: false,
+        },
+      },
+    });
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/admin/google-books-key");
+
+    const clear = new FormData();
+    clear.set("clear", "on");
+    expect(await submit(clear)).toMatchObject({
+      message: "Install-wide Google Books key cleared.",
     });
   });
 

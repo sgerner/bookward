@@ -6,6 +6,7 @@ import logging
 import sqlite3
 import sys
 
+from . import google_books_access
 from .auth_unlock import (
     format_zero_match_guidance as _format_zero_match_guidance,
     parse_unlock_ip_filter as _parse_unlock_ip_filter,
@@ -25,7 +26,12 @@ from .backups import (
     profile_restore_lock,
     restore_auth_backup,
 )
-from .database import is_profile_tombstoned
+from .database import (
+    is_profile_tombstoned,
+    private_setting,
+    transaction,
+    upsert_setting,
+)
 from .profiles import (
     auth_path,
     migrate_auth_schema,
@@ -38,6 +44,33 @@ from .tenancy import ProfileDeletedError, profile_scope
 
 LOGGER = logging.getLogger(__name__)
 _AUTH_HOLD_TARGETS = {"auth", "auth-registry"}
+
+
+def _promote_google_books_key(parser: argparse.ArgumentParser, profile_id: str) -> None:
+    """Move one profile's key to the install. The key is never printed."""
+
+    if not auth_path().is_file():
+        parser.error("Identity registry database not found.")
+    migrate_auth_schema(auth_path())
+    if profile_id not in profile_ids():
+        parser.error(f"Profile not found: {_sanitize_log_field(profile_id)}")
+    setting = google_books_access.PROFILE_KEY_SETTING
+    with profile_scope(profile_id):
+        api_key = private_setting(setting, "").strip()
+        if not api_key:
+            parser.error("That profile has no readable Google Books key")
+        google_books_access.save_install_key(api_key)
+        if google_books_access.read_install_key() != (api_key, False):
+            parser.error("The install key did not read back; the profile key was kept")
+        with transaction() as con:
+            upsert_setting(setting, "", connection=con)
+    google_books_access.recover_profiles_using_install_key(
+        retry_sparse=True, skip={profile_id}
+    )
+    print(
+        f"Saved the Google Books key from profile {profile_id} as the install-wide key "
+        "and removed the profile copy."
+    )
 
 
 def main(argv: list[str] | None = None):
@@ -72,6 +105,19 @@ def main(argv: list[str] | None = None):
         action="store_true",
         dest="unlock_all",
         help="Clear failed sign-in attempts across all accounts",
+    )
+    promote = commands.add_parser(
+        "promote-google-books-key",
+        help="Make a profile's Google Books key the install-wide key",
+    )
+    promote.add_argument(
+        "profile_id",
+        help="Profile ID that holds the key (for example 'legacy' or a user profile ID)",
+    )
+    promote.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Confirm sharing this key with every profile that has none of its own",
     )
     restore = commands.add_parser("restore", help="Restore a snapshot and revoke every session and API token")
     restore.add_argument("snapshot_id")
@@ -229,6 +275,17 @@ def main(argv: list[str] | None = None):
             f"Unlocked account {_sanitize_log_field(result['username'])}{scope_note} "
             f"(cleared {result['cleared_attempts']} failed sign-in attempts)."
         )
+        return
+    if args.command == "promote-google-books-key":
+        if not args.confirm:
+            parser.error(
+                "Promoting a key shares it with every profile that has none of its own; pass --confirm to proceed"
+            )
+        try:
+            with guard_against_offline_auth_restore():
+                _promote_google_books_key(parser, args.profile_id.strip())
+        except (ProfileDeletedError, BackupError, ValueError) as exc:
+            parser.error(str(exc))
         return
     if args.command in {"fenced", "journals", "list-fenced"}:
         entries = profiles_journal_summary()

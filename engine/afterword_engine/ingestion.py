@@ -36,6 +36,7 @@ from bs4 import (
     ProcessingInstruction,
     Tag,
 )
+from . import google_books_access
 from .author_releases import (
     AUTHOR_RELEASES_NAME,
     AUTHOR_RELEASES_URL,
@@ -121,6 +122,7 @@ from .covers import (
     resolve_openlibrary_work_metadata,
     safe_cover_url,
 )
+from . import source_fetch_state
 from .database import (
     DEFAULT_SOURCE_URLS,
     GOODREADS_SHELF_NAMES,
@@ -4799,13 +4801,14 @@ async def _wait_for_source_commit_gate() -> None:
 
 
 @asynccontextmanager
-async def _request_pinned(client, method, url, *, params=None, allow_http=False):
+async def _request_pinned(client, method, url, *, params=None, headers=None, allow_http=False):
     target = await resolve_pinned_target_async(url, allow_http=allow_http)
     async with pinned_stream_async(
         client,
         method,
         target,
         params=params,
+        headers=headers,
     ) as (response, _active_address):
         yield response
 
@@ -6819,6 +6822,16 @@ def _read_metadata_attempt_is_due(read, retry_before):
         isinstance(attempt, dict)
         and attempt.get("attempt_status") == "work_title_variant"
     )
+    if (
+        attempted < google_books_access.last_quota_reset()
+        and isinstance(traces, list)
+        and any(
+            isinstance(trace, dict)
+            and trace.get("status") == google_books_access.PAUSED_STATUS
+            for trace in traces
+        )
+    ):
+        return True
     if current_work_id and not transient:
         if cached_work_id == current_work_id:
             source_payloads = provenance.get("source_payloads", []) if isinstance(provenance, dict) else []
@@ -7346,7 +7359,9 @@ def _load_due_read_metadata_batch(limit: int) -> tuple[list[dict], str]:
     batch = due[:batch_size]
     if not batch:
         return [], ""
-    google_books_api_key = private_setting("association_google_books_api_key", "").strip()
+    google_books_api_key, _source = google_books_access.effective_api_key(
+        read_setting=private_setting
+    )
     return batch, google_books_api_key
 
 
@@ -7790,6 +7805,14 @@ async def refresh_read_metadata(
         "remaining": remaining,
     }
 
+class SourceNotModified(Exception):
+    """The server confirmed that our stored copy of a source is current."""
+
+
+# Per-scan record of fetch_bytes responses, plus validators to send with the first.
+_FETCH_EXCHANGE: ContextVar[dict | None] = ContextVar("source_fetch_exchange", default=None)
+
+
 async def _fetch_bytes_with_client(
     client,
     url: str,
@@ -7801,13 +7824,27 @@ async def _fetch_bytes_with_client(
     current_url = str(url)
     permanent_url = current_url
     still_permanent = True
+    exchange = _FETCH_EXCHANGE.get()
+    validators = exchange.pop("send", None) if exchange else None
     for _ in range(SOURCE_MAX_REDIRECTS + 1):
         async with _request_pinned(
             client,
             "GET",
             current_url,
             allow_http=allow_goodreads_http,
+            **({"headers": validators} if validators else {}),
         ) as response:
+            if validators and response.status_code == 304:
+                raise SourceNotModified
+            validators = None
+            if exchange is not None:
+                exchange["responses"].append(
+                    (
+                        response.status_code,
+                        response.headers.get("etag"),
+                        response.headers.get("last-modified"),
+                    )
+                )
             if response.is_redirect:
                 location = response.headers.get("location")
                 if not location:
@@ -12124,11 +12161,11 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
         return []
     semaphore = asyncio.Semaphore(8)
     lookup_cache = {}
-    google_books_api_key = (
-        await asyncio.to_thread(private_setting, "association_google_books_api_key", "")
-        if profile_database_path().exists()
-        else ""
-    ).strip()
+    google_books_api_key = ""
+    if profile_database_path().exists():
+        google_books_api_key, _source = await asyncio.to_thread(
+            google_books_access.effective_api_key, read_setting=private_setting
+        )
     resolve_params = inspect.signature(resolve_book_metadata).parameters
     accepts_feed_url = "feed_url" in resolve_params or any(
         param.kind == inspect.Parameter.VAR_KEYWORD for param in resolve_params.values()
@@ -12895,10 +12932,13 @@ def _candidate_metadata_retry_status(item: dict) -> str:
     has_transient = False
     has_google_transient = False
     has_google_credential_error = False
+    google_paused = False
     for trace in traces:
         if not isinstance(trace, dict):
             continue
         is_google = trace.get("provider") == "google_books"
+        if trace.get("status") == google_books_access.PAUSED_STATUS:
+            google_paused = True
         if _trace_failure_is_transient(trace):
             has_transient = True
             if is_google:
@@ -12916,6 +12956,8 @@ def _candidate_metadata_retry_status(item: dict) -> str:
         return "transient"
     if has_google_credential_error:
         return "google_books_error"
+    if google_paused:
+        return google_books_access.PAUSED_RETRY_STATUS
     return ""
 
 
@@ -13067,6 +13109,7 @@ def candidate_metadata_refresh_remaining(
             OR q.metadata_checked_at IS NULL
             OR q.metadata_checked_at<=CASE
               WHEN q.metadata_retry_status IN ('transient','google_books_transient') THEN ?
+              WHEN q.metadata_retry_status='google_books_paused' THEN ?
               WHEN c.cover_url='' OR c.cover_url LIKE '%/b/isbn/%'
                 OR c.cover_url LIKE 'https://placehold.co/%'
               THEN ? ELSE ? END{corrupted_clause}
@@ -13076,6 +13119,7 @@ def candidate_metadata_refresh_remaining(
             *corrupted_ids,
             METADATA_NORMALIZATION_VERSION,
             transient_retry_before,
+            google_books_access.last_quota_reset(reference_time).isoformat(timespec="seconds"),
             cover_retry_before,
             retry_before,
             *corrupted_ids,
@@ -13112,6 +13156,10 @@ def candidate_untagged_and_awaiting_metadata_refresh(
         cutoff = (
             reference_time - timedelta(hours=CANDIDATE_METADATA_TRANSIENT_RETRY_HOURS)
         ).isoformat(timespec="seconds")
+    elif retry_status == google_books_access.PAUSED_RETRY_STATUS:
+        cutoff = google_books_access.last_quota_reset(reference_time).isoformat(
+            timespec="seconds"
+        )
     elif (
         not cover_url
         or "/b/isbn/" in cover_url
@@ -13158,6 +13206,7 @@ def _prepare_missing_candidate_metadata_inputs(
         "AND (q.metadata_version!=? OR q.metadata_checked_at IS NULL OR "
         "q.metadata_checked_at<=CASE "
         "WHEN q.metadata_retry_status IN ('transient','google_books_transient') THEN ? "
+        "WHEN q.metadata_retry_status='google_books_paused' THEN ? "
         "WHEN c.cover_url='' OR c.cover_url LIKE '%/b/isbn/%' "
         "OR c.cover_url LIKE 'https://placehold.co/%' THEN ? ELSE ? END) "
         "ORDER BY CASE WHEN q.metadata_version!=? THEN 0 ELSE 1 END,"
@@ -13169,6 +13218,7 @@ def _prepare_missing_candidate_metadata_inputs(
                 reference_time
                 - timedelta(hours=CANDIDATE_METADATA_TRANSIENT_RETRY_HOURS)
             ).isoformat(timespec="seconds"),
+            google_books_access.last_quota_reset(reference_time).isoformat(timespec="seconds"),
             (
                 reference_time
                 - timedelta(days=CANDIDATE_METADATA_COVER_RETRY_DAYS)
@@ -14284,11 +14334,16 @@ def _finalize_scanned_source_items(
                     )
                 recompute_candidate_sources(con, stale_ids)
                 demote_orphaned_recommended_candidates(con, stale_ids)
+            if seen or stale_ids:
+                source_fetch_state.mark_scores_stale(con)
+            else:
+                source["_unchanged"] = True
             con.execute(
                 "UPDATE sources SET last_status=?, last_scanned_at=CURRENT_TIMESTAMP, last_attempted_at=CURRENT_TIMESTAMP WHERE id=?",
                 (f"ok:{len(items)}", source["id"]),
             )
         else:
+            source["_unchanged"] = True
             # An empty upstream response or a zero-match filter run must not
             # delete previously discovered candidates or overwrite the age of
             # the last good scan.
@@ -14309,6 +14364,11 @@ def _finalize_scanned_source_items(
                     promoted_url = candidate_url
             except sqlite3.IntegrityError:
                 promoted_url = None
+        fetched = source.get("_fetched")
+        if fetched and (seen or allow_empty_scan):
+            source_fetch_state.save(
+                con, {**source, "url": promoted_url or source["url"]}, fetched, len(items)
+            )
     if promoted_url and isinstance(source, dict):
         source["_promoted_url"] = promoted_url
 
@@ -14320,6 +14380,21 @@ async def scan_source(source):
     source_lifecycle = (
         "one_time" if source.get("lifecycle") == "one_time" else "permanent"
     )
+    # Only scheduled syncs may skip work; a manual sync always stores in full.
+    previous = None
+    if not source.get("_skip_unchanged"):
+        # If this fetch fails, the next scheduled one must still be a full one.
+        await asyncio.to_thread(source_fetch_state.forget, source["id"])
+    elif source_lifecycle == "permanent":
+        previous = await asyncio.to_thread(source_fetch_state.load, source)
+    validators = {
+        header: previous[field]
+        for field, header in (("etag", "If-None-Match"), ("last_modified", "If-Modified-Since"))
+        if previous and previous.get(field)
+    }
+    exchange: dict = {"send": validators, "responses": []}
+    _FETCH_EXCHANGE.set(exchange)
+    not_modified = False
     async with _source_sync_fetch_scope():
         fetch_params = inspect.signature(_fetch_and_parse_source).parameters
         fetch_kwargs = {}
@@ -14330,13 +14405,43 @@ async def scan_source(source):
             for param in fetch_params.values()
         ):
             fetch_kwargs["lifecycle"] = source_lifecycle
-        if fetch_kwargs.get("include_resolved_url"):
-            _, items, resolved_url = await _fetch_and_parse_source(
-                source["url"], **fetch_kwargs
-            )
-        else:
-            _, items = await _fetch_and_parse_source(source["url"], **fetch_kwargs)
-            resolved_url = source["url"]
+        try:
+            if fetch_kwargs.get("include_resolved_url"):
+                _, items, resolved_url = await _fetch_and_parse_source(
+                    source["url"], **fetch_kwargs
+                )
+            else:
+                _, items = await _fetch_and_parse_source(source["url"], **fetch_kwargs)
+                resolved_url = source["url"]
+        except SourceNotModified:
+            not_modified = True
+    _FETCH_EXCHANGE.set(None)
+    if not not_modified:
+        # Validators only describe the whole source when one plain GET produced it.
+        etag = last_modified = None
+        responses = exchange["responses"]
+        if (
+            len(responses) == 1
+            and responses[0][0] == 200
+            and not _is_goodreads_blog_source(source["url"])
+        ):
+            _, etag, last_modified = responses[0]
+        fetched = {
+            "digest": source_fetch_state.items_digest(items),
+            "etag": etag,
+            "last_modified": last_modified,
+        }
+        source["_fetched"] = fetched
+    if not_modified or (
+        previous and previous["digest"] == fetched["digest"] and not _AWAITING_WORK_IDS.get()
+    ):
+        await _wait_for_source_commit_gate()
+        source["_unchanged"] = True
+        return await asyncio.to_thread(
+            source_fetch_state.record_unchanged,
+            source,
+            previous if not_modified else {**previous, **fetched},
+        )
     parse_url = _LAST_SOURCE_PARSE_URL.get() or resolved_url
     raw_count = len(items)
     configured_filters = normalize_source_filters(source.get("filters"))

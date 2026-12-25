@@ -1370,7 +1370,8 @@ def test_openlibrary_all_selected_list_fetches_failing_trips_breaker_and_records
     assert source["last_status"].startswith("error:")
 
 
-@pytest.mark.parametrize("status_code", [401, 403, 429])
+@pytest.mark.usefixtures("google_books_key")
+@pytest.mark.parametrize("status_code", [401, 403])
 @respx.mock
 def test_google_books_fatal_status_aborts_after_first_request_and_sanitizes_run_error(
     database, monkeypatch, status_code

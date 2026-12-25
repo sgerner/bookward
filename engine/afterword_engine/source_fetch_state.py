@@ -1,0 +1,127 @@
+"""What each source returned last time, so scheduled syncs can skip unchanged ones.
+
+A row is written only after a scan has stored its items. It is trusted while the
+source URL, filters, parser code and stored memberships are all unchanged, and
+never for longer than ``FULL_SCAN_AFTER``. Manual syncs always store in full.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from .database import connect, rows, transaction
+
+FULL_SCAN_AFTER = timedelta(days=7)
+# Scores have time-dependent inputs, so an idle sync still rescores once a day.
+RESCORE_AFTER = timedelta(hours=23)
+_SCORED_AT = "scores_refreshed_at"
+# Any change to the parsing or storing code invalidates what it produced before.
+_CODE_VERSION = hashlib.sha256(
+    b"".join(
+        Path(__file__).with_name(name).read_bytes()
+        for name in ("ingestion.py", "author_releases.py")
+    )
+).hexdigest()
+
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def items_digest(items: list[dict]) -> str:
+    """Digest parsed items, ignoring their order, which some catalogs shuffle."""
+    return _digest(sorted(json.dumps(item, sort_keys=True, default=str) for item in items))
+
+
+def _key(source: dict) -> str:
+    return _digest([_CODE_VERSION, source.get("url"), source.get("filters")])
+
+
+def _members(con, source_id: int) -> str:
+    found = con.execute(
+        "SELECT candidate_id FROM candidate_sources WHERE source_id=? ORDER BY candidate_id",
+        (source_id,),
+    )
+    return _digest([row[0] for row in found])
+
+
+def load(source: dict) -> dict[str, Any] | None:
+    """Return the stored state only while it still describes what is in the database."""
+    with connect() as con:
+        found = con.execute(
+            "SELECT state FROM source_fetch_state WHERE source_id=?", (source["id"],)
+        ).fetchone()
+        if found is None:
+            return None
+        state = json.loads(found[0])
+        stale = datetime.now(UTC) - datetime.fromisoformat(state["stored_at"]) >= FULL_SCAN_AFTER
+        if stale or state["key"] != _key(source) or state["members"] != _members(con, source["id"]):
+            return None
+    return state
+
+
+def forget(source_id: int) -> None:
+    """Make scheduled syncs fetch in full until another scan stores this source."""
+    with transaction() as con:
+        con.execute("DELETE FROM source_fetch_state WHERE source_id=?", (source_id,))
+
+
+def _write(con, source_id: int, state: dict[str, Any]) -> None:
+    con.execute(
+        "INSERT INTO source_fetch_state(source_id,state) VALUES(?,?) "
+        "ON CONFLICT(source_id) DO UPDATE SET state=excluded.state",
+        (source_id, json.dumps(state)),
+    )
+
+
+def save(con, source: dict, fetched: dict[str, Any], count: int) -> None:
+    """Record a fetch in the transaction that finished storing its items."""
+    _write(
+        con,
+        source["id"],
+        {
+            **fetched,
+            "count": count,
+            "key": _key(source),
+            "members": _members(con, source["id"]),
+            "stored_at": datetime.now(UTC).isoformat(),
+        },
+    )
+
+
+def record_unchanged(source: dict, state: dict[str, Any]) -> int:
+    """Complete a successful sync that found nothing new."""
+    with transaction() as con:
+        con.execute(
+            "UPDATE sources SET last_status=?, last_scanned_at=CURRENT_TIMESTAMP, "
+            "last_attempted_at=CURRENT_TIMESTAMP WHERE id=?",
+            (f"ok:{state['count']}", source["id"]),
+        )
+        con.execute(
+            "UPDATE candidate_sources SET last_seen_at=CURRENT_TIMESTAMP WHERE source_id=?",
+            (source["id"],),
+        )
+        _write(con, source["id"], state)
+    return state["count"]
+
+
+def mark_scores_stale(con) -> None:
+    con.execute("DELETE FROM settings WHERE key=?", (_SCORED_AT,))
+
+
+def mark_scores_fresh(con) -> None:
+    con.execute(
+        "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
+        (_SCORED_AT, datetime.now(UTC).isoformat()),
+    )
+
+
+def scores_are_fresh() -> bool:
+    found = rows("SELECT value FROM settings WHERE key=?", (_SCORED_AT,))
+    return bool(found) and (
+        datetime.now(UTC) - datetime.fromisoformat(found[0]["value"]) < RESCORE_AFTER
+    )
