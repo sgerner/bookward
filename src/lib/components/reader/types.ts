@@ -116,6 +116,14 @@ export type ActionResponseData = {
 
 export type MediaType = "ebook" | "audiobook";
 
+export type RatingPick = {
+  key: string;
+  title: string;
+  author: string;
+  genres: string[];
+  matched_content_warnings: string[];
+};
+
 export type FormState =
   | {
       message?: string;
@@ -184,6 +192,9 @@ export type FormState =
         enabled: boolean;
         updatedCount: number;
       };
+      ratingPicks?: RatingPick[];
+      ratingListImport?: { id: number; name: string; imported: number };
+      ratingPicksError?: boolean;
       pastedSourcePreview?: {
         sourceId?: number;
         matched: number;

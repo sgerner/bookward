@@ -21,6 +21,7 @@ describe("SourcesView triage layout, counts, and focus recovery in Chromium", ()
               resolvePendingActionFallback,
             } from "#lib/pending-focus.js";
             import type {
+              FormState,
               PageProfile,
               PageSource,
               ReaderPageData,
@@ -132,6 +133,8 @@ describe("SourcesView triage layout, counts, and focus recovery in Chromium", ()
             ]);
 
             let defaultSourceEnabled = $state(true);
+            let formState = $state<FormState>(null);
+            (window as any).__setSourceResult = (data: FormState) => { formState = data; };
             let pending = $state(new Set<string>());
 
             function withPending(key: string, add: boolean) {
@@ -217,7 +220,7 @@ describe("SourcesView triage layout, counts, and focus recovery in Chromium", ()
               {data}
               {sources}
               {profile}
-              formState={null}
+              {formState}
               activeView="sources"
               {defaultSourceEnabled}
               {activeSourceCount}
@@ -532,5 +535,74 @@ describe("SourcesView triage layout, counts, and focus recovery in Chromium", ()
       expect(m.allRevertedHasBorder).toBe(true);
       expect(m.allRevertedHasTonalPrimary).toBe(false);
     }
+  });
+
+  it("keeps explicit choices and a separate paste draft across review, stale errors and refresh at 320px", async () => {
+    await session.setViewport(320, 760);
+    const result = await session.evaluate<Record<string, unknown>>(`
+      (async () => {
+        const wait = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const click = async (selector) => {
+          const element = document.querySelector(selector);
+          if (!element) throw new Error("Missing " + selector);
+          element.click();
+          await wait();
+        };
+        const picks = ["a", "b"].map((letter) => ({
+          title: "Book " + letter.repeat(110), author: "A. Reader", key: letter.repeat(20),
+          genres: ["classic"], matched_content_warnings: ["war"],
+        }));
+        let sent;
+        let response = { ratingPicks: picks };
+        window.__mockFormAction = async ({ formData }) => {
+          sent = Array.from(formData.entries());
+          return {
+            result: { type: "success", status: 200, data: response },
+            apply: () => window.__setSourceResult(response),
+          };
+        };
+        await click("#sources-panel-tab-import");
+        await click("#import-mode-tab-paste");
+        const draft = document.querySelector('textarea[name="text"]');
+        draft.value = "Draft by A. Reader";
+        draft.dispatchEvent(new Event("input", { bubbles: true }));
+        await click("#import-mode-tab-ratings");
+        const preview = 'form[action="?/previewRatingPicks"] button';
+        const submit = 'form[aria-label="Import suggestions"] button[type="submit"]';
+        const check = 'input[name="ratingBook"]';
+        const selected = () => document.querySelectorAll(check + ":checked").length;
+        await click(preview);
+        const initial = [document.querySelector(submit).disabled, selected()];
+        const overflow = document.documentElement.scrollWidth - window.innerWidth;
+        await click("fieldset button");
+        const all = selected();
+        await click("fieldset button");
+        await click(check);
+        response = { ratingPicksError: true, error: true, message: "Your suggestions changed." };
+        await click(submit);
+        const posted = sent;
+        const failed = [selected(), document.querySelector('[role="alert"]').textContent.trim()];
+        response = { ratingPicks: picks.slice(1) };
+        await click(preview);
+        const refreshed = [selected(), document.querySelector(submit).disabled];
+        await click(check);
+        response = { ratingListImport: { id: 30, imported: 1, name: "Picks" }, message: "Imported." };
+        await click(submit);
+        const success = !document.querySelector(check);
+        await click("#import-mode-tab-paste");
+        return { initial, overflow, all, posted, failed, refreshed, success, draft: document.querySelector('textarea[name="text"]').value };
+      })()
+    `);
+    expect(result.initial).toEqual([true, 0]);
+    expect(result.overflow).toBeLessThanOrEqual(1);
+    expect(result.all).toBe(2);
+    expect(result.posted).toEqual([
+      ["__profile_id", "profile-1"], ["view", "sources"], ["fromRatings", "1"],
+      ["ratingBook", "a".repeat(20)], ["name", ""],
+    ]);
+    expect(result.failed).toEqual([1, "Your suggestions changed."]);
+    expect(result.refreshed).toEqual([0, true]);
+    expect(result.success).toBe(true);
+    expect(result.draft).toBe("Draft by A. Reader");
   });
 });

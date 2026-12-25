@@ -1491,6 +1491,15 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
 
 const idSchema = z.coerce.number().int().positive();
 const urlSchema = z.url();
+// Keep in sync with the engine's RatingListIn and PICK_LIMIT.
+const ratingKey = z.string().regex(/^[a-f0-9]{20}$/);
+const ratingPicks = z.array(z.object({
+  key: ratingKey,
+  title: z.string().min(1),
+  author: z.string().min(1),
+  genres: z.array(z.string()),
+  matched_content_warnings: z.array(z.string()),
+})).max(20);
 const fail = <T extends { message: string }>(statusCode: number, data: T) =>
   kitFail(statusCode, { ...data, error: true as const });
 // Keep in sync with BULK_SOURCE_TOGGLE_MAX_IDS in engine/afterword_engine/main.py.
@@ -4005,11 +4014,39 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  previewRatingPicks: async () => {
+    try {
+      const result = await engine<{ items: unknown }>("/api/sources/ratings/preview", {
+        method: "POST",
+      });
+      const preview = ratingPicks.safeParse(result.items);
+      if (!preview.success) {
+        return fail(502, { ratingPicksError: true, message: "Could not load the suggestions. Try again." });
+      }
+      const count = preview.data.length;
+      return {
+        ratingPicks: preview.data,
+        message: count
+          ? `${count} suggestion${count === 1 ? "" : "s"} ready to review.`
+          : "No new matches. Try rating more books you enjoyed.",
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { ratingPicksError: true, message: message(error) });
+    }
+  },
   pasteSource: async ({ request }) => {
     const data = await request.formData();
     const name = String(data.get("name") ?? "").trim().slice(0, 100);
     const text = String(data.get("text") ?? "").trim();
-    if (!text) {
+    const fromRatings = data.get("fromRatings") === "1";
+    let keys: string[] = [];
+    if (fromRatings) {
+      const selection = z.array(ratingKey).min(1).max(20).safeParse(data.getAll("ratingBook"));
+      if (!selection.success || new Set(selection.data).size !== selection.data.length) {
+        return fail(400, { ratingPicksError: true, message: "Select books from the current suggestions." });
+      }
+      keys = selection.data;
+    } else if (!text) {
       return fail(400, { message: "Paste at least one book to import." });
     }
     try {
@@ -4020,11 +4057,11 @@ export const actions: Actions = {
         skip_reasons?: Array<{ line?: unknown; text?: unknown; reason?: unknown }>;
         job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
-      }>("/api/sources/paste", {
+      }>(fromRatings ? "/api/sources/ratings" : "/api/sources/paste", {
         method: "POST",
-        body: JSON.stringify({ name, text }),
+        body: JSON.stringify(fromRatings ? { name, keys } : { name, text }),
       });
-      const label = result.source?.name || name || "Pasted list";
+      const label = result.source?.name || name || (fromRatings ? "From my ratings" : "Pasted list");
       const skipped = Math.max(0, Number(result.skipped ?? 0));
       const skipReasons = Array.isArray(result.skip_reasons)
         ? result.skip_reasons.slice(0, 20).map((entry) => ({
@@ -4043,18 +4080,25 @@ export const actions: Actions = {
                 delta: { sourceUpsert: pageSource },
               }
             : {}),
-          pastedSourceImport: {
-            id: result.id,
-            name: label,
-            imported: result.imported,
-            skipped,
-            skipReasons,
-          },
+          ...(fromRatings
+            ? { ratingListImport: { id: result.id, name: label, imported: result.imported } }
+            : {
+                pastedSourceImport: {
+                  id: result.id,
+                  name: label,
+                  imported: result.imported,
+                  skipped,
+                  skipReasons,
+                },
+              }),
         },
         result.job_id,
       );
     } catch (error) {
-      return fail(engineStatus(error), { message: message(error) });
+      return fail(engineStatus(error), {
+        ...(fromRatings ? { ratingPicksError: true } : {}),
+        message: message(error),
+      });
     }
   },
   appendPastedSource: async ({ request }) => {

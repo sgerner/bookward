@@ -507,6 +507,39 @@ describe("SourcesView OPML export scope & filtered bulk pause/resume controls", 
   });
 });
 
+describe("SourcesView rating picks", () => {
+  it("reviews titles, authors and flags before allowing any import", () => {
+    const { body } = renderSourcesView({
+      ratingPicks: [{
+        key: "a".repeat(20), title: "Earth & Sky", author: "A. Reader",
+        genres: ["fantasy", "classics"], matched_content_warnings: ["war"],
+      }],
+    });
+    expect(body).toContain('action="?/previewRatingPicks"');
+    expect(body).toContain('aria-labelledby="import-mode-tab-ratings"');
+    expect(body).toContain("Earth &amp; Sky");
+    expect(body).toContain("A. Reader");
+    expect(body).toContain("fantasy · classics");
+    expect(body).toContain("Flagged for war");
+    expect(body).toContain("0 of 1 selected");
+    expect(body).toContain('name="ratingBook"');
+    expect(body).toContain('name="fromRatings" value="1"');
+    expect(body).toMatch(/<button[^>]*disabled[^>]*>[^]*?Import selected books/);
+    expect(body).toContain("CC BY-SA 4.0");
+  });
+
+  it("offers a way forward for no matches and keeps failures visible in the right tab", () => {
+    const empty = renderSourcesView({ ratingPicks: [] }).body;
+    expect(empty).toContain("Try rating more books you enjoyed.");
+    expect(empty).not.toContain("Import selected books");
+    const failure = renderSourcesView({
+      ratingPicksError: true, error: true, message: "Your suggestions changed.",
+    }).body;
+    expect(failure).toContain("Your suggestions changed.");
+    expect(failure).toContain('action="?/previewRatingPicks"');
+  });
+});
+
 describe("SourcesView pasted list import banners", () => {
   it("renders a green success banner without skipped-line disclosure on clean imports", () => {
     const { body } = renderSourcesView({
