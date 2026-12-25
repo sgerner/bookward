@@ -501,20 +501,12 @@ def test_update_source_edits_url_toggles_lifecycles_both_ways_and_rescans_one_ti
         assert to_one_time.json()["lifecycle"] == "one_time"
 
 
+@pytest.mark.usefixtures("google_books_key")
 @pytest.mark.parametrize(
     ("status_code", "payload"),
     [
-        (429, {"error": {"code": 429, "message": "Rate limit exceeded"}}),
-        (
-            403,
-            {
-                "error": {
-                    "code": 403,
-                    "message": "Quota exceeded for quota metric",
-                    "errors": [{"reason": "rateLimitExceeded"}],
-                }
-            },
-        ),
+        (500, {"error": {"code": 500, "message": "Backend error"}}),
+        (502, {"error": {"code": 502, "message": "Bad gateway"}}),
         (503, {"error": {"code": 503, "message": "Service temporarily unavailable"}}),
     ],
 )
@@ -625,6 +617,7 @@ def test_sparse_candidates_and_reads_hitting_transient_catalog_errors_retry_afte
     assert refreshed_quality["metadata_retry_status"] == ""
 
 
+@pytest.mark.usefixtures("google_books_key")
 @pytest.mark.parametrize(
     ("status_code", "payload", "expected_retry_status"),
     [
@@ -717,6 +710,7 @@ def test_permanent_and_credential_catalog_errors_do_not_retry_every_24_hours(
     assert read_metadata_refresh_remaining() == 1
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_google_books_key_validation_scopes_lockout_clearing_and_defers_transient_failures(database):
     locked_at = datetime.now(UTC).isoformat(timespec="microseconds")
@@ -1532,6 +1526,7 @@ def test_retry_quarantined_endpoint_queues_recovery_and_preserves_paused_manual_
         assert after_recovery_quality["audit"]["can_retry"] is True
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_ten_book_batch_rate_limit_circuit_breaker_sends_single_probe_per_provider(
     database, monkeypatch
@@ -1619,27 +1614,25 @@ def test_ten_book_batch_rate_limit_circuit_breaker_sends_single_probe_per_provid
     assert len(captured_traces) == 10
     for item in stored_rows:
         assert item["quality_status"] == "quarantine"
-        assert item["metadata_retry_status"] == "google_books_transient"
+        assert item["metadata_retry_status"] == "google_books_paused"
         flags = set(json.loads(item["flags_json"]))
         assert {"catalog_provider_unavailable", "catalog_provider_rate_limited"} <= flags
         assert secret_key not in item["flags_json"]
     for prov in provenance_rows:
         assert secret_key not in json.dumps(prov)
     saw_initial_ol_probe = False
-    saw_initial_gb_probe = False
     for trace in captured_traces:
         assert secret_key not in json.dumps(trace)
         statuses = {entry["provider"]: entry["status"] for entry in trace}
         assert statuses["openlibrary"] in {"rate_limited", "rate_limited_cached"}
-        assert statuses["google_books"] in {"rate_limited", "rate_limited_cached"}
+        assert statuses["google_books"] == "quota_paused"
         if statuses["openlibrary"] == "rate_limited":
             saw_initial_ol_probe = True
-        if statuses["google_books"] == "rate_limited":
-            saw_initial_gb_probe = True
     assert saw_initial_ol_probe is True
-    assert saw_initial_gb_probe is True
 
 
+
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_apple_books_outage_fallback_preserves_retry_status_and_upgrades_on_google_key_save(
     database,
@@ -1664,16 +1657,7 @@ def test_apple_books_outage_fallback_preserves_retry_status_and_upgrades_on_goog
         return_value=httpx.Response(503, json={"error": "Service Unavailable"})
     )
     gb_route = respx.get(GOOGLE_BOOKS_SEARCH).mock(
-        return_value=httpx.Response(
-            403,
-            json={
-                "error": {
-                    "code": 403,
-                    "message": "Quota exceeded",
-                    "errors": [{"reason": "rateLimitExceeded"}],
-                }
-            },
-        )
+        return_value=httpx.Response(503, json={"error": "Service Unavailable"})
     )
     respx.get(APPLE_BOOKS_SEARCH).mock(
         return_value=httpx.Response(

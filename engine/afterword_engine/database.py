@@ -194,6 +194,8 @@ LANGUAGE_COUNTRY_MIGRATION_VERSION = 78
 QUOTE_TAGS_AND_ENTITY_NOTES_MIGRATION_VERSION = 79
 BOOK_COPIES_MIGRATION_VERSION = 80
 SETTING_FACETS_MIGRATION_VERSION = 81
+SOURCE_FETCH_STATE_MIGRATION_VERSION = 82
+SCORING_ARCHIVE_MIGRATION_VERSION = 83
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3062,6 +3064,90 @@ MIGRATIONS = [
             CHECK(json_valid(setting_periods));
         """,
     ),
+    (
+        SOURCE_FETCH_STATE_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS source_fetch_state (
+            source_id INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+            state TEXT NOT NULL CHECK(json_valid(state))
+        );
+        """,
+    ),
+    (
+        SCORING_ARCHIVE_MIGRATION_VERSION,
+        """
+        -- Old scoring batches compressed in groups; see scoring_archive.py.
+        CREATE TABLE IF NOT EXISTS scoring_batch_archives (
+            id INTEGER PRIMARY KEY,
+            compressed BLOB NOT NULL,
+            newest_captured_at TEXT NOT NULL,
+            stored_bytes INTEGER NOT NULL CHECK(stored_bytes >= 0)
+        );
+        CREATE TABLE IF NOT EXISTS scoring_batch_archived (
+            batch_id TEXT PRIMARY KEY,
+            archive_id INTEGER NOT NULL REFERENCES scoring_batch_archives(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            schema_version INTEGER NOT NULL,
+            capture_status TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            captured_at TEXT NOT NULL,
+            payload_encoding TEXT NOT NULL,
+            payload_sha256 TEXT NOT NULL,
+            payload_bytes INTEGER NOT NULL,
+            read_count INTEGER NOT NULL,
+            candidate_count INTEGER NOT NULL,
+            vector_count INTEGER NOT NULL,
+            embedding_backend TEXT NOT NULL,
+            embedding_model TEXT NOT NULL,
+            shelf_evidence_indexed INTEGER NOT NULL,
+            segment_offset INTEGER NOT NULL,
+            segment_bytes INTEGER NOT NULL,
+            segment_sha256 TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_scoring_batch_archived_archive
+            ON scoring_batch_archived(archive_id);
+        -- mask has one bit per member position that links the entity.
+        CREATE TABLE IF NOT EXISTS scoring_batch_archive_keys (
+            kind TEXT NOT NULL CHECK(kind IN ('read','candidate')),
+            entity_id INTEGER NOT NULL,
+            archive_id INTEGER NOT NULL REFERENCES scoring_batch_archives(id) ON DELETE CASCADE,
+            mask INTEGER NOT NULL,
+            PRIMARY KEY(kind,entity_id,archive_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_scoring_batch_archive_keys_archive
+            ON scoring_batch_archive_keys(archive_id);
+        CREATE TABLE IF NOT EXISTS scoring_batch_archive_vectors (
+            archive_id INTEGER NOT NULL REFERENCES scoring_batch_archives(id) ON DELETE CASCADE,
+            artifact_hash TEXT NOT NULL REFERENCES recommendation_evidence_vectors(artifact_hash) ON DELETE RESTRICT,
+            PRIMARY KEY(archive_id,artifact_hash)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_scoring_batch_archive_vectors_artifact
+            ON scoring_batch_archive_vectors(artifact_hash);
+        CREATE TABLE IF NOT EXISTS scoring_batch_archive_shelf_matches (
+            key_kind TEXT NOT NULL,
+            match_key TEXT NOT NULL,
+            shelf_provider TEXT NOT NULL,
+            candidate_id INTEGER NOT NULL,
+            archive_id INTEGER NOT NULL REFERENCES scoring_batch_archives(id) ON DELETE CASCADE,
+            mask INTEGER NOT NULL,
+            PRIMARY KEY(key_kind,match_key,shelf_provider,candidate_id,archive_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_scoring_batch_archive_shelf_matches_archive
+            ON scoring_batch_archive_shelf_matches(archive_id);
+        CREATE TRIGGER IF NOT EXISTS scoring_batch_archive_budget_insert
+        AFTER INSERT ON scoring_batch_archives
+        BEGIN
+            UPDATE recommendation_evidence_budget
+            SET used_bytes=used_bytes+NEW.stored_bytes WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS scoring_batch_archive_budget_delete
+        AFTER DELETE ON scoring_batch_archives
+        BEGIN
+            UPDATE recommendation_evidence_budget
+            SET used_bytes=MAX(0,used_bytes-OLD.stored_bytes) WHERE id=1;
+        END;
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -5621,6 +5707,50 @@ def _validate_migrations() -> None:
         )
 
 
+_GOOGLE_OUTAGE_REPAIR_KEY = "google_books_outage_repair"
+
+
+def _release_google_books_outage_rows(con) -> None:
+    """Once per database, release books marked as outages by Google Books failures.
+
+    Keyless requests always hit Google's exhausted shared quota. Where Open
+    Library identified the book, clearing the marks needs no lookup. Books that
+    Google or Apple alone could not settle are audited once more. Rows without a
+    Google retry status are Open Library outages and are left alone.
+    """
+
+    if con.execute(
+        "SELECT 1 FROM settings WHERE key=?", (_GOOGLE_OUTAGE_REPAIR_KEY,)
+    ).fetchone():
+        return
+    failed = "metadata_retry_status IN ('google_books_transient','google_books_error')"
+    con.execute(
+        f"""UPDATE candidate_quality SET audited_at=NULL
+        WHERE {failed} AND quality_status='accepted' AND provider='apple_books'"""
+    )
+    con.execute(
+        f"""UPDATE candidate_quality SET flags_json=(
+            SELECT json_group_array(value) FROM json_each(candidate_quality.flags_json)
+            WHERE value NOT IN (
+                'catalog_provider_unavailable',
+                'catalog_provider_rate_limited',
+                'catalog_primary_unavailable'
+            )
+        )
+        WHERE {failed} AND quality_status='accepted' AND provider!='apple_books'
+          AND json_valid(flags_json)"""
+    )
+    con.execute(
+        f"""UPDATE candidate_quality SET quality_status='pending'
+        WHERE {failed} AND quality_status='quarantine'"""
+    )
+    con.execute(f"UPDATE candidate_quality SET metadata_retry_status='' WHERE {failed}")
+    con.execute(
+        "INSERT INTO settings(key,value,secret) VALUES(?,'1',0)",
+        (_GOOGLE_OUTAGE_REPAIR_KEY,),
+    )
+
+
 def initialize(*, seed_demo: bool = True):
     _validate_migrations()
     db_path = profile_database_path()
@@ -5687,6 +5817,7 @@ def initialize(*, seed_demo: bool = True):
             "INSERT OR IGNORE INTO settings(key,value,secret) VALUES(?,?,0)",
             (RESTORE_EPOCH_KEY, str(recorded_restore_epoch(db_path))),
         )
+        _release_google_books_outage_rows(con)
         con.execute(
             "INSERT OR IGNORE INTO settings(key,value,secret) VALUES(?,?,0)",
             ("source_sync_interval_hours", str(settings.source_sync_interval_hours)),
@@ -9040,6 +9171,11 @@ _LEGACY_PERSONAL_TABLES = (
     "scoring_batch_candidates",
     "scoring_batch_vectors",
     "scoring_batches",
+    "scoring_batch_archive_shelf_matches",
+    "scoring_batch_archive_vectors",
+    "scoring_batch_archive_keys",
+    "scoring_batch_archived",
+    "scoring_batch_archives",
     "recommendation_evidence_vectors",
     "feedback",
     "librarr_imports",
@@ -9068,6 +9204,7 @@ _LEGACY_PERSONAL_TABLES = (
     "read_completions",
     "reads",
     "candidate_sources",
+    "source_fetch_state",
     "candidates",
     "sources",
     "settings",

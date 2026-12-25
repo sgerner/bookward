@@ -239,6 +239,9 @@ type Overview = {
     goodreads_rss_last_error?: string;
     librarr_media_type: "ebook" | "audiobook";
     google_books_api_key_set?: boolean;
+    google_books_key_source?: "profile" | "install" | "none";
+    google_books_install_key_set?: boolean;
+    google_books_install_key_unreadable?: boolean;
     associations?: {
       openlibrary_enabled: boolean;
       openlibrary_contact: string;
@@ -964,6 +967,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           nyt_api_key_set: false,
           librarr_media_type: "audiobook" as const,
           google_books_api_key_set: false,
+          google_books_key_source: "none" as "profile" | "install" | "none",
+          google_books_install_key_set: false,
+          google_books_install_key_unreadable: false,
           source_sync_interval_hours: 24,
           digest: defaultDigest,
           llm_rerank: toProfileLlmRerank(undefined),
@@ -6028,6 +6034,38 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  configureInstallGoogleBooks: async ({ request }) => {
+    const data = await request.formData();
+    const apiKey = String(data.get("apiKey") || "").trim();
+    const clear = data.get("clear") === "on";
+    if (!apiKey && !clear) {
+      return fail(400, { message: "Enter a Google Books API key." });
+    }
+    try {
+      const result = await engine<{
+        google_books_key_source: "profile" | "install" | "none";
+        google_books_install_key_set: boolean;
+        validation_warning?: string;
+      }>("/admin/google-books-key", {
+        method: "PUT",
+        body: JSON.stringify({ api_key: clear ? null : apiKey, clear }),
+      });
+      return {
+        message: clear
+          ? "Install-wide Google Books key cleared."
+          : (result.validation_warning ?? "Install-wide Google Books key saved."),
+        delta: {
+          profile: {
+            google_books_key_source: result.google_books_key_source,
+            google_books_install_key_set: result.google_books_install_key_set,
+            google_books_install_key_unreadable: false,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
   configureGoogleBooks: async ({ request }) => {
     const data = await request.formData();
     const apiKey = String(data.get("apiKey") || "").trim();
@@ -6036,6 +6074,7 @@ export const actions: Actions = {
       const result = await engine<{
         saved: boolean;
         google_books_api_key_set: boolean;
+        google_books_key_source?: "profile" | "install" | "none";
         job_ids?: Record<string, string | number | null>;
         validation_status?: "verified" | "deferred";
         validation_warning?: string;
@@ -6052,6 +6091,9 @@ export const actions: Actions = {
       const delta = {
         profile: {
           google_books_api_key_set: Boolean(result.google_books_api_key_set),
+          ...(result.google_books_key_source
+            ? { google_books_key_source: result.google_books_key_source }
+            : {}),
         },
       };
       if (clear) {
