@@ -1415,4 +1415,3 @@ def test_bingo_squares_preserve_shortlist_promotion_and_undo(client: TestClient)
     assert ch_after_promo["prompts"][0]["completed"] is True
 
 
-
