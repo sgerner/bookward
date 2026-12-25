@@ -4,6 +4,7 @@ import httpx
 import respx
 from fastapi.testclient import TestClient
 
+import pytest
 from afterword_engine import covers
 from afterword_engine.config import settings
 from afterword_engine.database import initialize, row, rows, transaction
@@ -67,6 +68,7 @@ def test_check_book_persists_dormant_candidate_and_returns_candidate_id(tmp_path
         assert empty.status_code == 400
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_check_book_isbn_only_resolves_canonical_metadata(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
@@ -120,6 +122,7 @@ def test_check_book_isbn_only_resolves_canonical_metadata(tmp_path, monkeypatch)
         assert row("SELECT COUNT(*) AS count FROM candidates")["count"] == before_count + 1
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_check_book_isbn_only_resolves_from_google_books_and_rejects_unverified_records(
     tmp_path, monkeypatch
@@ -180,6 +183,7 @@ def test_check_book_isbn_only_resolves_from_google_books_and_rejects_unverified_
         assert data["cover_url"].startswith("https://books.google.com/")
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_check_book_title_without_author_returns_400_and_skips_remote_lookups(
     tmp_path, monkeypatch
@@ -352,6 +356,7 @@ def test_check_book_reports_library_status_for_shelves_shortlist_and_decisions(
             assert resp.json()["library_status"] == expected_status, (title, resp.json())
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_check_book_search_disambiguates_and_annotates_library_status(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))

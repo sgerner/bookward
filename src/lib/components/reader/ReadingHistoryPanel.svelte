@@ -3015,6 +3015,8 @@
           moods?: BookMood[];
           pace?: BookPace | null;
           review_dimensions?: ReviewDimensions;
+          copies?: unknown;
+          copy_count?: number;
           cover_url?: string | null;
         };
         message?: string;
@@ -3143,6 +3145,9 @@
           : patch.cover_url !== undefined
             ? normalizeCoverUrl(patch.cover_url)
             : normalizeCoverUrl(item.cover_url);
+      const persistedCopies = Array.isArray(payload.item?.copies)
+        ? normalizeBookCopies(payload.item.copies)
+        : undefined;
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         owned: persistedOwned,
         book_format: persistedFormat,
@@ -3163,6 +3168,15 @@
         pace: persistedPace,
         review_dimensions: persistedReviewDimensions,
         cover_url: persistedCoverUrl,
+        ...(persistedCopies !== undefined
+          ? {
+              copies: persistedCopies,
+              copy_count:
+                typeof payload.item?.copy_count === "number"
+                  ? payload.item.copy_count
+                  : persistedCopies.length,
+            }
+          : {}),
       });
       if (patch.cover_url !== undefined) {
         announceActionSuccess(

@@ -995,6 +995,7 @@ def test_cancellation_lost_lease_restore_epoch_profile_deletion_and_sqlite_oserr
     asyncio.run(run())
 
 
+@pytest.mark.usefixtures("google_books_key")
 def test_single_worker_uvicorn_6000_candidates_keeps_health_non_blocking_during_50_row_audit_and_200_row_dry_run(
     isolated_env,
 ):

@@ -4,6 +4,10 @@ import {
   parseAudioMinutesPayload,
 } from "#lib/audio-duration.js";
 import {
+  normalizeBookCopies,
+  type BookCopy,
+} from "#lib/book-copies.js";
+import {
   normalizeBookFormat,
   parseBookFormatPayload,
   type BookFormat,
@@ -69,6 +73,8 @@ type CandidateMetadataResponse = {
   recommended_by?: string | null;
   moods?: BookMood[];
   pace?: BookPace | null;
+  copies?: BookCopy[];
+  copy_count?: number;
   cover_url?: string | null;
   status: string;
   job_id: string | null;
@@ -395,6 +401,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
         body: JSON.stringify(payload),
       },
     );
+    const copies = normalizeBookCopies(updated.copies);
     return Response.json({
       id: updated.id,
       owned: Boolean(updated.owned),
@@ -414,6 +421,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       recommended_by: normalizeRecommendedBy(updated.recommended_by),
       moods: normalizeMoods(updated.moods),
       pace: normalizePace(updated.pace),
+      copies,
+      copy_count: copies.length,
       ...(Object.prototype.hasOwnProperty.call(updated, "cover_url")
         ? { cover_url: updated.cover_url ?? null }
         : {}),

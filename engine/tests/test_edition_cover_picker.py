@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from auth_helpers import authenticated_headers
-from afterword_engine import ingestion, main, quality
+from afterword_engine import database as db_module, ingestion, main, quality
 from afterword_engine.config import settings
 from afterword_engine.covers import (
     search_alternate_covers,
@@ -16,6 +16,8 @@ from afterword_engine.covers import (
 from afterword_engine.database import (
     CUSTOM_COVER_URL_MIGRATION_VERSION,
     MIGRATIONS,
+    SCORING_ARCHIVE_MIGRATION_VERSION,
+    SOURCE_FETCH_STATE_MIGRATION_VERSION,
     candidate_has_user_cover,
     initialize,
     normalize_key,
@@ -30,19 +32,138 @@ def _provider_client(handler):
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
-def test_migration_v82_adds_reads_custom_cover_url_column(tmp_path, monkeypatch):
-    db_path = tmp_path / "custom-cover.db"
+def test_migration_v84_upgrades_and_preserves_source_state_and_scoring_archives(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "custom-cover-upgrade.db"
     monkeypatch.setattr(settings, "db", str(db_path))
+
+    pre_upgrade_migrations = [
+        migration
+        for migration in MIGRATIONS
+        if migration[0] < CUSTOM_COVER_URL_MIGRATION_VERSION
+    ]
+    assert CUSTOM_COVER_URL_MIGRATION_VERSION == SCORING_ARCHIVE_MIGRATION_VERSION + 1
+    assert SOURCE_FETCH_STATE_MIGRATION_VERSION < SCORING_ARCHIVE_MIGRATION_VERSION
+    monkeypatch.setattr(db_module, "MIGRATIONS", pre_upgrade_migrations)
+    initialize(seed_demo=False)
+
+    compressed_payload = b"\xfd7zXZ\x00test-scoring-archive-blob"
+    expected_state = json.dumps({"etag": '"v1"', "seen": ["book-1"]})
+
+    conn = sqlite3.connect(db_path)
+    try:
+        version_before = conn.execute(
+            "SELECT MAX(version) FROM schema_migrations"
+        ).fetchone()[0]
+        reads_cols_before = {
+            r[1] for r in conn.execute("PRAGMA table_info(reads)").fetchall()
+        }
+        assert version_before == SCORING_ARCHIVE_MIGRATION_VERSION
+        assert "custom_cover_url" not in reads_cols_before
+
+        conn.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) VALUES(?,?,?,?,?)",
+            ("Pre-Upgrade Book", "Author Name", 5, "2026-01-10", "manual"),
+        )
+        source_id = conn.execute(
+            "INSERT INTO sources(name, url, kind) VALUES(?,?,?)",
+            ("Upgrade Feed", "https://feed.example.org/rss.xml", "rss"),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO source_fetch_state(source_id, state) VALUES(?,?)",
+            (source_id, expected_state),
+        )
+        archive_id = conn.execute(
+            "INSERT INTO scoring_batch_archives(compressed, newest_captured_at, stored_bytes) "
+            "VALUES(?,?,?)",
+            (compressed_payload, "2026-01-15T00:00:00Z", len(compressed_payload)),
+        ).lastrowid
+        conn.execute(
+            """
+            INSERT INTO scoring_batch_archived(
+                batch_id, archive_id, position, schema_version, capture_status,
+                reason, captured_at, payload_encoding, payload_sha256, payload_bytes,
+                read_count, candidate_count, vector_count, embedding_backend,
+                embedding_model, shelf_evidence_indexed, segment_offset,
+                segment_bytes, segment_sha256
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                "batch-pre-84",
+                archive_id,
+                0,
+                1,
+                "complete",
+                "rescore",
+                "2026-01-15T00:00:00Z",
+                "json",
+                "abc123",
+                128,
+                1,
+                2,
+                1,
+                "hash",
+                "local",
+                0,
+                0,
+                128,
+                "seg123",
+            ),
+        )
+        conn.commit()
+        budget_before = conn.execute(
+            "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS)
     initialize(seed_demo=False)
 
     conn = sqlite3.connect(db_path)
     try:
-        version = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-        reads_cols = {r[1] for r in conn.execute("PRAGMA table_info(reads)").fetchall()}
+        version_after = conn.execute(
+            "SELECT MAX(version) FROM schema_migrations"
+        ).fetchone()[0]
+        reads_cols_after = {
+            r[1] for r in conn.execute("PRAGMA table_info(reads)").fetchall()
+        }
+        read_row = conn.execute(
+            "SELECT title, custom_cover_url FROM reads WHERE title=?",
+            ("Pre-Upgrade Book",),
+        ).fetchone()
+        state_row = conn.execute(
+            "SELECT state FROM source_fetch_state WHERE source_id=?",
+            (source_id,),
+        ).fetchone()
+        archive_row = conn.execute(
+            "SELECT compressed, newest_captured_at, stored_bytes "
+            "FROM scoring_batch_archives WHERE id=?",
+            (archive_id,),
+        ).fetchone()
+        archived_batch = conn.execute(
+            "SELECT archive_id, reason, payload_sha256 "
+            "FROM scoring_batch_archived WHERE batch_id=?",
+            ("batch-pre-84",),
+        ).fetchone()
+        budget_after = conn.execute(
+            "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
+        ).fetchone()[0]
     finally:
         conn.close()
-    assert version == MIGRATIONS[-1][0] >= CUSTOM_COVER_URL_MIGRATION_VERSION
-    assert "custom_cover_url" in reads_cols
+
+    assert version_after == MIGRATIONS[-1][0] == CUSTOM_COVER_URL_MIGRATION_VERSION
+    assert "custom_cover_url" in reads_cols_after
+    assert read_row == ("Pre-Upgrade Book", None)
+    assert state_row == (expected_state,)
+    assert archive_row == (
+        compressed_payload,
+        "2026-01-15T00:00:00Z",
+        len(compressed_payload),
+    )
+    assert archived_batch == (archive_id, "rescore", "abc123")
+    assert budget_after == budget_before >= len(compressed_payload)
 
 
 def test_validate_user_cover_url_accepts_public_https_and_rejects_unsafe():
@@ -156,6 +277,7 @@ def test_search_alternate_covers_deduplicates_openlibrary_work_search_and_google
                 openlibrary_work_id="OL42W",
                 limit=10,
                 client=client,
+                google_books_api_key="gb-test-key",
             )
 
     results = asyncio.run(run())

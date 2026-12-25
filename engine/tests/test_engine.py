@@ -5555,6 +5555,7 @@ def test_metadata_enrichment_reuses_duplicate_provider_lookups():
     assert all(item["release_date"] == "1998-01-01" for item in enriched)
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_metadata_rejects_wrong_author_and_falls_back_to_verified_google_record():
     open_library = respx.get(OPEN_LIBRARY_SEARCH).mock(
@@ -5625,6 +5626,7 @@ def test_metadata_does_not_use_an_exact_provider_id_with_wrong_author():
     assert metadata["provider"] == ""
 
 
+@pytest.mark.usefixtures("google_books_key")
 @respx.mock
 def test_refresh_metadata_preserves_curated_description_and_serializes_genres(database):
     with transaction() as con:
