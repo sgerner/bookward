@@ -367,6 +367,8 @@ def saved_view_query_kwargs(
     series_mode_raw = str(filters.get("series_mode") or "").strip().lower()
     author_familiarity_raw = str(filters.get("author_familiarity") or "").strip().lower()
     release_status_raw = str(filters.get("release_status") or "").strip().lower()
+    award_raw = str(filters.get("award") or "").strip()
+    honor_level_raw = str(filters.get("honor_level") or "").strip().lower()
     source_id_raw = filters.get("source_id")
     source_id = (
         int(source_id_raw)
@@ -400,6 +402,10 @@ def saved_view_query_kwargs(
         "published_before": published_before,
         "release_status": (
             release_status_raw if release_status_raw and release_status_raw != "all" else None
+        ),
+        "award": award_raw if award_raw and award_raw.lower() != "all" else None,
+        "honor_level": (
+            honor_level_raw if honor_level_raw and honor_level_raw != "all" else None
         ),
         "owned_only": owned_only,
         "book_format": book_format_raw or None,
