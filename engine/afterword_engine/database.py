@@ -199,6 +199,7 @@ SOURCE_FETCH_STATE_MIGRATION_VERSION = 82
 SCORING_ARCHIVE_MIGRATION_VERSION = 83
 READING_CHALLENGES_BINGO_MIGRATION_VERSION = 84
 CUSTOM_COVER_URL_MIGRATION_VERSION = 85
+PREDICTION_IDENTITY_MIGRATION_VERSION = 86
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3168,6 +3169,20 @@ MIGRATIONS = [
         CUSTOM_COVER_URL_MIGRATION_VERSION,
         """
         ALTER TABLE reads ADD COLUMN custom_cover_url TEXT;
+        """,
+    ),
+    (
+        PREDICTION_IDENTITY_MIGRATION_VERSION,
+        """
+        -- A catalog correction can replace the author without changing the row id.
+        -- Keep paid predictions through routine metadata and display-case edits.
+        CREATE TRIGGER IF NOT EXISTS predicted_ratings_clear_on_identity_change
+        AFTER UPDATE OF title,author ON candidates
+        WHEN trim(OLD.title) != trim(NEW.title) COLLATE NOCASE
+          OR trim(OLD.author) != trim(NEW.author) COLLATE NOCASE
+        BEGIN
+            DELETE FROM predicted_ratings WHERE candidate_id=OLD.id;
+        END;
         """,
     ),
 ]

@@ -321,34 +321,35 @@ def _save_batch(
     predictions: dict[int, tuple[float, float | None]],
     model: str,
     history_size: int,
-) -> str | None:
+) -> tuple[int, str | None]:
     """Save the batch and queue a re-rank; a book without a prediction keeps NULL.
 
     Recording the attempt stops a book Claude skips from being paid for again
     after every score job.
     """
     with fenced_write_transaction() as con:
-        con.executemany(
-            "INSERT INTO predicted_ratings"
-            "(candidate_id,predicted_rating,save_chance,model,history_size) "
-            "SELECT id,?,?,?,? FROM candidates WHERE id=? "
-            "ON CONFLICT(candidate_id) DO UPDATE SET "
-            "predicted_rating=COALESCE(excluded.predicted_rating,"
-            "CASE WHEN model=excluded.model THEN predicted_rating END),"
-            "save_chance=COALESCE(excluded.save_chance,"
-            "CASE WHEN model=excluded.model THEN save_chance END),model=excluded.model,"
-            "history_size=excluded.history_size,scored_at=CURRENT_TIMESTAMP",
-            [
-                (
-                    *predictions.get(int(book["id"]), (None, None)),
-                    model,
-                    history_size,
-                    book["id"],
-                )
-                for book in books
-            ],
-        )
-        return enqueue_job("score", dedupe=True, connection=con) if predictions else None
+        scored = 0
+        for book in books:
+            # A correction or a delete and reimport can race the provider.
+            # Match the same fields as predicted_ratings_clear_on_identity_change.
+            rating, chance = predictions.get(int(book["id"]), (None, None))
+            saved = con.execute(
+                "INSERT INTO predicted_ratings"
+                "(candidate_id,predicted_rating,save_chance,model,history_size) "
+                "SELECT id,?,?,?,? FROM candidates WHERE id=? "
+                "AND trim(title)=trim(?) COLLATE NOCASE AND trim(author)=trim(?) COLLATE NOCASE "
+                "ON CONFLICT(candidate_id) DO UPDATE SET "
+                "predicted_rating=COALESCE(excluded.predicted_rating,"
+                "CASE WHEN model=excluded.model THEN predicted_rating END),"
+                "save_chance=COALESCE(excluded.save_chance,"
+                "CASE WHEN model=excluded.model THEN save_chance END),model=excluded.model,"
+                "history_size=excluded.history_size,scored_at=CURRENT_TIMESTAMP",
+                (rating, chance, model, history_size, book["id"], book["title"], book["author"]),
+            )
+            if saved.rowcount and rating is not None:
+                scored += 1
+        job = enqueue_job("score", dedupe=True, connection=con) if scored else None
+        return scored, job
 
 
 def _load_work(
@@ -443,14 +444,14 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
             if not decisions:
                 # Without decisions to learn from, only the rating is meaningful.
                 predictions = {key: (value[0], None) for key, value in predictions.items()}
-            score_job_id = await run_fenced_write_stage(
+            scored, score_job_id = await run_fenced_write_stage(
                 _save_batch,
                 books,
                 predictions,
                 model,
                 _history_size(history, decisions),
             )
-            result["scored"] += len(predictions)
+            result["scored"] += scored
             if score_job_id:
                 result["score_job_id"] = score_job_id
     return result
