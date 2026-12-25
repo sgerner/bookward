@@ -200,6 +200,8 @@ export function formatShortlistFilterSummary(filters: {
   genre?: string;
   excludedGenres?: readonly string[];
   tag?: string;
+  tags?: readonly string[];
+  excludedTags?: readonly string[];
   ownedOnly?: boolean;
   excludeOwned?: boolean;
   bookFormat?: BookFormat | "" | null;
@@ -226,7 +228,23 @@ export function formatShortlistFilterSummary(filters: {
   if (filters.excludedGenres && filters.excludedGenres.length > 0) {
     parts.push(`Excluding: ${filters.excludedGenres.join(", ")}`);
   }
-  if (filters.tag?.trim()) parts.push(`Tag: ${filters.tag.trim()}`);
+  const includedTags =
+    filters.tags && filters.tags.length > 0
+      ? filters.tags.map((t) => t.trim()).filter(Boolean)
+      : filters.tag?.trim()
+        ? [filters.tag.trim()]
+        : [];
+  const excludedTags = (filters.excludedTags ?? [])
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (includedTags.length === 1) {
+    parts.push(`Tag: ${includedTags[0]}`);
+  } else if (includedTags.length > 1) {
+    parts.push(`Tags: ${includedTags.join(", ")}`);
+  }
+  if (excludedTags.length > 0) {
+    parts.push(`Excluding tags: ${excludedTags.map((t) => `-${t}`).join(", ")}`);
+  }
   if (filters.ownedOnly) parts.push("Owned only");
   if (filters.excludeOwned) parts.push("Excluding owned books");
   if (filters.bookFormat) {

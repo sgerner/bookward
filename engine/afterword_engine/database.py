@@ -52,6 +52,7 @@ from .isbn import isbn_parts_from_amazon_url
 from .personal_tags import (
     MAX_PERSONAL_TAG_LENGTH,
     PERSONAL_TAG_LENGTH_ERROR,
+    normalize_personal_tags,
     normalize_single_personal_tag,
     parse_stored_personal_tags,
     remove_personal_tag,
@@ -8167,12 +8168,31 @@ def validate_saved_filter_preset(
     if release_status not in VALID_FILTER_PRESET_RELEASE_STATUSES:
         raise ValueError("Release filter must be all, published, or upcoming.")
 
+    tags_raw = filters_map.get("tags")
     tag_raw = filters_map.get("tag")
-    tag = (
-        str(tag_raw).strip()[:MAX_FILTER_PRESET_TAG_LENGTH]
-        if view == "saved" and isinstance(tag_raw, str)
-        else ""
-    )
+    exclude_tags_raw = filters_map.get("exclude_tags")
+    if view == "saved":
+        if isinstance(tags_raw, list):
+            tags = normalize_personal_tags(tags_raw)
+        elif isinstance(tag_raw, str) and normalize_single_personal_tag(tag_raw):
+            tags = normalize_personal_tags([tag_raw])
+        else:
+            tags = []
+        included_tag_keys = {item.casefold() for item in tags}
+        exclude_tags = [
+            item
+            for item in (
+                normalize_personal_tags(exclude_tags_raw)
+                if isinstance(exclude_tags_raw, list)
+                else []
+            )
+            if item.casefold() not in included_tag_keys
+        ]
+        tag = tags[0] if tags else ""
+    else:
+        tags = []
+        exclude_tags = []
+        tag = ""
 
     owned_only_raw = filters_map.get("owned_only")
     if view == "saved":
@@ -8278,6 +8298,8 @@ def validate_saved_filter_preset(
             "source_id": source_id,
             "sort": sort,
             "tag": tag,
+            "tags": tags,
+            "exclude_tags": exclude_tags,
             "owned_only": owned_only,
             "book_format": book_format,
             "search_mode": search_mode,
@@ -8739,6 +8761,32 @@ def mutate_reading_goal(
         return _apply(con)
 
 
+def _extract_preset_tag_lists(
+    filters: Mapping[str, object],
+) -> tuple[list[str], list[str]]:
+    """Extract normalized included and excluded personal tag lists from preset filters."""
+    raw_tags = filters.get("tags")
+    raw_tag = filters.get("tag")
+    raw_exclude_tags = filters.get("exclude_tags")
+    if isinstance(raw_tags, list):
+        tags = normalize_personal_tags(raw_tags)
+    elif isinstance(raw_tag, str) and normalize_single_personal_tag(raw_tag):
+        tags = normalize_personal_tags([raw_tag])
+    else:
+        tags = []
+    included_keys = {item.casefold() for item in tags}
+    exclude_tags = [
+        item
+        for item in (
+            normalize_personal_tags(raw_exclude_tags)
+            if isinstance(raw_exclude_tags, list)
+            else []
+        )
+        if item.casefold() not in included_keys
+    ]
+    return tags, exclude_tags
+
+
 def summarize_personal_tags(connection=None) -> list[dict[str, object]]:
     """Aggregate all personal tags across reads, candidates, and saved filter presets."""
 
@@ -8787,14 +8835,15 @@ def summarize_personal_tags(connection=None) -> list[dict[str, object]]:
             filters = preset.get("filters")
             if not isinstance(filters, Mapping):
                 continue
-            raw_tag = filters.get("tag")
-            if not isinstance(raw_tag, str):
-                continue
-            cleaned_tag = normalize_single_personal_tag(raw_tag)
-            if not cleaned_tag:
-                continue
-            entry = _ensure_entry(cleaned_tag)
-            entry["preset_count"] += 1
+            preset_tags, preset_exclude_tags = _extract_preset_tag_lists(filters)
+            seen_in_preset: set[str] = set()
+            for tag_value in (*preset_tags, *preset_exclude_tags):
+                tag_key = tag_value.casefold()
+                if tag_key in seen_in_preset:
+                    continue
+                seen_in_preset.add(tag_key)
+                entry = _ensure_entry(tag_value)
+                entry["preset_count"] += 1
 
         results: list[dict[str, object]] = []
         for entry in stats.values():
@@ -8902,17 +8951,28 @@ def rename_personal_tag(
             filters = preset.get("filters")
             if not isinstance(filters, dict):
                 continue
-            raw_tag = filters.get("tag")
-            if not isinstance(raw_tag, str):
+            current_tags, current_exclude_tags = _extract_preset_tag_lists(filters)
+            if not current_tags and not current_exclude_tags:
                 continue
-            cleaned_existing = normalize_single_personal_tag(raw_tag)
-            if not cleaned_existing:
-                continue
-            existing_key = cleaned_existing.casefold()
-            if existing_key == from_key or (existing_key == to_key and cleaned_existing != cleaned_to):
-                if cleaned_existing != cleaned_to or raw_tag != cleaned_to:
-                    filters["tag"] = cleaned_to
-                    updated_presets += 1
+            next_tags, tags_changed = replace_personal_tag(
+                current_tags, cleaned_from, cleaned_to
+            )
+            next_exclude_raw, exclude_changed = replace_personal_tag(
+                current_exclude_tags, cleaned_from, cleaned_to
+            )
+            included_keys = {item.casefold() for item in next_tags}
+            next_exclude_tags = [
+                item for item in next_exclude_raw if item.casefold() not in included_keys
+            ]
+            if (
+                tags_changed
+                or exclude_changed
+                or next_exclude_tags != current_exclude_tags
+            ):
+                filters["tags"] = next_tags
+                filters["exclude_tags"] = next_exclude_tags
+                filters["tag"] = next_tags[0] if next_tags else ""
+                updated_presets += 1
         if updated_presets > 0:
             presets = save_saved_filter_presets(presets, connection=con)
 
@@ -8947,8 +9007,6 @@ def delete_personal_tag(
         raise ValueError("Tag is required.")
     if len(cleaned_tag) > MAX_PERSONAL_TAG_LENGTH:
         raise ValueError(PERSONAL_TAG_LENGTH_ERROR)
-
-    target_key = cleaned_tag.casefold()
 
     def _apply(con) -> dict[str, object]:
         updated_reads = 0
@@ -8993,12 +9051,17 @@ def delete_personal_tag(
             filters = preset.get("filters")
             if not isinstance(filters, dict):
                 continue
-            raw_tag = filters.get("tag")
-            if not isinstance(raw_tag, str):
+            current_tags, current_exclude_tags = _extract_preset_tag_lists(filters)
+            if not current_tags and not current_exclude_tags:
                 continue
-            cleaned_existing = normalize_single_personal_tag(raw_tag)
-            if cleaned_existing and cleaned_existing.casefold() == target_key:
-                filters["tag"] = ""
+            next_tags, tags_changed = remove_personal_tag(current_tags, cleaned_tag)
+            next_exclude_tags, exclude_changed = remove_personal_tag(
+                current_exclude_tags, cleaned_tag
+            )
+            if tags_changed or exclude_changed:
+                filters["tags"] = next_tags
+                filters["exclude_tags"] = next_exclude_tags
+                filters["tag"] = next_tags[0] if next_tags else ""
                 updated_presets += 1
         if updated_presets > 0:
             presets = save_saved_filter_presets(presets, connection=con)

@@ -81,6 +81,8 @@ def test_filter_presets_add_get_and_delete_round_trip():
             "source_id": 7,
             "sort": None,
             "tag": "",
+            "tags": [],
+            "exclude_tags": [],
             "owned_only": False,
             "book_format": "",
             "search_mode": "literal",
@@ -110,6 +112,8 @@ def test_filter_presets_add_get_and_delete_round_trip():
             "source_id": None,
             "sort": "oldest_saved",
             "tag": "staff-picks",
+            "tags": ["staff-picks"],
+            "exclude_tags": [],
             "owned_only": False,
             "book_format": "",
             "search_mode": "literal",
@@ -141,6 +145,53 @@ def test_filter_presets_add_get_and_delete_round_trip():
         assert missing_delete.status_code == 200
         assert missing_delete.json()["changed"] is False
         assert missing_delete.json()["preset"] is None
+
+
+def test_filter_presets_multi_tag_and_exclude_tags_round_trip():
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        added = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "WWII Nonfiction",
+                "view": "saved",
+                "filters": {
+                    "tags": ["  france ", "wwii", "FRANCE"],
+                    "exclude_tags": ["fiction", "wwii", "FICTION", "biography"],
+                },
+            },
+        )
+        assert added.status_code == 200
+        preset = added.json()["preset"]
+        assert preset["filters"]["tags"] == ["france", "wwii"]
+        assert preset["filters"]["exclude_tags"] == ["fiction", "biography"]
+        assert preset["filters"]["tag"] == "france"
+
+        reloaded = client.get("/api/settings", headers=headers)
+        assert reloaded.status_code == 200
+        presets = reloaded.json()["saved_filter_presets"]
+        assert len(presets) == 1
+        assert presets[0]["filters"]["tags"] == ["france", "wwii"]
+        assert presets[0]["filters"]["exclude_tags"] == ["fiction", "biography"]
+
+        # Legacy single-tag payload still normalizes into tags=[tag]
+        legacy = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Legacy Single Tag",
+                "view": "saved",
+                "filters": {"tag": "  classics "},
+            },
+        )
+        assert legacy.status_code == 200
+        legacy_filters = legacy.json()["preset"]["filters"]
+        assert legacy_filters["tag"] == "classics"
+        assert legacy_filters["tags"] == ["classics"]
+        assert legacy_filters["exclude_tags"] == []
 
 
 def test_filter_presets_validation_rejects_empty_long_duplicate_and_invalid_filters():

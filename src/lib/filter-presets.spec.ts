@@ -116,6 +116,8 @@ describe("filter-presets helpers", () => {
       source_id: null,
       sort: "oldest_saved",
       tag: "staff-picks",
+      tags: ["staff-picks"],
+      exclude_tags: [],
       owned_only: false,
       book_format: "",
       award: "",
@@ -154,6 +156,32 @@ describe("filter-presets helpers", () => {
       doesPresetMatchCurrentFilters(savedPreset, {
         ...savedPreset.filters,
         tag: "other-tag",
+      }),
+    ).toBe(false);
+
+    const multiTagPreset: SavedFilterPreset = {
+      id: "wwii-france",
+      name: "WWII France",
+      view: "saved",
+      filters: normalizeFilterPresetFilters("saved", {
+        tags: ["france", "wwii", "FRANCE"],
+        exclude_tags: ["fiction", "wwii", "memoir"],
+      }),
+    };
+    expect(multiTagPreset.filters.tags).toEqual(["france", "wwii"]);
+    expect(multiTagPreset.filters.exclude_tags).toEqual(["fiction", "memoir"]);
+    expect(multiTagPreset.filters.tag).toBe("france");
+    expect(
+      doesPresetMatchCurrentFilters(multiTagPreset, {
+        ...multiTagPreset.filters,
+        tags: ["WWII", "france"],
+        exclude_tags: ["MEMOIR", "fiction"],
+      }),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(multiTagPreset, {
+        ...multiTagPreset.filters,
+        exclude_tags: ["fiction"],
       }),
     ).toBe(false);
 

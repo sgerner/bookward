@@ -278,9 +278,13 @@
   import {
     MAX_PERSONAL_TAGS,
     MAX_PERSONAL_TAG_LENGTH,
+    addExcludedTagFilter,
+    addIncludedTagFilter,
     addPersonalTag,
+    arePersonalTagListsEqual,
     collectUniqueTags,
-    hasPersonalTag,
+    matchesPersonalTagFilters,
+    normalizePersonalTagFilterLists,
     normalizePersonalTags,
     removePersonalTag,
     replacePersonalTagInList,
@@ -1117,13 +1121,20 @@
       initialUrlState.view === "saved" ? (initialUrlState.genre ?? "") : "",
     ),
   );
-  let savedTag = $state(
-    untrack(() =>
-      initialUrlState.view === "saved"
-        ? (initialUrlState.tag ?? initialUrlState.savedTag ?? "")
-        : "",
-    ),
+  const initialSavedTagFilters = untrack(() =>
+    initialUrlState.view === "saved"
+      ? normalizePersonalTagFilterLists(
+          initialUrlState.tags ??
+            initialUrlState.savedTags ??
+            (initialUrlState.tag ?? initialUrlState.savedTag
+              ? [initialUrlState.tag ?? initialUrlState.savedTag ?? ""]
+              : []),
+          initialUrlState.excludeTags ?? initialUrlState.savedExcludeTags,
+        )
+      : { tags: [], excludeTags: [] },
   );
+  let savedSelectedTags = $state<string[]>(initialSavedTagFilters.tags);
+  let savedExcludedTags = $state<string[]>(initialSavedTagFilters.excludeTags);
   let savedOwnedOnly = $state(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -2441,6 +2452,8 @@
       authorFamiliarity?: AuthorFamiliarity;
       length?: BookLengthBucket;
       tag?: string;
+      tags?: readonly string[];
+      excludeTags?: readonly string[];
       ownedOnly?: boolean;
       bookFormat?: BookFormatFilter;
       onLoanOnly?: boolean;
@@ -2541,12 +2554,26 @@
         : targetView === "saved"
           ? savedLength
           : discoverLength;
-    const nextTag =
-      overrides && "tag" in overrides && overrides.tag !== undefined
-        ? overrides.tag
-        : targetView === "saved"
-          ? savedTag
-          : "";
+    const nextTagFilters =
+      targetView === "saved"
+        ? normalizePersonalTagFilterLists(
+            overrides && "tags" in overrides && overrides.tags !== undefined
+              ? overrides.tags
+              : overrides && "tag" in overrides && overrides.tag !== undefined
+                ? overrides.tag
+                  ? [overrides.tag]
+                  : []
+                : savedSelectedTags,
+            overrides &&
+              "excludeTags" in overrides &&
+              overrides.excludeTags !== undefined
+              ? overrides.excludeTags
+              : savedExcludedTags,
+          )
+        : { tags: [], excludeTags: [] };
+    const nextTag = nextTagFilters.tags[0] ?? "";
+    const nextTags = nextTagFilters.tags;
+    const nextExcludeTags = nextTagFilters.excludeTags;
     const nextOwnedOnly =
       overrides && "ownedOnly" in overrides && overrides.ownedOnly !== undefined
         ? Boolean(overrides.ownedOnly)
@@ -2607,6 +2634,8 @@
       authorFamiliarity: nextAuthorFamiliarity,
       length: nextLength,
       tag: targetView === "saved" ? nextTag : "",
+      tags: targetView === "saved" ? nextTags : [],
+      excludeTags: targetView === "saved" ? nextExcludeTags : [],
       ownedOnly: targetView === "saved" ? nextOwnedOnly : false,
       bookFormat: targetView === "saved" ? nextBookFormat : "",
       onLoanOnly: targetView === "saved" ? nextOnLoanOnly : false,
@@ -2811,9 +2840,62 @@
     discoverHonorLevel = nextHonor;
     syncViewFilterUrl("discover", { honorLevel: nextHonor });
   }
-  function setSavedTag(value: string) {
-    savedTag = value;
-    syncViewFilterUrl("saved", { tag: value });
+  function savedIncludeTagSelectValue(): string {
+    // Track reactive selections so Svelte resets the select back to its placeholder after each pick.
+    void savedSelectedTags.length;
+    return "";
+  }
+  function savedExcludeTagSelectValue(): string {
+    void savedExcludedTags.length;
+    return "";
+  }
+  function addSavedIncludedTag(value: string) {
+    if (!value) return;
+    const next = addIncludedTagFilter(
+      savedSelectedTags,
+      savedExcludedTags,
+      value,
+    );
+    savedSelectedTags = next.tags;
+    savedExcludedTags = next.excludeTags;
+    syncViewFilterUrl("saved", {
+      tags: savedSelectedTags,
+      excludeTags: savedExcludedTags,
+    });
+  }
+  function addSavedExcludedTag(value: string) {
+    if (!value) return;
+    const next = addExcludedTagFilter(
+      savedSelectedTags,
+      savedExcludedTags,
+      value,
+    );
+    savedSelectedTags = next.tags;
+    savedExcludedTags = next.excludeTags;
+    syncViewFilterUrl("saved", {
+      tags: savedSelectedTags,
+      excludeTags: savedExcludedTags,
+    });
+  }
+  function removeSavedIncludedTag(targetTag: string) {
+    savedSelectedTags = removePersonalTag(savedSelectedTags, targetTag);
+    syncViewFilterUrl("saved", {
+      tags: savedSelectedTags,
+      excludeTags: savedExcludedTags,
+    });
+  }
+  function removeSavedExcludedTag(targetTag: string) {
+    savedExcludedTags = removePersonalTag(savedExcludedTags, targetTag);
+    syncViewFilterUrl("saved", {
+      tags: savedSelectedTags,
+      excludeTags: savedExcludedTags,
+    });
+  }
+  function clearSavedTagFilters() {
+    if (savedSelectedTags.length === 0 && savedExcludedTags.length === 0) return;
+    savedSelectedTags = [];
+    savedExcludedTags = [];
+    syncViewFilterUrl("saved", { tags: [], excludeTags: [] });
   }
   function setSavedOwnedOnly(value: boolean) {
     savedOwnedOnly = value;
@@ -3009,7 +3091,7 @@
     selectedSeriesMode: SeriesMode = "all",
     selectedAuthorFamiliarity: AuthorFamiliarity = "all",
     selectedReleaseStatus: ReleaseStatus = "all",
-    selectedTag = "",
+    selectedTags: readonly string[] | string = [],
     ownedOnly = false,
     selectedBookFormat: BookFormatFilter = "",
     onLoanOnly = false,
@@ -3018,6 +3100,7 @@
     onHoldOnly = false,
     selectedAward = "",
     selectedHonorLevel: HonorLevelFilter = "",
+    excludedTags: readonly string[] = [],
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
@@ -3080,7 +3163,10 @@
           .includes(query)) &&
       (!genre ||
         book.genres.some((item) => item.trim().toLowerCase() === genre)) &&
-      (!selectedTag.trim() || hasPersonalTag(tags, selectedTag)) &&
+      matchesPersonalTagFilters(tags, {
+        tags: selectedTags,
+        excludeTags: excludedTags,
+      }) &&
       (!ownedOnly || book.owned === true) &&
       (!selectedBookFormat ||
         normalizeBookFormat(book.book_format) === selectedBookFormat) &&
@@ -4862,7 +4948,10 @@
         .map(withStatusOverride)
         .filter((book) => book.status === "saved" || book.status === "imported")
         .filter((book) =>
-          !savedTag.trim() ? true : hasPersonalTag(book.tags ?? [], savedTag),
+          matchesPersonalTagFilters(book.tags ?? [], {
+            tags: savedSelectedTags,
+            excludeTags: savedExcludedTags,
+          }),
         )
         .filter((book) => (!savedOwnedOnly ? true : Boolean(book.owned)))
         .filter((book) =>
@@ -4927,7 +5016,7 @@
             savedSeriesMode,
             savedAuthorFamiliarity,
             savedReleaseStatus,
-            savedTag,
+            savedSelectedTags,
             savedOwnedOnly,
             savedBookFormat,
             savedOnLoanOnly,
@@ -4936,6 +5025,7 @@
             savedOnHoldOnly,
             savedAward,
             savedHonorLevel,
+            savedExcludedTags,
           ) &&
           matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
           matchesCopyConditionFilter(
@@ -5019,7 +5109,9 @@
       search: savedSearch,
       genre: savedGenre,
       excludedGenres: savedExcludedGenres,
-      tag: savedTag,
+      tag: savedSelectedTags[0] ?? "",
+      tags: savedSelectedTags,
+      excludedTags: savedExcludedTags,
       ownedOnly: savedOwnedOnly,
       excludeOwned: shortlistChecklistExcludeOwned,
       bookFormat: savedBookFormat,
@@ -6433,6 +6525,22 @@
     mergeGenres(...savedBooks.map((book) => book.genres)),
   );
   const savedTags = $derived(collectUniqueTags(savedBooks));
+  const savedAvailableIncludeTags = $derived(
+    savedTags.filter(
+      (tag) =>
+        !savedSelectedTags.some(
+          (selected) => selected.toLowerCase() === tag.toLowerCase(),
+        ),
+    ),
+  );
+  const savedAvailableExcludeTags = $derived(
+    savedTags.filter(
+      (tag) =>
+        !savedExcludedTags.some(
+          (excluded) => excluded.toLowerCase() === tag.toLowerCase(),
+        ),
+    ),
+  );
   const candidateTagSuggestions = $derived(collectUniqueTags(allBooks));
   const decisionGenres = $derived(
     decisionFilter === "read"
@@ -6528,7 +6636,9 @@
         release_status: savedReleaseStatus,
         source_id: null,
         sort: shortlistSort,
-        tag: savedTag.trim(),
+        tag: savedSelectedTags[0] ?? "",
+        tags: [...savedSelectedTags],
+        exclude_tags: [...savedExcludedTags],
         owned_only: savedOwnedOnly,
         book_format: savedBookFormat,
         award: savedAward.trim(),
@@ -6549,6 +6659,8 @@
       source_id: effectiveDiscoverSourceId,
       sort: discoverSort !== "score" ? discoverSort : null,
       tag: "",
+      tags: [],
+      exclude_tags: [],
       owned_only: false,
       book_format: "",
       award: discoverAward.trim(),
@@ -6579,7 +6691,12 @@
       savedReleaseStatus = readReleaseStatus(f.release_status);
       savedAward = (f.award ?? "").trim().slice(0, MAX_AWARD_NAME_LENGTH);
       savedHonorLevel = normalizeHonorLevelFilter(f.honor_level);
-      savedTag = f.tag ?? "";
+      const presetTagFilters = normalizePersonalTagFilterLists(
+        f.tags ?? (f.tag ? [f.tag] : []),
+        f.exclude_tags,
+      );
+      savedSelectedTags = presetTagFilters.tags;
+      savedExcludedTags = presetTagFilters.excludeTags;
       savedOwnedOnly = Boolean(f.owned_only);
       savedBookFormat = normalizeBookFormatFilter(f.book_format);
       shortlistSort = normalizeShortlistSort(f.sort);
@@ -6596,7 +6713,9 @@
         releaseStatus: savedReleaseStatus,
         award: savedAward,
         honorLevel: savedHonorLevel,
-        tag: savedTag,
+        tag: savedSelectedTags[0] ?? "",
+        tags: savedSelectedTags,
+        excludeTags: savedExcludedTags,
         ownedOnly: savedOwnedOnly,
         bookFormat: savedBookFormat,
         shortlistSort: normalizeShortlistSort(f.sort),
@@ -6747,7 +6866,8 @@
         savedReleaseStatus !== "all" ||
         Boolean(savedAward.trim()) ||
         savedHonorLevel !== "" ||
-        Boolean(savedTag.trim()) ||
+        savedSelectedTags.length > 0 ||
+        savedExcludedTags.length > 0 ||
         savedOwnedOnly ||
         savedBookFormat !== "" ||
         savedOnLoanOnly ||
@@ -6771,7 +6891,8 @@
       savedReleaseStatus = "all";
       savedAward = "";
       savedHonorLevel = "";
-      savedTag = "";
+      savedSelectedTags = [];
+      savedExcludedTags = [];
       savedOwnedOnly = false;
       savedBookFormat = "";
       savedOnLoanOnly = false;
@@ -7252,7 +7373,9 @@
           ? savedAuthorFamiliarity
           : discoverAuthorFamiliarity,
       length: activeView === "saved" ? savedLength : discoverLength,
-      tag: activeView === "saved" ? savedTag : "",
+      tag: activeView === "saved" ? (savedSelectedTags[0] ?? "") : "",
+      tags: activeView === "saved" ? savedSelectedTags : [],
+      excludeTags: activeView === "saved" ? savedExcludedTags : [],
       ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
       bookFormat: activeView === "saved" ? savedBookFormat : "",
       onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
@@ -7679,8 +7802,12 @@
         length: activeView === "saved" ? savedLength : discoverLength,
         discoverLength,
         savedLength,
-        savedTag,
-        tag: activeView === "saved" ? savedTag : "",
+        savedTag: savedSelectedTags[0] ?? "",
+        tag: activeView === "saved" ? (savedSelectedTags[0] ?? "") : "",
+        savedTags: savedSelectedTags,
+        tags: activeView === "saved" ? savedSelectedTags : [],
+        savedExcludeTags: savedExcludedTags,
+        excludeTags: activeView === "saved" ? savedExcludedTags : [],
         savedOwnedOnly,
         ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
         savedBookFormat,
@@ -7740,10 +7867,30 @@
       if (patch.savedGenre !== undefined) {
         savedGenre = patch.savedGenre;
       }
-      if (patch.savedTag !== undefined) {
-        savedTag = patch.savedTag;
-      } else if (patch.tag !== undefined) {
-        savedTag = patch.tag;
+      if (
+        patch.savedTags !== undefined ||
+        patch.tags !== undefined ||
+        patch.savedTag !== undefined ||
+        patch.tag !== undefined ||
+        patch.savedExcludeTags !== undefined ||
+        patch.excludeTags !== undefined
+      ) {
+        const nextTagFilters = normalizePersonalTagFilterLists(
+          patch.savedTags ??
+            patch.tags ??
+            (patch.savedTag !== undefined
+              ? patch.savedTag
+                ? [patch.savedTag]
+                : []
+              : patch.tag !== undefined
+                ? patch.tag
+                  ? [patch.tag]
+                  : []
+                : savedSelectedTags),
+          patch.savedExcludeTags ?? patch.excludeTags ?? savedExcludedTags,
+        );
+        savedSelectedTags = nextTagFilters.tags;
+        savedExcludedTags = nextTagFilters.excludeTags;
       }
       if (patch.savedOwnedOnly !== undefined) {
         savedOwnedOnly = Boolean(patch.savedOwnedOnly);
@@ -8311,19 +8458,37 @@
       saved_filter_presets: nextPresets,
     };
 
-    const currentSavedTag = savedTag.trim();
-    if (currentSavedTag) {
+    if (savedSelectedTags.length > 0 || savedExcludedTags.length > 0) {
+      const nextRawIncluded =
+        mutation.kind === "rename"
+          ? replacePersonalTagInList(
+              savedSelectedTags,
+              mutation.result.from_tag,
+              mutation.result.to_tag,
+            )
+          : removePersonalTag(savedSelectedTags, mutation.result.tag);
+      const nextRawExcluded =
+        mutation.kind === "rename"
+          ? replacePersonalTagInList(
+              savedExcludedTags,
+              mutation.result.from_tag,
+              mutation.result.to_tag,
+            )
+          : removePersonalTag(savedExcludedTags, mutation.result.tag);
+      const normalized = normalizePersonalTagFilterLists(
+        nextRawIncluded,
+        nextRawExcluded,
+      );
       if (
-        mutation.kind === "rename" &&
-        currentSavedTag.toLowerCase() ===
-          mutation.result.from_tag.toLowerCase()
+        !arePersonalTagListsEqual(savedSelectedTags, normalized.tags) ||
+        !arePersonalTagListsEqual(savedExcludedTags, normalized.excludeTags)
       ) {
-        savedTag = mutation.result.to_tag;
-      } else if (
-        mutation.kind === "delete" &&
-        currentSavedTag.toLowerCase() === mutation.result.tag.toLowerCase()
-      ) {
-        savedTag = "";
+        savedSelectedTags = normalized.tags;
+        savedExcludedTags = normalized.excludeTags;
+        syncViewFilterUrl("saved", {
+          tags: savedSelectedTags,
+          excludeTags: savedExcludedTags,
+        });
       }
     }
   }
@@ -14939,10 +15104,17 @@
 
   $effect(() => {
     if (!hydratedSlices.saved) return;
-    const selected = savedTag.trim().toLowerCase();
-    if (selected && !savedTags.some((tag) => tag.toLowerCase() === selected)) {
-      savedTag = "";
-      syncViewFilterUrl("saved", { tag: "" });
+    if (savedSelectedTags.length === 0) return;
+    const availableKeys = new Set(savedTags.map((tag) => tag.toLowerCase()));
+    const nextIncluded = savedSelectedTags.filter((tag) =>
+      availableKeys.has(tag.toLowerCase()),
+    );
+    if (nextIncluded.length !== savedSelectedTags.length) {
+      savedSelectedTags = nextIncluded;
+      syncViewFilterUrl("saved", {
+        tags: nextIncluded,
+        excludeTags: savedExcludedTags,
+      });
     }
   });
 
@@ -15223,7 +15395,8 @@
       searchForView(view).trim() ||
         genreForView(view).trim() ||
         (view === "saved" &&
-          (savedTag.trim() ||
+          (savedSelectedTags.length > 0 ||
+            savedExcludedTags.length > 0 ||
             savedOwnedOnly ||
             savedBookFormat !== "" ||
             savedOnLoanOnly ||
@@ -16132,13 +16305,25 @@
               {#if view === "saved" && savedTags.length > 0}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
-                  selectClass={`select mt-1 min-h-11 w-full ${savedTag ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                  selectClass={`select mt-1 min-h-11 w-full ${savedSelectedTags.length > 0 ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
                   label="Tag"
-                  srLabel="for shortlist"
-                  bind:value={() => savedTag, (next) => setSavedTag(next)}
+                  srLabel="to include for shortlist"
+                  disabled={savedAvailableIncludeTags.length === 0 || savedSelectedTags.length >= MAX_PERSONAL_TAGS}
+                  bind:value={() => savedIncludeTagSelectValue(), (next) => addSavedIncludedTag(next)}
                 >
-                  <option value="">All tags</option>
-                  {#each savedTags as tag (tag)}<option value={tag} selected={savedTag.toLowerCase() === tag.toLowerCase()}>{tag}</option>{/each}
+                  <option value="">{savedAvailableIncludeTags.length === 0 ? "All tags included" : savedSelectedTags.length >= MAX_PERSONAL_TAGS ? "Tag limit reached" : "Include a tag…"}</option>
+                  {#each savedAvailableIncludeTags as tag (tag)}<option value={tag}>{tag}</option>{/each}
+                </LabeledSelect>
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass={`select mt-1 min-h-11 w-full ${savedExcludedTags.length > 0 ? "preset-tonal-error ring-1 ring-error-500/60" : "preset-tonal-surface"}`}
+                  label="Exclude tag"
+                  srLabel="from shortlist"
+                  disabled={savedAvailableExcludeTags.length === 0 || savedExcludedTags.length >= MAX_PERSONAL_TAGS}
+                  bind:value={() => savedExcludeTagSelectValue(), (next) => addSavedExcludedTag(next)}
+                >
+                  <option value="">{savedAvailableExcludeTags.length === 0 ? "All tags excluded" : savedExcludedTags.length >= MAX_PERSONAL_TAGS ? "Exclusion limit reached" : "Exclude a tag…"}</option>
+                  {#each savedAvailableExcludeTags as tag (tag)}<option value={tag}>{tag}</option>{/each}
                 </LabeledSelect>
               {/if}
               {#if viewSupportsLengthFilter}
@@ -16919,21 +17104,48 @@
         {:else}
           {@render savedViews()}
         {/if}
-        {#if view === "saved" && savedTag}
-          <div
+        {#if view === "saved" && (savedSelectedTags.length > 0 || savedExcludedTags.length > 0)}
+          <section
+            aria-label="Active tag filters"
             data-shortlist-active-tag-bar
-            class="mb-4 flex flex-wrap items-center gap-3 px-1 text-sm text-surface-700-300 sm:px-0"
+            class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-surface-200-800 preset-tonal-surface px-4 py-2 text-sm text-surface-700-300"
           >
-            <p>
-              Showing {shortlistBooks.length} {shortlistBooks.length === 1 ? "book" : "books"} tagged <span class="font-semibold text-surface-950-50">{savedTag}</span>
-            </p>
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+              <p class="shrink-0 text-xs font-medium text-surface-700-300">
+                Showing {shortlistBooks.length} {shortlistBooks.length === 1 ? "book" : "books"}
+              </p>
+              {#each savedSelectedTags as includedTag (includedTag)}
+                <button
+                  type="button"
+                  data-shortlist-included-tag-chip={includedTag}
+                  aria-label={`Remove included tag ${includedTag}`}
+                  class="focus-ring inline-flex min-h-11 items-center gap-1.5 rounded-full preset-tonal-primary px-3.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-85"
+                  onclick={() => removeSavedIncludedTag(includedTag)}
+                >
+                  <span class="text-reflow">{includedTag}</span>
+                  <X size={14} aria-hidden="true" />
+                </button>
+              {/each}
+              {#each savedExcludedTags as excludedTag (excludedTag)}
+                <button
+                  type="button"
+                  data-shortlist-excluded-tag-chip={excludedTag}
+                  aria-label={`Remove excluded tag ${excludedTag}`}
+                  class="focus-ring inline-flex min-h-11 items-center gap-1.5 rounded-full preset-tonal-error px-3.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-85"
+                  onclick={() => removeSavedExcludedTag(excludedTag)}
+                >
+                  <span class="text-reflow">-{excludedTag}</span>
+                  <X size={14} aria-hidden="true" />
+                </button>
+              {/each}
+            </div>
             <button
               type="button"
               data-clear-shortlist-tag
-              class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-600-400 hover:underline"
-              onclick={() => setSavedTag("")}
-            >Clear tag</button>
-          </div>
+              class="focus-ring inline-flex min-h-11 shrink-0 items-center px-2 text-xs font-medium text-primary-600-400 hover:underline"
+              onclick={clearSavedTagFilters}
+            >{savedSelectedTags.length + savedExcludedTags.length > 1 ? "Clear tags" : "Clear tag"}</button>
+          </section>
         {/if}
         {#if view === "saved" && savedAgeBucket}
           <div

@@ -29,7 +29,10 @@ import {
   type DiscoverSort,
   type ShortlistSort,
 } from "./shortlist-picker.js";
-import { MAX_PERSONAL_TAG_LENGTH } from "./personal-tags.js";
+import {
+  normalizePersonalTag,
+  normalizePersonalTagFilterLists,
+} from "./personal-tags.js";
 
 export type FilterPresetView = "discover" | "saved";
 
@@ -46,6 +49,8 @@ export type SavedFilterPresetFilters = {
   source_id: number | null;
   sort: DiscoverSort | ShortlistSort | null;
   tag: string;
+  tags?: string[];
+  exclude_tags?: string[];
   owned_only: boolean;
   book_format: BookFormatFilter;
   award?: string;
@@ -145,10 +150,27 @@ export function normalizeFilterPresetFilters(
       : normalizedDiscoverSort !== "score"
         ? normalizedDiscoverSort
         : null;
-  const tag =
+  const rawTags =
     view === "saved"
-      ? cleanString(input.tag).slice(0, MAX_PERSONAL_TAG_LENGTH)
-      : "";
+      ? Array.isArray(input.tags)
+        ? input.tags.filter((item): item is string => typeof item === "string")
+        : typeof input.tag === "string" && cleanString(input.tag)
+          ? [input.tag]
+          : []
+      : [];
+  const rawExcludeTags =
+    view === "saved" && Array.isArray(input.exclude_tags)
+      ? input.exclude_tags.filter(
+          (item): item is string => typeof item === "string",
+        )
+      : [];
+  const normalizedTagFilters =
+    view === "saved"
+      ? normalizePersonalTagFilterLists(rawTags, rawExcludeTags)
+      : { tags: [], excludeTags: [] };
+  const tags = normalizedTagFilters.tags;
+  const exclude_tags = normalizedTagFilters.excludeTags;
+  const tag = tags[0] ?? "";
   const owned_only = view === "saved" ? input.owned_only === true : false;
   const book_format: BookFormatFilter =
     view === "saved" ? normalizeBookFormatFilter(input.book_format) : "";
@@ -171,6 +193,8 @@ export function normalizeFilterPresetFilters(
     source_id,
     sort,
     tag,
+    tags,
+    exclude_tags,
     owned_only,
     book_format,
     award,
@@ -294,8 +318,22 @@ export function doesPresetMatchCurrentFilters(
   current: SavedFilterPresetFilters,
   options?: { fallbackSourceId?: number | null },
 ): boolean {
-  const a = preset.filters;
-  const b = normalizeFilterPresetFilters(preset.view, current);
+  const a = normalizeFilterPresetFilters(preset.view, preset.filters);
+  const currentForNormalize =
+    preset.view === "saved" &&
+    Array.isArray(current.tags) &&
+    current.tags.length === 1 &&
+    typeof current.tag === "string" &&
+    normalizePersonalTag(current.tag).toLowerCase() !==
+      normalizePersonalTag(current.tags[0] ?? "").toLowerCase()
+      ? {
+          ...current,
+          tags: normalizePersonalTag(current.tag)
+            ? [normalizePersonalTag(current.tag)]
+            : [],
+        }
+      : current;
+  const b = normalizeFilterPresetFilters(preset.view, currentForNormalize);
   if (a.q.toLowerCase() !== b.q.toLowerCase()) return false;
   if (a.genre.toLowerCase() !== b.genre.toLowerCase()) return false;
   if (a.published_after !== b.published_after) return false;
@@ -306,7 +344,22 @@ export function doesPresetMatchCurrentFilters(
   if (a.release_status !== b.release_status) return false;
   if ((a.award ?? "").toLowerCase() !== (b.award ?? "").toLowerCase()) return false;
   if (normalizeHonorLevelFilter(a.honor_level) !== normalizeHonorLevelFilter(b.honor_level)) return false;
-  if (a.tag.toLowerCase() !== b.tag.toLowerCase()) return false;
+  const aTags = (a.tags ?? []).map((t) => t.toLowerCase()).sort();
+  const bTags = (b.tags ?? []).map((t) => t.toLowerCase()).sort();
+  if (
+    aTags.length !== bTags.length ||
+    !aTags.every((t, idx) => t === bTags[idx])
+  ) {
+    return false;
+  }
+  const aExclTags = (a.exclude_tags ?? []).map((t) => t.toLowerCase()).sort();
+  const bExclTags = (b.exclude_tags ?? []).map((t) => t.toLowerCase()).sort();
+  if (
+    aExclTags.length !== bExclTags.length ||
+    !aExclTags.every((t, idx) => t === bExclTags[idx])
+  ) {
+    return false;
+  }
   if (readSearchMode(a.search_mode) !== b.search_mode) return false;
   if (preset.view === "discover") {
     const fallbackSourceId = normalizeSourceId(

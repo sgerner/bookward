@@ -435,18 +435,18 @@ describe("personal tags keyboard focus, URL reload, and stale filter sync in Chr
       await waitFor(() => document.querySelector('[data-add-read-tag="401"]') === document.activeElement, "read focus restored after Cancel");
       const afterCancelFocus = document.activeElement?.getAttribute('data-add-read-tag');
 
-      // 3. Remove "favorites" (last matching tag) -> resets select value to "all" & moves focus to adjacent remove button ("classic")
+      // 3. Remove "favorites" (last matching tag) -> clears active tag filter bar & moves focus to adjacent remove button ("classic")
       const removeFavBtn = document.querySelector('[data-remove-read-tag="401:favorites"]');
       removeFavBtn.focus();
       removeFavBtn.click();
       await waitFor(() => !document.querySelector('[data-remove-read-tag="401:favorites"]'), "favorites removed from read");
-      await waitFor(() => tagSelect.value === 'all', "tag filter select reset to all");
+      await waitFor(() => !document.querySelector('[data-reading-history-active-tag-bar]'), "active tag filter bar cleared");
       await waitFor(() => document.activeElement?.getAttribute('data-remove-read-tag') === '401:classic', "focus moved to classic remove button");
       const afterRemoveFavFocus = document.activeElement?.getAttribute('data-remove-read-tag');
       const selectValueAfterRemove = tagSelect.value;
       const cardsAfterReset = document.querySelectorAll('article').length;
 
-      // 4. Re-add "favorites" -> filter must stay "all" (does not snap back) & focus returns to Add tag button
+      // 4. Re-add "favorites" -> filter must stay cleared (does not snap back) & focus returns to Add tag button
       document.querySelector('[data-add-read-tag="401"]').click();
       await waitFor(() => Boolean(document.getElementById('read-tag-input-401')), "read tag input visible for re-add");
       const inputEl = document.getElementById('read-tag-input-401');
@@ -460,6 +460,7 @@ describe("personal tags keyboard focus, URL reload, and stale filter sync in Chr
       const afterSaveFocus = document.activeElement?.getAttribute('data-add-read-tag');
       const selectValueAfterReadd = tagSelect.value;
       const cardsAfterReadd = document.querySelectorAll('article').length;
+      const activeBarAfterReadd = Boolean(document.querySelector('[data-reading-history-active-tag-bar]'));
 
       return JSON.stringify({
         afterEscapeFocus,
@@ -470,6 +471,7 @@ describe("personal tags keyboard focus, URL reload, and stale filter sync in Chr
         afterSaveFocus,
         selectValueAfterReadd,
         cardsAfterReadd,
+        activeBarAfterReadd,
       });
     })()`);
 
@@ -477,10 +479,63 @@ describe("personal tags keyboard focus, URL reload, and stale filter sync in Chr
     expect(parsed.afterEscapeFocus).toBe("401");
     expect(parsed.afterCancelFocus).toBe("401");
     expect(parsed.afterRemoveFavFocus).toBe("401:classic");
-    expect(parsed.selectValueAfterRemove).toBe("all");
+    expect(parsed.selectValueAfterRemove).toBe("");
     expect(parsed.cardsAfterReset).toBe(2);
     expect(parsed.afterSaveFocus).toBe("401");
-    expect(parsed.selectValueAfterReadd).toBe("all");
+    expect(parsed.selectValueAfterReadd).toBe("");
     expect(parsed.cardsAfterReadd).toBe(2);
+    expect(parsed.activeBarAfterReadd).toBe(false);
+  });
+
+  it("supports multi-tag intersections and -tag exclusions with removable chips and URL persistence", async () => {
+    const result = await session.evaluate<string>(`(async () => {
+      const harness = window.__personalTagsHarness;
+      await harness.mountShortlistWithUrl("/?view=saved&tag=favorites&tag=owned&exclude_tag=cozy");
+
+      const waitFor = async (predicate, label) => {
+        for (let i = 0; i < 60; i += 1) {
+          if (predicate()) return;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        throw new Error("Timed out waiting for: " + label);
+      };
+
+      await waitFor(() => document.querySelectorAll('article[data-book-card]').length === 1, "multi-tag shortlist match");
+      const shortlistCardIds = Array.from(document.querySelectorAll('article[data-book-card]')).map((el) => el.getAttribute('data-book-card'));
+      const includedChips = Array.from(document.querySelectorAll('[data-shortlist-included-tag-chip]')).map((el) => el.getAttribute('data-shortlist-included-tag-chip'));
+      const excludedChips = Array.from(document.querySelectorAll('[data-shortlist-excluded-tag-chip]')).map((el) => el.textContent?.trim());
+
+      // Removing an included chip updates URL and keeps remaining filters active
+      document.querySelector('[data-shortlist-included-tag-chip="favorites"]').click();
+      await waitFor(() => !document.querySelector('[data-shortlist-included-tag-chip="favorites"]'), "favorites chip removed");
+      const searchAfterRemove = window.location.search;
+
+      // Reading History multi-tag include + exclude
+      harness.mountReadingHistory();
+      await waitFor(() => document.querySelectorAll('article').length === 2, "reading history 2 books");
+      const excludeSelect = document.getElementById('reading-history-exclude-tag-filter');
+      if (!excludeSelect) throw new Error("Reading history exclude tag select not found");
+      excludeSelect.value = 'favorites';
+      excludeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await waitFor(() => document.querySelectorAll('article').length === 1, "reading history excluded favorites");
+      const historyExcludedChipText = document.querySelector('[data-reading-history-excluded-tag-chip="favorites"]')?.textContent?.trim();
+
+      return JSON.stringify({
+        shortlistCardIds,
+        includedChips,
+        excludedChips,
+        searchAfterRemove,
+        historyExcludedChipText,
+      });
+    })()`);
+
+    const parsed = JSON.parse(result);
+    expect(parsed.shortlistCardIds).toEqual(["201"]);
+    expect(parsed.includedChips).toEqual(["favorites", "owned"]);
+    expect(parsed.excludedChips).toEqual(["-cozy"]);
+    expect(parsed.searchAfterRemove).toContain("tag=owned");
+    expect(parsed.searchAfterRemove).toContain("exclude_tag=cozy");
+    expect(parsed.searchAfterRemove).not.toContain("tag=favorites");
+    expect(parsed.historyExcludedChipText).toBe("-favorites");
   });
 });

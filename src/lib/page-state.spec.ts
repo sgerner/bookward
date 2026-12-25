@@ -4746,6 +4746,41 @@ describe("genre exclusion URL state and query serialization", () => {
     );
   });
 
+  it("parses, deduplicates, and round-trips repeated tag and exclude_tag params for Shortlist plus legacy single tag", () => {
+    const multiUrl = new URL(
+      "http://bookward.test/?view=saved&tag=france&tag=%20wwii%20&tag=FRANCE&exclude_tag=fiction&exclude_tag=wwii&exclude_tag=memoir",
+    );
+    const parsed = readUrlViewState(multiUrl);
+    expect(parsed.tags).toEqual(["france", "wwii"]);
+    expect(parsed.tag).toBe("france");
+    expect(parsed.excludeTags).toEqual(["fiction", "memoir"]);
+
+    const built = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      tags: ["france", "wwii", "FRANCE"],
+      excludeTags: ["fiction", "wwii", "memoir"],
+    });
+    expect(built.pathname + built.search).toBe(
+      "/?view=saved&tag=france&tag=wwii&exclude_tag=fiction&exclude_tag=memoir",
+    );
+
+    const legacySingle = readUrlViewState(
+      new URL("http://bookward.test/?view=saved&tag=france"),
+    );
+    expect(legacySingle.tag).toBe("france");
+    expect(legacySingle.tags).toEqual(["france"]);
+    expect(legacySingle.excludeTags).toBeUndefined();
+
+    // Non-Shortlist views drop tag and exclude_tag params
+    const discoverUrl = buildViewUrl(built, {
+      view: "discover",
+      tags: ["france"],
+      excludeTags: ["fiction"],
+    });
+    expect(discoverUrl.searchParams.getAll("tag")).toEqual([]);
+    expect(discoverUrl.searchParams.getAll("exclude_tag")).toEqual([]);
+  });
+
   it("serializes repeated exclude_genre values in buildRecommendationsSearchParams", () => {
     const params = buildRecommendationsSearchParams({
       status: "recommended",

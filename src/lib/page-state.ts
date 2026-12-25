@@ -15,7 +15,10 @@ import {
   type DiscoverSort,
   type ShortlistSort,
 } from "./shortlist-picker.js";
-import { MAX_PERSONAL_TAG_LENGTH } from "./personal-tags.js";
+import {
+  arePersonalTagListsEqual,
+  normalizePersonalTagFilterLists,
+} from "./personal-tags.js";
 import type { ReviewDimensions } from "./review-dimensions.js";
 import {
   normalizeBookFormatFilter,
@@ -189,6 +192,10 @@ export type UrlViewState = {
   savedHonorLevel?: HonorLevelFilter;
   tag?: string;
   savedTag?: string;
+  tags?: string[];
+  savedTags?: string[];
+  excludeTags?: string[];
+  savedExcludeTags?: string[];
   ownedOnly?: boolean;
   savedOwnedOnly?: boolean;
   onLoanOnly?: boolean;
@@ -794,6 +801,27 @@ export function readExcludeGenres(searchParams: UrlLike["searchParams"]): string
   return normalizeExcludeGenres(rawValues);
 }
 
+export function readTagFilters(searchParams: UrlLike["searchParams"]): {
+  tags: string[];
+  excludeTags: string[];
+} {
+  const rawTags =
+    typeof searchParams.getAll === "function"
+      ? searchParams.getAll("tag")
+      : (() => {
+          const single = searchParams.get("tag");
+          return single !== null ? [single] : [];
+        })();
+  const rawExcludeTags =
+    typeof searchParams.getAll === "function"
+      ? searchParams.getAll("exclude_tag")
+      : (() => {
+          const single = searchParams.get("exclude_tag");
+          return single !== null ? [single] : [];
+        })();
+  return normalizePersonalTagFilterLists(rawTags, rawExcludeTags);
+}
+
 export function buildDiscoverExcludeKey(
   excludeGenres: readonly string[] | null | undefined,
 ): string {
@@ -1008,10 +1036,13 @@ export function readUrlViewState(
   const honorLevel: HonorLevelFilter = supportsViewFilters
     ? normalizeHonorLevelFilter(url.searchParams.get("honor_level"))
     : "";
-  const tag =
+  const tagFilters =
     view === "saved"
-      ? (url.searchParams.get("tag")?.trim() ?? "").slice(0, MAX_PERSONAL_TAG_LENGTH)
-      : "";
+      ? readTagFilters(url.searchParams)
+      : { tags: [], excludeTags: [] };
+  const tags = tagFilters.tags;
+  const excludeTags = tagFilters.excludeTags;
+  const tag = tags[0] ?? "";
   const ownedOnly =
     view === "saved"
       ? parseOwnedFlagQuery(url.searchParams.get("owned_only"))
@@ -1088,6 +1119,8 @@ export function readUrlViewState(
     ...(award ? { award } : {}),
     ...(honorLevel ? { honorLevel } : {}),
     ...(tag ? { tag } : {}),
+    ...(tags.length > 0 ? { tags } : {}),
+    ...(excludeTags.length > 0 ? { excludeTags } : {}),
     ...(ownedOnly ? { ownedOnly } : {}),
     ...(bookFormat ? { bookFormat } : {}),
     ...(onLoanOnly ? { onLoanOnly } : {}),
@@ -1127,6 +1160,8 @@ export function buildViewUrl(
     award?: string;
     honorLevel?: HonorLevelFilter;
     tag?: string;
+    tags?: readonly string[];
+    excludeTags?: readonly string[];
     ownedOnly?: boolean;
     bookFormat?: BookFormatFilter;
     onLoanOnly?: boolean;
@@ -1244,6 +1279,7 @@ export function buildViewUrl(
   url.searchParams.delete("award");
   url.searchParams.delete("honor_level");
   url.searchParams.delete("tag");
+  url.searchParams.delete("exclude_tag");
   url.searchParams.delete("owned_only");
   url.searchParams.delete("book_format");
   url.searchParams.delete("on_loan_only");
@@ -1327,11 +1363,15 @@ export function buildViewUrl(
       url.searchParams.set("honor_level", normalizedHonorLevel);
     }
     if (next.view === "saved") {
-      const normalizedTag = (next.tag ?? "")
-        .trim()
-        .slice(0, MAX_PERSONAL_TAG_LENGTH);
-      if (normalizedTag) {
-        url.searchParams.set("tag", normalizedTag);
+      const normalizedTagFilters = normalizePersonalTagFilterLists(
+        next.tags !== undefined ? next.tags : next.tag ? [next.tag] : [],
+        next.excludeTags,
+      );
+      for (const includedTag of normalizedTagFilters.tags) {
+        url.searchParams.append("tag", includedTag);
+      }
+      for (const excludedTag of normalizedTagFilters.excludeTags) {
+        url.searchParams.append("exclude_tag", excludedTag);
       }
       if (next.ownedOnly) {
         url.searchParams.set("owned_only", "1");
@@ -1461,6 +1501,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
   authorFamiliarity?: AuthorFamiliarity;
   length?: BookLengthBucket;
   tag?: string;
+  tags?: readonly string[];
+  excludeTags?: readonly string[];
   ownedOnly?: boolean;
   bookFormat?: BookFormatFilter;
   onLoanOnly?: boolean;
@@ -1496,6 +1538,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
     authorFamiliarity: params.authorFamiliarity,
     length: params.length,
     tag: params.tag,
+    tags: params.tags,
+    excludeTags: params.excludeTags,
     ownedOnly: params.ownedOnly,
     bookFormat: params.bookFormat,
     onLoanOnly: params.onLoanOnly,
@@ -1817,7 +1861,13 @@ export function createUrlNavigationController(
           });
         }
       }
-      const nextTag = (nextUrlState.tag ?? "").trim();
+      const nextTagFilters = normalizePersonalTagFilterLists(
+        nextUrlState.tags ?? (nextUrlState.tag ? [nextUrlState.tag] : []),
+        nextUrlState.excludeTags,
+      );
+      const nextTags = nextTagFilters.tags;
+      const nextExcludeTags = nextTagFilters.excludeTags;
+      const nextTag = nextTags[0] ?? "";
       const nextLength = normalizeBookLength(nextUrlState.length);
       if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
         const previousLength = normalizeBookLength(
@@ -1835,9 +1885,27 @@ export function createUrlNavigationController(
         }
       }
       if (nextUrlState.view === "saved") {
-        const previousTag = (previous.savedTag ?? previous.tag ?? "").trim();
-        if (previousTag !== nextTag) {
-          options.setState({ savedTag: nextTag, tag: nextTag });
+        const previousTagFilters = normalizePersonalTagFilterLists(
+          previous.savedTags ??
+            previous.tags ??
+            (previous.savedTag ?? previous.tag ? [previous.savedTag ?? previous.tag ?? ""] : []),
+          previous.savedExcludeTags ?? previous.excludeTags,
+        );
+        if (
+          !arePersonalTagListsEqual(previousTagFilters.tags, nextTags) ||
+          !arePersonalTagListsEqual(
+            previousTagFilters.excludeTags,
+            nextExcludeTags,
+          )
+        ) {
+          options.setState({
+            savedTag: nextTag,
+            tag: nextTag,
+            savedTags: nextTags,
+            tags: nextTags,
+            savedExcludeTags: nextExcludeTags,
+            excludeTags: nextExcludeTags,
+          });
         }
         const nextOwnedOnly = Boolean(nextUrlState.ownedOnly);
         const previousOwnedOnly = Boolean(
@@ -2331,7 +2399,16 @@ export function createUrlNavigationController(
               : view === "saved"
                 ? normalizeBookLength(current.savedLength)
                 : "",
-          tag: view === "saved" ? (current.savedTag ?? "") : "",
+          tag:
+            view === "saved"
+              ? (current.savedTags?.[0] ?? current.savedTag ?? "")
+              : "",
+          tags:
+            view === "saved"
+              ? (current.savedTags ??
+                (current.savedTag ? [current.savedTag] : []))
+              : [],
+          excludeTags: view === "saved" ? (current.savedExcludeTags ?? []) : [],
           ownedOnly: view === "saved" ? Boolean(current.savedOwnedOnly) : false,
           bookFormat:
             view === "saved"

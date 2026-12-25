@@ -209,9 +209,11 @@
   import {
     MAX_PERSONAL_TAGS,
     MAX_PERSONAL_TAG_LENGTH,
+    addExcludedTagFilter,
+    addIncludedTagFilter,
     addPersonalTag,
     collectUniqueTags,
-    hasPersonalTag,
+    matchesPersonalTagFilters,
     normalizePersonalTags,
     removePersonalTag,
   } from "#lib/personal-tags.js";
@@ -743,7 +745,8 @@
     clearSeriesFilter();
     readingHistorySourceFilter = "all";
     readingHistoryExclusionFilter = "all";
-    readingHistoryTagFilter = "all";
+    readingHistoryIncludedTags = [];
+    readingHistoryExcludedTags = [];
     readingHistoryOwnedOnly = false;
     readingHistoryFormatFilter = "";
     readingHistoryShelfFilter = "";
@@ -854,7 +857,8 @@
   let readingHistoryExclusionFilter = $state<"all" | "included" | "excluded">(
     "all",
   );
-  let readingHistoryTagFilter = $state("all");
+  let readingHistoryIncludedTags = $state<string[]>([]);
+  let readingHistoryExcludedTags = $state<string[]>([]);
   let readingHistoryOwnedOnly = $state(false);
   let readingHistoryFormatFilter = $state<BookFormatFilter>("");
   let readingHistoryShelfFilter = $state("");
@@ -4226,22 +4230,114 @@
     collectUniqueTags(synchronizedReadingHistory),
   );
 
-  const activeReadingHistoryTagFilter = $derived(
-    readingHistoryState !== "ready" ||
-      readingHistoryTagFilter === "all" ||
-      readingHistoryTags.some(
-        (tag) => tag.toLowerCase() === readingHistoryTagFilter.toLowerCase(),
-      )
-      ? readingHistoryTagFilter
-      : "all",
+  const readingHistoryTagKeys = $derived(
+    new Set(readingHistoryTags.map((tag) => tag.toLowerCase())),
   );
 
+  const activeReadingHistoryIncludedTags = $derived(
+    readingHistoryState !== "ready"
+      ? readingHistoryIncludedTags
+      : readingHistoryIncludedTags.filter((tag) =>
+          readingHistoryTagKeys.has(tag.toLowerCase()),
+        ),
+  );
+
+  const activeReadingHistoryExcludedTags = $derived(
+    readingHistoryState !== "ready"
+      ? readingHistoryExcludedTags
+      : readingHistoryExcludedTags.filter((tag) =>
+          readingHistoryTagKeys.has(tag.toLowerCase()),
+        ),
+  );
+
+  const availableReadingHistoryIncludeTags = $derived(
+    readingHistoryTags.filter(
+      (tag) =>
+        !activeReadingHistoryIncludedTags.some(
+          (selected) => selected.toLowerCase() === tag.toLowerCase(),
+        ),
+    ),
+  );
+
+  const availableReadingHistoryExcludeTags = $derived(
+    readingHistoryTags.filter(
+      (tag) =>
+        !activeReadingHistoryExcludedTags.some(
+          (selected) => selected.toLowerCase() === tag.toLowerCase(),
+        ),
+    ),
+  );
+
+  function readingHistoryIncludeTagSelectValue(): string {
+    // Track reactive selections so Svelte resets the select back to its placeholder after each pick.
+    void readingHistoryIncludedTags.length;
+    return "";
+  }
+
+  function readingHistoryExcludeTagSelectValue(): string {
+    void readingHistoryExcludedTags.length;
+    return "";
+  }
+
+  function addReadingHistoryIncludedTag(value: string) {
+    if (!value) return;
+    const next = addIncludedTagFilter(
+      readingHistoryIncludedTags,
+      readingHistoryExcludedTags,
+      value,
+    );
+    readingHistoryIncludedTags = next.tags;
+    readingHistoryExcludedTags = next.excludeTags;
+    immediate = false;
+  }
+
+  function addReadingHistoryExcludedTag(value: string) {
+    if (!value) return;
+    const next = addExcludedTagFilter(
+      readingHistoryIncludedTags,
+      readingHistoryExcludedTags,
+      value,
+    );
+    readingHistoryIncludedTags = next.tags;
+    readingHistoryExcludedTags = next.excludeTags;
+    immediate = false;
+  }
+
+  function removeReadingHistoryIncludedTag(targetTag: string) {
+    readingHistoryIncludedTags = removePersonalTag(
+      readingHistoryIncludedTags,
+      targetTag,
+    );
+    immediate = false;
+  }
+
+  function removeReadingHistoryExcludedTag(targetTag: string) {
+    readingHistoryExcludedTags = removePersonalTag(
+      readingHistoryExcludedTags,
+      targetTag,
+    );
+    immediate = false;
+  }
+
+  function clearReadingHistoryTagFilters() {
+    readingHistoryIncludedTags = [];
+    readingHistoryExcludedTags = [];
+    immediate = false;
+  }
+
   $effect(() => {
+    if (readingHistoryState !== "ready") return;
     if (
-      readingHistoryState === "ready" &&
-      activeReadingHistoryTagFilter !== readingHistoryTagFilter
+      activeReadingHistoryIncludedTags.length !==
+      readingHistoryIncludedTags.length
     ) {
-      readingHistoryTagFilter = "all";
+      readingHistoryIncludedTags = [...activeReadingHistoryIncludedTags];
+    }
+    if (
+      activeReadingHistoryExcludedTags.length !==
+      readingHistoryExcludedTags.length
+    ) {
+      readingHistoryExcludedTags = [...activeReadingHistoryExcludedTags];
     }
   });
 
@@ -4670,8 +4766,10 @@
         ) &&
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter) &&
-        (activeReadingHistoryTagFilter === "all" ||
-          hasPersonalTag(item.tags, activeReadingHistoryTagFilter))
+        matchesPersonalTagFilters(item.tags, {
+          tags: activeReadingHistoryIncludedTags,
+          excludeTags: activeReadingHistoryExcludedTags,
+        })
       );
     });
   });
@@ -5317,7 +5415,8 @@
           Boolean(readingHistoryPaceFilter) ||
           readingHistoryMoodFilters.length > 0 ||
           activeReadingHistorySourceFilter !== "all" ||
-          activeReadingHistoryTagFilter !== "all",
+          activeReadingHistoryIncludedTags.length > 0 ||
+          activeReadingHistoryExcludedTags.length > 0,
       ),
     }),
   );
@@ -5907,7 +6006,8 @@
       readingHistorySeriesFilter = null;
       readingHistorySourceFilter = "all";
       readingHistoryExclusionFilter = "all";
-      readingHistoryTagFilter = "all";
+      readingHistoryIncludedTags = [];
+      readingHistoryExcludedTags = [];
       readingHistoryOwnedOnly = false;
       readingHistoryFormatFilter = "";
       readingHistoryShelfFilter = "";
@@ -7222,14 +7322,14 @@
           <LabeledSelect
             id="reading-history-tag-filter"
             class="block text-sm font-medium text-surface-800-200"
-            selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryTagFilter !== "all" ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+            selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryIncludedTags.length > 0 ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
             label="Tag"
-            srLabel="for read books"
-            bind:value={readingHistoryTagFilter}
-            onchange={() => (immediate = false)}
+            srLabel="to include for read books"
+            disabled={availableReadingHistoryIncludeTags.length === 0 || activeReadingHistoryIncludedTags.length >= MAX_PERSONAL_TAGS}
+            bind:value={() => readingHistoryIncludeTagSelectValue(), (next) => addReadingHistoryIncludedTag(next)}
           >
-            <option value="all">All tags</option>
-            {#each readingHistoryTags as tag (tag)}
+            <option value="">{availableReadingHistoryIncludeTags.length === 0 ? "All tags included" : activeReadingHistoryIncludedTags.length >= MAX_PERSONAL_TAGS ? "Tag limit reached" : "Include a tag…"}</option>
+            {#each availableReadingHistoryIncludeTags as tag (tag)}
               <option value={tag}>{tag}</option>
             {/each}
           </LabeledSelect>
@@ -7244,6 +7344,20 @@
             </button>
           {/if}
         </div>
+        <LabeledSelect
+          id="reading-history-exclude-tag-filter"
+          class="block text-sm font-medium text-surface-800-200"
+          selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryExcludedTags.length > 0 ? "preset-tonal-error ring-1 ring-error-500/60" : "preset-tonal-surface"}`}
+          label="Exclude tag"
+          srLabel="from read books"
+          disabled={availableReadingHistoryExcludeTags.length === 0 || activeReadingHistoryExcludedTags.length >= MAX_PERSONAL_TAGS}
+          bind:value={() => readingHistoryExcludeTagSelectValue(), (next) => addReadingHistoryExcludedTag(next)}
+        >
+          <option value="">{availableReadingHistoryExcludeTags.length === 0 ? "All tags excluded" : activeReadingHistoryExcludedTags.length >= MAX_PERSONAL_TAGS ? "Exclusion limit reached" : "Exclude a tag…"}</option>
+          {#each availableReadingHistoryExcludeTags as tag (tag)}
+            <option value={tag}>{tag}</option>
+          {/each}
+        </LabeledSelect>
       {/if}
       <LabeledSelect
         id="reading-history-recommendations-filter"
@@ -8347,23 +8461,46 @@
         >Clear series filter</button>
       </div>
     {/if}
-    {#if activeReadingHistoryTagFilter !== "all"}
+    {#if activeReadingHistoryIncludedTags.length > 0 || activeReadingHistoryExcludedTags.length > 0}
       <div
         data-reading-history-active-tag-bar
-        class="mb-3 flex flex-wrap items-center gap-3 text-xs text-surface-700-300"
+        class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-surface-200-800 preset-tonal-surface px-3 py-2 text-xs text-surface-700-300"
       >
-        <p>
-          Showing {filteredReadingHistory.length} {filteredReadingHistory.length === 1 ? "book" : "books"} tagged <span class="font-semibold text-surface-950-50">{activeReadingHistoryTagFilter}</span>
-        </p>
+        <div class="flex min-w-0 flex-wrap items-center gap-2">
+          <p class="shrink-0">
+            Showing {filteredReadingHistory.length} {filteredReadingHistory.length === 1 ? "book" : "books"}
+          </p>
+          {#each activeReadingHistoryIncludedTags as includedTag (includedTag)}
+            <button
+              type="button"
+              data-reading-history-included-tag-chip={includedTag}
+              aria-label={`Remove included tag ${includedTag}`}
+              class="focus-ring inline-flex min-h-8 items-center gap-1.5 rounded-full preset-tonal-primary px-3 py-1 text-xs font-medium transition-opacity hover:opacity-85"
+              onclick={() => removeReadingHistoryIncludedTag(includedTag)}
+            >
+              <span class="text-reflow">{includedTag}</span>
+              <X size={13} aria-hidden="true" />
+            </button>
+          {/each}
+          {#each activeReadingHistoryExcludedTags as excludedTag (excludedTag)}
+            <button
+              type="button"
+              data-reading-history-excluded-tag-chip={excludedTag}
+              aria-label={`Remove excluded tag ${excludedTag}`}
+              class="focus-ring inline-flex min-h-8 items-center gap-1.5 rounded-full preset-tonal-error px-3 py-1 text-xs font-medium transition-opacity hover:opacity-85"
+              onclick={() => removeReadingHistoryExcludedTag(excludedTag)}
+            >
+              <span class="text-reflow">-{excludedTag}</span>
+              <X size={13} aria-hidden="true" />
+            </button>
+          {/each}
+        </div>
         <button
           type="button"
           data-clear-reading-history-tag
-          class="focus-ring inline-flex min-h-7 items-center font-medium text-primary-600-400 hover:underline"
-          onclick={() => {
-            readingHistoryTagFilter = "all";
-            immediate = false;
-          }}
-        >Clear tag</button>
+          class="focus-ring inline-flex min-h-8 shrink-0 items-center px-1.5 font-medium text-primary-600-400 hover:underline"
+          onclick={clearReadingHistoryTagFilters}
+        >{activeReadingHistoryIncludedTags.length + activeReadingHistoryExcludedTags.length > 1 ? "Clear tags" : "Clear tag"}</button>
       </div>
     {/if}
     <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -8373,8 +8510,8 @@
           books={visibleReadingHistory}
           exportName={readingHistorySeriesFilter !== null
             ? `bookward-reading-history-${activeStartedSeriesEntry?.display_name ?? readingHistorySeriesFilter}`
-            : activeReadingHistoryTagFilter !== "all"
-              ? `bookward-reading-history-${activeReadingHistoryTagFilter}`
+            : activeReadingHistoryIncludedTags.length > 0 || activeReadingHistoryExcludedTags.length > 0
+              ? `bookward-reading-history-${[...activeReadingHistoryIncludedTags, ...activeReadingHistoryExcludedTags.map((t) => `not-${t}`)].join("-")}`
               : "bookward-reading-history"}
           controlId="reading-history"
           loadedCount={visibleReadingHistory.length}
@@ -10415,8 +10552,8 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, hold, format, shelf, verification, condition, acquisition, recommender, mood, pace, setting, era, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryIncludedTags.length > 0 || activeReadingHistoryExcludedTags.length > 0 ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryIncludedTags.length > 0 || activeReadingHistoryExcludedTags.length > 0 ? "Change the search, taste, rating, source, recommendations, owned, loan, hold, format, shelf, verification, condition, acquisition, recommender, mood, pace, setting, era, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
         {#if hasActiveTasteFilters}
           <button
             type="button"
