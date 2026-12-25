@@ -4345,3 +4345,42 @@ def test_new_snapshots_persist_quality_verification_and_archive_purges_ignore_un
                 ).fetchone()
                 is None
             )
+
+
+def test_identical_rescore_reuses_the_stored_scoring_batch(database):
+    def batches():
+        with connect() as con:
+            return [row[0] for row in con.execute("SELECT id FROM scoring_batches ORDER BY rowid")]
+
+    def linked():
+        with connect() as con:
+            return [
+                tuple(row)
+                for row in con.execute(
+                    "SELECT score,score_batch_id FROM candidates WHERE score_batch_id IS NOT NULL"
+                )
+            ]
+
+    _create_production_shape(database)
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    first_batches, first_links = batches(), linked()
+    assert len(first_batches) == 1
+
+    # Only the previous pass's write-back differs, including after invalidation.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET score_batch_id=NULL")
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    assert batches() == first_batches
+    assert linked() == first_links
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET isbn13='9780000000002'")
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    assert len(batches()) == 2
+    assert linked()[0][1] == batches()[-1]
+
+    # A change the scorer did not make must not be folded into an older batch.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='maybe_later'")
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    assert len(batches()) == 3
