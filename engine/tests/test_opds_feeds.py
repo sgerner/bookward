@@ -651,3 +651,405 @@ def test_opds_auth_revocation_expiration_methods_and_profile_isolation():
         now=datetime.now(UTC) - timedelta(days=10),
     )
     assert client.get(f"/feeds/{expired['token']}/opds").status_code == 401
+
+
+def test_opds_saved_view_shortlist_post_sort_applies_after_tag_filter_and_before_limit():
+    client = TestClient(main.app)
+    headers = authenticated_headers()
+    account = profiles.resolve_session(headers["x-bookward-session"])
+    assert account is not None
+    profile_id = account["profile_id"]
+
+    with profile_scope(profile_id):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute("DELETE FROM book_awards")
+            con.execute("DELETE FROM feedback")
+            con.execute("DELETE FROM candidates")
+            con.execute("DELETE FROM candidate_quality")
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM sources")
+            cur = con.execute(
+                "INSERT INTO sources(name, url, enabled) VALUES(?, ?, 1)",
+                ("OPDS Shortlist Sort Source", "https://example.com/opds-shortlist-sorts.xml"),
+            )
+            source_id = int(cur.lastrowid)
+
+            # Seed 4 matching shortlisted books where score order (Zephyr 96, Harbor 88, Amber 82, Drift 75)
+            # intentionally disagrees with shortest, title, custom, and newest_saved order.
+            books = [
+                {
+                    "title": "Zephyr",
+                    "author": "Clara Moss",
+                    "key": "zephyr::clara-moss",
+                    "score": 96.0,
+                    "release_date": "2024-03-10",
+                    "date_kind": "day",
+                    "page_count": 480,
+                    "shortlist_position": 3,
+                    "tags": ["cozy"],
+                    "saved_at": "2026-01-15T10:00:00Z",
+                    "created_at": "2026-01-01T00:00:00Z",
+                },
+                {
+                    "title": "Harbor",
+                    "author": "Bram Lee",
+                    "key": "harbor::bram-lee",
+                    "score": 88.0,
+                    "release_date": "2025-06-01",
+                    "date_kind": "day",
+                    "page_count": 320,
+                    "shortlist_position": 2,
+                    "tags": ["club"],
+                    "saved_at": "2026-01-25T10:00:00Z",
+                    "created_at": "2026-01-01T00:00:00Z",
+                },
+                {
+                    "title": "Amber",
+                    "author": "Bram Lee",
+                    "key": "amber::bram-lee",
+                    "score": 82.0,
+                    "release_date": "2026-08-20",
+                    "date_kind": "day",
+                    "page_count": 210,
+                    "shortlist_position": 1,
+                    "tags": ["cozy"],
+                    "saved_at": "2026-01-05T10:00:00Z",
+                    "created_at": "2026-01-01T00:00:00Z",
+                },
+                {
+                    "title": "Drift",
+                    "author": "Ada Vance",
+                    "key": "drift::ada-vance",
+                    "score": 75.0,
+                    "release_date": None,
+                    "date_kind": "",
+                    "page_count": None,
+                    "shortlist_position": None,
+                    "tags": ["cozy"],
+                    "saved_at": None,
+                    "created_at": "",
+                },
+            ]
+
+            for book in books:
+                cur = con.execute(
+                    """
+                    INSERT INTO candidates(
+                        source_id, title, author, normalized_key, score, genres,
+                        release_date, date_kind, page_count, description,
+                        source_url, status, explanation, tags, shortlist_position, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'saved', ?, ?, ?, ?)
+                    """,
+                    (
+                        source_id,
+                        book["title"],
+                        book["author"],
+                        book["key"],
+                        book["score"],
+                        json.dumps(["Fiction"]),
+                        book["release_date"],
+                        book["date_kind"],
+                        book["page_count"],
+                        "OPDS shortlist post-sort test book.",
+                        f"https://example.com/{book['title'].lower()}",
+                        json.dumps(["Saved to Shortlist"]),
+                        json.dumps(book["tags"]),
+                        book["shortlist_position"],
+                        book["created_at"],
+                    ),
+                )
+                candidate_id = int(cur.lastrowid)
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status) VALUES(?, 'accepted')",
+                    (candidate_id,),
+                )
+                if book["saved_at"] is not None:
+                    con.execute(
+                        "INSERT INTO feedback(candidate_id, action, created_at) VALUES(?, 'save', ?)",
+                        (candidate_id, book["saved_at"]),
+                    )
+
+        save_saved_filter_presets(
+            [
+                {
+                    "id": "shortlist-shortest",
+                    "name": "Shortest Shortlist",
+                    "view": "saved",
+                    "filters": {"sort": "shortest"},
+                },
+                {
+                    "id": "shortlist-title",
+                    "name": "Shortlist By Title",
+                    "view": "saved",
+                    "filters": {"sort": "title"},
+                },
+                {
+                    "id": "shortlist-custom",
+                    "name": "Custom Shortlist Order",
+                    "view": "saved",
+                    "filters": {"sort": "custom"},
+                },
+                {
+                    "id": "shortlist-newest-saved",
+                    "name": "Newest Saved",
+                    "view": "saved",
+                    "filters": {"sort": "newest_saved"},
+                },
+                {
+                    "id": "cozy-shortest",
+                    "name": "Cozy Shortest",
+                    "view": "saved",
+                    "filters": {"tag": "cozy", "sort": "shortest"},
+                },
+                {
+                    "id": "cozy-title",
+                    "name": "Cozy By Title",
+                    "view": "saved",
+                    "filters": {"tag": "cozy", "sort": "title"},
+                },
+            ]
+        )
+
+    feed_token = client.post(
+        "/api/settings/feed-tokens",
+        headers=headers,
+        json={"name": "OPDS Sort Reader"},
+    ).json()["token"]
+
+    def _entry_titles(preset_id: str, *, limit: int | None = None) -> list[str]:
+        url = f"/feeds/{feed_token}/opds/views/{preset_id}"
+        if limit is not None:
+            url = f"{url}?limit={limit}"
+        resp = client.get(url)
+        assert resp.status_code == 200, f"{preset_id} failed: {resp.status_code} {resp.text}"
+        assert resp.headers["content-type"] == OPDS_ACQUISITION_MEDIA_TYPE
+        root = ET.fromstring(resp.content)
+        return [
+            entry.findtext("atom:title", namespaces=ATOM_NS) or ""
+            for entry in root.findall("atom:entry", ATOM_NS)
+        ]
+
+    # Full post-sorted order (4 matching books)
+    assert _entry_titles("shortlist-shortest") == ["Amber", "Harbor", "Zephyr", "Drift"]
+    assert _entry_titles("shortlist-title") == ["Amber", "Drift", "Harbor", "Zephyr"]
+    assert _entry_titles("shortlist-custom") == ["Amber", "Harbor", "Zephyr", "Drift"]
+    assert _entry_titles("shortlist-newest-saved") == ["Harbor", "Zephyr", "Amber", "Drift"]
+
+    # More matching books than limit: post-sort MUST run before slicing to limit
+    # (otherwise score order would have returned Zephyr/Harbor or unbounded 4 items).
+    assert _entry_titles("shortlist-shortest", limit=2) == ["Amber", "Harbor"]
+    assert _entry_titles("shortlist-title", limit=2) == ["Amber", "Drift"]
+    assert _entry_titles("shortlist-custom", limit=2) == ["Amber", "Harbor"]
+    assert _entry_titles("shortlist-newest-saved", limit=2) == ["Harbor", "Zephyr"]
+
+    # Tag filtering + post-sorting + limit slicing (3 cozy books -> top 2 after sort)
+    assert _entry_titles("cozy-shortest") == ["Amber", "Zephyr", "Drift"]
+    assert _entry_titles("cozy-shortest", limit=2) == ["Amber", "Zephyr"]
+    assert _entry_titles("cozy-title", limit=2) == ["Amber", "Drift"]
+
+
+def test_opds_live_and_direct_summaries_consume_series_label_and_explanation_with_fallbacks():
+    client = TestClient(main.app)
+    headers = authenticated_headers()
+    account = profiles.resolve_session(headers["x-bookward-session"])
+    assert account is not None
+    profile_id = account["profile_id"]
+
+    _seed_opds_profile(
+        profile_id,
+        discover_books=[
+            {
+                "title": "The Nebula Gate (Starfall, #2)",
+                "author": "A. Vance",
+                "dedupe_key": "nebula-gate::a-vance",
+                "genres": ["Science Fiction", "Space Opera"],
+                "page_count": 480,
+                "description": "Second volume of the Starfall sequence.",
+                "reasons": [
+                    "Matches your Space Opera taste",
+                    "From an author\x00 you enjoyed\x07",
+                    "matches your space opera taste",
+                ],
+            },
+            {
+                "title": "Quiet Harbor",
+                "author": "M. Lin",
+                "dedupe_key": "quiet-harbor::m-lin",
+                "genres": ["Mystery"],
+                "page_count": 260,
+                "description": "Standalone coastal mystery.",
+                "reasons": [],
+            },
+        ],
+        shortlist_books=[
+            {
+                "title": "The Glass Archive (Archive Cycle, Book 1)",
+                "author": "N. Patel",
+                "dedupe_key": "glass-archive::n-patel",
+                "genres": ["Fantasy"],
+                "tags": ["cozy"],
+                "description": "First book in the Archive Cycle.",
+                "reasons": [
+                    "Saved from your autumn TBR",
+                    "Strong fantasy worldbuilding",
+                ],
+            },
+        ],
+    )
+
+    with profile_scope(profile_id):
+        save_saved_filter_presets(
+            [
+                {
+                    "id": "discover-space-opera",
+                    "name": "Space Opera",
+                    "view": "discover",
+                    "filters": {"genre": "Space Opera"},
+                },
+                {
+                    "id": "shortlist-cozy",
+                    "name": "Cozy Shortlist",
+                    "view": "saved",
+                    "filters": {"tag": "cozy"},
+                },
+            ]
+        )
+
+    feed_token = client.post(
+        "/api/settings/feed-tokens",
+        headers=headers,
+        json={"name": "OPDS Summary Reader"},
+    ).json()["token"]
+    base = f"/feeds/{feed_token}/opds"
+
+    def _entry_summaries(path: str) -> dict[str, str]:
+        resp = client.get(path)
+        assert resp.status_code == 200, resp.text
+        assert resp.headers["content-type"] == OPDS_ACQUISITION_MEDIA_TYPE
+        assert "\x00" not in resp.text
+        assert "\x07" not in resp.text
+        root = ET.fromstring(resp.content)
+        return {
+            (entry.findtext("atom:title", namespaces=ATOM_NS) or ""): (
+                entry.findtext("atom:summary", namespaces=ATOM_NS) or ""
+            )
+            for entry in root.findall("atom:entry", ATOM_NS)
+        }
+
+    discover_summaries = _entry_summaries(f"{base}/discover")
+    nebula_summary = discover_summaries["The Nebula Gate (Starfall, #2)"]
+    assert "Series: Starfall #2" in nebula_summary
+    assert "Series: Starfall #2 #2" not in nebula_summary
+    assert (
+        "Why it matched: Matches your Space Opera taste; From an author you enjoyed"
+        in nebula_summary
+    )
+    assert nebula_summary.count("Space Opera taste") == 1
+
+    quiet_summary = discover_summaries["Quiet Harbor"]
+    assert "Series:" not in quiet_summary
+    assert "Why it matched:" not in quiet_summary
+
+    shortlist_summaries = _entry_summaries(f"{base}/shortlist")
+    glass_summary = shortlist_summaries["The Glass Archive (Archive Cycle, Book 1)"]
+    assert "Series: Archive Cycle #1" in glass_summary
+    assert (
+        "Why it matched: Saved from your autumn TBR; Strong fantasy worldbuilding"
+        in glass_summary
+    )
+
+    view_summaries = _entry_summaries(f"{base}/views/discover-space-opera")
+    assert list(view_summaries.keys()) == ["The Nebula Gate (Starfall, #2)"]
+    assert "Series: Starfall #2" in view_summaries["The Nebula Gate (Starfall, #2)"]
+    assert (
+        "Why it matched: Matches your Space Opera taste; From an author you enjoyed"
+        in view_summaries["The Nebula Gate (Starfall, #2)"]
+    )
+
+    # Direct serializer checks for live fields + legacy fallbacks
+    direct_xml = serialize_opds_acquisition_feed(
+        feed_id="urn:bookward:opds:test:summary-variants",
+        title="Bookward — Summary Variants",
+        subtitle="Direct OPDS summary serialization tests.",
+        items=[
+            {
+                "id": 1,
+                "title": "Live Series Label",
+                "author": "A. Author",
+                "series_label": "Starfall\x00 #2",
+                "series_name": "Starfall",
+                "series_volume": "2",
+                "explanation": [
+                    "Reason one\x07",
+                    "reason one",
+                    "Reason two",
+                    "Reason three",
+                    "Reason four",
+                    "Reason five",
+                ],
+                "reasons": ["Legacy reason ignored"],
+            },
+            {
+                "id": 2,
+                "title": "Volume Only Label",
+                "author": "B. Author",
+                "series_label": "Vol. 2",
+                "series_name": None,
+                "series_volume": "2",
+                "explanation": [],
+            },
+            {
+                "id": 3,
+                "title": "Live Name And Volume Fallback",
+                "author": "C. Author",
+                "series_label": "  \x00 ",
+                "series_name": "Wayfarers",
+                "series_volume": 3,
+                "explanation": [],
+                "reasons": ["Legacy fallback reason"],
+            },
+            {
+                "id": 4,
+                "title": "Legacy Series Keys",
+                "author": "D. Author",
+                "series": "Culture",
+                "series_position": "4",
+                "reasons": ["Classic space opera", "Recommended by club"],
+            },
+        ],
+    )
+    assert "\x00" not in direct_xml.decode("utf-8")
+    assert "\x07" not in direct_xml.decode("utf-8")
+    direct_root = ET.fromstring(direct_xml)
+    direct_summaries = {
+        (entry.findtext("atom:title", namespaces=ATOM_NS) or ""): (
+            entry.findtext("atom:summary", namespaces=ATOM_NS) or ""
+        )
+        for entry in direct_root.findall("atom:entry", ATOM_NS)
+    }
+
+    assert "Series: Starfall #2" in direct_summaries["Live Series Label"]
+    assert "Series: Starfall #2 #2" not in direct_summaries["Live Series Label"]
+    assert (
+        "Why it matched: Reason one; Reason two; Reason three; Reason four"
+        in direct_summaries["Live Series Label"]
+    )
+    assert "Reason five" not in direct_summaries["Live Series Label"]
+    assert "Legacy reason ignored" not in direct_summaries["Live Series Label"]
+
+    assert "Series: Vol. 2" in direct_summaries["Volume Only Label"]
+    assert "Why it matched:" not in direct_summaries["Volume Only Label"]
+
+    assert "Series: Wayfarers #3" in direct_summaries["Live Name And Volume Fallback"]
+    assert (
+        "Why it matched: Legacy fallback reason"
+        in direct_summaries["Live Name And Volume Fallback"]
+    )
+
+    assert "Series: Culture #4" in direct_summaries["Legacy Series Keys"]
+    assert (
+        "Why it matched: Classic space opera; Recommended by club"
+        in direct_summaries["Legacy Series Keys"]
+    )
+
