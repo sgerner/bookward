@@ -1054,6 +1054,143 @@ def test_opds_live_and_direct_summaries_consume_series_label_and_explanation_wit
     )
 
 
+def test_opds_saved_views_index_omits_history_and_keeps_discover_and_shortlist_reachable():
+    client = TestClient(main.app)
+    account, headers = _create_user_and_headers("opds_views_filter")
+    profile_id = account["profile_id"]
+
+    _seed_opds_profile(
+        profile_id,
+        discover_books=[
+            {
+                "title": "Orbital Drift",
+                "author": "Elena Vance",
+                "dedupe_key": "orbital-drift::elena-vance",
+                "score": 91.0,
+                "genres": ["Science Fiction"],
+                "page_count": 510,
+            },
+            {
+                "title": "Quiet Harbor",
+                "author": "Tomas Reed",
+                "dedupe_key": "quiet-harbor::tomas-reed",
+                "score": 72.0,
+                "genres": ["Mystery"],
+                "page_count": 210,
+            },
+        ],
+        shortlist_books=[
+            {
+                "title": "The Glass Archive",
+                "author": "Maren Sol",
+                "dedupe_key": "the-glass-archive::maren-sol",
+                "score": 86.0,
+                "genres": ["Fantasy"],
+                "page_count": 380,
+                "tags": ["cozy"],
+            }
+        ],
+        read_books=[
+            {
+                "title": "Winter Citadels",
+                "author": "Nora Klein",
+                "rating": 5,
+                "read_at": "2025-11-15",
+            }
+        ],
+    )
+
+    with profile_scope(profile_id):
+        save_saved_filter_presets(
+            [
+                {
+                    "id": "discover-scifi",
+                    "name": "Long Sci-Fi",
+                    "view": "discover",
+                    "filters": {"genre": "Science Fiction", "length": "long"},
+                },
+                {
+                    "id": "shortlist-cozy",
+                    "name": "Cozy Shortlist",
+                    "view": "saved",
+                    "filters": {"tag": "cozy"},
+                },
+                {
+                    "id": "history-five-star",
+                    "name": "Five-Star Reads",
+                    "view": "history",
+                    "filters": {"rating": "5"},
+                },
+                {
+                    "id": "discover-semantic",
+                    "name": "Semantic Vibes",
+                    "view": "discover",
+                    "filters": {"q": "dreamlike cities", "search_mode": "semantic"},
+                },
+            ]
+        )
+
+    feed_token = client.post(
+        "/api/settings/feed-tokens",
+        headers=headers,
+        json={"name": "OPDS Views Reader"},
+    ).json()["token"]
+    base = f"/feeds/{feed_token}/opds"
+
+    views_resp = client.get(f"{base}/views")
+    assert views_resp.status_code == 200, views_resp.text
+    assert views_resp.headers["content-type"] == OPDS_NAVIGATION_MEDIA_TYPE
+    views_xml = ET.fromstring(views_resp.content)
+    entries = views_xml.findall("atom:entry", ATOM_NS)
+
+    titles = [entry.findtext("atom:title", namespaces=ATOM_NS) for entry in entries]
+    assert titles == ["Long Sci-Fi", "Cozy Shortlist"]
+
+    summaries = {
+        (entry.findtext("atom:title", namespaces=ATOM_NS) or ""): (
+            entry.findtext("atom:content", namespaces=ATOM_NS) or ""
+        )
+        for entry in entries
+    }
+    assert summaries["Long Sci-Fi"] == "Saved Discover view from Bookward."
+    assert summaries["Cozy Shortlist"] == "Saved Shortlist view from Bookward."
+
+    hrefs = {
+        (entry.findtext("atom:title", namespaces=ATOM_NS) or ""): (
+            entry.find("atom:link", ATOM_NS).attrib["href"]
+            if entry.find("atom:link", ATOM_NS) is not None
+            else ""
+        )
+        for entry in entries
+    }
+    assert hrefs["Long Sci-Fi"] == f"{base}/views/discover-scifi"
+    assert hrefs["Cozy Shortlist"] == f"{base}/views/shortlist-cozy"
+
+    # Both advertised Discover and Shortlist saved views remain reachable
+    discover_view_resp = client.get(hrefs["Long Sci-Fi"])
+    assert discover_view_resp.status_code == 200, discover_view_resp.text
+    assert discover_view_resp.headers["content-type"] == OPDS_ACQUISITION_MEDIA_TYPE
+    discover_titles = [
+        entry.findtext("atom:title", namespaces=ATOM_NS)
+        for entry in ET.fromstring(discover_view_resp.content).findall("atom:entry", ATOM_NS)
+    ]
+    assert discover_titles == ["Orbital Drift"]
+
+    shortlist_view_resp = client.get(hrefs["Cozy Shortlist"])
+    assert shortlist_view_resp.status_code == 200, shortlist_view_resp.text
+    assert shortlist_view_resp.headers["content-type"] == OPDS_ACQUISITION_MEDIA_TYPE
+    shortlist_titles = [
+        entry.findtext("atom:title", namespaces=ATOM_NS)
+        for entry in ET.fromstring(shortlist_view_resp.content).findall("atom:entry", ATOM_NS)
+    ]
+    assert shortlist_titles == ["The Glass Archive"]
+
+    # History and semantic presets are omitted from the index and rejected if requested directly
+    history_view_resp = client.get(f"{base}/views/history-five-star")
+    assert history_view_resp.status_code == 400
+    assert "discover and shortlist" in history_view_resp.json()["detail"].lower()
+    assert client.get(f"{base}/views/discover-semantic").status_code == 400
+
 def test_opds_saved_view_multi_tag_exclusion_does_not_displace_match_at_limit_one():
     client = TestClient(main.app)
     headers = authenticated_headers()
@@ -1209,3 +1346,4 @@ def test_opds_saved_view_multi_tag_exclusion_does_not_displace_match_at_limit_on
     assert _entry_titles("opds-multi-tag-exclude-shortest", limit=1) == [
         "Matching Shorter"
     ]
+

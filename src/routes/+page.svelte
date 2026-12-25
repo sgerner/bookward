@@ -6752,7 +6752,7 @@
         excludeGenres: f.exclude_genres,
         publishedAfter: f.published_after,
         publishedBefore: f.published_before,
-        length: f.length,
+        length: savedLength,
         seriesMode: f.series_mode,
         authorFamiliarity: savedAuthorFamiliarity,
         releaseStatus: savedReleaseStatus,
@@ -6815,7 +6815,7 @@
       excludeGenres: f.exclude_genres,
       publishedAfter: f.published_after,
       publishedBefore: f.published_before,
-      length: f.length,
+      length: discoverLength,
       seriesMode: f.series_mode,
       authorFamiliarity: discoverAuthorFamiliarity,
       releaseStatus: discoverReleaseStatus,
@@ -20093,6 +20093,10 @@
             shortlistCount={workspaceShortlistCount}
             shortlistLoaded={hydratedSlices.saved}
             duplicateReviewOpenRequestVersion={readingHistoryDuplicateOpenVersion}
+            {savedFilterPresets}
+            onSetSearch={(query) => {
+              decisionsSearch = query;
+            }}
           />
         {:else}
           <section
