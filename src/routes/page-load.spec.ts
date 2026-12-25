@@ -3963,4 +3963,60 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
     expect(body).toContain('href="javascript:(function(){');
     expect(body).toContain("https://bookward.example/?view=sources");
   });
+
+  it("SSR-renders the OPDS 1.2 catalog URL alongside Atom feed URLs in SettingsView", async () => {
+    const settingsUrl = new URL("https://bookward.example/?view=settings");
+    mockPage.url = settingsUrl;
+    mockPage.shallow = null;
+
+    const resolved = await runLoad(settingsUrl.href);
+    const { body: pageBody } = render(Page, {
+      props: {
+        data: resolved as never,
+        form: null,
+      },
+    });
+    expect(pageBody).toContain('id="settings-atom-feeds"');
+    expect(pageBody).toContain("OPDS 1.2 e-reader apps");
+    expect(pageBody).toContain('placeholder="Miniflux / NetNewsWire / KOReader"');
+
+    const { body: revealedBody } = render(SettingsView as never, {
+      props: {
+        data: resolved as never,
+        profile: resolved.profile as never,
+        history: [],
+        backupStatus: resolved.backupStatus as never,
+        catalogQuality: resolved.catalogQuality as never,
+        hasLoadedCatalogQuality: true,
+        historyHydrated: true,
+        activeView: "settings",
+        sessionKey: {},
+        readingHistoryCacheKey: {},
+        profileHeaders: {},
+        librarrUrl: "",
+        librarrConnected: false,
+        configuredLibrarrMediaType: "ebook",
+        optimisticLibrarr: () => undefined,
+        revealedApiToken: null,
+        revealedFeedToken: "bkf_opds_test_token",
+        setPending: () => () => undefined,
+        isPending: () => false,
+        go: () => undefined,
+        announceActionSuccess: () => undefined,
+        announceActionError: () => undefined,
+        onCatalogAuditCompleted: () => undefined,
+        motionDuration: () => 0,
+        motionDelay: () => 0,
+      } as never,
+    });
+    expect(revealedBody).toContain("OPDS 1.2 catalog");
+    expect(revealedBody).toContain("https://bookward.example/feeds/bkf_opds_test_token/opds");
+    expect(revealedBody).toContain('aria-label="Copy OPDS 1.2 catalog URL"');
+    expect(revealedBody).toContain(
+      "https://bookward.example/feeds/bkf_opds_test_token/discover.atom",
+    );
+    expect(revealedBody).toContain(
+      "https://bookward.example/feeds/bkf_opds_test_token/shortlist.atom",
+    );
+  });
 });

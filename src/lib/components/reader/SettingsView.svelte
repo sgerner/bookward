@@ -4983,12 +4983,13 @@
       <div class="min-w-0 flex-1">
         <h2 id="settings-atom-feeds-heading" class="text-reflow text-lg font-semibold text-surface-950-50">Atom feeds</h2>
         <p class="mt-1 text-sm leading-6 text-surface-700-300">
-          Subscribe to Discover, Shortlist, and saved views from any RSS or Atom reader using a private, read-only feed token. Feed URLs are shown only once when created and can be revoked at any time.
+          Subscribe to Discover, Shortlist, and saved views from any RSS or Atom reader, or browse and search your Bookward catalog from OPDS 1.2 e-reader apps (such as KOReader, PocketBook, or Thorium Reader) using a private, read-only feed token. Feed URLs are shown only once when created and can be revoked at any time.
         </p>
       </div>
     </div>
 
     {#if revealedFeedToken}
+      {@const opdsCatalogUrl = `${page.url.origin}/feeds/${revealedFeedToken}/opds`}
       {@const discoverFeedUrl = `${page.url.origin}/feeds/${revealedFeedToken}/discover.atom`}
       {@const shortlistFeedUrl = `${page.url.origin}/feeds/${revealedFeedToken}/shortlist.atom`}
       <div class="mb-5 border-l-2 border-success-500 preset-tonal-success p-4">
@@ -5000,6 +5001,19 @@
               <p class="mt-1 text-xs leading-5">For your security, Bookward will not display this feed token again. Treat these URLs as private.</p>
             </div>
             <ul class="mt-3 grid gap-2.5">
+              <li class="flex flex-wrap items-center gap-2 rounded bg-surface-950-50/10 p-2">
+                <div class="min-w-0 flex-1 basis-[10rem]">
+                  <span class="block text-xs font-semibold">OPDS 1.2 catalog</span>
+                  <code class="url-reflow mt-0.5 block text-xs">{opdsCatalogUrl}</code>
+                </div>
+                <button
+                  class="btn btn-sm min-h-9 shrink-0 preset-tonal-success"
+                  type="button"
+                  title="Copy OPDS 1.2 catalog URL"
+                  aria-label="Copy OPDS 1.2 catalog URL"
+                  onclick={() => void copyFeedUrl(opdsCatalogUrl, "OPDS 1.2 catalog URL")}
+                ><Copy size={14} /> Copy</button>
+              </li>
               <li class="flex flex-wrap items-center gap-2 rounded bg-surface-950-50/10 p-2">
                 <div class="min-w-0 flex-1 basis-[10rem]">
                   <span class="block text-xs font-semibold">Discover</span>
@@ -5061,7 +5075,7 @@
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <label class="block min-w-0 text-sm font-medium text-surface-800-200">
         Feed token name
-        <input class="input mt-2" name="name" maxlength="100" placeholder="Miniflux / NetNewsWire" required />
+        <input class="input mt-2" name="name" maxlength="100" placeholder="Miniflux / NetNewsWire / KOReader" required />
       </label>
       <label class="block min-w-0 text-sm font-medium text-surface-800-200">
         Feed token expiration

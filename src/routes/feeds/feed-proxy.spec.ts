@@ -151,4 +151,63 @@ describe("/feeds/[...path] proxy", () => {
       detail: ENGINE_UNAVAILABLE_MESSAGE,
     });
   });
+
+  it("passes through OPDS 1.2 navigation, acquisition, and OpenSearch media types and queries", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response('<?xml version="1.0"?><feed/>', {
+          status: 200,
+          headers: {
+            "content-type": "application/atom+xml;profile=opds-catalog;kind=navigation; charset=utf-8",
+            etag: '"nav123"',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('<?xml version="1.0"?><feed/>', {
+          status: 200,
+          headers: {
+            "content-type": "application/atom+xml;profile=opds-catalog;kind=acquisition; charset=utf-8",
+            etag: '"acq456"',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('<?xml version="1.0"?><OpenSearchDescription/>', {
+          status: 200,
+          headers: {
+            "content-type": "application/opensearchdescription+xml; charset=utf-8",
+            etag: '"os789"',
+          },
+        }),
+      );
+
+    const navResponse = await GET(feedEvent("bkf_sample/opds") as never);
+    expect(navResponse.status).toBe(200);
+    expect(navResponse.headers.get("content-type")).toBe(
+      "application/atom+xml;profile=opds-catalog;kind=navigation; charset=utf-8",
+    );
+    expect(navResponse.headers.get("etag")).toBe('"nav123"');
+    expect(navResponse.headers.get("cache-control")).toBe("private, no-store");
+    expect(navResponse.headers.get("referrer-policy")).toBe("no-referrer");
+
+    const searchResponse = await GET(
+      feedEvent("bkf_sample/opds/search", { search: "?q=orbital" }) as never,
+    );
+    expect(searchResponse.status).toBe(200);
+    expect(searchResponse.headers.get("content-type")).toBe(
+      "application/atom+xml;profile=opds-catalog;kind=acquisition; charset=utf-8",
+    );
+    expect(fetchSpy.mock.calls[1]?.[0]).toBe(
+      "http://127.0.0.1:8000/feeds/bkf_sample/opds/search?q=orbital",
+    );
+
+    const osResponse = await GET(feedEvent("bkf_sample/opds/opensearch.xml") as never);
+    expect(osResponse.status).toBe(200);
+    expect(osResponse.headers.get("content-type")).toBe(
+      "application/opensearchdescription+xml; charset=utf-8",
+    );
+    expect(osResponse.headers.get("etag")).toBe('"os789"');
+  });
 });
