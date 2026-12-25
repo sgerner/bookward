@@ -31,11 +31,11 @@ from afterword_engine.catalog_ratings import parse_catalog_rating
 from afterword_engine.discovery_slate import diversify_discovery_slate
 from afterword_engine.embeddings import LocalHashingEmbedder
 from afterword_engine.identity import (
-    BookRowIdentityMatcher, ReadIdentityIndex, book_identity, book_row_author_identity_keys_readonly,
+    BookRowIdentityMatcher, book_identity, book_row_author_identity_keys_readonly,
     derive_series_metadata,
 )
 from afterword_engine.ranking import _metadata_confidence, rank_candidates_with_profile
-from afterword_engine.rating_picks import PICK_LIMIT, select_books, suggest_books
+from afterword_engine.rating_picks import PICK_LIMIT, preview_matcher, select_books, suggest_books
 from afterword_engine.read_profile import prepare_read_profile
 from afterword_engine.scoring import document
 from afterword_engine.similar_books import adjust_for_fit, local_similarities
@@ -374,14 +374,14 @@ def retrieve(samples, catalog, use_subjects, bootstrap, ease=None):
     for history, target in samples:
         rated, _ = _rows(history, [], catalog, use_subjects)
         profile = prepare_read_profile(rated, [(0.0,)] * len(rated), retain_full_rows=False)
-        existing = ReadIdentityIndex.from_reads(rated)
+        known = preview_matcher(rated)
         disliked = {
             author for author, indices in profile.author_history_indices.items()
             if all(profile.rating_values[i] <= 2.5 for i in indices)
         }
 
         def eligible(item):
-            return not existing.matches(item) and not (book_row_author_identity_keys_readonly(item) & disliked)
+            return not known(item) and not (book_row_author_identity_keys_readonly(item) & disliked)
 
         scores = reference.counts if ease is None else ease_scores(profile, reference, ease)
         choices = {

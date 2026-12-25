@@ -20,7 +20,7 @@ from afterword_engine.decision_evidence import load_decision_evidence, verify_de
 from afterword_engine.embeddings import LocalHashingEmbedder
 from afterword_engine.identity import book_identity, derive_series_metadata, is_series_starter_volume
 from afterword_engine.quality import APPLE_BOOKS_SEARCH, audit_candidates
-from afterword_engine.rating_picks import PICK_LIMIT, select_books, suggest_books
+from afterword_engine.rating_picks import PICK_LIMIT, preview_matcher, select_books, suggest_books
 from afterword_engine.read_profile import prepare_read_profile
 from afterword_engine.scoring import score_all
 from afterword_engine.scoring_evidence import load_scoring_batch, verify_scoring_batch_replay
@@ -99,6 +99,7 @@ def test_ineligible_titles_and_later_volumes_do_not_consume_an_author_slot():
     reference = load_book_reference()
     choices = np.full(len(reference.books), -np.inf)
     titles = (
+        "The Great Dune Trilogy", "The Hitchhiker's Guide to the Galaxy: A Trilogy in Four Parts",
         "The Hunger Games Trilogy Boxset", "A Storm of Swords: Blood and Gold",
         "Equal Rites (Discworld, #3", "The Hunger Games (The Hunger Games, #1)",
     )
@@ -107,6 +108,20 @@ def test_ineligible_titles_and_later_volumes_do_not_consume_an_author_slot():
         choices[idx] = 10 - pos
     picks = select_books(reference, choices, eligible=lambda _: True, limit=4)
     assert [book["title"] for book in picks] == [titles[-1]]
+
+
+def test_preview_excludes_bare_titles_and_long_subtitles_without_merging_different_books():
+    reference = load_book_reference()
+    edition = next(b for b in reference.books if b.title.startswith("Freakonomics:"))
+    bare = {"title": "Freakonomics", "author": edition.author}
+    full = {**bare, "title": edition.title}
+    assert preview_matcher([bare])(full)
+    assert preview_matcher([full])(bare)
+    assert not preview_matcher([full])({**bare, "title": "Freakonomics: A New View of Risks"})
+    assert not preview_matcher([bare])({**full, "author": "Another Writer"})
+    assert not preview_matcher([bare])({**bare, "title": "Freakonomics: The Next Big Question (Book 2)"})
+    assert not preview_matcher([bare])({**bare, "title": "Freakonomics: Economics Revisited"})
+    assert not preview_matcher([{**full, "additional_authors": "Second Writer"}])(bare)
 
 
 def test_shelves_excluded_and_unrated_reads_existing_candidates_and_mutes_all_apply(client):

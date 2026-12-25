@@ -19,8 +19,9 @@ from .database import (
     muted_series_list, private_settings,
 )
 from .identity import (
-    ReadIdentityIndex, book_identity, candidate_quality_identity_projection, extract_series_info,
-    is_series_starter_volume,
+    ReadIdentityIndex, book_identity, book_row_author_identity_keys_readonly,
+    book_row_exact_and_prefix_match_keys, candidate_quality_identity_projection,
+    extract_series_info, is_series_starter_volume,
 )
 from .quality import _projected_verified_identity_row, intrinsic_local_rejection_flags
 from .ranking import _single_thread_blas
@@ -31,6 +32,42 @@ PICK_LIMIT = 20
 # A single title can name both a subseries starter and a later volume
 # in the parent series. The catalog badge only needs one of those numbers.
 _VOLUME_MARKERS = re.compile(r"(?:#\s*|\b(?:book|volume|vol\.?|part)\s+)(\d+(?:\.\d+)?)", re.I)
+_COLLECTED_VOLUMES = re.compile(r"\b(?:duology|trilogy|tetralogy|quartet|quintet)(?:$|:| in\b)", re.I)
+
+
+def _preview_prefixes(book: Mapping[str, Any]) -> set[tuple[str, ...]]:
+    # A backlist can safely skip a possible duplicate without linking two
+    # library records. Catch distinctive short titles with lengthy subtitles
+    # (e.g. Freakonomics) only when the contributor is unambiguous.
+    title = str(book["title"] or "")
+    head, separator, tail = title.partition(":")
+    if not separator or len(head.strip()) < 8:
+        return set()
+    words = tail.split(maxsplit=3)
+    if len(words) != 4 or words[0].casefold() not in {"a", "an", "the"}:
+        return set()
+    if len(book_row_author_identity_keys_readonly(book)) != 1:
+        return set()
+    if any(not is_series_starter_volume(n) for n in _VOLUME_MARKERS.findall(title)):
+        return set()
+    exact, _ = book_row_exact_and_prefix_match_keys({"title": head, "author": book["author"]})
+    return exact
+
+
+def preview_matcher(rows: Sequence[Mapping[str, Any]]) -> Callable[[dict[str, Any]], bool]:
+    """Match shorter editions in either direction, never two different subtitles."""
+    known = ReadIdentityIndex.from_reads(rows)
+    prefixes = {key for row in rows for key in _preview_prefixes(row)}
+
+    def matches(item: dict[str, Any]) -> bool:
+        exact, prefix = book_row_exact_and_prefix_match_keys(item)
+        return (
+            known.matches(item, candidate_keys=(exact, prefix))
+            or bool(exact & prefixes)
+            or bool(_preview_prefixes(item) & known.exact_match_keys)
+        )
+
+    return matches
 
 
 @lru_cache(maxsize=1)
@@ -148,6 +185,8 @@ def select_books(
             continue
         if any(not is_series_starter_volume(n) for n in _VOLUME_MARKERS.findall(book.title)):
             continue
+        if _COLLECTED_VOLUMES.search(extract_series_info(book.title).base_title):
+            continue
         item = {"title": book.title, "author": book.author, "genres": list(book.subjects), "isbn13": book.isbn13}
         if intrinsic_local_rejection_flags(item) or not eligible(item):
             continue
@@ -227,7 +266,7 @@ def rating_picks(
         f"SELECT c.title,c.author,c.isbn13,c.isbn10,c.source_url,{projection} "
         "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id"
     )
-    existing = ReadIdentityIndex.from_reads([
+    known = preview_matcher([
         *reads,
         *(_projected_verified_identity_row(dict(row)) for row in candidates),
         *connection.execute("SELECT title, author, additional_authors, isbn FROM goodreads_shelf_items"),
@@ -252,7 +291,7 @@ def rating_picks(
         return matched_content_warnings({**item, "description": item["title"]}, terms)
 
     def eligible(item: dict[str, Any]) -> bool:
-        if existing.matches(item) or muted(item):
+        if known(item) or muted(item):
             return False
         warnings = warning_labels(item)
         if warnings and hide_warnings:
