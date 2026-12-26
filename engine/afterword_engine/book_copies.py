@@ -7,6 +7,14 @@ from collections.abc import Collection, Mapping
 from typing import Any
 
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
+from .call_numbers import (
+    normalize_call_number,
+    normalize_ddc,
+    normalize_lcc,
+    validate_call_number_input as validate_call_number_payload,
+    validate_ddc_input as validate_ddc_payload,
+    validate_lcc_input as validate_lcc_payload,
+)
 from .shelf_acquisition import (
     normalize_acquired_at,
     normalize_acquisition_source,
@@ -141,6 +149,9 @@ def serialize_book_copy(row: Mapping[str, Any]) -> dict[str, Any]:
         "book_format": normalize_book_format(row["book_format"]),
         "isbn": normalize_copy_isbn(row["isbn"]),
         "shelf_location": normalize_shelf_location(row["shelf_location"]),
+        "ddc": normalize_ddc(row.get("ddc")),
+        "lcc": normalize_lcc(row.get("lcc")),
+        "call_number": normalize_call_number(row.get("call_number")),
         "acquisition_source": normalize_acquisition_source(row["acquisition_source"]),
         "acquired_at": normalize_acquired_at(row["acquired_at"]),
         "purchase_price": normalize_purchase_price(row["purchase_price"]),
@@ -177,6 +188,10 @@ def copy_dedupe_key(
     str | None,
     str | None,
     str | None,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
     str,
 ]:
     """Return a canonical case-insensitive deduplication key for a copy's metadata."""
@@ -188,6 +203,9 @@ def copy_dedupe_key(
         normalize_book_format(copy.get("book_format")),
         _norm_ci(normalize_copy_isbn(copy.get("isbn"))),
         _norm_ci(normalize_shelf_location(copy.get("shelf_location"))),
+        _norm_ci(normalize_ddc(copy.get("ddc"))),
+        _norm_ci(normalize_lcc(copy.get("lcc"))),
+        _norm_ci(normalize_call_number(copy.get("call_number"))),
         _norm_ci(normalize_acquisition_source(copy.get("acquisition_source"))),
         normalize_acquired_at(copy.get("acquired_at")),
         _norm_ci(normalize_purchase_price(copy.get("purchase_price"))),
@@ -209,6 +227,9 @@ def has_any_copy_metadata(row: Mapping[str, Any]) -> bool:
             normalize_book_format(row.get("book_format")) is not None,
             normalize_copy_isbn(row.get("isbn")) is not None,
             normalize_shelf_location(row.get("shelf_location")) is not None,
+            normalize_ddc(row.get("ddc")) is not None,
+            normalize_lcc(row.get("lcc")) is not None,
+            normalize_call_number(row.get("call_number")) is not None,
             normalize_acquisition_source(row.get("acquisition_source")) is not None,
             normalize_acquired_at(row.get("acquired_at")) is not None,
             normalize_purchase_price(row.get("purchase_price")) is not None,
@@ -246,11 +267,7 @@ def fetch_copies_by_read_ids(
     placeholders = ",".join("?" for _ in clean_ids)
     rows = con.execute(
         f"""
-        SELECT id, candidate_id, read_id, is_primary, book_format, isbn,
-               shelf_location, acquisition_source, acquired_at, purchase_price,
-               replacement_value, copy_condition, inventory_status, last_verified_at,
-               disposition_status, deaccessioned_at, disposal_proceeds, note,
-               created_at, updated_at
+        SELECT *
         FROM book_copies
         WHERE read_id IN ({placeholders})
         ORDER BY is_primary DESC,
@@ -280,11 +297,7 @@ def fetch_copies_by_candidate_ids(
     placeholders = ",".join("?" for _ in clean_ids)
     rows = con.execute(
         f"""
-        SELECT id, candidate_id, read_id, is_primary, book_format, isbn,
-               shelf_location, acquisition_source, acquired_at, purchase_price,
-               replacement_value, copy_condition, inventory_status, last_verified_at,
-               disposition_status, deaccessioned_at, disposal_proceeds, note,
-               created_at, updated_at
+        SELECT *
         FROM book_copies
         WHERE candidate_id IN ({placeholders})
         ORDER BY is_primary DESC,
@@ -904,6 +917,9 @@ def create_book_copy(
     book_format: Any = None,
     isbn: Any = None,
     shelf_location: Any = None,
+    ddc: Any = None,
+    lcc: Any = None,
+    call_number: Any = None,
     acquisition_source: Any = None,
     acquired_at: Any = None,
     purchase_price: Any = None,
@@ -924,6 +940,9 @@ def create_book_copy(
     clean_format = validate_copy_book_format_payload(book_format)
     clean_isbn = validate_copy_isbn_payload(isbn)
     clean_shelf = validate_shelf_location_payload(shelf_location)
+    clean_ddc = validate_ddc_payload(ddc)
+    clean_lcc = validate_lcc_payload(lcc)
+    clean_call_number = validate_call_number_payload(call_number)
     clean_source = validate_acquisition_source_payload(acquisition_source)
     clean_acquired = validate_acquired_at_payload(acquired_at)
     clean_price = validate_purchase_price_payload(purchase_price)
@@ -990,11 +1009,12 @@ def create_book_copy(
         """
         INSERT INTO book_copies (
             candidate_id, read_id, is_primary, book_format, isbn,
-            shelf_location, acquisition_source, acquired_at, purchase_price,
+            shelf_location, ddc, lcc, call_number,
+            acquisition_source, acquired_at, purchase_price,
             replacement_value, copy_condition, inventory_status, last_verified_at,
             disposition_status, deaccessioned_at, disposal_proceeds, note
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             int(candidate_id) if candidate_id is not None else None,
@@ -1003,6 +1023,9 @@ def create_book_copy(
             clean_format,
             clean_isbn,
             clean_shelf,
+            clean_ddc,
+            clean_lcc,
+            clean_call_number,
             clean_source,
             clean_acquired,
             clean_price,
@@ -1056,6 +1079,21 @@ def update_book_copy(
         validate_shelf_location_payload(fields["shelf_location"])
         if "shelf_location" in fields
         else normalize_shelf_location(existing_dict["shelf_location"])
+    )
+    next_ddc = (
+        validate_ddc_payload(fields["ddc"])
+        if "ddc" in fields
+        else normalize_ddc(existing_dict.get("ddc"))
+    )
+    next_lcc = (
+        validate_lcc_payload(fields["lcc"])
+        if "lcc" in fields
+        else normalize_lcc(existing_dict.get("lcc"))
+    )
+    next_call_number = (
+        validate_call_number_payload(fields["call_number"])
+        if "call_number" in fields
+        else normalize_call_number(existing_dict.get("call_number"))
     )
     next_source = (
         validate_acquisition_source_payload(fields["acquisition_source"])
@@ -1134,6 +1172,9 @@ def update_book_copy(
             book_format=?,
             isbn=?,
             shelf_location=?,
+            ddc=?,
+            lcc=?,
+            call_number=?,
             acquisition_source=?,
             acquired_at=?,
             purchase_price=?,
@@ -1153,6 +1194,9 @@ def update_book_copy(
             next_format,
             next_isbn,
             next_shelf,
+            next_ddc,
+            next_lcc,
+            next_call_number,
             next_source,
             next_acquired,
             next_price,

@@ -40,6 +40,11 @@ import {
 } from "#lib/book-components.js";
 import { normalizeBookCopies, type BookCopy } from "#lib/book-copies.js";
 import {
+  normalizeCallNumber,
+  normalizeDdc,
+  normalizeLcc,
+} from "#lib/call-numbers.js";
+import {
   normalizeMoods,
   normalizePace,
   type BookMood,
@@ -95,6 +100,11 @@ export type Recommendation = {
   setting_periods?: string[];
   audio_minutes?: number | null;
   shelf_location?: string | null;
+  work_ddc?: string | null;
+  work_lcc?: string | null;
+  ddc?: string | null;
+  lcc?: string | null;
+  call_number?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
@@ -165,6 +175,11 @@ export type PageBook = {
   setting_periods: string[];
   audio_minutes: number | null;
   shelf_location: string | null;
+  work_ddc?: string | null;
+  work_lcc?: string | null;
+  ddc?: string | null;
+  lcc?: string | null;
+  call_number?: string | null;
   acquisition_source: string | null;
   acquired_at: string | null;
   purchase_price: string | null;
@@ -638,6 +653,11 @@ export function toPageBook(book: Recommendation): PageBook {
     setting_periods: normalizeSettingFacets(book.setting_periods, MAX_SETTING_PERIODS),
     audio_minutes: normalizeAudioMinutes(book.audio_minutes),
     shelf_location: normalizeShelfLocation(book.shelf_location),
+    work_ddc: normalizeDdc(book.work_ddc),
+    work_lcc: normalizeLcc(book.work_lcc),
+    ddc: normalizeDdc(book.ddc),
+    lcc: normalizeLcc(book.lcc),
+    call_number: normalizeCallNumber(book.call_number),
     acquisition_source: normalizeAcquisitionSource(book.acquisition_source),
     acquired_at: normalizeAcquiredAt(book.acquired_at),
     purchase_price: normalizePurchasePrice(book.purchase_price),

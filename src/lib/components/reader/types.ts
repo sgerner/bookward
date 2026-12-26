@@ -502,6 +502,11 @@ export type ReadingHistoryItem = {
   country?: string | null;
   audio_minutes?: number | null;
   shelf_location?: string | null;
+  work_ddc?: string | null;
+  work_lcc?: string | null;
+  ddc?: string | null;
+  lcc?: string | null;
+  call_number?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;

@@ -667,13 +667,27 @@ def test_librarything_import_maps_shelf_location_and_acquisition_metadata_and_pr
     assert result["shelves"]["to-read"] == 1
 
     stored_reads = rows(
-        "SELECT title, shelf_location, acquisition_source, acquired_at, purchase_price "
+        "SELECT id, title, shelf_location, acquisition_source, acquired_at, purchase_price "
         "FROM reads WHERE title='The Left Hand of Darkness'"
     )
-    assert stored_reads == [
+    assert len(stored_reads) == 1
+    read_id = stored_reads[0]["id"]
+    assert {k: v for k, v in stored_reads[0].items() if k != "id"} == {
+        "title": "The Left Hand of Darkness",
+        "shelf_location": None,
+        "acquisition_source": "Powell's Books",
+        "acquired_at": "2025-10-01",
+        "purchase_price": "$16.95",
+    }
+    stored_copies = rows(
+        "SELECT call_number, shelf_location, acquisition_source, acquired_at, purchase_price "
+        "FROM book_copies WHERE read_id=?",
+        (read_id,),
+    )
+    assert stored_copies == [
         {
-            "title": "The Left Hand of Darkness",
-            "shelf_location": "Case 2.Shelf 1",
+            "call_number": "Case 2.Shelf 1",
+            "shelf_location": None,
             "acquisition_source": "Powell's Books",
             "acquired_at": "2025-10-01",
             "purchase_price": "$16.95",
