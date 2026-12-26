@@ -6372,6 +6372,25 @@ describe("page actions", () => {
     );
   });
 
+  it("rejects raw EPUB and OPF files before forwarding a library upload", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    for (const action of [actions.previewCsv!, actions.importCsv!]) {
+      for (const [name, type] of [
+        ["Book.EPUB", "application/octet-stream"],
+        ["metadata.opf", "text/xml"],
+        ["book.zip", "application/epub+zip"],
+        ["metadata.xml", "application/oebps-package+xml"],
+      ]) {
+        const body = new FormData();
+        body.set("file", new File(["book"], name, { type }));
+        const request = new Request("http://afterword.test", { method: "POST", body });
+        await expect(action({ request } as never)).resolves.toMatchObject({ status: 400 });
+      }
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("validates CSV size, catches 413 body errors, and preserves engine error statuses", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
