@@ -285,7 +285,7 @@ def load_decisions() -> list[dict[str, Any]]:
         f"WHERE {feedback_active_sql('f')} "
         "AND f.id=("
         "SELECT MAX(f2.id) FROM feedback f2 "
-        f"WHERE f2.candidate_id=c.id AND {feedback_active_sql('f2')}"
+        f"WHERE f2.candidate_id=c.id AND f2.action!='pause' AND {feedback_active_sql('f2')}"
         ") "
         "AND ((f.action='save' AND c.status IN ('saved','imported','read')) "
         "OR (f.action='reject' AND c.status='rejected')) ORDER BY f.id"

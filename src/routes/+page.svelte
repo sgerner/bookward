@@ -98,7 +98,8 @@
     deferReasonSummary,
     deferralPresets,
     isBookDeferred,
-    utcTodayIso,
+    isOnActiveShortlist,
+    localDayIso,
     type DeferReason,
   } from "#lib/deferrals.js";
   import { canonicalSeriesKey } from "#lib/muted-series.js";
@@ -4989,14 +4990,14 @@
       : discoverViewBooks.slice(0, discoverVisibleCount),
   );
   const savedBooks = $derived(
-    allBooks.filter((book) => book.status === "saved" || book.status === "imported"),
+    allBooks.filter(isOnActiveShortlist),
   );
   const shortlistTotalCount = $derived(
     computeShortlistTotalCount({
       hydratedSaved: hydratedSlices.saved,
       serverShortlistCount: workspaceShortlistCount,
       baselineShortlistIds,
-      effectiveBooks: allBooks,
+      effectiveBooks: allBooks.filter((book) => !book.series_held),
     }),
   );
   const allShortlistCustomOrder = $derived(
@@ -6593,9 +6594,7 @@
           normalizeShortlistPosition(payload.shortlist_position) ?? clampedTarget;
       }
       bookShortlistPositionOverrides = nextOverrides;
-      const persistedPos =
-        normalizeShortlistPosition(payload.shortlist_position) ?? clampedTarget;
-      shortlistPositionAnnouncement = `Moved ${book.title} to position #${persistedPos} of ${totalCount}.`;
+      shortlistPositionAnnouncement = `Moved ${book.title} to position #${clampedTarget} of ${totalCount}.`;
       shortlistPositionAnnouncementSeq += 1;
       pendingShortlistPosition = false;
       await tick();
@@ -18818,7 +18817,7 @@
                     </PopoverDialog>
                   {:else}
                     {#if book.series_held && book.series_name}
-                      {@const heldSeriesKey = canonicalSeriesKey(book.series_name)}
+                      {@const heldSeriesKey = book.held_series_key ?? canonicalSeriesKey(book.series_name)}
                       <form method="POST" action="?/releaseSeriesHold" use:enhance={setPending(`release-series-${book.id}`)}>
                         <ProfileField profileId={data.user?.profile_id} view={activeView} />
                         <input type="hidden" name="key" value={heldSeriesKey} />
@@ -18888,6 +18887,7 @@
                     <input type="hidden" name="id" value={book.id} />
                     <input type="hidden" name="status" value="maybe_later" />
                     <input type="hidden" name="defer_reason" value={deferDraftReason} />
+                    <input type="hidden" name="timezone" value={Intl.DateTimeFormat().resolvedOptions().timeZone} />
                     {#if view === "discover" && book.recommendation_run_id}
                       <input type="hidden" name="run_id" value={book.recommendation_run_id} />
                     {/if}
@@ -18915,7 +18915,7 @@
                         type="date"
                         name="defer_until"
                         data-defer-date-input={book.id}
-                        min={utcTodayIso()}
+                        min={localDayIso(1)}
                         required
                         aria-label={`Return date for ${book.title}`}
                         class="input min-h-9 w-44 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface focus-ring"

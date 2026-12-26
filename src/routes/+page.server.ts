@@ -2778,6 +2778,9 @@ export const actions: Actions = {
           ...(affectsTaste !== undefined ? { affects_taste: affectsTaste } : {}),
           ...(deferUntil !== undefined ? { defer_until: deferUntil } : {}),
           ...(deferReason !== undefined ? { defer_reason: deferReason } : {}),
+          ...(deferUntil !== undefined && data.get("timezone")
+            ? { timezone: String(data.get("timezone")) }
+            : {}),
         }),
       });
       const effectiveStatus =
@@ -3408,6 +3411,11 @@ export const actions: Actions = {
         method: "POST",
         body: JSON.stringify({ key: key.data }),
       });
+      if (result?.removed === false) {
+        return fail(404, {
+          message: `No hold on ${fallbackName || "that series"} was found, so nothing was released. Refresh and try again.`,
+        });
+      }
       const releasedName = result?.released?.name?.trim() || fallbackName;
       return {
         message: releasedName

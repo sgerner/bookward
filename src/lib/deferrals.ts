@@ -6,11 +6,20 @@ export type DeferReturnStatus = (typeof DEFER_RETURN_STATUSES)[number];
 
 const ISO_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
-export function utcTodayIso(baseDate: Date = new Date()): string {
-  const year = baseDate.getUTCFullYear();
-  const month = String(baseDate.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(baseDate.getUTCDate()).padStart(2, "0");
+function utcIso(date: Date): string {
+  const year = date.getUTCFullYear();
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(date.getUTCDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
+}
+
+/** The reader's own calendar date, shifted by `days`, as YYYY-MM-DD. */
+export function localDayIso(days = 0, baseDate: Date = new Date()): string {
+  return utcIso(
+    new Date(
+      Date.UTC(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() + days),
+    ),
+  );
 }
 
 export function normalizeDeferUntil(value: unknown): string | null {
@@ -60,31 +69,31 @@ export function normalizeDeferReturnStatus(
   return null;
 }
 
-export function isBookDeferred(
-  book: {
-    defer_until?: string | null;
-    series_held?: boolean | null;
-  },
-  todayIso: string = utcTodayIso(),
-): boolean {
-  if (book.series_held === true) return true;
-  const normalized = normalizeDeferUntil(book.defer_until);
-  if (!normalized) return false;
-  return normalized > todayIso;
+/** The engine clears `defer_until` when a book wakes, so a date means waiting. */
+export function isBookDeferred(book: {
+  defer_until?: string | null;
+  series_held?: boolean | null;
+}): boolean {
+  return book.series_held === true || normalizeDeferUntil(book.defer_until) !== null;
+}
+
+/** Series-held books keep their saved status but are off the shortlist. */
+export function isOnActiveShortlist(book: {
+  status: string;
+  series_held?: boolean | null;
+}): boolean {
+  return (book.status === "saved" || book.status === "imported") && !book.series_held;
 }
 
 export function addMonthsIso(months: number, baseDate: Date = new Date()): string {
-  const year = baseDate.getUTCFullYear();
-  const monthIndex = baseDate.getUTCMonth() + months;
-  const day = baseDate.getUTCDate();
-  const targetFirst = new Date(Date.UTC(year, monthIndex, 1));
+  const year = baseDate.getFullYear();
+  const monthIndex = baseDate.getMonth() + months;
   const lastDayOfTargetMonth = new Date(
-    Date.UTC(targetFirst.getUTCFullYear(), targetFirst.getUTCMonth() + 1, 0),
+    Date.UTC(year, monthIndex + 1, 0),
   ).getUTCDate();
-  const clampedDay = Math.min(day, lastDayOfTargetMonth);
-  return utcTodayIso(
+  return utcIso(
     new Date(
-      Date.UTC(targetFirst.getUTCFullYear(), targetFirst.getUTCMonth(), clampedDay),
+      Date.UTC(year, monthIndex, Math.min(baseDate.getDate(), lastDayOfTargetMonth)),
     ),
   );
 }
@@ -100,7 +109,7 @@ export function deferralPresets(
   releaseDate?: string | null,
   baseDate: Date = new Date(),
 ): DeferralPreset[] {
-  const today = utcTodayIso(baseDate);
+  const today = localDayIso(0, baseDate);
   const presets: DeferralPreset[] = [
     {
       key: "1m",
