@@ -21172,9 +21172,9 @@ def _undo_feedback_in_connection(
                 restored_affects_taste = None
     undo_result: dict[str, Any] = {"id": candidate_id, "status": final_status}
     if (
-        decision["action"] == "maybe_later"
-        or decision_prev_defer_until is not None
-        or current["defer_until"] is not None
+        decision_prev_defer_until is not None
+        or normalize_defer_until(decision["defer_until"]) is not None
+        or normalize_defer_until(current["defer_until"]) is not None
     ):
         undo_result["defer_until"] = decision_prev_defer_until
         undo_result["defer_reason"] = decision_prev_defer_reason

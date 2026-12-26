@@ -4292,6 +4292,9 @@
     return book.source_filter_eligible !== false;
   }
   function isBookRestorable(book: PageBook) {
+    if (book.defer_return_status === "saved" || book.defer_return_status === "imported") {
+      return true;
+    }
     return (
       isBookSourceEnabled(book) &&
       isBookQualityAccepted(book) &&
@@ -17100,8 +17103,8 @@
               value={decisionFilter}
               options={[
                 { value: "all", label: "All" },
-                { value: "waiting", label: "Waiting" },
                 { value: "maybe_later", label: "Maybe later" },
+                { value: "waiting", label: "Waiting" },
                 { value: "rejected", label: "Passed" },
                 { value: "dnf", label: "Did not finish" },
                 { value: "read", label: `Read (${workspaceReadCount})` },
@@ -18366,7 +18369,7 @@
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class={`btn btn-sm btn-reflow min-h-10 ${isTimedDeferral ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-label={isTimedDeferral ? `Wake ${book.title} now` : `Return to Discover: ${book.title}`} title={returnsToShortlist ? "Return to Shortlist now" : isBookRestorable(book) ? "Return to Discover" : disabledRestoreMessage(book)} disabled={!returnsToShortlist && !isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} {isTimedDeferral ? "Wake now" : "Return"}</button>
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class={`btn btn-sm btn-reflow min-h-10 ${isTimedDeferral ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-label={isTimedDeferral ? `Wake ${book.title} now` : `Return to Discover: ${book.title}`} title={returnsToShortlist ? "Return to Shortlist now" : isBookRestorable(book) ? "Return to Discover" : disabledRestoreMessage(book)} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} {isTimedDeferral ? "Wake now" : "Return"}</button>
                     </form>
                     {#if isTimedDeferral}
                       <button
