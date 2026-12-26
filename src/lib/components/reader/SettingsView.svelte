@@ -97,6 +97,7 @@
   import {
     applyLlmRerankFormOverrides,
     llmCardStatus,
+    pairwiseSettingsIssue,
     resetLlmRerankOverrides,
     selectLlmCatalogProvider,
   } from "#lib/llm-rerank-ui.js";
@@ -1357,6 +1358,7 @@
   const llmRerank = $derived(
     profile.llm_rerank ?? {
       enabled: false,
+      pairwise_enabled: false,
       mode: "",
       provider: "",
       api_url: "https://api.openai.com/v1/chat/completions",
@@ -1404,6 +1406,12 @@
     );
     return Boolean(targetEndpoint && targetEndpoint === savedEndpoint);
   });
+  const pairwiseIssue = $derived(pairwiseSettingsIssue({
+    mode: llmMode,
+    model: llmModel,
+    apiUrl: llmApiUrl,
+    hasApiKey: Boolean(llmApiKeyDraft.trim()) || canReuseSavedLlmKey,
+  }));
   const llmStatus = $derived(
     llmCardStatus({
       enabled: llmEnabled,
@@ -4568,6 +4576,16 @@
         >
       </div>
     </div>
+    {#if llmRerank.pairwise_enabled}
+      <p class="text-sm leading-6 text-surface-700-300">
+        Pairwise reranking makes short comparisons between close recommendations. It requires Ollama mode, a local model, no API key, and a local endpoint allowed by the server. Incompatible settings use the base order.
+      </p>
+      {#if pairwiseIssue}
+        <p class="mt-3 break-words border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="status">
+          These settings are incompatible with pairwise reranking. {pairwiseIssue} The base order will be used until the settings are compatible.
+        </p>
+      {/if}
+    {:else}
     <p class="text-sm leading-6 text-surface-700-300">
       Optionally rerank top recommendations locally with native Ollama or an OpenAI-compatible server (no API key needed), or connect a cloud provider via
       <a
@@ -4578,6 +4596,7 @@
         >models.dev</a
       >.
     </p>
+    {/if}
     {#if llmRerank.last_success_at && !llmStatus.degraded}
       <p class="mt-2 break-words text-xs text-surface-700-300">
         Last verified (UTC): {llmRerank.last_success_at}

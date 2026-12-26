@@ -256,6 +256,7 @@ type Overview = {
     digest: DigestSettings;
     llm_rerank?: {
       enabled: boolean;
+      pairwise_enabled?: boolean;
       mode?: string;
       provider: string;
       api_url: string;
@@ -349,6 +350,7 @@ const toProfileLlmRerank = (
   raw: Overview["settings"]["llm_rerank"] | undefined,
   fallback?: {
     enabled?: boolean;
+    pairwise_enabled?: boolean;
     mode?: string;
     provider?: string;
     api_url?: string;
@@ -358,6 +360,7 @@ const toProfileLlmRerank = (
   },
 ) => ({
   enabled: raw?.enabled ?? fallback?.enabled ?? false,
+  pairwise_enabled: raw?.pairwise_enabled ?? fallback?.pairwise_enabled ?? false,
   mode: raw?.mode ?? fallback?.mode ?? "",
   provider: raw?.provider ?? fallback?.provider ?? "",
   api_url:
