@@ -280,6 +280,8 @@ describe("ReadingHistoryPanel SavedViewsBar live counts, apply, and inline editi
   }
 
   it("displays live match counts, applies history presets, and supports inline rename and filter overwrite", async () => {
+    await waitForExpr(`Boolean(document.querySelector('[data-reading-history-saved-views-toggle]'))`);
+    await session.evaluate(`document.querySelector('[data-reading-history-saved-views-toggle]').click()`);
     await waitForExpr(
       `document.querySelector('[data-saved-view-count="owned-missing-cover"]')?.textContent?.trim() === "1"`,
     );

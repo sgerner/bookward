@@ -237,6 +237,7 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 			card2Badge: true,
 		});
 
+		await session.evaluate(`document.querySelector('[data-reading-history-more-filters]').click()`);
 		// 1. Filter by Excluded from recs -> shows only Sea of Tranquility
 		const excludedOnlyTitles = await session.evaluate<string[]>(`(async () => {
 			const select = document.getElementById('reading-history-recommendations-filter');
