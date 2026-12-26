@@ -3,6 +3,7 @@
 import csv
 import gzip
 from hashlib import sha256
+import json
 from pathlib import Path
 import random
 import sys
@@ -89,6 +90,44 @@ def test_amazon_confirmation_excludes_every_eligible_reader_in_the_filtered_rele
     histories, catalog = study.amazon(tmp_path, "test", confirmation=True)
     assert sorted(map(len, histories)) == [49, 53]
     assert {h[0][1] for h in histories} == set(catalog) == {"absent-0", "sparse-0"}
+
+
+def test_long_histories_use_later_targets_and_keep_the_recent_comparison_paired(tmp_path, monkeypatch):
+    monkeypatch.setattr(study, "_verify_release", lambda *_: None)
+    monkeypatch.setattr(study, "amazon_phase", lambda _: "test")
+    with (
+        gzip.open(tmp_path / "Books.csv.gz", "wt", newline="") as ratings,
+        gzip.open(tmp_path / "meta_Books.jsonl.gz", "wt") as books,
+    ):
+        writer = csv.writer(ratings)
+        writer.writerow(["user_id", "parent_asin", "rating", "timestamp"])
+        for reader in range(5):
+            for day in reversed(range(274)):
+                key = f"{reader}-{day}"
+                writer.writerow([reader, key, (day % 5) + 1, (day + 1) * study.DAY_MS])
+                books.write(json.dumps({
+                    "parent_asin": key, "title": f"Book {key}", "author": {"name": f"Author {key}"},
+                }) + "\n")
+    prefix, earlier = study.amazon(tmp_path, "test")
+    assert all(len(h) == 240 for h in prefix)
+    histories, catalog = study.amazon(tmp_path, "test", long_history=True)
+    samples = list(study.cases(histories, catalog, 250, 5, since=1))
+    assert len(samples) == 5
+    assert all(k not in earlier for _, targets in samples for _, k, _ in targets)
+    observed = []
+    original = study.prepare_read_profile
+
+    def inspect(rated, *args, **kwargs):
+        observed.append([r["title"] for r in rated])
+        return original(rated, *args, **kwargs)
+
+    monkeypatch.setattr(study, "prepare_read_profile", inspect)
+    report = study.mixed_ranking(samples, catalog, study.LocalHashingEmbedder(), True, 0, long_history=True)
+    assert len(observed) == 10
+    for history, recent in zip(observed[::2], observed[1::2], strict=True):
+        assert len(history) == 250 and history[-25:] == recent
+    assert report["metrics"]["list_size"]["recent25"] == 8
+    assert report["metrics"]["auc_4plus_rated_only"]["readers"] == 5
 
 
 def test_goodbooks_tags_preserve_multiword_subjects_and_deduplicate_aliases(monkeypatch, tmp_path):

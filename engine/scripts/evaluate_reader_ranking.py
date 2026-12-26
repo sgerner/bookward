@@ -132,7 +132,7 @@ def _filtered_amazon_readers(directory):
         }
 
 
-def amazon(directory, phase, *, confirmation=False):
+def amazon(directory, phase, *, confirmation=False, long_history=False):
     digests = dict(AMAZON_DIGESTS)
     if confirmation:
         digests[AMAZON_UNFILTERED] = AMAZON_UNFILTERED_SHA256
@@ -147,7 +147,12 @@ def amazon(directory, phase, *, confirmation=False):
             if identifier in previous or (not confirmation and amazon_phase(identifier) != phase):
                 continue
             records = sorted((int(t), key, int(float(rating))) for _, key, rating, t in group)
-            if len(records) >= AMAZON_MIN_REVIEWS:
+            if long_history:
+                # Keep the whole chronology. With at least 250 distinct
+                # prior books all targets follow the main 240-event prefix.
+                if len(records) >= 250 + TARGETS:
+                    histories[identifier] = records
+            elif len(records) >= AMAZON_MIN_REVIEWS:
                 histories[identifier] = records[:240]
     selected = [histories[i] for i in sorted(histories, key=reader_key)]
     wanted = {key for history in selected for _, key, _ in history}
@@ -566,7 +571,7 @@ def _shuffle_ratings(rated, rng):
 
 def mixed_ranking(
     samples, catalog, model, use_subjects, bootstrap, seed_count=None, proxy=None, *,
-    audit=False, semantic_interests=True, compare_initial=False,
+    audit=False, semantic_interests=True, compare_initial=False, long_history=False,
 ):
     """Compare Discover or Find similar in a wider pool of unjudged alternatives."""
     reference = load_book_reference()
@@ -582,6 +587,13 @@ def mixed_ranking(
     cohorts = defaultdict(list)
     observations = []
     proxy_matches = 0
+
+    def reader_profile(rated, events):
+        return prepare_read_profile(
+            rated, [reads[k] for _, k, _ in events], exact_words=isinstance(model, LocalHashingEmbedder),
+            semantic_interests=semantic_interests and not isinstance(model, LocalHashingEmbedder),
+        )
+
     for history, target in samples:
         if seed_count:
             favorites = [event for event in history if event[2] >= 4][-seed_count:]
@@ -593,10 +605,7 @@ def mixed_ranking(
                 continue
         keys = _mixed_pool(history, target, catalog, population, rng)
         rated, candidates = _rows(history, [(None, k, None) for k in keys], catalog, use_subjects)
-        profile = prepare_read_profile(
-            rated, [reads[k] for _, k, _ in history], exact_words=isinstance(model, LocalHashingEmbedder),
-            semantic_interests=semantic_interests and not isinstance(model, LocalHashingEmbedder),
-        )
+        profile = reader_profile(rated, history)
         query_vectors = np.stack([vectors[k] for k in keys])
         old = rank_candidates_with_profile(
             profile, candidates, query_vectors, publication_era=False, rating_preferences=False,
@@ -620,15 +629,18 @@ def mixed_ranking(
                     replace(profile, semantic_interests=False), candidates, query_vectors,
                     publication_era=False, book_reference=reference,
                 )
+            if long_history:
+                # Keep the same alternatives, author novelty definition and
+                # known-book exclusions. Vary only the scorer's memory.
+                comparisons["recent25"] = rank_candidates_with_profile(
+                    reader_profile(rated[-25:], history[-25:]), candidates, query_vectors,
+                    publication_era=False, book_reference=reference,
+                )
             if audit:
                 # Keep the exact same books, dates, subjects, rating distribution,
                 # community evidence and alternatives. Break only the link between
                 # a reader's books and the ratings they assigned to those books.
-                shuffled = prepare_read_profile(
-                    _shuffle_ratings(rated, shuffle), [reads[k] for _, k, _ in history],
-                    exact_words=isinstance(model, LocalHashingEmbedder),
-                    semantic_interests=semantic_interests and not isinstance(model, LocalHashingEmbedder),
-                )
+                shuffled = reader_profile(_shuffle_ratings(rated, shuffle), history)
                 comparisons["shuffled"] = rank_candidates_with_profile(
                     shuffled, candidates, query_vectors, publication_era=False, book_reference=reference,
                 )
@@ -673,6 +685,8 @@ def mixed_ranking(
         arms = ("v4", "shuffled", "combined")
     elif compare_initial:
         arms = ("v4", "initial", "combined")
+    elif long_history:
+        arms = ("v4", "recent25", "combined")
     else:
         arms = ("v4", "combined")
     group = {
@@ -788,6 +802,10 @@ def main():
         "--confirmation", action="store_true",
         help="Test on remaining Goodbooks readers or readers unique to the unfiltered Amazon study",
     )
+    parser.add_argument(
+        "--long-history", action="store_true",
+        help="Use later Amazon targets and compare at least 250 rated works against the most recent 25",
+    )
     parser.add_argument("--catalog-proxy", action="store_true", help="Simulate dated aggregates on Amazon")
     parser.add_argument(
         "--no-semantic-interests", action="store_true",
@@ -826,6 +844,12 @@ def main():
                      "no proxy and --since-year 2018 on Amazon")
     if args.catalog_proxy and (args.dataset != "amazon" or args.similar is not None or args.retrieval):
         parser.error("--catalog-proxy requires Amazon ranking or discovery")
+    if args.long_history and (
+        args.dataset != "amazon" or args.phase != "test" or min(args.history) < 250 or not args.discovery
+        or args.since_year != 2018 or args.catalog_proxy or args.confirmation
+    ):
+        parser.error("--long-history requires Amazon --phase test --discovery --history 250 or more, "
+                     "--since-year 2018, no proxy or confirmation")
     if args.similar is not None and (args.bge_cache or args.qwen or not 1 <= args.similar <= min(args.history)):
         parser.error("--similar requires local word matching and 1 to --history seeds")
     since = None
@@ -850,6 +874,8 @@ def main():
         )
     if args.confirmation and args.dataset == "amazon":
         histories, catalog = amazon(args.directory, args.phase, confirmation=True)
+    elif args.long_history:
+        histories, catalog = amazon(args.directory, args.phase, long_history=True)
     else:
         histories, catalog = loaders[args.dataset](args.directory, args.phase)
     result = {
@@ -868,6 +894,8 @@ def main():
         result["embedding_digest"] = QWEN_DIGEST
     if args.confirmation:
         result["confirmation"] = True
+    if args.long_history:
+        result["long_history"] = True
     compare_initial = args.confirmation and bool(args.qwen or args.bge_cache)
     with threadpool_limits(limits=1):
         ease = full_ease(args.directory) if args.compare_ease else None
@@ -894,7 +922,7 @@ def main():
                 group = mixed_ranking(
                     samples, catalog, model, not args.no_read_subjects, args.bootstrap, args.similar, proxy,
                     audit=args.reader_audit, semantic_interests=not args.no_semantic_interests,
-                    compare_initial=compare_initial,
+                    compare_initial=compare_initial, long_history=args.long_history,
                 )
             else:
                 group = evaluate(
