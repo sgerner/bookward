@@ -137,6 +137,7 @@ export type Recommendation = {
   defer_reason?: DeferReason | null;
   defer_return_status?: DeferReturnStatus | null;
   series_held?: boolean;
+  held_series_key?: string;
 };
 
 export type PageBook = {
@@ -217,6 +218,7 @@ export type PageBook = {
   defer_reason?: DeferReason | null;
   defer_return_status?: DeferReturnStatus | null;
   series_held?: boolean;
+  held_series_key?: string;
 };
 
 const SERIES_TAG_PREFIX = /^series\s*:\s*/i;
@@ -715,6 +717,7 @@ export function toPageBook(book: Recommendation): PageBook {
       ? { defer_return_status: normalizeDeferReturnStatus(book.defer_return_status) }
       : {}),
     ...(book.series_held === true ? { series_held: true } : {}),
+    ...(book.held_series_key ? { held_series_key: book.held_series_key } : {}),
   };
 }
 

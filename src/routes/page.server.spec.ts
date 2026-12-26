@@ -771,6 +771,51 @@ describe("page actions", () => {
     );
   });
 
+  it("sends the reader's timezone with a timed snooze", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ id: 9, status: "maybe_later" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("id", "9");
+    body.set("status", "maybe_later");
+    body.set("defer_until", "2027-03-01");
+    body.set("timezone", "America/Phoenix");
+    await actions.decide!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      action: "maybe_later",
+      defer_until: "2027-03-01",
+      timezone: "America/Phoenix",
+    });
+  });
+
+  it("does not report success when no series hold was released", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ removed: false, released: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+    const body = new FormData();
+    body.set("key", "mistborn");
+    body.set("name", "Mistborn");
+    const result = await actions.releaseSeriesHold!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toMatchObject({
+      status: 404,
+      data: { message: expect.stringContaining("nothing was released") },
+    });
+  });
+
   it("maps shortlist decisions to the engine feedback contract", async () => {
     const fetchMock = vi
       .fn()

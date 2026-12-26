@@ -18,6 +18,7 @@ from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import quote, urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .config import settings
 from .covers import (
     METADATA_NORMALIZATION_VERSION,
@@ -223,11 +224,6 @@ DEFER_RETURN_STATUSES = ("recommended", "saved", "imported")
 _ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 
 
-def utc_today_iso() -> str:
-    """Return today's UTC calendar date as YYYY-MM-DD."""
-    return datetime.now(UTC).date().isoformat()
-
-
 def normalize_defer_until(value: object) -> str | None:
     """Return a validated ISO calendar date YYYY-MM-DD, or None."""
     if value is None or isinstance(value, bool):
@@ -306,53 +302,46 @@ def normalize_defer_return_status(value: object) -> str | None:
     return None
 
 
-def is_candidate_deferral_expired(
-    status: object,
-    defer_until: object,
-    *,
-    today: str | None = None,
-) -> bool:
-    """Return True when a candidate is a maybe_later deferral whose defer_until date has arrived."""
-    if str(status or "").strip() != "maybe_later":
-        return False
-    normalized_until = normalize_defer_until(defer_until)
-    if not normalized_until:
-        return False
-    cutoff = today or utc_today_iso()
-    return normalized_until <= cutoff
+def is_on_shortlist(status: object, defer_return_status: object) -> bool:
+    """Return True for saved books, including those snoozed off the shortlist."""
+    if status == "maybe_later":
+        status = defer_return_status
+    return status in ("saved", "imported")
 
 
-def effective_candidate_status(
-    status: object,
-    defer_until: object,
-    defer_return_status: object,
-    *,
-    today: str | None = None,
-) -> str:
-    """Return the effective candidate status after lazy deferral expiry."""
-    raw_status = str(status or "").strip()
-    if is_candidate_deferral_expired(raw_status, defer_until, today=today):
-        return normalize_defer_return_status(defer_return_status) or "recommended"
-    return raw_status
+def wake_due_deferrals() -> int:
+    """Write every due deferral back to its return status; return how many woke.
 
-
-def has_candidate_defer_columns(connection=None) -> bool:
-    """Return True when candidates includes v93 deferral columns."""
+    Runs before a profile's request or worker work, so the rest of the engine
+    only reads ``status``. "Due" means the date has arrived where the person who
+    snoozed is. Nothing is written unless a row is due.
+    """
+    pending = (
+        "FROM candidates WHERE status='maybe_later' AND defer_until IS NOT NULL"
+    )
+    with connect() as con:
+        earliest = con.execute(f"SELECT MIN(defer_until) {pending}").fetchone()[0]
+        if earliest is None:
+            return 0
+        name = private_setting("defer_timezone", connection=con) or private_setting(
+            "digest_timezone", connection=con
+        )
     try:
-        if connection is not None:
-            cols = {
-                str(col["name"])
-                for col in connection.execute("PRAGMA table_info(candidates)").fetchall()
-            }
-        else:
-            with connect() as con:
-                cols = {
-                    str(col["name"])
-                    for col in con.execute("PRAGMA table_info(candidates)").fetchall()
-                }
-        return {"defer_until", "defer_reason", "defer_return_status"}.issubset(cols)
-    except sqlite3.OperationalError:
-        return False
+        zone = ZoneInfo(name or "UTC")
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        zone = ZoneInfo("UTC")
+    today = datetime.now(zone).date().isoformat()
+    if str(earliest) > today:
+        return 0
+    with transaction() as con:
+        return con.execute(
+            "UPDATE candidates SET status=COALESCE(defer_return_status,'recommended'),"
+            "defer_until=NULL,defer_reason=NULL,defer_return_status=NULL,"
+            "updated_at=CURRENT_TIMESTAMP "
+            "WHERE status='maybe_later' AND defer_until IS NOT NULL AND defer_until<=?",
+            (today,),
+        ).rowcount
+
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -10345,6 +10334,12 @@ def reset_profile_history(
                 con.execute("PRAGMA secure_delete=ON")
                 purged = purge_recommendation_evidence(con, clear_all_evidence=True)
                 con.execute("DELETE FROM feedback")
+                # Snoozed shortlist books are saved books; put them back first so
+                # the reset below keeps them.
+                con.execute(
+                    "UPDATE candidates SET status=defer_return_status WHERE status='maybe_later' "
+                    "AND defer_return_status IN ('saved','imported')"
+                )
                 affected_custom_list_ids: list[int] = []
                 if _table_exists(con, "custom_list_items"):
                     affected_custom_list_ids = [
@@ -10442,6 +10437,9 @@ def reset_profile_history(
                 candidates_reset = con.execute(
                     """UPDATE candidates
                     SET score=0,
+                        defer_until=NULL,
+                        defer_reason=NULL,
+                        defer_return_status=NULL,
                         explanation='[]',
                         score_batch_id=NULL,
                         dnf_reason=NULL,

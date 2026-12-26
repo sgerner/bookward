@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -10,6 +10,8 @@ from auth_helpers import authenticated_headers
 
 from afterword_engine.config import settings
 from afterword_engine.database import (
+    reset_profile_history,
+    wake_due_deferrals,
     DEFERRAL_DATES_MIGRATION_VERSION,
     MIGRATIONS,
     _LEGACY_PERSONAL_TABLES,
@@ -209,7 +211,7 @@ def test_discover_permanent_vs_timed_deferral_lazy_expiry_and_neutrality(client:
     with transaction() as con:
         con.execute("UPDATE candidates SET defer_until = ? WHERE id = ?", (_today_iso(), timed_id))
 
-    # Lazy expiry on GET /api/recommendations?status=recommended (read-only, no DB mutation)
+    # The next request writes the expiry to the database
     discover_after = client.get("/api/recommendations?status=recommended").json()
     timed_row = next((b for b in discover_after if b["id"] == timed_id), None)
     assert timed_row is not None
@@ -223,11 +225,10 @@ def test_discover_permanent_vs_timed_deferral_lazy_expiry_and_neutrality(client:
     assert perm_id in later_ids
     assert timed_id not in later_ids
 
-    # Confirm GET did not mutate the database row
     with connect() as con:
         raw = con.execute("SELECT status, defer_until FROM candidates WHERE id = ?", (timed_id,)).fetchone()
-    assert raw["status"] == "maybe_later"
-    assert raw["defer_until"] == _today_iso()
+    assert raw["status"] == "recommended"
+    assert raw["defer_until"] is None
 
 
 def test_shortlist_snooze_preserves_position_imported_state_undo_wake_and_expiry(client: TestClient):
@@ -402,3 +403,183 @@ def test_started_series_hold_moves_shortlist_books_to_waiting_and_releases(clien
 
     # Account erasure includes held_series in legacy personal tables
     assert "held_series" in _LEGACY_PERSONAL_TABLES
+
+
+def _state(cid: int) -> dict:
+    with connect() as con:
+        return dict(
+            con.execute(
+                "SELECT status, shortlist_position, defer_until, defer_reason, "
+                "defer_return_status FROM candidates WHERE id=?",
+                (cid,),
+            ).fetchone()
+        )
+
+
+def _decide(client: TestClient, cid: int, **body) -> dict:
+    res = client.post(f"/api/v1/recommendations/{cid}/feedback", json=body)
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def _expire(cid: int) -> None:
+    with transaction() as con:
+        con.execute("UPDATE candidates SET defer_until=? WHERE id=?", (_past_iso(2), cid))
+
+
+def _shortlisted(title: str, position: int = 1) -> int:
+    cid, _ = _insert_candidate(
+        title=title, author=f"Author of {title}", status="saved", shortlist_position=position
+    )
+    return cid
+
+
+def _snoozed(client: TestClient, title: str, position: int = 1) -> int:
+    cid = _shortlisted(title, position)
+    _decide(client, cid, action="maybe_later", defer_until=_future_iso())
+    return cid
+
+
+@pytest.mark.parametrize("action", ["save", "reject", "restore"])
+@pytest.mark.parametrize("expired", [False, True])
+def test_bulk_action_and_undo_restore_snooze_exactly(
+    client: TestClient, action: str, expired: bool
+):
+    cid = _snoozed(client, "Bulk Book")
+    if expired:
+        _expire(cid)
+        client.get("/api/recommendations?status=saved")
+    before = _state(cid)
+
+    res = client.post("/api/recommendations/bulk-feedback", json={"ids": [cid], "action": action})
+    assert res.status_code == 200, res.text
+    assert _state(cid)["defer_until"] is None
+    undo = client.post(
+        "/api/recommendations/bulk-undo", json={"decisions": res.json()["decisions"]}
+    )
+    assert undo.status_code == 200, undo.text
+    assert _state(cid) == before
+
+
+def test_woken_shortlist_book_behaves_as_saved(client: TestClient):
+    cid = _snoozed(client, "Woken Book", 1)
+    _expire(cid)
+
+    export = client.get("/api/export/library?format=json").json()
+    assert [b["title"] for b in export["shortlist"]] == ["Woken Book"]
+    assert export["decisions"] == []
+    assert _state(cid) == {
+        "status": "saved",
+        "shortlist_position": 1,
+        "defer_until": None,
+        "defer_reason": None,
+        "defer_return_status": None,
+    }
+    assert client.get("/api/recommendations?status=saved").json()[0]["saved_at"]
+    challenge = client.post(
+        "/api/challenges", json={"title": "Challenge", "year": date.today().year}
+    ).json()
+    challenge = challenge.get("challenge", challenge)
+    prompt = client.post(
+        f"/api/challenges/{challenge['id']}/prompts",
+        json={"title": "Prompt", "candidate_id": cid},
+    )
+    assert prompt.status_code == 201, prompt.text
+
+
+def test_undo_still_works_after_a_snooze_wakes(client: TestClient):
+    cid = _shortlisted("Undo Woken")
+    decision = _decide(client, cid, action="maybe_later", defer_until=_future_iso())
+    _expire(cid)
+    res = client.post(
+        f"/api/v1/recommendations/{cid}/undo", json={"decision_id": decision["decision_id"]}
+    )
+    assert res.status_code == 200, res.text
+    assert _state(cid)["status"] == "saved"
+
+
+def test_wake_opens_no_write_transaction_when_nothing_is_due(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    from afterword_engine import database
+
+    _snoozed(client, "Not Due")
+    monkeypatch.setattr(database, "transaction", lambda: pytest.fail("wrote with nothing due"))
+    assert wake_due_deferrals() == 0
+
+
+def test_snooze_waits_for_the_date_where_the_reader_is(client: TestClient):
+    from zoneinfo import ZoneInfo
+
+    # Pago Pago is UTC-11 and Kiritimati UTC+14, so their dates always differ.
+    behind, ahead = "Pacific/Pago_Pago", "Pacific/Kiritimati"
+    due = datetime.now(ZoneInfo(ahead)).date().isoformat()
+    assert datetime.now(ZoneInfo(behind)).date().isoformat() < due
+    cid = _shortlisted("Local Date")
+    _decide(client, cid, action="maybe_later", defer_until=due, timezone=behind)
+    assert wake_due_deferrals() == 0
+    _decide(client, cid, action="maybe_later", defer_until=due, defer_reason="release_date",
+            timezone=ahead)
+    assert wake_due_deferrals() == 1
+
+
+def test_history_reset_keeps_snoozed_shortlist_books(client: TestClient):
+    active = _snoozed(client, "Active Snooze", 1)
+    expired = _snoozed(client, "Expired Snooze", 2)
+    _expire(expired)
+    reset_profile_history()
+    for cid, position in ((active, 1), (expired, 2)):
+        state = _state(cid)
+        assert (state["status"], state["shortlist_position"], state["defer_until"]) == (
+            "saved",
+            position,
+            None,
+        )
+
+
+def test_snooze_and_wake_keep_the_save_signal(client: TestClient):
+    cid, _ = _insert_candidate(title="Signal Book", author="Signal Author")
+    _decide(client, cid, action="save")
+
+    def signals() -> tuple[list, list]:
+        with connect() as con:
+            events = con.execute(
+                "SELECT event_type FROM recommendation_events WHERE candidate_id=?", (cid,)
+            ).fetchall()
+            outcomes = con.execute(
+                "SELECT label FROM recommendation_outcomes ORDER BY id"
+            ).fetchall()
+        return [e[0] for e in events], [o[0] for o in outcomes]
+
+    before = signals()
+    snooze = _decide(client, cid, action="maybe_later", defer_until=_future_iso())
+    assert signals() == before
+    _decide(client, cid, action="restore")
+    assert signals() == before
+    _decide(client, cid, action="maybe_later", defer_until=_future_iso())
+    _expire(cid)
+    client.get("/api/recommendations?status=saved")
+    assert signals() == before
+    assert snooze["positions"]
+
+
+def test_reorder_counts_only_visible_books(client: TestClient):
+    hidden = _snoozed(client, "Hidden", 1)
+    first = _shortlisted("First", 2)
+    second = _shortlisted("Second", 3)
+
+    res = client.put(
+        f"/api/recommendations/{first}/shortlist-position", json={"shortlist_position": 2}
+    )
+    assert res.status_code == 200, res.text
+    positions = [_state(cid)["shortlist_position"] for cid in (hidden, second, first)]
+    assert positions == [1, 2, 3]
+
+
+def test_waiting_names_the_hold_that_hides_a_book(client: TestClient):
+    cid, _ = _insert_candidate(
+        title="Saga (Zed Saga, #2)", author="Zed", status="saved", shortlist_position=1
+    )
+    client.post("/api/settings/held-series", json={"series": "Zed Saga", "author": "Zed"})
+    waiting = client.get("/api/recommendations?status=waiting").json()
+    assert [(b["id"], b["held_series_key"]) for b in waiting] == [(cid, "zed saga")]

@@ -544,11 +544,12 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         shortlist_rows = con.execute(
             "SELECT id, title, author, status, note, content_warnings, tags, page_count, audio_minutes, release_date, "
             "source_url, shortlist_position, isbn10, isbn13, updated_at, "
-            "owned, book_format, narrator, translator, original_language, country, "
+            "owned, book_format, narrator, translator, original_language, country, defer_until, "
             "shelf_location, acquisition_source, acquired_at, purchase_price, replacement_value, recommended_by, "
             "copy_condition, inventory_status, last_verified_at, disposition_status, deaccessioned_at, disposal_proceeds, moods, pace "
             "FROM candidates "
             "WHERE status IN ('saved', 'imported') "
+            "OR (status='maybe_later' AND defer_return_status IN ('saved', 'imported')) "
             "ORDER BY "
             "CASE WHEN shortlist_position IS NULL THEN 1 ELSE 0 END ASC, "
             "shortlist_position ASC, "
@@ -614,6 +615,11 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     ),
                     "country": normalize_country(item["country"]),
                     "status": str(item["status"] or ""),
+                    **(
+                        {"defer_until": str(item["defer_until"])}
+                        if item["status"] == "maybe_later"
+                        else {}
+                    ),
                     "note": str(item["note"] or ""),
                     "content_warnings": _clean_optional_str(item["content_warnings"]),
                     "tags": parse_stored_personal_tags(item["tags"]),
@@ -701,7 +707,8 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             ") AS active_decision_id "
             "FROM candidates c "
             f"WHERE ({active_rejected_candidate_sql('c', 'f')} "
-            "OR c.status = 'dnf' OR c.status = 'maybe_later') "
+            "OR c.status = 'dnf' OR (c.status = 'maybe_later' "
+            "AND COALESCE(c.defer_return_status, '') NOT IN ('saved', 'imported'))) "
             "ORDER BY "
             "COALESCE(unixepoch(decision_at, 'subsec'), 0) DESC, "
             "decision_at DESC, active_decision_id DESC, c.id DESC"
