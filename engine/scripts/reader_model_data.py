@@ -68,8 +68,8 @@ class Trial:
 def _add_judgments(trial: Trial, events: list[Event]) -> None:
     """Join already-distinct later events to an already-built pool by exact key."""
     target_keys = {key for _, key, _ in trial.target}
-    pool_keys = set(trial.pool)
-    trial.extra_judgments = [event for event in events if event[1] in pool_keys - target_keys]
+    unjudged = set(trial.pool) - target_keys
+    trial.extra_judgments = [event for event in events if event[1] in unjudged]
 
 
 def goodbooks_trials(directory: Path, phase: str, *, history: int = 25, limit: int = 0,
