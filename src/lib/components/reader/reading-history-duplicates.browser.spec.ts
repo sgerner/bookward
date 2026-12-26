@@ -488,6 +488,8 @@ describe("ReadingHistoryPanel duplicate review and merge in Chromium", () => {
 
     // Click "Find duplicates" button and wait for 3 candidate groups
     const scanCount = await session.evaluate<number>(`(async () => {
+      document.querySelector('[data-reading-history-tools-toggle]').click();
+      await new Promise((r) => setTimeout(r, 30));
       document.querySelector('[data-reading-history-find-duplicates]')?.click();
       for (let i = 0; i < 80; i++) {
         const count = document.querySelectorAll('[data-duplicate-group]').length;

@@ -7819,7 +7819,7 @@
         {/each}
       </datalist>
     <FilterSlot id="reading-history-more-filters" show={moreFiltersOpen}>
-      <div class="mb-3 flex flex-col gap-4 rounded-container bg-surface-50-950/60 p-4">
+      <div class="mb-3 flex flex-col gap-4 rounded-container bg-surface-50-950/60 p-4" role="group" aria-label="More filters for read books">
         <div class="grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <LabeledSelect
             id="reading-history-source-filter"

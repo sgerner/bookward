@@ -2989,9 +2989,10 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
         await new Promise((r) => setTimeout(r, 15));
       }
 
-      const readSection = () => document.querySelector('section[aria-label="Read books"]');
+      document.querySelector('[data-reading-history-more-filters]').click();
+      window.__flush();
       const getSourceFilterLabels = () => {
-        const sourceSelect = readSection()?.querySelectorAll('select')[1];
+        const sourceSelect = document.getElementById('reading-history-source-filter');
         return Array.from(sourceSelect?.querySelectorAll('option') ?? [])
           .map((opt) => opt.textContent?.trim() ?? '')
           .filter((label) => label && label !== 'All sources');

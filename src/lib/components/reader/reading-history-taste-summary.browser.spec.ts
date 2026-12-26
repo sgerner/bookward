@@ -337,33 +337,39 @@ describe('ReadingHistoryPanel taste summary and star-bucket filter in Chromium',
 		expect(afterAuthorAndYear.clearVisible).toBe(true);
 		expect(afterAuthorAndYear.restoredCount).toBe(5);
 
-		// 4. Collapse and re-expand the taste summary panel
-		const afterCollapse = await session.evaluate<{
-			collapsedExpanded: string | null;
-			bodyHidden: boolean;
-			reopenedExpanded: string | null;
-			bodyRestored: boolean;
+		// 4. Stats has its own tab, and a filter picked there leads back to the matching books
+		const statsFlow = await session.evaluate<{
+			booksFirst: boolean;
+			statsShown: boolean;
+			showLabel: string;
+			booksShownAgain: boolean;
+			activeId: string;
 		}>(`(async () => {
-			const toggle = document.getElementById('reading-history-taste-toggle');
-			toggle.click();
+			const stats = document.querySelector('[data-history-stats]');
+			const books = document.querySelector('[data-history-books]');
+			const booksFirst = !books.hidden && stats.hidden;
+			document.getElementById('reading-history-tab-stats').click();
 			await new Promise((r) => setTimeout(r, 30));
-			const collapsedExpanded = toggle.getAttribute('aria-expanded');
-			const bodyHidden = !document.getElementById('reading-history-taste-summary-body');
-
-			toggle.click();
+			const statsShown = books.hidden && !stats.hidden;
+			document.querySelector('[data-taste-year="2025"]').click();
 			await new Promise((r) => setTimeout(r, 30));
-			return {
-				collapsedExpanded,
-				bodyHidden,
-				reopenedExpanded: toggle.getAttribute('aria-expanded'),
-				bodyRestored: Boolean(document.getElementById('reading-history-taste-summary-body')),
-			};
+			const showButton = document.querySelector('[data-show-filtered-books]');
+			const showLabel = showButton.textContent.replace(/\\s+/g, ' ').trim();
+			showButton.click();
+			await new Promise((r) => setTimeout(r, 30));
+			const booksShownAgain = !books.hidden && stats.hidden;
+			const activeId = document.activeElement?.id ?? '';
+			document.querySelector('[data-clear-stats-filters]').click();
+			await new Promise((r) => setTimeout(r, 30));
+			return { booksFirst, statsShown, showLabel, booksShownAgain, activeId };
 		})()`);
-
-		expect(afterCollapse.collapsedExpanded).toBe('false');
-		expect(afterCollapse.bodyHidden).toBe(true);
-		expect(afterCollapse.reopenedExpanded).toBe('true');
-		expect(afterCollapse.bodyRestored).toBe(true);
+		expect(statsFlow).toMatchObject({
+			booksFirst: true,
+			statsShown: true,
+			booksShownAgain: true,
+			activeId: 'reading-history-tab-books',
+		});
+		expect(statsFlow.showLabel).toMatch(/^Show \d+ books?$/);
 
 		// 5. Inline rating edit (book 4 Piranesi from 3 -> 5) and inline date edit (book 5 Undated -> 2026-03-01)
 		// update summary immediately with zero extra GET /api/reading-history requests
@@ -813,6 +819,8 @@ describe('ReadingHistoryPanel genre ratings and interactive mood/pace cards in C
 			for (let i = 0; i < 40 && !document.querySelector('[data-taste-mood="hopeful"]'); i++) {
 				await new Promise((r) => setTimeout(r, 25));
 			}
+			document.querySelector('[data-reading-history-more-filters]').click();
+			await new Promise((r) => setTimeout(r, 30));
 			return {
 				sciFiText: document.querySelector('[data-taste-genre="science fiction"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
 				mysteryText: document.querySelector('[data-taste-genre="mystery"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',

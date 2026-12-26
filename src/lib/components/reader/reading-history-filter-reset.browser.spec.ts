@@ -291,6 +291,9 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
   it("clears hold, verification, and condition filters and expands pagination when following a hidden linked read", async () => {
     await waitForExpr(`Boolean(document.querySelector('[data-read-card="1"]'))`);
 
+    await session.evaluate(`(() => { document.querySelector('[data-reading-history-more-filters]').click(); document.querySelector('[data-reading-history-tools-toggle]').click(); })()`);
+    await waitForExpr(`Boolean(document.querySelector('[data-reading-history-on-hold-only]') && document.querySelector('[data-reading-history-quotes-search-toggle]'))`);
+
     // 1. On-hold filter hides read 35 (which is also past the initial 30-item page)
     await session.evaluate(`(() => {
       document.querySelector('[data-reading-history-on-hold-only]').click();

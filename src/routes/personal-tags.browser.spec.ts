@@ -412,6 +412,8 @@ describe("personal tags keyboard focus, URL reload, and stale filter sync in Chr
 
       ${OPEN_BOOK_DETAILS}
       await waitFor(() => Boolean(document.querySelector('[data-read-card="401"]')), "reading history loaded");
+      document.querySelector('[data-reading-history-more-filters]').click();
+      await waitFor(() => Boolean(document.getElementById('reading-history-tag-filter')), "more filters open");
 
       // 1. Select "favorites" in tag filter select
       const tagSelect = Array.from(document.querySelectorAll('select')).find((sel) =>
@@ -518,6 +520,8 @@ describe("personal tags keyboard focus, URL reload, and stale filter sync in Chr
       // Reading History multi-tag include + exclude
       harness.mountReadingHistory();
       await waitFor(() => document.querySelectorAll('article').length === 2, "reading history 2 books");
+      document.querySelector('[data-reading-history-more-filters]').click();
+      await waitFor(() => Boolean(document.getElementById('reading-history-exclude-tag-filter')), "more filters open");
       const excludeSelect = document.getElementById('reading-history-exclude-tag-filter');
       if (!excludeSelect) throw new Error("Reading history exclude tag select not found");
       excludeSelect.value = 'favorites';

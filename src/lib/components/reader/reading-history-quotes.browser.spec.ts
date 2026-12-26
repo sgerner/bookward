@@ -539,6 +539,8 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
     expect(focusAfterEdit).toBe("301");
 
     // Open cross-library Search quotes panel and verify Rediscover a quote card + rotation
+    await session.evaluate(`document.querySelector('[data-reading-history-tools-toggle]').click()`);
+    await waitForExpr(`Boolean(document.querySelector("[data-reading-history-quotes-search-toggle]"))`);
     await session.evaluate(
       `document.querySelector("[data-reading-history-quotes-search-toggle]").click()`,
     );
