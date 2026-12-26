@@ -449,4 +449,3 @@ def rank_items_by_mood_pace_length(
 
     scored.sort(key=_sort_key)
     return [item for item, _ in scored]
-
