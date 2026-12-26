@@ -14,7 +14,6 @@ import {
   estimateReadingMinutes,
   formatEstimatedDuration,
   formatPlaybackSpeed,
-  formatTimeBudgetBucketLabel,
   loadReadingSpeedPreferences,
   matchesTimeBudgetBucket,
   normalizeAudioPlaybackSpeed,
@@ -189,13 +188,6 @@ describe("reading-time estimation and formatting", () => {
     expect(classifyTimeBudgetBucket(899)).toBe("8_to_15h");
     expect(classifyTimeBudgetBucket(900)).toBe("over_15h");
     expect(classifyTimeBudgetBucket(null)).toBe("unknown");
-
-    expect(formatTimeBudgetBucketLabel("")).toBe("");
-    expect(formatTimeBudgetBucketLabel("under_4h")).toBe("Under 4h");
-    expect(formatTimeBudgetBucketLabel("4_to_8h")).toBe("4–8h");
-    expect(formatTimeBudgetBucketLabel("8_to_15h")).toBe("8–15h");
-    expect(formatTimeBudgetBucketLabel("over_15h")).toBe("15h+");
-    expect(formatTimeBudgetBucketLabel("unknown")).toBe("Unknown");
 
     const book = { page_count: 300, book_format: "print" as const };
     // 300p at 40 pph = 7.5h (4_to_8h); at 80 pph = 3.75h (under_4h)
