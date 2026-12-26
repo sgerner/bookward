@@ -17938,7 +17938,7 @@
               {#snippet bookAuthor()}
                   {#if book.author}
                     {@const bookAuthorFollowed = isAuthorFollowed(book.author, followedAuthorKeys)}
-                    <div class="mt-1 flex flex-wrap items-center gap-2 text-base text-surface-700-300">
+                    <div class="flex min-w-0 flex-wrap items-center gap-2 text-base text-surface-700-300">
                       <button
                         type="button"
                         data-author-search
@@ -18755,7 +18755,7 @@
                     {/if}
                   </div>
                 </div>
-                <div class="min-w-0">
+                <div class="flex min-w-0 flex-wrap items-baseline gap-x-3">
                   <h2 class={`text-reflow font-semibold tracking-tight text-surface-950-50 ${isTopPick ? "line-clamp-3 text-2xl sm:text-3xl lg:text-4xl" : "line-clamp-2 text-xl"}`}>{book.title}</h2>
                 {@render bookAuthor()}
                 </div>
