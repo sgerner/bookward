@@ -301,7 +301,7 @@ def test_large_batch_shared_evidence_keeps_per_book_positive_and_negative_exampl
     evidence_by_id = {row.split(" ", 1)[0]: row for row in table_rows}
     refs_by_book = {
         index: context.lines[0]
-        .removeprefix("Relevant reader evidence IDs: ")
+        .removeprefix("Examples: ")
         .split(",")
         for index, context in enumerate(contexts, 1)
         if context.lines
@@ -327,10 +327,38 @@ def test_large_batch_shared_evidence_keeps_per_book_positive_and_negative_exampl
     assert len(shared) + sum(
         len(line) + 1 for context in contexts for line in context.lines
     ) <= MAX_CONTEXT_CHARS
-    assert "Relevant reader evidence IDs" in request_books_text
+    assert "Examples" in request_books_text
     assert "SHARED READER EXAMPLES" not in request_books_text
     assert request_table == shared
     assert request["max_tokens"] == 16_000
+
+
+def test_each_large_batch_book_keeps_a_relevant_contrast_and_author_match():
+    # A relevance tie used to select two likes for every author, then add
+    # just one negative example for the entire batch.
+    history = [
+        {
+            "author": f"Writer {i}",
+            "title": f"Volume {i} number {j} with a deliberately very long and specific title",
+            "rating": rating,
+            "catalog_subjects": ["A specialist subject with a long name"],
+        }
+        for i in range(100)
+        for j, rating in enumerate((5, 4, 1.5))
+    ]
+    profile = build_taste_profile(history, [])
+    books = [{**_candidate(i, "Other"), "author": f"WRITER {i}"} for i in range(100)]
+    contexts, table = shared_context_for_books(profile, books)
+    rows = {line.split(" ")[0]: line for line in table.splitlines()[1:]}
+    assert len(contexts) == 100 and len(rows) == 200
+    assert "same author" in table
+    for i, context in enumerate(contexts):
+        tokens = context.lines[0].removeprefix("Examples: ").split(",")
+        assert len(tokens) == 2 and all(token.endswith("*") for token in tokens)
+        positive, negative = (rows[token[:-1]] for token in tokens)
+        assert f"5★: Volume {i} number 0" in positive
+        assert f"1.5★: Volume {i} number 2" in negative
+    assert len(table) + sum(len(c.lines[0]) + 1 for c in contexts) <= MAX_CONTEXT_CHARS
 
 
 def test_large_batch_preserves_rating_and_save_decision_outcomes_together():
@@ -347,7 +375,7 @@ def test_large_batch_preserves_rating_and_save_decision_outcomes_together():
 
     contexts, shared = shared_context_for_books(profile, books)
     rows = shared.splitlines()[1:]
-    first_refs = contexts[0].lines[0].removeprefix("Relevant reader evidence IDs: ").split(",")
+    first_refs = contexts[0].lines[0].removeprefix("Examples: ").split(",")
 
     assert any("5★" in row for row in rows)
     assert any("1.5★" in row for row in rows)
@@ -414,7 +442,7 @@ def test_shared_context_handles_one_book_and_falls_back_fairly_for_huge_batches(
     one_contexts, one_table = shared_context_for_books(
         profile, [_candidate(1, "Fine art")]
     )
-    assert one_contexts[0].lines == ("Relevant reader evidence IDs: E1,E2",)
+    assert one_contexts[0].lines == ("Examples: E1,E2",)
     assert "Fine Art One" in one_table
     assert "Fine Art Two" in one_table
 

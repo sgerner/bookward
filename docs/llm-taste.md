@@ -17,9 +17,12 @@ year, genres and description. The same profile prefix is cacheable across the
 batches in one scoring job. Batches of up to 20 candidates keep the inline
 evidence format and share its 12,000-character allowance evenly. Larger batches
 list each candidate's relevant evidence IDs beside that candidate and render
-the selected reader examples once in a shared table, within the same
-12,000-character evidence allowance. Repeated examples share one table row;
-no candidate receives unrelated evidence. If an unusually large batch cannot
+the selected reader examples once in a shared table within the same
+12,000-character evidence allowance. An asterisk marks a matching author.
+When both a favorite and a dislike are relevant, the table prioritizes
+that contrast for each book. If space is tight it drops optional topic
+labels before shortening titles further. Repeated examples share one row.
+If an unusually large batch cannot
 fit the references and table, Bookward uses compact inline evidence instead.
 It leaves a book's evidence empty when no relevant examples exist. Output
 reservations include room for

@@ -489,8 +489,12 @@ def select_candidate_evidence(
             selected.append(evidence)
         if len(selected) >= limit:
             break
-    lines = tuple(_format_evidence(entry) for entry in selected[:limit])
-    return CandidateEvidence(lines, uncertainty, matched_topics, tuple(ranked))
+    preferred = selected[:limit]
+    lines = tuple(_format_evidence(entry) for entry in preferred)
+    # Both inline and shared requests should start with the same contrast.
+    # Keep the remaining matches available to fill gaps in the shared table.
+    evidence = (*preferred, *(item for item in ranked if item not in preferred))
+    return CandidateEvidence(lines, uncertainty, matched_topics, evidence)
 
 
 def context_for_books(
@@ -569,21 +573,24 @@ def shared_context_for_books(
                 refs.append(entry)
             per_book.append(tuple(refs))
 
+        def references_for(book, entries):
+            if not entries:
+                return ()
+            author = _normalized_author(book.get("author"))
+            ids = [
+                evidence_ids[entry] + ("*" if author and _normalized_author(entry.author) == author else "")
+                for entry in entries
+            ]
+            return ("Examples: " + ",".join(ids),)
+
         references = tuple(
             CandidateEvidence(
-                (
-                    "Relevant reader evidence IDs: "
-                    + ",".join(evidence_ids[entry] for entry in entries),
-                )
-                if entries
-                else (),
-                context.uncertainty,
-                context.matched_topics,
-                entries,
+                references_for(book, entries), context.uncertainty, context.matched_topics, entries,
             )
-            for context, entries in zip(selected_contexts, per_book, strict=True)
+            for book, context, entries in zip(books, selected_contexts, per_book, strict=True)
         )
         prefixes: list[str] = []
+        topics: list[str] = []
         titles: list[str] = []
         for entry in evidence_order:
             if entry.kind == "rating":
@@ -591,21 +598,20 @@ def shared_context_for_books(
             else:
                 status = "saved" if entry.saved else "rejected"
             topic = _clean(entry.topics[0], 18) if entry.topics else ""
-            topic_suffix = f" [{topic}]" if topic else ""
-            prefixes.append(f"{evidence_ids[entry]} {status}{topic_suffix}: ")
+            topics.append(f" [{topic}]" if topic else "")
+            prefixes.append(f"{evidence_ids[entry]} {status}: ")
             titles.append(_clean(entry.title, MAX_EVIDENCE_TITLE_CHARS) or "untitled")
 
         table_header = (
-            "SHARED READER EXAMPLES (rating or past decision | topic | title). "
-            "IDs apply only to candidates that list them.\n"
+            "SHARED READER EXAMPLES (rating or past decision, title, optional [topic]). "
+            "Use only the IDs listed for each candidate. An asterisk after an ID means the same author.\n"
         )
-        minimum_title_chars = 8
-        title_caps = [min(len(title), minimum_title_chars) for title in titles]
+        title_caps = [min(len(title), 20) for title in titles]
 
         def compose() -> str:
             table_rows = [
-                prefix + title[:cap]
-                for prefix, title, cap in zip(prefixes, titles, title_caps, strict=True)
+                prefix + (title[:cap - 1] + "…" if cap < len(title) else title) + topic
+                for prefix, title, cap, topic in zip(prefixes, titles, title_caps, topics, strict=True)
             ]
             return table_header + "\n".join(table_rows) if table_rows else ""
 
@@ -616,6 +622,11 @@ def shared_context_for_books(
             len(line) + 1 for context in references for line in context.lines
         )
         remaining = MAX_CONTEXT_CHARS - len(rendered) - reference_chars
+        if remaining < 0:
+            # Keep the contrast and enough of each title to identify it before
+            # spending space on optional topics for unusually diverse batches.
+            remaining += sum(map(len, topics))
+            topics = [""] * len(titles)
         while remaining > 0:
             changed = False
             for index, title in enumerate(titles):
