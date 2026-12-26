@@ -53,3 +53,39 @@ that happens after looking at test results as exploratory and use new
 evidence for confirmation. No offline comparison establishes that a reader
 will finish or enjoy a particular recommendation. For that question use
 [separate prospective outcomes](outcome-analysis.md).
+
+## Stress test for very short histories
+
+This is an additional transfer check for a limitation of the main Amazon
+study. There, someone who reviewed eight later books from an older inventory
+may already have unusually stable tastes. The pool also compares 2020 and
+later choices with alternatives sampled by 2019 frequency.
+
+Use readers with **6–17 events** in the unfiltered category, excluding
+anyone with 18 or more in either unfiltered category or filtered Books.
+Reserve readers with at least six Kindle events for Kindle only. Use the
+same reader hash split as above. Keep the last five distinct identifiable
+works before 2020 and only the first new identifiable work after that
+cutoff. Select complete blocks of 80 readers by reader hash within the
+same calendar quarter as that later review. Shuffle the blocks with seed
+381. Mix the observed work into 39 distinct alternatives drawn from the
+other readers' choices in the same block. Exclude all the reader's prior
+works from the pool. Keep the target position independent of its label.
+
+Use this check on validation before opening any new test results. Compare
+the current v5 baseline, direct catalog metadata and a fallback for works
+without topics. For the fallback, test weak topic associations with title
+words and authors in pre-2020 Seattle library metadata. Evaluate both with
+and without prior catalog tags, using Bookward's default local text matcher
+first. Require a gain in high hits for histories without tags and watch
+the corresponding low hits and ratio of low to observed hits for each
+catalog. An association must add value over the direct subjects to justify
+its complexity. Keep ambiguous identities out of the public lookup.
+
+Count an observed high or low rating only when the target reaches the first
+eight after diversification. A paired interval resamples whole blocks
+because participants share alternatives. With one observed book per reader
+there is no within-reader AUC. This comparison conditions on eventual
+activity and other readers' future choices. It checks discrimination among
+contemporary books, not the ability to predict future inventory.
+
