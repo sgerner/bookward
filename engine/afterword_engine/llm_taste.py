@@ -493,8 +493,8 @@ def select_candidate_evidence(
     lines = tuple(_format_evidence(entry) for entry in preferred)
     # Both inline and shared requests should start with the same contrast.
     # Keep the remaining matches available to fill gaps in the shared table.
-    evidence = (*preferred, *(item for item in ranked if item not in preferred))
-    return CandidateEvidence(lines, uncertainty, matched_topics, evidence)
+    ordered_evidence = (*preferred, *(item for item in ranked if item not in preferred))
+    return CandidateEvidence(lines, uncertainty, matched_topics, ordered_evidence)
 
 
 def context_for_books(

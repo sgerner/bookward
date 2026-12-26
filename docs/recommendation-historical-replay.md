@@ -10,20 +10,23 @@ uv run python scripts/evaluate_historical_ratings.py /path/to/private-snapshot.j
   --backend ollama --model qwen3-embedding:4b
 ```
 
-The default `--policy v6` evaluates the current local ranker: v5 scoring plus
-reader calibration from the bundled Goodbooks-trained model and an additional
-locally derived reader-interest adjustment, optionally enriched by the bundled
-Open Library catalog. The public rating reference and reader model are withheld
-through their [September 19, 2017 release](https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0);
-they are eligible only for later target days. Reader history and reader
+The default `--policy v6` evaluates the current local ranker. It adds reader
+calibration from Goodbooks, distinguishes repeat authors from isolated likes
+and can draw on Open Library and Seattle Public Library for subject evidence.
+The public rating reference and reader model are withheld through the
+[September 19, 2017 dataset release](https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0).
+They are eligible only for later target days. Reader history and reader
 interests use strictly earlier-day reads, with all reads from a target day
-hidden together. The catalog snapshot is current and has no historical
-timestamp; it supplies catalog metadata and co-reading links, not star ratings.
-Use `--policy v5` to reproduce the earlier base policy without the reader
-model, Open Library catalog or additional v6 reader-interest adjustment; it
-retains the existing v5 reader preferences. Use
+hidden together. By default, both library indexes are withheld through their
+December 26, 2026 build date. The report counts eligible targets under
+`local_features.catalog_available_targets` and omits the index digests
+when that count is zero. Availability alone does not mean a book matched.
+Use `--retrospective-catalog` to test today's catalog on older decisions.
+This sensitivity check may include subjects and lists added after the
+reader finished a book. Use `--policy v5` to reproduce the earlier base
+policy with its own reader preferences. Use
 `--without-community-ratings` to omit the public reference, reader model and
-Open Library catalog even when enabled in the engine. The report records the
+library indexes even when enabled in the engine. The report records the
 selected policy, resource digests, release cutoff, active local features and
 split-level coverage. Both policies use cached read embeddings and make no
 embedding or scoring provider calls. They omit source weights, paid
