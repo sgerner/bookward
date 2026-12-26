@@ -100,6 +100,8 @@ HISTORICAL_READ_SOURCES = frozenset(
         "hardcover_csv",
         "fable_csv",
         "custom_csv",
+        "calibre_db",
+        "epub_metadata",
     }
 )
 INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "maybe_later", "dnf", "hidden", "checked"})

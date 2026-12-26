@@ -10467,12 +10467,14 @@ _SHELF_SOURCE_LABELS: dict[str, str] = {
     "storygraph_csv": "The StoryGraph",
     "bookwyrm_csv": "BookWyrm",
     "calibre_csv": "Calibre",
+    "calibre_db": "Calibre",
     "openlibrary_csv": "Open Library",
     "openreads_csv": "OpenReads",
     "librarything_tsv": "LibraryThing",
     "hardcover_csv": "Hardcover",
     "fable_csv": "Fable",
     "custom_csv": "Custom CSV",
+    "epub_metadata": "EPUB / OPF",
     "legacy": "Goodreads",
 }
 

@@ -2,7 +2,7 @@
   import { enhance } from "$app/forms";
   import { goto } from "$app/navigation";
   import { page } from "$app/state";
-  import { onDestroy, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { fade, fly, slide } from "svelte/transition";
   import {
     ArrowRight,
@@ -63,6 +63,11 @@
     fallbackBackupStatus,
     type BackupStatus,
   } from "#lib/backup-status.js";
+  import {
+    buildEpubMetadataUploadFile,
+    extractEpubOpfBatch,
+    isEpubOrOpfFile,
+  } from "#lib/epub-opf-extractor.js";
   import {
     buildCheckBookBookmarklet,
     normalizeBookmarkletOrigin,
@@ -961,6 +966,19 @@
   let dismissedCsvImport = $state.raw<CsvImportPayload | null>(null);
   let lastCsvPreviewRef: CsvPreviewPayload | null = null;
   let csvInvalidRatingMode = $state<"import_unrated" | "skip_row">("import_unrated");
+  let epubPickerEnhanced = $state(false);
+  let csvFileInputEl = $state<HTMLInputElement | null>(null);
+  let epubFileInputEl = $state<HTMLInputElement | null>(null);
+  let selectedEpubOpfFiles = $state.raw<File[]>([]);
+  let selectedEpubOpfCount = $state(0);
+  let extractingEpubMetadata = $state(false);
+  let csvFileSelectionError = $state("");
+  let cachedEpubSelectionKey = "";
+  let cachedEpubUploadFile: File | null = null;
+
+  onMount(() => {
+    epubPickerEnhanced = true;
+  });
 
   $effect(() => {
     const current = formState?.csvPreview ?? null;
@@ -981,11 +999,139 @@
       : null,
   );
 
-  function handleCsvFileChange() {
+  function buildEpubSelectionKey(files: File[]): string {
+    return files
+      .map((file) => `${file.name}:${file.size}:${file.lastModified}`)
+      .join("|");
+  }
+
+  function clearEpubPickerSelection() {
+    selectedEpubOpfFiles = [];
+    selectedEpubOpfCount = 0;
+    cachedEpubSelectionKey = "";
+    cachedEpubUploadFile = null;
+    if (epubFileInputEl) {
+      epubFileInputEl.value = "";
+    }
+  }
+
+  function handleCsvFormReset() {
+    clearEpubPickerSelection();
+    csvFileSelectionError = "";
+  }
+
+  function handleCsvFileChange(event: Event) {
     dismissedCsvPreview = formState?.csvPreview ?? null;
     dismissedCsvImport = formState?.csvImport ?? null;
     csvInvalidRatingMode = "import_unrated";
+    csvFileSelectionError = "";
+
+    const inputEl = event.currentTarget as HTMLInputElement | null;
+    const files = Array.from(inputEl?.files ?? []);
+    if (files.length === 0) {
+      return;
+    }
+    clearEpubPickerSelection();
+    if (files.some((file) => isEpubOrOpfFile(file))) {
+      if (inputEl) {
+        inputEl.value = "";
+      }
+      csvFileSelectionError =
+        "Use the local EPUB or OPF picker below so metadata is extracted in your browser without uploading ebook files.";
+      return;
+    }
   }
+
+  function handleEpubFileChange(event: Event) {
+    dismissedCsvPreview = formState?.csvPreview ?? null;
+    dismissedCsvImport = formState?.csvImport ?? null;
+    csvInvalidRatingMode = "import_unrated";
+    csvFileSelectionError = "";
+    cachedEpubSelectionKey = "";
+    cachedEpubUploadFile = null;
+
+    const inputEl = event.currentTarget as HTMLInputElement | null;
+    const files = Array.from(inputEl?.files ?? []);
+    if (files.length === 0) {
+      selectedEpubOpfFiles = [];
+      selectedEpubOpfCount = 0;
+      return;
+    }
+    if (csvFileInputEl) {
+      csvFileInputEl.value = "";
+    }
+    if (!files.every((file) => isEpubOrOpfFile(file))) {
+      selectedEpubOpfFiles = [];
+      selectedEpubOpfCount = 0;
+      if (inputEl) {
+        inputEl.value = "";
+      }
+      csvFileSelectionError =
+        "Select only .epub or .opf files in the browser metadata picker.";
+      return;
+    }
+    selectedEpubOpfFiles = files;
+    selectedEpubOpfCount = files.length;
+  }
+
+  const submitLibraryImport: Parameters<typeof enhance>[1] = async (input) => {
+    if (extractingEpubMetadata) {
+      input.cancel();
+      return;
+    }
+    csvFileSelectionError = "";
+    const epubFiles =
+      selectedEpubOpfFiles.length > 0
+        ? selectedEpubOpfFiles
+        : Array.from(epubFileInputEl?.files ?? []);
+    if (epubFiles.length > 0) {
+      if (!epubFiles.every((file) => isEpubOrOpfFile(file))) {
+        csvFileSelectionError =
+          "Select only .epub or .opf files in the browser metadata picker.";
+        input.cancel();
+        return;
+      }
+      const selectionKey = buildEpubSelectionKey(epubFiles);
+      let uploadFile =
+        cachedEpubUploadFile && cachedEpubSelectionKey === selectionKey
+          ? cachedEpubUploadFile
+          : null;
+      if (!uploadFile) {
+        extractingEpubMetadata = true;
+        try {
+          const batch = await extractEpubOpfBatch(epubFiles);
+          uploadFile = buildEpubMetadataUploadFile(batch);
+          cachedEpubSelectionKey = selectionKey;
+          cachedEpubUploadFile = uploadFile;
+        } catch (error) {
+          csvFileSelectionError =
+            error instanceof Error && error.message.trim()
+              ? error.message.trim()
+              : "Could not extract metadata from the selected EPUB/OPF files.";
+          input.cancel();
+          return;
+        } finally {
+          extractingEpubMetadata = false;
+          await tick();
+        }
+      }
+      input.formData.delete("file");
+      input.formData.set("file", uploadFile, uploadFile.name);
+      return setPending("csv-import")(input);
+    }
+
+    const fileInput =
+      csvFileInputEl ??
+      input.formElement.querySelector<HTMLInputElement>("#csv-import-file");
+    const tabularFiles = Array.from(fileInput?.files ?? []);
+    if (tabularFiles.some((file) => isEpubOrOpfFile(file))) {
+      csvFileSelectionError =
+        "Use the local EPUB or OPF picker below so metadata is extracted in your browser without uploading ebook files.";
+      input.cancel();
+      return;
+    }
+    return setPending("csv-import")(input);
+  };
 
   function formatCsvPreviewSummary(preview: CsvPreviewPayload): string {
     const parts = [
@@ -3191,7 +3337,8 @@
     method="POST"
     action="?/importCsv"
     enctype="multipart/form-data"
-    use:enhance={setPending("csv-import")}
+    onreset={handleCsvFormReset}
+    use:enhance={submitLibraryImport}
   >
     <ProfileField profileId={data.user?.profile_id} view={activeView} />
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
@@ -3212,7 +3359,7 @@
       >
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Import completed books, ratings, and read dates from 9 built-in trackers or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns, and sync <code>to-read</code> boosts and <code>currently-reading</code> shelf priors outside Read History and Shortlist. Bookward detects built-in formats and common spreadsheet headers automatically, including plain-text <code>.txt</code> TSV exports.
+      Import completed books, ratings, and read dates from 9 built-in trackers, a Calibre <code>metadata.db</code> catalog, local <code>.epub</code> or <code>.opf</code> files, or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns. Bookward detects built-in formats automatically (including plain-text <code>.txt</code> TSV exports), syncs <code>to-read</code> and <code>currently-reading</code> shelf priors, and extracts <code>.epub</code>/<code>.opf</code> metadata locally in your browser without uploading full ebook binaries.
     </p>
     <div
       class="mt-3.5 flex flex-wrap items-center gap-1.5 rounded-lg border border-surface-200-800 bg-surface-100-900/60 px-3 py-2"
@@ -3235,13 +3382,14 @@
       >
       <div class="mt-2 flex flex-col gap-2.5 sm:flex-row sm:items-center">
         <input
+          bind:this={csvFileInputEl}
           id="csv-import-file"
           class="input min-w-0 flex-1"
           name="file"
           type="file"
-          accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
+          accept=".csv,.tsv,.txt,.db,text/csv,text/tab-separated-values,text/plain,application/x-sqlite3,application/vnd.sqlite3"
           onchange={handleCsvFileChange}
-          required
+          required={selectedEpubOpfCount === 0}
         />
         <button
           class="btn btn-reflow min-h-11 shrink-0 border border-surface-300-700 preset-tonal-surface"
@@ -3250,6 +3398,42 @@
           ><Download size={16} /> Download CSV template</button
         >
       </div>
+      {#if epubPickerEnhanced}
+        <div class="mt-3 rounded-lg border border-surface-200-800 bg-surface-100-900/50 p-3">
+          <label
+            class="block text-sm font-medium text-surface-800-200"
+            for="epub-import-file">Local EPUB or OPF files</label
+          >
+          <p class="mt-0.5 text-xs text-surface-700-300">
+            Select one or more local <code>.epub</code> or <code>.opf</code> files. Only extracted metadata is sent to Bookward.
+          </p>
+          <input
+            bind:this={epubFileInputEl}
+            id="epub-import-file"
+            class="input mt-2 w-full min-w-0"
+            type="file"
+            accept=".epub,.opf,application/epub+zip,application/oebps-package+xml"
+            multiple
+            onchange={handleEpubFileChange}
+          />
+          {#if selectedEpubOpfCount > 0}
+            <p
+              class="mt-2 text-xs text-surface-700-300"
+              data-testid="epub-browser-extract-hint"
+            >
+              {selectedEpubOpfCount} local {selectedEpubOpfCount === 1 ? "ebook metadata file" : "ebook metadata files"} selected — metadata will be extracted in your browser before preview or import.
+            </p>
+          {/if}
+        </div>
+      {/if}
+      {#if csvFileSelectionError}
+        <p
+          class="mt-2 border-l-2 border-error-500 preset-tonal-error px-3 py-2 text-xs leading-5"
+          role="alert"
+        >
+          {csvFileSelectionError}
+        </p>
+      {/if}
     </div>
     {#if activeCsvPreview}
       {@const previewIssues = combineCsvIssueRows(
@@ -3470,9 +3654,9 @@
         class="btn btn-reflow min-h-11 w-full preset-tonal-surface"
         type="submit"
         formaction="?/previewCsv"
-        aria-disabled={isPending("csv-import") || isPending("csv-import-preview")}
-        aria-busy={isPending("csv-import-preview")}
-        >{#if isPending("csv-import-preview")}<RefreshCw
+        aria-disabled={extractingEpubMetadata || isPending("csv-import") || isPending("csv-import-preview")}
+        aria-busy={extractingEpubMetadata || isPending("csv-import-preview")}
+        >{#if extractingEpubMetadata || isPending("csv-import-preview")}<RefreshCw
             size={16}
             class="animate-spin"
           />{:else}<Search size={16} />{/if} Preview import</button
@@ -3480,9 +3664,9 @@
       <button
         class="btn btn-reflow min-h-11 w-full preset-filled-tertiary-500"
         type="submit"
-        aria-disabled={isPending("csv-import") || isPending("csv-import-preview")}
-        aria-busy={isPending("csv-import")}
-        >{#if isPending("csv-import")}<RefreshCw
+        aria-disabled={extractingEpubMetadata || isPending("csv-import") || isPending("csv-import-preview")}
+        aria-busy={extractingEpubMetadata || isPending("csv-import")}
+        >{#if extractingEpubMetadata || isPending("csv-import")}<RefreshCw
             size={16}
             class="animate-spin"
           />{:else}<Upload size={16} />{/if} {csvImportButtonLabel}</button

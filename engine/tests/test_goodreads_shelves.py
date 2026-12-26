@@ -6474,6 +6474,7 @@ def test_dnf_reimport_keeps_suppressed_candidates_hidden_clears_demo_reads_and_h
 def test_zero_shelf_reimport_with_completed_reads_clears_stale_shelves_across_all_tracker_formats(
     tmp_path: Path, monkeypatch
 ) -> None:
+    import json
     from afterword_engine.database import connect, transaction
     from afterword_engine.ingestion import SHELF_CAPABLE_HEADERS_BY_SOURCE, import_csv
 
@@ -6599,6 +6600,86 @@ def test_zero_shelf_reimport_with_completed_reads_clears_stale_shelves_across_al
             (
                 "Title,Author,Rating,Status,Date Read,ISBN\n"
                 "Custom Finished Book,Custom Finisher,5,read,2026-02-14,\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "calibre_db",
+            (
+                lambda path: (
+                    lambda con: (
+                        con.executescript(
+                            "CREATE TABLE books(id INTEGER PRIMARY KEY,title TEXT);"
+                            "CREATE TABLE authors(id INTEGER PRIMARY KEY,name TEXT);"
+                            "CREATE TABLE books_authors_link(id INTEGER PRIMARY KEY,book INTEGER,author INTEGER);"
+                            "CREATE TABLE tags(id INTEGER PRIMARY KEY,name TEXT);"
+                            "CREATE TABLE books_tags_link(id INTEGER PRIMARY KEY,book INTEGER,tag INTEGER);"
+                            "INSERT INTO books VALUES(1,'Calibre DB Shelf Book');"
+                            "INSERT INTO authors VALUES(1,'Calibre DB Author');"
+                            "INSERT INTO books_authors_link VALUES(1,1,1);"
+                            "INSERT INTO tags VALUES(1,'to-read');"
+                            "INSERT INTO books_tags_link VALUES(1,1,1);"
+                        ),
+                        con.commit(),
+                        con.close(),
+                        path.read_bytes(),
+                    )[-1]
+                )(sqlite3.connect(path))
+            )(tmp_path / "calibre_shelf_init.db"),
+            (
+                lambda path: (
+                    lambda con: (
+                        con.executescript(
+                            "CREATE TABLE books(id INTEGER PRIMARY KEY,title TEXT);"
+                            "CREATE TABLE authors(id INTEGER PRIMARY KEY,name TEXT);"
+                            "CREATE TABLE books_authors_link(id INTEGER PRIMARY KEY,book INTEGER,author INTEGER);"
+                            "CREATE TABLE ratings(id INTEGER PRIMARY KEY,rating INTEGER);"
+                            "CREATE TABLE books_ratings_link(id INTEGER PRIMARY KEY,book INTEGER,rating INTEGER);"
+                            "INSERT INTO books VALUES(1,'Calibre DB Finished Book');"
+                            "INSERT INTO authors VALUES(1,'Calibre DB Finisher');"
+                            "INSERT INTO books_authors_link VALUES(1,1,1);"
+                            "INSERT INTO ratings VALUES(1,10);"
+                            "INSERT INTO books_ratings_link VALUES(1,1,1);"
+                        ),
+                        con.commit(),
+                        con.close(),
+                        path.read_bytes(),
+                    )[-1]
+                )(sqlite3.connect(path))
+            )(tmp_path / "calibre_shelf_reimport.db"),
+        ),
+        (
+            "epub_metadata",
+            json.dumps(
+                {
+                    "format": "bookward_epub_metadata_v1",
+                    "items": [
+                        {
+                            "filename": "shelf.epub",
+                            "title": "EPUB Shelf Book",
+                            "author": "EPUB Author",
+                            "status": "to-read",
+                            "tags": ["to-read"],
+                        }
+                    ],
+                    "skipped": [],
+                }
+            ).encode("utf-8"),
+            json.dumps(
+                {
+                    "format": "bookward_epub_metadata_v1",
+                    "items": [
+                        {
+                            "filename": "done.epub",
+                            "title": "EPUB Finished Book",
+                            "author": "EPUB Finisher",
+                            "rating": 5,
+                            "read_at": "2026-02-14",
+                            "status": "read",
+                            "tags": [],
+                        }
+                    ],
+                    "skipped": [],
+                }
             ).encode("utf-8"),
         ),
     ]
