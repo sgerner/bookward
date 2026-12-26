@@ -53,12 +53,33 @@ for a reader without both classes. Means and percentile intervals resample
 whole readers; `vs_bpr` reports paired reader-level differences. These
 intervals do not account for all dataset or model-selection uncertainty.
 
-A smoke-sized run of the non-tree command with 20 readers per phase and 100
-bootstrap draws completed against the verified public release. It matched 2,389
-of 2,400 development candidates and 2,394 of 2,400 validation candidates;
-the corresponding observed history-to-pool next-work edge counts were 1,074
-and 1,367. These tiny samples check execution and coverage, not model quality;
-run larger prespecified comparisons and independent evaluations before selection.
-The study's retrospective reader histories, exposure selection, score-scale
-fallback and public catalog limitations prevent causal or live-satisfaction
-claims.
+## Validation results
+
+With `--readers 0 --bootstrap 2000 --lightgbm`, the item models used
+4,009,930 votes from 36,023 training readers and 9,981 works. Both trees
+used 3,265 separate development readers. The comparison uses the 3,281
+validation readers, with 3,059 contributing to AUC. Of 393,720 candidates,
+392,363 matched exact works and 391,167 had calibrated features. The study
+found 186,399 history-to-pool transitions.
+
+| Method | 4–5★ in eight | 1–2★ in eight | Rated in eight | Judged AUC |
+| --- | ---: | ---: | ---: | ---: |
+| Training popularity | 1.360 | 0.120 | 1.800 | 0.538 |
+| Co-reading | 3.401 | 0.348 | 4.776 | 0.536 |
+| BPR | 3.708 | 0.288 | 4.974 | 0.562 |
+| BPR with shuffled ratings | 3.524 | 0.358 | 4.943 | 0.534 |
+| Rating interactions | 1.740 | 0.140 | 2.286 | 0.566 |
+| Rating interactions with shuffled ratings | 1.230 | 0.201 | 1.894 | 0.469 |
+| Directed next-work links | 3.413 | 0.249 | 4.552 | 0.548 |
+| LambdaMART on selection | 3.858 | 0.357 | 5.337 | 0.544 |
+| LambdaMART on response | 2.232 | 0.060 | 2.552 | 0.686 |
+
+The selection tree recovered the most observed favorites and the most
+observed low ratings. Compared with BPR it put an extra 0.069 low ratings
+in the first eight (paired 95% interval 0.048 to 0.088). Training a tree
+only on judged ratings improved AUC by 0.125 over BPR (0.116 to 0.133)
+but retrieved fewer observed favorites. These findings support testing
+separate signals for choosing a book and enjoying it. Bookward uses
+BPR as one input to a compact linear model. It ships neither tree. See the
+[reader study](reader-model-study.md) for the comparison after applying
+the production scoring and diversity rules.
