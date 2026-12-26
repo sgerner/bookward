@@ -27,6 +27,7 @@ from .book_copies import (
 )
 from .book_format import normalize_book_format
 from .book_relationships import reparent_book_relationships_in_connection
+from .covers import user_safe_cover_url, validate_user_cover_url
 from .custom_lists import (
     MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
     _compact_list_positions_in_connection,
@@ -783,6 +784,15 @@ def _merge_notes(primary: str, secondary: str) -> str:
     return f"{left}\n{right}"
 
 
+_QUOTE_REVIEW_COLUMNS = (
+    "review_state",
+    "review_interval_days",
+    "review_count",
+    "next_review_at",
+    "last_reviewed_at",
+)
+
+
 def _completion_dedupe_key(row: Mapping[str, Any]) -> tuple[str, float | None, str]:
     raw_read_at = str(row.get("read_at") or "").strip()
     raw_rating = row.get("rating")
@@ -1000,6 +1010,26 @@ def merge_reading_history_entries(
         next_audio_minutes = audio_values.pop() if audio_values else None
     else:
         next_audio_minutes = None
+
+    has_custom_cover_url_col = "custom_cover_url" in keeper_row
+    if "custom_cover_url" in overrides:
+        try:
+            next_custom_cover_url = validate_user_cover_url(
+                overrides["custom_cover_url"]
+            )
+        except ValueError as exc:
+            raise DuplicateMergeError(str(exc)) from exc
+    elif has_custom_cover_url_col:
+        next_custom_cover_url = next(
+            (
+                cover_val
+                for row in all_rows
+                if (cover_val := user_safe_cover_url(row.get("custom_cover_url")))
+            ),
+            None,
+        )
+    else:
+        next_custom_cover_url = None
 
     # Pre-validate scalar overrides and conflict-prone note merges before any DB mutation.
     next_title = (
@@ -1283,10 +1313,14 @@ def merge_reading_history_entries(
 
     # 2b. Re-parent book_quotes (skipping exact duplicates).
     if _table_exists(con, "book_quotes"):
+        quote_columns = ", ".join(
+            ("id", "quote_text", "location_type", "location_value", "note")
+            + _QUOTE_REVIEW_COLUMNS
+        )
         keeper_quotes = [
             dict(row)
             for row in con.execute(
-                "SELECT id, quote_text, location_type, location_value, note "
+                f"SELECT {quote_columns} "
                 "FROM book_quotes WHERE read_id=?",
                 (keeper_id,),
             ).fetchall()
@@ -1295,7 +1329,7 @@ def merge_reading_history_entries(
         absorbed_quotes = [
             dict(row)
             for row in con.execute(
-                f"SELECT id, quote_text, location_type, location_value, note "
+                f"SELECT {quote_columns} "
                 f"FROM book_quotes WHERE read_id IN ({abs_placeholders}) ORDER BY id ASC",
                 clean_absorbed,
             ).fetchall()
@@ -1314,6 +1348,21 @@ def merge_reading_history_entries(
                         (merged_note, int(existing_quote["id"])),
                     )
                     existing_quote["note"] = merged_note
+                # The copy reviewed most recently decides state and schedule.
+                if str(quote.get("last_reviewed_at") or "") > str(
+                    existing_quote.get("last_reviewed_at") or ""
+                ):
+                    assignments = ", ".join(f"{name}=?" for name in _QUOTE_REVIEW_COLUMNS)
+                    con.execute(
+                        f"UPDATE book_quotes SET {assignments} WHERE id=?",
+                        (
+                            *(quote[name] for name in _QUOTE_REVIEW_COLUMNS),
+                            int(existing_quote["id"]),
+                        ),
+                    )
+                    existing_quote.update(
+                        {name: quote[name] for name in _QUOTE_REVIEW_COLUMNS}
+                    )
                 con.execute("DELETE FROM book_quotes WHERE id=?", (int(quote["id"]),))
                 summary["quotes_deduplicated"] += 1
             else:
@@ -1696,6 +1745,9 @@ def merge_reading_history_entries(
     if has_audio_minutes_col:
         update_assignments.append("audio_minutes=?")
         update_params.append(next_audio_minutes)
+    if has_custom_cover_url_col:
+        update_assignments.append("custom_cover_url=?")
+        update_params.append(next_custom_cover_url)
     update_params.append(keeper_id)
 
     keeper_isbn_before = str(keeper_row.get("isbn") or "").strip() or None

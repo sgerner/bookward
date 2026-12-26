@@ -98,6 +98,37 @@ def extract_series_subjects(value: object, limit: int = 4) -> list[str]:
     return found
 
 
+def extract_classification_subjects(value: object) -> tuple[str | None, str | None]:
+    """Extract (ddc, lcc) defaults from raw subject tags before system prefixes are stripped."""
+
+    ddc: str | None = None
+    lcc: str | None = None
+    for subject in _iter_raw_subjects(value):
+        lowered = subject.casefold()
+        if ddc is None:
+            if lowered.startswith("ddc:"):
+                candidate = _WHITESPACE.sub(" ", subject[4:]).strip()
+                if candidate:
+                    ddc = candidate[:40]
+            elif lowered.startswith("dewey:"):
+                candidate = _WHITESPACE.sub(" ", subject[6:]).strip()
+                if candidate:
+                    ddc = candidate[:40]
+            else:
+                prefix_match = _CLASSIFICATION_PREFIX.match(subject)
+                if prefix_match:
+                    candidate = prefix_match.group(0).strip()
+                    if candidate:
+                        ddc = candidate[:40]
+        if lcc is None and lowered.startswith("lcc:"):
+            candidate = _WHITESPACE.sub(" ", subject[4:]).strip()
+            if candidate:
+                lcc = candidate[:60]
+        if ddc is not None and lcc is not None:
+            break
+    return ddc, lcc
+
+
 def _subject_key_uncached(value: str) -> str:
     normalized = unicodedata.normalize("NFKD", value).casefold()
     return " ".join(

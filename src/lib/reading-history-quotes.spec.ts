@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   MAX_BOOK_QUOTE_NOTE_LENGTH,
   MAX_BOOK_QUOTE_TAG_LENGTH,
@@ -6,11 +6,15 @@ import {
   MAX_BOOK_QUOTE_TEXT_LENGTH,
   MAX_ENTITY_NOTE_LENGTH,
   formatQuoteLocationBadge,
+  formatQuoteReviewDate,
   formatQuoteTimestamp,
   normalizeBookQuoteTag,
   normalizeBookQuoteText,
   parseBookQuoteLocation,
   parseBookQuoteNote,
+  parseBookQuoteReviewAction,
+  parseBookQuoteReviewState,
+  parseBookQuoteReviewStateFilter,
   parseBookQuoteTagInput,
   parseBookQuoteTags,
   parseBookQuoteText,
@@ -132,5 +136,39 @@ describe("reading-history-quotes helpers", () => {
     expect(
       parseEntityNote("n".repeat(MAX_ENTITY_NOTE_LENGTH + 1)).ok,
     ).toBe(false);
+  });
+
+  it("validates quote review states, filters, and spaced-repetition actions", () => {
+    expect(parseBookQuoteReviewState("Active")).toEqual({ ok: true, value: "active" });
+    expect(parseBookQuoteReviewState(" mastered ")).toEqual({ ok: true, value: "mastered" });
+    expect(parseBookQuoteReviewState("ARCHIVED")).toEqual({ ok: true, value: "archived" });
+    expect(parseBookQuoteReviewState("deleted").ok).toBe(false);
+    expect(parseBookQuoteReviewState(42).ok).toBe(false);
+
+    expect(parseBookQuoteReviewStateFilter(null)).toEqual({ ok: true, value: "" });
+    expect(parseBookQuoteReviewStateFilter("all")).toEqual({ ok: true, value: "" });
+    expect(parseBookQuoteReviewStateFilter("retired")).toEqual({ ok: true, value: "retired" });
+    expect(parseBookQuoteReviewStateFilter("Archived")).toEqual({ ok: true, value: "archived" });
+    expect(parseBookQuoteReviewStateFilter("bogus").ok).toBe(false);
+
+    for (const action of ["soon", "later", "someday", "master", "archive"] as const) {
+      expect(parseBookQuoteReviewAction(action.toUpperCase())).toEqual({
+        ok: true,
+        value: action,
+      });
+    }
+    expect(parseBookQuoteReviewAction("skip").ok).toBe(false);
+    expect(parseBookQuoteReviewAction(null).ok).toBe(false);
+  });
+});
+
+describe("formatQuoteReviewDate", () => {
+  it("shows the reader's local date for a UTC review timestamp", () => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    expect(formatQuoteReviewDate("2026-12-28 04:00:00.123456")).toBe("2026-12-27");
+    vi.stubEnv("TZ", "Asia/Tokyo");
+    expect(formatQuoteReviewDate("2026-12-27 20:00:00")).toBe("2026-12-28");
+    expect(formatQuoteReviewDate(null)).toBe("");
+    vi.unstubAllEnvs();
   });
 });

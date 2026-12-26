@@ -77,16 +77,12 @@
 		height: auto;
 		white-space: normal;
 		line-height: 1.25;
-		border: 1px solid var(--control-border, currentColor);
+		border: 0;
 		transition:
 			background-color 140ms ease,
 			border-color 140ms ease,
 			color 140ms ease,
 			box-shadow 140ms ease;
-	}
-
-	.chip-toggle[data-pressed='true'] {
-		border: 2px solid var(--control-border-strong, currentColor);
 	}
 
 	@media (forced-colors: active) {

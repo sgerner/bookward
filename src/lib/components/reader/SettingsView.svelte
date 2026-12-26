@@ -2,7 +2,7 @@
   import { enhance } from "$app/forms";
   import { goto } from "$app/navigation";
   import { page } from "$app/state";
-  import { onDestroy, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { fade, fly, slide } from "svelte/transition";
   import {
     ArrowRight,
@@ -63,6 +63,11 @@
     fallbackBackupStatus,
     type BackupStatus,
   } from "#lib/backup-status.js";
+  import {
+    buildEpubMetadataUploadFile,
+    extractEpubOpfBatch,
+    isEpubOrOpfFile,
+  } from "#lib/epub-opf-extractor.js";
   import {
     buildCheckBookBookmarklet,
     normalizeBookmarkletOrigin,
@@ -961,6 +966,19 @@
   let dismissedCsvImport = $state.raw<CsvImportPayload | null>(null);
   let lastCsvPreviewRef: CsvPreviewPayload | null = null;
   let csvInvalidRatingMode = $state<"import_unrated" | "skip_row">("import_unrated");
+  let epubPickerEnhanced = $state(false);
+  let csvFileInputEl = $state<HTMLInputElement | null>(null);
+  let epubFileInputEl = $state<HTMLInputElement | null>(null);
+  let selectedEpubOpfFiles = $state.raw<File[]>([]);
+  let selectedEpubOpfCount = $state(0);
+  let extractingEpubMetadata = $state(false);
+  let csvFileSelectionError = $state("");
+  let cachedEpubSelectionKey = "";
+  let cachedEpubUploadFile: File | null = null;
+
+  onMount(() => {
+    epubPickerEnhanced = true;
+  });
 
   $effect(() => {
     const current = formState?.csvPreview ?? null;
@@ -981,11 +999,139 @@
       : null,
   );
 
-  function handleCsvFileChange() {
+  function buildEpubSelectionKey(files: File[]): string {
+    return files
+      .map((file) => `${file.name}:${file.size}:${file.lastModified}`)
+      .join("|");
+  }
+
+  function clearEpubPickerSelection() {
+    selectedEpubOpfFiles = [];
+    selectedEpubOpfCount = 0;
+    cachedEpubSelectionKey = "";
+    cachedEpubUploadFile = null;
+    if (epubFileInputEl) {
+      epubFileInputEl.value = "";
+    }
+  }
+
+  function handleCsvFormReset() {
+    clearEpubPickerSelection();
+    csvFileSelectionError = "";
+  }
+
+  function handleCsvFileChange(event: Event) {
     dismissedCsvPreview = formState?.csvPreview ?? null;
     dismissedCsvImport = formState?.csvImport ?? null;
     csvInvalidRatingMode = "import_unrated";
+    csvFileSelectionError = "";
+
+    const inputEl = event.currentTarget as HTMLInputElement | null;
+    const files = Array.from(inputEl?.files ?? []);
+    if (files.length === 0) {
+      return;
+    }
+    clearEpubPickerSelection();
+    if (files.some((file) => isEpubOrOpfFile(file))) {
+      if (inputEl) {
+        inputEl.value = "";
+      }
+      csvFileSelectionError =
+        "Use the local EPUB or OPF picker below so metadata is extracted in your browser without uploading ebook files.";
+      return;
+    }
   }
+
+  function handleEpubFileChange(event: Event) {
+    dismissedCsvPreview = formState?.csvPreview ?? null;
+    dismissedCsvImport = formState?.csvImport ?? null;
+    csvInvalidRatingMode = "import_unrated";
+    csvFileSelectionError = "";
+    cachedEpubSelectionKey = "";
+    cachedEpubUploadFile = null;
+
+    const inputEl = event.currentTarget as HTMLInputElement | null;
+    const files = Array.from(inputEl?.files ?? []);
+    if (files.length === 0) {
+      selectedEpubOpfFiles = [];
+      selectedEpubOpfCount = 0;
+      return;
+    }
+    if (csvFileInputEl) {
+      csvFileInputEl.value = "";
+    }
+    if (!files.every((file) => isEpubOrOpfFile(file))) {
+      selectedEpubOpfFiles = [];
+      selectedEpubOpfCount = 0;
+      if (inputEl) {
+        inputEl.value = "";
+      }
+      csvFileSelectionError =
+        "Select only .epub or .opf files in the browser metadata picker.";
+      return;
+    }
+    selectedEpubOpfFiles = files;
+    selectedEpubOpfCount = files.length;
+  }
+
+  const submitLibraryImport: Parameters<typeof enhance>[1] = async (input) => {
+    if (extractingEpubMetadata) {
+      input.cancel();
+      return;
+    }
+    csvFileSelectionError = "";
+    const epubFiles =
+      selectedEpubOpfFiles.length > 0
+        ? selectedEpubOpfFiles
+        : Array.from(epubFileInputEl?.files ?? []);
+    if (epubFiles.length > 0) {
+      if (!epubFiles.every((file) => isEpubOrOpfFile(file))) {
+        csvFileSelectionError =
+          "Select only .epub or .opf files in the browser metadata picker.";
+        input.cancel();
+        return;
+      }
+      const selectionKey = buildEpubSelectionKey(epubFiles);
+      let uploadFile =
+        cachedEpubUploadFile && cachedEpubSelectionKey === selectionKey
+          ? cachedEpubUploadFile
+          : null;
+      if (!uploadFile) {
+        extractingEpubMetadata = true;
+        try {
+          const batch = await extractEpubOpfBatch(epubFiles);
+          uploadFile = buildEpubMetadataUploadFile(batch);
+          cachedEpubSelectionKey = selectionKey;
+          cachedEpubUploadFile = uploadFile;
+        } catch (error) {
+          csvFileSelectionError =
+            error instanceof Error && error.message.trim()
+              ? error.message.trim()
+              : "Could not extract metadata from the selected EPUB/OPF files.";
+          input.cancel();
+          return;
+        } finally {
+          extractingEpubMetadata = false;
+          await tick();
+        }
+      }
+      input.formData.delete("file");
+      input.formData.set("file", uploadFile, uploadFile.name);
+      return setPending("csv-import")(input);
+    }
+
+    const fileInput =
+      csvFileInputEl ??
+      input.formElement.querySelector<HTMLInputElement>("#csv-import-file");
+    const tabularFiles = Array.from(fileInput?.files ?? []);
+    if (tabularFiles.some((file) => isEpubOrOpfFile(file))) {
+      csvFileSelectionError =
+        "Use the local EPUB or OPF picker below so metadata is extracted in your browser without uploading ebook files.";
+      input.cancel();
+      return;
+    }
+    return setPending("csv-import")(input);
+  };
 
   function formatCsvPreviewSummary(preview: CsvPreviewPayload): string {
     const parts = [
@@ -2594,7 +2740,7 @@
   ariaLabel="Settings sections"
   idPrefix="settings-tab"
   panelId="settings-active-panel"
-  activeClass="preset-filled-primary-500"
+  activeClass="preset-filled-secondary-500"
   inactiveClass="bg-surface-500/10 text-surface-800-200 hover:bg-surface-500/20 hover:text-surface-950-50"
   class="mb-5 grid min-w-0 grid-cols-2 gap-2 sm:flex sm:flex-wrap"
 />
@@ -2713,7 +2859,7 @@
         role="alert"
       >
         <div class="flex items-start gap-3">
-          <TriangleAlert size={18} class="mt-0.5 shrink-0 text-warning-600-400" />
+          <TriangleAlert size={18} class="mt-0.5 shrink-0 text-warning-700-300" />
           <div class="min-w-0 flex-1">
             <h3 class="text-reflow text-sm font-semibold text-surface-950-50">
               {hiddenUnreadableCount} saved {hiddenUnreadableCount === 1 ? "credential" : "credentials"} cannot be decrypted with the current key
@@ -2723,7 +2869,7 @@
             </p>
             <div class="mt-3 space-y-2">
               {#if hasUnreadableNyt}
-                <div class="flex min-w-0 flex-col gap-2 rounded-md border border-warning-500/25 bg-surface-50-950/40 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+                <div class="flex min-w-0 flex-col gap-2 rounded-container bg-surface-500/10 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
                   <span class="text-reflow min-w-0 text-xs font-medium text-surface-950-50">
                     New York Times Books API · <span class="font-normal text-surface-700-300">Unreadable saved key</span>
                   </span>
@@ -2735,7 +2881,7 @@
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <button
-                      class="btn btn-reflow min-h-9 border border-warning-500/40 preset-tonal-warning px-3 py-1.5 text-xs font-medium text-surface-950-50"
+                      class="btn btn-reflow min-h-9 border-warning-500/40 preset-tonal-warning px-3 py-1.5 text-xs font-medium text-surface-950-50"
                       type="submit"
                       disabled={restoreFenced}
                       aria-label="Clear saved key for New York Times Books API"
@@ -2749,7 +2895,7 @@
                 </div>
               {/if}
               {#if hasUnreadableLibraryThing}
-                <div class="flex min-w-0 flex-col gap-2 rounded-md border border-warning-500/25 bg-surface-50-950/40 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+                <div class="flex min-w-0 flex-col gap-2 rounded-container bg-surface-500/10 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
                   <span class="text-reflow min-w-0 text-xs font-medium text-surface-950-50">
                     LibraryThing recommendations · <span class="font-normal text-surface-700-300">Unreadable saved key</span>
                   </span>
@@ -2761,7 +2907,7 @@
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <button
-                      class="btn btn-reflow min-h-9 border border-warning-500/40 preset-tonal-warning px-3 py-1.5 text-xs font-medium text-surface-950-50"
+                      class="btn btn-reflow min-h-9 border-warning-500/40 preset-tonal-warning px-3 py-1.5 text-xs font-medium text-surface-950-50"
                       type="submit"
                       disabled={restoreFenced}
                       aria-label="Clear saved key for LibraryThing recommendations"
@@ -2784,10 +2930,10 @@
       Backups contain private reading data, encrypted integration credentials, and a matching generated-key recovery file. Both files stay in the engine's private backup directory and are restored together. A configured <code class="url-reflow">AFTERWORD_SECRET_KEY</code> remains external and must stay the same. User accounts, active sign-in sessions, and personal <code class="url-reflow">bkw_</code> API tokens stay in the central account registry and are unaffected by profile restores.
     </p>
 
-    <div class="mb-5 grid min-w-0 gap-4 border border-surface-300-700/50 p-4 sm:grid-cols-3">
+    <div class="mb-5 grid min-w-0 gap-4 p-4 sm:grid-cols-3 rounded-container bg-surface-500/10">
       <div class="min-w-0">
         <div class="flex flex-wrap items-center gap-2">
-          <span class="text-xs font-medium uppercase tracking-wider text-surface-700-300">Live database</span>
+          <span class="text-xs font-medium text-surface-700-300">Live database</span>
           <span class={`badge text-xs ${backupStatus.auto_vacuum_mode === "incremental" ? "preset-tonal-success" : "preset-tonal-surface"}`}>
             {backupStatus.auto_vacuum_mode === "incremental" ? "Incremental vacuum" : "Legacy layout"}
           </span>
@@ -2810,7 +2956,7 @@
       <div class="flex min-w-0 flex-col justify-between gap-3">
         <div>
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span id="settings-evidence-quota-heading" class="text-xs font-medium uppercase tracking-wider text-surface-700-300">Evidence quota</span>
+            <span id="settings-evidence-quota-heading" class="text-xs font-medium text-surface-700-300">Evidence quota</span>
             <span class={`badge text-xs ${backupStatus.evidence_status === "exceeded" ? "preset-tonal-error" : backupStatus.evidence_status === "warning" ? "preset-tonal-warning" : "preset-tonal-success"}`}>
               {backupStatus.evidence_status === "exceeded"
                 ? "Quota reached"
@@ -2857,7 +3003,7 @@
       <div class="flex min-w-0 flex-col justify-between gap-3">
         <div>
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="text-xs font-medium uppercase tracking-wider text-surface-700-300">Storage hygiene</span>
+            <span class="text-xs font-medium text-surface-700-300">Storage hygiene</span>
             <span class={`badge text-xs ${backupStatus.retention_enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
               {backupStatus.retention_enabled ? "Retention active" : "Retention off"}
             </span>
@@ -2894,7 +3040,7 @@
               <span>Snapshot this current database while keeping the recovery hold active (all recovery snapshots stay retained until an operator releases the hold via the recovery CLI).</span>
             </label>
           {/if}
-          <button id="settings-create-backup-button" class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500" type="submit" disabled={restoreFenced} aria-disabled={isPending("create-backup")} aria-busy={isPending("create-backup")}>
+          <button id="settings-create-backup-button" class="btn btn-reflow min-h-11 w-full preset-filled-primary-500" type="submit" disabled={restoreFenced} aria-disabled={isPending("create-backup")} aria-busy={isPending("create-backup")}>
             {#if isPending("create-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Create backup now
           </button>
         </form>
@@ -2930,7 +3076,7 @@
         </div>
       </div>
 
-      <div class="min-w-0 border border-surface-300-700/50 p-4">
+      <div class="min-w-0 p-4 rounded-container bg-surface-500/10">
         <h3 id="settings-restore-backup-heading" class="font-semibold text-surface-950-50">Restore a backup</h3>
         <p class="mt-1 text-sm leading-6 text-surface-700-300">{restoreFenced ? "Choose a valid snapshot below to replace the interrupted database and restore full library access." : "Restoring replaces this profile's reading database while keeping accounts, sign-in sessions, and API tokens in the central registry. Bookward first saves a separate pre-restore safety snapshot without pruning scheduled or manual backups."}</p>
         {#if backupStatus.recovery_hold}
@@ -3008,7 +3154,6 @@
             >
               Export your library
             </h2>
-            <span class="badge preset-tonal-surface">CSV, JSON, Markdown &amp; ICS</span>
           </div>
           <p class="mt-1 text-sm leading-6 text-surface-700-300">
             Download your reading history, shortlist, and past decisions. CSV is for spreadsheets and re-imports reading history only. JSON keeps everything, including rereads, tags, and notes. The Markdown vault has one note per book for Obsidian, and the calendar file (.ics) lists upcoming releases.
@@ -3030,7 +3175,7 @@
           {/if}
         </button>
         <button
-          class="btn btn-reflow min-h-11 border border-surface-300-700 preset-tonal-surface"
+          class="btn btn-reflow min-h-11 preset-tonal-surface"
           type="button"
           onclick={() => downloadLibraryExport("json")}
           disabled={libraryExportFormat !== null}
@@ -3043,7 +3188,7 @@
           {/if}
         </button>
         <button
-          class="btn btn-reflow min-h-11 border border-surface-300-700 preset-tonal-surface"
+          class="btn btn-reflow min-h-11 preset-tonal-surface"
           type="button"
           data-settings-export-markdown-zip
           onclick={() => downloadLibraryExport("markdown_zip")}
@@ -3057,7 +3202,7 @@
           {/if}
         </button>
         <button
-          class="btn btn-reflow min-h-11 border border-surface-300-700 preset-tonal-surface"
+          class="btn btn-reflow min-h-11 preset-tonal-surface"
           type="button"
           data-settings-export-ics
           onclick={() => downloadLibraryExport("ics")}
@@ -3072,7 +3217,7 @@
         </button>
         {#if onOpenFindDuplicates}
           <button
-            class="btn btn-reflow min-h-11 border border-surface-300-700 preset-tonal-surface"
+            class="btn btn-reflow min-h-11 preset-tonal-surface"
             type="button"
             data-settings-find-duplicates
             onclick={() => onOpenFindDuplicates()}
@@ -3118,9 +3263,6 @@
           Goodreads RSS
         </h2>
       </div>
-      <span class="badge shrink-0 preset-tonal-success"
-        >Incremental</span
-      >
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
       Pull your 100 most recent reads from a public read shelf each
@@ -3158,7 +3300,7 @@
         required
       /></label
     ><button
-      class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
+      class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-primary-500"
       type="submit"
       aria-disabled={isPending("goodreads-rss")}
       aria-busy={isPending("goodreads-rss")}
@@ -3191,7 +3333,8 @@
     method="POST"
     action="?/importCsv"
     enctype="multipart/form-data"
-    use:enhance={setPending("csv-import")}
+    onreset={handleCsvFormReset}
+    use:enhance={submitLibraryImport}
   >
     <ProfileField profileId={data.user?.profile_id} view={activeView} />
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
@@ -3204,18 +3347,15 @@
           id="settings-csv-import-heading"
           class="text-reflow text-lg font-semibold text-surface-950-50"
         >
-          CSV or TSV library export
+          Import a CSV file
         </h2>
       </div>
-      <span class="badge shrink-0 preset-tonal-surface"
-        >History &amp; shelf priors</span
-      >
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Import completed books, ratings, and read dates from 9 built-in trackers or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns, and sync <code>to-read</code> boosts and <code>currently-reading</code> shelf priors outside Read History and Shortlist. Bookward detects built-in formats and common spreadsheet headers automatically, including plain-text <code>.txt</code> TSV exports.
+      Import completed books, ratings, and read dates from 9 built-in trackers, a Calibre <code>metadata.db</code> catalog, local <code>.epub</code> or <code>.opf</code> files, or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns. Bookward detects built-in formats automatically (including plain-text <code>.txt</code> TSV exports), syncs <code>to-read</code> and <code>currently-reading</code> shelf priors, and extracts <code>.epub</code>/<code>.opf</code> metadata locally in your browser without uploading full ebook binaries.
     </p>
     <div
-      class="mt-3.5 flex flex-wrap items-center gap-1.5 rounded-lg border border-surface-200-800 bg-surface-100-900/60 px-3 py-2"
+      class="mt-3.5 flex flex-wrap items-center gap-1.5 rounded-container bg-surface-500/10 px-3 py-2"
       data-testid="csv-recognized-columns"
     >
       <span class="mr-1 text-xs font-medium text-surface-700-300"
@@ -3235,21 +3375,58 @@
       >
       <div class="mt-2 flex flex-col gap-2.5 sm:flex-row sm:items-center">
         <input
+          bind:this={csvFileInputEl}
           id="csv-import-file"
           class="input min-w-0 flex-1"
           name="file"
           type="file"
-          accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
+          accept=".csv,.tsv,.txt,.db,text/csv,text/tab-separated-values,text/plain,application/x-sqlite3,application/vnd.sqlite3"
           onchange={handleCsvFileChange}
-          required
+          required={selectedEpubOpfCount === 0}
         />
         <button
-          class="btn btn-reflow min-h-11 shrink-0 border border-surface-300-700 preset-tonal-surface"
+          class="btn btn-reflow min-h-11 shrink-0 preset-tonal-surface"
           type="button"
           onclick={downloadCsvTemplate}
           ><Download size={16} /> Download CSV template</button
         >
       </div>
+      {#if epubPickerEnhanced}
+        <div class="mt-3 rounded-container bg-surface-500/10 p-3">
+          <label
+            class="block text-sm font-medium text-surface-800-200"
+            for="epub-import-file">Local EPUB or OPF files</label
+          >
+          <p class="mt-0.5 text-xs text-surface-700-300">
+            Select one or more local <code>.epub</code> or <code>.opf</code> files. Only extracted metadata is sent to Bookward.
+          </p>
+          <input
+            bind:this={epubFileInputEl}
+            id="epub-import-file"
+            class="input mt-2 w-full min-w-0"
+            type="file"
+            accept=".epub,.opf,application/epub+zip,application/oebps-package+xml"
+            multiple
+            onchange={handleEpubFileChange}
+          />
+          {#if selectedEpubOpfCount > 0}
+            <p
+              class="mt-2 text-xs text-surface-700-300"
+              data-testid="epub-browser-extract-hint"
+            >
+              {selectedEpubOpfCount} local {selectedEpubOpfCount === 1 ? "ebook metadata file" : "ebook metadata files"} selected — metadata will be extracted in your browser before preview or import.
+            </p>
+          {/if}
+        </div>
+      {/if}
+      {#if csvFileSelectionError}
+        <p
+          class="mt-2 border-l-2 border-error-500 preset-tonal-error px-3 py-2 text-xs leading-5"
+          role="alert"
+        >
+          {csvFileSelectionError}
+        </p>
+      {/if}
     </div>
     {#if activeCsvPreview}
       {@const previewIssues = combineCsvIssueRows(
@@ -3308,7 +3485,7 @@
 
         {#if previewIssueCount > 0}
           <details
-            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+            class="rounded-container bg-surface-500/10 px-3.5 py-2.5"
             open={activeCsvPreview.invalidRatings > 0}
           >
             <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
@@ -3333,7 +3510,7 @@
 
         {#if activeCsvPreview.duplicatesMerged > 0}
           <details
-            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+            class="rounded-container bg-surface-500/10 px-3.5 py-2.5"
           >
             <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
               Merged duplicates ({activeCsvPreview.duplicatesMerged})
@@ -3357,7 +3534,7 @@
 
         {#if activeCsvPreview.items.length > 0}
           <details
-            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+            class="rounded-container bg-surface-500/10 px-3.5 py-2.5"
           >
             <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
               Sample parsed books ({activeCsvPreview.items.length}{#if activeCsvPreview.truncatedItems} of {activeCsvPreview.readyToImport}{/if})
@@ -3371,7 +3548,7 @@
                   {#if item.tags && item.tags.length > 0}
                     <span class="flex flex-wrap items-center gap-1" data-testid="csv-preview-item-tags">
                       {#each item.tags as tag (tag)}
-                        <span class="badge preset-tonal-surface font-mono text-[11px]">{tag}</span>
+                        <span class="badge preset-tonal-surface font-mono text-xs">{tag}</span>
                       {/each}
                     </span>
                   {/if}
@@ -3418,7 +3595,7 @@
 
         {#if importIssueCount > 0}
           <details
-            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+            class="rounded-container bg-surface-500/10 px-3.5 py-2.5"
           >
             <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
               Skipped &amp; invalid rows ({importIssueCount})
@@ -3442,7 +3619,7 @@
 
         {#if activeCsvImport.duplicatesMerged > 0}
           <details
-            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+            class="rounded-container bg-surface-500/10 px-3.5 py-2.5"
           >
             <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
               Merged duplicates ({activeCsvImport.duplicatesMerged})
@@ -3470,19 +3647,19 @@
         class="btn btn-reflow min-h-11 w-full preset-tonal-surface"
         type="submit"
         formaction="?/previewCsv"
-        aria-disabled={isPending("csv-import") || isPending("csv-import-preview")}
-        aria-busy={isPending("csv-import-preview")}
-        >{#if isPending("csv-import-preview")}<RefreshCw
+        aria-disabled={extractingEpubMetadata || isPending("csv-import") || isPending("csv-import-preview")}
+        aria-busy={extractingEpubMetadata || isPending("csv-import-preview")}
+        >{#if extractingEpubMetadata || isPending("csv-import-preview")}<RefreshCw
             size={16}
             class="animate-spin"
           />{:else}<Search size={16} />{/if} Preview import</button
       >
       <button
-        class="btn btn-reflow min-h-11 w-full preset-filled-tertiary-500"
+        class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
         type="submit"
-        aria-disabled={isPending("csv-import") || isPending("csv-import-preview")}
-        aria-busy={isPending("csv-import")}
-        >{#if isPending("csv-import")}<RefreshCw
+        aria-disabled={extractingEpubMetadata || isPending("csv-import") || isPending("csv-import-preview")}
+        aria-busy={extractingEpubMetadata || isPending("csv-import")}
+        >{#if extractingEpubMetadata || isPending("csv-import")}<RefreshCw
             size={16}
             class="animate-spin"
           />{:else}<Upload size={16} />{/if} {csvImportButtonLabel}</button
@@ -3596,7 +3773,7 @@
           />{:else}<Send size={16} />{/if} Test connection</button
       >
       <button
-        class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500"
+        class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
         type="submit"
         aria-disabled={isPending("librarr") || isPending("librarr-test")}
         aria-busy={isPending("librarr")}
@@ -3663,7 +3840,7 @@
         {#each savedExternalLinks as link (link.id)}
           <li
             data-external-link-row={link.id}
-            class="flex flex-wrap items-center justify-between gap-3 rounded-container border border-surface-300-700/40 bg-surface-100-900/40 p-3"
+            class="flex flex-wrap items-center justify-between gap-3 rounded-container bg-surface-500/10 p-3"
           >
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">
@@ -3854,12 +4031,9 @@
           id="settings-embeddings-heading"
           class="text-reflow text-lg font-semibold text-surface-950-50"
         >
-          Embedding provider
+          How Bookward matches books
         </h2>
       </div>
-      <span class="badge shrink-0 preset-tonal-surface"
-        >{embeddingBackend}</span
-      >
     </div>
     <form
       id="embedding-settings"
@@ -3971,9 +4145,9 @@
           size="sm"
           class="break-words"
         />
-        <div class="min-w-0 space-y-3 border border-surface-300-700/50 p-3">
+        <div class="min-w-0 space-y-3 p-3 rounded-container bg-surface-500/10">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="text-xs font-semibold uppercase tracking-wide text-surface-700-300"
+            <span class="text-xs font-semibold text-surface-700-300"
               >{embeddingBackend === "ollama"
                 ? "Installed Ollama models"
                 : "Endpoint model discovery"}</span
@@ -4102,13 +4276,13 @@
     </form>
     <div
       in:fly={{ y: 8, duration: motionDuration(220) }}
-      class="mt-6 flex flex-col gap-3 border border-warning-500/30 preset-tonal-warning p-4"
+      class="mt-6 flex flex-col gap-3 preset-tonal-warning p-4 rounded-container"
       role="note"
     >
       <div class="flex w-full items-start gap-3">
         <TriangleAlert
           size={22}
-          class="mt-0.5 shrink-0 text-warning-600-400"
+          class="mt-0.5 shrink-0 text-warning-700-300"
         />
         <div class="min-w-0 flex-1">
           <p id="settings-rebuild-embeddings-heading" class="text-base font-semibold text-surface-950-50">
@@ -4341,9 +4515,9 @@
       Check pending or retry-eligible quarantined books in bounded {catalogAudit.batch_size}-book batches, or run an explicit full sweep to re-verify accepted books without blocking other profiles.
     </p>
 
-    <div class="mt-4 space-y-2 border border-surface-300-700/50 p-3 text-sm">
+    <div class="mt-4 space-y-2 p-3 text-sm rounded-container bg-surface-500/10">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="text-xs font-semibold uppercase tracking-wide text-surface-700-300">
+        <span class="text-xs font-semibold text-surface-700-300">
           {catalogAudit.active || catalogAudit.status === "failed" || catalogAudit.status === "paused"
             ? "Active sweep mode"
             : "Default mode"}
@@ -4683,12 +4857,12 @@
         <div
           role="group"
           aria-labelledby="llm-local-models-group-heading"
-          class="min-w-0 space-y-3 border border-surface-300-700/50 p-3"
+          class="min-w-0 space-y-3 p-3 rounded-container bg-surface-500/10"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span
               id="llm-local-models-group-heading"
-              class="text-xs font-semibold uppercase tracking-wide text-surface-700-300"
+              class="text-xs font-semibold text-surface-700-300"
               >{llmMode === "ollama"
                 ? "Installed Ollama models"
                 : "Endpoint model discovery"}</span
@@ -4754,12 +4928,12 @@
         <div
           role="group"
           aria-labelledby="llm-catalog-group-heading"
-          class="min-w-0 space-y-3 border border-surface-300-700/50 p-3"
+          class="min-w-0 space-y-3 p-3 rounded-container bg-surface-500/10"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span
               id="llm-catalog-group-heading"
-              class="text-xs font-semibold uppercase tracking-wide text-surface-700-300"
+              class="text-xs font-semibold text-surface-700-300"
               >models.dev selector</span
             >
             <button
@@ -4938,8 +5112,8 @@
       </div>
     </div>
 
-    <div class="mb-5 min-w-0 border border-surface-300-700/50 p-3 text-sm">
-      <span class="block text-xs font-semibold uppercase tracking-wide text-surface-700-300">API base URL</span>
+    <div class="mb-5 min-w-0 p-3 text-sm rounded-container bg-surface-500/10">
+      <span class="block text-xs font-semibold text-surface-700-300">API base URL</span>
       <code class="url-reflow mt-1 block text-surface-950-50">{page.url.origin}/api/v1</code>
       <span class="text-reflow mt-2 block text-xs leading-5 text-surface-700-300">Send the token as <code class="code-reflow wrap-anywhere">Authorization: Bearer &lt;token&gt;</code>. Read-only tokens allow <code class="code-reflow wrap-anywhere">GET</code> requests; read and write tokens can also manage sources, record choices, and run sync jobs.</span>
       <div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
@@ -5364,7 +5538,7 @@
 
       <div class="mt-6 min-w-0">
         <div class="grid min-w-0 gap-5 lg:grid-cols-[0.95fr_1.05fr]">
-          <section aria-labelledby="settings-digest-schedule-heading" class="min-w-0 border border-surface-300-700/60 p-4 sm:p-5">
+          <section aria-labelledby="settings-digest-schedule-heading" class="min-w-0">
             <div class="mb-4 flex min-w-0 flex-wrap items-center justify-between gap-3">
               <div class="min-w-0">
                 <h3 id="settings-digest-schedule-heading" class="font-semibold text-surface-950-50">Schedule</h3>
@@ -5469,13 +5643,13 @@
             </div>
           </section>
 
-          <section aria-labelledby="settings-digest-delivery-heading" class="min-w-0 border border-surface-300-700/60 p-4 sm:p-5">
+          <section aria-labelledby="settings-digest-delivery-heading" class="min-w-0">
             <div class="mb-4 min-w-0">
               <h3 id="settings-digest-delivery-heading" class="font-semibold text-surface-950-50">Delivery</h3>
               <p class="mt-1 text-sm text-surface-700-300">Configure and test one or more channels before turning on the schedule. Digests can send book titles, authors, scores, recommendation reasons, and source names. JSON webhooks also include book IDs, release dates, genres, the digest period and generation time, and Bookward and review links.</p>
             </div>
             <div class="grid min-w-0 gap-3">
-              <div role="group" aria-labelledby="digest-discord-label" class="relative min-w-0 border border-surface-300-700/50 p-4">
+              <div role="group" aria-labelledby="digest-discord-label" class="relative min-w-0 p-4 rounded-container bg-surface-500/10">
                 <div class="relative flex min-w-0 items-center gap-3">
                   <span class="grid size-9 shrink-0 place-items-center preset-tonal-secondary" aria-hidden="true"><MessageCircle size={17} /></span>
                   <div class="min-w-0 flex-1">
@@ -5511,7 +5685,7 @@
                 </div>{:else}<input type="hidden" name="discordWebhook" value={digestDiscordWebhook} />{#if digestClearDiscord}<input type="hidden" name="clearDiscord" value="on" />{/if}{/if}
               </div>
 
-              <div role="group" aria-labelledby="digest-email-label" class="relative min-w-0 border border-surface-300-700/50 p-4">
+              <div role="group" aria-labelledby="digest-email-label" class="relative min-w-0 p-4 rounded-container bg-surface-500/10">
                 <div class="relative flex min-w-0 items-center gap-3">
                   <span class="grid size-9 shrink-0 place-items-center preset-tonal-tertiary" aria-hidden="true"><Mail size={17} /></span>
                   <div class="min-w-0 flex-1">
@@ -5524,7 +5698,7 @@
                     value="email"
                     ariaLabelledBy="digest-email-label"
                     ariaDescribedBy="digest-email-description"
-                    activeClass="preset-filled-tertiary-500"
+                    activeClass="preset-filled-secondary-500"
                     class="z-20"
                     bind:checked={() => digestEmail, (next) => (digestEmailOverride = next)}
                   />
@@ -5556,7 +5730,7 @@
                 </div>{:else}<input type="hidden" name="emailTo" value={digestEmailTo} /><input type="hidden" name="emailFrom" value={digestEmailFrom} /><input type="hidden" name="smtpHost" value={digestSmtpHost} /><input type="hidden" name="smtpPort" value={digestSmtpPort} /><input type="hidden" name="smtpSecurity" value={digestSmtpSecurity} /><input type="hidden" name="smtpUsername" value={digestSmtpUsername} /><input type="hidden" name="smtpPassword" value={digestSmtpPassword} />{#if digestClearSmtpCredentials}<input type="hidden" name="clearSmtpCredentials" value="on" />{/if}{/if}
               </div>
 
-              <div role="group" aria-labelledby="digest-webhook-label" class="relative min-w-0 border border-surface-300-700/50 p-4">
+              <div role="group" aria-labelledby="digest-webhook-label" class="relative min-w-0 p-4 rounded-container bg-surface-500/10">
                 <div class="relative flex min-w-0 items-center gap-3">
                   <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary" aria-hidden="true"><Link2 size={17} /></span>
                   <div class="min-w-0 flex-1">
@@ -5616,7 +5790,7 @@
         {:else}
           <p in:fade={{ duration: motionDuration(180) }} class="text-sm text-surface-700-300">Weekly schedule is off. Save a channel below to test delivery before turning on automatic digests.</p>
         {/if}
-        <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500 sm:w-auto" type="submit" aria-disabled={isPending("digest-settings")} aria-busy={isPending("digest-settings")}>{#if isPending("digest-settings")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Save digest settings</button>
+        <button class="btn btn-reflow min-h-11 w-full preset-filled-primary-500 sm:w-auto" type="submit" aria-disabled={isPending("digest-settings")} aria-busy={isPending("digest-settings")}>{#if isPending("digest-settings")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Save digest settings</button>
       </div>
     </form>
     <div class="mt-5 flex flex-wrap items-center gap-2 border-t border-surface-300-700/40 pt-5">
@@ -5639,7 +5813,7 @@
       {/each}
       <form method="POST" action="?/runDigest" aria-labelledby="settings-run-digest-button" use:enhance={setPending("digest-run")} class="sm:ml-auto">
         <ProfileField profileId={data.user?.profile_id} view={activeView} />
-        <button id="settings-run-digest-button" class="btn btn-sm btn-reflow min-h-10 preset-filled-tertiary-500" type="submit" disabled={!canRunDigestNow(digestSettings, digestDraft)} aria-disabled={isPending("digest-run")} aria-busy={isPending("digest-run")}>{#if isPending("digest-run")}<RefreshCw size={15} class="animate-spin" />{:else}<Send size={15} />{/if} Run digest now</button>
+        <button id="settings-run-digest-button" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" type="submit" disabled={!canRunDigestNow(digestSettings, digestDraft)} aria-disabled={isPending("digest-run")} aria-busy={isPending("digest-run")}>{#if isPending("digest-run")}<RefreshCw size={15} class="animate-spin" />{:else}<Send size={15} />{/if} Run digest now</button>
       </form>
     </div>
     <StatusRegion
@@ -5649,7 +5823,7 @@
     />
     <InlineAlert message={digestPreviewError} size="sm" class="mt-3" />
     {#if digestPreview}
-      <div class="mt-4 min-w-0 space-y-3 border border-surface-300-700/50 p-4 text-sm">
+      <div class="mt-4 min-w-0 space-y-3 p-4 text-sm rounded-container bg-surface-500/10">
         <div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
           <p class="min-w-0 font-medium text-surface-950-50">
             {#if digestPreview.count === 0}
@@ -5759,7 +5933,7 @@
       </div>
     {/if}
     {#if sentDigestEditionList.length > 0}
-      <div class="mt-4 min-w-0 space-y-2 border border-surface-300-700/50 p-4 text-sm">
+      <div class="mt-4 min-w-0 space-y-2 p-4 text-sm rounded-container bg-surface-500/10">
         <p class="text-xs font-semibold tracking-wider text-surface-700-300 uppercase">Sent weekly editions</p>
         <ul class="space-y-2">
           {#each sentDigestEditionList as edition (edition.period_key)}
@@ -5821,7 +5995,7 @@
       {#if removeReadChunkError}
         <div
           data-remove-read-chunk-error
-          class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-error-500/30 preset-tonal-surface p-3"
+          class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-container bg-surface-500/10 p-3"
         >
           <InlineAlert message={removeReadChunkError} size="sm" class="flex-1" />
           <button
@@ -5866,7 +6040,7 @@
             </div>
             {#if item.rating !== null && item.rating > 0}<StarRatingBadge
                 rating={item.rating}
-                class="shrink-0 text-xs font-semibold text-primary-600-400"
+                class="shrink-0 text-xs font-semibold text-primary-700-300"
               />{/if}
             <div class="flex min-w-0 basis-full flex-wrap items-center justify-between gap-2">
               <StarRating
@@ -5925,7 +6099,7 @@
   >
     <div class="mb-4 flex items-start gap-3">
       <span
-        class="grid size-10 shrink-0 place-items-center rounded-xl border border-surface-300-700/60 preset-tonal-surface text-surface-700-300"
+        class="grid size-10 shrink-0 place-items-center rounded-container bg-surface-500/10 text-surface-700-300"
         aria-hidden="true"
       >
         <Tag size={19} />
@@ -6022,7 +6196,7 @@
         </p>
       {:else}
         <ul
-          class="divide-y divide-surface-300-700/50 overflow-hidden rounded-xl border border-surface-300-700/60 bg-surface-50-950/60"
+          class="divide-y divide-surface-300-700/50 overflow-hidden rounded-container bg-surface-500/10"
           aria-label="Personal tags"
           data-personal-tags-list
         >
@@ -6046,7 +6220,7 @@
                   <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
                       <span
-                        class="inline-flex max-w-full items-center rounded-full border border-surface-300-700/70 bg-surface-50-950 px-2.5 py-1 font-mono text-xs text-surface-700-300 line-through"
+                        class="inline-flex max-w-full items-center rounded-full bg-surface-500/10 px-2.5 py-1 font-mono text-xs text-surface-700-300 line-through"
                       >
                         {entry.tag}
                       </span>
@@ -6107,7 +6281,7 @@
                   </div>
                   {#if mergeTarget}
                     <div
-                      class="mt-3 flex items-start gap-2 rounded-xl border border-warning-500/50 preset-tonal-warning px-3.5 py-2.5 text-xs leading-5"
+                      class="mt-3 flex items-start gap-2 rounded-container preset-tonal-warning px-3.5 py-2.5 text-xs leading-5"
                       data-tag-merge-notice
                     >
                       <TriangleAlert
@@ -6186,7 +6360,7 @@
               >
                 <div class="flex min-w-0 flex-wrap items-center gap-3">
                   <span
-                    class="inline-flex max-w-full items-center rounded-full border border-surface-300-700/70 preset-tonal-surface px-2.5 py-1 font-mono text-xs font-medium text-surface-950-50 text-reflow"
+                    class="inline-flex max-w-full items-center rounded-full bg-surface-500/10 px-2.5 py-1 font-mono text-xs font-medium text-surface-950-50 text-reflow"
                   >
                     {entry.tag}
                   </span>
@@ -6255,7 +6429,7 @@
     {#if followedAuthors.length > 0}
       <ul class="flex flex-wrap gap-2" aria-label="Followed authors" data-followed-authors-list>
         {#each followedAuthors as author (author.key)}
-          <li class="inline-flex max-w-full items-center gap-1 rounded-full border border-surface-300-700 preset-tonal-surface pl-3 pr-1 py-1 text-sm text-surface-950-50">
+          <li class="inline-flex max-w-full items-center gap-1 rounded-full bg-surface-500/10 pl-3 pr-1 py-1 text-sm text-surface-950-50">
             <span class="text-reflow">{author.name}</span>
             <form
               method="POST"
@@ -6317,7 +6491,7 @@
     {#if mutedAuthors.length > 0}
       <ul class="flex flex-wrap gap-2" aria-label="Muted authors" data-muted-authors-list>
         {#each mutedAuthors as author (author.key)}
-          <li class="inline-flex max-w-full items-center gap-1 rounded-full border border-surface-300-700 preset-tonal-surface pl-3 pr-1 py-1 text-sm text-surface-950-50">
+          <li class="inline-flex max-w-full items-center gap-1 rounded-full bg-surface-500/10 pl-3 pr-1 py-1 text-sm text-surface-950-50">
             <span class="text-reflow">{author.name}</span>
             <form
               method="POST"
@@ -6379,7 +6553,7 @@
     {#if mutedSeries.length > 0}
       <ul class="flex flex-wrap gap-2" aria-label="Muted series" data-muted-series-list>
         {#each mutedSeries as series (series.key)}
-          <li class="inline-flex max-w-full items-center gap-1 rounded-full border border-surface-300-700 preset-tonal-surface pl-3 pr-1 py-1 text-sm text-surface-950-50">
+          <li class="inline-flex max-w-full items-center gap-1 rounded-full bg-surface-500/10 pl-3 pr-1 py-1 text-sm text-surface-950-50">
             <span class="text-reflow">{series.name}</span>
             <form
               method="POST"
@@ -6491,7 +6665,7 @@
     {#if mutedGenres.length > 0}
       <ul class="flex flex-wrap gap-2" aria-label="Muted genres" data-muted-genres-list>
         {#each mutedGenres as genre (genre.key)}
-          <li class="inline-flex max-w-full items-center gap-1 rounded-full border border-surface-300-700 preset-tonal-surface pl-3 pr-1 py-1 text-sm text-surface-950-50">
+          <li class="inline-flex max-w-full items-center gap-1 rounded-full bg-surface-500/10 pl-3 pr-1 py-1 text-sm text-surface-950-50">
             <span class="text-reflow">{genre.name}</span>
             <form
               method="POST"
@@ -6560,7 +6734,7 @@
       </div>
     </div>
     <div
-      class="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-surface-300-700/60 bg-surface-100-900/40 p-3"
+      class="mb-4 flex flex-wrap items-center gap-2 rounded-container bg-surface-500/10 p-3"
       role="group"
       aria-label="Content warning display mode"
       data-content-warning-mode-group
@@ -6586,7 +6760,7 @@
           disabled={restoreFenced || isPending("content-warning-mode-flag") || isPending("content-warning-mode-hide")}
           class={`btn btn-sm btn-reflow min-h-9 ${
             contentWarningMode === "flag"
-              ? "preset-filled-primary-500"
+              ? "preset-filled-secondary-500"
               : "preset-tonal-surface"
           }`}
         >
@@ -6676,7 +6850,7 @@
     {#if contentWarningTerms.length > 0}
       <ul class="flex flex-wrap gap-2" aria-label="Personal content warning terms" data-content-warning-terms-list>
         {#each contentWarningTerms as term (term.key)}
-          <li class="inline-flex max-w-full items-center gap-1 rounded-full border border-surface-300-700 preset-tonal-surface pl-3 pr-1 py-1 text-sm text-surface-950-50">
+          <li class="inline-flex max-w-full items-center gap-1 rounded-full bg-surface-500/10 pl-3 pr-1 py-1 text-sm text-surface-950-50">
             <span class="text-reflow">{term.name}</span>
             <form
               method="POST"

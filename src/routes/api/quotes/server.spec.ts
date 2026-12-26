@@ -99,7 +99,15 @@ describe("cross-library /api/quotes proxy route", () => {
     mockedEngine.mockResolvedValueOnce({ quote: null, total: 0 });
     const emptyRes = await resurfaceGET(makeResurfaceGetEvent());
     expect(emptyRes.status).toBe(200);
-    expect(await emptyRes.json()).toEqual({ quote: null, total: 0 });
+    expect(await emptyRes.json()).toEqual({
+      quote: null,
+      total: 0,
+      due_count: 0,
+      retired_count: 0,
+      mastered_count: 0,
+      archived_count: 0,
+      is_due: false,
+    });
     expect(mockedEngine).toHaveBeenCalledWith("/api/quotes/resurface");
 
     // GET never forwards mark_surfaced even if a caller passes it
@@ -199,6 +207,87 @@ describe("cross-library /api/quotes proxy route", () => {
     expect(mockedEngine).toHaveBeenLastCalledWith("/api/quotes/resurface", {
       method: "POST",
       body: JSON.stringify({ exclude_id: 9, tag: "grief" }),
+    });
+  });
+
+  it("validates and forwards review_state filter and spaced-repetition feedback actions", async () => {
+    mockedEngine.mockReset();
+
+    expect((await GET(makeSearchEvent("review_state=bogus"))).status).toBe(400);
+    expect(
+      (await resurfacePOST(makeResurfacePostEvent(JSON.stringify({ quote_id: 5 })))).status,
+    ).toBe(400);
+    expect(
+      (await resurfacePOST(makeResurfacePostEvent(JSON.stringify({ action: "soon" })))).status,
+    ).toBe(400);
+    expect(
+      (
+        await resurfacePOST(
+          makeResurfacePostEvent(JSON.stringify({ quote_id: 5, action: "bogus" })),
+        )
+      ).status,
+    ).toBe(400);
+    expect(mockedEngine).not.toHaveBeenCalled();
+
+    mockedEngine.mockResolvedValueOnce({ quotes: [], total: 0 });
+    const filteredRes = await GET(makeSearchEvent("review_state=Archived"));
+    expect(filteredRes.status).toBe(200);
+    expect(mockedEngine).toHaveBeenLastCalledWith("/api/quotes?review_state=archived");
+
+    mockedEngine.mockResolvedValueOnce({
+      quote: null,
+      total: 0,
+      due_count: 0,
+      retired_count: 1,
+      mastered_count: 1,
+      archived_count: 0,
+      is_due: false,
+      reviewed_quote: { id: 5, review_state: "mastered" },
+    });
+    const reviewRes = await resurfacePOST(
+      makeResurfacePostEvent(
+        JSON.stringify({ quote_id: 5, action: "Master", tag: "Craft" }),
+      ),
+    );
+    expect(reviewRes.status).toBe(200);
+    expect(await reviewRes.json()).toMatchObject({
+      total: 0,
+      due_count: 0,
+      mastered_count: 1,
+      retired_count: 1,
+      is_due: false,
+      reviewed_quote: { id: 5, review_state: "mastered" },
+    });
+    expect(mockedEngine).toHaveBeenLastCalledWith("/api/quotes/resurface", {
+      method: "POST",
+      body: JSON.stringify({ tag: "craft", quote_id: 5, action: "master" }),
+    });
+
+    expect(
+      (
+        await resurfacePOST(
+          makeResurfacePostEvent(
+            JSON.stringify({ quote_id: 5, action: "later", review_count: -1 }),
+          ),
+        )
+      ).status,
+    ).toBe(400);
+    mockedEngine.mockResolvedValueOnce({
+      quote: null,
+      total: 1,
+      next_due_at: "2026-05-02 10:00:00.000000",
+    });
+    const countedRes = await resurfacePOST(
+      makeResurfacePostEvent(
+        JSON.stringify({ quote_id: 5, action: "later", review_count: 2 }),
+      ),
+    );
+    expect(await countedRes.json()).toMatchObject({
+      next_due_at: "2026-05-02 10:00:00.000000",
+    });
+    expect(mockedEngine).toHaveBeenLastCalledWith("/api/quotes/resurface", {
+      method: "POST",
+      body: JSON.stringify({ quote_id: 5, action: "later", review_count: 2 }),
     });
   });
 });

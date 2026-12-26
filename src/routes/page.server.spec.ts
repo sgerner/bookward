@@ -194,6 +194,7 @@ describe("page actions", () => {
       "author",
       "awards",
       "book_format",
+      "call_number",
       "components",
       "content_warnings",
       "copies",
@@ -201,6 +202,10 @@ describe("page actions", () => {
       "copy_count",
       "country",
       "cover_url",
+      "ddc",
+      "deaccessioned_at",
+      "disposal_proceeds",
+      "disposition_status",
       "explanation",
       "first_publication_year",
       "genre_groups",
@@ -212,6 +217,7 @@ describe("page actions", () => {
       "isbn13",
       "known_author",
       "last_verified_at",
+      "lcc",
       "matched_content_warnings",
       "metadata_confidence",
       "moods",
@@ -228,6 +234,7 @@ describe("page actions", () => {
       "reason",
       "recommendation_run_id",
       "recommended_by",
+      "replacement_value",
       "score",
       "series_context",
       "series_continuation",
@@ -246,6 +253,8 @@ describe("page actions", () => {
       "tags",
       "title",
       "translator",
+      "work_ddc",
+      "work_lcc",
     ];
     const overview = {
           recommendation_run_id: "run-1234",
@@ -384,12 +393,21 @@ describe("page actions", () => {
         setting_places: [],
         setting_periods: [],
         shelf_location: null,
+        work_ddc: null,
+        work_lcc: null,
+        ddc: null,
+        lcc: null,
+        call_number: null,
         acquisition_source: null,
         acquired_at: null,
         purchase_price: null,
+        replacement_value: null,
         copy_condition: null,
         inventory_status: null,
         last_verified_at: null,
+        disposition_status: null,
+        deaccessioned_at: null,
+        disposal_proceeds: null,
           recommended_by: null,
           moods: [],
           pace: null,
@@ -448,12 +466,21 @@ describe("page actions", () => {
         setting_places: [],
         setting_periods: [],
         shelf_location: null,
+        work_ddc: null,
+        work_lcc: null,
+        ddc: null,
+        lcc: null,
+        call_number: null,
         acquisition_source: null,
         acquired_at: null,
         purchase_price: null,
+        replacement_value: null,
         copy_condition: null,
         inventory_status: null,
         last_verified_at: null,
+        disposition_status: null,
+        deaccessioned_at: null,
+        disposal_proceeds: null,
           recommended_by: null,
           moods: [],
           pace: null,
@@ -742,6 +769,51 @@ describe("page actions", () => {
     expect(fetchMock.mock.calls[1][0]).toBe(
       "http://127.0.0.1:8000/api/settings/api-tokens/4",
     );
+  });
+
+  it("sends the reader's timezone with a timed snooze", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ id: 9, status: "maybe_later" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("id", "9");
+    body.set("status", "maybe_later");
+    body.set("defer_until", "2027-03-01");
+    body.set("timezone", "America/Phoenix");
+    await actions.decide!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      action: "maybe_later",
+      defer_until: "2027-03-01",
+      timezone: "America/Phoenix",
+    });
+  });
+
+  it("does not report success when no series hold was released", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ removed: false, released: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+    const body = new FormData();
+    body.set("key", "mistborn");
+    body.set("name", "Mistborn");
+    const result = await actions.releaseSeriesHold!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toMatchObject({
+      status: 404,
+      data: { message: expect.stringContaining("nothing was released") },
+    });
   });
 
   it("maps shortlist decisions to the engine feedback contract", async () => {
@@ -6345,6 +6417,25 @@ describe("page actions", () => {
     );
   });
 
+  it("rejects raw EPUB and OPF files before forwarding a library upload", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    for (const action of [actions.previewCsv!, actions.importCsv!]) {
+      for (const [name, type] of [
+        ["Book.EPUB", "application/octet-stream"],
+        ["metadata.opf", "text/xml"],
+        ["book.zip", "application/epub+zip"],
+        ["metadata.xml", "application/oebps-package+xml"],
+      ]) {
+        const body = new FormData();
+        body.set("file", new File(["book"], name, { type }));
+        const request = new Request("http://afterword.test", { method: "POST", body });
+        await expect(action({ request } as never)).resolves.toMatchObject({ status: 400 });
+      }
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("validates CSV size, catches 413 body errors, and preserves engine error statuses", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
@@ -6643,7 +6734,7 @@ describe("page actions", () => {
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
     expect(result).toEqual({
-      message: "Embedding provider saved and checked.",
+      message: "Book matching settings saved and checked.",
       delta: {
         profile: {
           embedding_backend: "ollama",
@@ -6707,7 +6798,7 @@ describe("page actions", () => {
     } as never);
 
     expect(localResult).toEqual({
-      message: "Embedding provider saved and checked.",
+      message: "Book matching settings saved and checked.",
       delta: {
         profile: {
           embedding_backend: "local",
@@ -6733,7 +6824,7 @@ describe("page actions", () => {
     } as never);
 
     expect(fastembedResult).toEqual({
-      message: "Embedding provider saved and checked.",
+      message: "Book matching settings saved and checked.",
       delta: {
         profile: {
           embedding_backend: "fastembed",
@@ -6774,7 +6865,7 @@ describe("page actions", () => {
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
     expect(result).toEqual({
-      message: "Embedding provider saved and checked. Embedding rebuild queued.",
+      message: "Book matching settings saved and checked. Embedding rebuild queued.",
       job_id: "job-rebuild-123",
       delta: {
         profile: {
@@ -6811,7 +6902,7 @@ describe("page actions", () => {
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
     expect(result).toEqual({
-      message: "Embedding provider saved and checked. Embedding rebuild queued.",
+      message: "Book matching settings saved and checked. Embedding rebuild queued.",
       job_id: "job-rebuild-405",
       delta: {
         profile: {
@@ -6875,7 +6966,7 @@ describe("page actions", () => {
       const warmupResult = await pendingWarmup;
 
       expect(warmupResult).toEqual({
-        message: "Embedding provider saved and checked.",
+        message: "Book matching settings saved and checked.",
         delta: {
           profile: {
             embedding_backend: "fastembed",
@@ -7202,7 +7293,7 @@ describe("page actions", () => {
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
     expect(result).toEqual({
-      message: "Embedding provider saved and checked.",
+      message: "Book matching settings saved and checked.",
       delta: {
         profile: {
           embedding_backend: "openai-compatible",
@@ -10663,7 +10754,7 @@ describe("page actions", () => {
     });
   });
 
-  it("reports 'Embedding provider saved.' when configureEmbeddings skips live verification and verifies standalone testEmbeddings without queuing rebuilds", async () => {
+  it("reports 'Book matching settings saved.' when configureEmbeddings skips live verification and verifies standalone testEmbeddings without queuing rebuilds", async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
@@ -10724,7 +10815,7 @@ describe("page actions", () => {
       }),
     } as never);
     expect(unchangedSaved).toEqual({
-      message: "Embedding provider saved.",
+      message: "Book matching settings saved.",
       delta: {
         profile: {
           embedding_backend: "ollama",
@@ -13114,6 +13205,32 @@ describe("page actions", () => {
       label: "Paused Speculative Feed",
     });
     expect(pausedSourceWithGenre.discover_source_slice).toBeNull();
+
+    // 5. Discover mood, pace, and mood_strictness URL params hydrate discover_filtered_slice
+    requestedPaths.length = 0;
+    const moodFiltered = (await load({
+      url: new URL(
+        "http://afterword.test/?mood=tense&mood=dark&pace=slow&mood_strictness=exact",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      discover_filtered_slice: Record<string, unknown> | null;
+      discover_source_slice: unknown;
+      discover_similar_slice: unknown;
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
+      "/api/recommendations?status=recommended&limit=24&offset=0&mood=dark&mood=tense&pace=slow&mood_strictness=exact",
+    ]);
+    expect(moodFiltered.discover_source_slice).toBeNull();
+    expect(moodFiltered.discover_similar_slice).toBeNull();
+    expect(moodFiltered.discover_filtered_slice).toMatchObject({
+      moods: ["dark", "tense"],
+      pace: "slow",
+      mood_strictness: "exact",
+      has_more: true,
+      recommendation_run_id: "run-unified-1",
+    });
   });
   it("saves and deletes filter presets via /api/settings/filter-presets and returns profile deltas", async () => {
     const engineCalls: Array<{ method: string; body: Record<string, unknown> }> = [];

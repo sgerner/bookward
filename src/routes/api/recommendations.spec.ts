@@ -37,6 +37,7 @@ const PAGE_BOOK_KEYS = [
   "author",
   "awards",
   "book_format",
+  "call_number",
   "components",
   "content_warnings",
   "copies",
@@ -44,6 +45,10 @@ const PAGE_BOOK_KEYS = [
   "copy_count",
   "country",
   "cover_url",
+  "ddc",
+  "deaccessioned_at",
+  "disposal_proceeds",
+  "disposition_status",
   "explanation",
   "first_publication_year",
   "genre_groups",
@@ -53,6 +58,7 @@ const PAGE_BOOK_KEYS = [
   "is_standalone",
   "known_author",
   "last_verified_at",
+  "lcc",
   "matched_content_warnings",
   "metadata_confidence",
   "moods",
@@ -69,6 +75,7 @@ const PAGE_BOOK_KEYS = [
   "reason",
   "recommendation_run_id",
   "recommended_by",
+  "replacement_value",
   "score",
   "series_context",
   "series_continuation",
@@ -87,6 +94,8 @@ const PAGE_BOOK_KEYS = [
   "tags",
   "title",
   "translator",
+  "work_ddc",
+  "work_lcc",
 ];
 
 describe("recommendations endpoint", () => {
@@ -191,12 +200,21 @@ describe("recommendations endpoint", () => {
           setting_places: [],
           setting_periods: [],
           shelf_location: null,
+          work_ddc: null,
+          work_lcc: null,
+          ddc: null,
+          lcc: null,
+          call_number: null,
           acquisition_source: null,
           acquired_at: null,
           purchase_price: null,
+          replacement_value: null,
           copy_condition: null,
           inventory_status: null,
           last_verified_at: null,
+          disposition_status: null,
+          deaccessioned_at: null,
+          disposal_proceeds: null,
           recommended_by: null,
           moods: [],
           pace: null,
@@ -290,12 +308,21 @@ describe("recommendations endpoint", () => {
       setting_places: [],
       setting_periods: [],
       shelf_location: null,
+      work_ddc: null,
+      work_lcc: null,
+      ddc: null,
+      lcc: null,
+      call_number: null,
       acquisition_source: null,
       acquired_at: null,
       purchase_price: null,
+      replacement_value: null,
       copy_condition: null,
       inventory_status: null,
       last_verified_at: null,
+      disposition_status: null,
+      deaccessioned_at: null,
+      disposal_proceeds: null,
           recommended_by: null,
           moods: [],
           pace: null,
@@ -1116,5 +1143,54 @@ describe("recommendations endpoint", () => {
     );
     expect(payload.items[0].setting_places).toEqual(["Korea", "Japan"]);
     expect(payload.items[0].setting_periods).toEqual(["20th century", "1910-1989"]);
+  });
+
+  it("forwards repeatable mood, pace, and mood_strictness params and rejects unknown slugs with 400", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
+        {
+          ...recommendation(91),
+          status: "recommended",
+          moods: ["dark", "mysterious"],
+          pace: "slow",
+        },
+      ],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
+
+    const response = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&mood=Tense&mood=dark&mood=dark&pace=Slow&mood_strictness=balanced",
+      ),
+    } as never);
+    expect(response.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0&mood=dark&mood=tense&pace=slow&mood_strictness=balanced",
+    );
+
+    engineWithHeadersMock.mockClear();
+    const badMoodRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&mood=dark&mood=bogus",
+      ),
+    } as never);
+    expect(badMoodRes.status).toBe(400);
+    expect(engineWithHeadersMock).not.toHaveBeenCalled();
+
+    const badPaceRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&pace=ludicrous",
+      ),
+    } as never);
+    expect(badPaceRes.status).toBe(400);
+    expect(engineWithHeadersMock).not.toHaveBeenCalled();
+
+    const badStrictnessRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&mood=dark&mood_strictness=fuzzy",
+      ),
+    } as never);
+    expect(badStrictnessRes.status).toBe(400);
+    expect(engineWithHeadersMock).not.toHaveBeenCalled();
   });
 });

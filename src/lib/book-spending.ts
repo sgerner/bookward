@@ -1,7 +1,11 @@
 import {
   normalizeAcquiredAt,
   normalizeAcquisitionSource,
+  normalizeDispositionStatus,
+  normalizeReplacementValue,
+  type DispositionStatus,
 } from "./shelf-acquisition.js";
+import type { BookCopy } from "./book-copies.js";
 
 export const UNSPECIFIED_CURRENCY_KEY = "UNSPECIFIED";
 
@@ -18,6 +22,11 @@ export type SpendingSourceItem = {
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  replacement_value?: string | null;
+  disposition_status?: DispositionStatus | string | null;
+  deaccessioned_at?: string | null;
+  disposal_proceeds?: string | null;
+  copies?: readonly BookCopy[] | null;
 };
 
 export type CurrencyTotal = {
@@ -65,6 +74,24 @@ export type YearScopedSpendingSummary = {
   hasData: boolean;
 };
 
+export type ReplacementValueSummary = {
+  activeCopyCount: number;
+  valuedCount: number;
+  explicitCount: number;
+  fallbackCount: number;
+  freeCount: number;
+  unparsedCount: number;
+  totalsByCurrency: CurrencyTotal[];
+};
+
+export type DisposalProceedsSummary = {
+  deaccessionedCount: number;
+  proceedsCount: number;
+  freeCount: number;
+  unparsedCount: number;
+  totalsByCurrency: CurrencyTotal[];
+};
+
 export type BookSpendingAnalytics = {
   totalBooksConsidered: number;
   pricedCount: number;
@@ -82,6 +109,8 @@ export type BookSpendingAnalytics = {
   };
   topSources: AcquisitionSourceCount[];
   backlog: BacklogValueSummary;
+  replacementValue: ReplacementValueSummary;
+  disposalProceeds: DisposalProceedsSummary;
   hasData: boolean;
 };
 
@@ -715,9 +744,23 @@ export function computeBookSpendingAnalytics(
   let backlogUnparsedCount = 0;
 
   for (const item of shortlistItems) {
-    if (item.owned !== true) continue;
+    const hasCopies = Array.isArray(item.copies) && item.copies.length > 0;
+    const activeShortlistCopies = hasCopies
+      ? (item.copies ?? []).filter(
+          (copy) => normalizeDispositionStatus(copy.disposition_status) === null,
+        )
+      : [];
+    const isDeaccessionedItem = hasCopies
+      ? activeShortlistCopies.length === 0
+      : normalizeDispositionStatus(item.disposition_status) !== null;
+    if (isDeaccessionedItem) continue;
+    if (!hasCopies && item.owned !== true) continue;
     ownedUnreadCount += 1;
-    const parsed = parsePurchasePrice(item.purchase_price);
+    const backlogPriceSource = hasCopies
+      ? (activeShortlistCopies.find((copy) => copy.is_primary) ?? activeShortlistCopies[0])
+          ?.purchase_price
+      : item.purchase_price;
+    const parsed = parsePurchasePrice(backlogPriceSource);
     if (parsed.status === "parsed") {
       backlogPricedCount += 1;
       addCurrencyAmount(backlogCurrencyMap, parsed.currencyKey, parsed.amount);
@@ -728,9 +771,109 @@ export function computeBookSpendingAnalytics(
     }
   }
 
+  const replacementCurrencyMap = new Map<string, MutableCurrencyBucket>();
+  let activeCopyCount = 0;
+  let replacementValuedCount = 0;
+  let replacementExplicitCount = 0;
+  let replacementFallbackCount = 0;
+  let replacementFreeCount = 0;
+  let replacementUnparsedCount = 0;
+
+  const disposalCurrencyMap = new Map<string, MutableCurrencyBucket>();
+  let disposalDeaccessionedCount = 0;
+  let disposalProceedsCount = 0;
+  let disposalFreeCount = 0;
+  let disposalUnparsedCount = 0;
+
+  const recordActiveCopyValuation = (
+    replacementRaw: string | null | undefined,
+    purchaseRaw: string | null | undefined,
+  ): void => {
+    activeCopyCount += 1;
+    const parsedReplacement = parsePurchasePrice(replacementRaw);
+    if (parsedReplacement.status === "parsed") {
+      replacementValuedCount += 1;
+      replacementExplicitCount += 1;
+      addCurrencyAmount(
+        replacementCurrencyMap,
+        parsedReplacement.currencyKey,
+        parsedReplacement.amount,
+      );
+      return;
+    }
+    if (parsedReplacement.status === "free") {
+      replacementFreeCount += 1;
+      return;
+    }
+    if (parsedReplacement.status === "unparsed") {
+      replacementUnparsedCount += 1;
+      return;
+    }
+    const parsedFallback = parsePurchasePrice(purchaseRaw);
+    if (parsedFallback.status === "parsed") {
+      replacementValuedCount += 1;
+      replacementFallbackCount += 1;
+      addCurrencyAmount(
+        replacementCurrencyMap,
+        parsedFallback.currencyKey,
+        parsedFallback.amount,
+      );
+    } else if (parsedFallback.status === "free") {
+      replacementFreeCount += 1;
+    } else if (parsedFallback.status === "unparsed") {
+      replacementUnparsedCount += 1;
+    }
+  };
+
+  const recordDeaccessionedCopy = (
+    proceedsRaw: string | null | undefined,
+  ): void => {
+    disposalDeaccessionedCount += 1;
+    const parsedProceeds = parsePurchasePrice(proceedsRaw);
+    if (parsedProceeds.status === "parsed") {
+      disposalProceedsCount += 1;
+      addCurrencyAmount(
+        disposalCurrencyMap,
+        parsedProceeds.currencyKey,
+        parsedProceeds.amount,
+      );
+    } else if (parsedProceeds.status === "free") {
+      disposalFreeCount += 1;
+    } else if (parsedProceeds.status === "unparsed") {
+      disposalUnparsedCount += 1;
+    }
+  };
+
+  for (const item of allItems) {
+    if (Array.isArray(item.copies) && item.copies.length > 0) {
+      for (const copy of item.copies) {
+        if (normalizeDispositionStatus(copy.disposition_status) !== null) {
+          recordDeaccessionedCopy(copy.disposal_proceeds);
+        } else {
+          recordActiveCopyValuation(copy.replacement_value, copy.purchase_price);
+        }
+      }
+      continue;
+    }
+    if (normalizeDispositionStatus(item.disposition_status) !== null) {
+      recordDeaccessionedCopy(item.disposal_proceeds);
+      continue;
+    }
+    if (
+      item.owned === true ||
+      normalizeReplacementValue(item.replacement_value) !== null
+    ) {
+      recordActiveCopyValuation(item.replacement_value, item.purchase_price);
+    }
+  }
+
   const topSources = collectTopSources(allItems, options?.topSourceLimit ?? 6);
   const totalsByCurrency = finalizeCurrencyTotals(overallCurrencyMap);
   const backlogTotalsByCurrency = finalizeCurrencyTotals(backlogCurrencyMap);
+  const replacementTotalsByCurrency = finalizeCurrencyTotals(
+    replacementCurrencyMap,
+  );
+  const disposalTotalsByCurrency = finalizeCurrencyTotals(disposalCurrencyMap);
 
   const hasData =
     pricedCount > 0 ||
@@ -738,7 +881,9 @@ export function computeBookSpendingAnalytics(
     unparsedCount > 0 ||
     yearlySpend.length > 0 ||
     topSources.length > 0 ||
-    ownedUnreadCount > 0;
+    ownedUnreadCount > 0 ||
+    replacementValuedCount > 0 ||
+    disposalDeaccessionedCount > 0;
 
   return {
     totalBooksConsidered: allItems.length,
@@ -765,6 +910,22 @@ export function computeBookSpendingAnalytics(
       shortlistLoaded,
       shortlistTotalCount,
       unloadedShortlist,
+    },
+    replacementValue: {
+      activeCopyCount,
+      valuedCount: replacementValuedCount,
+      explicitCount: replacementExplicitCount,
+      fallbackCount: replacementFallbackCount,
+      freeCount: replacementFreeCount,
+      unparsedCount: replacementUnparsedCount,
+      totalsByCurrency: replacementTotalsByCurrency,
+    },
+    disposalProceeds: {
+      deaccessionedCount: disposalDeaccessionedCount,
+      proceedsCount: disposalProceedsCount,
+      freeCount: disposalFreeCount,
+      unparsedCount: disposalUnparsedCount,
+      totalsByCurrency: disposalTotalsByCurrency,
     },
     hasData,
   };

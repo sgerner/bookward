@@ -592,9 +592,9 @@ describe("+page.svelte URL state & Read history initial render", () => {
     const expectedHeadings = [
       "Backup &amp; recovery",
       "Goodreads RSS",
-      "CSV or TSV library export",
+      "Import a CSV file",
       "Librarr",
-      "Embedding provider",
+      "How Bookward matches books",
       "Google Books API",
       "Catalog audit",
       "LLM reranker",
@@ -1437,8 +1437,10 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(settingsRender.body).toContain('id="csv-import-settings"');
     expect(settingsRender.body).toContain('action="?/importCsv"');
     expect(settingsRender.body).toContain(
-      'accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"',
+      'accept=".csv,.tsv,.txt,.db,text/csv,text/tab-separated-values,text/plain,application/x-sqlite3,application/vnd.sqlite3"',
     );
+    expect(settingsRender.body).not.toContain('id="epub-import-file"');
+    expect(settingsRender.body).not.toContain("application/epub+zip");
     expect(settingsRender.body).toContain(
       "plain-text <code>.txt</code> TSV exports",
     );

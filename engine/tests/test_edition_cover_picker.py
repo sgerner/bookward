@@ -21,11 +21,14 @@ from afterword_engine.database import (
     candidate_has_user_cover,
     initialize,
     normalize_key,
+    persist_metadata_field_provenance,
     row,
     transaction,
 )
 from afterword_engine.identity import read_metadata_identity_hash
+from afterword_engine.ingestion import transition_matching_shortlist_candidates_to_read
 from afterword_engine.main import app
+from afterword_engine.reading_history_duplicates import merge_reading_history_entries
 
 
 def _provider_client(handler):
@@ -359,10 +362,19 @@ def test_candidate_and_read_cover_url_put_get_validation_and_reset():
                 "VALUES(?,'accepted',0.95,'builtin-curated-v1')",
                 (cand_id,),
             )
-            con.execute(
-                "INSERT INTO metadata_field_provenance(entity_type,entity_id,field,provider,provider_id,confidence,source_payload) "
-                "VALUES('candidate',?,'cover_url','openlibrary','/works/OL55W',1.0,?)",
-                (cand_id, json.dumps({"cover_url": "https://covers.openlibrary.org/b/id/10-L.jpg"})),
+            persist_metadata_field_provenance(
+                con,
+                "candidate",
+                cand_id,
+                "cover_url",
+                {
+                    "cover_url": "https://covers.openlibrary.org/b/id/10-L.jpg",
+                    "cover_provider": "openlibrary",
+                    "cover_provider_id": "/works/OL55W",
+                },
+                default_provider="openlibrary",
+                default_provider_id="/works/OL55W",
+                default_confidence=1.0,
             )
             read_id = int(
                 con.execute(
@@ -563,3 +575,679 @@ def test_quality_repair_and_read_metadata_refresh_preserve_user_locked_covers():
         r_hist = client.get("/api/reading-history", headers=headers)
         hist_item = next(item for item in r_hist.json() if item["id"] == read_id)
         assert hist_item["cover_url"] == user_cover
+
+
+def test_persist_metadata_field_provenance_truncation_keeps_cover_url():
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        auto_cover = "https://covers.openlibrary.org/b/id/4242-L.jpg"
+        custom_cover = "https://cdn.my-bookshelf.example/editions/truncated-custom.jpg"
+        with transaction() as con:
+            source_id = int(
+                con.execute(
+                    "INSERT INTO sources(name,url,kind,enabled) VALUES('Trunc Feed','https://example.org/trunc','web',1)"
+                ).lastrowid
+            )
+            cand_id = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,status,normalized_key) "
+                    "VALUES('Oversized Prov Book','Ada Writer','Desc',?,'https://example.org/trunc-book',?,'saved',?)",
+                    (auto_cover, source_id, normalize_key("Oversized Prov Book", "Ada Writer")),
+                ).lastrowid
+            )
+            persist_metadata_field_provenance(
+                con,
+                "candidate",
+                cand_id,
+                "cover_url",
+                {
+                    "cover_url": auto_cover,
+                    "_metadata_provenance": {
+                        "fields": {
+                            "cover_url": {
+                                "provider": "openlibrary",
+                                "provider_id": "/works/OL4242W",
+                            }
+                        },
+                        "source_payloads": [
+                            {
+                                "provider": "openlibrary",
+                                "provider_id": "/works/OL4242W",
+                                "payload": {"huge_blob": "x" * 20000},
+                            }
+                        ],
+                    },
+                },
+                default_provider="openlibrary",
+                default_provider_id="/works/OL4242W",
+                default_confidence=1.0,
+            )
+            prov_row = con.execute(
+                "SELECT source_payload FROM metadata_field_provenance "
+                "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url' AND provider='openlibrary'",
+                (cand_id,),
+            ).fetchone()
+            parsed = json.loads(prov_row["source_payload"])
+            assert parsed["truncated"] is True
+            assert parsed["cover_url"] == auto_cover
+
+        r_set = client.put(
+            f"/api/recommendations/{cand_id}/metadata",
+            json={"cover_url": custom_cover},
+            headers=headers,
+        )
+        assert r_set.status_code == 200
+        assert r_set.json()["cover_url"] == custom_cover
+
+        r_reset = client.put(
+            f"/api/recommendations/{cand_id}/metadata",
+            json={"cover_url": None},
+            headers=headers,
+        )
+        assert r_reset.status_code == 200
+        assert r_reset.json()["cover_url"] == auto_cover
+
+
+def test_candidate_cover_reset_legacy_provenance_nested_and_double_replace():
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        custom_1 = "https://cdn.my-bookshelf.example/editions/first-custom.jpg"
+        custom_2 = "https://cdn.my-bookshelf.example/editions/second-custom.jpg"
+        auto_nested_payload = "https://covers.openlibrary.org/b/id/101-L.jpg"
+        auto_nested_field = "https://covers.openlibrary.org/b/id/102-L.jpg"
+        auto_legacy_only = "https://covers.openlibrary.org/b/id/103-L.jpg"
+
+        with transaction() as con:
+            source_id = int(
+                con.execute(
+                    "INSERT INTO sources(name,url,kind,enabled) VALUES('Legacy Feed','https://example.org/legacy','web',1)"
+                ).lastrowid
+            )
+            c_nested_payload = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,status,normalized_key) "
+                    "VALUES('Nested Payload Book','Author A','Desc',?,'https://example.org/a',?,'saved',?)",
+                    (auto_nested_payload, source_id, normalize_key("Nested Payload Book", "Author A")),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT INTO metadata_field_provenance(entity_type,entity_id,field,provider,provider_id,confidence,source_payload) "
+                "VALUES('candidate',?,'cover_url','openlibrary','/works/OL101W',1.0,?)",
+                (
+                    c_nested_payload,
+                    json.dumps(
+                        {
+                            "field": "cover_url",
+                            "field_provenance": {"provider": "openlibrary"},
+                            "payload": {"cover_url": auto_nested_payload},
+                            "fetched_at": "",
+                        }
+                    ),
+                ),
+            )
+
+            c_nested_field = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,status,normalized_key) "
+                    "VALUES('Nested Field Book','Author B','Desc',?,'https://example.org/b',?,'saved',?)",
+                    (auto_nested_field, source_id, normalize_key("Nested Field Book", "Author B")),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT INTO metadata_field_provenance(entity_type,entity_id,field,provider,provider_id,confidence,source_payload) "
+                "VALUES('candidate',?,'cover_url','openlibrary','/works/OL102W',1.0,?)",
+                (
+                    c_nested_field,
+                    json.dumps(
+                        {
+                            "field": "cover_url",
+                            "field_provenance": {
+                                "provider": "openlibrary",
+                                "cover_url": auto_nested_field,
+                            },
+                            "payload": {},
+                            "fetched_at": "",
+                        }
+                    ),
+                ),
+            )
+
+            c_legacy_snapshot = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,status,normalized_key) "
+                    "VALUES('Legacy Snapshot Book','Author C','Desc',?,'https://example.org/c',?,'saved',?)",
+                    (auto_legacy_only, source_id, normalize_key("Legacy Snapshot Book", "Author C")),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT INTO metadata_field_provenance(entity_type,entity_id,field,provider,provider_id,confidence,source_payload) "
+                "VALUES('candidate',?,'cover_url','openlibrary','/works/OL103W',1.0,?)",
+                (
+                    c_legacy_snapshot,
+                    json.dumps(
+                        {
+                            "field": "cover_url",
+                            "field_provenance": {"provider": "openlibrary"},
+                            "payload": {},
+                            "fetched_at": "",
+                        }
+                    ),
+                ),
+            )
+
+            c_no_cover = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,status,normalized_key) "
+                    "VALUES('Empty Cover Book','Author D','Desc','','https://example.org/d',?,'saved',?)",
+                    (source_id, normalize_key("Empty Cover Book", "Author D")),
+                ).lastrowid
+            )
+
+        # 1. Nested payload.cover_url restored
+        assert (
+            client.put(
+                f"/api/recommendations/{c_nested_payload}/metadata",
+                json={"cover_url": custom_1},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        r_reset_1 = client.put(
+            f"/api/recommendations/{c_nested_payload}/metadata",
+            json={"cover_url": None},
+            headers=headers,
+        )
+        assert r_reset_1.status_code == 200
+        assert r_reset_1.json()["cover_url"] == auto_nested_payload
+
+        # 2. Nested field_provenance.cover_url restored
+        assert (
+            client.put(
+                f"/api/recommendations/{c_nested_field}/metadata",
+                json={"cover_url": custom_1},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        r_reset_2 = client.put(
+            f"/api/recommendations/{c_nested_field}/metadata",
+            json={"cover_url": None},
+            headers=headers,
+        )
+        assert r_reset_2.status_code == 200
+        assert r_reset_2.json()["cover_url"] == auto_nested_field
+
+        # 3. Legacy provenance row with no cover_url + replacing custom cover twice -> restores original automatic cover
+        assert (
+            client.put(
+                f"/api/recommendations/{c_legacy_snapshot}/metadata",
+                json={"cover_url": custom_1},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.put(
+                f"/api/recommendations/{c_legacy_snapshot}/metadata",
+                json={"cover_url": custom_2},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        r_reset_3 = client.put(
+            f"/api/recommendations/{c_legacy_snapshot}/metadata",
+            json={"cover_url": None},
+            headers=headers,
+        )
+        assert r_reset_3.status_code == 200
+        assert r_reset_3.json()["cover_url"] == auto_legacy_only
+
+        # 4. Candidate with no prior cover and no non-user provenance resets stored cover_url to ""
+        assert (
+            client.put(
+                f"/api/recommendations/{c_no_cover}/metadata",
+                json={"cover_url": custom_1},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        r_reset_4 = client.put(
+            f"/api/recommendations/{c_no_cover}/metadata",
+            json={"cover_url": None},
+            headers=headers,
+        )
+        assert r_reset_4.status_code == 200
+        with transaction() as con:
+            stored = con.execute(
+                "SELECT cover_url FROM candidates WHERE id=?", (c_no_cover,)
+            ).fetchone()
+            assert stored["cover_url"] == ""
+
+
+def test_mark_read_transfers_candidate_user_cover_and_preserves_existing_read_cover():
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        user_cover = "https://cdn.my-bookshelf.example/editions/mark-read-custom.jpg"
+        existing_read_cover = "https://cdn.my-bookshelf.example/editions/existing-read.jpg"
+        auto_cover = "https://covers.openlibrary.org/b/id/200-L.jpg"
+
+        with transaction() as con:
+            source_id = int(
+                con.execute(
+                    "INSERT INTO sources(name,url,kind,enabled) VALUES('MarkRead Feed','https://example.org/mr','web',1)"
+                ).lastrowid
+            )
+            cand_user = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,status,normalized_key) "
+                    "VALUES('User Cover Read','Author One','Desc',?,'https://example.org/mr1',?,'saved',?)",
+                    (auto_cover, source_id, normalize_key("User Cover Read", "Author One")),
+                ).lastrowid
+            )
+            cand_auto = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,status,normalized_key) "
+                    "VALUES('Auto Cover Read','Author Two','Desc',?,'https://example.org/mr2',?,'saved',?)",
+                    (auto_cover, source_id, normalize_key("Auto Cover Read", "Author Two")),
+                ).lastrowid
+            )
+            cand_existing = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,status,normalized_key) "
+                    "VALUES('Existing Cover Read','Author Three','Desc',?,'https://example.org/mr3',?,'saved',?)",
+                    (auto_cover, source_id, normalize_key("Existing Cover Read", "Author Three")),
+                ).lastrowid
+            )
+            existing_read_id = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,read_at,source,custom_cover_url) "
+                    "VALUES('Existing Cover Read','Author Three',4,'2025-01-01','manual',?)",
+                    (existing_read_cover,),
+                ).lastrowid
+            )
+
+        assert (
+            client.put(
+                f"/api/recommendations/{cand_user}/metadata",
+                json={"cover_url": user_cover},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.put(
+                f"/api/recommendations/{cand_existing}/metadata",
+                json={"cover_url": user_cover},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+
+        # 1. Candidate with explicit user cover transfers to reads.custom_cover_url
+        r_mark_user = client.post(
+            f"/api/recommendations/{cand_user}/read",
+            json={"rating": 5},
+            headers=headers,
+        )
+        assert r_mark_user.status_code == 200
+        with transaction() as con:
+            row_user = con.execute(
+                "SELECT custom_cover_url FROM reads WHERE title='User Cover Read' AND author='Author One'"
+            ).fetchone()
+            assert row_user["custom_cover_url"] == user_cover
+
+        # 2. Candidate with only automatic cover does NOT populate reads.custom_cover_url
+        r_mark_auto = client.post(
+            f"/api/recommendations/{cand_auto}/read",
+            json={"rating": 4},
+            headers=headers,
+        )
+        assert r_mark_auto.status_code == 200
+        with transaction() as con:
+            row_auto = con.execute(
+                "SELECT custom_cover_url FROM reads WHERE title='Auto Cover Read' AND author='Author Two'"
+            ).fetchone()
+            assert row_auto["custom_cover_url"] is None
+
+        # 3. Merging candidate with user cover into existing read with custom cover preserves existing cover
+        r_mark_existing = client.post(
+            f"/api/recommendations/{cand_existing}/read",
+            json={"rating": 5},
+            headers=headers,
+        )
+        assert r_mark_existing.status_code == 200
+        with transaction() as con:
+            row_existing = con.execute(
+                "SELECT custom_cover_url FROM reads WHERE id=?",
+                (existing_read_id,),
+            ).fetchone()
+            assert row_existing["custom_cover_url"] == existing_read_cover
+
+
+def test_shortlist_transition_transfers_user_cover_only_to_empty_read():
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        user_cover = "https://cdn.my-bookshelf.example/editions/shortlist-custom.jpg"
+        existing_read_cover = "https://cdn.my-bookshelf.example/editions/read-already-set.jpg"
+        auto_cover = "https://covers.openlibrary.org/b/id/300-L.jpg"
+
+        with transaction() as con:
+            source_id = int(
+                con.execute(
+                    "INSERT INTO sources(name,url,kind,enabled) VALUES('Shortlist Feed','https://example.org/sl','web',1)"
+                ).lastrowid
+            )
+            c_user = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,status,normalized_key) "
+                    "VALUES('SL User Book','SL Author 1','Desc',?,'https://example.org/sl1',?,'saved',?)",
+                    (auto_cover, source_id, normalize_key("SL User Book", "SL Author 1")),
+                ).lastrowid
+            )
+            c_auto = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,status,normalized_key) "
+                    "VALUES('SL Auto Book','SL Author 2','Desc',?,'https://example.org/sl2',?,'saved',?)",
+                    (auto_cover, source_id, normalize_key("SL Auto Book", "SL Author 2")),
+                ).lastrowid
+            )
+            c_keep = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,status,normalized_key) "
+                    "VALUES('SL Keep Book','SL Author 3','Desc',?,'https://example.org/sl3',?,'saved',?)",
+                    (auto_cover, source_id, normalize_key("SL Keep Book", "SL Author 3")),
+                ).lastrowid
+            )
+
+        assert (
+            client.put(
+                f"/api/recommendations/{c_user}/metadata",
+                json={"cover_url": user_cover},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.put(
+                f"/api/recommendations/{c_keep}/metadata",
+                json={"cover_url": user_cover},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+
+        with transaction() as con:
+            r_user = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,read_at,source) VALUES('SL User Book','SL Author 1',5,'2025-02-01','manual')"
+                ).lastrowid
+            )
+            r_auto = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,read_at,source) VALUES('SL Auto Book','SL Author 2',4,'2025-02-02','manual')"
+                ).lastrowid
+            )
+            r_keep = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,read_at,source,custom_cover_url) "
+                    "VALUES('SL Keep Book','SL Author 3',5,'2025-02-03','manual',?)",
+                    (existing_read_cover,),
+                ).lastrowid
+            )
+            matched = transition_matching_shortlist_candidates_to_read(
+                con,
+                [
+                    {"read_id": r_user, "title": "SL User Book", "author": "SL Author 1"},
+                    {"read_id": r_auto, "title": "SL Auto Book", "author": "SL Author 2"},
+                    {"read_id": r_keep, "title": "SL Keep Book", "author": "SL Author 3"},
+                ],
+            )
+            assert set(matched) == {c_user, c_auto, c_keep}
+            assert (
+                con.execute("SELECT custom_cover_url FROM reads WHERE id=?", (r_user,)).fetchone()[
+                    "custom_cover_url"
+                ]
+                == user_cover
+            )
+            assert (
+                con.execute("SELECT custom_cover_url FROM reads WHERE id=?", (r_auto,)).fetchone()[
+                    "custom_cover_url"
+                ]
+                is None
+            )
+            assert (
+                con.execute("SELECT custom_cover_url FROM reads WHERE id=?", (r_keep,)).fetchone()[
+                    "custom_cover_url"
+                ]
+                == existing_read_cover
+            )
+
+
+def test_remove_read_restores_custom_cover_to_restored_and_shortlisted_candidates():
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        auto_cover = "https://covers.openlibrary.org/b/id/400-L.jpg"
+        read_custom_cover = "https://cdn.my-bookshelf.example/editions/remove-read-cover.jpg"
+        shortlist_custom_cover = "https://cdn.my-bookshelf.example/editions/existing-shortlist.jpg"
+
+        with transaction() as con:
+            source_id = int(
+                con.execute(
+                    "INSERT INTO sources(name,url,kind,enabled) VALUES('Remove Feed','https://example.org/rm','web',1)"
+                ).lastrowid
+            )
+            # Case 1: Candidate marked read -> read custom cover set -> Remove Read restores cover + provenance
+            c_restored = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,status,normalized_key) "
+                    "VALUES('Restored Cover Book','RM Author 1','Desc',?,'https://example.org/rm1',?,'saved',?)",
+                    (auto_cover, source_id, normalize_key("Restored Cover Book", "RM Author 1")),
+                ).lastrowid
+            )
+            persist_metadata_field_provenance(
+                con,
+                "candidate",
+                c_restored,
+                "cover_url",
+                {"cover_url": auto_cover, "cover_provider": "openlibrary", "cover_provider_id": "/works/OL400W"},
+                default_provider="openlibrary",
+                default_provider_id="/works/OL400W",
+                default_confidence=1.0,
+            )
+
+            # Case 2: Already shortlisted candidate without user cover receives deleted read's custom cover
+            c_shortlist_empty = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,status,normalized_key) "
+                    "VALUES('Shortlist Target Book','RM Author 2','Desc',?,'https://example.org/rm2',?,'saved',?)",
+                    (auto_cover, source_id, normalize_key("Shortlist Target Book", "RM Author 2")),
+                ).lastrowid
+            )
+            r_shortlist_empty = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,read_at,source,custom_cover_url) "
+                    "VALUES('Shortlist Target Book','RM Author 2',5,'2025-03-01','manual',?)",
+                    (read_custom_cover,),
+                ).lastrowid
+            )
+
+            # Case 3: Already shortlisted candidate WITH its own user cover keeps its own cover
+            c_shortlist_locked = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,status,normalized_key) "
+                    "VALUES('Shortlist Locked Book','RM Author 3','Desc',?,'https://example.org/rm3',?,'saved',?)",
+                    (auto_cover, source_id, normalize_key("Shortlist Locked Book", "RM Author 3")),
+                ).lastrowid
+            )
+            r_shortlist_locked = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,read_at,source,custom_cover_url) "
+                    "VALUES('Shortlist Locked Book','RM Author 3',5,'2025-03-02','manual',?)",
+                    (read_custom_cover,),
+                ).lastrowid
+            )
+
+        assert (
+            client.put(
+                f"/api/recommendations/{c_shortlist_locked}/metadata",
+                json={"cover_url": shortlist_custom_cover},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+
+        # Mark Case 1 read, set custom cover on the read, then Remove Read to shortlist
+        r_mark = client.post(
+            f"/api/recommendations/{c_restored}/read",
+            json={"rating": 5},
+            headers=headers,
+        )
+        assert r_mark.status_code == 200
+        with transaction() as con:
+            read_id_1 = int(
+                con.execute(
+                    "SELECT id FROM reads WHERE title='Restored Cover Book' AND author='RM Author 1'"
+                ).fetchone()["id"]
+            )
+        assert (
+            client.put(
+                f"/api/reading-history/{read_id_1}",
+                json={"cover_url": read_custom_cover},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        r_del_1 = client.delete(
+            f"/api/reading-history/{read_id_1}",
+            params={"target_status": "shortlist"},
+            headers=headers,
+        )
+        assert r_del_1.status_code == 200
+        with transaction() as con:
+            row_1 = con.execute(
+                "SELECT cover_url, status FROM candidates WHERE id=?", (c_restored,)
+            ).fetchone()
+            assert row_1["status"] == "saved"
+            assert row_1["cover_url"] == read_custom_cover
+            assert candidate_has_user_cover(con, c_restored)
+
+        # Resetting the restored candidate still restores the original automatic cover
+        r_reset_restored = client.put(
+            f"/api/recommendations/{c_restored}/metadata",
+            json={"cover_url": None},
+            headers=headers,
+        )
+        assert r_reset_restored.status_code == 200
+        assert r_reset_restored.json()["cover_url"] == auto_cover
+
+        # Delete Case 2 -> already-shortlisted candidate gets deleted read's custom cover
+        r_del_2 = client.delete(
+            f"/api/reading-history/{r_shortlist_empty}",
+            params={"target_status": "shortlist"},
+            headers=headers,
+        )
+        assert r_del_2.status_code == 200
+        with transaction() as con:
+            row_2 = con.execute(
+                "SELECT cover_url FROM candidates WHERE id=?", (c_shortlist_empty,)
+            ).fetchone()
+            assert row_2["cover_url"] == read_custom_cover
+            assert candidate_has_user_cover(con, c_shortlist_empty)
+
+        # Delete Case 3 -> already-shortlisted candidate keeps its own user cover
+        r_del_3 = client.delete(
+            f"/api/reading-history/{r_shortlist_locked}",
+            params={"target_status": "shortlist"},
+            headers=headers,
+        )
+        assert r_del_3.status_code == 200
+        with transaction() as con:
+            row_3 = con.execute(
+                "SELECT cover_url FROM candidates WHERE id=?", (c_shortlist_locked,)
+            ).fetchone()
+            assert row_3["cover_url"] == shortlist_custom_cover
+            assert candidate_has_user_cover(con, c_shortlist_locked)
+
+
+def test_duplicate_merge_preserves_custom_cover_url():
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        absorbed_cover = "https://cdn.my-bookshelf.example/editions/absorbed-cover.jpg"
+        keeper_cover = "https://cdn.my-bookshelf.example/editions/keeper-cover.jpg"
+        override_cover = "https://cdn.my-bookshelf.example/editions/override-cover.jpg"
+
+        with transaction() as con:
+            keeper_empty = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,read_at,source) "
+                    "VALUES('Dup Book One','Dup Author',5,'2025-04-01','manual')"
+                ).lastrowid
+            )
+            absorbed_with_cover = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,read_at,source,custom_cover_url) "
+                    "VALUES('Dup Book One (Edition)','Dup Author',5,'2025-04-02','manual',?)",
+                    (absorbed_cover,),
+                ).lastrowid
+            )
+
+        r_merge = client.post(
+            "/api/reading-history/merge",
+            json={"keeper_id": keeper_empty, "absorbed_ids": [absorbed_with_cover]},
+            headers=headers,
+        )
+        assert r_merge.status_code == 200
+        assert r_merge.json()["merged"]["cover_url"] == absorbed_cover
+        with transaction() as con:
+            row_merged = con.execute(
+                "SELECT custom_cover_url FROM reads WHERE id=?", (keeper_empty,)
+            ).fetchone()
+            assert row_merged["custom_cover_url"] == absorbed_cover
+
+        # Keeper with existing custom cover keeps its own cover when merging absorbed read with another cover
+        with transaction() as con:
+            keeper_set = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,read_at,source,custom_cover_url) "
+                    "VALUES('Dup Book Two','Dup Author 2',5,'2025-04-03','manual',?)",
+                    (keeper_cover,),
+                ).lastrowid
+            )
+            absorbed_other = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,read_at,source,custom_cover_url) "
+                    "VALUES('Dup Book Two (Alt)','Dup Author 2',4,'2025-04-04','manual',?)",
+                    (absorbed_cover,),
+                ).lastrowid
+            )
+            merge_reading_history_entries(
+                con,
+                keeper_id=keeper_set,
+                absorbed_ids=[absorbed_other],
+            )
+            assert (
+                con.execute(
+                    "SELECT custom_cover_url FROM reads WHERE id=?", (keeper_set,)
+                ).fetchone()["custom_cover_url"]
+                == keeper_cover
+            )
+
+            # Explicit custom_cover_url override is honored
+            absorbed_override = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,read_at,source) "
+                    "VALUES('Dup Book Two (Third)','Dup Author 2',4,'2025-04-05','manual')"
+                ).lastrowid
+            )
+            merge_reading_history_entries(
+                con,
+                keeper_id=keeper_set,
+                absorbed_ids=[absorbed_override],
+                overrides={"custom_cover_url": override_cover},
+            )
+            assert (
+                con.execute(
+                    "SELECT custom_cover_url FROM reads WHERE id=?", (keeper_set,)
+                ).fetchone()["custom_cover_url"]
+                == override_cover
+            )

@@ -2,11 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 
 let mockedView = "discover";
+let mockedQuery = "";
 
 vi.mock("$app/state", () => ({
   page: {
     get url() {
-      return new URL(`http://bookward.test/?view=${mockedView}`);
+      return new URL(`http://bookward.test/?view=${mockedView}${mockedQuery}`);
     },
   },
 }));
@@ -151,7 +152,7 @@ function basePageData(overrides: Record<string, unknown> = {}) {
 }
 
 describe("recommendation card presentation", () => {
-  it("keeps Discover cards to a clamped synopsis, a one-decimal Rank badge and a Details button, and names each author once", () => {
+  it("keeps Discover cards to a clamped synopsis, a whole-number match score and a Details button, and names each author once", () => {
     mockedView = "discover";
     const { body } = render(Page, {
       props: {
@@ -169,16 +170,32 @@ describe("recommendation card presentation", () => {
       },
     });
 
-    expect(body).toContain("Rank 81.2");
-    expect(body).toContain("Rank 81.3");
-    expect(body).not.toContain("Rank 81.24");
-    expect(body).not.toContain("Rank 81.25");
+    expect(body).toContain("Match 81");
+    expect(body).not.toContain("Match 81.");
     expect(body).toContain("A lone human emissary is sent to Winter");
     expect(body).toContain("line-clamp-2");
     expect(body.match(/data-card-action="details"/g)).toHaveLength(2);
     expect(body.match(/data-author-search/g)).toHaveLength(2);
-    // The rationale and genre filters live in the Details dialog.
-    expect(body).not.toContain("Why this might be for you");
+    // Only the top pick explains itself on the page; other cards do so in Details.
+    expect(body.match(/data-top-pick-reasons/g)).toHaveLength(1);
+    expect(body.match(/Why this might be for you/g)).toHaveLength(1);
+  });
+
+  it("drops the top match label when mood search orders Discover by similarity", () => {
+    mockedView = "discover";
+    mockedQuery = "&search_mode=semantic&q=the";
+    const { body } = render(Page, {
+      props: {
+        data: basePageData({
+          books: [sampleBook(), sampleBook({ id: 102, title: "The Dispossessed" })],
+        }) as never,
+        form: null,
+      },
+    });
+    mockedQuery = "";
+
+    expect(body).toContain("The Dispossessed");
+    expect(body).not.toContain("data-top-pick");
   });
 
   it("labels Passed and Maybe later cards with their decision and rank", () => {
@@ -188,11 +205,11 @@ describe("recommendation card presentation", () => {
     });
 
     expect(body).toContain("Passed Book");
-    expect(body).toContain("Rank 74.0");
+    expect(body).toContain("Match 74");
     expect(body).toContain(">Passed</span>");
 
     expect(body).toContain("Deferred Book");
-    expect(body).toContain("Rank 88.6");
+    expect(body).toContain("Match 89");
     expect(body).toContain(">Maybe later</span>");
     expect(body).not.toContain('name="run_id"');
   });

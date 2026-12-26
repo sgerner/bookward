@@ -238,7 +238,7 @@
   {#if hasComponents}
     <span
       data-book-components-summary={`${scope}-${itemId}`}
-      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-secondary-500/45 px-2.5 py-1 text-xs font-medium preset-tonal-secondary text-secondary-950-50"
+      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-container px-2.5 py-1 text-xs font-medium preset-tonal-secondary text-secondary-950-50"
     >
       <span class="truncate">{progressLabel}</span>
     </span>
@@ -253,10 +253,10 @@
     aria-label={hasComponents
       ? `Manage contents for ${bookTitle} (${progressLabel})`
       : `Add contents for ${bookTitle}`}
-    class={`btn btn-xs btn-reflow min-h-9 border ${
+    class={`btn btn-xs btn-reflow min-h-9 ${
       panelOpen
-        ? "border-primary-500/60 preset-tonal-primary"
-        : "border-surface-400-600/40 preset-tonal-surface"
+        ? "preset-tonal-primary"
+        : "preset-tonal-surface"
     }`}
     onclick={() => (panelOpen ? void closePanel() : openPanel())}
   >
@@ -269,18 +269,18 @@
   <section
     aria-label={`Contents for ${bookTitle}`}
     data-book-components-panel={`${scope}-${itemId}`}
-    class="mt-2 grid w-full gap-2.5 rounded-xl border border-surface-300-700/50 bg-surface-100-900/60 p-3 text-xs"
+    class="mt-2 grid w-full gap-2.5 rounded-container bg-surface-500/10 p-3 text-xs"
     onkeydown={handlePanelKeydown}
   >
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-2">
-        <span class="text-[11px] font-semibold text-surface-700-300">
+        <span class="text-xs font-semibold text-surface-700-300">
           Contents
         </span>
         {#if hasComponents}
           <span
             data-book-components-panel-summary={`${scope}-${itemId}`}
-            class="rounded-md border border-secondary-500/40 px-2 py-0.5 text-[11px] font-medium preset-tonal-secondary"
+            class="rounded-container px-2 py-0.5 text-xs font-medium preset-tonal-secondary"
           >
             {progressLabel}
           </span>
@@ -291,7 +291,7 @@
           type="button"
           data-book-components-add={`${scope}-${itemId}`}
           aria-disabled={pending}
-          class="btn btn-xs btn-reflow min-h-8 border border-primary-500/50 preset-tonal-primary"
+          class="btn btn-xs btn-reflow min-h-8 preset-tonal-primary"
           onclick={openFormForNew}
         >
           Add piece
@@ -307,7 +307,7 @@
         {#each normalizedComponents as component, idx (component.id)}
           <li
             data-book-component-row={`${scope}-${itemId}-${component.id}`}
-            class="grid gap-1.5 rounded-lg border border-surface-300-700/50 bg-surface-50-950/60 px-2.5 py-2"
+            class="grid gap-1.5 rounded-container bg-surface-500/10 px-2.5 py-2"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex min-w-0 flex-1 items-center gap-2">
@@ -329,7 +329,7 @@
                 </span>
                 {#if component.component_type}
                   <span
-                    class="rounded border border-surface-400-600/40 px-1.5 py-0.5 text-[10px] font-medium text-surface-700-300"
+                    class="rounded-container px-1.5 py-0.5 text-xs font-medium text-surface-700-300 bg-surface-500/10"
                   >
                     {COMPONENT_TYPE_LABELS[component.component_type]}
                   </span>
@@ -337,13 +337,13 @@
                 {#if component.rating !== null}
                   <span
                     data-book-component-rating={`${scope}-${itemId}-${component.id}`}
-                    class="rounded border border-warning-500/40 px-1.5 py-0.5 text-[10px] font-medium preset-tonal-warning"
+                    class="rounded-container px-1.5 py-0.5 text-xs font-medium preset-tonal-warning"
                   >
                     {component.rating} ★
                   </span>
                 {/if}
                 {#if component.completed_at}
-                  <span class="text-[11px] text-surface-600-400">
+                  <span class="text-xs text-surface-700-300">
                     {component.completed_at}
                   </span>
                 {/if}
@@ -356,7 +356,7 @@
                     data-book-component-move-up={`${scope}-${itemId}-${component.id}`}
                     disabled={pending || idx === 0}
                     aria-label={`Move "${component.title}" up`}
-                    class="btn btn-xs btn-reflow min-h-8 border border-surface-400-600/40 preset-tonal-surface"
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
                     onclick={() => void handleMove(component.id, -1)}
                   >
                     ↑
@@ -366,7 +366,7 @@
                     data-book-component-move-down={`${scope}-${itemId}-${component.id}`}
                     disabled={pending || idx === normalizedComponents.length - 1}
                     aria-label={`Move "${component.title}" down`}
-                    class="btn btn-xs btn-reflow min-h-8 border border-surface-400-600/40 preset-tonal-surface"
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
                     onclick={() => void handleMove(component.id, 1)}
                   >
                     ↓
@@ -377,7 +377,7 @@
                   data-book-component-edit={`${scope}-${itemId}-${component.id}`}
                   aria-disabled={pending}
                   aria-label={`Edit "${component.title}" in ${bookTitle}`}
-                  class="btn btn-xs btn-reflow min-h-8 border border-surface-400-600/40 preset-tonal-surface"
+                  class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
                   onclick={() => openFormForEdit(component)}
                 >
                   Edit
@@ -387,7 +387,7 @@
                   data-book-component-delete={`${scope}-${itemId}-${component.id}`}
                   aria-disabled={pending}
                   aria-label={`Remove "${component.title}" from ${bookTitle}`}
-                  class="btn btn-xs btn-reflow min-h-8 border border-error-500/50 preset-tonal-error"
+                  class="btn btn-xs btn-reflow min-h-8 border-error-500/50 preset-tonal-error"
                   onclick={() => void handleDelete(component.id)}
                 >
                   Remove
@@ -398,7 +398,7 @@
             {#if component.note}
               <p
                 data-book-component-note={`${scope}-${itemId}-${component.id}`}
-                class="pl-6 text-[11px] text-surface-700-300"
+                class="pl-6 text-xs text-surface-700-300"
               >
                 {component.note}
               </p>
@@ -407,7 +407,7 @@
         {/each}
       </ol>
     {:else if !formOpen}
-      <p class="text-[11px] text-surface-600-400">
+      <p class="text-xs text-surface-700-300">
         No pieces added yet. Track individual stories, novellas, essays, or
         poems without affecting your book count.
       </p>
@@ -420,12 +420,12 @@
           ? `Edit piece in ${bookTitle}`
           : `Add piece to ${bookTitle}`}
         data-book-component-form={`${scope}-${itemId}`}
-        class="grid gap-2 rounded-lg border border-surface-300-700/50 bg-surface-50-950/70 p-2.5"
+        class="grid gap-2 rounded-container bg-surface-500/10 p-2.5"
         onsubmit={(event) => void handleSubmit(event)}
       >
         <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
           <label class="grid gap-1 sm:col-span-2">
-            <span class="text-[11px] font-medium text-surface-700-300">
+            <span class="text-xs font-medium text-surface-700-300">
               Piece title
             </span>
             <input
@@ -440,7 +440,7 @@
           </label>
 
           <label class="grid gap-1">
-            <span class="text-[11px] font-medium text-surface-700-300">
+            <span class="text-xs font-medium text-surface-700-300">
               Type (optional)
             </span>
             <select
@@ -470,7 +470,7 @@
           </label>
 
           <label class="grid gap-1">
-            <span class="text-[11px] font-medium text-surface-700-300">
+            <span class="text-xs font-medium text-surface-700-300">
               Date read (optional)
             </span>
             <input
@@ -483,7 +483,7 @@
           </label>
 
           <label class="grid gap-1">
-            <span class="text-[11px] font-medium text-surface-700-300">
+            <span class="text-xs font-medium text-surface-700-300">
               Rating (optional)
             </span>
             <select
@@ -501,7 +501,7 @@
         </div>
 
         <label class="grid gap-1">
-          <span class="text-[11px] font-medium text-surface-700-300">
+          <span class="text-xs font-medium text-surface-700-300">
             Short note (optional)
           </span>
           <textarea
@@ -520,7 +520,7 @@
             type="button"
             data-book-component-cancel={`${scope}-${itemId}`}
             disabled={pending}
-            class="btn btn-xs btn-reflow min-h-8 border border-surface-400-600/40 preset-tonal-surface"
+            class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
             onclick={() => (hasComponents ? cancelForm() : void closePanel())}
           >
             Cancel
@@ -530,7 +530,7 @@
             data-book-component-save={`${scope}-${itemId}`}
             disabled={pending}
             aria-busy={pending}
-            class="btn btn-xs btn-reflow min-h-8 border border-primary-500/60 preset-filled-primary-500"
+            class="btn btn-xs btn-reflow min-h-8 preset-filled-primary-500"
           >
             {editingComponentId !== null ? "Save piece" : "Add piece"}
           </button>
@@ -542,7 +542,7 @@
       <p
         role="alert"
         data-book-components-error={`${scope}-${itemId}`}
-        class="text-xs font-medium text-error-600-400"
+        class="text-xs font-medium text-error-700-300"
       >
         {effectiveError}
       </p>

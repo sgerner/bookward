@@ -180,7 +180,7 @@ describe('authentication boundary', () => {
 		expect(response.headers.get('x-content-type-options')).toBe('nosniff');
 		expect(response.headers.get('x-frame-options')).toBe('DENY');
 		expect(response.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
-		expect(response.headers.get('permissions-policy')).toBe('camera=(), geolocation=(), microphone=()');
+		expect(response.headers.get('permissions-policy')).toBe('camera=(self), geolocation=(), microphone=()');
 	});
 
 	it('allows public v1 API docs and OpenAPI routes without a browser session and applies security headers', async () => {
@@ -204,7 +204,7 @@ describe('authentication boundary', () => {
 			expect(response.headers.get('x-content-type-options')).toBe('nosniff');
 			expect(response.headers.get('x-frame-options')).toBe('DENY');
 			expect(response.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
-			expect(response.headers.get('permissions-policy')).toBe('camera=(), geolocation=(), microphone=()');
+			expect(response.headers.get('permissions-policy')).toBe('camera=(self), geolocation=(), microphone=()');
 		}
 	});
 

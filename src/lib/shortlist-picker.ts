@@ -1,3 +1,8 @@
+import {
+  compareByEffectiveClassification,
+  type ClassificationSourceItem,
+} from "./call-numbers.js";
+
 export type DiscoverSort = "score" | "release_asc" | "contrast";
 
 export const VALID_DISCOVER_SORTS: readonly DiscoverSort[] = [
@@ -27,7 +32,10 @@ export type ShortlistSort =
   | "shortest"
   | "longest"
   | "title"
-  | "author";
+  | "author"
+  | "ddc"
+  | "lcc"
+  | "call_number";
 
 export const VALID_SHORTLIST_SORTS: readonly ShortlistSort[] = [
   "score",
@@ -41,6 +49,9 @@ export const VALID_SHORTLIST_SORTS: readonly ShortlistSort[] = [
   "longest",
   "title",
   "author",
+  "ddc",
+  "lcc",
+  "call_number",
 ] as const;
 
 const VALID_SHORTLIST_SORT_SET = new Set<string>(VALID_SHORTLIST_SORTS);
@@ -53,7 +64,7 @@ export function normalizeShortlistSort(value: unknown): ShortlistSort {
     : "score";
 }
 
-export type ShortlistSortableBook = {
+export type ShortlistSortableBook = ClassificationSourceItem & {
   title: string;
   author: string;
   score: number;
@@ -303,6 +314,12 @@ export function sortShortlistBooks<T extends ShortlistSortableBook>(
     if (sort === "author") {
       return (
         left.author.localeCompare(right.author) ||
+        left.title.localeCompare(right.title)
+      );
+    }
+    if (sort === "ddc" || sort === "lcc" || sort === "call_number") {
+      return (
+        compareByEffectiveClassification(left, right, sort) ||
         left.title.localeCompare(right.title)
       );
     }

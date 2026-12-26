@@ -94,6 +94,16 @@
     type ShortlistAgeBucketFilter,
   } from "#lib/shortlist-age.js";
   import {
+    addMonthsIso,
+    deferReasonSummary,
+    deferralPresets,
+    isBookDeferred,
+    isOnActiveShortlist,
+    localDayIso,
+    type DeferReason,
+  } from "#lib/deferrals.js";
+  import { canonicalSeriesKey } from "#lib/muted-series.js";
+  import {
     AUDIO_PLAYBACK_SPEED_PRESETS,
     DEFAULT_READING_SPEED_PREFERENCES,
     MAX_PAGES_PER_HOUR,
@@ -170,16 +180,25 @@
     type BookComponentInput,
   } from "#lib/book-components.js";
   import {
+    DEFAULT_MOOD_STRICTNESS,
     MOOD_OPTIONS,
+    MOOD_STRICTNESS_OPTIONS,
     PACE_OPTIONS,
+    formatMoodLabel,
+    formatPaceLabel,
     matchesMoodsAndPaceFilter,
+    moodStrictnessToSliderValue,
+    normalizeMoodStrictness,
     normalizeMoods,
     normalizePace,
     normalizePaceFilter,
+    scoreMoodPaceLength,
+    sliderValueToMoodStrictness,
     type BookMood,
     type BookMoodPaceMetadata,
     type BookPace,
     type BookPaceFilter,
+    type MoodStrictness,
   } from "#lib/mood-pace.js";
   import {
     COPY_CONDITION_LABELS,
@@ -1188,6 +1207,49 @@
         : "",
     ),
   );
+  let savedMoodStrictness = $state<MoodStrictness>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizeMoodStrictness(
+            initialUrlState.moodStrictness ?? initialUrlState.savedMoodStrictness,
+          )
+        : DEFAULT_MOOD_STRICTNESS,
+    ),
+  );
+  let discoverMoods = $state<BookMood[]>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizeMoods(initialUrlState.moods ?? initialUrlState.discoverMoods)
+        : [],
+    ),
+  );
+  let discoverPace = $state<BookPaceFilter>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizePaceFilter(
+            initialUrlState.pace ?? initialUrlState.discoverPace,
+          )
+        : "",
+    ),
+  );
+  let discoverMoodStrictness = $state<MoodStrictness>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizeMoodStrictness(
+            initialUrlState.moodStrictness ??
+              initialUrlState.discoverMoodStrictness,
+          )
+        : DEFAULT_MOOD_STRICTNESS,
+    ),
+  );
+  const discoverMoodsKey = $derived(discoverMoods.join(","));
+  const discoverEffectiveMoodStrictness = $derived<MoodStrictness | undefined>(
+    discoverMoods.length > 0 ||
+      discoverPace !== "" ||
+      discoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS
+      ? discoverMoodStrictness
+      : undefined,
+  );
   let savedShelfLocationFilter = $state("");
   let savedInventoryStatusFilter = $state<InventoryStatusFilter>("all");
   let savedCopyConditionFilter = $state("");
@@ -1418,6 +1480,29 @@
       : "score";
   const initialDiscoverSortKey =
     initialDiscoverSort !== "score" ? initialDiscoverSort : "";
+  const initialDiscoverMoods: BookMood[] =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? normalizeMoods(initialUrlState.moods ?? initialUrlState.discoverMoods)
+      : [];
+  const initialDiscoverPace: BookPaceFilter =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? normalizePaceFilter(
+          initialUrlState.pace ?? initialUrlState.discoverPace,
+        )
+      : "";
+  const initialDiscoverMoodStrictness: MoodStrictness =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? normalizeMoodStrictness(
+          initialUrlState.moodStrictness ??
+            initialUrlState.discoverMoodStrictness,
+        )
+      : DEFAULT_MOOD_STRICTNESS;
+  const initialDiscoverEffectiveMoodStrictness: MoodStrictness | undefined =
+    initialDiscoverMoods.length > 0 ||
+    initialDiscoverPace !== "" ||
+    initialDiscoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS
+      ? initialDiscoverMoodStrictness
+      : undefined;
   const initialHasDiscoverUrlFilter =
     initialDiscoverSearch !== "" ||
     initialDiscoverGenre !== "" ||
@@ -1430,6 +1515,9 @@
     initialDiscoverAuthorFamiliarityKey !== "" ||
     initialDiscoverReleaseStatusKey !== "" ||
     Boolean(initialUrlState.award || initialUrlState.honorLevel) ||
+    initialDiscoverMoods.length > 0 ||
+    initialDiscoverPace !== "" ||
+    initialDiscoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS ||
     initialDiscoverSortKey !== "";
   type DiscoverSliceFilterFields = {
     q?: string | null;
@@ -1451,6 +1539,9 @@
     translated_only?: boolean | null;
     original_language?: string | null;
     country?: string | null;
+    moods?: readonly BookMood[] | null;
+    pace?: BookPaceFilter | null;
+    mood_strictness?: MoodStrictness | null;
     sort?: DiscoverSort | null;
   };
   function buildDiscoverSliceFilterKey(slice: DiscoverSliceFilterFields): string {
@@ -1480,6 +1571,9 @@
       translatedOnly: slice.translated_only ?? false,
       originalLanguage: slice.original_language ?? "",
       country: slice.country ?? "",
+      moods: slice.moods ?? [],
+      pace: slice.pace ?? "",
+      moodStrictness: slice.mood_strictness ?? undefined,
       sortKey: sort !== "score" ? sort : "",
     });
   }
@@ -1503,6 +1597,9 @@
         translatedOnly: initialUrlState.translatedOnly ?? false,
         originalLanguage: initialUrlState.originalLanguage ?? "",
         country: initialUrlState.country ?? "",
+        moods: initialDiscoverMoods,
+        pace: initialDiscoverPace,
+        moodStrictness: initialDiscoverEffectiveMoodStrictness,
         sortKey: initialDiscoverSortKey,
       })
     : "";
@@ -1528,6 +1625,9 @@
       translatedOnly: initialUrlState.translatedOnly ?? false,
       originalLanguage: initialUrlState.originalLanguage ?? "",
       country: initialUrlState.country ?? "",
+      moods: initialDiscoverMoods,
+      pace: initialDiscoverPace,
+      moodStrictness: initialDiscoverEffectiveMoodStrictness,
       sortKey: initialDiscoverSortKey,
     });
     return buildDiscoverSliceFilterKey(slice) === expectedKey ? slice : null;
@@ -1699,9 +1799,15 @@
   let previousDiscoverFilterSettingPeriod = untrack(() =>
     discoverSettingPeriod.trim(),
   );
+  let previousDiscoverFilterMoodsKey = untrack(() => discoverMoodsKey);
+  let previousDiscoverFilterPace = untrack(() => discoverPace);
+  let previousDiscoverFilterMoodStrictness = untrack(
+    () => discoverMoodStrictness,
+  );
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   const initialDecisionApiStatus =
+    initialUrlState.decisionFilter === "waiting" ||
     initialUrlState.decisionFilter === "maybe_later" ||
     initialUrlState.decisionFilter === "rejected" ||
     initialUrlState.decisionFilter === "dnf"
@@ -2006,6 +2112,9 @@
     Record<number, { dnf_reason: DnfReason | null; affects_taste: boolean | null }>
   >({});
   let openDnfSelectorBookId = $state<number | null>(null);
+  let openDeferBookId = $state<number | null>(null);
+  let deferDraftDate = $state<string>("");
+  let deferDraftReason = $state<DeferReason>("date");
   let dnfDraftReason = $state<DnfReason | null>(null);
   let dnfDraftAffectsTaste = $state<boolean>(true);
   let dnfRevisitLaterOnly = $state(false);
@@ -2470,6 +2579,7 @@
       onHoldOnly?: boolean;
       moods?: readonly BookMood[];
       pace?: BookPaceFilter;
+      moodStrictness?: MoodStrictness;
     },
   ) {
     if (typeof window === "undefined") return;
@@ -2613,13 +2723,21 @@
         ? normalizeMoods(overrides.moods)
         : targetView === "saved"
           ? savedMoods
-          : [];
+          : discoverMoods;
     const nextPace =
       overrides && "pace" in overrides && overrides.pace !== undefined
         ? normalizePaceFilter(overrides.pace)
         : targetView === "saved"
           ? savedPace
-          : "";
+          : discoverPace;
+    const nextMoodStrictness =
+      overrides &&
+      "moodStrictness" in overrides &&
+      overrides.moodStrictness !== undefined
+        ? normalizeMoodStrictness(overrides.moodStrictness)
+        : targetView === "saved"
+          ? savedMoodStrictness
+          : discoverMoodStrictness;
     const currentLocation = new URL(window.location.href);
     const nextUrl = buildViewUrl(currentLocation, {
       view: targetView,
@@ -2650,8 +2768,9 @@
       bookFormat: targetView === "saved" ? nextBookFormat : "",
       onLoanOnly: targetView === "saved" ? nextOnLoanOnly : false,
       onHoldOnly: targetView === "saved" ? nextOnHoldOnly : false,
-      moods: targetView === "saved" ? nextMoods : [],
-      pace: targetView === "saved" ? nextPace : "",
+      moods: nextMoods,
+      pace: nextPace,
+      moodStrictness: nextMoodStrictness,
       translatedOnly:
         targetView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
       originalLanguage:
@@ -2938,6 +3057,31 @@
       : normalizeMoods([...savedMoods, mood]);
     savedMoods = nextMoods;
     syncViewFilterUrl("saved", { moods: nextMoods });
+  }
+  function setSavedMoodStrictness(value: MoodStrictness) {
+    const normalized = normalizeMoodStrictness(value);
+    savedMoodStrictness = normalized;
+    syncViewFilterUrl("saved", { moodStrictness: normalized });
+  }
+  function setDiscoverPace(value: BookPaceFilter) {
+    const normalized = normalizePaceFilter(value);
+    discoverPace = normalized;
+    syncViewFilterUrl("discover", { pace: normalized });
+  }
+  function toggleDiscoverPace(pace: BookPace) {
+    setDiscoverPace(discoverPace === pace ? "" : pace);
+  }
+  function toggleDiscoverMood(mood: BookMood) {
+    const nextMoods = discoverMoods.includes(mood)
+      ? discoverMoods.filter((entry) => entry !== mood)
+      : normalizeMoods([...discoverMoods, mood]);
+    discoverMoods = nextMoods;
+    syncViewFilterUrl("discover", { moods: nextMoods });
+  }
+  function setDiscoverMoodStrictness(value: MoodStrictness) {
+    const normalized = normalizeMoodStrictness(value);
+    discoverMoodStrictness = normalized;
+    syncViewFilterUrl("discover", { moodStrictness: normalized });
   }
   function updateReadingSpeedPreferences(patch: Partial<ReadingSpeedPreferences>) {
     readingSpeedPreferences = saveReadingSpeedPreferences(
@@ -4279,6 +4423,9 @@
     return book.source_filter_eligible !== false;
   }
   function isBookRestorable(book: PageBook) {
+    if (book.defer_return_status === "saved" || book.defer_return_status === "imported") {
+      return true;
+    }
     return (
       isBookSourceEnabled(book) &&
       isBookQualityAccepted(book) &&
@@ -4611,7 +4758,9 @@
           discoverOriginalLanguage.trim() !== "" ||
           discoverCountry.trim() !== "" ||
           discoverSettingPlace.trim() !== "" ||
-          discoverSettingPeriod.trim() !== "",
+          discoverSettingPeriod.trim() !== "" ||
+          discoverMoods.length > 0 ||
+          discoverPace !== "",
       ),
   );
   const activeDiscoverFilterKey = $derived(
@@ -4636,6 +4785,9 @@
       country: discoverCountry,
       settingPlace: discoverSettingPlace,
       settingPeriod: discoverSettingPeriod,
+      moods: discoverMoods,
+      pace: discoverPace,
+      moodStrictness: discoverEffectiveMoodStrictness,
       sortKey: discoverSort !== "score" ? discoverSort : "",
     }),
   );
@@ -4825,20 +4977,27 @@
             )
       : discoverBooks,
   );
+  // Similar-book and mood search order by similarity, so the first card may not be the best match.
+  const discoverRankedBySimilarity = $derived(
+    hasActiveDiscoverSimilar ||
+      (discoverSearchMode === "semantic" &&
+        discoverSearch.trim() !== "" &&
+        discoverSemanticSearch?.status !== "fallback"),
+  );
   const discoverViewVisibleBooks = $derived(
     digestVisible
       ? discoverViewBooks
       : discoverViewBooks.slice(0, discoverVisibleCount),
   );
   const savedBooks = $derived(
-    allBooks.filter((book) => book.status === "saved" || book.status === "imported"),
+    allBooks.filter(isOnActiveShortlist),
   );
   const shortlistTotalCount = $derived(
     computeShortlistTotalCount({
       hydratedSaved: hydratedSlices.saved,
       serverShortlistCount: workspaceShortlistCount,
       baselineShortlistIds,
-      effectiveBooks: allBooks,
+      effectiveBooks: allBooks.filter((book) => !book.series_held),
     }),
   );
   const allShortlistCustomOrder = $derived(
@@ -4948,7 +5107,36 @@
       savedBooks.map((book) => book.recommended_by),
     ),
   );
+  function applyShortlistMoodPaceRanking(books: PageBook[]): PageBook[] {
+    if (savedMoods.length === 0 && savedPace === "") {
+      return books;
+    }
+    if (savedMoodStrictness === "exact") {
+      return books.filter((book) =>
+        matchesMoodsAndPaceFilter(book, savedMoods, savedPace),
+      );
+    }
+    const scored = books.map((book, index) => ({
+      book,
+      index,
+      soft: scoreMoodPaceLength(book, {
+        moods: savedMoods,
+        pace: savedPace,
+        length: savedLength,
+      }),
+    }));
+    const filtered =
+      savedMoodStrictness === "balanced"
+        ? scored.filter((entry) => entry.soft.passesBalanced)
+        : scored;
+    return filtered
+      .sort((a, b) => b.soft.score - a.soft.score || a.index - b.index)
+      .map((entry) => entry.book);
+  }
   const shortlistBooksBase = $derived.by(() => {
+    const useSoftMoodRanking =
+      (savedMoods.length > 0 || savedPace !== "") &&
+      savedMoodStrictness !== "exact";
     if (activeSavedSemanticKey !== "") {
       if (savedSemanticLoadedKey !== activeSavedSemanticKey) {
         return [];
@@ -4994,7 +5182,6 @@
         )
         .filter((book) =>
           matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
-          matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
           matchesShortlistAgeBucket(book.saved_at, savedAgeBucket) &&
           matchesTimeBudgetBucket(book, savedTimeBudget, readingSpeedPreferences) &&
           matchesWorldCoverageFilter(book, {
@@ -5006,57 +5193,60 @@
           matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
-        return reconciled;
+        return applyShortlistMoodPaceRanking(reconciled);
       }
-      return sortShortlistBooks(reconciled, shortlistSort);
+      return applyShortlistMoodPaceRanking(
+        sortShortlistBooks(reconciled, shortlistSort),
+      );
     }
-    return sortShortlistBooks(
-      savedBooks.filter(
-        (book) =>
-          matchesBookFilter(
-            book,
-            savedSearch,
-            savedGenre,
-            null,
-            savedExcludedGenres,
-            savedPublishedAfter,
-            savedPublishedBefore,
-            savedLength,
-            savedSeriesMode,
-            savedAuthorFamiliarity,
-            savedReleaseStatus,
-            savedSelectedTags,
-            savedOwnedOnly,
-            savedBookFormat,
-            savedOnLoanOnly,
-            savedTimeBudget,
-            readingSpeedPreferences,
-            savedOnHoldOnly,
-            savedAward,
-            savedHonorLevel,
-            savedExcludedTags,
-          ) &&
-          matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
-          matchesCopyConditionFilter(
-            book.copy_condition,
-            savedCopyConditionFilter,
-          ) &&
-          matchesMetadataFilter(
-            book.acquisition_source,
-            savedAcquisitionSourceFilter,
-          ) &&
-          matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
-          matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
-          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket) &&
-          matchesWorldCoverageFilter(book, {
-            translatedOnly: savedTranslatedOnly,
-            originalLanguage: savedOriginalLanguage,
-            country: savedCountry,
-          }) &&
-          matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
-          matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
+    return applyShortlistMoodPaceRanking(
+      sortShortlistBooks(
+        savedBooks.filter(
+          (book) =>
+            matchesBookFilter(
+              book,
+              savedSearch,
+              savedGenre,
+              null,
+              savedExcludedGenres,
+              savedPublishedAfter,
+              savedPublishedBefore,
+              useSoftMoodRanking ? "" : savedLength,
+              savedSeriesMode,
+              savedAuthorFamiliarity,
+              savedReleaseStatus,
+              savedSelectedTags,
+              savedOwnedOnly,
+              savedBookFormat,
+              savedOnLoanOnly,
+              savedTimeBudget,
+              readingSpeedPreferences,
+              savedOnHoldOnly,
+              savedAward,
+              savedHonorLevel,
+              savedExcludedTags,
+            ) &&
+            matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
+            matchesCopyConditionFilter(
+              book.copy_condition,
+              savedCopyConditionFilter,
+            ) &&
+            matchesMetadataFilter(
+              book.acquisition_source,
+              savedAcquisitionSourceFilter,
+            ) &&
+            matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
+            matchesShortlistAgeBucket(book.saved_at, savedAgeBucket) &&
+            matchesWorldCoverageFilter(book, {
+              translatedOnly: savedTranslatedOnly,
+              originalLanguage: savedOriginalLanguage,
+              country: savedCountry,
+            }) &&
+            matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
+            matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
+        ),
+        shortlistSort,
       ),
-      shortlistSort,
     );
   });
   const shortlistCompletenessSummary = $derived(
@@ -6170,6 +6360,10 @@
       nextShelf.purchase_price = payload.purchase_price ?? null;
       touchedShelf = true;
     }
+    if ("replacement_value" in payload) {
+      nextShelf.replacement_value = payload.replacement_value ?? null;
+      touchedShelf = true;
+    }
     if ("copy_condition" in payload) {
       nextShelf.copy_condition = payload.copy_condition ?? null;
       touchedShelf = true;
@@ -6180,6 +6374,18 @@
     }
     if ("last_verified_at" in payload) {
       nextShelf.last_verified_at = payload.last_verified_at ?? null;
+      touchedShelf = true;
+    }
+    if ("disposition_status" in payload) {
+      nextShelf.disposition_status = payload.disposition_status ?? null;
+      touchedShelf = true;
+    }
+    if ("deaccessioned_at" in payload) {
+      nextShelf.deaccessioned_at = payload.deaccessioned_at ?? null;
+      touchedShelf = true;
+    }
+    if ("disposal_proceeds" in payload) {
+      nextShelf.disposal_proceeds = payload.disposal_proceeds ?? null;
       touchedShelf = true;
     }
     if (touchedShelf) {
@@ -6388,9 +6594,7 @@
           normalizeShortlistPosition(payload.shortlist_position) ?? clampedTarget;
       }
       bookShortlistPositionOverrides = nextOverrides;
-      const persistedPos =
-        normalizeShortlistPosition(payload.shortlist_position) ?? clampedTarget;
-      shortlistPositionAnnouncement = `Moved ${book.title} to position #${persistedPos} of ${totalCount}.`;
+      shortlistPositionAnnouncement = `Moved ${book.title} to position #${clampedTarget} of ${totalCount}.`;
       shortlistPositionAnnouncementSeq += 1;
       pendingShortlistPosition = false;
       await tick();
@@ -6499,7 +6703,8 @@
         Boolean(decisionsSearch.trim() || decisionsGenre.trim())),
   );
   const activeDecisionApiStatus = $derived(
-    decisionFilter === "maybe_later" ||
+    decisionFilter === "waiting" ||
+      decisionFilter === "maybe_later" ||
       decisionFilter === "rejected" ||
       decisionFilter === "dnf"
       ? decisionFilter
@@ -6617,9 +6822,11 @@
       return unfilteredDecisionBooks.filter(matchesRevisitFilter);
     }
     const matchesDecisionStatus = (book: PageBook) =>
-      ["rejected", "maybe_later", "dnf"].includes(book.status) &&
-      (decisionFilter === "all" || book.status === decisionFilter) &&
-      matchesRevisitFilter(book);
+      decisionFilter === "waiting"
+        ? isBookDeferred(book)
+        : ["rejected", "maybe_later", "dnf"].includes(book.status) &&
+          (decisionFilter === "all" || book.status === decisionFilter) &&
+          matchesRevisitFilter(book);
     const matchesDecisionTab = (book: PageBook) =>
       matchesDecisionStatus(book) &&
       matchesBookFilter(book, decisionsSearch, decisionsGenre);
@@ -6990,6 +7197,9 @@
     discoverCountry = "";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
+    discoverMoods = [];
+    discoverPace = "";
+    discoverMoodStrictness = DEFAULT_MOOD_STRICTNESS;
     discoverSort = "score";
     discoverSourceId = null;
     similarToRead = null;
@@ -7117,6 +7327,7 @@
         savedOnHoldOnly ||
         savedMoods.length > 0 ||
         savedPace !== "" ||
+        savedMoodStrictness !== DEFAULT_MOOD_STRICTNESS ||
         savedLength !== "" ||
         savedTranslatedOnly ||
         savedOriginalLanguage !== "" ||
@@ -7142,6 +7353,7 @@
       savedOnHoldOnly = false;
       savedMoods = [];
       savedPace = "";
+      savedMoodStrictness = DEFAULT_MOOD_STRICTNESS;
       savedShelfLocationFilter = "";
       savedInventoryStatusFilter = "all";
       savedCopyConditionFilter = "";
@@ -7176,6 +7388,7 @@
           onHoldOnly: false,
           moods: [],
           pace: "",
+          moodStrictness: DEFAULT_MOOD_STRICTNESS,
         });
       }
       return;
@@ -7204,6 +7417,13 @@
     discoverCountry = "";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
+    const hadMoods = discoverMoods.length > 0;
+    const hadPace = discoverPace !== "";
+    const hadMoodStrictness =
+      discoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS;
+    discoverMoods = [];
+    discoverPace = "";
+    discoverMoodStrictness = DEFAULT_MOOD_STRICTNESS;
     const hadLength = discoverLength !== "";
     discoverLength = "";
     const hadExcluded = discoverExcludedGenres.length > 0;
@@ -7259,7 +7479,10 @@
       hadAward ||
       hadHonorLevel ||
       hadLength ||
-      hadWorld
+      hadWorld ||
+      hadMoods ||
+      hadPace ||
+      hadMoodStrictness
     ) {
       syncViewFilterUrl("discover", {
         searchQuery: "",
@@ -7273,6 +7496,9 @@
         seriesMode: "all",
         authorFamiliarity: "all",
         length: "",
+        moods: [],
+        pace: "",
+        moodStrictness: DEFAULT_MOOD_STRICTNESS,
       });
     }
   }
@@ -7624,8 +7850,10 @@
       bookFormat: activeView === "saved" ? savedBookFormat : "",
       onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
       onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
-      moods: activeView === "saved" ? savedMoods : [],
-      pace: activeView === "saved" ? savedPace : "",
+      moods: activeView === "saved" ? savedMoods : discoverMoods,
+      pace: activeView === "saved" ? savedPace : discoverPace,
+      moodStrictness:
+        activeView === "saved" ? savedMoodStrictness : discoverMoodStrictness,
       translatedOnly:
         activeView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
       originalLanguage:
@@ -8057,10 +8285,16 @@
         onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
         savedOnHoldOnly,
         onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
+        discoverMoods,
         savedMoods,
-        moods: activeView === "saved" ? savedMoods : [],
+        moods: activeView === "saved" ? savedMoods : discoverMoods,
+        discoverPace,
         savedPace,
-        pace: activeView === "saved" ? savedPace : "",
+        pace: activeView === "saved" ? savedPace : discoverPace,
+        discoverMoodStrictness,
+        savedMoodStrictness,
+        moodStrictness:
+          activeView === "saved" ? savedMoodStrictness : discoverMoodStrictness,
         discoverTranslatedOnly,
         savedTranslatedOnly,
         discoverOriginalLanguage,
@@ -8153,15 +8387,27 @@
       } else if (patch.onHoldOnly !== undefined) {
         savedOnHoldOnly = Boolean(patch.onHoldOnly);
       }
+      if (patch.discoverMoods !== undefined) {
+        discoverMoods = normalizeMoods(patch.discoverMoods);
+      }
       if (patch.savedMoods !== undefined) {
         savedMoods = normalizeMoods(patch.savedMoods);
-      } else if (patch.moods !== undefined) {
-        savedMoods = normalizeMoods(patch.moods);
+      }
+      if (patch.discoverPace !== undefined) {
+        discoverPace = normalizePaceFilter(patch.discoverPace);
       }
       if (patch.savedPace !== undefined) {
         savedPace = normalizePaceFilter(patch.savedPace);
-      } else if (patch.pace !== undefined) {
-        savedPace = normalizePaceFilter(patch.pace);
+      }
+      if (patch.discoverMoodStrictness !== undefined) {
+        discoverMoodStrictness = normalizeMoodStrictness(
+          patch.discoverMoodStrictness,
+        );
+      }
+      if (patch.savedMoodStrictness !== undefined) {
+        savedMoodStrictness = normalizeMoodStrictness(
+          patch.savedMoodStrictness,
+        );
       }
       if (patch.discoverTranslatedOnly !== undefined) {
         discoverTranslatedOnly = patch.discoverTranslatedOnly;
@@ -11190,9 +11436,21 @@
       openDnfSelectorBookId = null;
       return;
     }
+    openDeferBookId = null;
     openDnfSelectorBookId = bookId;
     dnfDraftReason = null;
     dnfDraftAffectsTaste = true;
+  }
+
+  function toggleDeferPicker(book: PageBook) {
+    if (openDeferBookId === book.id) {
+      openDeferBookId = null;
+      return;
+    }
+    openDnfSelectorBookId = null;
+    openDeferBookId = book.id;
+    deferDraftDate = book.defer_until ?? addMonthsIso(1);
+    deferDraftReason = book.defer_reason ?? "date";
   }
 
   function selectDnfDraftReason(reason: DnfReason) {
@@ -11722,6 +11980,9 @@
     if (openDnfSelectorBookId === id) {
       openDnfSelectorBookId = null;
     }
+    if (openDeferBookId === id) {
+      openDeferBookId = null;
+    }
     let optimisticDnfMeta:
       | { dnf_reason: DnfReason | null; affects_taste: boolean | null }
       | undefined;
@@ -12147,6 +12408,9 @@
       country: discoverCountry,
       settingPlace: discoverSettingPlace,
       settingPeriod: discoverSettingPeriod,
+      moods: discoverMoods,
+      pace: discoverPace,
+      moodStrictness: discoverEffectiveMoodStrictness,
       sort: discoverSort,
       digestRequested,
       digestVisible,
@@ -12187,7 +12451,10 @@
           discoverExcludedGenres,
           discoverPublishedAfter,
           discoverPublishedBefore,
-          discoverLength,
+          discoverEffectiveMoodStrictness &&
+            discoverEffectiveMoodStrictness !== "exact"
+            ? ""
+            : discoverLength,
           discoverSeriesMode,
           discoverAuthorFamiliarity,
           discoverReleaseStatus,
@@ -12208,7 +12475,10 @@
         matchesSettingPeriodFilter(
           candidate.setting_periods,
           discoverSettingPeriod,
-        ),
+        ) &&
+        (discoverMoodStrictness === "exact"
+          ? matchesMoodsAndPaceFilter(candidate, discoverMoods, discoverPace)
+          : true),
       queriedDecisionApiStatus: activeDecisionApiStatus,
       hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
       queriedDecisionMatcher: (candidate) =>
@@ -12295,6 +12565,9 @@
     selectedCountry = "",
     selectedSettingPlace = "",
     selectedSettingPeriod = "",
+    selectedMoods: readonly BookMood[] = [],
+    selectedPace: BookPaceFilter = "",
+    selectedMoodStrictness?: MoodStrictness,
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -12320,6 +12593,9 @@
       selectedCountry,
       selectedSettingPlace,
       selectedSettingPeriod,
+      selectedMoods,
+      selectedPace,
+      selectedMoodStrictness,
     );
   }
 
@@ -12961,6 +13237,10 @@
             ? savedAuthorFamiliarity
             : discoverAuthorFamiliarity,
         length: activeView === "saved" ? savedLength : discoverLength,
+        moods: activeView === "saved" ? savedMoods : discoverMoods,
+        pace: activeView === "saved" ? savedPace : discoverPace,
+        moodStrictness:
+          activeView === "saved" ? savedMoodStrictness : discoverMoodStrictness,
         clearDigestPeriod: true,
       });
       void goto(nextUrl, { shallow: true });
@@ -14141,6 +14421,11 @@
     const selectedCountry = discoverCountry.trim();
     const selectedSettingPlace = discoverSettingPlace.trim();
     const selectedSettingPeriod = discoverSettingPeriod.trim();
+    const selectedMoods = [...discoverMoods];
+    const selectedMoodsKey = discoverMoodsKey;
+    const selectedPace = discoverPace;
+    const selectedMoodStrictness = discoverMoodStrictness;
+    const effectiveMoodStrictness = discoverEffectiveMoodStrictness;
     const selectedSort = discoverSort;
     const selectedAward = discoverAward;
     const selectedHonorLevel = discoverHonorLevel;
@@ -14179,6 +14464,9 @@
       previousDiscoverFilterCountry = selectedCountry;
       previousDiscoverFilterSettingPlace = selectedSettingPlace;
       previousDiscoverFilterSettingPeriod = selectedSettingPeriod;
+      previousDiscoverFilterMoodsKey = selectedMoodsKey;
+      previousDiscoverFilterPace = selectedPace;
+      previousDiscoverFilterMoodStrictness = selectedMoodStrictness;
       if (!inDiscover && untrack(() => discoverRunRetryMode) === "pagination") {
         discoverLoading = false;
         discoverLoadError = "";
@@ -14249,6 +14537,10 @@
       previousDiscoverFilterSettingPlace !== selectedSettingPlace;
     const settingPeriodChanged =
       previousDiscoverFilterSettingPeriod !== selectedSettingPeriod;
+    const moodsChanged = previousDiscoverFilterMoodsKey !== selectedMoodsKey;
+    const paceChanged = previousDiscoverFilterPace !== selectedPace;
+    const moodStrictnessChanged =
+      previousDiscoverFilterMoodStrictness !== selectedMoodStrictness;
     previousDiscoverFilterSourceId = selectedSourceId;
     previousDiscoverFilterSimilarKey = selectedSimilarKey;
     previousDiscoverFilterExcludeKey = selectedExcludeKey;
@@ -14262,6 +14554,9 @@
     previousDiscoverFilterCountry = selectedCountry;
     previousDiscoverFilterSettingPlace = selectedSettingPlace;
     previousDiscoverFilterSettingPeriod = selectedSettingPeriod;
+    previousDiscoverFilterMoodsKey = selectedMoodsKey;
+    previousDiscoverFilterPace = selectedPace;
+    previousDiscoverFilterMoodStrictness = selectedMoodStrictness;
     if (discoverSession.getInFlightFilterKey() === key) return;
     if (loadedKey === key) {
       filteredDiscoverPending = false;
@@ -14282,6 +14577,9 @@
       translatedOnlyChanged ||
       settingPlaceChanged ||
       settingPeriodChanged ||
+      moodsChanged ||
+      paceChanged ||
+      moodStrictnessChanged ||
       (loadedKey === "" &&
         !searchQuery &&
         !selectedGenre &&
@@ -14301,6 +14599,8 @@
           selectedCountry !== "" ||
           selectedSettingPlace !== "" ||
           selectedSettingPeriod !== "" ||
+          selectedMoodsKey !== "" ||
+          selectedPace !== "" ||
           selectedSort !== "score"))
         ? 0
         : yearChanged
@@ -14331,6 +14631,9 @@
         selectedCountry,
         selectedSettingPlace,
         selectedSettingPeriod,
+        selectedMoods,
+        selectedPace,
+        effectiveMoodStrictness,
       );
       return;
     }
@@ -14360,6 +14663,9 @@
         selectedCountry,
         selectedSettingPlace,
         selectedSettingPeriod,
+        selectedMoods,
+        selectedPace,
+        effectiveMoodStrictness,
       );
     }, delay);
     return () => {
@@ -14538,6 +14844,9 @@
           discoverSort,
           seriesMode: discoverSeriesMode,
           authorFamiliarity: discoverAuthorFamiliarity,
+          moods: discoverMoods,
+          pace: discoverPace,
+          moodStrictness: discoverMoodStrictness,
           clearDigestPeriod: !digestMode,
         });
         if (nextUrl.href !== currentLocation.href) {
@@ -14840,6 +15149,7 @@
             savedOnHoldOnly ||
             savedMoods.length > 0 ||
             savedPace !== "" ||
+            savedMoodStrictness !== DEFAULT_MOOD_STRICTNESS ||
             savedShelfLocationFilter.trim() ||
             savedInventoryStatusFilter !== "all" ||
             savedCopyConditionFilter !== "" ||
@@ -14872,7 +15182,10 @@
             discoverOriginalLanguage.trim() !== "" ||
             discoverCountry.trim() !== "" ||
             discoverSettingPlace.trim() !== "" ||
-            discoverSettingPeriod.trim() !== "")),
+            discoverSettingPeriod.trim() !== "" ||
+            discoverMoods.length > 0 ||
+            discoverPace !== "" ||
+            discoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS)),
     );
   }
 
@@ -15024,10 +15337,10 @@
     toastKey: `${undoBanner?.key ?? ""}:${transientNotice?.id ?? ""}`,
     viewKey: activeView,
   }}
-  class="relative isolate flex min-h-screen flex-col overflow-x-clip text-surface-900-100 before:pointer-events-none before:fixed before:inset-0 before:-z-10 before:content-[''] before:bg-[radial-gradient(circle_at_14%_2%,_color-mix(in_oklab,_var(--color-primary-500)_72%,_transparent)_0%,_transparent_36%),radial-gradient(circle_at_86%_8%,_color-mix(in_oklab,_var(--color-secondary-500)_60%,_transparent)_0%,_transparent_32%),radial-gradient(circle_at_52%_100%,_color-mix(in_oklab,_var(--color-tertiary-500)_64%,_transparent)_0%,_transparent_44%)] before:opacity-70 after:pointer-events-none after:fixed after:inset-0 after:-z-10 after:content-[''] after:bg-[linear-gradient(118deg,_transparent_0%,_color-mix(in_oklab,_var(--color-primary-500)_22%,_transparent)_42%,_transparent_68%),linear-gradient(180deg,_transparent_50%,_color-mix(in_oklab,_var(--color-secondary-500)_18%,_transparent)_100%)] after:opacity-90 dark:before:opacity-90 dark:after:opacity-100"
+  class="relative isolate flex min-h-screen flex-col overflow-x-clip text-surface-900-100 before:pointer-events-none before:fixed before:inset-0 before:-z-10 before:content-[''] before:bg-[radial-gradient(circle_at_14%_2%,_color-mix(in_oklab,_var(--glow-primary)_72%,_transparent)_0%,_transparent_36%),radial-gradient(circle_at_86%_8%,_color-mix(in_oklab,_var(--glow-secondary)_60%,_transparent)_0%,_transparent_32%),radial-gradient(circle_at_52%_100%,_color-mix(in_oklab,_var(--glow-tertiary)_64%,_transparent)_0%,_transparent_44%)] before:opacity-70 after:pointer-events-none after:fixed after:inset-0 after:-z-10 after:content-[''] after:bg-[linear-gradient(118deg,_transparent_0%,_color-mix(in_oklab,_var(--glow-primary)_22%,_transparent)_42%,_transparent_68%),linear-gradient(180deg,_transparent_50%,_color-mix(in_oklab,_var(--glow-secondary)_18%,_transparent)_100%)] after:opacity-90 dark:before:opacity-90 dark:after:opacity-100"
 >
   <header
-    class="sticky top-0 z-40 border-b border-primary-500/15 preset-filled-surface-50-950 shadow-lg shadow-primary-500/5 backdrop-blur-xl"
+    class="sticky top-0 z-40 bg-surface-50-950/70 text-surface-950-50 backdrop-blur-xl"
   >
     <div
       class="header-reflow relative mx-auto flex min-h-16 max-w-7xl flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2 sm:px-6 lg:gap-x-6 lg:px-8"
@@ -15049,7 +15362,7 @@
       >
         {#each navItems as item}{@const Icon = item.icon}<button
             type="button"
-            class={`btn btn-sm min-h-11 disabled:pointer-events-none disabled:opacity-45 ${activeView === item.id ? "preset-filled-primary-500" : "preset-tonal-surface text-surface-700-300"}`}
+            class={`btn btn-sm min-h-11 disabled:pointer-events-none disabled:opacity-45 ${activeView === item.id ? "preset-filled-secondary-500" : "text-surface-800-200 hover:bg-surface-500/20"}`}
             aria-current={activeView === item.id ? "page" : undefined}
             disabled={restoreFenced && item.id !== "settings"}
             onclick={() => go(item.id)}
@@ -15178,7 +15491,7 @@
                   </span>
                   <div class="min-w-0 flex-1">
                     <p
-                      class="mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] text-success-600-400"
+                      class="mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] text-success-700-300"
                     >
                       All set
                     </p>
@@ -15397,7 +15710,7 @@
                       </span>
                       <div class="min-w-0 flex-1">
                         <p
-                          class={`mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] ${formIsError ? "text-error-600-400" : formIsPending ? "text-secondary-600-400" : "text-success-600-400"}`}
+                          class={`mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] ${formIsError ? "text-error-700-300" : formIsPending ? "text-secondary-700-300" : "text-success-700-300"}`}
                         >
                           {transientNotice.heading}
                         </p>
@@ -15627,7 +15940,7 @@
         {#snippet searchBox()}
               <div class="input flex min-h-11 w-full min-w-0 items-center gap-1 px-0! py-0! sm:min-w-44 sm:flex-1">
                 <label class="flex min-h-11 min-w-0 flex-1 cursor-text items-center gap-2 self-stretch pl-3 pr-2">
-                  <Search size={17} class="shrink-0 text-surface-600-400" />
+                  <Search size={17} class="shrink-0 text-surface-700-300" />
                   <input
                     value={viewSearch}
                     oninput={(event) => setSearchForView(view, event.currentTarget.value)}
@@ -15644,7 +15957,7 @@
                     data-semantic-search-toggle
                     aria-pressed={isSemanticSearch}
                     aria-label={isSemanticSearch ? "Semantic mood search enabled; switch to literal text search" : "Switch to semantic mood search"}
-                    class={`focus-ring btn mr-1.5 min-h-8 shrink-0 gap-1.5 px-2.5 text-xs font-medium ${isSemanticSearch ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                    class={`focus-ring btn mr-1.5 min-h-8 shrink-0 gap-1.5 px-2.5 text-xs font-medium ${isSemanticSearch ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
                     onclick={() => toggleSearchModeForView(view)}
                   >
                     <Sparkles size={14} aria-hidden="true" />
@@ -15701,7 +16014,7 @@
                       class="input mt-1 min-h-11 w-full px-2.5 text-center preset-tonal-surface"
                     />
                   </label>
-                  <span class="flex min-h-11 items-center text-xs text-surface-600-400" aria-hidden="true">–</span>
+                  <span class="flex min-h-11 items-center text-xs text-surface-700-300" aria-hidden="true">–</span>
                   <label class="block min-w-0 flex-1 text-xs font-medium text-surface-700-300 sm:w-24 sm:flex-none">
                     <span>To year<span class="sr-only"> {view === "saved" ? "for shortlist" : "for books"}</span></span>
                     <input
@@ -15786,7 +16099,7 @@
                   <button
                     type="button"
                     data-upcoming-calendar-export
-                    class="btn btn-sm btn-reflow min-h-11 shrink-0 gap-1.5 border border-surface-400-600/40 preset-tonal-surface"
+                    class="btn btn-sm btn-reflow min-h-11 shrink-0 gap-1.5 preset-tonal-surface"
                     aria-disabled={upcomingCalendarExporting || undefined}
                     aria-busy={upcomingCalendarExporting}
                     onclick={() =>
@@ -15841,10 +16154,10 @@
                   type="button"
                   data-translated-only-filter
                   aria-pressed={viewTranslatedOnly}
-                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${
                     viewTranslatedOnly
-                      ? "border-primary-500/60 preset-tonal-primary"
-                      : "border-surface-400-600/40 preset-tonal-surface"
+                      ? "preset-tonal-primary"
+                      : "preset-tonal-surface"
                   }`}
                   onclick={() => {
                     if (view === "saved") {
@@ -15941,10 +16254,10 @@
                         type="button"
                         data-setting-place-pill={opt.value}
                         aria-pressed={active}
-                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                        class={`btn btn-xs btn-reflow min-h-9 ${
                           active
-                            ? "border-primary-500/70 preset-filled-primary-500"
-                            : "border-surface-400-600/40 preset-tonal-surface"
+                            ? "border-secondary-500/70 preset-filled-secondary-500"
+                            : "preset-tonal-surface"
                         }`}
                         onclick={() => toggleSettingPlaceForView(view, opt.value)}
                       >
@@ -15956,7 +16269,7 @@
                         type="button"
                         data-setting-place-pill={activeSettingPlace.trim()}
                         aria-pressed={true}
-                        class="btn btn-xs btn-reflow min-h-9 border border-primary-500/70 preset-filled-primary-500"
+                        class="btn btn-xs btn-reflow min-h-9 border-secondary-500/70 preset-filled-secondary-500"
                         onclick={() =>
                           toggleSettingPlaceForView(view, activeSettingPlace.trim())}
                       >
@@ -15983,10 +16296,10 @@
                         type="button"
                         data-setting-period-pill={opt.value}
                         aria-pressed={active}
-                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                        class={`btn btn-xs btn-reflow min-h-9 ${
                           active
-                            ? "border-primary-500/70 preset-filled-primary-500"
-                            : "border-surface-400-600/40 preset-tonal-surface"
+                            ? "border-secondary-500/70 preset-filled-secondary-500"
+                            : "preset-tonal-surface"
                         }`}
                         onclick={() => toggleSettingPeriodForView(view, opt.value)}
                       >
@@ -15998,7 +16311,7 @@
                         type="button"
                         data-setting-period-pill={activeSettingPeriod.trim()}
                         aria-pressed={true}
-                        class="btn btn-xs btn-reflow min-h-9 border border-primary-500/70 preset-filled-primary-500"
+                        class="btn btn-xs btn-reflow min-h-9 border-secondary-500/70 preset-filled-secondary-500"
                         onclick={() =>
                           toggleSettingPeriodForView(view, activeSettingPeriod.trim())}
                       >
@@ -16021,8 +16334,58 @@
                   {/each}
                 </datalist>
         {/snippet}
+        {#snippet moodStrictnessSlider(
+          id: string,
+          value: MoodStrictness,
+          onChange: (next: MoodStrictness) => void,
+          scope: "discover" | "shortlist",
+        )}
+          {@const activeOption =
+            MOOD_STRICTNESS_OPTIONS.find((opt) => opt.value === value) ??
+            MOOD_STRICTNESS_OPTIONS[0]}
+          <div
+            data-mood-strictness-control={scope}
+            class="flex flex-col gap-1 text-xs text-surface-700-300 sm:min-w-56"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <label for={id} class="font-medium text-surface-800-200">
+                Strictness: <span class="text-secondary-700-300">{activeOption.label}</span>
+              </label>
+              <span class="text-xs text-surface-700-300">
+                {activeOption.description}
+              </span>
+            </div>
+            <input
+              {id}
+              type="range"
+              min="0"
+              max="2"
+              step="1"
+              data-mood-strictness-slider={scope}
+              value={moodStrictnessToSliderValue(value)}
+              aria-valuetext={`${activeOption.label} — ${activeOption.description}`}
+              class="w-full cursor-pointer accent-secondary-500"
+              oninput={(event) =>
+                onChange(
+                  sliderValueToMoodStrictness(
+                    Number(event.currentTarget.value),
+                  ),
+                )}
+            />
+            <div
+              class="flex items-center justify-between text-xs text-surface-700-300"
+              aria-hidden="true"
+            >
+              {#each MOOD_STRICTNESS_OPTIONS as opt (opt.value)}
+                <span class={opt.value === value ? "font-semibold text-secondary-700-300" : ""}>
+                  {opt.label}
+                </span>
+              {/each}
+            </div>
+          </div>
+        {/snippet}
         {#snippet searchControls()}
-          <div class={`flex min-w-0 w-full flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end ${view === "discover" ? "" : "xl:max-w-2xl"}`}>
+          <div class={`flex min-w-0 w-full flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end ${view === "discover" ? "" : "xl:max-w-md"}`}>
                 {@render searchBox()}
                 {@render genreFilter()}
                 {@render excludeGenreFilter()}
@@ -16059,6 +16422,82 @@
                   <option value="release_asc">Soonest release</option>
                   <option value="contrast">Outside your comfort zone</option>
                 </LabeledSelect>
+                {@const activeDiscoverMoodPaceCount =
+                  discoverMoods.length + (discoverPace !== "" ? 1 : 0)}
+                <details
+                  data-discover-mood-pace-disclosure
+                  class="w-full rounded-container bg-surface-50-950/60 px-3 py-1.5"
+                >
+                  <summary
+                    data-discover-mood-pace-summary
+                    class="focus-ring flex min-h-8 cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-surface-800-200"
+                  >
+                    <span class="flex items-center gap-2">
+                      <span>Mood &amp; Pace</span>
+                      {#if activeDiscoverMoodPaceCount > 0}
+                        <span class="badge badge-sm preset-filled-secondary-500 tabular-nums">
+                          {activeDiscoverMoodPaceCount} active
+                        </span>
+                      {/if}
+                    </span>
+                    <ChevronDown size={15} aria-hidden="true" class="shrink-0 opacity-75" />
+                  </summary>
+                  <div class="mt-3 flex flex-col gap-3">
+                    <div
+                      role="group"
+                      aria-label="Filter recommendations by pace"
+                      data-discover-pace-filters
+                      class="flex flex-wrap items-center gap-1.5"
+                    >
+                      <span class="text-xs font-medium text-surface-700-300">Pace:</span>
+                      {#each PACE_OPTIONS as opt (opt.value)}
+                        <button
+                          type="button"
+                          data-discover-pace-pill={opt.value}
+                          aria-pressed={discoverPace === opt.value}
+                          class={`btn btn-xs btn-reflow min-h-9 ${
+                            discoverPace === opt.value
+                              ? "border-secondary-500/70 preset-filled-secondary-500"
+                              : "preset-tonal-surface"
+                          }`}
+                          onclick={() => toggleDiscoverPace(opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      {/each}
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Filter recommendations by mood"
+                      data-discover-mood-filters
+                      class="flex flex-wrap items-center gap-1.5"
+                    >
+                      <span class="text-xs font-medium text-surface-700-300">Moods:</span>
+                      {#each MOOD_OPTIONS as opt (opt.value)}
+                        {@const active = discoverMoods.includes(opt.value)}
+                        <button
+                          type="button"
+                          data-discover-mood-pill={opt.value}
+                          aria-pressed={active}
+                          class={`btn btn-xs btn-reflow min-h-9 ${
+                            active
+                              ? "border-secondary-500/70 preset-filled-secondary-500"
+                              : "preset-tonal-surface"
+                          }`}
+                          onclick={() => toggleDiscoverMood(opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      {/each}
+                    </div>
+                    {@render moodStrictnessSlider(
+                      "discover-mood-strictness",
+                      discoverMoodStrictness,
+                      setDiscoverMoodStrictness,
+                      "discover",
+                    )}
+                  </div>
+                </details>
               {/if}
           </div>
         {/snippet}
@@ -16122,7 +16561,7 @@
               {@render savedViews()}
             </FilterSlot>
             <FilterSlot show={shortlistPanel === "export"} id="shortlist-panel-export">
-              <section aria-label="Print and export" class="flex flex-wrap items-center gap-2 rounded-2xl border border-surface-300-700/70 bg-surface-50-950/90 p-4">
+              <section aria-label="Print and export" class="flex flex-wrap items-center gap-2 rounded-container bg-surface-50-950/60 p-4">
                 <button
                   type="button"
                   data-shortlist-print-checklist-btn
@@ -16220,6 +16659,9 @@
                   <option value="author">Author A–Z</option>
                   <option value="shortest">Shortest first</option>
                   <option value="longest">Longest first</option>
+                  <option value="ddc">Dewey (DDC)</option>
+                  <option value="lcc">Library of Congress (LCC)</option>
+                  <option value="call_number">Call number</option>
                 </LabeledSelect>
                 <button
                   type="button"
@@ -16249,7 +16691,7 @@
                 {/if}
             </div>
             <FilterSlot show={shortlistFilterMenuOpen} id="shortlist-filter-menu">
-              <div class="flex flex-col gap-4 rounded-2xl border border-surface-200-800 p-4">
+              <div class="flex flex-col gap-4 rounded-container p-4 bg-surface-500/10">
                 {#each SHORTLIST_FILTER_GROUPS as group (group.label)}
                   <div role="group" aria-label={`Show ${group.label.toLowerCase()} filters`}>
                     <p class="mb-2 text-xs font-medium text-surface-700-300">{group.label}</p>
@@ -16409,10 +16851,10 @@
                   type="button"
                   data-shortlist-owned-only
                   aria-pressed={savedOwnedOnly}
-                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${
                     savedOwnedOnly
-                      ? "border-primary-500/60 preset-tonal-primary"
-                      : "border-surface-400-600/40 preset-tonal-surface"
+                      ? "preset-tonal-primary"
+                      : "preset-tonal-surface"
                   }`}
                   onclick={() => setSavedOwnedOnly(!savedOwnedOnly)}
                 >
@@ -16422,10 +16864,10 @@
                   type="button"
                   data-shortlist-on-loan-only
                   aria-pressed={savedOnLoanOnly}
-                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${
                     savedOnLoanOnly
                       ? "border-warning-500/60 preset-tonal-warning"
-                      : "border-surface-400-600/40 preset-tonal-surface"
+                      : "preset-tonal-surface"
                   }`}
                   onclick={() => setSavedOnLoanOnly(!savedOnLoanOnly)}
                 >
@@ -16435,10 +16877,10 @@
                   type="button"
                   data-shortlist-on-hold-only
                   aria-pressed={savedOnHoldOnly}
-                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${
                     savedOnHoldOnly
-                      ? "border-primary-500/60 preset-tonal-primary"
-                      : "border-surface-400-600/40 preset-tonal-surface"
+                      ? "preset-tonal-primary"
+                      : "preset-tonal-surface"
                   }`}
                   onclick={() => setSavedOnHoldOnly(!savedOnHoldOnly)}
                 >
@@ -16503,7 +16945,7 @@
                 {#if shortlistShelfAuditSummary}
                   <div
                     data-shortlist-shelf-audit-summary
-                    class="flex w-full flex-wrap items-center gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 px-3 py-1.5 text-xs text-surface-700-300"
+                    class="flex w-full flex-wrap items-center gap-2 rounded-container bg-surface-500/10 px-3 py-1.5 text-xs text-surface-700-300"
                   >
                     <span class="font-semibold text-surface-900-100">
                       Shelf audit ({savedShelfLocationFilter.trim()}):
@@ -16572,16 +17014,16 @@
                     data-shortlist-pace-filters
                     class="flex flex-wrap items-center gap-1.5"
                   >
-                    <span class="text-xs font-medium text-surface-700-300">Pace:</span>
+                    <span class="text-xs font-medium text-surface-800-200">Pace:</span>
                     {#each PACE_OPTIONS as opt (opt.value)}
                       <button
                         type="button"
                         data-shortlist-pace-pill={opt.value}
                         aria-pressed={savedPace === opt.value}
-                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                        class={`btn btn-xs btn-reflow min-h-9 ${
                           savedPace === opt.value
-                            ? "border-primary-500/70 preset-filled-primary-500"
-                            : "border-surface-400-600/40 preset-tonal-surface"
+                            ? "border-secondary-500/70 preset-filled-secondary-500"
+                            : "preset-tonal-surface"
                         }`}
                         onclick={() => toggleSavedPace(opt.value)}
                       >
@@ -16597,17 +17039,17 @@
                     data-shortlist-mood-filters
                     class="flex flex-wrap items-center gap-1.5"
                   >
-                    <span class="text-xs font-medium text-surface-700-300">Moods:</span>
+                    <span class="text-xs font-medium text-surface-800-200">Moods:</span>
                     {#each MOOD_OPTIONS as opt (opt.value)}
                       {@const active = savedMoods.includes(opt.value)}
                       <button
                         type="button"
                         data-shortlist-mood-pill={opt.value}
                         aria-pressed={active}
-                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                        class={`btn btn-xs btn-reflow min-h-9 ${
                           active
-                            ? "border-primary-500/70 preset-filled-primary-500"
-                            : "border-surface-400-600/40 preset-tonal-surface"
+                            ? "border-secondary-500/70 preset-filled-secondary-500"
+                            : "preset-tonal-surface"
                         }`}
                         onclick={() => toggleSavedMood(opt.value)}
                       >
@@ -16615,6 +17057,17 @@
                       </button>
                     {/each}
                   </div>
+              </FilterSlot>
+              <FilterSlot
+                show={shortlistFilterShown("pace") || shortlistFilterShown("moods")}
+                class="w-full"
+              >
+                {@render moodStrictnessSlider(
+                  "shortlist-mood-strictness",
+                  savedMoodStrictness,
+                  setSavedMoodStrictness,
+                  "shortlist",
+                )}
               </FilterSlot>
               <FilterSlot show={shortlistFilterShown("missing")} class="w-full">
                 <div data-shortlist-metadata-audit class="flex flex-col gap-2 text-xs text-surface-700-300">
@@ -16639,10 +17092,10 @@
                           type="button"
                           data-shortlist-missing-pill="any"
                           aria-pressed={savedMissingMetadata === "any"}
-                          class={`btn btn-xs btn-reflow min-h-9 border tabular-nums ${
+                          class={`btn btn-xs btn-reflow min-h-9 tabular-nums ${
                             savedMissingMetadata === "any"
-                              ? "border-primary-500/70 preset-filled-primary-500"
-                              : "border-surface-400-600/40 preset-tonal-surface"
+                              ? "border-secondary-500/70 preset-filled-secondary-500"
+                              : "preset-tonal-surface"
                           }`}
                           onclick={() => {
                             savedMissingMetadata =
@@ -16658,10 +17111,10 @@
                             type="button"
                             data-shortlist-missing-pill={opt.field}
                             aria-pressed={active}
-                            class={`btn btn-xs btn-reflow min-h-9 border tabular-nums ${
+                            class={`btn btn-xs btn-reflow min-h-9 tabular-nums ${
                               active
-                                ? "border-primary-500/70 preset-filled-primary-500"
-                                : "border-surface-400-600/40 preset-tonal-surface"
+                                ? "border-secondary-500/70 preset-filled-secondary-500"
+                                : "preset-tonal-surface"
                             }`}
                             onclick={() => {
                               savedMissingMetadata = active ? "" : opt.field;
@@ -16743,7 +17196,7 @@
             style:opacity={discoverPanel.current}
           >
             <div class="min-h-0 min-w-0" class:overflow-hidden={discoverPanel.current < 1}>
-              <div class="mb-5 rounded-2xl border border-surface-200-800 p-4 sm:p-5">
+              <div class="mb-5 rounded-container p-4 sm:p-5 bg-surface-50-950/60">
                 {@render searchControls()}
               </div>
               {@render savedViews()}
@@ -16756,10 +17209,10 @@
           <section
             aria-label="Active tag filters"
             data-shortlist-active-tag-bar
-            class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-surface-200-800 preset-tonal-surface px-4 py-2 text-sm text-surface-700-300"
+            class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-container bg-surface-50-950/60 px-4 py-2 text-sm text-surface-800-200"
           >
             <div class="flex min-w-0 flex-wrap items-center gap-2">
-              <p class="shrink-0 text-xs font-medium text-surface-700-300">
+              <p class="shrink-0 text-xs font-medium text-surface-800-200">
                 Showing {shortlistBooks.length} {shortlistBooks.length === 1 ? "book" : "books"}
               </p>
               {#each savedSelectedTags as includedTag (includedTag)}
@@ -16790,7 +17243,7 @@
             <button
               type="button"
               data-clear-shortlist-tag
-              class="focus-ring inline-flex min-h-11 shrink-0 items-center px-2 text-xs font-medium text-primary-600-400 hover:underline"
+              class="focus-ring inline-flex min-h-11 shrink-0 items-center px-2 text-xs font-medium text-primary-700-300 hover:underline"
               onclick={clearSavedTagFilters}
             >{savedSelectedTags.length + savedExcludedTags.length > 1 ? "Clear tags" : "Clear tag"}</button>
           </section>
@@ -16816,7 +17269,7 @@
           <section
             aria-label="Excluded genres"
             data-excluded-genres-bar
-            class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-surface-200-800 preset-tonal-surface px-4 py-2"
+            class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-container bg-surface-500/10 px-4 py-2"
           >
             <div class="flex min-w-0 flex-wrap items-center gap-2">
               <span class="text-xs font-medium text-surface-700-300">Excluding:</span>
@@ -16961,7 +17414,7 @@
             <button
               type="button"
               data-clear-source-filter
-              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
               onclick={() => selectDiscoverSource(null)}
             >
               Clear source
@@ -17000,7 +17453,7 @@
             <button
               type="button"
               data-clear-similar-filter
-              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
               onclick={() => selectDiscoverSimilar(null)}
             >
               Clear similar filter
@@ -17026,7 +17479,7 @@
               <button
                 type="button"
                 data-semantic-settings-link
-                class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+                class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
                 onclick={goToEmbeddingSettings}
               >
                 Open Settings
@@ -17035,7 +17488,7 @@
             <button
               type="button"
               data-semantic-switch-literal
-              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
               onclick={() => setSearchModeForView(view, "literal")}
             >
               Switch to literal search
@@ -17057,7 +17510,7 @@
             <button
               type="button"
               data-manage-followed-authors
-              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
               onclick={goToFollowedAuthorsSettings}
             >
               Manage followed authors in Settings
@@ -17073,15 +17526,20 @@
               options={[
                 { value: "all", label: "All" },
                 { value: "maybe_later", label: "Maybe later" },
+                { value: "waiting", label: "Waiting" },
                 { value: "rejected", label: "Passed" },
                 { value: "dnf", label: "Did not finish" },
                 { value: "read", label: `Read (${workspaceReadCount})` },
               ]}
               onSelect={(next) => selectDecisionFilter(next)}
             />
-            {#if decisionFilter === "maybe_later" || decisionFilter === "all"}
+            {#if decisionFilter === "waiting"}
               <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
-                <strong>Maybe later</strong> never expires — books set aside are permanently hidden from Discover and weekly digests until you shortlist, mark read, pass, or return them to Discover.
+                <strong>Waiting</strong> holds books snoozed until a future return date and shortlisted books in started series waiting to finish. Expired return dates resurface automatically in Discover or your Shortlist.
+              </p>
+            {:else if decisionFilter === "maybe_later" || decisionFilter === "all"}
+              <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
+                <strong>Maybe later</strong> without a return date never expires — add a return date to snooze a book in Waiting so it resurfaces automatically.
               </p>
             {:else if decisionFilter === "dnf"}
               <div class="mt-3 flex flex-wrap items-center gap-2.5">
@@ -17089,7 +17547,7 @@
                   type="button"
                   data-dnf-revisit-filter
                   aria-pressed={dnfRevisitLaterOnly}
-                  class={`btn btn-sm min-h-9 ${dnfRevisitLaterOnly ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                  class={`btn btn-sm min-h-9 ${dnfRevisitLaterOnly ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
                   onclick={() => (dnfRevisitLaterOnly = !dnfRevisitLaterOnly)}
                 >
                   Revisit later
@@ -17110,7 +17568,7 @@
           <section
             bind:this={digestReviewSectionEl}
             in:fade={{ duration: motionDuration(260) }}
-            class="mb-6 flex flex-col gap-4 border border-secondary-500/25 preset-tonal-secondary p-4 sm:flex-row sm:items-center sm:justify-between"
+            class="mb-6 flex flex-col gap-4 preset-tonal-secondary p-4 sm:flex-row sm:items-center sm:justify-between rounded-container"
             aria-label="Digest review"
           >
             <div class="flex items-start gap-3">
@@ -17139,7 +17597,7 @@
         {#if viewInitialLoading && viewVisibleBooks.length > 0}
           <p
             aria-hidden="true"
-            class="mb-3 flex items-center gap-2 text-xs font-medium text-surface-600-400"
+            class="mb-3 flex items-center gap-2 text-xs font-medium text-surface-700-300"
           >
             <RefreshCw size={13} class="animate-spin" />
             <span>{view === "decisions" ? "Updating past decisions…" : "Updating recommendations…"}</span>
@@ -17191,7 +17649,7 @@
             aria-label="Spotlight pick"
             data-shortlist-spotlight
             in:fade={{ duration: motionDuration(220) }}
-            class="mb-6 rounded-container border border-primary-500/25 preset-tonal-primary p-4 shadow-sm sm:p-5"
+            class="mb-6 rounded-container preset-tonal-primary p-4 shadow-sm sm:p-5"
           >
             <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
               <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-primary-700-300">
@@ -17208,7 +17666,7 @@
               </button>
             </div>
             <div class="flex flex-col items-start gap-4 sm:flex-row">
-              <div class="relative aspect-[2/3] w-24 shrink-0 overflow-hidden rounded-base border border-surface-300-700 bg-surface-200-800">
+              <div class="relative aspect-[2/3] w-24 shrink-0 overflow-hidden rounded-base bg-surface-500/10">
                 {#if spotlightBook.cover_url}
                   <img
                     class="h-full w-full object-cover"
@@ -17219,7 +17677,7 @@
                     onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
                   />
                 {:else}
-                  <div class="grid h-full w-full place-items-center text-surface-600-400">
+                  <div class="grid h-full w-full place-items-center text-surface-700-300">
                     <BookOpen size={24} aria-hidden="true" />
                   </div>
                 {/if}
@@ -17336,19 +17794,23 @@
             {@const isUpcomingRelease = isBookUpcomingRelease(book.published_on, book.published_kind, undefined, book.first_publication_year)}
             {@const pageCountLabel = (view === "discover" || view === "saved") && typeof book.page_count === "number" && book.page_count > 0 ? `${book.page_count} pages` : null}
             {@const savedWaitLabel = view === "saved" ? formatSavedWaitTime(book.saved_at) : null}
-            {@const decisionLabel = book.status === "maybe_later" ? "Maybe later" : book.status === "rejected" ? "Passed" : book.status === "dnf" ? "Did not finish" : "Read"}
-            {@const decisionVariant = book.status === "maybe_later" || book.status === "dnf" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success"}
+            {@const decisionLabel = book.series_held ? "Waiting" : book.status === "maybe_later" ? (book.defer_until ? "Waiting" : "Maybe later") : book.status === "rejected" ? "Passed" : book.status === "dnf" ? "Did not finish" : "Read"}
+            {@const decisionVariant = book.series_held || book.status === "maybe_later" || book.status === "dnf" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success"}
             {@const isPastDecision = book.status === "maybe_later" || book.status === "rejected" || book.status === "dnf"}
             {@const isContrastCard = view === "discover" && !digestVisible && discoverSort === "contrast" && book.status === "recommended"}
             {@const contrastChips = isContrastCard ? extractContrastChips(book.explanation) : []}
             {@const rationaleLabel = book.status === "rejected" ? "Why Bookward showed this" : book.status === "maybe_later" || book.status === "dnf" ? "Why Bookward suggested this" : isContrastCard ? "Why this stretches your taste" : "Why this might be for you"}
             {@const synopsisText = (book.synopsis ?? "").trim()}
-            {@const formattedRank = Number(book.score).toFixed(1)}
+            {@const matchScore = Math.round(Number(book.score))}
+            {@const isTopPick = view === "discover" && index === 0 && !digestVisible && discoverSort === "score" && !discoverRankedBySimilarity && viewVisibleBooks.length > 1 && book.status === "recommended"}
+            {@const topPickReasons = isTopPick ? ((book.explanation ?? []).length > 0 ? (book.explanation ?? []).slice(0, 3) : book.reason ? [book.reason] : []) : []}
             <div
               animate:flip={{ duration: motionDuration(360) }}
               class={showReleaseMonthGroups
                 ? "contents"
-                : "min-w-0"}
+                : isTopPick
+                  ? "min-w-0 lg:col-span-full"
+                  : "min-w-0"}
             >
               {#if groupHeader}
                 <div
@@ -17360,7 +17822,7 @@
                     data-release-month-heading={groupHeader.key}
                     class="text-lg font-semibold tracking-tight text-surface-950-50 sm:text-xl"
                   >{groupHeader.label}</h2>
-                  <span class="text-xs font-medium text-surface-600-400">
+                  <span class="text-xs font-medium text-surface-700-300">
                     {groupHeader.count} {groupHeader.count === 1 ? "book" : "books"}
                   </span>
                 </div>
@@ -17373,14 +17835,21 @@
                       enabled: view === "discover" && book.status === "recommended",
                     }}
                     out:fade={{ duration: motionDuration(160) }}
-                    class={`relative isolate card group grid h-full min-w-0 grid-cols-1 bg-surface-50-950/60 shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
+                    class={`relative isolate card group grid h-full min-w-0 grid-cols-1 bg-surface-50-950/60 shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden ${isTopPick ? "sm:grid-cols-[min(15rem,40%)_minmax(0,1fr)] lg:grid-cols-[min(19rem,40%)_minmax(0,1fr)]" : "sm:grid-cols-[10rem_minmax(0,1fr)]"} ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
                   >
+                    {#if isTopPick && book.cover_url}
+                      <!-- The cover's own colors, softened enough to keep text readable. -->
+                      <div class="pointer-events-none absolute inset-0 -z-10 hidden overflow-hidden rounded-[inherit] sm:block" aria-hidden="true">
+                        <img class="h-full w-full scale-125 object-cover blur-3xl saturate-150" src={book.cover_url} alt="" width="160" height="240" onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)} />
+                        <div class="absolute inset-0 bg-surface-50-950/80"></div>
+                      </div>
+                    {/if}
                     <BookCoverTrigger
                       title={book.title}
                       score={book.score}
                       hasCover={Boolean(book.cover_url)}
                       expanded={detailsBookId === book.id}
-                      class="sm:min-h-60 sm:self-stretch"
+                      class={isTopPick ? "sm:min-h-[22.5rem] sm:self-stretch lg:min-h-[28.5rem]" : "sm:min-h-60 sm:self-stretch"}
                       onclick={() => openBookDetails(book.id)}
                     >
                       {#if book.cover_url}<img
@@ -17396,8 +17865,17 @@
                         />{/if}
                     </BookCoverTrigger>
               {#snippet bookStatus()}
-                  <span class="badge badge-sm preset-filled-primary-500 sm:hidden" title="Relative ranking score, not a probability or star rating">Rank {formattedRank}</span>
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
+                  {#if view === "decisions" && (book.series_held || (book.status === "maybe_later" && book.defer_until))}
+                    <span data-defer-badge={book.id} class="badge badge-sm preset-tonal-secondary">
+                      {deferReasonSummary(book.defer_until, book.defer_reason, book.series_held)}
+                    </span>
+                    <span data-defer-return-badge={book.id} class="badge badge-sm preset-tonal-surface">
+                      {book.series_held || book.defer_return_status === "saved" || book.defer_return_status === "imported"
+                        ? "Returns to Shortlist"
+                        : "Returns to Discover"}
+                    </span>
+                  {/if}
                   {#if view === "decisions" && book.status === "dnf"}
                     {@const dnfReasonLabel = formatDnfReasonLabel(book.dnf_reason)}
                     {#if dnfReasonLabel}
@@ -17437,7 +17915,7 @@
                       onclick={() => leaveBookDetails(() => setSearchForView(view, seriesSearchTerm))}
                     >{book.series_label}</button>{/if}
                   {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => leaveBookDetails(() => setGenreForView(view, next ? canonicalGenreForView(view, genre) : ""))} />{/each}
-                  {#if savedWaitLabel && !(view === "saved" && shortlistSort === "custom")}<span data-saved-age class="text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
+                  {#if savedWaitLabel && !(view === "saved" && shortlistSort === "custom")}<span data-saved-age class="text-xs text-surface-700-300" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
                   {#if view === "discover" && !digestVisible && book.source_id != null && book.source_name && discoverSources.some((source) => source.id === book.source_id)}
                     {@const sourcePressed = effectiveDiscoverSourceId === book.source_id}
@@ -17445,7 +17923,7 @@
                       pressed={sourcePressed}
                       label={book.source_name}
                       ariaLabel={`${book.source_name} source filter`}
-                      activeClass="preset-filled-primary-500"
+                      activeClass="preset-filled-secondary-500"
                       inactiveClass="preset-tonal-primary"
                       onToggle={(next) => leaveBookDetails(() => selectDiscoverSource(next ? book.source_id : null))}
                     />
@@ -17484,12 +17962,12 @@
               {/snippet}
               {#snippet bookFacts()}
                   {#if book.narrator || book.translator}
-                    <div class="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-600-400" data-book-contributor-credits={book.id}>
+                    <div class="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-700-300" data-book-contributor-credits={book.id}>
                       {#if book.narrator}
                         <button
                           type="button"
                           data-narrator-search
-                          class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-sm text-left transition-colors hover:text-primary-600-400"
+                          class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-sm text-left transition-colors hover:text-primary-700-300"
                           aria-label={`Search books narrated by ${book.narrator}`}
                           onclick={() => leaveBookDetails(() => setSearchForView(view, book.narrator ?? ""))}
                         >Narrated by {book.narrator}</button>
@@ -17498,7 +17976,7 @@
                         <button
                           type="button"
                           data-translator-search
-                          class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-sm text-left transition-colors hover:text-primary-600-400"
+                          class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-sm text-left transition-colors hover:text-primary-700-300"
                           aria-label={`Search books translated by ${book.translator}`}
                           onclick={() => leaveBookDetails(() => setSearchForView(view, book.translator ?? ""))}
                         >Translated by {book.translator}</button>
@@ -17506,7 +17984,7 @@
                     </div>
                   {/if}
                   {#if book.original_language || book.country}
-                    <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-600-400" data-book-world-origin={book.id}>
+                    <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-700-300" data-book-world-origin={book.id}>
                       {#if book.original_language}<span>{book.original_language}</span>{/if}{#if book.original_language && book.country}<span aria-hidden="true"> · </span>{/if}{#if book.country}<span>{book.country}</span>{/if}
                     </div>
                   {/if}
@@ -17540,7 +18018,7 @@
                             title="Open Library narrative setting (read-only)"
                             class={`badge badge-sm border text-xs transition ${
                               placeActive
-                                ? "border-primary-500/70 preset-filled-primary-500"
+                                ? "border-secondary-500/70 preset-filled-secondary-500"
                                 : "border-secondary-500/30 preset-tonal-secondary hover:border-secondary-500/60"
                             }`}
                             onclick={() => leaveBookDetails(() => toggleSettingPlaceForView(view, place))}
@@ -17573,7 +18051,7 @@
                             title="Open Library historical period (read-only)"
                             class={`badge badge-sm border text-xs transition ${
                               periodActive
-                                ? "border-primary-500/70 preset-filled-primary-500"
+                                ? "border-secondary-500/70 preset-filled-secondary-500"
                                 : "border-tertiary-500/30 preset-tonal-tertiary hover:border-tertiary-500/60"
                             }`}
                             onclick={() => leaveBookDetails(() => toggleSettingPeriodForView(view, period))}
@@ -17592,6 +18070,40 @@
                       {/each}
                     </div>
                   {/if}
+                  {@render bookMatchedMoodBadges()}
+              {/snippet}
+              {#snippet bookMatchedMoodBadges()}
+                {#if view === "discover" || view === "saved"}
+                  {@const activeMoods = view === "saved" ? savedMoods : discoverMoods}
+                  {@const activePace = view === "saved" ? savedPace : discoverPace}
+                  {@const bookMoods = normalizeMoods(book.moods)}
+                  {@const bookPace = normalizePace(book.pace)}
+                  {@const matchedMoods = activeMoods.filter((m) => bookMoods.includes(m))}
+                  {@const matchedPace = activePace !== "" && bookPace === activePace}
+                  {#if matchedMoods.length > 0 || matchedPace}
+                    <div
+                      class="mt-1.5 flex flex-wrap items-center gap-1"
+                      data-matched-mood-badges={book.id}
+                    >
+                      {#each matchedMoods as mood (mood)}
+                        <span
+                          data-matched-mood-badge={mood}
+                          class="badge badge-sm preset-filled-tertiary-500 text-xs font-medium"
+                        >
+                          {formatMoodLabel(mood)}
+                        </span>
+                      {/each}
+                      {#if matchedPace && bookPace}
+                        <span
+                          data-matched-pace-badge={bookPace}
+                          class="badge badge-sm preset-tonal-tertiary text-xs font-medium"
+                        >
+                          {formatPaceLabel(bookPace)} pace
+                        </span>
+                      {/if}
+                    </div>
+                  {/if}
+                {/if}
               {/snippet}
               {#snippet bookWarnings()}
                 {#if (view === "discover" || view === "saved")}
@@ -17600,7 +18112,7 @@
                   {#if matchedWarnings.length > 0 || savedContentWarnings}
                     <details
                       data-content-warning-badge={book.id}
-                      class="group/cw rounded-lg border border-warning-500/40 bg-warning-500/10 px-3 py-1.5 text-xs text-surface-900-100"
+                      class="group/cw rounded-container bg-warning-500/10 px-3 py-1.5 text-xs text-surface-900-100"
                     >
                       <summary
                         data-content-warning-toggle={book.id}
@@ -17623,7 +18135,7 @@
                             <p class="font-medium text-surface-700-300">Matched personal terms:</p>
                             <ul class="mt-1 flex flex-wrap gap-1.5" data-content-warning-matches={book.id}>
                               {#each matchedWarnings as term (term)}
-                                <li class="rounded-full border border-warning-500/40 bg-surface-50-950/70 px-2.5 py-0.5 text-xs font-medium text-surface-950-50">
+                                <li class="rounded-full bg-surface-500/10 px-2.5 py-0.5 text-xs font-medium text-surface-950-50">
                                   {term}
                                 </li>
                               {/each}
@@ -17655,7 +18167,7 @@
                     if (open !== isExpanded) toggleRecommendationDetails(book.id);
                   }}
                 >
-                  <summary class="flex min-h-10 cursor-pointer list-none items-center gap-2 font-medium text-primary-600-400">
+                  <summary class="flex min-h-10 cursor-pointer list-none items-center gap-2 font-medium text-tertiary-700-300">
                     <Sparkles size={15} /><span>{rationaleLabel}</span><ChevronDown size={15} class="ml-auto transition group-open/details:rotate-180" />
                   </summary>
                   <div>
@@ -17721,7 +18233,7 @@
                         labelClass="text-xs font-semibold text-surface-950-50"
                         error={noteError}
                         errorRole="alert"
-                        errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                        errorClass="text-xs font-medium leading-4 text-error-700-300"
                       >
                         {#snippet children(field)}
                           <textarea
@@ -17789,14 +18301,14 @@
                   {:else if savedNote}
                     <div
                       data-book-note-display={book.id}
-                      class="rounded-lg border border-surface-300-700/50 bg-surface-100-900/50 p-3"
+                      class="rounded-container bg-surface-500/10 p-3"
                     >
                       <div class="flex items-center justify-between gap-2">
-                        <span class="text-xs font-medium text-surface-600-400">Personal note</span>
+                        <span class="text-xs font-medium text-surface-700-300">Personal note</span>
                         <button
                           type="button"
                           data-edit-book-note={book.id}
-                          class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-600-400 hover:underline"
+                          class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-700-300 hover:underline"
                           aria-label={`Edit personal note for ${book.title}`}
                           onclick={() => void openBookNoteEditor(book)}
                         >Edit note</button>
@@ -17822,7 +18334,7 @@
                     method="POST"
                     action="?/decide"
                     data-dnf-reason-form={book.id}
-                    class="mt-2 space-y-2.5 rounded-lg border border-surface-300-700/70 bg-surface-100-900/70 p-3"
+                    class="mt-2 space-y-2.5 rounded-container bg-surface-500/10 p-3"
                     use:enhance={setPending(`dnf-${book.id}`, optimisticDecision)}
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
@@ -17837,7 +18349,7 @@
                           type="button"
                           data-dnf-reason-option={option.value}
                           aria-pressed={dnfDraftReason === option.value}
-                          class={`btn btn-sm min-h-9 px-2.5 text-xs ${dnfDraftReason === option.value ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                          class={`btn btn-sm min-h-9 px-2.5 text-xs ${dnfDraftReason === option.value ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
                           onclick={() => selectDnfDraftReason(option.value)}
                         >{option.label}</button>
                       {/each}
@@ -17885,7 +18397,13 @@
                     </label>
                   {/if}
               {/snippet}
-              <div class="z-10 flex min-w-0 flex-col gap-2 p-3 sm:z-auto sm:gap-2.5 sm:p-4">
+              <div class={`z-10 flex min-w-0 flex-col gap-2 p-3 sm:z-auto ${isTopPick ? "sm:gap-4 sm:p-6 lg:p-8" : "sm:gap-2.5 sm:p-4"}`}>
+                {#if isTopPick}
+                  <div class="flex flex-wrap items-end gap-3">
+                    {#if book.cover_url}<img class="w-28 rounded-base object-cover shadow-xl sm:hidden" src={book.cover_url} alt="" width="112" height="168" onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)} />{/if}
+                    <p class="text-sm font-semibold text-tertiary-700-300" data-top-pick>Your top match</p>
+                  </div>
+                {/if}
               {#if view === "saved" && shortlistSort === "custom"}
                 {@const globalShortlistPos = globalShortlistPositionById.get(book.id) ?? index + 1}
                 {@const totalShortlistPositions = allShortlistCustomOrder.length}
@@ -17984,21 +18502,31 @@
               {/if}
                 <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-surface-700-300">
                 {@render bookSelect()}
+                  <span class="badge preset-filled-tertiary-500 text-sm font-semibold tabular-nums sm:hidden" title="Relative ranking score, not a probability or star rating">Match {matchScore}</span>
                 {@render bookStatus()}
                   {#if savedWaitLabel && shortlistSort !== "custom"}<span data-saved-age title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                 </div>
                 <div class="min-w-0">
-                  <h2 class="text-reflow line-clamp-2 text-xl font-semibold tracking-tight text-surface-950-50">{book.title}</h2>
+                  <h2 class={`text-reflow font-semibold tracking-tight text-surface-950-50 ${isTopPick ? "line-clamp-3 text-2xl sm:text-3xl lg:text-4xl" : "line-clamp-2 text-xl"}`}>{book.title}</h2>
                 {@render bookAuthor()}
                 </div>
                 {@render bookWarnings()}
                 {#if synopsisText}
-                  <p class="line-clamp-2 text-sm leading-6 text-surface-800-200">{synopsisText}</p>
+                  <p class={`text-surface-800-200 ${isTopPick ? "line-clamp-4 max-w-prose text-base leading-7" : "line-clamp-2 text-sm leading-6"}`}>{synopsisText}</p>
                 {/if}
+                {#if topPickReasons.length > 0}
+                  <div class="max-w-prose" data-top-pick-reasons>
+                    <h3 class="flex items-center gap-2 text-sm font-semibold text-tertiary-700-300"><Sparkles size={15} aria-hidden="true" /> {rationaleLabel}</h3>
+                    <ul class="mt-1.5 list-disc space-y-1 pl-5 text-sm leading-6 text-surface-800-200 marker:text-tertiary-500">
+                      {#each topPickReasons as reasonItem, reasonIndex (`${reasonIndex}-${reasonItem}`)}<li>{reasonItem}</li>{/each}
+                    </ul>
+                  </div>
+                {/if}
+                {@render bookMatchedMoodBadges()}
                 {#if view === "saved" && (book.tags ?? []).length > 0}
                   <ul class="flex flex-wrap gap-1.5" aria-label={`Tags for ${book.title}`} data-book-card-tags={book.id}>
                     {#each book.tags ?? [] as tag (tag)}
-                      <li class="rounded-lg border border-surface-300-700/70 px-2 py-0.5 text-xs text-surface-800-200">{tag}</li>
+                      <li class="rounded-container px-2 py-0.5 text-xs text-surface-800-200 bg-surface-500/10">{tag}</li>
                     {/each}
                   </ul>
                 {/if}
@@ -18024,6 +18552,15 @@
                       aria-haspopup="dialog"
                       onclick={() => openBookDetails(book.id)}
                     ><SlidersHorizontal size={15} aria-hidden="true" /> Details</button>
+                    <button
+                      type="button"
+                      data-card-action="snooze"
+                      class={`btn btn-sm btn-reflow min-h-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                      aria-label={`Snooze ${book.title} until a later date`}
+                      aria-expanded={openDeferBookId === book.id}
+                      title="Snooze until a future date without losing your shortlist rank"
+                      onclick={() => toggleDeferPicker(book)}
+                    ><Clock size={15} aria-hidden="true" /> Snooze</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
@@ -18040,8 +18577,17 @@
                     </form>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`later-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="maybe_later" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="later" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Maybe later on ${book.title}`} title="Maybe later — never expires; hides from Discover and digests until you act on it in History" aria-busy={isPending(`later-${book.id}`)}>{#if isPending(`later-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Clock size={16} />{/if}</button>
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="maybe_later" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="later" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Maybe later on ${book.title}`} title="Maybe later — hides from Discover and digests; use Snooze to set a return date" aria-busy={isPending(`later-${book.id}`)}>{#if isPending(`later-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Clock size={16} />{/if}</button>
                     </form>
+                    <button
+                      type="button"
+                      data-card-action="snooze"
+                      class={`btn btn-sm btn-reflow min-h-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                      aria-label={`Snooze ${book.title} until a later date`}
+                      aria-expanded={openDeferBookId === book.id}
+                      title="Snooze until a future return date"
+                      onclick={() => toggleDeferPicker(book)}
+                    >Snooze</button>
                     <button
                       type="button"
                       data-card-action="details"
@@ -18100,7 +18646,7 @@
                               method="POST"
                               action="?/decide"
                               data-dnf-reason-form={book.id}
-                              class="mt-2 space-y-2.5 rounded-lg border border-surface-300-700/70 bg-surface-100-900/70 p-2.5"
+                              class="mt-2 space-y-2.5 rounded-container bg-surface-500/10 p-2.5"
                               use:enhance={setPending(`dnf-${book.id}`, (formData) => {
                                 close(true);
                                 return optimisticDecision(formData);
@@ -18119,7 +18665,7 @@
                                     type="button"
                                     data-dnf-reason-option={option.value}
                                     aria-pressed={dnfDraftReason === option.value}
-                                    class={`btn btn-sm min-h-8 px-2.5 text-xs ${dnfDraftReason === option.value ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                                    class={`btn btn-sm min-h-8 px-2.5 text-xs ${dnfDraftReason === option.value ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
                                     onclick={() => selectDnfDraftReason(option.value)}
                                   >{option.label}</button>
                                 {/each}
@@ -18270,11 +18816,30 @@
                       {/snippet}
                     </PopoverDialog>
                   {:else}
-                    {#if isPastDecision}
+                    {#if book.series_held && book.series_name}
+                      {@const heldSeriesKey = book.held_series_key ?? canonicalSeriesKey(book.series_name)}
+                      <form method="POST" action="?/releaseSeriesHold" use:enhance={setPending(`release-series-${book.id}`)}>
+                        <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                        <input type="hidden" name="key" value={heldSeriesKey} />
+                        <input type="hidden" name="name" value={book.series_name} />
+                        <button
+                          type="submit"
+                          data-card-action="wake-series"
+                          class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                          aria-label={`Wake ${book.title} by releasing hold on ${book.series_name}`}
+                          aria-disabled={isPending(`release-series-${book.id}`)}
+                          aria-busy={isPending(`release-series-${book.id}`)}
+                        >{#if isPending(`release-series-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Wake now</button>
+                      </form>
+                    {:else if isPastDecision}
+                    {@const isTimedDeferral = book.status === "maybe_later" && Boolean(book.defer_until)}
+                    {@const returnsToShortlist = isTimedDeferral && (book.defer_return_status === "saved" || book.defer_return_status === "imported")}
+                    {#if !returnsToShortlist}
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
                     </form>
+                    {/if}
                     <button
                       in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
                       type="button"
@@ -18286,8 +18851,18 @@
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} title={isBookRestorable(book) ? "Return to Discover" : disabledRestoreMessage(book)} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return</button>
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class={`btn btn-sm btn-reflow min-h-10 ${isTimedDeferral ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-label={isTimedDeferral ? `Wake ${book.title} now` : `Return to Discover: ${book.title}`} title={returnsToShortlist ? "Return to Shortlist now" : isBookRestorable(book) ? "Return to Discover" : disabledRestoreMessage(book)} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} {isTimedDeferral ? "Wake now" : "Return"}</button>
                     </form>
+                    {#if isTimedDeferral}
+                      <button
+                        type="button"
+                        data-card-action="reschedule"
+                        class={`btn btn-sm btn-reflow min-h-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                        aria-label={`Change return date for ${book.title}`}
+                        aria-expanded={openDeferBookId === book.id}
+                        onclick={() => toggleDeferPicker(book)}
+                      ><Clock size={15} aria-hidden="true" /> Change date</button>
+                    {/if}
                     {/if}
                     <button
                       type="button"
@@ -18299,6 +18874,72 @@
                     ><SlidersHorizontal size={15} aria-hidden="true" /> Details</button>
                   {/if}
                 </div>
+                {#if openDeferBookId === book.id}
+                  {@const presets = deferralPresets(book.published_on)}
+                  <form
+                    method="POST"
+                    action="?/decide"
+                    data-defer-picker={book.id}
+                    class="mt-2 flex flex-col gap-2.5 rounded-container bg-surface-500/10 p-3"
+                    use:enhance={setPending(`later-${book.id}`, optimisticDecision)}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                    <input type="hidden" name="id" value={book.id} />
+                    <input type="hidden" name="status" value="maybe_later" />
+                    <input type="hidden" name="defer_reason" value={deferDraftReason} />
+                    <input type="hidden" name="timezone" value={Intl.DateTimeFormat().resolvedOptions().timeZone} />
+                    {#if view === "discover" && book.recommendation_run_id}
+                      <input type="hidden" name="run_id" value={book.recommendation_run_id} />
+                    {/if}
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <span class="text-xs font-semibold text-surface-900-100">
+                        {book.defer_until ? "Change return date" : view === "saved" ? "Snooze from shortlist until" : "Return to Discover on"}
+                      </span>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5">
+                      {#each presets as preset (preset.key)}
+                        <button
+                          type="button"
+                          data-defer-preset={preset.key}
+                          aria-pressed={deferDraftDate === preset.deferUntil && deferDraftReason === preset.deferReason}
+                          class={`btn btn-xs min-h-8 ${deferDraftDate === preset.deferUntil && deferDraftReason === preset.deferReason ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+                          onclick={() => {
+                            deferDraftDate = preset.deferUntil;
+                            deferDraftReason = preset.deferReason;
+                          }}
+                        >{preset.label}</button>
+                      {/each}
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2">
+                      <input
+                        type="date"
+                        name="defer_until"
+                        data-defer-date-input={book.id}
+                        min={localDayIso(1)}
+                        required
+                        aria-label={`Return date for ${book.title}`}
+                        class="input min-h-9 w-44 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface focus-ring"
+                        value={deferDraftDate}
+                        oninput={(event) => {
+                          deferDraftDate = event.currentTarget.value;
+                          deferDraftReason = "date";
+                        }}
+                      />
+                      <button
+                        type="submit"
+                        data-defer-submit={book.id}
+                        class="btn btn-sm btn-reflow min-h-9 preset-filled-primary-500"
+                        aria-disabled={isPending(`later-${book.id}`)}
+                        aria-busy={isPending(`later-${book.id}`)}
+                      >{book.defer_until ? "Update date" : "Snooze"}</button>
+                      <button
+                        type="button"
+                        class="btn btn-sm min-h-9 preset-tonal-surface"
+                        onclick={() => (openDeferBookId = null)}
+                      >Cancel</button>
+                    </div>
+                  </form>
+                {/if}
                 {#if librarrChunkError && librarrChunkErrorBook?.id === book.id && librarrConnected}
                   <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <InlineAlert size="sm" message={librarrChunkError} />
@@ -18329,12 +18970,14 @@
                     bookId={book.id}
                     title={book.title}
                     author={book.author}
+                    coverUrl={book.cover_url}
+                    matchScore={matchScore}
                     opener={detailsOpener}
                     notice={transientNotice ? { id: transientNotice.id, message: transientNotice.message, isError: formIsError } : null}
                     onClose={closeBookDetails}
                   >
                     <div class="flex flex-col gap-3">
-                      <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-surface-600-400 sm:text-sm">
+                      <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-surface-700-300 sm:text-sm">
                 {@render bookBadges()}
                       </div>
                 {@render bookFacts()}
@@ -18400,12 +19043,6 @@
                       onSuccess={announceActionSuccess}
                       onError={announceActionError}
                     />
-                    <CopyCitationControl
-                      book={book}
-                      controlId={`shortlist-${book.id}`}
-                      onSuccess={announceActionSuccess}
-                      onError={announceActionError}
-                    />
                     {/if}
                     <ExternalLookupControl
                       book={book}
@@ -18424,7 +19061,7 @@
                       <span
                         data-book-award-badge={`discover-${book.id}-${award.id}`}
                         data-award-honor-level={award.honor_level}
-                        class="inline-flex min-h-8 max-w-full items-center rounded-lg border border-warning-500/45 px-2.5 py-0.5 text-xs font-medium preset-tonal-warning text-warning-950-50"
+                        class="inline-flex min-h-8 max-w-full items-center rounded-container px-2.5 py-0.5 text-xs font-medium preset-tonal-warning text-warning-950-50"
                       >
                         <span class="truncate max-w-56">{formatAwardBadgeText(award)}</span>
                       </span>
@@ -18473,7 +19110,7 @@
                         labelClass="text-xs font-semibold text-surface-950-50"
                         error={cwError}
                         errorRole="alert"
-                        errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                        errorClass="text-xs font-medium leading-4 text-error-700-300"
                       >
                         {#snippet children(field)}
                           <textarea
@@ -18574,16 +19211,16 @@
                       {#each bookTags as tag (tag)}
                         <span
                           data-book-tag-chip={tag}
-                          class="inline-flex items-center gap-1 rounded-lg border border-surface-300-700/70 bg-surface-100-900/60 px-2 py-0.5 text-xs font-medium text-surface-900-100"
+                          class="inline-flex items-center gap-1 rounded-container bg-surface-500/10 px-2 py-0.5 text-xs font-medium text-surface-900-100"
                         >
-                          <Tag size={11} class="shrink-0 text-surface-600-400" aria-hidden="true" />
+                          <Tag size={11} class="shrink-0 text-surface-700-300" aria-hidden="true" />
                           <span>{tag}</span>
                           <button
                             type="button"
                             data-remove-book-tag={`${book.id}:${tag}`}
                             aria-label={`Remove ${tag} tag from ${book.title}`}
                             disabled={tagsPending}
-                            class="focus-ring -mr-0.5 inline-flex size-6 items-center justify-center rounded text-surface-600-400 transition-colors hover:text-surface-950-50 disabled:opacity-50"
+                            class="focus-ring -mr-0.5 inline-flex size-6 items-center justify-center rounded text-surface-700-300 transition-colors hover:text-surface-950-50 disabled:opacity-50"
                             onclick={() => void handleRemoveBookTag(book, tag)}
                           >
                             <X size={12} aria-hidden="true" />
@@ -18608,7 +19245,7 @@
                       <form
                         novalidate
                         data-book-tags-form={book.id}
-                        class="mt-2 rounded-lg border border-surface-300-700/60 bg-surface-100-900/50 p-2.5"
+                        class="mt-2 rounded-container bg-surface-500/10 p-2.5"
                         onsubmit={(event) => {
                           event.preventDefault();
                           void submitBookTagAdd(book);
@@ -18621,7 +19258,7 @@
                           class="grid gap-1"
                           error={tagError}
                           errorRole="alert"
-                          errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                          errorClass="text-xs font-medium leading-4 text-error-700-300"
                         >
                           {#snippet children(field)}
                             <input
@@ -18669,7 +19306,7 @@
                         </div>
                       </form>
                     {:else if tagError}
-                      <p role="alert" class="mt-1 text-[11px] font-medium leading-4 text-error-600-400">{tagError}</p>
+                      <p role="alert" class="mt-1 text-xs font-medium leading-4 text-error-700-300">{tagError}</p>
                     {/if}
                   </div>
                 {/if}
@@ -18693,8 +19330,13 @@
                   />
                 </div>
                     </section>
-                    <section class="border-t border-surface-300-700/50 pt-4">
-                      <h3 class="mb-3 text-sm font-semibold text-surface-950-50">Your copy and book info</h3>
+                    <details class="group/tools border-t border-surface-300-700/50 pt-2" data-details-group>
+                      <summary class="focus-ring flex min-h-11 cursor-pointer list-none items-center gap-3 rounded-base">
+                        <h3 class="text-sm font-semibold text-surface-950-50">Your copy</h3>
+                        <span class="truncate text-xs text-surface-700-300">Ownership, format, loans and shelf</span>
+                        <ChevronDown size={16} class="ml-auto shrink-0 transition group-open/tools:rotate-180" aria-hidden="true" />
+                      </summary>
+                      <div class="pb-2 pt-2">
                   <div class="flex flex-wrap items-center gap-2 pt-1" data-book-owned-format-controls={book.id}>
                     <button
                       type="button"
@@ -18705,10 +19347,10 @@
                       aria-label={bookOwned
                         ? `Owned · Mark ${book.title} as not owned`
                         : `Mark ${book.title} as owned`}
-                      class={`btn btn-xs btn-reflow min-h-9 border ${
+                      class={`btn btn-xs btn-reflow min-h-9 ${
                         bookOwned
-                          ? "border-primary-500/60 preset-tonal-primary"
-                          : "border-surface-400-600/40 preset-tonal-surface"
+                          ? "preset-tonal-primary"
+                          : "preset-tonal-surface"
                       }`}
                       onclick={() => void updateBookOwnedAndFormat(book, { owned: !bookOwned })}
                     >
@@ -18752,9 +19394,13 @@
                       acquisitionSource={book.acquisition_source}
                       acquiredAt={book.acquired_at}
                       purchasePrice={book.purchase_price}
+                      replacementValue={book.replacement_value}
                       copyCondition={book.copy_condition}
                       inventoryStatus={book.inventory_status}
                       lastVerifiedAt={book.last_verified_at}
+                      dispositionStatus={book.disposition_status}
+                      deaccessionedAt={book.deaccessioned_at}
+                      disposalProceeds={book.disposal_proceeds}
                       activeLoan={book.active_loan}
                       shelfDatalistId="shortlist-shelf-locations"
                       sourceDatalistId="shortlist-acquisition-sources"
@@ -18765,6 +19411,11 @@
                       copyCount={book.copy_count ?? (book.copies?.length ?? 0)}
                       bookFormat={bookFormat || null}
                       isbn={book.isbn13 ?? book.isbn10 ?? null}
+                      workDdc={book.work_ddc ?? null}
+                      workLcc={book.work_lcc ?? null}
+                      effectiveDdc={book.ddc ?? null}
+                      effectiveLcc={book.lcc ?? null}
+                      effectiveCallNumber={book.call_number ?? null}
                       copiesPending={pendingBookCopyIds.has(book.id)}
                       copiesError={bookCopyErrors[book.id] ?? ""}
                       onCreateCopy={(input) => createBookCopy(book, input)}
@@ -18772,6 +19423,20 @@
                       onPromoteCopy={(copyId) => promoteBookCopy(book, copyId)}
                       onDeleteCopy={(copyId) => deleteBookCopy(book, copyId)}
                     />
+                  </div>
+                <div class="mt-3">
+                {@render bookCoverPicker()}
+                </div>
+                      </div>
+                    </details>
+                    <details class="group/tools border-t border-surface-300-700/50 pt-2" data-details-group>
+                      <summary class="focus-ring flex min-h-11 cursor-pointer list-none items-center gap-3 rounded-base">
+                        <h3 class="text-sm font-semibold text-surface-950-50">About this book</h3>
+                        <span class="truncate text-xs text-surface-700-300">Mood, awards, credits, origin and citation</span>
+                        <ChevronDown size={16} class="ml-auto shrink-0 transition group-open/tools:rotate-180" aria-hidden="true" />
+                      </summary>
+                      <div class="pb-2 pt-2">
+                  <div class="mb-4 flex flex-wrap items-center gap-2">
                     <BookMoodPaceControls
                       itemId={book.id}
                       scope="shortlist"
@@ -18808,13 +19473,13 @@
                       onDelete={(componentId) =>
                         deleteBookComponent(book, componentId)}
                     />
+                    <CopyCitationControl
+                      book={book}
+                      controlId={`shortlist-${book.id}`}
+                      onSuccess={announceActionSuccess}
+                      onError={announceActionError}
+                    />
                   </div>
-                <div class="mt-3">
-                {@render bookCoverPicker()}
-                </div>
-                    </section>
-                    <section class="border-t border-surface-300-700/50 pt-4">
-                      <h3 class="mb-3 text-sm font-semibold text-surface-950-50">Credits and origin</h3>
                   <div
                     class="grid grid-cols-1 gap-3 sm:grid-cols-2"
                     data-book-contributor-controls={book.id}
@@ -18996,9 +19661,10 @@
                     </label>
                   </div>
                   {#if bookMetaError}
-                    <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{bookMetaError}</p>
+                    <p role="alert" class="text-xs font-medium leading-4 text-error-700-300">{bookMetaError}</p>
                   {/if}
-                    </section>
+                      </div>
+                    </details>
                 {/if}
                   </BookDetailsModal>
                 {/if}
@@ -19006,22 +19672,22 @@
                   </article>
             </div>
           {:else}
-            {#if viewUnhydratedLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true">
+            {#if viewUnhydratedLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-sm text-surface-700-300" aria-busy="true">
                 <RefreshCw size={17} class="animate-spin" />{view === "decisions" ? "Loading past decisions…" : view === "saved" ? "Loading your shortlist…" : "Loading recommendations…"}
               </div>
-            {:else if viewHydrationError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
+            {:else if viewHydrationError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-center">
                 <InlineAlert message={viewHydrationError} />
                 <button type="button" data-slice-retry={viewHydrationTarget} class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => retrySliceHydration(viewHydrationTarget)}><RefreshCw size={14} /> Try again</button>
               </div>
-            {:else if viewInitialLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true">
+            {:else if viewInitialLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-sm text-surface-700-300" aria-busy="true">
                 <RefreshCw size={17} class="animate-spin" />{view === "decisions" ? "Loading past decisions…" : view === "saved" ? "Searching your shortlist…" : viewHasFilter ? "Searching recommendations…" : "Loading recommendations…"}
               </div>
             {:else if viewHasMoreBooks}
-              {#if !viewPaginationError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-2 preset-tonal-surface p-8 text-center">
+              {#if !viewPaginationError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-2 bg-surface-50-950/60 p-8 text-center">
                   <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "decisions" ? (decisionFilter === "maybe_later" ? "More deferred books available" : decisionFilter === "rejected" ? "More passed books available" : decisionFilter === "dnf" ? "More did not finish books available" : "More past decisions available") : view === "saved" ? "More matching shortlist books available" : viewHasFilter ? "More matching recommendations available" : "More recommendations available"}</h2>
                   <p class="max-w-md text-sm leading-6 text-surface-700-300">{view === "decisions" ? "You cleared this loaded page. Load the next page of decisions below to keep browsing." : view === "saved" ? "You cleared this loaded page. Load the next page of shortlist results below to keep browsing." : "You cleared this loaded page. Load the next page of recommendations below to keep browsing."}</p>
                 </div>{/if}
-            {:else if viewEmptyError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
+            {:else if viewEmptyError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-center">
                 <InlineAlert message={viewEmptyError} />
                 <button
                   type="button"
@@ -19044,7 +19710,7 @@
                   aria-busy={view === "discover" ? discoverSessionStarting || discoverLoading : view === "decisions" ? decisionsLoading : view === "saved" ? savedSemanticLoading || savedSemanticPending : false}
                 ><RefreshCw size={14} class={(view === "discover" && (discoverSessionStarting || discoverLoading)) || (view === "decisions" && decisionsLoading) || (view === "saved" && (savedSemanticLoading || savedSemanticPending)) ? "animate-spin" : ""} aria-hidden="true" /> Try again</button>
               </div>
-            {:else if !(view === "decisions" && decisionFilter === "dnf" && (importedDnfLoading || Boolean(importedDnfError) || filteredImportedDnfItems.length > 0))}<div in:scale={{ duration: motionDuration(260) }} class="card col-span-full flex min-h-72 flex-col items-center justify-center gap-4 border-dashed preset-tonal-surface p-8 text-center">
+            {:else if !(view === "decisions" && decisionFilter === "dnf" && (importedDnfLoading || Boolean(importedDnfError) || filteredImportedDnfItems.length > 0))}<div in:scale={{ duration: motionDuration(260) }} class="card col-span-full flex min-h-72 flex-col items-center justify-center gap-4 border-dashed bg-surface-50-950/60 p-8 text-center">
                 <span class="grid size-14 place-items-center rounded-full preset-tonal-primary">
                   {#if view === "discover" && !viewHasFilter && !digestRequested && !digestVisible && isPreparingDiscover}
                     <RefreshCw size={24} class="animate-spin" />
@@ -19071,7 +19737,7 @@
                       <button
                         type="button"
                         data-empty-followed-history
-                        class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface"
+                        class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
                         onclick={() => {
                           decisionFilter = "read";
                           go("decisions");
@@ -19082,7 +19748,7 @@
                       <button
                         type="button"
                         data-empty-followed-settings
-                        class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface"
+                        class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
                         onclick={goToFollowedAuthorsSettings}
                       >
                         Manage in Settings
@@ -19092,7 +19758,7 @@
                       <button
                         type="button"
                         data-show-all-sources
-                        class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface"
+                        class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
                         onclick={() => selectDiscoverSource(null)}
                       >
                         Show all sources
@@ -19199,7 +19865,7 @@
               aria-busy="true"
               data-imported-dnf-section
             >
-              <div class="card flex min-h-24 items-center justify-center gap-3 preset-tonal-surface p-6 text-sm text-surface-700-300">
+              <div class="card flex min-h-24 items-center justify-center gap-3 bg-surface-50-950/60 p-6 text-sm text-surface-700-300">
                 <RefreshCw size={16} class="animate-spin" aria-hidden="true" />
                 Loading imported did not finish books…
               </div>
@@ -19210,7 +19876,7 @@
               aria-label="Imported from trackers"
               data-imported-dnf-section
             >
-              <div class="card flex flex-col items-center justify-center gap-3 preset-tonal-surface p-6 text-center">
+              <div class="card flex flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-6 text-center">
                 <InlineAlert message={importedDnfError} />
                 <button
                   type="button"
@@ -19349,7 +20015,7 @@
           >
             {#if readingHistoryChunkError}
               <div
-                class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center"
+                class="card flex min-h-48 flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-center"
               >
                 <InlineAlert message={readingHistoryChunkError} />
                 <button
@@ -19363,7 +20029,7 @@
               </div>
             {:else}
               <div
-                class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
+                class="card flex min-h-48 items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-sm text-surface-700-300"
                 aria-busy="true"
               >
                 <RefreshCw size={17} class="animate-spin" />Loading your read books…
@@ -19491,7 +20157,7 @@
               </section>
               {#if sourcesChunkError}
                 <div
-                  class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center"
+                  class="card flex min-h-48 flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-center"
                 >
                   <InlineAlert message={sourcesChunkError} />
                   <button
@@ -19505,7 +20171,7 @@
                 </div>
               {:else}
                 <div
-                  class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
+                  class="card flex min-h-48 items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-sm text-surface-700-300"
                   aria-busy="true"
                 >
                   <RefreshCw size={17} class="animate-spin" />Loading sources…
@@ -19587,7 +20253,7 @@
               </section>
               {#if settingsChunkError}
                 <div
-                  class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center"
+                  class="card flex min-h-48 flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-center"
                 >
                   <InlineAlert message={settingsChunkError} />
                   <button
@@ -19601,7 +20267,7 @@
                 </div>
               {:else}
                 <div
-                  class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
+                  class="card flex min-h-48 items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-sm text-surface-700-300"
                   aria-busy="true"
                 >
                   <RefreshCw size={17} class="animate-spin" />Loading settings…
@@ -19615,12 +20281,12 @@
   </main>
 
   <nav
-    class="sticky inset-x-0 bottom-0 z-40 mt-auto flex flex-wrap border-t preset-filled-surface-50-950 pb-[env(safe-area-inset-bottom)] md:hidden"
+    class="sticky inset-x-0 bottom-0 z-40 mt-auto flex flex-wrap bg-surface-50-950/70 text-surface-950-50 backdrop-blur-xl pb-[env(safe-area-inset-bottom)] md:hidden"
     aria-label="Mobile navigation"
   >
     {#each navItems as item}{@const Icon = item.icon}<button
         type="button"
-        class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-1 py-1.5 text-xs disabled:pointer-events-none disabled:opacity-45 sm:px-1.5 ${activeView === item.id ? "text-primary-600-400" : "text-surface-700-300"}`}
+        class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-1 py-1.5 text-xs disabled:pointer-events-none disabled:opacity-45 sm:px-1.5 ${activeView === item.id ? "font-semibold text-secondary-700-300" : "text-surface-800-200"}`}
         aria-current={activeView === item.id ? "page" : undefined}
         disabled={restoreFenced && item.id !== "settings"}
         onclick={() => go(item.id)}
@@ -19630,7 +20296,7 @@
         /><span class="flex items-center gap-0.5">{item.shortLabel}{#if item.id === "saved"}<span class="badge badge-sm px-1 preset-tonal-secondary">{shortlistTotalCount}</span>{/if}</span>{#if activeView === item.id}<span
             in:scale={{ duration: motionDuration(150) }}
             out:fade={{ duration: motionDuration(90) }}
-            class="absolute bottom-1 size-1 rounded-full preset-filled-primary-500"
+            class="absolute bottom-1 size-1 rounded-full preset-filled-secondary-500"
             aria-hidden="true"
           ></span>{/if}</button
       >{/each}

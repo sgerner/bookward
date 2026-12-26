@@ -2,7 +2,11 @@ import type { SubmitFunction } from "$app/forms";
 import type { BackupStatus } from "#lib/backup-status.js";
 import type { BookFormat } from "#lib/book-format.js";
 import type { BookLoan } from "#lib/book-loans.js";
-import type { CopyCondition, InventoryStatus } from "#lib/shelf-acquisition.js";
+import type {
+  CopyCondition,
+  DispositionStatus,
+  InventoryStatus,
+} from "#lib/shelf-acquisition.js";
 import type { BookAward } from "#lib/book-awards.js";
 import type { BookComponent } from "#lib/book-components.js";
 import type { BookCopy } from "#lib/book-copies.js";
@@ -402,6 +406,18 @@ export type ReadCompletion = {
 };
 
 export type BookQuoteLocationType = "page" | "chapter" | "percent";
+export type BookQuoteReviewState = "active" | "mastered" | "archived";
+export type BookQuoteReviewStateFilter =
+  | ""
+  | "all"
+  | BookQuoteReviewState
+  | "retired";
+export type BookQuoteReviewAction =
+  | "soon"
+  | "later"
+  | "someday"
+  | "master"
+  | "archive";
 
 export type BookQuote = {
   id: number;
@@ -414,6 +430,11 @@ export type BookQuote = {
   created_at: string;
   updated_at: string;
   last_surfaced_at?: string | null;
+  review_state?: BookQuoteReviewState;
+  review_interval_days?: number;
+  review_count?: number;
+  next_review_at?: string | null;
+  last_reviewed_at?: string | null;
 };
 
 export type QuoteThemeTagCount = {
@@ -498,12 +519,21 @@ export type ReadingHistoryItem = {
   country?: string | null;
   audio_minutes?: number | null;
   shelf_location?: string | null;
+  work_ddc?: string | null;
+  work_lcc?: string | null;
+  ddc?: string | null;
+  lcc?: string | null;
+  call_number?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  replacement_value?: string | null;
   copy_condition?: CopyCondition | null;
   inventory_status?: InventoryStatus | null;
   last_verified_at?: string | null;
+  disposition_status?: DispositionStatus | null;
+  deaccessioned_at?: string | null;
+  disposal_proceeds?: string | null;
   recommended_by?: string | null;
   moods?: BookMood[];
   pace?: BookPace | null;
@@ -543,6 +573,7 @@ export type StartedSeriesSummaryItem = {
   upcoming_count: number;
   next_candidate_title: string | null;
   next_candidate_volume: string | null;
+  is_held?: boolean;
   note?: string;
   note_updated_at?: string | null;
 };

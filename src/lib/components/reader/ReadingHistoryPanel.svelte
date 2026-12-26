@@ -122,7 +122,7 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import { flushSync, onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, BookOpen, Check, ChevronDown, ChevronUp, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, SlidersHorizontal, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, X } from "@lucide/svelte";
+  import { ArrowRight, Bookmark, BookOpen, Check, ChevronDown, ChevronUp, ListOrdered, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, SlidersHorizontal, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, Wrench, X } from "@lucide/svelte";
   import {
     CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
     MAX_CONTENT_WARNINGS_NOTE_LENGTH,
@@ -139,6 +139,8 @@
   } from "#lib/filter-presets.js";
   import { focusFirstInvalidControl } from "#lib/form-errors.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
+  import SegmentedTabs from "#lib/components/SegmentedTabs.svelte";
+  import FilterSlot from "./FilterSlot.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
   import DuplicateReviewModal from "./DuplicateReviewModal.svelte";
   import type { MergeReadResponse } from "#lib/reading-history-duplicates.js";
@@ -189,6 +191,7 @@
     MAX_BOOK_QUOTE_TEXT_LENGTH,
     MAX_ENTITY_NOTE_LENGTH,
     formatQuoteLocationBadge,
+    formatQuoteReviewDate,
     formatQuoteTimestamp,
     parseBookQuoteLocation,
     parseBookQuoteNote,
@@ -417,6 +420,8 @@
   import type {
     BookQuote,
     BookQuoteLocationType,
+    BookQuoteReviewAction,
+    BookQuoteReviewStateFilter,
     BookQuoteSearchResult,
     QuoteThemeTagCount,
     OptimisticFactory,
@@ -839,7 +844,10 @@
   let readingHistoryAuthorFilter = $state<string | null>(null);
   let readingHistoryYearFilter = $state<ReadingHistoryYearFilter>("all");
   let readingHistorySeriesFilter = $state<string | null>(null);
-  let tasteSummaryOpen = $state(true);
+  let historyTab = $state<"books" | "stats">("books");
+  let moreFiltersOpen = $state(false);
+  let savedViewsOpen = $state(false);
+  let toolsOpen = $state(false);
   const followedAuthorKeySet = $derived(
     buildFollowedAuthorKeySet(followedAuthors),
   );
@@ -895,6 +903,10 @@
   let readingHistoryMoodFilters = $state<BookMood[]>([]);
   let readingHistoryMissingFilter = $state<MissingMetadataFilter>("");
   let metadataAuditOpen = $state(false);
+  // A missing-details filter opens Tools, where it is shown; the reader can still close it.
+  $effect(() => {
+    if (readingHistoryMissingFilter !== "") toolsOpen = true;
+  });
   let readingHistorySettingPlaceFilter = $state("");
   let readingHistorySettingPeriodFilter = $state("");
   let pendingReadMetadataIds = $state<Set<number>>(new Set());
@@ -970,11 +982,15 @@
   let quotesSearchResults = $state<BookQuoteSearchResult[]>([]);
   let quotesSearchTotal = $state(0);
   let quotesSearchError = $state("");
+  let quotesSearchReviewState = $state<
+    Exclude<BookQuoteReviewStateFilter, "all">
+  >("");
   let quotesSearchRequestSeq = 0;
   let quotesSearchAbortController: AbortController | null = null;
   let quoteThemeTags = $state<QuoteThemeTagCount[]>([]);
   let quoteThemeTagsRequestSeq = 0;
   let quoteThemeTagsAbortController: AbortController | null = null;
+  let restoringQuoteId = $state<number | null>(null);
 
   const MAX_QUOTE_IMPORT_BYTES = 10_000_000;
   let quotesImportOpen = $state(false);
@@ -992,6 +1008,13 @@
 
   let resurfacedQuote = $state<BookQuoteSearchResult | null>(null);
   let resurfacedQuoteTotal = $state(0);
+  let resurfacedQuoteDueCount = $state(0);
+  let resurfacedQuoteRetiredCount = $state(0);
+  let resurfacedQuoteMasteredCount = $state(0);
+  let resurfacedQuoteArchivedCount = $state(0);
+  let resurfacedQuoteIsDue = $state(true);
+  let resurfacedQuoteNextDueAt = $state<string | null>(null);
+  let previewUpcomingQuote = $state(false);
   let resurfacedQuoteState = $state<"idle" | "loading" | "ready" | "error">("idle");
   let resurfacedQuoteError = $state("");
   let resurfacedQuoteRequestSeq = 0;
@@ -1531,6 +1554,7 @@
   async function runQuotesSearch(
     rawQuery: string,
     rawTag: string = quotesSearchTag,
+    rawReviewState: Exclude<BookQuoteReviewStateFilter, "all"> = quotesSearchReviewState,
   ) {
     const seq = ++quotesSearchRequestSeq;
     quotesSearchAbortController?.abort();
@@ -1554,6 +1578,9 @@
     const trimmedTag = rawTag.trim().toLowerCase();
     if (trimmedTag) {
       params.set("tag", trimmedTag);
+    }
+    if (rawReviewState) {
+      params.set("review_state", rawReviewState);
     }
     params.set("limit", "50");
 
@@ -1590,10 +1617,49 @@
     }
   }
 
+  function formatQuoteReviewActionAnnouncement(
+    action: BookQuoteReviewAction,
+    reviewedQuote?: BookQuoteSearchResult | null,
+  ): string {
+    const state = reviewedQuote?.review_state;
+    const expected =
+      action === "master" ? "mastered" : action === "archive" ? "archived" : "active";
+    if (state && state !== expected) {
+      return `Quote was already ${state} and was not changed.`;
+    }
+    if (action === "master") {
+      return "Quote marked as mastered and removed from resurfacing.";
+    }
+    if (action === "archive") {
+      return "Quote archived and removed from resurfacing.";
+    }
+    const days = reviewedQuote?.review_interval_days;
+    if (typeof days === "number" && days > 0) {
+      return `Quote scheduled for review in ${days} ${days === 1 ? "day" : "days"}.`;
+    }
+    return "Quote review schedule updated.";
+  }
+
+  // Quote buttons disable or unmount while a request runs, dropping focus to
+  // the page. Put it back, unless the reader has already moved elsewhere.
+  async function refocusQuoteControl(...selectors: string[]) {
+    await tick();
+    if (document.activeElement && document.activeElement !== document.body) return;
+    for (const selector of selectors) {
+      const target = document.querySelector<HTMLElement>(`${selector}:not(:disabled)`);
+      if (target) {
+        target.focus();
+        return;
+      }
+    }
+  }
+
   async function loadResurfacedQuote(options?: {
     excludeId?: number | null;
     markSurfaced?: boolean;
     tag?: string;
+    quoteId?: number | null;
+    action?: BookQuoteReviewAction;
   }) {
     const seq = ++resurfacedQuoteRequestSeq;
     resurfacedQuoteAbortController?.abort();
@@ -1605,13 +1671,26 @@
       seq !== resurfacedQuoteRequestSeq ||
       generation !== readingHistoryGeneration ||
       requestCacheKey !== activeCacheKey;
+    const focusedControl = document.activeElement?.closest("[data-rediscover-quote-card]")
+      ? document.activeElement
+      : null;
+    const refocusSelectors = [
+      ...(focusedControl?.hasAttribute("data-rediscover-quote-next")
+        ? ["[data-rediscover-quote-next]"]
+        : []),
+      "[data-rediscover-quote-card]",
+      "[data-rediscover-quote-empty]",
+    ];
 
     resurfacedQuoteState = "loading";
     resurfacedQuoteError = "";
 
     const excludeId =
       options?.excludeId && options.excludeId > 0 ? options.excludeId : null;
-    const isAdvance = Boolean(options?.markSurfaced);
+    const action = options?.action ?? null;
+    const quoteId =
+      options?.quoteId && options.quoteId > 0 ? options.quoteId : null;
+    const isPost = Boolean(options?.markSurfaced) || action !== null;
     const activeTag = (
       options?.tag !== undefined ? options.tag : quotesSearchTag
     )
@@ -1620,13 +1699,21 @@
 
     try {
       let response: Response;
-      if (isAdvance) {
+      if (isPost) {
         const postBody: Record<string, unknown> = {};
         if (excludeId !== null) {
           postBody.exclude_id = excludeId;
         }
         if (activeTag) {
           postBody.tag = activeTag;
+        }
+        if (action !== null && quoteId !== null) {
+          postBody.quote_id = quoteId;
+          postBody.action = action;
+          // Lets the engine ignore a rating from an out-of-date card.
+          if (resurfacedQuote?.id === quoteId) {
+            postBody.review_count = resurfacedQuote.review_count ?? 0;
+          }
         }
         response = await fetch("/api/quotes/resurface", {
           method: "POST",
@@ -1655,6 +1742,13 @@
       const payload = (await response.json().catch(() => ({}))) as {
         quote?: BookQuoteSearchResult | null;
         total?: number;
+        due_count?: number;
+        retired_count?: number;
+        mastered_count?: number;
+        archived_count?: number;
+        is_due?: boolean;
+        next_due_at?: string;
+        reviewed_quote?: BookQuoteSearchResult | null;
         message?: string;
         detail?: string;
       };
@@ -1672,6 +1766,36 @@
           : resurfacedQuote
             ? 1
             : 0;
+      resurfacedQuoteDueCount =
+        typeof payload.due_count === "number"
+          ? payload.due_count
+          : resurfacedQuoteTotal;
+      resurfacedQuoteMasteredCount =
+        typeof payload.mastered_count === "number" ? payload.mastered_count : 0;
+      resurfacedQuoteArchivedCount =
+        typeof payload.archived_count === "number" ? payload.archived_count : 0;
+      resurfacedQuoteRetiredCount =
+        typeof payload.retired_count === "number"
+          ? payload.retired_count
+          : resurfacedQuoteMasteredCount + resurfacedQuoteArchivedCount;
+      resurfacedQuoteIsDue =
+        typeof payload.is_due === "boolean"
+          ? payload.is_due
+          : Boolean(resurfacedQuote && resurfacedQuoteDueCount > 0);
+      resurfacedQuoteNextDueAt = payload.next_due_at ?? null;
+      if (action !== null) {
+        previewUpcomingQuote = false;
+        announceActionSuccess?.(
+          formatQuoteReviewActionAnnouncement(action, payload.reviewed_quote),
+        );
+        if (quotesSearchOpen) {
+          void runQuotesSearch(
+            quotesSearchQuery,
+            quotesSearchTag,
+            quotesSearchReviewState,
+          );
+        }
+      }
       resurfacedQuoteState = "ready";
     } catch (error) {
       if (controller.signal.aborted || isStale()) return;
@@ -1681,14 +1805,89 @@
       );
       resurfacedQuoteState = "error";
     }
+    if (focusedControl) await refocusQuoteControl(...refocusSelectors);
   }
 
   function selectQuotesThemeTag(tag: string) {
     const normalized = tag.trim().toLowerCase();
     const nextTag = normalized && quotesSearchTag === normalized ? "" : normalized;
     quotesSearchTag = nextTag;
-    void runQuotesSearch(quotesSearchQuery, nextTag);
+    previewUpcomingQuote = false;
+    void runQuotesSearch(quotesSearchQuery, nextTag, quotesSearchReviewState);
     void loadResurfacedQuote({ markSurfaced: false, tag: nextTag });
+  }
+
+  function selectQuotesReviewState(
+    nextState: Exclude<BookQuoteReviewStateFilter, "all">,
+  ) {
+    quotesSearchReviewState = nextState;
+    void runQuotesSearch(quotesSearchQuery, quotesSearchTag, nextState);
+  }
+
+  async function restoreQuoteToActive(match: BookQuoteSearchResult) {
+    if (restoringQuoteId !== null) return;
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    restoringQuoteId = match.id;
+    try {
+      const response = await fetch(
+        `/api/reading-history/${match.read_id}/quotes/${match.id}`,
+        {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify({ review_state: "active" }),
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        quote?: BookQuote;
+        quotes?: BookQuote[];
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Quote could not be restored."),
+        );
+      }
+      if (
+        generation !== readingHistoryGeneration ||
+        requestCacheKey !== activeCacheKey
+      ) {
+        return;
+      }
+      if (Array.isArray(payload.quotes)) {
+        applyBookQuotesUpdate(requestCacheKey, match.read_id, payload.quotes, true);
+      }
+      announceActionSuccess?.("Quote restored to active review.");
+      void runQuotesSearch(
+        quotesSearchQuery,
+        quotesSearchTag,
+        quotesSearchReviewState,
+      );
+      void loadResurfacedQuote({ markSurfaced: false, tag: quotesSearchTag });
+      void refocusQuoteControl(
+        `[data-quotes-review-state-chip="${quotesSearchReviewState}"]`,
+      );
+    } catch (error) {
+      if (
+        generation !== readingHistoryGeneration ||
+        requestCacheKey !== activeCacheKey
+      ) {
+        return;
+      }
+      announceActionError?.(
+        clientFetchErrorMessage(error, "Quote could not be restored."),
+      );
+    } finally {
+      if (restoringQuoteId === match.id) {
+        restoringQuoteId = null;
+        // After a failure the button is still there and enabled again.
+        void refocusQuoteControl(`[data-restore-quote="${match.id}"]`);
+      }
+    }
   }
 
   async function toggleQuotesSearchPanel() {
@@ -1696,7 +1895,11 @@
     if (quotesSearchOpen) {
       void loadQuoteThemeTags();
       if (quotesSearchState === "idle") {
-        void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
+        void runQuotesSearch(
+          quotesSearchQuery,
+          quotesSearchTag,
+          quotesSearchReviewState,
+        );
       }
       if (resurfacedQuoteState === "idle") {
         void loadResurfacedQuote({ markSurfaced: false, tag: quotesSearchTag });
@@ -1724,7 +1927,9 @@
     const hadTag = Boolean(quotesSearchTag);
     quotesSearchQuery = "";
     quotesSearchTag = "";
-    void runQuotesSearch("", "");
+    quotesSearchReviewState = "";
+    previewUpcomingQuote = false;
+    void runQuotesSearch("", "", "");
     if (hadTag) {
       void loadResurfacedQuote({ markSurfaced: false, tag: "" });
     }
@@ -3902,6 +4107,13 @@
         ...("shelf_location" in payload
           ? { shelf_location: payload.shelf_location ?? null }
           : {}),
+        ...("work_ddc" in payload ? { work_ddc: payload.work_ddc ?? null } : {}),
+        ...("work_lcc" in payload ? { work_lcc: payload.work_lcc ?? null } : {}),
+        ...("ddc" in payload ? { ddc: payload.ddc ?? null } : {}),
+        ...("lcc" in payload ? { lcc: payload.lcc ?? null } : {}),
+        ...("call_number" in payload
+          ? { call_number: payload.call_number ?? null }
+          : {}),
         ...("acquisition_source" in payload
           ? { acquisition_source: payload.acquisition_source ?? null }
           : {}),
@@ -3911,6 +4123,9 @@
         ...("purchase_price" in payload
           ? { purchase_price: payload.purchase_price ?? null }
           : {}),
+        ...("replacement_value" in payload
+          ? { replacement_value: payload.replacement_value ?? null }
+          : {}),
         ...("copy_condition" in payload
           ? { copy_condition: payload.copy_condition ?? null }
           : {}),
@@ -3919,6 +4134,15 @@
           : {}),
         ...("last_verified_at" in payload
           ? { last_verified_at: payload.last_verified_at ?? null }
+          : {}),
+        ...("disposition_status" in payload
+          ? { disposition_status: payload.disposition_status ?? null }
+          : {}),
+        ...("deaccessioned_at" in payload
+          ? { deaccessioned_at: payload.deaccessioned_at ?? null }
+          : {}),
+        ...("disposal_proceeds" in payload
+          ? { disposal_proceeds: payload.disposal_proceeds ?? null }
           : {}),
       });
       announceActionSuccess(successMessage);
@@ -4595,6 +4819,8 @@
       readingHistoryFormatFilter = "";
     }
     readingHistoryMissingFilter = field;
+    historyTab = "books";
+    toolsOpen = true;
     metadataAuditOpen = true;
     immediate = false;
     await tick();
@@ -4777,6 +5003,41 @@
     ),
   );
 
+  // Filters that sit behind "More filters", so its button can say how many are on.
+  const moreFiltersCount = $derived(
+    [
+      activeReadingHistorySourceFilter !== "all",
+      activeReadingHistoryIncludedTags.length > 0,
+      activeReadingHistoryExcludedTags.length > 0,
+      readingHistoryExclusionFilter !== "all",
+      readingHistoryOwnedOnly,
+      readingHistoryOnLoanOnly,
+      readingHistoryOnHoldOnly,
+      Boolean(readingHistoryShelfFilter.trim()),
+      readingHistoryInventoryFilter !== "all",
+      Boolean(readingHistoryConditionFilter),
+      Boolean(readingHistoryAcquisitionSourceFilter.trim()),
+      Boolean(readingHistoryRecommendedByFilter.trim()),
+      Boolean(readingHistoryPaceFilter),
+      readingHistoryMoodFilters.length > 0,
+      Boolean(readingHistorySettingPlaceFilter),
+      Boolean(readingHistorySettingPeriodFilter),
+    ].filter(Boolean).length,
+  );
+  // Filters picked on the Stats tab that have no control on the Books tab.
+  const statsOnlyFilterActive = $derived(
+    readingHistoryLengthFilter !== "all" ||
+      readingHistoryGenreFilter !== null ||
+      readingHistoryAuthorFilter !== null ||
+      readingHistoryYearFilter !== "all",
+  );
+
+  async function showFilteredBooks() {
+    historyTab = "books";
+    await tick();
+    document.getElementById("reading-history-tab-books")?.focus();
+  }
+
   function toggleStarBandFilter(band: ReadingHistoryStarBandKey) {
     readingHistoryRatingFilter =
       readingHistoryRatingFilter === band ? "all" : band;
@@ -4828,6 +5089,15 @@
     readingHistoryYearFilter = "all";
     readingHistoryMoodFilters = [];
     readingHistoryPaceFilter = "";
+    immediate = false;
+  }
+
+  // Leaves rating, mood and pace alone: those also have controls on the Books tab.
+  function clearStatsOnlyFilters() {
+    readingHistoryLengthFilter = "all";
+    readingHistoryGenreFilter = null;
+    readingHistoryAuthorFilter = null;
+    readingHistoryYearFilter = "all";
     immediate = false;
   }
 
@@ -5201,6 +5471,10 @@
   });
 
   async function openReadDetails(id: number) {
+    if (historyTab !== "books") {
+      historyTab = "books";
+      await tick();
+    }
     const card = document.querySelector(`[data-read-card="${id}"]`);
     if (card?.contains(document.activeElement)) {
       detailsReadOpener = document.activeElement;
@@ -6379,10 +6653,12 @@
       quotesSearchAbortController = null;
       quotesSearchOpen = false;
       quotesSearchQuery = "";
+      quotesSearchReviewState = "";
       quotesSearchState = "idle";
       quotesSearchResults = [];
       quotesSearchTotal = 0;
       quotesSearchError = "";
+      restoringQuoteId = null;
       quotesImportAbortController?.abort();
       quotesImportAbortController = null;
       quotesImportOpen = false;
@@ -6397,6 +6673,13 @@
       resurfacedQuoteAbortController = null;
       resurfacedQuote = null;
       resurfacedQuoteTotal = 0;
+      resurfacedQuoteDueCount = 0;
+      resurfacedQuoteRetiredCount = 0;
+      resurfacedQuoteMasteredCount = 0;
+      resurfacedQuoteArchivedCount = 0;
+      resurfacedQuoteIsDue = true;
+      resurfacedQuoteNextDueAt = null;
+      previewUpcomingQuote = false;
       resurfacedQuoteState = "idle";
       resurfacedQuoteError = "";
       pendingReadLoanIds = new Set();
@@ -6476,11 +6759,30 @@
   aria-busy={readingHistoryState === "idle" || readingHistoryState === "loading"}
   class="min-w-0"
 >
-  {#if readingHistoryState === "ready"}
-    {#if synchronizedReadingHistory.length > 0}
+  {#if readingHistoryState === "ready" && synchronizedReadingHistory.length > 0}
+    <SegmentedTabs
+      tabs={[
+        { value: "books", label: "Books", panelId: "reading-history-panel-books" },
+        { value: "stats", label: "Stats", panelId: "reading-history-panel-stats" },
+      ]}
+      bind:value={historyTab}
+      variant="underline"
+      activeClass="text-surface-950-50"
+      inactiveClass="text-surface-800-200 hover:text-surface-950-50"
+      ariaLabel="Reading history sections"
+      idPrefix="reading-history-tab"
+      class="mb-5 flex min-w-0 flex-wrap items-center gap-2"
+    />
+    <div
+      id="reading-history-panel-stats"
+      role="tabpanel"
+      aria-labelledby="reading-history-tab-stats"
+      hidden={historyTab !== "stats"}
+      data-history-stats
+    >
       <section
         aria-labelledby="reading-history-taste-heading"
-        class="card mb-5 min-w-0 preset-tonal-surface p-4 sm:p-5"
+        class="card mb-5 min-w-0 bg-surface-50-950/60 p-4 sm:p-5"
         data-taste-summary
       >
         <div class="flex flex-wrap items-center justify-between gap-3">
@@ -6509,7 +6811,7 @@
               <button
                 type="button"
                 data-clear-taste-filters
-                class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
+                class="btn btn-xs btn-reflow min-h-10 text-primary-700-300 underline-offset-2 hover:underline"
                 onclick={clearTasteFilters}
               >
                 Clear taste filters
@@ -6520,7 +6822,7 @@
               type="button"
               id="reading-history-goal-toggle"
               data-reading-goal-toggle
-              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface border border-surface-300-700/60"
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface border-surface-300-700/60"
               aria-expanded={goalFormOpen}
               aria-controls="reading-history-goal-form"
               aria-label={activeYearGoal
@@ -6530,23 +6832,16 @@
             >
               {activeYearGoal ? "Edit goal" : `Set ${activeGoalYear} goal`}
             </button>
-            <button
-              type="button"
-              id="reading-history-taste-toggle"
-              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
-              aria-expanded={tasteSummaryOpen}
-              aria-controls="reading-history-taste-summary-body"
-              onclick={() => (tasteSummaryOpen = !tasteSummaryOpen)}
-            >
-              <span>{tasteSummaryOpen ? "Hide summary" : "Show summary"}</span>
-              <ChevronDown
-                size={15}
-                aria-hidden="true"
-                class={tasteSummaryOpen
-                  ? "rotate-180 transition-transform"
-                  : "transition-transform"}
-              />
-            </button>
+            {#if hasActiveTasteFilters || readingHistorySeriesFilter !== null}
+              <button
+                type="button"
+                data-show-filtered-books
+                class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-filled-primary-500"
+                onclick={() => void showFilteredBooks()}
+              >
+                Show {filteredReadingHistory.length} {filteredReadingHistory.length === 1 ? "book" : "books"}
+              </button>
+            {/if}
           </div>
         </div>
         {#if goalProgress.hasGoal || goalFormOpen}
@@ -6796,7 +7091,7 @@
                         data-reading-goal-clear
                         aria-disabled={goalPending || undefined}
                         aria-busy={goalPending}
-                        class="btn btn-sm btn-reflow focus-ring min-h-10 shrink-0 preset-tonal-surface border border-surface-300-700/60"
+                        class="btn btn-sm btn-reflow focus-ring min-h-10 shrink-0 preset-tonal-surface border-surface-300-700/60"
                       >
                         Clear goal
                       </button>
@@ -6839,7 +7134,6 @@
           {shortlistCount}
           {shortlistLoaded}
         />
-        {#if tasteSummaryOpen}
           <div
             id="reading-history-taste-summary-body"
             class="mt-4 grid grid-cols-1 gap-5 border-t border-surface-300-700/40 pt-4 md:grid-cols-2 xl:grid-cols-3"
@@ -7295,7 +7589,7 @@
                         {/each}
                       </div>
                     {:else}
-                      <p class="text-xs text-surface-600-400">No original languages tagged yet.</p>
+                      <p class="text-xs text-surface-700-300">No original languages tagged yet.</p>
                     {/if}
                   </div>
                   <div>
@@ -7309,7 +7603,7 @@
                         {/each}
                       </div>
                     {:else}
-                      <p class="text-xs text-surface-600-400">No countries tagged yet.</p>
+                      <p class="text-xs text-surface-700-300">No countries tagged yet.</p>
                     {/if}
                   </div>
                 </div>
@@ -7338,12 +7632,11 @@
               </div>
             {/if}
           </div>
-        {/if}
       </section>
       {#if visibleStartedSeries.length > 0 || startedSeriesState === "error"}
         <section
           aria-labelledby="reading-history-started-series-heading"
-          class="card mb-5 min-w-0 preset-tonal-surface p-4 sm:p-5"
+          class="card mb-5 min-w-0 bg-surface-50-950/60 p-4 sm:p-5"
           data-started-series-section
         >
           <div class="flex flex-wrap items-center justify-between gap-3">
@@ -7369,7 +7662,7 @@
                   <button
                     type="button"
                     data-clear-started-series-filter
-                    class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
+                    class="btn btn-xs btn-reflow min-h-10 text-primary-700-300 underline-offset-2 hover:underline"
                     onclick={clearSeriesFilter}
                   >
                     Clear series filter
@@ -7421,6 +7714,8 @@
                 {@const active = readingHistorySeriesFilter === series.series_key}
                 {@const mutePendingKey = `mute-series-${series.series_key}`}
                 {@const mutePending = isPending ? isPending(mutePendingKey) : false}
+                {@const holdPendingKey = `hold-series-${series.series_key}`}
+                {@const holdPending = isPending ? isPending(holdPendingKey) : false}
                 {@const isEditingSeriesNote = editingSeriesNoteKey === series.series_key}
                 {@const isSavingSeriesNote = seriesNoteSavingKey === series.series_key}
                 <div
@@ -7455,9 +7750,17 @@
                       {#if series.upcoming_count > 0}
                         <span class="badge badge-sm preset-tonal-tertiary tabular-nums">{series.upcoming_count} Upcoming</span>
                       {/if}
+                      {#if series.is_held}
+                        <span
+                          data-started-series-held-badge={series.series_key}
+                          class="badge badge-sm preset-tonal-warning"
+                        >
+                          Waiting until complete
+                        </span>
+                      {/if}
                     </span>
                     {#if series.next_candidate_title}
-                      <span class="w-full text-xs text-surface-600-400">
+                      <span class="w-full text-xs text-surface-700-300">
                         Next: {series.next_candidate_title}
                       </span>
                     {/if}
@@ -7480,6 +7783,16 @@
                     >
                       {active ? "Filtering reads" : "Filter reads"}
                     </button>
+                    {#if active}
+                      <button
+                        type="button"
+                        data-show-series-books={series.series_key}
+                        class="btn btn-xs btn-reflow min-h-10 preset-filled-primary-500"
+                        onclick={() => void showFilteredBooks()}
+                      >
+                        Show {filteredReadingHistory.length} {filteredReadingHistory.length === 1 ? "book" : "books"}
+                      </button>
+                    {/if}
                     <button
                       type="button"
                       data-started-series-note-toggle={series.series_key}
@@ -7514,6 +7827,52 @@
                       {/if}
                     {/if}
                     {#if setPending}
+                      {#if series.is_held}
+                        <form
+                          method="POST"
+                          action="?/releaseSeriesHold"
+                          class="inline-flex"
+                          use:enhance={setPending(holdPendingKey)}
+                        >
+                          <ProfileField profileId={profileId ?? undefined} view={activeView} />
+                          <input type="hidden" name="key" value={series.series_key} />
+                          <input type="hidden" name="name" value={series.display_name} />
+                          <button
+                            type="submit"
+                            data-started-series-release-hold={series.series_key}
+                            class="btn btn-xs btn-reflow min-h-10 preset-tonal-warning"
+                            aria-label={`Release wait-until-complete hold on ${series.display_name}`}
+                            aria-disabled={holdPending}
+                            aria-busy={holdPending}
+                          >
+                            {holdPending ? "Releasing…" : "Release hold"}
+                          </button>
+                        </form>
+                      {:else}
+                        <form
+                          method="POST"
+                          action="?/holdSeries"
+                          class="inline-flex"
+                          use:enhance={setPending(holdPendingKey)}
+                        >
+                          <ProfileField profileId={profileId ?? undefined} view={activeView} />
+                          <input type="hidden" name="series" value={series.display_name} />
+                          {#if series.author}
+                            <input type="hidden" name="author" value={series.author} />
+                          {/if}
+                          <button
+                            type="submit"
+                            data-started-series-hold={series.series_key}
+                            class="btn btn-xs btn-reflow min-h-10 preset-tonal-surface"
+                            aria-label={`Wait until ${series.display_name} is complete`}
+                            title="Move shortlisted books in this series to Waiting until you release the hold"
+                            aria-disabled={holdPending}
+                            aria-busy={holdPending}
+                          >
+                            {holdPending ? "Holding…" : "Wait until complete"}
+                          </button>
+                        </form>
+                      {/if}
                       <form
                         method="POST"
                         action="?/muteSeries"
@@ -7552,7 +7911,7 @@
                       novalidate
                       data-started-series-note-form={series.series_key}
                       aria-label={`Personal note for series ${series.display_name}`}
-                      class="space-y-2 rounded-lg border border-surface-300-700/50 bg-surface-50-950/70 p-3"
+                      class="space-y-2 rounded-container bg-surface-500/10 p-3"
                       onsubmit={(event) => {
                         event.preventDefault();
                         void saveSeriesNote(series);
@@ -7632,22 +7991,21 @@
           {/if}
         </section>
       {/if}
-    {/if}
-    <SavedViewsBar
-      view="history"
-      profileId={profileId ?? undefined}
-      allPresets={savedFilterPresets}
-      currentFilters={currentHistoryPresetFilters}
-      presetCounts={historyPresetCounts}
-      isPending={isPending ?? (() => false)}
-      setPending={setPending ?? (() => noopSubmit)}
-      onApply={applyHistoryFilterPreset}
-    />
-    <div class={`mb-5 grid gap-3 ${readingHistoryTags.length > 0 ? "sm:grid-cols-2 lg:grid-cols-5" : "sm:grid-cols-2 lg:grid-cols-4"}`} role="group" aria-label="Filter and sort read books">
+    </div>
+  {/if}
+  <div
+    id="reading-history-panel-books"
+    role={readingHistoryState === "ready" && synchronizedReadingHistory.length > 0 ? "tabpanel" : undefined}
+    aria-labelledby={readingHistoryState === "ready" && synchronizedReadingHistory.length > 0 ? "reading-history-tab-books" : undefined}
+    hidden={historyTab === "stats" && synchronizedReadingHistory.length > 0}
+    data-history-books
+  >
+  {#if readingHistoryState === "ready"}
+    <div class="mb-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] items-end gap-3 sm:flex sm:flex-wrap" role="group" aria-label="Filter and sort read books">
       <LabeledSelect
         id="reading-history-rating-filter"
-        class="block text-sm font-medium text-surface-800-200"
-        selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
+        class="block min-w-0 text-xs font-medium text-surface-800-200 sm:w-44"
+        selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
         label="Rating"
         srLabel="for read books"
         bind:value={readingHistoryRatingFilter}
@@ -7660,78 +8018,9 @@
         {/each}
       </LabeledSelect>
       <LabeledSelect
-        id="reading-history-source-filter"
-        class="block text-sm font-medium text-surface-800-200"
-        selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
-        label="Source"
-        srLabel="for read books"
-        bind:value={readingHistorySourceFilter}
-        onchange={() => (immediate = false)}
-      >
-        <option value="all">All sources</option>
-        {#each readingHistorySources as source (source)}
-          <option value={source}>{readingSourceLabel(source)}</option>
-        {/each}
-      </LabeledSelect>
-      {#if readingHistoryTags.length > 0}
-        <div class="min-w-0">
-          <LabeledSelect
-            id="reading-history-tag-filter"
-            class="block text-sm font-medium text-surface-800-200"
-            selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryIncludedTags.length > 0 ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
-            label="Tag"
-            srLabel="to include for read books"
-            disabled={availableReadingHistoryIncludeTags.length === 0 || activeReadingHistoryIncludedTags.length >= MAX_PERSONAL_TAGS}
-            bind:value={() => readingHistoryIncludeTagSelectValue(), (next) => addReadingHistoryIncludedTag(next)}
-          >
-            <option value="">{availableReadingHistoryIncludeTags.length === 0 ? "All tags included" : activeReadingHistoryIncludedTags.length >= MAX_PERSONAL_TAGS ? "Tag limit reached" : "Include a tag…"}</option>
-            {#each availableReadingHistoryIncludeTags as tag (tag)}
-              <option value={tag}>{tag}</option>
-            {/each}
-          </LabeledSelect>
-          {#if onManageTags}
-            <button
-              type="button"
-              data-manage-personal-tags
-              class="focus-ring mt-1.5 inline-flex min-h-8 items-center gap-1 rounded-md px-1 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
-              onclick={onManageTags}
-            >
-              Manage tags
-            </button>
-          {/if}
-        </div>
-        <LabeledSelect
-          id="reading-history-exclude-tag-filter"
-          class="block text-sm font-medium text-surface-800-200"
-          selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryExcludedTags.length > 0 ? "preset-tonal-error ring-1 ring-error-500/60" : "preset-tonal-surface"}`}
-          label="Exclude tag"
-          srLabel="from read books"
-          disabled={availableReadingHistoryExcludeTags.length === 0 || activeReadingHistoryExcludedTags.length >= MAX_PERSONAL_TAGS}
-          bind:value={() => readingHistoryExcludeTagSelectValue(), (next) => addReadingHistoryExcludedTag(next)}
-        >
-          <option value="">{availableReadingHistoryExcludeTags.length === 0 ? "All tags excluded" : activeReadingHistoryExcludedTags.length >= MAX_PERSONAL_TAGS ? "Exclusion limit reached" : "Exclude a tag…"}</option>
-          {#each availableReadingHistoryExcludeTags as tag (tag)}
-            <option value={tag}>{tag}</option>
-          {/each}
-        </LabeledSelect>
-      {/if}
-      <LabeledSelect
-        id="reading-history-recommendations-filter"
-        class="block text-sm font-medium text-surface-800-200"
-        selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
-        label="Recommendations"
-        srLabel="for read books"
-        bind:value={readingHistoryExclusionFilter}
-        onchange={() => (immediate = false)}
-      >
-        <option value="all">All reads</option>
-        <option value="included">Included in recs</option>
-        <option value="excluded">Excluded from recs</option>
-      </LabeledSelect>
-      <LabeledSelect
         id="reading-history-format-filter"
-        class="block text-sm font-medium text-surface-800-200"
-        selectClass={`select mt-2 min-h-10 w-full ${readingHistoryFormatFilter ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+        class="block min-w-0 text-xs font-medium text-surface-800-200 sm:w-44"
+        selectClass={`select mt-1 min-h-11 w-full ${readingHistoryFormatFilter ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
         label="Format"
         srLabel="for read books"
         bind:value={readingHistoryFormatFilter}
@@ -7743,8 +8032,8 @@
         {/each}
       </LabeledSelect>
       <LabeledSelect
-        class="block text-sm font-medium text-surface-800-200"
-        selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
+        class="block min-w-0 text-xs font-medium text-surface-800-200 sm:w-44"
+        selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
         label="Sort by"
         srLabel="for read books"
         bind:value={readingHistorySort}
@@ -7757,193 +8046,79 @@
         <option value="rating_low">Lowest rating</option>
         <option value="title">Title A–Z</option>
         <option value="author">Author A–Z</option>
+        <option value="ddc">Dewey (DDC)</option>
+        <option value="lcc">Library of Congress (LCC)</option>
+        <option value="call_number">Call number</option>
       </LabeledSelect>
+      <button
+        type="button"
+        data-reading-history-more-filters
+        aria-expanded={moreFiltersOpen}
+        aria-controls="reading-history-more-filters"
+        class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${moreFiltersOpen ? "preset-tonal-primary" : "preset-tonal-surface"}`}
+        onclick={() => (moreFiltersOpen = !moreFiltersOpen)}
+      >
+        <SlidersHorizontal size={15} aria-hidden="true" /> {moreFiltersCount > 0 ? `More filters (${moreFiltersCount})` : "More filters"}
+        <ChevronDown
+          size={15}
+          aria-hidden="true"
+          class={`transition-transform motion-reduce:transition-none ${moreFiltersOpen ? "rotate-180" : ""}`}
+        />
+      </button>
+      <div class="col-span-full flex flex-wrap items-center gap-2 sm:ml-auto">
+        <button
+          type="button"
+          data-reading-history-lists-toggle
+          aria-pressed={historyListsPanelOpen}
+          class={`btn btn-sm btn-reflow min-h-11 ${
+            historyListsPanelOpen
+              ? "preset-tonal-primary"
+              : "preset-tonal-surface"
+          }`}
+          onclick={() => {
+            historyListsPanelOpen = !historyListsPanelOpen;
+            if (historyListsPanelOpen) {
+              void refreshHistoryCustomLists();
+            }
+          }}
+        >
+          <ListOrdered size={15} aria-hidden="true" />
+          {effectiveCustomLists.length > 0
+            ? `Lists (${effectiveCustomLists.length})`
+            : "Lists"}
+        </button>
+        <button
+          type="button"
+          data-reading-history-saved-views-toggle
+          aria-expanded={savedViewsOpen}
+          aria-controls="reading-history-saved-views"
+          class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${savedViewsOpen ? "preset-tonal-primary" : "preset-tonal-surface"}`}
+          onclick={() => (savedViewsOpen = !savedViewsOpen)}
+        >
+          <Bookmark size={15} aria-hidden="true" /> Saved views
+          <ChevronDown
+            size={15}
+            aria-hidden="true"
+            class={`transition-transform motion-reduce:transition-none ${savedViewsOpen ? "rotate-180" : ""}`}
+          />
+        </button>
+        <button
+          type="button"
+          data-reading-history-tools-toggle
+          aria-expanded={toolsOpen}
+          aria-controls="reading-history-tools"
+          class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${toolsOpen ? "preset-tonal-primary" : "preset-tonal-surface"}`}
+          onclick={() => (toolsOpen = !toolsOpen)}
+        >
+          <Wrench size={15} aria-hidden="true" /> Tools
+          <ChevronDown
+            size={15}
+            aria-hidden="true"
+            class={`transition-transform motion-reduce:transition-none ${toolsOpen ? "rotate-180" : ""}`}
+          />
+        </button>
+      </div>
     </div>
-    <div class="mb-5 flex flex-wrap items-center gap-2">
-      <button
-        type="button"
-        data-reading-history-owned-only
-        aria-pressed={readingHistoryOwnedOnly}
-        class={`btn btn-sm btn-reflow min-h-10 border ${
-          readingHistoryOwnedOnly
-            ? "border-primary-500/60 preset-tonal-primary"
-            : "border-surface-400-600/40 preset-tonal-surface"
-        }`}
-        onclick={() => {
-          readingHistoryOwnedOnly = !readingHistoryOwnedOnly;
-          immediate = false;
-        }}
-      >
-        Owned only
-      </button>
-      <button
-        type="button"
-        data-reading-history-quotes-search-toggle
-        aria-expanded={quotesSearchOpen}
-        aria-controls="reading-history-quotes-search-panel"
-        class={`btn btn-sm btn-reflow min-h-10 border ${
-          quotesSearchOpen
-            ? "border-primary-500/60 preset-tonal-primary"
-            : "border-surface-400-600/40 preset-tonal-surface"
-        }`}
-        onclick={() => void toggleQuotesSearchPanel()}
-      >
-        <Quote size={14} aria-hidden="true" />
-        <span>Search quotes</span>
-      </button>
-      <button
-        type="button"
-        data-reading-history-quotes-import-toggle
-        aria-expanded={quotesImportOpen}
-        aria-controls="reading-history-quotes-import-panel"
-        class={`btn btn-sm btn-reflow min-h-10 border ${
-          quotesImportOpen
-            ? "border-primary-500/60 preset-tonal-primary"
-            : "border-surface-400-600/40 preset-tonal-surface"
-        }`}
-        onclick={() => void toggleQuotesImportPanel()}
-      >
-        <Upload size={14} aria-hidden="true" />
-        <span>Import highlights</span>
-      </button>
-      <button
-        type="button"
-        data-reading-history-lists-toggle
-        aria-pressed={historyListsPanelOpen}
-        class={`btn btn-sm btn-reflow min-h-10 border ${
-          historyListsPanelOpen
-            ? "border-primary-500/60 preset-tonal-primary"
-            : "border-surface-400-600/40 preset-tonal-surface"
-        }`}
-        onclick={() => {
-          historyListsPanelOpen = !historyListsPanelOpen;
-          if (historyListsPanelOpen) {
-            void refreshHistoryCustomLists();
-          }
-        }}
-      >
-        {effectiveCustomLists.length > 0
-          ? `Lists (${effectiveCustomLists.length})`
-          : "Lists"}
-      </button>
-      <button
-        type="button"
-        data-reading-history-on-loan-only
-        aria-pressed={readingHistoryOnLoanOnly}
-        class={`btn btn-sm btn-reflow min-h-10 border ${
-          readingHistoryOnLoanOnly
-            ? "border-warning-500/60 preset-tonal-warning"
-            : "border-surface-400-600/40 preset-tonal-surface"
-        }`}
-        onclick={() => {
-          readingHistoryOnLoanOnly = !readingHistoryOnLoanOnly;
-          immediate = false;
-        }}
-      >
-        On loan / Due soon
-      </button>
-      <button
-        type="button"
-        data-reading-history-on-hold-only
-        aria-pressed={readingHistoryOnHoldOnly}
-        class={`btn btn-sm btn-reflow min-h-10 border ${
-          readingHistoryOnHoldOnly
-            ? "border-primary-500/60 preset-tonal-primary"
-            : "border-surface-400-600/40 preset-tonal-surface"
-        }`}
-        onclick={() => {
-          readingHistoryOnHoldOnly = !readingHistoryOnHoldOnly;
-          immediate = false;
-        }}
-      >
-        On hold
-      </button>
-      <button
-        bind:this={duplicateReviewOpenerEl}
-        type="button"
-        data-reading-history-find-duplicates
-        class="btn btn-sm btn-reflow min-h-10 border border-surface-400-600/40 preset-tonal-surface"
-        onclick={() => {
-          duplicateReviewOpen = true;
-        }}
-      >
-        <Search size={14} aria-hidden="true" />
-        <span>Find duplicates</span>
-      </button>
-      <input
-        type="search"
-        data-reading-history-shelf-filter
-        list="reading-history-shelf-locations"
-        aria-label="Filter read books by shelf location"
-        placeholder="Shelf location…"
-        bind:value={readingHistoryShelfFilter}
-        oninput={() => (immediate = false)}
-        class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
-          readingHistoryShelfFilter.trim()
-            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-      />
-      <select
-        data-reading-history-inventory-filter
-        aria-label="Filter read books by shelf verification status"
-        bind:value={readingHistoryInventoryFilter}
-        onchange={() => (immediate = false)}
-        class={`select min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
-          readingHistoryInventoryFilter !== "all"
-            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-      >
-        <option value="all">Verification: All</option>
-        <option value="unverified">Unverified</option>
-        <option value="present">Verified present</option>
-        <option value="missing">Marked missing</option>
-      </select>
-      <select
-        data-reading-history-condition-filter
-        aria-label="Filter read books by copy condition"
-        bind:value={readingHistoryConditionFilter}
-        onchange={() => (immediate = false)}
-        class={`select min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
-          readingHistoryConditionFilter
-            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-      >
-        <option value="">Condition: All</option>
-        {#each COPY_CONDITION_VALUES as condition (condition)}
-          <option value={condition}>{COPY_CONDITION_LABELS[condition]}</option>
-        {/each}
-      </select>
-      <input
-        type="search"
-        data-reading-history-acquisition-source-filter
-        list="reading-history-acquisition-sources"
-        aria-label="Filter read books by acquisition source"
-        placeholder="Acquired from…"
-        bind:value={readingHistoryAcquisitionSourceFilter}
-        oninput={() => (immediate = false)}
-        class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
-          readingHistoryAcquisitionSourceFilter.trim()
-            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-      />
-      <input
-        type="search"
-        data-reading-history-recommended-by-filter
-        list="reading-history-recommenders"
-        aria-label="Filter read books by recommender"
-        placeholder="Recommended by…"
-        bind:value={readingHistoryRecommendedByFilter}
-        oninput={() => (immediate = false)}
-        class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
-          readingHistoryRecommendedByFilter.trim()
-            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-      />
       <datalist id="reading-history-shelf-locations">
         {#each readingHistoryShelfLocations as location (location)}
           <option value={location}></option>
@@ -7969,6 +8144,489 @@
           <option value={country}></option>
         {/each}
       </datalist>
+    <FilterSlot id="reading-history-more-filters" show={moreFiltersOpen}>
+      <div class="mb-3 flex flex-col gap-4 rounded-container bg-surface-50-950/60 p-4" role="group" aria-label="More filters for read books">
+        <div class="grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <LabeledSelect
+            id="reading-history-source-filter"
+            class="block text-sm font-medium text-surface-800-200"
+            selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
+            label="Source"
+            srLabel="for read books"
+            bind:value={readingHistorySourceFilter}
+            onchange={() => (immediate = false)}
+          >
+            <option value="all">All sources</option>
+            {#each readingHistorySources as source (source)}
+              <option value={source}>{readingSourceLabel(source)}</option>
+            {/each}
+          </LabeledSelect>
+          {#if readingHistoryTags.length > 0}
+            <div class="min-w-0">
+              <LabeledSelect
+                id="reading-history-tag-filter"
+                class="block text-sm font-medium text-surface-800-200"
+                selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryIncludedTags.length > 0 ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                label="Tag"
+                srLabel="to include for read books"
+                disabled={availableReadingHistoryIncludeTags.length === 0 || activeReadingHistoryIncludedTags.length >= MAX_PERSONAL_TAGS}
+                bind:value={() => readingHistoryIncludeTagSelectValue(), (next) => addReadingHistoryIncludedTag(next)}
+              >
+                <option value="">{availableReadingHistoryIncludeTags.length === 0 ? "All tags included" : activeReadingHistoryIncludedTags.length >= MAX_PERSONAL_TAGS ? "Tag limit reached" : "Include a tag…"}</option>
+                {#each availableReadingHistoryIncludeTags as tag (tag)}
+                  <option value={tag}>{tag}</option>
+                {/each}
+              </LabeledSelect>
+              {#if onManageTags}
+                <button
+                  type="button"
+                  data-manage-personal-tags
+                  class="focus-ring mt-1.5 inline-flex min-h-8 items-center gap-1 rounded-md px-1 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
+                  onclick={onManageTags}
+                >
+                  Manage tags
+                </button>
+              {/if}
+            </div>
+            <LabeledSelect
+              id="reading-history-exclude-tag-filter"
+              class="block text-sm font-medium text-surface-800-200"
+              selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryExcludedTags.length > 0 ? "preset-tonal-error ring-1 ring-error-500/60" : "preset-tonal-surface"}`}
+              label="Exclude tag"
+              srLabel="from read books"
+              disabled={availableReadingHistoryExcludeTags.length === 0 || activeReadingHistoryExcludedTags.length >= MAX_PERSONAL_TAGS}
+              bind:value={() => readingHistoryExcludeTagSelectValue(), (next) => addReadingHistoryExcludedTag(next)}
+            >
+              <option value="">{availableReadingHistoryExcludeTags.length === 0 ? "All tags excluded" : activeReadingHistoryExcludedTags.length >= MAX_PERSONAL_TAGS ? "Exclusion limit reached" : "Exclude a tag…"}</option>
+              {#each availableReadingHistoryExcludeTags as tag (tag)}
+                <option value={tag}>{tag}</option>
+              {/each}
+            </LabeledSelect>
+          {/if}
+          <LabeledSelect
+            id="reading-history-recommendations-filter"
+            class="block text-sm font-medium text-surface-800-200"
+            selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
+            label="Recommendations"
+            srLabel="for read books"
+            bind:value={readingHistoryExclusionFilter}
+            onchange={() => (immediate = false)}
+          >
+            <option value="all">All reads</option>
+            <option value="included">Included in recs</option>
+            <option value="excluded">Excluded from recs</option>
+          </LabeledSelect>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-reading-history-owned-only
+            aria-pressed={readingHistoryOwnedOnly}
+            class={`btn btn-sm btn-reflow min-h-10 ${
+              readingHistoryOwnedOnly
+                ? "preset-filled-secondary-500"
+                : "preset-tonal-surface"
+            }`}
+            onclick={() => {
+              readingHistoryOwnedOnly = !readingHistoryOwnedOnly;
+              immediate = false;
+            }}
+          >
+            Owned only
+          </button>
+          <button
+            type="button"
+            data-reading-history-on-loan-only
+            aria-pressed={readingHistoryOnLoanOnly}
+            class={`btn btn-sm btn-reflow min-h-10 ${
+              readingHistoryOnLoanOnly
+                ? "preset-filled-secondary-500"
+                : "preset-tonal-surface"
+            }`}
+            onclick={() => {
+              readingHistoryOnLoanOnly = !readingHistoryOnLoanOnly;
+              immediate = false;
+            }}
+          >
+            On loan / Due soon
+          </button>
+          <button
+            type="button"
+            data-reading-history-on-hold-only
+            aria-pressed={readingHistoryOnHoldOnly}
+            class={`btn btn-sm btn-reflow min-h-10 ${
+              readingHistoryOnHoldOnly
+                ? "preset-filled-secondary-500"
+                : "preset-tonal-surface"
+            }`}
+            onclick={() => {
+              readingHistoryOnHoldOnly = !readingHistoryOnHoldOnly;
+              immediate = false;
+            }}
+          >
+            On hold
+          </button>
+          <input
+            type="search"
+            data-reading-history-shelf-filter
+            list="reading-history-shelf-locations"
+            aria-label="Filter read books by shelf location"
+            placeholder="Shelf location…"
+            bind:value={readingHistoryShelfFilter}
+            oninput={() => (immediate = false)}
+            class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+              readingHistoryShelfFilter.trim()
+                ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                : "preset-tonal-surface"
+            }`}
+          />
+          <select
+            data-reading-history-inventory-filter
+            aria-label="Filter read books by shelf verification status"
+            bind:value={readingHistoryInventoryFilter}
+            onchange={() => (immediate = false)}
+            class={`select min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+              readingHistoryInventoryFilter !== "all"
+                ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                : "preset-tonal-surface"
+            }`}
+          >
+            <option value="all">Verification: All</option>
+            <option value="unverified">Unverified</option>
+            <option value="present">Verified present</option>
+            <option value="missing">Marked missing</option>
+          </select>
+          <select
+            data-reading-history-condition-filter
+            aria-label="Filter read books by copy condition"
+            bind:value={readingHistoryConditionFilter}
+            onchange={() => (immediate = false)}
+            class={`select min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+              readingHistoryConditionFilter
+                ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                : "preset-tonal-surface"
+            }`}
+          >
+            <option value="">Condition: All</option>
+            {#each COPY_CONDITION_VALUES as condition (condition)}
+              <option value={condition}>{COPY_CONDITION_LABELS[condition]}</option>
+            {/each}
+          </select>
+          <input
+            type="search"
+            data-reading-history-acquisition-source-filter
+            list="reading-history-acquisition-sources"
+            aria-label="Filter read books by acquisition source"
+            placeholder="Acquired from…"
+            bind:value={readingHistoryAcquisitionSourceFilter}
+            oninput={() => (immediate = false)}
+            class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+              readingHistoryAcquisitionSourceFilter.trim()
+                ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                : "preset-tonal-surface"
+            }`}
+          />
+          <input
+            type="search"
+            data-reading-history-recommended-by-filter
+            list="reading-history-recommenders"
+            aria-label="Filter read books by recommender"
+            placeholder="Recommended by…"
+            bind:value={readingHistoryRecommendedByFilter}
+            oninput={() => (immediate = false)}
+            class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+              readingHistoryRecommendedByFilter.trim()
+                ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                : "preset-tonal-surface"
+            }`}
+          />
+        </div>
+        <div class="flex w-full flex-wrap items-center gap-2 pt-1">
+          <div
+            role="group"
+            aria-label="Filter read books by pace"
+            data-reading-history-pace-filters
+            class="flex flex-wrap items-center gap-1.5"
+          >
+            <span class="text-xs font-medium text-surface-800-200">Pace:</span>
+            {#each PACE_OPTIONS as opt (opt.value)}
+              <button
+                type="button"
+                data-reading-history-pace-pill={opt.value}
+                aria-pressed={readingHistoryPaceFilter === opt.value}
+                class={`btn btn-xs btn-reflow min-h-9 ${
+                  readingHistoryPaceFilter === opt.value
+                    ? "preset-filled-secondary-500"
+                    : "preset-tonal-surface"
+                }`}
+                onclick={() => {
+                  readingHistoryPaceFilter =
+                    readingHistoryPaceFilter === opt.value ? "" : opt.value;
+                  immediate = false;
+                }}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+          <div
+            role="group"
+            aria-label="Filter read books by mood"
+            data-reading-history-mood-filters
+            class="flex flex-wrap items-center gap-1.5"
+          >
+            <span class="text-xs font-medium text-surface-800-200">Moods:</span>
+            {#each MOOD_OPTIONS as opt (opt.value)}
+              {@const active = readingHistoryMoodFilters.includes(opt.value)}
+              <button
+                type="button"
+                data-reading-history-mood-pill={opt.value}
+                aria-pressed={active}
+                class={`btn btn-xs btn-reflow min-h-9 ${
+                  active
+                    ? "preset-filled-secondary-500"
+                    : "preset-tonal-surface"
+                }`}
+                onclick={() => {
+                  readingHistoryMoodFilters = active
+                    ? readingHistoryMoodFilters.filter((entry) => entry !== opt.value)
+                    : normalizeMoods([...readingHistoryMoodFilters, opt.value]);
+                  immediate = false;
+                }}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+        {#if readingHistorySettingPlaceOptions.length > 0 || readingHistorySettingPeriodOptions.length > 0}
+          <div class="flex w-full flex-wrap items-center gap-2 pt-1">
+            {#if readingHistorySettingPlaceOptions.length > 0}
+              <div
+                role="group"
+                aria-label="Filter read books by setting place"
+                data-reading-history-setting-place-filters
+                class="flex flex-wrap items-center gap-1.5"
+              >
+                <span class="text-xs font-medium text-surface-700-300">Setting:</span>
+                {#each readingHistorySettingPlaceOptions as opt (opt.value)}
+                  {@const active =
+                    readingHistorySettingPlaceFilter.toLowerCase() ===
+                    opt.value.toLowerCase()}
+                  <button
+                    type="button"
+                    data-reading-history-setting-place-pill={opt.value}
+                    aria-pressed={active}
+                    class={`btn btn-xs btn-reflow min-h-9 ${
+                      active
+                        ? "preset-filled-secondary-500"
+                        : "preset-tonal-surface"
+                    }`}
+                    onclick={() => toggleSettingPlaceFilter(opt.value)}
+                  >
+                    {opt.value}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+            {#if readingHistorySettingPeriodOptions.length > 0}
+              <div
+                role="group"
+                aria-label="Filter read books by historical period"
+                data-reading-history-setting-period-filters
+                class="flex flex-wrap items-center gap-1.5"
+              >
+                <span class="text-xs font-medium text-surface-700-300">Era:</span>
+                {#each readingHistorySettingPeriodOptions as opt (opt.value)}
+                  {@const active =
+                    readingHistorySettingPeriodFilter.toLowerCase() ===
+                    opt.value.toLowerCase()}
+                  <button
+                    type="button"
+                    data-reading-history-setting-period-pill={opt.value}
+                    aria-pressed={active}
+                    class={`btn btn-xs btn-reflow min-h-9 ${
+                      active
+                        ? "preset-filled-secondary-500"
+                        : "preset-tonal-surface"
+                    }`}
+                    onclick={() => toggleSettingPeriodFilter(opt.value)}
+                  >
+                    {opt.value}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    </FilterSlot>
+    <FilterSlot id="reading-history-saved-views" show={savedViewsOpen}>
+      <SavedViewsBar
+        view="history"
+        profileId={profileId ?? undefined}
+        allPresets={savedFilterPresets}
+        currentFilters={currentHistoryPresetFilters}
+        presetCounts={historyPresetCounts}
+        isPending={isPending ?? (() => false)}
+        setPending={setPending ?? (() => noopSubmit)}
+        onApply={applyHistoryFilterPreset}
+      />
+    </FilterSlot>
+    <FilterSlot id="reading-history-tools" show={toolsOpen}>
+      <div class="mb-3 flex flex-col gap-3 rounded-container bg-surface-50-950/60 p-4">
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-reading-history-quotes-search-toggle
+            aria-expanded={quotesSearchOpen}
+            aria-controls="reading-history-quotes-search-panel"
+            class={`btn btn-sm btn-reflow min-h-10 ${
+              quotesSearchOpen
+                ? "preset-tonal-primary"
+                : "preset-tonal-surface"
+            }`}
+            onclick={() => void toggleQuotesSearchPanel()}
+          >
+            <Quote size={14} aria-hidden="true" />
+            <span>Search quotes</span>
+          </button>
+          <button
+            type="button"
+            data-reading-history-quotes-import-toggle
+            aria-expanded={quotesImportOpen}
+            aria-controls="reading-history-quotes-import-panel"
+            class={`btn btn-sm btn-reflow min-h-10 ${
+              quotesImportOpen
+                ? "preset-tonal-primary"
+                : "preset-tonal-surface"
+            }`}
+            onclick={() => void toggleQuotesImportPanel()}
+          >
+            <Upload size={14} aria-hidden="true" />
+            <span>Import highlights</span>
+          </button>
+          <button
+            bind:this={duplicateReviewOpenerEl}
+            type="button"
+            data-reading-history-find-duplicates
+            class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+            onclick={() => {
+              duplicateReviewOpen = true;
+            }}
+          >
+            <Search size={14} aria-hidden="true" />
+            <span>Find duplicates</span>
+          </button>
+        </div>
+        {#if synchronizedReadingHistory.length > 0}
+          <div
+            data-reading-history-metadata-audit
+            class="flex w-full flex-col gap-2 rounded-container bg-surface-500/10 px-3 py-2 text-xs text-surface-700-300"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                data-reading-history-metadata-audit-toggle
+                aria-expanded={metadataAuditOpen || readingHistoryMissingFilter !== ""}
+                aria-controls="reading-history-missing-metadata-filters"
+                class="focus-ring inline-flex min-h-8 items-center gap-2 rounded-md text-left font-medium text-surface-900-100"
+                onclick={() => {
+                  metadataAuditOpen = !metadataAuditOpen;
+                }}
+              >
+                <ChevronDown
+                  size={14}
+                  aria-hidden="true"
+                  class={metadataAuditOpen || readingHistoryMissingFilter !== ""
+                    ? "rotate-180 transition-transform motion-reduce:transition-none"
+                    : "transition-transform motion-reduce:transition-none"}
+                />
+                <span>Metadata audit</span>
+                <span class="font-normal text-surface-700-300 tabular-nums" data-reading-history-metadata-audit-summary>
+                  {#if readingHistoryCompletenessSummary.hasAnyMissing}
+                    {readingHistoryCompletenessSummary.incompleteCount} of {readingHistoryCompletenessSummary.totalBooks} {readingHistoryCompletenessSummary.totalBooks === 1 ? "book" : "books"} missing details
+                  {:else}
+                    All {readingHistoryCompletenessSummary.totalBooks} {readingHistoryCompletenessSummary.totalBooks === 1 ? "book" : "books"} complete
+                  {/if}
+                </span>
+              </button>
+              {#if readingHistoryMissingFilter !== ""}
+                <button
+                  type="button"
+                  data-reading-history-clear-missing-filter
+                  class="focus-ring inline-flex min-h-8 items-center rounded-md px-1.5 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
+                  onclick={() => {
+                    readingHistoryMissingFilter = "";
+                    immediate = false;
+                  }}
+                >
+                  Show all
+                </button>
+              {/if}
+            </div>
+            {#if metadataAuditOpen || readingHistoryMissingFilter !== ""}
+              <div
+                id="reading-history-missing-metadata-filters"
+                role="group"
+                aria-label="Filter read books by missing metadata"
+                data-reading-history-missing-filters
+                class="flex flex-wrap items-center gap-1.5"
+              >
+                <button
+                  type="button"
+                  data-reading-history-missing-pill="any"
+                  aria-pressed={readingHistoryMissingFilter === "any"}
+                  class={`btn btn-xs btn-reflow min-h-9 tabular-nums ${
+                    readingHistoryMissingFilter === "any"
+                      ? "preset-filled-secondary-500"
+                      : "preset-tonal-surface"
+                  }`}
+                  onclick={() => {
+                    readingHistoryMissingFilter =
+                      readingHistoryMissingFilter === "any" ? "" : "any";
+                    immediate = false;
+                  }}
+                >
+                  Any missing ({readingHistoryCompletenessSummary.incompleteCount})
+                </button>
+                {#each MISSING_METADATA_FIELD_OPTIONS as opt (opt.field)}
+                  {@const active = readingHistoryMissingFilter === opt.field}
+                  {@const count = readingHistoryCompletenessSummary.counts[opt.field]}
+                  <button
+                    type="button"
+                    data-reading-history-missing-pill={opt.field}
+                    aria-pressed={active}
+                    class={`btn btn-xs btn-reflow min-h-9 tabular-nums ${
+                      active
+                        ? "preset-filled-secondary-500"
+                        : "preset-tonal-surface"
+                    }`}
+                    onclick={() => {
+                      readingHistoryMissingFilter = active ? "" : opt.field;
+                      immediate = false;
+                    }}
+                  >
+                    {opt.label} ({count})
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    </FilterSlot>
+    <div class="mb-3 flex flex-wrap items-center gap-2 empty:hidden">
+      {#if statsOnlyFilterActive}
+        <button
+          type="button"
+          data-clear-stats-filters
+          class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+          onclick={clearStatsOnlyFilters}
+        >
+          <X size={14} aria-hidden="true" /> Clear filters from Stats
+        </button>
+      {/if}
       {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0 || readingHistoryMissingFilter !== "" || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter)}
         <button
           type="button"
@@ -7998,7 +8656,7 @@
       {#if readingHistoryShelfAuditSummary}
         <div
           data-reading-history-shelf-audit-summary
-          class="flex w-full flex-wrap items-center gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 px-3 py-1.5 text-xs text-surface-700-300"
+          class="flex w-full flex-wrap items-center gap-2 rounded-container bg-surface-500/10 px-3 py-1.5 text-xs text-surface-700-300"
         >
           <span class="font-semibold text-surface-900-100">
             Shelf audit ({readingHistoryShelfFilter.trim()}):
@@ -8017,219 +8675,6 @@
           </span>
         </div>
       {/if}
-      {#if synchronizedReadingHistory.length > 0}
-        <div
-          data-reading-history-metadata-audit
-          class="flex w-full flex-col gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 px-3 py-2 text-xs text-surface-700-300"
-        >
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <button
-              type="button"
-              data-reading-history-metadata-audit-toggle
-              aria-expanded={metadataAuditOpen || readingHistoryMissingFilter !== ""}
-              aria-controls="reading-history-missing-metadata-filters"
-              class="focus-ring inline-flex min-h-8 items-center gap-2 rounded-md text-left font-medium text-surface-900-100"
-              onclick={() => {
-                metadataAuditOpen = !metadataAuditOpen;
-              }}
-            >
-              <ChevronDown
-                size={14}
-                aria-hidden="true"
-                class={metadataAuditOpen || readingHistoryMissingFilter !== ""
-                  ? "rotate-180 transition-transform motion-reduce:transition-none"
-                  : "transition-transform motion-reduce:transition-none"}
-              />
-              <span>Metadata audit</span>
-              <span class="font-normal text-surface-700-300 tabular-nums" data-reading-history-metadata-audit-summary>
-                {#if readingHistoryCompletenessSummary.hasAnyMissing}
-                  {readingHistoryCompletenessSummary.incompleteCount} of {readingHistoryCompletenessSummary.totalBooks} {readingHistoryCompletenessSummary.totalBooks === 1 ? "book" : "books"} missing details
-                {:else}
-                  All {readingHistoryCompletenessSummary.totalBooks} {readingHistoryCompletenessSummary.totalBooks === 1 ? "book" : "books"} complete
-                {/if}
-              </span>
-            </button>
-            {#if readingHistoryMissingFilter !== ""}
-              <button
-                type="button"
-                data-reading-history-clear-missing-filter
-                class="focus-ring inline-flex min-h-8 items-center rounded-md px-1.5 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
-                onclick={() => {
-                  readingHistoryMissingFilter = "";
-                  immediate = false;
-                }}
-              >
-                Show all
-              </button>
-            {/if}
-          </div>
-          {#if metadataAuditOpen || readingHistoryMissingFilter !== ""}
-            <div
-              id="reading-history-missing-metadata-filters"
-              role="group"
-              aria-label="Filter read books by missing metadata"
-              data-reading-history-missing-filters
-              class="flex flex-wrap items-center gap-1.5"
-            >
-              <button
-                type="button"
-                data-reading-history-missing-pill="any"
-                aria-pressed={readingHistoryMissingFilter === "any"}
-                class={`btn btn-xs btn-reflow min-h-9 border tabular-nums ${
-                  readingHistoryMissingFilter === "any"
-                    ? "border-primary-500/70 preset-filled-primary-500"
-                    : "border-surface-400-600/40 preset-tonal-surface"
-                }`}
-                onclick={() => {
-                  readingHistoryMissingFilter =
-                    readingHistoryMissingFilter === "any" ? "" : "any";
-                  immediate = false;
-                }}
-              >
-                Any missing ({readingHistoryCompletenessSummary.incompleteCount})
-              </button>
-              {#each MISSING_METADATA_FIELD_OPTIONS as opt (opt.field)}
-                {@const active = readingHistoryMissingFilter === opt.field}
-                {@const count = readingHistoryCompletenessSummary.counts[opt.field]}
-                <button
-                  type="button"
-                  data-reading-history-missing-pill={opt.field}
-                  aria-pressed={active}
-                  class={`btn btn-xs btn-reflow min-h-9 border tabular-nums ${
-                    active
-                      ? "border-primary-500/70 preset-filled-primary-500"
-                      : "border-surface-400-600/40 preset-tonal-surface"
-                  }`}
-                  onclick={() => {
-                    readingHistoryMissingFilter = active ? "" : opt.field;
-                    immediate = false;
-                  }}
-                >
-                  {opt.label} ({count})
-                </button>
-              {/each}
-            </div>
-          {/if}
-        </div>
-      {/if}
-      <div class="flex w-full flex-wrap items-center gap-2 pt-1">
-        <div
-          role="group"
-          aria-label="Filter read books by pace"
-          data-reading-history-pace-filters
-          class="flex flex-wrap items-center gap-1.5"
-        >
-          <span class="text-xs font-medium text-surface-700-300">Pace:</span>
-          {#each PACE_OPTIONS as opt (opt.value)}
-            <button
-              type="button"
-              data-reading-history-pace-pill={opt.value}
-              aria-pressed={readingHistoryPaceFilter === opt.value}
-              class={`btn btn-xs btn-reflow min-h-9 border ${
-                readingHistoryPaceFilter === opt.value
-                  ? "border-primary-500/70 preset-filled-primary-500"
-                  : "border-surface-400-600/40 preset-tonal-surface"
-              }`}
-              onclick={() => {
-                readingHistoryPaceFilter =
-                  readingHistoryPaceFilter === opt.value ? "" : opt.value;
-                immediate = false;
-              }}
-            >
-              {opt.label}
-            </button>
-          {/each}
-        </div>
-        <div
-          role="group"
-          aria-label="Filter read books by mood"
-          data-reading-history-mood-filters
-          class="flex flex-wrap items-center gap-1.5"
-        >
-          <span class="text-xs font-medium text-surface-700-300">Moods:</span>
-          {#each MOOD_OPTIONS as opt (opt.value)}
-            {@const active = readingHistoryMoodFilters.includes(opt.value)}
-            <button
-              type="button"
-              data-reading-history-mood-pill={opt.value}
-              aria-pressed={active}
-              class={`btn btn-xs btn-reflow min-h-9 border ${
-                active
-                  ? "border-primary-500/70 preset-filled-primary-500"
-                  : "border-surface-400-600/40 preset-tonal-surface"
-              }`}
-              onclick={() => {
-                readingHistoryMoodFilters = active
-                  ? readingHistoryMoodFilters.filter((entry) => entry !== opt.value)
-                  : normalizeMoods([...readingHistoryMoodFilters, opt.value]);
-                immediate = false;
-              }}
-            >
-              {opt.label}
-            </button>
-          {/each}
-        </div>
-      </div>
-      {#if readingHistorySettingPlaceOptions.length > 0 || readingHistorySettingPeriodOptions.length > 0}
-        <div class="flex w-full flex-wrap items-center gap-2 pt-1">
-          {#if readingHistorySettingPlaceOptions.length > 0}
-            <div
-              role="group"
-              aria-label="Filter read books by setting place"
-              data-reading-history-setting-place-filters
-              class="flex flex-wrap items-center gap-1.5"
-            >
-              <span class="text-xs font-medium text-surface-700-300">Setting:</span>
-              {#each readingHistorySettingPlaceOptions as opt (opt.value)}
-                {@const active =
-                  readingHistorySettingPlaceFilter.toLowerCase() ===
-                  opt.value.toLowerCase()}
-                <button
-                  type="button"
-                  data-reading-history-setting-place-pill={opt.value}
-                  aria-pressed={active}
-                  class={`btn btn-xs btn-reflow min-h-9 border ${
-                    active
-                      ? "border-primary-500/70 preset-filled-primary-500"
-                      : "border-surface-400-600/40 preset-tonal-surface"
-                  }`}
-                  onclick={() => toggleSettingPlaceFilter(opt.value)}
-                >
-                  {opt.value}
-                </button>
-              {/each}
-            </div>
-          {/if}
-          {#if readingHistorySettingPeriodOptions.length > 0}
-            <div
-              role="group"
-              aria-label="Filter read books by historical period"
-              data-reading-history-setting-period-filters
-              class="flex flex-wrap items-center gap-1.5"
-            >
-              <span class="text-xs font-medium text-surface-700-300">Era:</span>
-              {#each readingHistorySettingPeriodOptions as opt (opt.value)}
-                {@const active =
-                  readingHistorySettingPeriodFilter.toLowerCase() ===
-                  opt.value.toLowerCase()}
-                <button
-                  type="button"
-                  data-reading-history-setting-period-pill={opt.value}
-                  aria-pressed={active}
-                  class={`btn btn-xs btn-reflow min-h-9 border ${
-                    active
-                      ? "border-primary-500/70 preset-filled-primary-500"
-                      : "border-surface-400-600/40 preset-tonal-surface"
-                  }`}
-                  onclick={() => toggleSettingPeriodFilter(opt.value)}
-                >
-                  {opt.value}
-                </button>
-              {/each}
-            </div>
-          {/if}
-        </div>
-      {/if}
     </div>
     <datalist id="reading-history-quote-theme-suggestions">
       {#each quoteThemeTags as entry (entry.tag)}
@@ -8241,7 +8686,7 @@
         id="reading-history-quotes-search-panel"
         data-quotes-search-panel
         aria-label="Search saved quotes across your library"
-        class="card mb-5 min-w-0 preset-tonal-surface p-4"
+        class="card mb-5 min-w-0 bg-surface-50-950/60 p-4"
       >
         {#if quoteThemeTags.length > 0 || quotesSearchTag}
           <div
@@ -8254,7 +8699,7 @@
               type="button"
               data-quotes-theme-chip=""
               aria-pressed={!quotesSearchTag}
-              class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${!quotesSearchTag ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
+              class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${!quotesSearchTag ? "preset-filled-secondary-500 font-semibold" : "preset-tonal-surface"}`}
               onclick={() => selectQuotesThemeTag("")}
             >
               All themes
@@ -8265,7 +8710,7 @@
                 type="button"
                 data-quotes-theme-chip={entry.tag}
                 aria-pressed={isSelected}
-                class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs tabular-nums ${isSelected ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
+                class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs tabular-nums ${isSelected ? "preset-filled-secondary-500 font-semibold" : "preset-tonal-surface"}`}
                 onclick={() => selectQuotesThemeTag(entry.tag)}
               >
                 <span>#{entry.tag}</span>
@@ -8279,15 +8724,18 @@
             resurfacedQuote.location_type,
             resurfacedQuote.location_value,
           )}
+          {@const isCaughtUp = resurfacedQuoteDueCount === 0 && !resurfacedQuoteIsDue}
+          {@const showQuoteContent = !isCaughtUp || previewUpcomingQuote}
           <article
             data-rediscover-quote-card={resurfacedQuote.id}
             aria-labelledby="rediscover-quote-heading"
-            class="mb-4 rounded-xl border border-primary-500/30 bg-surface-50-950/80 p-3.5"
+            tabindex="-1"
+            class="focus-ring mb-4 rounded-container bg-surface-500/10 p-3.5"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <h3
                 id="rediscover-quote-heading"
-                class="flex flex-wrap items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-primary-700-300"
+                class="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-primary-700-300"
               >
                 <span>Rediscover a quote</span>
                 {#if quotesSearchTag}
@@ -8298,85 +8746,302 @@
                     #{quotesSearchTag}
                   </span>
                 {/if}
-              </h3>
-              <div class="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  data-rediscover-quote-open={resurfacedQuote.read_id}
-                  class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
-                  onclick={() => {
-                    if (resurfacedQuote) {
-                      void jumpToQuoteBook(resurfacedQuote.read_id);
-                    }
-                  }}
+                <span
+                  data-rediscover-quote-status
+                  class={`badge badge-sm rounded-full normal-case tabular-nums ${isCaughtUp ? "preset-tonal-secondary" : "preset-filled-primary-500"}`}
                 >
-                  Open in book
-                </button>
+                  {isCaughtUp
+                    ? "Caught up"
+                    : resurfacedQuoteIsDue
+                      ? `${resurfacedQuoteDueCount} due`
+                      : `Not due yet · ${resurfacedQuoteDueCount} due`}
+                </span>
+              </h3>
+              {#if showQuoteContent}
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-rediscover-quote-open={resurfacedQuote.read_id}
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                    onclick={() => {
+                      if (resurfacedQuote) {
+                        void jumpToQuoteBook(resurfacedQuote.read_id);
+                      }
+                    }}
+                  >
+                    Open in book
+                  </button>
+                  <button
+                    type="button"
+                    data-rediscover-quote-next
+                    disabled={resurfacedQuoteTotal <= 1 || resurfacedQuoteState === "loading"}
+                    aria-busy={resurfacedQuoteState === "loading"}
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-primary"
+                    onclick={() => {
+                      if (resurfacedQuote && resurfacedQuoteTotal > 1) {
+                        void loadResurfacedQuote({
+                          excludeId: resurfacedQuote.id,
+                          markSurfaced: true,
+                          tag: quotesSearchTag,
+                        });
+                      }
+                    }}
+                  >
+                    <RefreshCw
+                      size={12}
+                      aria-hidden="true"
+                      class={resurfacedQuoteState === "loading" ? "animate-spin" : ""}
+                    />
+                    Show another
+                  </button>
+                </div>
+              {/if}
+            </div>
+            {#if isCaughtUp}
+              <div
+                data-rediscover-quote-caught-up
+                class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-100-900/70 px-3 py-2 text-xs text-surface-700-300"
+              >
+                <p class="text-reflow">
+                  You’re caught up{quotesSearchTag ? ` on #${quotesSearchTag} quotes` : ""}.
+                  {#if resurfacedQuote.next_review_at}
+                    Next scheduled review: <span class="font-medium text-surface-900-100 tabular-nums">{formatQuoteReviewDate(resurfacedQuoteNextDueAt ?? resurfacedQuote.next_review_at)}</span>.
+                  {/if}
+                </p>
                 <button
                   type="button"
-                  data-rediscover-quote-next
-                  disabled={resurfacedQuoteTotal <= 1 || resurfacedQuoteState === "loading"}
-                  aria-busy={resurfacedQuoteState === "loading"}
+                  data-rediscover-quote-preview-upcoming
+                  aria-expanded={previewUpcomingQuote}
                   class="btn btn-xs btn-reflow min-h-8 preset-tonal-primary"
                   onclick={() => {
-                    if (resurfacedQuote && resurfacedQuoteTotal > 1) {
-                      void loadResurfacedQuote({
-                        excludeId: resurfacedQuote.id,
-                        markSurfaced: true,
-                        tag: quotesSearchTag,
-                      });
-                    }
+                    previewUpcomingQuote = !previewUpcomingQuote;
                   }}
                 >
-                  <RefreshCw
-                    size={12}
-                    aria-hidden="true"
-                    class={resurfacedQuoteState === "loading" ? "animate-spin" : ""}
-                  />
-                  Show another
+                  {previewUpcomingQuote ? "Hide preview" : "Preview next scheduled quote"}
                 </button>
               </div>
-            </div>
-            <blockquote class="text-reflow mt-2 border-l-2 border-primary-500/60 pl-2.5 text-sm leading-5 text-surface-950-50">
-              “{resurfacedQuote.quote_text}”
-            </blockquote>
-            {#if resurfacedQuote.note}
-              <p class="text-reflow mt-1.5 text-xs leading-4 text-surface-700-300">
-                {resurfacedQuote.note}
-              </p>
             {/if}
-            {#if Array.isArray(resurfacedQuote.tags) && resurfacedQuote.tags.length > 0}
-              <div class="mt-2 flex flex-wrap items-center gap-1" data-rediscover-quote-tags>
-                {#each resurfacedQuote.tags as tag (tag)}
-                  <span class="badge badge-sm rounded-full preset-tonal-primary text-[11px]">
-                    #{tag}
+            {#if showQuoteContent}
+              <blockquote class="text-reflow mt-2 border-l-2 border-primary-500/60 pl-2.5 text-sm leading-5 text-surface-950-50">
+                “{resurfacedQuote.quote_text}”
+              </blockquote>
+              {#if resurfacedQuote.note}
+                <p class="text-reflow mt-1.5 text-xs leading-4 text-surface-700-300">
+                  {resurfacedQuote.note}
+                </p>
+              {/if}
+              {#if Array.isArray(resurfacedQuote.tags) && resurfacedQuote.tags.length > 0}
+                <div class="mt-2 flex flex-wrap items-center gap-1" data-rediscover-quote-tags>
+                  {#each resurfacedQuote.tags as tag (tag)}
+                    <span class="badge badge-sm rounded-full preset-tonal-primary text-xs">
+                      #{tag}
+                    </span>
+                  {/each}
+                </div>
+              {/if}
+              <div class="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
+                <span class="font-semibold text-surface-900-100">{resurfacedQuote.book_title}</span>
+                {#if resurfacedQuote.book_author}
+                  <span aria-hidden="true">·</span>
+                  <span>{resurfacedQuote.book_author}</span>
+                {/if}
+                {#if rediscoverLocBadge}
+                  <span class="badge badge-sm rounded-full preset-tonal-secondary tabular-nums">
+                    {rediscoverLocBadge}
                   </span>
-                {/each}
+                {/if}
+              </div>
+              <div
+                role="group"
+                aria-label="Schedule next quote review"
+                data-rediscover-quote-actions
+                class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-surface-300-700/50 pt-2.5"
+              >
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-rediscover-quote-action="soon"
+                    disabled={resurfacedQuoteState === "loading"}
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-secondary"
+                    onclick={() => {
+                      if (resurfacedQuote) {
+                        void loadResurfacedQuote({
+                          quoteId: resurfacedQuote.id,
+                          action: "soon",
+                          tag: quotesSearchTag,
+                        });
+                      }
+                    }}
+                  >
+                    Soon
+                  </button>
+                  <button
+                    type="button"
+                    data-rediscover-quote-action="later"
+                    disabled={resurfacedQuoteState === "loading"}
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-secondary"
+                    onclick={() => {
+                      if (resurfacedQuote) {
+                        void loadResurfacedQuote({
+                          quoteId: resurfacedQuote.id,
+                          action: "later",
+                          tag: quotesSearchTag,
+                        });
+                      }
+                    }}
+                  >
+                    Later
+                  </button>
+                  <button
+                    type="button"
+                    data-rediscover-quote-action="someday"
+                    disabled={resurfacedQuoteState === "loading"}
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-secondary"
+                    onclick={() => {
+                      if (resurfacedQuote) {
+                        void loadResurfacedQuote({
+                          quoteId: resurfacedQuote.id,
+                          action: "someday",
+                          tag: quotesSearchTag,
+                        });
+                      }
+                    }}
+                  >
+                    Someday
+                  </button>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-rediscover-quote-action="master"
+                    disabled={resurfacedQuoteState === "loading"}
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                    onclick={() => {
+                      if (resurfacedQuote) {
+                        void loadResurfacedQuote({
+                          quoteId: resurfacedQuote.id,
+                          action: "master",
+                          tag: quotesSearchTag,
+                        });
+                      }
+                    }}
+                  >
+                    Master
+                  </button>
+                  <button
+                    type="button"
+                    data-rediscover-quote-action="archive"
+                    disabled={resurfacedQuoteState === "loading"}
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                    onclick={() => {
+                      if (resurfacedQuote) {
+                        void loadResurfacedQuote({
+                          quoteId: resurfacedQuote.id,
+                          action: "archive",
+                          tag: quotesSearchTag,
+                        });
+                      }
+                    }}
+                  >
+                    Archive
+                  </button>
+                </div>
               </div>
             {/if}
-            <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400">
-              <span class="font-semibold text-surface-900-100">{resurfacedQuote.book_title}</span>
-              {#if resurfacedQuote.book_author}
-                <span aria-hidden="true">·</span>
-                <span>{resurfacedQuote.book_author}</span>
-              {/if}
-              {#if rediscoverLocBadge}
-                <span class="badge badge-sm rounded-full preset-tonal-secondary tabular-nums">
-                  {rediscoverLocBadge}
-                </span>
-              {/if}
-            </div>
             {#if resurfacedQuoteState === "error" && resurfacedQuoteError}
               <InlineAlert size="sm" message={resurfacedQuoteError} class="mt-2" />
             {/if}
           </article>
+        {:else if resurfacedQuoteState === "ready" && resurfacedQuoteTotal === 0 && resurfacedQuoteRetiredCount > 0}
+          <article
+            data-rediscover-quote-empty
+            aria-labelledby="rediscover-quote-empty-heading"
+            tabindex="-1"
+            class="focus-ring mb-4 rounded-container bg-surface-500/10 p-3.5"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3
+                id="rediscover-quote-empty-heading"
+                class="flex flex-wrap items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-surface-700-300"
+              >
+                <span>Rediscover a quote</span>
+                {#if quotesSearchTag}
+                  <span
+                    data-rediscover-quote-theme
+                    class="badge badge-sm rounded-full normal-case preset-tonal-primary"
+                  >
+                    #{quotesSearchTag}
+                  </span>
+                {/if}
+                <span
+                  data-rediscover-quote-status
+                  class="badge badge-sm rounded-full normal-case preset-tonal-surface tabular-nums"
+                >
+                  0 active
+                </span>
+              </h3>
+              <div class="flex flex-wrap items-center gap-1.5">
+                {#if resurfacedQuoteMasteredCount > 0}
+                  <button
+                    type="button"
+                    data-rediscover-quote-view-mastered
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                    onclick={() => selectQuotesReviewState("mastered")}
+                  >
+                    View mastered ({resurfacedQuoteMasteredCount})
+                  </button>
+                {/if}
+                {#if resurfacedQuoteArchivedCount > 0}
+                  <button
+                    type="button"
+                    data-rediscover-quote-view-archived
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                    onclick={() => selectQuotesReviewState("archived")}
+                  >
+                    View archived ({resurfacedQuoteArchivedCount})
+                  </button>
+                {/if}
+              </div>
+            </div>
+            <p class="text-reflow mt-2 text-xs leading-4 text-surface-700-300">
+              All {resurfacedQuoteRetiredCount} saved {resurfacedQuoteRetiredCount === 1 ? "quote" : "quotes"}{quotesSearchTag ? ` tagged #${quotesSearchTag}` : ""} are mastered or archived. Filter below to restore any quote to active review.
+            </p>
+          </article>
         {/if}
+        <div
+          role="group"
+          aria-label="Filter quotes by review state"
+          data-quotes-review-state-filters
+          class="mb-3 flex flex-wrap items-center gap-1.5"
+        >
+          {#each [
+            { value: "" as const, label: "All quotes" },
+            { value: "active" as const, label: "Active" },
+            { value: "mastered" as const, label: "Mastered" },
+            { value: "archived" as const, label: "Archived" },
+          ] as option (option.value)}
+            {@const isSelected = quotesSearchReviewState === option.value}
+            <button
+              type="button"
+              data-quotes-review-state-chip={option.value}
+              aria-pressed={isSelected}
+              class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${isSelected ? "preset-filled-secondary-500 font-semibold" : "preset-tonal-surface"}`}
+              onclick={() => selectQuotesReviewState(option.value)}
+            >
+              {option.label}
+            </button>
+          {/each}
+        </div>
         <form
           aria-label="Search saved quotes"
           class="flex flex-wrap items-center gap-2"
           onsubmit={(event) => {
             event.preventDefault();
-            void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
+            void runQuotesSearch(
+              quotesSearchQuery,
+              quotesSearchTag,
+              quotesSearchReviewState,
+            );
           }}
         >
           <label for="reading-history-quotes-search" class="sr-only">
@@ -8386,7 +9051,7 @@
             <Search
               size={15}
               aria-hidden="true"
-              class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-surface-600-400"
+              class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-surface-700-300"
             />
             <input
               id="reading-history-quotes-search"
@@ -8397,7 +9062,11 @@
               value={quotesSearchQuery}
               oninput={(event) => {
                 quotesSearchQuery = (event.currentTarget as HTMLInputElement).value;
-                void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
+                void runQuotesSearch(
+                  quotesSearchQuery,
+                  quotesSearchTag,
+                  quotesSearchReviewState,
+                );
               }}
               class="input min-h-10 w-full rounded-xl pl-9 pr-3 text-sm preset-tonal-surface"
             />
@@ -8410,7 +9079,7 @@
           >
             Search
           </button>
-          {#if quotesSearchQuery.trim() || quotesSearchTag}
+          {#if quotesSearchQuery.trim() || quotesSearchTag || quotesSearchReviewState}
             <button
               type="button"
               data-quotes-search-clear
@@ -8431,18 +9100,20 @@
             <InlineAlert size="sm" message={quotesSearchError} />
           {:else if quotesSearchState === "ready"}
             <p data-quotes-search-summary class="mb-2 text-xs text-surface-700-300 tabular-nums">
-              {quotesSearchTotal} {quotesSearchTotal === 1 ? "quote" : "quotes"}{quotesSearchTag ? ` tagged #${quotesSearchTag}` : ""}{quotesSearchQuery.trim() ? ` matching “${quotesSearchQuery.trim()}”` : !quotesSearchTag ? " saved across your library" : ""}
+              {quotesSearchTotal} {quotesSearchReviewState ? `${quotesSearchReviewState} ` : ""}{quotesSearchTotal === 1 ? "quote" : "quotes"}{quotesSearchTag ? ` tagged #${quotesSearchTag}` : ""}{quotesSearchQuery.trim() ? ` matching “${quotesSearchQuery.trim()}”` : !quotesSearchTag && !quotesSearchReviewState ? " saved across your library" : ""}
             </p>
             {#if quotesSearchResults.length === 0}
-              <p data-quotes-search-empty class="text-xs text-surface-600-400">
-                {quotesSearchQuery.trim() || quotesSearchTag
-                  ? "No saved quotes match that search yet."
+              <p data-quotes-search-empty class="text-xs text-surface-700-300">
+                {quotesSearchQuery.trim() || quotesSearchTag || quotesSearchReviewState
+                  ? "No saved quotes match that filter yet."
                   : "No quotes saved yet. Open any book's Quotes drawer below to add one."}
               </p>
             {:else}
-              <div class="divide-y divide-surface-300-700/50 rounded-xl border border-surface-300-700/60 bg-surface-50-950/70">
+              <div class="divide-y divide-surface-300-700/50 rounded-container bg-surface-500/10">
                 {#each quotesSearchResults as match (match.id)}
                   {@const locBadge = formatQuoteLocationBadge(match.location_type, match.location_value)}
+                  {@const matchReviewState = match.review_state ?? "active"}
+                  {@const isRetiredMatch = matchReviewState === "mastered" || matchReviewState === "archived"}
                   <div
                     data-quote-search-result={match.id}
                     class="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-start sm:justify-between"
@@ -8461,7 +9132,7 @@
                           {#each match.tags as tag (tag)}
                             <button
                               type="button"
-                              class="badge badge-sm rounded-full preset-tonal-primary text-[11px] hover:opacity-90"
+                              class="badge badge-sm rounded-full preset-tonal-primary text-xs hover:opacity-90"
                               aria-label={`Filter quotes by theme ${tag}`}
                               onclick={() => selectQuotesThemeTag(tag)}
                             >
@@ -8470,7 +9141,7 @@
                           {/each}
                         </div>
                       {/if}
-                      <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400">
+                      <div class="flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
                         <span class="font-semibold text-surface-900-100">{match.book_title}</span>
                         {#if match.book_author}
                           <span aria-hidden="true">·</span>
@@ -8481,16 +9152,42 @@
                             {locBadge}
                           </span>
                         {/if}
+                        {#if isRetiredMatch}
+                          <span
+                            data-quote-review-state-badge={match.id}
+                            class="badge badge-sm rounded-full preset-tonal-surface capitalize"
+                          >
+                            {matchReviewState}
+                          </span>
+                        {:else if match.next_review_at}
+                          <span class="tabular-nums">
+                            Next review: {formatQuoteReviewDate(match.next_review_at)}
+                          </span>
+                        {/if}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      data-jump-to-quote-book={match.read_id}
-                      class="btn btn-xs btn-reflow min-h-8 shrink-0 preset-tonal-surface"
-                      onclick={() => void jumpToQuoteBook(match.read_id)}
-                    >
-                      Open in book
-                    </button>
+                    <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+                      {#if isRetiredMatch}
+                        <button
+                          type="button"
+                          data-restore-quote={match.id}
+                          disabled={restoringQuoteId === match.id}
+                          aria-busy={restoringQuoteId === match.id}
+                          class="btn btn-xs btn-reflow min-h-8 shrink-0 preset-tonal-primary"
+                          onclick={() => void restoreQuoteToActive(match)}
+                        >
+                          Restore to review
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        data-jump-to-quote-book={match.read_id}
+                        class="btn btn-xs btn-reflow min-h-8 shrink-0 preset-tonal-surface"
+                        onclick={() => void jumpToQuoteBook(match.read_id)}
+                      >
+                        Open in book
+                      </button>
+                    </div>
                   </div>
                 {/each}
               </div>
@@ -8504,7 +9201,7 @@
         id="reading-history-quotes-import-panel"
         data-quotes-import-panel
         aria-label="Import Kindle clippings or Readwise CSV highlights"
-        class="card mb-5 min-w-0 preset-tonal-surface p-4"
+        class="card mb-5 min-w-0 bg-surface-50-950/60 p-4"
       >
         <div class="flex flex-wrap items-start justify-between gap-2">
           <div>
@@ -8573,7 +9270,7 @@
         {:else if quotesImportState === "done" && quotesImportResult}
           <div
             data-quotes-import-success
-            class="mt-3 rounded-xl border border-success-500/40 bg-success-500/10 p-3 text-xs text-surface-950-50"
+            class="mt-3 rounded-container bg-success-500/10 p-3 text-xs text-surface-950-50"
           >
             <div class="flex flex-wrap items-center gap-2">
               <span class="badge badge-sm rounded-full preset-tonal-success font-semibold">
@@ -8600,7 +9297,7 @@
           {@const canCommit = preview.ready_to_import > 0 || preview.notes_merged > 0}
           <div
             data-quotes-import-preview
-            class="mt-3 space-y-3 rounded-xl border border-surface-300-700/60 bg-surface-50-950/70 p-3"
+            class="mt-3 space-y-3 rounded-container bg-surface-500/10 p-3"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-1.5 text-xs">
@@ -8646,14 +9343,14 @@
             {#if preview.items.length > 0}
               <div
                 data-quotes-import-sample
-                class="max-h-56 divide-y divide-surface-300-700/50 overflow-y-auto rounded-lg border border-surface-300-700/50 bg-surface-50-950/80"
+                class="max-h-56 divide-y divide-surface-300-700/50 overflow-y-auto rounded-container bg-surface-500/10"
               >
                 {#each preview.items as item, index (`${item.read_id}-${index}`)}
                   {@const locBadge = formatQuoteLocationBadge(item.location_type, item.location_value)}
                   <div class="space-y-1 px-3 py-2 text-xs">
                     <div class="flex flex-wrap items-center justify-between gap-1.5">
                       <span class="font-semibold text-surface-900-100">
-                        {item.book_title}{#if item.book_author}<span class="mx-1 font-normal text-surface-600-400" aria-hidden="true">·</span>{item.book_author}{/if}
+                        {item.book_title}{#if item.book_author}<span class="mx-1 font-normal text-surface-700-300" aria-hidden="true">·</span>{item.book_author}{/if}
                       </span>
                       <div class="flex flex-wrap items-center gap-1">
                         {#if locBadge}
@@ -8682,7 +9379,7 @@
                       “{item.quote_text}”
                     </p>
                     {#if item.note}
-                      <p class="line-clamp-1 text-[11px] text-surface-600-400">
+                      <p class="line-clamp-1 text-xs text-surface-700-300">
                         Note: {item.note}
                       </p>
                     {/if}
@@ -8690,12 +9387,12 @@
                 {/each}
               </div>
               {#if preview.truncated_items > 0}
-                <p class="text-[11px] text-surface-600-400 tabular-nums">
+                <p class="text-xs text-surface-700-300 tabular-nums">
                   Showing first {preview.items.length} matched quotes ({preview.truncated_items} more in file).
                 </p>
               {/if}
             {:else if preview.unmatched_books.length === 0}
-              <p class="text-xs text-surface-600-400">
+              <p class="text-xs text-surface-700-300">
                 No importable highlights were found in this file.
               </p>
             {/if}
@@ -8703,15 +9400,15 @@
             {#if preview.unmatched_books.length > 0}
               <div
                 data-quotes-import-unmatched
-                class="rounded-lg border border-warning-500/40 bg-warning-500/10 p-2.5 text-xs"
+                class="rounded-container bg-warning-500/10 p-2.5 text-xs"
               >
                 <p class="font-semibold text-surface-950-50 tabular-nums">
                   Unmatched books ({preview.unmatched_books.length + preview.truncated_unmatched_books}, {preview.unmatched_quotes} {preview.unmatched_quotes === 1 ? "highlight" : "highlights"} skipped)
                 </p>
-                <p class="mt-0.5 text-[11px] text-surface-700-300">
+                <p class="mt-0.5 text-xs text-surface-700-300">
                   Add these books to Reading History and re-import to save their highlights:
                 </p>
-                <ul class="mt-1.5 list-disc space-y-0.5 pl-4 text-[11px] text-surface-800-200">
+                <ul class="mt-1.5 list-disc space-y-0.5 pl-4 text-xs text-surface-800-200">
                   {#each preview.unmatched_books as book (`${book.title}::${book.author}`)}
                     <li>
                       <span class="font-medium">{book.title}</span>{#if book.author}<span class="mx-1" aria-hidden="true">—</span>{book.author}{/if} ({book.quote_count})
@@ -8719,7 +9416,7 @@
                   {/each}
                 </ul>
                 {#if preview.truncated_unmatched_books > 0}
-                  <p class="mt-1 text-[11px] text-surface-600-400 tabular-nums">
+                  <p class="mt-1 text-xs text-surface-700-300 tabular-nums">
                     …and {preview.truncated_unmatched_books} more unmatched {preview.truncated_unmatched_books === 1 ? "book" : "books"}.
                   </p>
                 {/if}
@@ -8761,7 +9458,7 @@
       data-history-bulk-undo-banner
       role="group"
       aria-label="Bulk edit undo notification"
-      class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-success-500/30 preset-tonal-success px-4 py-3 text-sm"
+      class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-container preset-tonal-success px-4 py-3 text-sm"
     >
       <p class="min-w-0 flex-1 text-surface-950-50">{historyBulkUndoBanner.message}</p>
       <div class="flex shrink-0 items-center gap-2">
@@ -8789,9 +9486,9 @@
     </div>
   {/if}
   {#if readingHistoryState === "idle" || readingHistoryState === "loading"}
-    <div class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true"><RefreshCw size={17} class="animate-spin" />Loading your read books…</div>
+    <div class="card flex min-h-48 items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-sm text-surface-700-300" aria-busy="true"><RefreshCw size={17} class="animate-spin" />Loading your read books…</div>
   {:else if readingHistoryState === "error"}
-    <div class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
+    <div class="card flex min-h-48 flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-center">
       <InlineAlert message={readingHistoryError} />
       <button type="button" data-reading-history-retry class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => void loadReadingHistory({ fromRetry: true })}><RefreshCw size={14} /> Try again</button>
     </div>
@@ -8812,7 +9509,7 @@
         <button
           type="button"
           data-clear-started-series-filter
-          class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
+          class="btn btn-xs btn-reflow min-h-10 text-primary-700-300 underline-offset-2 hover:underline"
           onclick={clearSeriesFilter}
         >Clear series filter</button>
       </div>
@@ -8820,7 +9517,7 @@
     {#if activeReadingHistoryIncludedTags.length > 0 || activeReadingHistoryExcludedTags.length > 0}
       <div
         data-reading-history-active-tag-bar
-        class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-surface-200-800 preset-tonal-surface px-3 py-2 text-xs text-surface-700-300"
+        class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-container bg-surface-500/10 px-3 py-2 text-xs text-surface-700-300"
       >
         <div class="flex min-w-0 flex-wrap items-center gap-2">
           <p class="shrink-0">
@@ -8854,13 +9551,13 @@
         <button
           type="button"
           data-clear-reading-history-tag
-          class="focus-ring inline-flex min-h-8 shrink-0 items-center px-1.5 font-medium text-primary-600-400 hover:underline"
+          class="focus-ring inline-flex min-h-8 shrink-0 items-center px-1.5 font-medium text-primary-700-300 hover:underline"
           onclick={clearReadingHistoryTagFilters}
         >{activeReadingHistoryIncludedTags.length + activeReadingHistoryExcludedTags.length > 1 ? "Clear tags" : "Clear tag"}</button>
       </div>
     {/if}
     <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-      <p class="text-xs text-surface-700-300">Showing {visibleReadingHistory.length} of {filteredReadingHistory.length} books</p>
+      <p class="text-xs text-surface-800-200">Showing {visibleReadingHistory.length} of {filteredReadingHistory.length} books</p>
       <div class="flex flex-wrap items-center gap-2">
         <ExportReferencesControl
           books={visibleReadingHistory}
@@ -8904,7 +9601,7 @@
         data-history-bulk-undo-banner
         role="group"
         aria-label="Bulk edit undo notification"
-        class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-success-500/30 preset-tonal-success px-4 py-3 text-sm"
+        class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-container preset-tonal-success px-4 py-3 text-sm"
       >
         <p class="min-w-0 flex-1 text-surface-950-50">{historyBulkUndoBanner.message}</p>
         <div class="flex shrink-0 items-center gap-2">
@@ -8936,7 +9633,7 @@
         bind:this={historyBulkBarEl}
         data-history-bulk-bar
         aria-label="Reading history bulk actions"
-        class="mb-4 flex flex-col gap-3 rounded-2xl border border-secondary-500/30 preset-tonal-secondary p-4"
+        class="mb-4 flex flex-col gap-3 rounded-container preset-tonal-secondary p-4"
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-2">
@@ -9241,7 +9938,7 @@
             {@const savedReadCw = normalizeContentWarningsNote(item.content_warnings)}
             <details
               data-read-content-warning-badge={item.id}
-              class="group/rcw rounded-lg border border-warning-500/40 bg-warning-500/10 px-3 py-1.5 text-xs text-surface-900-100"
+              class="group/rcw rounded-container bg-warning-500/10 px-3 py-1.5 text-xs text-surface-900-100"
             >
               <summary
                 class="focus-ring flex min-h-8 cursor-pointer list-none items-center gap-2 font-medium text-warning-800-200 [&::-webkit-details-marker]:hidden"
@@ -9331,12 +10028,12 @@
                 void ratingSession.controller.update(item, nextRating, "history", trigger, clearedViaButton)}
             />
               {#if item.narrator || item.translator}
-                <p class="text-reflow mt-0.5 text-xs text-surface-600-400" data-read-contributor-credits={item.id}>
+                <p class="text-reflow mt-0.5 text-xs text-surface-700-300" data-read-contributor-credits={item.id}>
                   {#if item.narrator}<span>Narrated by {item.narrator}</span>{/if}{#if item.narrator && item.translator}<span aria-hidden="true"> · </span>{/if}{#if item.translator}<span>Translated by {item.translator}</span>{/if}
                 </p>
               {/if}
               {#if item.original_language || item.country}
-                <p class="text-reflow mt-0.5 text-xs text-surface-600-400" data-read-world-origin={item.id}>
+                <p class="text-reflow mt-0.5 text-xs text-surface-700-300" data-read-world-origin={item.id}>
                   {#if item.original_language}<span>{item.original_language}</span>{/if}{#if item.original_language && item.country}<span aria-hidden="true"> · </span>{/if}{#if item.country}<span>{item.country}</span>{/if}
                 </p>
               {/if}
@@ -9358,7 +10055,7 @@
                       title="Open Library narrative setting (read-only)"
                       class={`badge badge-sm border text-xs transition ${
                         placeActive
-                          ? "border-primary-500/70 preset-filled-primary-500"
+                          ? "preset-filled-secondary-500"
                           : "border-secondary-500/30 preset-tonal-secondary hover:border-secondary-500/60"
                       }`}
                       onclick={() => leaveReadDetails(() => toggleSettingPlaceFilter(place))}
@@ -9377,7 +10074,7 @@
                       title="Open Library historical period (read-only)"
                       class={`badge badge-sm border text-xs transition ${
                         periodActive
-                          ? "border-primary-500/70 preset-filled-primary-500"
+                          ? "preset-filled-secondary-500"
                           : "border-tertiary-500/30 preset-tonal-tertiary hover:border-tertiary-500/60"
                       }`}
                       onclick={() => leaveReadDetails(() => toggleSettingPeriodFilter(period))}
@@ -9389,12 +10086,12 @@
               {/if}
             <div data-reading-details={item.id}>
               <dl class="grid gap-2 text-xs">
-                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Imported from</dt><dd class="text-right text-surface-800-200">{readingSourceLabel(item.source)}</dd></div>
+                <div class="flex justify-between gap-3"><dt class="text-surface-700-300">Imported from</dt><dd class="text-right text-surface-800-200">{readingSourceLabel(item.source)}</dd></div>
                 {#if item.isbn && item.isbn.trim()}
-                  <div class="flex justify-between gap-3"><dt class="text-surface-600-400">ISBN</dt><dd class="min-w-0 text-reflow text-right font-mono text-surface-800-200">{item.isbn.trim()}</dd></div>
+                  <div class="flex justify-between gap-3"><dt class="text-surface-700-300">ISBN</dt><dd class="min-w-0 text-reflow text-right font-mono text-surface-800-200">{item.isbn.trim()}</dd></div>
                 {/if}
-                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Read date</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.read_at)}</dd></div>
-                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Added to Bookward</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.created_at)}</dd></div>
+                <div class="flex justify-between gap-3"><dt class="text-surface-700-300">Read date</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.read_at)}</dd></div>
+                <div class="flex justify-between gap-3"><dt class="text-surface-700-300">Added to Bookward</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.created_at)}</dd></div>
               </dl>
               {#if externalLinkTemplates.length > 0}
                 <div class="mt-3 flex flex-wrap items-center gap-2">
@@ -9427,7 +10124,7 @@
                   labelClass="text-xs font-semibold text-surface-950-50"
                   error={readReviewErrors[item.id]}
                   errorRole="alert"
-                  errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                  errorClass="text-xs font-medium leading-4 text-error-700-300"
                 >
                   {#snippet children(field)}
                     <textarea
@@ -9495,7 +10192,7 @@
                   labelClass="text-xs font-semibold text-surface-950-50"
                   error={readContentWarningsErrors[item.id]}
                   errorRole="alert"
-                  errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                  errorClass="text-xs font-medium leading-4 text-error-700-300"
                 >
                   {#snippet children(field)}
                     <textarea
@@ -9577,16 +10274,16 @@
                 {#each readTags as tag (tag)}
                   <span
                     data-read-tag-chip={tag}
-                    class="inline-flex items-center gap-1 rounded-lg border border-surface-300-700/70 bg-surface-100-900/60 px-2 py-0.5 text-xs font-medium text-surface-900-100"
+                    class="inline-flex items-center gap-1 rounded-container bg-surface-500/10 px-2 py-0.5 text-xs font-medium text-surface-900-100"
                   >
-                    <Tag size={11} class="shrink-0 text-surface-600-400" aria-hidden="true" />
+                    <Tag size={11} class="shrink-0 text-surface-700-300" aria-hidden="true" />
                     <span>{tag}</span>
                     <button
                       type="button"
                       data-remove-read-tag={`${item.id}:${tag}`}
                       aria-label={`Remove ${tag} tag from ${item.title}`}
                       disabled={readTagsPending}
-                      class="focus-ring -mr-0.5 inline-flex size-6 items-center justify-center rounded text-surface-600-400 transition-colors hover:text-surface-950-50 disabled:opacity-50"
+                      class="focus-ring -mr-0.5 inline-flex size-6 items-center justify-center rounded text-surface-700-300 transition-colors hover:text-surface-950-50 disabled:opacity-50"
                       onclick={() => void handleRemoveReadTag(item, tag)}
                     >
                       <X size={12} aria-hidden="true" />
@@ -9611,7 +10308,7 @@
                 <form
                   novalidate
                   data-read-tags-form={item.id}
-                  class="mt-2 rounded-lg border border-surface-300-700/60 bg-surface-100-900/50 p-2.5"
+                  class="mt-2 rounded-container bg-surface-500/10 p-2.5"
                   onsubmit={(event) => {
                     event.preventDefault();
                     void submitReadTagAdd(item);
@@ -9624,7 +10321,7 @@
                     class="grid gap-1"
                     error={readTagError}
                     errorRole="alert"
-                    errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                    errorClass="text-xs font-medium leading-4 text-error-700-300"
                   >
                     {#snippet children(field)}
                       <input
@@ -9672,7 +10369,7 @@
                   </div>
                 </form>
               {:else if readTagError}
-                <p role="alert" class="mt-1 text-[11px] font-medium leading-4 text-error-600-400">{readTagError}</p>
+                <p role="alert" class="mt-1 text-xs font-medium leading-4 text-error-700-300">{readTagError}</p>
               {/if}
             </div>
             <BookReviewDimensionsControls
@@ -9712,10 +10409,10 @@
                 aria-label={readOwned
                   ? `Owned · Mark ${item.title} as not owned`
                   : `Mark ${item.title} as owned`}
-                class={`btn btn-xs btn-reflow min-h-9 border ${
+                class={`btn btn-xs btn-reflow min-h-9 ${
                   readOwned
-                    ? "border-primary-500/60 preset-tonal-primary"
-                    : "border-surface-400-600/40 preset-tonal-surface"
+                    ? "preset-tonal-primary"
+                    : "preset-tonal-surface"
                 }`}
                 onclick={() => void persistReadOwnedAndFormat(item, { owned: !readOwned })}
               >
@@ -9759,9 +10456,13 @@
                 acquisitionSource={item.acquisition_source ?? null}
                 acquiredAt={item.acquired_at ?? null}
                 purchasePrice={item.purchase_price ?? null}
+                replacementValue={item.replacement_value ?? null}
                 copyCondition={item.copy_condition ?? null}
                 inventoryStatus={item.inventory_status ?? null}
                 lastVerifiedAt={item.last_verified_at ?? null}
+                dispositionStatus={item.disposition_status ?? null}
+                deaccessionedAt={item.deaccessioned_at ?? null}
+                disposalProceeds={item.disposal_proceeds ?? null}
                 activeLoan={item.active_loan ?? null}
                 shelfDatalistId="reading-history-shelf-locations"
                 sourceDatalistId="reading-history-acquisition-sources"
@@ -9772,6 +10473,11 @@
                 copyCount={item.copy_count ?? (item.copies?.length ?? 0)}
                 bookFormat={readFormat || null}
                 isbn={item.isbn ?? null}
+                workDdc={item.work_ddc ?? null}
+                workLcc={item.work_lcc ?? null}
+                effectiveDdc={item.ddc ?? null}
+                effectiveLcc={item.lcc ?? null}
+                effectiveCallNumber={item.call_number ?? null}
                 copiesPending={pendingReadCopyIds.has(item.id)}
                 copiesError={readCopyErrors[item.id] ?? ""}
                 onCreateCopy={(input) => createReadCopy(item, input)}
@@ -9996,7 +10702,7 @@
               />
             </div>
             {#if readMetaError}
-              <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{readMetaError}</p>
+              <p role="alert" class="text-xs font-medium leading-4 text-error-700-300">{readMetaError}</p>
             {/if}
             <button
               type="button"
@@ -10007,10 +10713,10 @@
               aria-label={excluded
                 ? `Excluded from recommendations · Include ${item.title}`
                 : `Exclude from recommendations: ${item.title}`}
-              class={`btn btn-xs btn-reflow min-h-9 w-full justify-center gap-1.5 border ${
+              class={`btn btn-xs btn-reflow min-h-9 w-full justify-center gap-1.5 ${
                 excluded
                   ? "border-warning-500/40 preset-tonal-warning"
-                  : "border-surface-400-600/40 preset-tonal-surface"
+                  : "preset-tonal-surface"
               }`}
               onclick={(event) => {
                 if (excludePending) {
@@ -10045,7 +10751,7 @@
               <p
                 role="alert"
                 data-exclude-recs-error={item.id}
-                class="text-[11px] font-medium leading-4 text-error-600-400"
+                class="text-xs font-medium leading-4 text-error-700-300"
               >
                 {readExclusionErrors[item.id]}
               </p>
@@ -10058,16 +10764,16 @@
                   aria-expanded="false"
                   aria-controls={`read-history-panel-${item.id}`}
                   aria-label={`Read history (${itemCompletions.length}) for ${item.title}`}
-                  class="focus-ring flex min-h-9 w-full items-center justify-between rounded-xl border border-surface-300-700/60 bg-surface-50-950/70 px-3 py-2 text-xs font-medium text-surface-900-100 transition-colors hover:bg-surface-50-950"
+                  class="focus-ring flex min-h-9 w-full items-center justify-between rounded-container bg-surface-500/10 px-3 py-2 text-xs font-medium text-surface-900-100 transition-colors hover:bg-surface-50-950"
                   onclick={() => toggleReadHistoryPanel(item.id)}
                 >
                   <span class="tabular-nums">Read history ({itemCompletions.length})</span>
-                  <ChevronDown size={15} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                  <ChevronDown size={15} aria-hidden="true" class="shrink-0 text-surface-700-300" />
                 </button>
               {:else}
                 <div
                   id={`read-history-panel-${item.id}`}
-                  class="overflow-hidden rounded-xl border border-surface-300-700/70 bg-surface-50-950/80"
+                  class="overflow-hidden rounded-container bg-surface-500/10"
                 >
                   <div class="flex flex-wrap items-center justify-between gap-2 border-b border-surface-300-700/50 bg-surface-50-950 px-3 py-2">
                     <button
@@ -10076,17 +10782,17 @@
                       aria-expanded="true"
                       aria-controls={`read-history-panel-${item.id}`}
                       aria-label={`Collapse read history (${itemCompletions.length}) for ${item.title}`}
-                      class="focus-ring inline-flex min-h-8 items-center gap-1.5 rounded text-xs font-medium text-surface-950-50 transition-colors hover:text-primary-600-400"
+                      class="focus-ring inline-flex min-h-8 items-center gap-1.5 rounded text-xs font-medium text-surface-950-50 transition-colors hover:text-primary-700-300"
                       onclick={() => toggleReadHistoryPanel(item.id)}
                     >
-                      <ChevronUp size={15} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                      <ChevronUp size={15} aria-hidden="true" class="shrink-0 text-surface-700-300" />
                       <span class="tabular-nums">Read history ({itemCompletions.length})</span>
                     </button>
                     <button
                       type="button"
                       data-add-readthrough={item.id}
                       disabled={completionPending}
-                      class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold preset-tonal-success transition-colors hover:opacity-90 disabled:opacity-50"
+                      class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold preset-tonal-success transition-colors hover:opacity-90 disabled:opacity-50"
                       aria-label={`Add readthrough for ${item.title}`}
                       onclick={() => void openNewReadthroughForm(item)}
                     >
@@ -10118,10 +10824,10 @@
                                 labelClass="sr-only"
                                 class="min-w-[8rem] flex-1"
                                 hint="Enter YYYY, YYYY-MM, or YYYY-MM-DD. Future dates are not allowed."
-                                hintClass="mt-1 text-[11px] leading-4 text-surface-600-400"
+                                hintClass="mt-1 text-xs leading-4 text-surface-700-300"
                                 error={editCompletionErrors[item.id]}
                                 errorRole="alert"
-                                errorClass="mt-1 text-[11px] font-medium leading-4 text-error-600-400"
+                                errorClass="mt-1 text-xs font-medium leading-4 text-error-700-300"
                                 describedBy={item.source === "goodreads_rss"
                                   ? `read-date-rss-warning-${item.id}`
                                   : undefined}
@@ -10276,7 +10982,7 @@
                                   data-edit-completion={completion.id}
                                   disabled={completionPending}
                                   aria-label={`Edit readthrough ${completion.read_at ?? "undated"} for ${item.title}`}
-                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-600-400 transition-colors hover:bg-surface-200-800 hover:text-surface-950-50 disabled:opacity-40"
+                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-700-300 transition-colors hover:bg-surface-200-800 hover:text-surface-950-50 disabled:opacity-40"
                                   onclick={() => void openEditCompletionForm(item, completion)}
                                 >
                                   <Pencil size={13} aria-hidden="true" />
@@ -10289,7 +10995,7 @@
                                     ? "Remove the book from reading history to delete the only readthrough."
                                     : "Delete readthrough"}
                                   aria-label={`Delete readthrough ${completion.read_at ?? "undated"} for ${item.title}`}
-                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-600-400 transition-colors hover:bg-surface-200-800 hover:text-error-600-400 disabled:opacity-40"
+                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-700-300 transition-colors hover:bg-surface-200-800 hover:text-error-700-300 disabled:opacity-40"
                                   onclick={() => void deleteReadCompletion(item, completion)}
                                 >
                                   <Trash size={13} aria-hidden="true" />
@@ -10311,7 +11017,7 @@
                         void submitNewReadthrough(item);
                       }}
                     >
-                      <div class="text-[11px] font-semibold text-surface-700-300">
+                      <div class="text-xs font-semibold text-surface-700-300">
                         New readthrough
                       </div>
                       <div class="flex flex-wrap items-center gap-2">
@@ -10321,10 +11027,10 @@
                           labelClass="sr-only"
                           class="min-w-[8rem] flex-1"
                           hint="Enter YYYY, YYYY-MM, or YYYY-MM-DD. Future dates are not allowed."
-                          hintClass="mt-1 text-[11px] leading-4 text-surface-600-400"
+                          hintClass="mt-1 text-xs leading-4 text-surface-700-300"
                           error={newReadthroughErrors[item.id]}
                           errorRole="alert"
-                          errorClass="mt-1 text-[11px] font-medium leading-4 text-error-600-400"
+                          errorClass="mt-1 text-xs font-medium leading-4 text-error-700-300"
                           describedBy={item.source === "goodreads_rss"
                             ? `read-date-rss-warning-${item.id}`
                             : undefined}
@@ -10453,7 +11159,7 @@
                     <p
                       role="alert"
                       data-read-history-error={item.id}
-                      class="border-t border-surface-300-700/50 px-3 py-2 text-[11px] font-medium leading-4 text-error-600-400"
+                      class="border-t border-surface-300-700/50 px-3 py-2 text-xs font-medium leading-4 text-error-700-300"
                     >
                       {completionActionErrors[item.id]}
                     </p>
@@ -10469,19 +11175,19 @@
                   aria-expanded="false"
                   aria-controls={`book-quotes-panel-${item.id}`}
                   aria-label={`Quotes (${itemQuoteCount}) for ${item.title}`}
-                  class="focus-ring flex min-h-9 w-full items-center justify-between rounded-xl border border-surface-300-700/60 bg-surface-50-950/70 px-3 py-2 text-xs font-medium text-surface-900-100 transition-colors hover:bg-surface-50-950"
+                  class="focus-ring flex min-h-9 w-full items-center justify-between rounded-container bg-surface-500/10 px-3 py-2 text-xs font-medium text-surface-900-100 transition-colors hover:bg-surface-50-950"
                   onclick={() => toggleBookQuotesPanel(item.id)}
                 >
                   <span class="inline-flex items-center gap-1.5 tabular-nums">
-                    <Quote size={13} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                    <Quote size={13} aria-hidden="true" class="shrink-0 text-surface-700-300" />
                     <span>Quotes ({itemQuoteCount})</span>
                   </span>
-                  <ChevronDown size={15} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                  <ChevronDown size={15} aria-hidden="true" class="shrink-0 text-surface-700-300" />
                 </button>
               {:else}
                 <div
                   id={`book-quotes-panel-${item.id}`}
-                  class="overflow-hidden rounded-xl border border-surface-300-700/70 bg-surface-50-950/80"
+                  class="overflow-hidden rounded-container bg-surface-500/10"
                 >
                   <div class="flex flex-wrap items-center justify-between gap-2 border-b border-surface-300-700/50 bg-surface-50-950 px-3 py-2">
                     <button
@@ -10490,17 +11196,17 @@
                       aria-expanded="true"
                       aria-controls={`book-quotes-panel-${item.id}`}
                       aria-label={`Collapse quotes (${itemQuoteCount}) for ${item.title}`}
-                      class="focus-ring inline-flex min-h-8 items-center gap-1.5 rounded text-xs font-medium text-surface-950-50 transition-colors hover:text-primary-600-400"
+                      class="focus-ring inline-flex min-h-8 items-center gap-1.5 rounded text-xs font-medium text-surface-950-50 transition-colors hover:text-primary-700-300"
                       onclick={() => toggleBookQuotesPanel(item.id)}
                     >
-                      <ChevronUp size={15} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                      <ChevronUp size={15} aria-hidden="true" class="shrink-0 text-surface-700-300" />
                       <span class="tabular-nums">Quotes ({itemQuoteCount})</span>
                     </button>
                     <button
                       type="button"
                       data-add-book-quote={item.id}
                       disabled={quotePending}
-                      class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold preset-tonal-primary transition-colors hover:opacity-90 disabled:opacity-50"
+                      class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold preset-tonal-primary transition-colors hover:opacity-90 disabled:opacity-50"
                       aria-label={`Add quote for ${item.title}`}
                       onclick={() => void openNewQuoteForm(item)}
                     >
@@ -10534,7 +11240,7 @@
                                 labelClass="sr-only"
                                 error={editQuoteErrors[item.id]}
                                 errorRole="alert"
-                                errorClass="mt-1 text-[11px] font-medium leading-4 text-error-600-400"
+                                errorClass="mt-1 text-xs font-medium leading-4 text-error-700-300"
                               >
                                 {#snippet children(field)}
                                   <textarea
@@ -10687,14 +11393,14 @@
                                 {#if Array.isArray(quote.tags) && quote.tags.length > 0}
                                   <div class="flex flex-wrap items-center gap-1" data-book-quote-tags={quote.id}>
                                     {#each quote.tags as tag (tag)}
-                                      <span class="badge badge-sm rounded-full preset-tonal-primary text-[11px]">
+                                      <span class="badge badge-sm rounded-full preset-tonal-primary text-xs">
                                         #{tag}
                                       </span>
                                     {/each}
                                   </div>
                                 {/if}
                                 {#if locBadge || quoteDate}
-                                  <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400 tabular-nums">
+                                  <div class="flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300 tabular-nums">
                                     {#if locBadge}
                                       <span
                                         data-book-quote-location={quote.id}
@@ -10715,7 +11421,7 @@
                                   data-edit-book-quote={quote.id}
                                   disabled={quotePending}
                                   aria-label={`Edit quote from ${item.title}`}
-                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-600-400 transition-colors hover:bg-surface-200-800 hover:text-surface-950-50 disabled:opacity-40"
+                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-700-300 transition-colors hover:bg-surface-200-800 hover:text-surface-950-50 disabled:opacity-40"
                                   onclick={() => void openEditQuoteForm(item, quote)}
                                 >
                                   <Pencil size={13} aria-hidden="true" />
@@ -10725,7 +11431,7 @@
                                   data-delete-book-quote={quote.id}
                                   disabled={quotePending}
                                   aria-label={`Delete quote from ${item.title}`}
-                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-600-400 transition-colors hover:bg-error-500/15 hover:text-error-600-400 disabled:opacity-40"
+                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-700-300 transition-colors hover:bg-error-500/15 hover:text-error-700-300 disabled:opacity-40"
                                   onclick={() => void submitDeleteQuote(item, quote)}
                                 >
                                   <Trash size={13} aria-hidden="true" />
@@ -10737,7 +11443,7 @@
                       {/each}
                     </div>
                   {:else if !newQuoteFormOpen}
-                    <p class="px-3 py-2.5 text-xs text-surface-600-400">
+                    <p class="px-3 py-2.5 text-xs text-surface-700-300">
                       No saved quotes yet. Click Add quote to save a memorable passage.
                     </p>
                   {/if}
@@ -10757,7 +11463,7 @@
                         labelClass="sr-only"
                         error={newQuoteErrors[item.id]}
                         errorRole="alert"
-                        errorClass="mt-1 text-[11px] font-medium leading-4 text-error-600-400"
+                        errorClass="mt-1 text-xs font-medium leading-4 text-error-700-300"
                       >
                         {#snippet children(field)}
                           <textarea
@@ -10901,7 +11607,7 @@
                     <p
                       role="alert"
                       data-book-quotes-error={item.id}
-                      class="border-t border-surface-300-700/50 px-3 py-2 text-[11px] font-medium leading-4 text-error-600-400"
+                      class="border-t border-surface-300-700/50 px-3 py-2 text-xs font-medium leading-4 text-error-700-300"
                     >
                       {quoteActionErrors[item.id]}
                     </p>
@@ -10910,7 +11616,7 @@
               {/if}
             </div>
             {#if item.source === "goodreads_rss"}
-              <p id={`read-date-rss-warning-${item.id}`} class="text-[11px] leading-4 text-surface-600-400">
+              <p id={`read-date-rss-warning-${item.id}`} class="text-xs leading-4 text-surface-700-300">
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
               </p>
             {/if}
@@ -10946,20 +11652,23 @@
       <div class="mt-5 flex justify-center"><button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => { immediate = true; visibleCount += 30; }}><ArrowRight size={14} /> Load more books</button></div>
     {/if}
   {:else}
-    <div class="card mb-5 min-w-0 preset-tonal-surface p-4 sm:p-5">
-      <ReadingChallengesSection
-        challenges={readingChallenges}
-        shortlistBooks={challengeShortlistBooks}
-        readBooks={readingHistory}
-        defaultYear={activeGoalYear}
-        {profileId}
-        {activeView}
-        onChallengesUpdated={onReadingChallengesUpdated}
-        onSuccess={announceActionSuccess}
-        onError={announceActionError}
-      />
-    </div>
-    <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
+    <!-- With books to show, challenges live on the Stats tab. -->
+    {#if synchronizedReadingHistory.length === 0}
+      <div class="card mb-5 min-w-0 bg-surface-50-950/60 p-4 sm:p-5">
+        <ReadingChallengesSection
+          challenges={readingChallenges}
+          shortlistBooks={challengeShortlistBooks}
+          readBooks={readingHistory}
+          defaultYear={activeGoalYear}
+          {profileId}
+          {activeView}
+          onChallengesUpdated={onReadingChallengesUpdated}
+          onSuccess={announceActionSuccess}
+          onError={announceActionError}
+        />
+      </div>
+    {/if}
+    <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed bg-surface-50-950/60 p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
         <h2 class="font-semibold text-surface-950-50">{hasActiveReadingHistoryFilter ? "No read books match these filters" : "No read books yet"}</h2>
@@ -10977,6 +11686,7 @@
       </div>
     </div>
   {/if}
+  </div>
   <DuplicateReviewModal
     open={duplicateReviewOpen}
     opener={duplicateReviewOpenerEl}

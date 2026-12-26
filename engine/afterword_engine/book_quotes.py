@@ -23,6 +23,42 @@ ALLOWED_BOOK_QUOTE_LOCATION_TYPES: tuple[str, ...] = (
 )
 _ALLOWED_LOCATION_TYPE_SET = frozenset(ALLOWED_BOOK_QUOTE_LOCATION_TYPES)
 
+ALLOWED_QUOTE_REVIEW_STATES: tuple[str, ...] = (
+    "active",
+    "mastered",
+    "archived",
+)
+_ALLOWED_QUOTE_REVIEW_STATE_SET = frozenset(ALLOWED_QUOTE_REVIEW_STATES)
+
+ALLOWED_QUOTE_REVIEW_STATE_FILTERS: tuple[str, ...] = (
+    "all",
+    "active",
+    "mastered",
+    "archived",
+    "retired",
+)
+_ALLOWED_QUOTE_REVIEW_STATE_FILTER_SET = frozenset(ALLOWED_QUOTE_REVIEW_STATE_FILTERS)
+
+ALLOWED_QUOTE_REVIEW_ACTIONS: tuple[str, ...] = (
+    "soon",
+    "later",
+    "someday",
+    "master",
+    "archive",
+)
+_ALLOWED_QUOTE_REVIEW_ACTION_SET = frozenset(ALLOWED_QUOTE_REVIEW_ACTIONS)
+
+MAX_QUOTE_REVIEW_INTERVAL_DAYS = 365
+QUOTE_REVIEW_STATE_MESSAGE = (
+    "Review state must be one of: active, mastered, or archived."
+)
+QUOTE_REVIEW_STATE_FILTER_MESSAGE = (
+    "review_state must be one of: all, active, mastered, archived, or retired."
+)
+QUOTE_REVIEW_ACTION_MESSAGE = (
+    "Review action must be one of: soon, later, someday, master, or archive."
+)
+
 _PAGE_RANGE_RE = re.compile(r"^([1-9]\d*)(?:\s*[-–]\s*([1-9]\d*))?$")
 _PERCENT_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*%?$")
 
@@ -298,3 +334,64 @@ def validate_entity_note(raw: Any) -> str:
     if len(normalized) > MAX_ENTITY_NOTE_LENGTH:
         raise ValueError(ENTITY_NOTE_LENGTH_MESSAGE)
     return normalized
+
+
+def validate_quote_review_state(raw: Any) -> str:
+    """Validate a quote review state ('active', 'mastered', or 'archived')."""
+    if not isinstance(raw, str):
+        raise ValueError(QUOTE_REVIEW_STATE_MESSAGE)
+    cleaned = raw.strip().casefold()
+    if cleaned not in _ALLOWED_QUOTE_REVIEW_STATE_SET:
+        raise ValueError(QUOTE_REVIEW_STATE_MESSAGE)
+    return cleaned
+
+
+def validate_quote_review_state_filter(raw: Any) -> str:
+    """Validate an optional quote list review_state filter.
+
+    Returns ``""`` when empty or ``"all"``, otherwise one of
+    ``"active"``, ``"mastered"``, ``"archived"``, or ``"retired"``.
+    """
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(QUOTE_REVIEW_STATE_FILTER_MESSAGE)
+    cleaned = raw.strip().casefold()
+    if not cleaned or cleaned == "all":
+        return ""
+    if cleaned not in _ALLOWED_QUOTE_REVIEW_STATE_FILTER_SET:
+        raise ValueError(QUOTE_REVIEW_STATE_FILTER_MESSAGE)
+    return cleaned
+
+
+def validate_quote_review_action(raw: Any) -> str:
+    """Validate a quote resurfacing feedback action."""
+    if not isinstance(raw, str):
+        raise ValueError(QUOTE_REVIEW_ACTION_MESSAGE)
+    cleaned = raw.strip().casefold()
+    if cleaned not in _ALLOWED_QUOTE_REVIEW_ACTION_SET:
+        raise ValueError(QUOTE_REVIEW_ACTION_MESSAGE)
+    return cleaned
+
+
+def compute_next_quote_review_interval_days(
+    current_interval_days: int,
+    action: str,
+) -> int:
+    """Deterministically compute the next review interval in days.
+
+    - ``soon``: resets to a short 1-day interval.
+    - ``later``: starts at 3 days, then doubles (bounded by 365 days).
+    - ``someday``: jumps to at least 14 days, then triples (bounded by 365 days).
+    """
+    validated_action = validate_quote_review_action(action)
+    current = max(0, int(current_interval_days))
+    if validated_action == "soon":
+        return 1
+    if validated_action == "later":
+        if current < 3:
+            return 3
+        return min(MAX_QUOTE_REVIEW_INTERVAL_DAYS, max(current + 1, current * 2))
+    if validated_action == "someday":
+        return min(MAX_QUOTE_REVIEW_INTERVAL_DAYS, max(14, current * 3))
+    return current

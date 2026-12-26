@@ -215,7 +215,7 @@
       class="flex flex-col gap-0.5"
     >
       <div class="mb-0.5 border-b border-surface-200-800 px-2.5 py-1.5">
-        <p class="text-[11px] font-medium uppercase tracking-wider text-surface-600-400">
+        <p class="text-xs font-medium text-surface-700-300">
           Copy citation
         </p>
       </div>
@@ -230,7 +230,7 @@
           <Copy
             size={14}
             aria-hidden="true"
-            class="shrink-0 text-surface-600-400"
+            class="shrink-0 text-surface-700-300"
           />
         </button>
       {/each}

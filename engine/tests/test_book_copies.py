@@ -1297,3 +1297,183 @@ def test_candidate_metadata_save_returns_synced_copies_and_partial_copy_edit_pre
     assert note_body["copies"][0]["book_format"] == "audiobook"
     assert note_body["copies"][0]["copy_condition"] == "fine"
     assert note_body["copies"][0]["acquisition_source"] == "Local Indie"
+
+
+def test_copy_disposition_and_replacement_value_single_copy_and_restore():
+    initialize(seed_demo=False)
+    # Re-running initialize is idempotent with migration v90 applied.
+    initialize(seed_demo=False)
+    client = TestClient(app, headers=authenticated_headers())
+
+    with transaction() as con:
+        rid = _insert_read(
+            con,
+            title="The Left Hand of Darkness",
+            author="Ursula K. Le Guin",
+            owned=1,
+            book_format="print",
+            shelf_location="Living Room",
+            purchase_price="$18.00",
+            inventory_status="present",
+            last_verified_at="2026-01-10",
+        )
+
+    # Create explicit primary copy with replacement value.
+    create_res = client.post(
+        f"/api/reading-history/{rid}/copies",
+        json={
+            "book_format": "print",
+            "shelf_location": "Living Room",
+            "purchase_price": "$18.00",
+            "replacement_value": "$55.00",
+            "is_primary": True,
+        },
+    )
+    assert create_res.status_code == 200
+    body = create_res.json()
+    assert body["owned"] is True
+    assert body["replacement_value"] == "$55.00"
+    assert body["disposition_status"] is None
+    # Materialized original + new primary = 2 copies; delete the non-primary so we test single-copy unhaul.
+    copies = body["copies"]
+    primary_copy = next(c for c in copies if c["is_primary"])
+    for c in copies:
+        if c["id"] != primary_copy["id"]:
+            del_res = client.delete(f"/api/reading-history/{rid}/copies/{c['id']}")
+            assert del_res.status_code == 200
+
+    # Record unhaul on the sole copy -> owned becomes False, copy row preserved!
+    unhaul_res = client.put(
+        f"/api/reading-history/{rid}/copies/{primary_copy['id']}",
+        json={
+            "disposition_status": "sold",
+            "deaccessioned_at": "2026-05-01",
+            "disposal_proceeds": "$12.50",
+            "note": "Sold to Powell's",
+        },
+    )
+    assert unhaul_res.status_code == 200
+    unhaul_body = unhaul_res.json()
+    assert unhaul_body["owned"] is False
+    assert unhaul_body["disposition_status"] == "sold"
+    assert unhaul_body["deaccessioned_at"] == "2026-05-01"
+    assert unhaul_body["disposal_proceeds"] == "$12.50"
+    assert unhaul_body["inventory_status"] is None
+    assert unhaul_body["last_verified_at"] is None
+    assert unhaul_body["copy_count"] == 1
+    assert len(unhaul_body["copies"]) == 1
+    assert unhaul_body["copies"][0]["is_primary"] is False
+    assert unhaul_body["copies"][0]["disposition_status"] == "sold"
+    assert unhaul_body["copies"][0]["disposal_proceeds"] == "$12.50"
+    assert unhaul_body["copies"][0]["replacement_value"] == "$55.00"
+
+    # Promoting a deaccessioned copy is rejected with 400.
+    bad_promote = client.post(
+        f"/api/reading-history/{rid}/copies/{primary_copy['id']}/promote"
+    )
+    assert bad_promote.status_code == 400
+
+    # Restoring the copy sets owned back to True and restores primary status.
+    restore_res = client.put(
+        f"/api/reading-history/{rid}/copies/{primary_copy['id']}",
+        json={
+            "disposition_status": None,
+            "deaccessioned_at": None,
+            "disposal_proceeds": None,
+        },
+    )
+    assert restore_res.status_code == 200
+    restore_body = restore_res.json()
+    assert restore_body["owned"] is True
+    assert restore_body["disposition_status"] is None
+    assert restore_body["copies"][0]["is_primary"] is True
+
+
+def test_unhauling_primary_on_multi_copy_book_promotes_oldest_active_and_keeps_owned():
+    initialize(seed_demo=False)
+    client = TestClient(app, headers=authenticated_headers())
+    with transaction() as con:
+        cid = _insert_candidate(
+            con,
+            title="Piranesi",
+            author="Susanna Clarke",
+            normalized_key="piranesi::susanna clarke",
+            status="saved",
+            owned=1,
+            book_format="print",
+            shelf_location="Shelf A",
+            purchase_price="$24.00",
+        )
+
+    # Add second copy (ebook) -> materializes print primary + ebook secondary.
+    add_res = client.post(
+        f"/api/recommendations/{cid}/copies",
+        json={
+            "book_format": "ebook",
+            "shelf_location": "Kindle",
+            "purchase_price": "$11.99",
+            "replacement_value": "$14.99",
+        },
+    )
+    assert add_res.status_code == 200
+    copies = add_res.json()["copies"]
+    assert len(copies) == 2
+    primary_print = next(c for c in copies if c["is_primary"])
+    secondary_ebook = next(c for c in copies if not c["is_primary"])
+
+    # Unhaul the primary print copy -> secondary ebook is promoted and owned stays True!
+    unhaul_res = client.put(
+        f"/api/recommendations/{cid}/copies/{primary_print['id']}",
+        json={
+            "disposition_status": "donated",
+            "deaccessioned_at": "2026-06",
+            "note": "Donated to library",
+        },
+    )
+    assert unhaul_res.status_code == 200
+    body = unhaul_res.json()
+    assert body["owned"] is True
+    assert body["book_format"] == "ebook"
+    assert body["shelf_location"] == "Kindle"
+    assert body["replacement_value"] == "$14.99"
+    assert body["disposition_status"] is None
+    assert body["copy_count"] == 2
+    by_id = {c["id"]: c for c in body["copies"]}
+    assert by_id[secondary_ebook["id"]]["is_primary"] is True
+    assert by_id[primary_print["id"]]["is_primary"] is False
+    assert by_id[primary_print["id"]]["disposition_status"] == "donated"
+
+
+def test_copy_disposition_and_replacement_value_validation():
+    initialize(seed_demo=False)
+    client = TestClient(app, headers=authenticated_headers())
+    with transaction() as con:
+        rid = _insert_read(con, title="Dune", author="Frank Herbert", owned=1)
+
+    # inventory_status remains restricted to present/missing.
+    bad_inv = client.post(
+        f"/api/reading-history/{rid}/copies",
+        json={"inventory_status": "sold"},
+    )
+    assert bad_inv.status_code == 400
+
+    # Invalid disposition_status is rejected.
+    bad_disp = client.post(
+        f"/api/reading-history/{rid}/copies",
+        json={"disposition_status": "borrowed"},
+    )
+    assert bad_disp.status_code == 400
+
+    # Invalid deaccessioned_at is rejected.
+    bad_date = client.post(
+        f"/api/reading-history/{rid}/copies",
+        json={"disposition_status": "sold", "deaccessioned_at": "2026-02-30"},
+    )
+    assert bad_date.status_code == 400
+
+    # Overlong replacement_value is rejected.
+    bad_val = client.post(
+        f"/api/reading-history/{rid}/copies",
+        json={"replacement_value": "$" + "9" * 50},
+    )
+    assert bad_val.status_code == 400

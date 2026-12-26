@@ -574,7 +574,7 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 		expect(cloudRegionNames).toEqual(
 			expect.arrayContaining([
 				'Backup & recovery',
-				'Embedding provider',
+				'How Bookward matches books',
 				'Google Books API',
 				'Catalog audit',
 				'API access',

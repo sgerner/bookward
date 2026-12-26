@@ -1887,6 +1887,8 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 		// 3. Stale source filter reset + fallback focus: filter by source="manual", then clear date on 301 -> source transitions to "manual_history", source filter resets to "all", and cards stay visible without dropping focus to BODY
 		await session.evaluate(`
 			(() => {
+				document.querySelector('[data-reading-history-more-filters]').click();
+				window.__flush();
 				const sourceSelect = document.getElementById('reading-history-source-filter');
 				sourceSelect.value = 'manual';
 				sourceSelect.dispatchEvent(new Event('change', { bubbles: true }));

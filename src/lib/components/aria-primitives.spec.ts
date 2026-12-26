@@ -115,7 +115,9 @@ describe('ChipToggle primitive', () => {
 		);
 		expect(chipSource).toContain("focusClass = 'focus-ring'");
 		expect(chipSource).not.toContain(':focus-visible');
-		expect(chipSource).toContain('border: 2px solid var(--control-border-strong, currentColor)');
+		// Pressed chips keep a check mark, so state never relies on color alone.
+		expect(chipSource).toContain('<Check');
+		expect(chipSource).not.toContain('--control-border');
 		expect(chipSource).toContain('border: 2px solid Highlight');
 		expect(chipSource).toContain('background-color: Highlight');
 		expect(chipSource).toContain('color: HighlightText');
@@ -230,7 +232,7 @@ describe('RadioGroup shared component reuse', () => {
 		expect(rendered.body.match(/tabindex="0"/g)).toHaveLength(1);
 		expect(rendered.body.match(/tabindex="-1"/g)).toHaveLength(1);
 		expect(rendered.body).toContain('focus-ring');
-		expect(rendered.body).toContain('font-semibold preset-filled-primary-500');
+		expect(rendered.body).toContain('font-semibold preset-filled-secondary-500');
 	});
 });
 
@@ -437,7 +439,7 @@ describe('Selector primitives accessible names, forced colors, and keyboard navi
 		`);
 		expect(chipPressedAfterSpace).toEqual({
 			pressed: 'true',
-			borderWidth: '2px',
+			borderWidth: '0px',
 			hasCheckSvg: true,
 		});
 		expect((await selectorSession.getAxSummary('#chip-wrap button')).name).toBe(

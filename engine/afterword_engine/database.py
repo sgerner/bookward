@@ -18,6 +18,7 @@ from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import quote, urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .config import settings
 from .covers import (
     METADATA_NORMALIZATION_VERSION,
@@ -32,8 +33,11 @@ from .file_permissions import (
     record_chmod_warning_inode,
 )
 from .book_quotes import (
+    compute_next_quote_review_interval_days,
     normalize_quote_tag,
     parse_stored_quote_tags,
+    validate_quote_review_action,
+    validate_quote_review_state,
 )
 from .identity import (
     ReadIdentityIndex,
@@ -206,6 +210,138 @@ STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_MARKER = (
 BOOK_COMPONENTS_MIGRATION_VERSION = 87
 PREDICTION_IDENTITY_MIGRATION_VERSION = 88
 CATALOG_RATING_MIGRATION_VERSION = 89
+COPY_DISPOSITION_REPLACEMENT_VALUE_MIGRATION_VERSION = 90
+COPY_CALL_NUMBERS_MIGRATION_VERSION = 91
+BOOK_QUOTES_SPACED_REPETITION_MIGRATION_VERSION = 92
+DEFERRAL_DATES_MIGRATION_VERSION = 93
+CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_VERSION = 94
+CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
+    "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
+)
+
+DEFER_REASONS = ("date", "release_date", "series_complete")
+DEFER_RETURN_STATUSES = ("recommended", "saved", "imported")
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
+
+def normalize_defer_until(value: object) -> str | None:
+    """Return a validated ISO calendar date YYYY-MM-DD, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    match = _ISO_DATE_RE.match(cleaned)
+    if not match:
+        return None
+    year, month, day = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    if year < 1900 or year > 2200:
+        return None
+    try:
+        return datetime(year, month, day, tzinfo=UTC).date().isoformat()
+    except ValueError:
+        return None
+
+
+def validate_defer_until(value: object) -> str | None:
+    """Validate an optional ISO deferral date YYYY-MM-DD, raising ValueError if malformed."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise ValueError("Deferral date must be an ISO date string (YYYY-MM-DD).")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    normalized = normalize_defer_until(cleaned)
+    if normalized is None:
+        raise ValueError("Deferral date must be a valid YYYY-MM-DD calendar date.")
+    return normalized
+
+
+def normalize_defer_reason(value: object) -> str | None:
+    """Return a canonical deferral reason or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if cleaned in DEFER_REASONS:
+        return cleaned
+    return None
+
+
+def validate_defer_reason(value: object) -> str | None:
+    """Validate an optional deferral reason, raising ValueError if invalid."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise ValueError(
+            f"Deferral reason must be one of: {', '.join(DEFER_REASONS)}."
+        )
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in DEFER_REASONS:
+        raise ValueError(
+            f"Deferral reason must be one of: {', '.join(DEFER_REASONS)}."
+        )
+    return cleaned
+
+
+def normalize_defer_return_status(value: object) -> str | None:
+    """Return a canonical deferral return status ('recommended', 'saved', 'imported') or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if cleaned in DEFER_RETURN_STATUSES:
+        return cleaned
+    return None
+
+
+def is_on_shortlist(status: object, defer_return_status: object) -> bool:
+    """Return True for saved books, including those snoozed off the shortlist."""
+    if status == "maybe_later":
+        status = defer_return_status
+    return status in ("saved", "imported")
+
+
+def wake_due_deferrals() -> int:
+    """Write every due deferral back to its return status; return how many woke.
+
+    Runs before a profile's request or worker work, so the rest of the engine
+    only reads ``status``. "Due" means the date has arrived where the person who
+    snoozed is. Nothing is written unless a row is due.
+    """
+    pending = (
+        "FROM candidates WHERE status='maybe_later' AND defer_until IS NOT NULL"
+    )
+    with connect() as con:
+        earliest = con.execute(f"SELECT MIN(defer_until) {pending}").fetchone()[0]
+        if earliest is None:
+            return 0
+        name = private_setting("defer_timezone", connection=con) or private_setting(
+            "digest_timezone", connection=con
+        )
+    try:
+        zone = ZoneInfo(name or "UTC")
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        zone = ZoneInfo("UTC")
+    today = datetime.now(zone).date().isoformat()
+    if str(earliest) > today:
+        return 0
+    with transaction() as con:
+        return con.execute(
+            "UPDATE candidates SET status=COALESCE(defer_return_status,'recommended'),"
+            "defer_until=NULL,defer_reason=NULL,defer_return_status=NULL,"
+            "updated_at=CURRENT_TIMESTAMP "
+            "WHERE status='maybe_later' AND defer_until IS NOT NULL AND defer_until<=?",
+            (today,),
+        ).rowcount
+
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3237,6 +3373,86 @@ MIGRATIONS = [
             CHECK(catalog_rating IS NULL OR json_valid(catalog_rating));
         """,
     ),
+    (
+        COPY_DISPOSITION_REPLACEMENT_VALUE_MIGRATION_VERSION,
+        """
+        ALTER TABLE book_copies ADD COLUMN replacement_value TEXT;
+        ALTER TABLE book_copies ADD COLUMN disposition_status TEXT
+            CHECK(disposition_status IS NULL OR disposition_status IN ('sold', 'donated', 'gifted', 'lost', 'discarded'));
+        ALTER TABLE book_copies ADD COLUMN deaccessioned_at TEXT;
+        ALTER TABLE book_copies ADD COLUMN disposal_proceeds TEXT;
+        ALTER TABLE reads ADD COLUMN replacement_value TEXT;
+        ALTER TABLE reads ADD COLUMN disposition_status TEXT
+            CHECK(disposition_status IS NULL OR disposition_status IN ('sold', 'donated', 'gifted', 'lost', 'discarded'));
+        ALTER TABLE reads ADD COLUMN deaccessioned_at TEXT;
+        ALTER TABLE reads ADD COLUMN disposal_proceeds TEXT;
+        ALTER TABLE candidates ADD COLUMN replacement_value TEXT;
+        ALTER TABLE candidates ADD COLUMN disposition_status TEXT
+            CHECK(disposition_status IS NULL OR disposition_status IN ('sold', 'donated', 'gifted', 'lost', 'discarded'));
+        ALTER TABLE candidates ADD COLUMN deaccessioned_at TEXT;
+        ALTER TABLE candidates ADD COLUMN disposal_proceeds TEXT;
+        """,
+    ),
+    (
+        COPY_CALL_NUMBERS_MIGRATION_VERSION,
+        """
+        ALTER TABLE read_metadata ADD COLUMN ddc TEXT;
+        ALTER TABLE read_metadata ADD COLUMN lcc TEXT;
+        ALTER TABLE candidate_quality ADD COLUMN ddc TEXT;
+        ALTER TABLE candidate_quality ADD COLUMN lcc TEXT;
+        ALTER TABLE book_copies ADD COLUMN ddc TEXT;
+        ALTER TABLE book_copies ADD COLUMN lcc TEXT;
+        ALTER TABLE book_copies ADD COLUMN call_number TEXT;
+        """,
+    ),
+    (
+        BOOK_QUOTES_SPACED_REPETITION_MIGRATION_VERSION,
+        """
+        ALTER TABLE book_quotes ADD COLUMN review_state TEXT NOT NULL DEFAULT 'active'
+            CHECK (review_state IN ('active', 'mastered', 'archived'));
+        ALTER TABLE book_quotes ADD COLUMN review_interval_days INTEGER NOT NULL DEFAULT 0
+            CHECK (review_interval_days >= 0);
+        ALTER TABLE book_quotes ADD COLUMN review_count INTEGER NOT NULL DEFAULT 0
+            CHECK (review_count >= 0);
+        ALTER TABLE book_quotes ADD COLUMN next_review_at TEXT;
+        ALTER TABLE book_quotes ADD COLUMN last_reviewed_at TEXT;
+        CREATE INDEX IF NOT EXISTS idx_book_quotes_review_schedule
+            ON book_quotes(
+                review_state,
+                next_review_at ASC,
+                last_surfaced_at IS NOT NULL,
+                last_surfaced_at ASC,
+                id ASC
+            );
+        """,
+    ),
+    (
+        DEFERRAL_DATES_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidates ADD COLUMN defer_until TEXT;
+        ALTER TABLE candidates ADD COLUMN defer_reason TEXT;
+        ALTER TABLE candidates ADD COLUMN defer_return_status TEXT;
+        ALTER TABLE feedback ADD COLUMN defer_until TEXT;
+        ALTER TABLE feedback ADD COLUMN defer_reason TEXT;
+        ALTER TABLE feedback ADD COLUMN defer_return_status TEXT;
+        ALTER TABLE feedback ADD COLUMN previous_defer_until TEXT;
+        ALTER TABLE feedback ADD COLUMN previous_defer_reason TEXT;
+        ALTER TABLE feedback ADD COLUMN previous_defer_return_status TEXT;
+        CREATE INDEX IF NOT EXISTS idx_candidates_defer_until
+            ON candidates(defer_until)
+            WHERE defer_until IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS held_series (
+            series_key TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            author_keys TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        """,
+    ),
+    (
+        CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_VERSION,
+        CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -4478,16 +4694,34 @@ def persist_metadata_field_provenance(
             confidence = max(0.0, min(1.0, float(confidence)))
         except (TypeError, ValueError):
             confidence = float(default_confidence)
-        bounded = {
+        bounded: dict[str, object] = {
             "field": field,
             "field_provenance": source,
             "payload": source_payload,
             "fetched_at": provenance.get("fetched_at", "") if isinstance(provenance, dict) else "",
         }
+        cover_url_value = ""
+        if field == "cover_url":
+            cover_url_value = str(
+                item.get("cover_url")
+                or source.get("cover_url")
+                or (source_payload.get("cover_url") if isinstance(source_payload, dict) else "")
+                or ""
+            ).strip()
+            if cover_url_value:
+                bounded["cover_url"] = cover_url_value
         encoded = json.dumps(bounded, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         if len(encoded.encode("utf-8")) > METADATA_PROVENANCE_MAX_BYTES:
+            truncated_payload: dict[str, object] = {
+                "field": field,
+                "provider": provider,
+                "provider_id": provider_id,
+                "truncated": True,
+            }
+            if cover_url_value:
+                truncated_payload["cover_url"] = cover_url_value
             encoded = json.dumps(
-                {"field": field, "provider": provider, "provider_id": provider_id, "truncated": True},
+                truncated_payload,
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
@@ -4797,6 +5031,8 @@ GOODREADS_SHELF_SOURCES = (
     "hardcover_csv",
     "fable_csv",
     "custom_csv",
+    "calibre_db",
+    "epub_metadata",
     "legacy",
 )
 
@@ -4916,13 +5152,14 @@ def _widen_goodreads_shelf_items_multi_tracker_migration(con: sqlite3.Connection
     )
 
     has_source = "source" in existing_names
-    inner_cols = ["shelf"]
+    inner_cols = ["id", "shelf"]
     if has_source:
         inner_cols.append("source")
     inner_cols.extend(
         ["title", "author", "isbn", "openlibrary_work_id", "added_at", "updated_at", *extra_quoted]
     )
     outer_select_cols = [
+        "id",
         "shelf",
         (
             f"CASE WHEN source IN {allowed_sources_sql} THEN source ELSE 'legacy' END"
@@ -4938,6 +5175,7 @@ def _widen_goodreads_shelf_items_multi_tracker_migration(con: sqlite3.Connection
         *extra_quoted,
     ]
     target_cols = [
+        "id",
         "shelf",
         "source",
         "title",
@@ -5743,6 +5981,7 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         "-- DYNAMIC_SHELF_ITEMS_MULTI_TRACKER_V37" in script
         or HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_MARKER in script
         or CUSTOM_CSV_SHELF_SOURCE_MIGRATION_MARKER in script
+        or CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER in script
     ):
         _widen_goodreads_shelf_items_multi_tracker_migration(con)
         return
@@ -7376,6 +7615,158 @@ def unmute_series(
             json.dumps(updated, separators=(",", ":")),
             connection=con,
         )
+        return removed_entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def held_series_list(connection=None) -> list[dict[str, Any]]:
+    """Return the profile's wait-until-complete held series list."""
+    query = (
+        "SELECT series_key, display_name, author_keys, created_at "
+        "FROM held_series ORDER BY created_at ASC, series_key ASC"
+    )
+    try:
+        if connection is not None:
+            fetched = connection.execute(query).fetchall()
+        else:
+            with connect() as con:
+                fetched = con.execute(query).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    result: list[dict[str, Any]] = []
+    for item in fetched:
+        key = canonical_series_key(item["series_key"])
+        if not key:
+            continue
+        name = str(item["display_name"] or "").strip() or key
+        raw_authors = item["author_keys"]
+        parsed_authors: list[str] = []
+        if isinstance(raw_authors, str) and raw_authors.strip():
+            try:
+                loaded = json.loads(raw_authors)
+                if isinstance(loaded, list):
+                    parsed_authors = _normalize_muted_series_author_keys(
+                        author_keys=[str(v) for v in loaded if isinstance(v, str)]
+                    )
+            except (TypeError, json.JSONDecodeError):
+                parsed_authors = []
+        entry: dict[str, Any] = {
+            "key": key,
+            "name": name,
+        }
+        if parsed_authors:
+            entry["author_keys"] = parsed_authors
+        created_at = str(item["created_at"] or "").strip()
+        if created_at:
+            entry["created_at"] = created_at
+        result.append(entry)
+    return result
+
+
+def is_book_series_held(
+    item: Mapping[str, object],
+    held_series: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Return True when a book belongs to a wait-until-complete held series."""
+    if not held_series:
+        return False
+    return is_book_series_muted(item, held_series)
+
+
+def hold_series(
+    name: str,
+    *,
+    key: str | None = None,
+    author: str | None = None,
+    author_keys: Sequence[str] | None = None,
+    connection=None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+    """Place a series on a wait-until-complete hold atomically."""
+    entry = normalize_muted_series_entry(
+        name,
+        key=key,
+        author=author,
+        author_keys=author_keys,
+    )
+    if entry is None:
+        raise ValueError("Series name is required.")
+
+    def _apply(con) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+        existing_row = con.execute(
+            "SELECT series_key, display_name, author_keys, created_at "
+            "FROM held_series WHERE series_key=?",
+            (entry["key"],),
+        ).fetchone()
+        if existing_row is not None:
+            try:
+                loaded = json.loads(str(existing_row["author_keys"] or "[]"))
+                existing_authors = set(
+                    _normalize_muted_series_author_keys(
+                        author_keys=loaded if isinstance(loaded, list) else []
+                    )
+                )
+            except (TypeError, json.JSONDecodeError):
+                existing_authors = set()
+            new_authors = set(entry.get("author_keys") or ())
+            merged = sorted(existing_authors | new_authors)
+            if merged == sorted(existing_authors):
+                current = held_series_list(connection=con)
+                matched = next((item for item in current if item["key"] == entry["key"]), entry)
+                return matched, current, False
+            con.execute(
+                "UPDATE held_series SET author_keys=? WHERE series_key=?",
+                (json.dumps(merged, separators=(",", ":")), entry["key"]),
+            )
+            current = held_series_list(connection=con)
+            matched = next((item for item in current if item["key"] == entry["key"]), entry)
+            return matched, current, True
+        author_json = json.dumps(entry.get("author_keys") or [], separators=(",", ":"))
+        con.execute(
+            "INSERT INTO held_series(series_key, display_name, author_keys) VALUES(?,?,?)",
+            (entry["key"], entry["name"], author_json),
+        )
+        current = held_series_list(connection=con)
+        matched = next((item for item in current if item["key"] == entry["key"]), entry)
+        return matched, current, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def unhold_series(
+    key: str,
+    *,
+    connection=None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool]:
+    """Release a wait-until-complete series hold by key or series name."""
+    raw_key = str(key or "").strip()
+    if not raw_key:
+        raise ValueError("Held series key is required.")
+    target_keys = {raw_key.casefold()}
+    canonical = canonical_series_key(raw_key)
+    if canonical:
+        target_keys.add(canonical)
+
+    def _apply(con) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool]:
+        current = held_series_list(connection=con)
+        removed_entry: dict[str, Any] | None = None
+        for item in current:
+            if item["key"] in target_keys:
+                removed_entry = item
+                break
+        if removed_entry is None:
+            return None, current, False
+        con.execute(
+            "DELETE FROM held_series WHERE series_key=?",
+            (removed_entry["key"],),
+        )
+        updated = held_series_list(connection=con)
         return removed_entry, updated, True
 
     if connection is not None:
@@ -9778,6 +10169,7 @@ _LEGACY_PERSONAL_TABLES = (
     "book_loans",
     "book_quotes",
     "entity_notes",
+    "held_series",
     "book_relationships",
     "book_awards",
     "book_copies",
@@ -9942,6 +10334,12 @@ def reset_profile_history(
                 con.execute("PRAGMA secure_delete=ON")
                 purged = purge_recommendation_evidence(con, clear_all_evidence=True)
                 con.execute("DELETE FROM feedback")
+                # Snoozed shortlist books are saved books; put them back first so
+                # the reset below keeps them.
+                con.execute(
+                    "UPDATE candidates SET status=defer_return_status WHERE status='maybe_later' "
+                    "AND defer_return_status IN ('saved','imported')"
+                )
                 affected_custom_list_ids: list[int] = []
                 if _table_exists(con, "custom_list_items"):
                     affected_custom_list_ids = [
@@ -10039,6 +10437,9 @@ def reset_profile_history(
                 candidates_reset = con.execute(
                     """UPDATE candidates
                     SET score=0,
+                        defer_until=NULL,
+                        defer_reason=NULL,
+                        defer_return_status=NULL,
                         explanation='[]',
                         score_batch_id=NULL,
                         dnf_reason=NULL,
@@ -10193,6 +10594,19 @@ def fetch_read_completions_map(
     return grouped
 
 
+BOOK_QUOTE_SELECT_COLUMNS = (
+    "id, read_id, quote_text, location_type, location_value, "
+    "note, tags, created_at, updated_at, last_surfaced_at, "
+    "review_state, review_interval_days, review_count, next_review_at, last_reviewed_at"
+)
+
+BOOK_QUOTE_Q_SELECT_COLUMNS = (
+    "q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
+    "q.note, q.tags, q.created_at, q.updated_at, q.last_surfaced_at, "
+    "q.review_state, q.review_interval_days, q.review_count, q.next_review_at, q.last_reviewed_at"
+)
+
+
 def serialize_book_quote(row: Mapping[str, Any]) -> dict[str, Any]:
     """Serialize a book_quotes row into a consistent JSON-safe dictionary."""
     raw_loc_type = row.get("location_type")
@@ -10203,6 +10617,37 @@ def serialize_book_quote(row: Mapping[str, Any]) -> dict[str, Any]:
     last_surfaced_at = (
         str(raw_last_surfaced).strip() or None
         if raw_last_surfaced is not None
+        else None
+    )
+    raw_review_state = row.get("review_state")
+    review_state_text = (
+        str(raw_review_state).strip().casefold()
+        if raw_review_state is not None
+        else "active"
+    )
+    review_state = (
+        review_state_text
+        if review_state_text in ("active", "mastered", "archived")
+        else "active"
+    )
+    try:
+        review_interval_days = max(0, int(row.get("review_interval_days") or 0))
+    except (TypeError, ValueError):
+        review_interval_days = 0
+    try:
+        review_count = max(0, int(row.get("review_count") or 0))
+    except (TypeError, ValueError):
+        review_count = 0
+    raw_next_review = row.get("next_review_at")
+    next_review_at = (
+        str(raw_next_review).strip() or None
+        if raw_next_review is not None
+        else None
+    )
+    raw_last_reviewed = row.get("last_reviewed_at")
+    last_reviewed_at = (
+        str(raw_last_reviewed).strip() or None
+        if raw_last_reviewed is not None
         else None
     )
     serialized: dict[str, Any] = {
@@ -10216,6 +10661,11 @@ def serialize_book_quote(row: Mapping[str, Any]) -> dict[str, Any]:
         "created_at": str(row.get("created_at") or ""),
         "updated_at": str(row.get("updated_at") or ""),
         "last_surfaced_at": last_surfaced_at,
+        "review_state": review_state,
+        "review_interval_days": review_interval_days,
+        "review_count": review_count,
+        "next_review_at": next_review_at,
+        "last_reviewed_at": last_reviewed_at,
     }
     if "book_title" in row:
         serialized["book_title"] = str(row.get("book_title") or "")
@@ -10247,17 +10697,14 @@ def fetch_book_quotes_map(
             placeholders = ",".join("?" for _ in chunk)
             fetched.extend(
                 con.execute(
-                    "SELECT id, read_id, quote_text, location_type, location_value, "
-                    "note, tags, created_at, updated_at, last_surfaced_at "
+                    f"SELECT {BOOK_QUOTE_SELECT_COLUMNS} "
                     f"FROM book_quotes WHERE read_id IN ({placeholders})",
                     chunk,
                 ).fetchall()
             )
     else:
         fetched = con.execute(
-            "SELECT id, read_id, quote_text, location_type, location_value, "
-            "note, tags, created_at, updated_at, last_surfaced_at "
-            "FROM book_quotes"
+            f"SELECT {BOOK_QUOTE_SELECT_COLUMNS} FROM book_quotes"
         ).fetchall()
 
     grouped: dict[int, list[dict[str, Any]]] = {}
@@ -10269,72 +10716,173 @@ def fetch_book_quotes_map(
     return grouped
 
 
+def _quote_resurface_now_ts() -> str:
+    """Return the current UTC timestamp formatted consistently with quote columns."""
+    now_dt = _quote_resurface_now()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=UTC)
+    else:
+        now_dt = now_dt.astimezone(UTC)
+    return now_dt.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+def select_resurfaced_quote_with_stats(
+    con: sqlite3.Connection,
+    *,
+    exclude_id: int | None = None,
+    tag: str | None = None,
+) -> dict[str, Any]:
+    """Select the next due-first active quote and return queue statistics.
+
+    Excludes ``archived`` and ``mastered`` quotes. Due quotes not yet shown
+    since they fell due come first (most overdue first), then every other due
+    quote round-robin by ``last_surfaced_at``, so showing a quote always sends
+    it to the back. Upcoming quotes follow: those not shown since their last
+    review by ``next_review_at``, then the rest round-robin. Never mutates the
+    database.
+    """
+    empty_result: dict[str, Any] = {
+        "quote": None,
+        "total": 0,
+        "due_count": 0,
+        "retired_count": 0,
+        "mastered_count": 0,
+        "archived_count": 0,
+        "is_due": False,
+    }
+    if not _table_exists(con, "book_quotes"):
+        return empty_result
+
+    normalized_tag = normalize_quote_tag(tag) if tag is not None else ""
+    now_ts = _quote_resurface_now_ts()
+
+    scope_where: list[str] = []
+    scope_params: list[Any] = []
+    if normalized_tag:
+        scope_where.append(
+            "EXISTS (SELECT 1 FROM json_each(q.tags) WHERE LOWER(value) = ?)"
+        )
+        scope_params.append(normalized_tag)
+
+    scope_where_sql = f"WHERE {' AND '.join(scope_where)}" if scope_where else ""
+    counts_row = con.execute(
+        "SELECT "
+        "COALESCE(SUM(CASE WHEN q.review_state = 'active' THEN 1 ELSE 0 END), 0) AS active_total, "
+        "COALESCE(SUM(CASE WHEN q.review_state = 'active' AND (q.next_review_at IS NULL OR q.next_review_at <= ?) THEN 1 ELSE 0 END), 0) AS due_count, "
+        "COALESCE(SUM(CASE WHEN q.review_state = 'mastered' THEN 1 ELSE 0 END), 0) AS mastered_count, "
+        "COALESCE(SUM(CASE WHEN q.review_state = 'archived' THEN 1 ELSE 0 END), 0) AS archived_count, "
+        "MIN(CASE WHEN q.review_state = 'active' AND q.next_review_at > ? THEN q.next_review_at END) AS next_due_at "
+        "FROM book_quotes q "
+        "JOIN reads r ON r.id = q.read_id "
+        f"{scope_where_sql}",
+        [now_ts, now_ts, *scope_params],
+    ).fetchone()
+
+    active_total = int(counts_row["active_total"]) if counts_row else 0
+    due_count = int(counts_row["due_count"]) if counts_row else 0
+    mastered_count = int(counts_row["mastered_count"]) if counts_row else 0
+    archived_count = int(counts_row["archived_count"]) if counts_row else 0
+    retired_count = mastered_count + archived_count
+
+    if active_total <= 0:
+        return {
+            "quote": None,
+            "total": 0,
+            "due_count": 0,
+            "retired_count": retired_count,
+            "mastered_count": mastered_count,
+            "archived_count": archived_count,
+            "is_due": False,
+        }
+
+    active_where = ["q.review_state = 'active'", *scope_where]
+    base_select = (
+        f"SELECT {BOOK_QUOTE_Q_SELECT_COLUMNS}, "
+        "r.title AS book_title, r.author AS book_author "
+        "FROM book_quotes q "
+        "JOIN reads r ON r.id = q.read_id "
+    )
+    due_sql = "(q.next_review_at IS NULL OR q.next_review_at <= ?)"
+    # True until the quote is shown after falling due, or after its last review.
+    unseen_due_sql = (
+        "(q.next_review_at <= ? "
+        "AND COALESCE(q.last_surfaced_at, '') < q.next_review_at)"
+    )
+    unseen_upcoming_sql = (
+        "(q.next_review_at > ? "
+        "AND COALESCE(q.last_surfaced_at, '') <= COALESCE(q.last_reviewed_at, ''))"
+    )
+    order_clause = (
+        "ORDER BY "
+        f"CASE WHEN {unseen_due_sql} THEN 0 WHEN {due_sql} THEN 1 "
+        f"WHEN {unseen_upcoming_sql} THEN 2 ELSE 3 END, "
+        f"CASE WHEN {unseen_due_sql} OR {unseen_upcoming_sql} "
+        "THEN q.next_review_at ELSE COALESCE(q.last_surfaced_at, '') END, "
+        "q.id "
+        "LIMIT 1"
+    )
+    order_params = [now_ts] * 5
+
+    selected = None
+    if exclude_id is not None and exclude_id > 0:
+        exclude_where = [*active_where, "q.id != ?"]
+        selected = con.execute(
+            f"{base_select}WHERE {' AND '.join(exclude_where)} {order_clause}",
+            [*scope_params, exclude_id, *order_params],
+        ).fetchone()
+    if selected is None:
+        selected = con.execute(
+            f"{base_select}WHERE {' AND '.join(active_where)} {order_clause}",
+            [*scope_params, *order_params],
+        ).fetchone()
+
+    if selected is None:
+        return {
+            "quote": None,
+            "total": active_total,
+            "due_count": due_count,
+            "retired_count": retired_count,
+            "mastered_count": mastered_count,
+            "archived_count": archived_count,
+            "is_due": False,
+        }
+
+    serialized = serialize_book_quote(dict(selected))
+    next_review = serialized.get("next_review_at")
+    is_due = next_review is None or str(next_review) <= now_ts
+    return {
+        "quote": serialized,
+        "total": active_total,
+        "due_count": due_count,
+        "retired_count": retired_count,
+        "mastered_count": mastered_count,
+        "archived_count": archived_count,
+        "is_due": is_due,
+        **(
+            {"next_due_at": str(counts_row["next_due_at"])}
+            if counts_row["next_due_at"]
+            else {}
+        ),
+    }
+
+
 def select_resurfaced_quote(
     con: sqlite3.Connection,
     *,
     exclude_id: int | None = None,
     tag: str | None = None,
 ) -> tuple[dict[str, Any] | None, int]:
-    """Select the next least-recently-surfaced quote in round-robin order.
+    """Select the next due-first active quote for resurfacing or digest preview.
 
-    Returns ``(serialized_quote_or_none, total_quotes)``. Never mutates the
-    database. If ``exclude_id`` matches the only saved quote in scope, falls
-    back to returning that quote so single-quote sets still have a result.
-    When ``tag`` is provided, only quotes carrying that normalized theme tag
-    are eligible.
+    Returns ``(serialized_quote_or_none, active_total)``. Never mutates the
+    database. Excludes ``archived`` and ``mastered`` quotes.
     """
-    if not _table_exists(con, "book_quotes"):
-        return None, 0
-    normalized_tag = normalize_quote_tag(tag) if tag is not None else ""
-    base_where: list[str] = []
-    base_params: list[Any] = []
-    if normalized_tag:
-        base_where.append(
-            "EXISTS (SELECT 1 FROM json_each(q.tags) WHERE LOWER(value) = ?)"
-        )
-        base_params.append(normalized_tag)
-
-    count_where_sql = f"WHERE {' AND '.join(base_where)}" if base_where else ""
-    total_row = con.execute(
-        "SELECT COUNT(*) AS total "
-        "FROM book_quotes q "
-        "JOIN reads r ON r.id = q.read_id "
-        f"{count_where_sql}",
-        base_params,
-    ).fetchone()
-    total = int(total_row["total"]) if total_row else 0
-    if total <= 0:
-        return None, 0
-
-    base_select = (
-        "SELECT q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
-        "q.note, q.tags, q.created_at, q.updated_at, q.last_surfaced_at, "
-        "r.title AS book_title, r.author AS book_author "
-        "FROM book_quotes q "
-        "JOIN reads r ON r.id = q.read_id "
+    result = select_resurfaced_quote_with_stats(
+        con,
+        exclude_id=exclude_id,
+        tag=tag,
     )
-    order_clause = (
-        "ORDER BY q.last_surfaced_at IS NOT NULL, q.last_surfaced_at ASC, q.id ASC "
-        "LIMIT 1"
-    )
-    selected = None
-    if exclude_id is not None and exclude_id > 0:
-        exclude_where = [*base_where, "q.id != ?"]
-        selected = con.execute(
-            f"{base_select}WHERE {' AND '.join(exclude_where)} {order_clause}",
-            [*base_params, exclude_id],
-        ).fetchone()
-    if selected is None:
-        fallback_where_sql = (
-            f"WHERE {' AND '.join(base_where)} " if base_where else ""
-        )
-        selected = con.execute(
-            f"{base_select}{fallback_where_sql}{order_clause}",
-            base_params,
-        ).fetchone()
-    if selected is None:
-        return None, total
-    return serialize_book_quote(dict(selected)), total
+    return result["quote"], int(result["total"])
 
 
 def fetch_book_quote_tags(con: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -10543,6 +11091,146 @@ def mark_quote_surfaced(con: sqlite3.Connection, quote_id: int) -> bool:
         (surfaced_at, quote_id),
     )
     return (cursor.rowcount or 0) > 0
+
+
+def apply_quote_review_action(
+    con: sqlite3.Connection,
+    quote_id: int,
+    action: str,
+    *,
+    expected_review_count: int | None = None,
+) -> dict[str, Any] | None:
+    """Apply a spaced-repetition review action or retirement to a quote.
+
+    A stale card changes nothing: the quote is returned as stored when it is no
+    longer active, or when ``expected_review_count`` shows it was already rated.
+
+    Returns the serialized updated quote (including ``book_title`` and
+    ``book_author``), or ``None`` if ``quote_id`` does not exist.
+    """
+    validated_action = validate_quote_review_action(action)
+    if quote_id <= 0 or not _table_exists(con, "book_quotes"):
+        return None
+
+    existing = con.execute(
+        f"SELECT {BOOK_QUOTE_Q_SELECT_COLUMNS}, "
+        "r.title AS book_title, r.author AS book_author "
+        "FROM book_quotes q "
+        "JOIN reads r ON r.id = q.read_id "
+        "WHERE q.id = ?",
+        (quote_id,),
+    ).fetchone()
+    if existing is None:
+        return None
+    if existing["review_state"] != "active" or (
+        expected_review_count is not None
+        and expected_review_count != existing["review_count"]
+    ):
+        return serialize_book_quote(dict(existing))
+
+    now_dt = _quote_resurface_now()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=UTC)
+    else:
+        now_dt = now_dt.astimezone(UTC)
+    now_ts = now_dt.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+    current_interval = max(0, int(existing["review_interval_days"] or 0))
+    current_count = max(0, int(existing["review_count"] or 0))
+
+    if validated_action in ("soon", "later", "someday"):
+        next_interval = compute_next_quote_review_interval_days(
+            current_interval,
+            validated_action,
+        )
+        next_review_at: str | None = (
+            now_dt + timedelta(days=next_interval)
+        ).strftime("%Y-%m-%d %H:%M:%S.%f")
+        next_state = "active"
+        next_count = current_count + 1
+    elif validated_action == "master":
+        next_interval = current_interval
+        next_review_at = None
+        next_state = "mastered"
+        next_count = current_count + 1
+    else:
+        # validated_action == "archive"
+        next_interval = current_interval
+        next_review_at = None
+        next_state = "archived"
+        next_count = current_count
+
+    con.execute(
+        "UPDATE book_quotes "
+        "SET review_state = ?, review_interval_days = ?, review_count = ?, "
+        "next_review_at = ?, last_reviewed_at = ?, "
+        "updated_at = CURRENT_TIMESTAMP "
+        "WHERE id = ?",
+        (
+            next_state,
+            next_interval,
+            next_count,
+            next_review_at,
+            now_ts,
+            quote_id,
+        ),
+    )
+    refreshed = con.execute(
+        f"SELECT {BOOK_QUOTE_Q_SELECT_COLUMNS}, "
+        "r.title AS book_title, r.author AS book_author "
+        "FROM book_quotes q "
+        "JOIN reads r ON r.id = q.read_id "
+        "WHERE q.id = ?",
+        (quote_id,),
+    ).fetchone()
+    return serialize_book_quote(dict(refreshed)) if refreshed is not None else None
+
+
+def set_quote_review_state(
+    con: sqlite3.Connection,
+    quote_id: int,
+    review_state: str,
+) -> dict[str, Any] | None:
+    """Explicitly set a quote's ``review_state`` (e.g., restore to ``active``)."""
+    validated_state = validate_quote_review_state(review_state)
+    if quote_id <= 0 or not _table_exists(con, "book_quotes"):
+        return None
+    existing = con.execute(
+        "SELECT id FROM book_quotes WHERE id = ?",
+        (quote_id,),
+    ).fetchone()
+    if existing is None:
+        return None
+
+    if validated_state == "active":
+        # Restoring an already active quote must not wipe its schedule.
+        con.execute(
+            "UPDATE book_quotes "
+            "SET review_state = 'active', review_interval_days = 0, "
+            "next_review_at = NULL, last_reviewed_at = ?, "
+            "updated_at = CURRENT_TIMESTAMP "
+            "WHERE id = ? AND review_state != 'active'",
+            (_quote_resurface_now_ts(), quote_id),
+        )
+    else:
+        now_ts = _quote_resurface_now_ts()
+        con.execute(
+            "UPDATE book_quotes "
+            "SET review_state = ?, next_review_at = NULL, "
+            "last_reviewed_at = ?, updated_at = CURRENT_TIMESTAMP "
+            "WHERE id = ?",
+            (validated_state, now_ts, quote_id),
+        )
+
+    refreshed = con.execute(
+        f"SELECT {BOOK_QUOTE_Q_SELECT_COLUMNS}, "
+        "r.title AS book_title, r.author AS book_author "
+        "FROM book_quotes q "
+        "JOIN reads r ON r.id = q.read_id "
+        "WHERE q.id = ?",
+        (quote_id,),
+    ).fetchone()
+    return serialize_book_quote(dict(refreshed)) if refreshed is not None else None
 
 
 def earliest_completion_read_at_map(

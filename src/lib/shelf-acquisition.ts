@@ -1,6 +1,8 @@
 export const MAX_SHELF_LOCATION_LENGTH = 120;
 export const MAX_ACQUISITION_SOURCE_LENGTH = 120;
 export const MAX_PURCHASE_PRICE_LENGTH = 40;
+export const MAX_REPLACEMENT_VALUE_LENGTH = 40;
+export const MAX_DISPOSAL_PROCEEDS_LENGTH = 40;
 export const MAX_RECOMMENDED_BY_LENGTH = 120;
 
 export const ACQUIRED_AT_VALIDATION_MESSAGE =
@@ -11,6 +13,10 @@ export const INVENTORY_STATUS_VALIDATION_MESSAGE =
   "inventory_status must be one of: present, missing, or null.";
 export const LAST_VERIFIED_AT_VALIDATION_MESSAGE =
   "last_verified_at must be a valid YYYY-MM-DD date, or null.";
+export const DISPOSITION_STATUS_VALIDATION_MESSAGE =
+  "disposition_status must be one of: sold, donated, gifted, lost, discarded, or null.";
+export const DEACCESSIONED_AT_VALIDATION_MESSAGE =
+  "deaccessioned_at must be a valid YYYY, YYYY-MM, or YYYY-MM-DD date, or null.";
 
 export const COPY_CONDITION_VALUES = [
   "fine",
@@ -38,17 +44,39 @@ export const INVENTORY_STATUS_LABELS: Record<InventoryStatus, string> = {
   missing: "Missing",
 };
 
+export const DISPOSITION_STATUS_VALUES = [
+  "sold",
+  "donated",
+  "gifted",
+  "lost",
+  "discarded",
+] as const;
+export type DispositionStatus = (typeof DISPOSITION_STATUS_VALUES)[number];
+
+export const DISPOSITION_STATUS_LABELS: Record<DispositionStatus, string> = {
+  sold: "Sold",
+  donated: "Donated",
+  gifted: "Gifted",
+  lost: "Lost",
+  discarded: "Discarded",
+};
+
 const VALID_COPY_CONDITIONS = new Set<string>(COPY_CONDITION_VALUES);
 const VALID_INVENTORY_STATUSES = new Set<string>(INVENTORY_STATUS_VALUES);
+const VALID_DISPOSITION_STATUSES = new Set<string>(DISPOSITION_STATUS_VALUES);
 
 export type ShelfAcquisitionMetadata = {
   shelf_location?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  replacement_value?: string | null;
   copy_condition?: CopyCondition | null;
   inventory_status?: InventoryStatus | null;
   last_verified_at?: string | null;
+  disposition_status?: DispositionStatus | null;
+  deaccessioned_at?: string | null;
+  disposal_proceeds?: string | null;
 };
 
 export type ShelfAuditSummary = {
@@ -125,6 +153,31 @@ export function normalizePurchasePrice(value: unknown): string | null {
   return normalizeOptionalText(value, MAX_PURCHASE_PRICE_LENGTH);
 }
 
+export function normalizeReplacementValue(value: unknown): string | null {
+  return normalizeOptionalText(value, MAX_REPLACEMENT_VALUE_LENGTH);
+}
+
+export function normalizeDisposalProceeds(value: unknown): string | null {
+  return normalizeOptionalText(value, MAX_DISPOSAL_PROCEEDS_LENGTH);
+}
+
+export function normalizeDispositionStatus(
+  value: unknown,
+): DispositionStatus | null {
+  if (typeof value !== "string") return null;
+  const cleaned = value.trim().toLowerCase();
+  if (!cleaned || !VALID_DISPOSITION_STATUSES.has(cleaned)) return null;
+  return cleaned as DispositionStatus;
+}
+
+export function normalizeDeaccessionedAt(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = value.trim();
+  if (!cleaned) return null;
+  const parsed = parseDeaccessionedAtPayload(cleaned);
+  return parsed.ok ? parsed.value : null;
+}
+
 export function normalizeRecommendedBy(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const cleaned = cleanSingleLine(value);
@@ -188,6 +241,51 @@ export function parsePurchasePricePayload(value: unknown): ParseResult {
     "purchase_price",
     MAX_PURCHASE_PRICE_LENGTH,
   );
+}
+
+export function parseReplacementValuePayload(value: unknown): ParseResult {
+  return parseOptionalTextPayload(
+    value,
+    "replacement_value",
+    MAX_REPLACEMENT_VALUE_LENGTH,
+  );
+}
+
+export function parseDisposalProceedsPayload(value: unknown): ParseResult {
+  return parseOptionalTextPayload(
+    value,
+    "disposal_proceeds",
+    MAX_DISPOSAL_PROCEEDS_LENGTH,
+  );
+}
+
+export function parseDispositionStatusPayload(
+  value: unknown,
+):
+  | { ok: true; value: DispositionStatus | null }
+  | { ok: false; message: string } {
+  if (value === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof value !== "string") {
+    return { ok: false, message: DISPOSITION_STATUS_VALIDATION_MESSAGE };
+  }
+  const cleaned = value.trim().toLowerCase();
+  if (!cleaned) {
+    return { ok: true, value: null };
+  }
+  if (!VALID_DISPOSITION_STATUSES.has(cleaned)) {
+    return { ok: false, message: DISPOSITION_STATUS_VALIDATION_MESSAGE };
+  }
+  return { ok: true, value: cleaned as DispositionStatus };
+}
+
+export function parseDeaccessionedAtPayload(value: unknown): ParseResult {
+  const parsed = parseAcquiredAtPayload(value);
+  if (!parsed.ok) {
+    return { ok: false, message: DEACCESSIONED_AT_VALIDATION_MESSAGE };
+  }
+  return parsed;
 }
 
 export function parseRecommendedByPayload(value: unknown): ParseResult {
@@ -366,13 +464,19 @@ export function matchesCopyConditionFilter(
 }
 
 export function computeShelfAuditSummary(
-  items: Iterable<{ inventory_status?: InventoryStatus | string | null | undefined }>,
+  items: Iterable<{
+    inventory_status?: InventoryStatus | string | null | undefined;
+    disposition_status?: DispositionStatus | string | null | undefined;
+  }>,
 ): ShelfAuditSummary {
   let total = 0;
   let present = 0;
   let unverified = 0;
   let missing = 0;
   for (const item of items) {
+    if (normalizeDispositionStatus(item.disposition_status) !== null) {
+      continue;
+    }
     total += 1;
     const status = normalizeInventoryStatus(item.inventory_status);
     if (status === "present") {
