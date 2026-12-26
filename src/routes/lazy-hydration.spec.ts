@@ -893,8 +893,6 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
         await new Promise((r) => setTimeout(r, 30));
         h.flush();
         document.querySelector('article button[data-card-action="snooze"]').click();
-        h.flush();
-        document.querySelector("[data-defer-submit]").click();
         await new Promise((r) => setTimeout(r, 30));
         h.flush();
         const badgeAfterPassAndLater =

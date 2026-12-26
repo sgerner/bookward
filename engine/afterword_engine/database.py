@@ -3455,14 +3455,14 @@ MIGRATIONS = [
         CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER,
     ),
     (
-        # "Maybe later" without a return date is gone; those books now come back in a month.
+        # "Maybe later" without a return date is gone; those books now come back in three months.
         DATED_SNOOZE_MIGRATION_VERSION,
         """
         UPDATE candidates
-        SET defer_until=date('now', '+1 month'), defer_reason='date', defer_return_status='recommended'
+        SET defer_until=date('now', '+3 months'), defer_reason='date', defer_return_status='recommended'
         WHERE status='maybe_later' AND defer_until IS NULL;
         UPDATE feedback
-        SET previous_defer_until=date('now', '+1 month'), previous_defer_reason='date',
+        SET previous_defer_until=date('now', '+3 months'), previous_defer_reason='date',
             previous_defer_return_status='recommended'
         WHERE previous_status='maybe_later' AND previous_defer_until IS NULL;
         """,
@@ -8186,6 +8186,21 @@ def remove_content_warning_term(
         return _apply(connection)
     with transaction() as con:
         return _apply(con)
+
+
+SNOOZE_MONTHS_SETTING_KEY = "snooze_months"
+SNOOZE_MONTHS_CHOICES = (1, 3, 6, 12)
+DEFAULT_SNOOZE_MONTHS = 3
+
+
+def normalize_snooze_months(raw: object) -> int:
+    """Return how many months Snooze lasts, defaulting to three."""
+
+    cleaned = str(raw or "").strip()
+    return next(
+        (months for months in SNOOZE_MONTHS_CHOICES if str(months) == cleaned),
+        DEFAULT_SNOOZE_MONTHS,
+    )
 
 
 def set_content_warning_mode(

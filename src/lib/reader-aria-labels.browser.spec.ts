@@ -569,6 +569,7 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 			'Discord',
 			'Email',
 			'Webhook',
+			'Snooze length',
 			'Content warning display mode'
 		]);
 		expect(cloudRegionNames).toEqual(
@@ -635,6 +636,7 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 			'Discord',
 			'Email',
 			'Webhook',
+			'Snooze length',
 			'Content warning display mode'
 		]);
 		expect(ollamaControlNames).toEqual(

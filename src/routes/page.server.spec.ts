@@ -794,6 +794,30 @@ describe("page actions", () => {
     });
   });
 
+  it("saves the snooze length and rejects lengths that are not offered", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ snooze_months: 6 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const submit = (months: string) => {
+      const body = new FormData();
+      body.set("months", months);
+      return actions.setSnoozeLength!({
+        request: new Request("http://afterword.test", { method: "POST", body }),
+      } as never);
+    };
+    expect(await submit("5")).toMatchObject({ status: 400 });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await submit("6")).toMatchObject({
+      message: "Snooze now lasts 6 months.",
+      delta: { profile: { snooze_months: 6 } },
+    });
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({ months: 6 });
+  });
+
   it("does not report success when no series hold was released", async () => {
     vi.stubGlobal(
       "fetch",

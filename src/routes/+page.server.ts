@@ -141,6 +141,11 @@ import {
   normalizeDeferReturnStatus,
   normalizeDeferUntil,
   type DeferReason,
+  DEFAULT_SNOOZE_MONTHS,
+  SNOOZE_MONTHS_CHOICES,
+  normalizeSnoozeMonths,
+  snoozeLengthLabel,
+  type SnoozeMonths,
 } from "#lib/deferrals.js";
 import {
   toPageBook,
@@ -308,6 +313,7 @@ type Overview = {
     muted_genres?: MutedGenre[];
     content_warning_terms?: ContentWarningTerm[];
     content_warning_mode?: ContentWarningMode;
+    snooze_months?: SnoozeMonths;
     external_link_templates?: ExternalLinkTemplate[];
     saved_filter_presets?: SavedFilterPreset[];
     reading_goals?: ReadingGoalsMap;
@@ -1030,6 +1036,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           muted_genres: [] as MutedGenre[],
           content_warning_terms: [] as ContentWarningTerm[],
           content_warning_mode: "flag" as ContentWarningMode,
+          snooze_months: DEFAULT_SNOOZE_MONTHS,
           external_link_templates: [] as ExternalLinkTemplate[],
           saved_filter_presets: [] as SavedFilterPreset[],
           reading_goals: {} as ReadingGoalsMap,
@@ -1554,6 +1561,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       content_warning_mode: normalizeContentWarningMode(
         overview.settings.content_warning_mode,
       ),
+      snooze_months: normalizeSnoozeMonths(overview.settings.snooze_months),
       external_link_templates: normalizeExternalLinkTemplates(
         overview.settings.external_link_templates,
       ),
@@ -3639,6 +3647,25 @@ export const actions: Actions = {
             content_warning_mode: mode,
           },
         },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  setSnoozeLength: async ({ request }) => {
+    const data = await request.formData();
+    const months = SNOOZE_MONTHS_CHOICES.find(
+      (choice) => String(choice) === data.get("months"),
+    );
+    if (!months) return fail(400, { message: "Choose how long Snooze lasts." });
+    try {
+      await engine("/api/settings/snooze", {
+        method: "PUT",
+        body: JSON.stringify({ months }),
+      });
+      return {
+        message: `Snooze now lasts ${snoozeLengthLabel(months)}.`,
+        delta: { profile: { snooze_months: months } },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });

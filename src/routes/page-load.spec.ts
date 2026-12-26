@@ -2882,6 +2882,7 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
     expect(outcome.first).toContain("settings-library-export-heading");
     expect(outcome.first).not.toContain("settings-backup-heading");
     expect(outcome.preferences).toEqual([
+      "settings-snooze-heading",
       "settings-followed-authors-heading",
       "settings-muted-authors-heading",
       "settings-muted-series-heading",

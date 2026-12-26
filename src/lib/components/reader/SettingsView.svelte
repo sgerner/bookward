@@ -34,7 +34,9 @@
     UserCheck,
     VolumeX,
     X,
+    AlarmClock,
   } from "@lucide/svelte";
+  import { SNOOZE_MONTHS_CHOICES, normalizeSnoozeMonths, snoozeLengthLabel } from "#lib/deferrals.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import SegmentedTabs from "#lib/components/SegmentedTabs.svelte";
@@ -2711,6 +2713,7 @@
   const mutedSeries = $derived(profile.muted_series ?? []);
   const mutedGenres = $derived(profile.muted_genres ?? []);
   let muteGenreInput = $state("");
+  const snoozeMonths = $derived(normalizeSnoozeMonths(profile.snooze_months));
   const contentWarningTerms = $derived(profile.content_warning_terms ?? []);
   const contentWarningMode = $derived(
     profile.content_warning_mode === "hide" ? "hide" : "flag",
@@ -6400,6 +6403,44 @@
         </ul>
       {/if}
     {/if}
+  </section>
+  <section
+    hidden={visibleTab !== "preferences"}
+    id="snooze-settings"
+    aria-labelledby="settings-snooze-heading"
+    class="card bg-surface-50-950/60 p-5 sm:p-6 lg:col-span-2"
+  >
+    <form
+      method="POST"
+      action="?/setSnoozeLength"
+      aria-label="Set snooze length"
+      class="flex flex-wrap items-center gap-3"
+      use:enhance={setPending("snooze-length")}
+    >
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+      <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary" aria-hidden="true">
+        <AlarmClock size={19} />
+      </span>
+      <div class="min-w-0 flex-1 basis-60">
+        <h2 id="settings-snooze-heading" class="text-lg font-semibold text-surface-950-50">Snooze length</h2>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">
+          How long a snoozed book stays away. You can change one book's date in History, under Waiting.
+        </p>
+      </div>
+      <div class="flex flex-wrap gap-2" role="group" aria-labelledby="settings-snooze-heading">
+        {#each SNOOZE_MONTHS_CHOICES as months (months)}
+          <button
+            type="submit"
+            name="months"
+            value={months}
+            aria-pressed={snoozeMonths === months}
+            aria-disabled={isPending("snooze-length")}
+            disabled={restoreFenced}
+            class={`btn btn-sm min-h-10 ${snoozeMonths === months ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+          >{snoozeLengthLabel(months)}</button>
+        {/each}
+      </div>
+    </form>
   </section>
   <section
     hidden={visibleTab !== "preferences"}

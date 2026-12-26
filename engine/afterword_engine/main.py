@@ -288,7 +288,9 @@ from .database import (
     validate_defer_reason,
     validate_defer_until,
     add_content_warning_term,
+    SNOOZE_MONTHS_SETTING_KEY,
     content_warning_mode,
+    normalize_snooze_months,
     content_warning_terms_list,
     matched_content_warnings,
     mute_author,
@@ -26933,6 +26935,7 @@ def safe_settings(
         "content_warning_mode": content_warning_mode(
             connection=connection, private=private
         ),
+        "snooze_months": normalize_snooze_months(private.get(SNOOZE_MONTHS_SETTING_KEY)),
         "external_link_templates": external_link_templates_list(
             connection=connection, private=private
         ),
@@ -27928,6 +27931,16 @@ def update_content_warning_mode(payload: ContentWarningModeIn):
         "mode": updated_mode,
         "content_warning_mode": updated_mode,
     }
+
+
+class SnoozeSettingsIn(BaseModel):
+    months: Literal[1, 3, 6, 12]
+
+
+@app.put("/api/settings/snooze")
+def update_snooze_settings(payload: SnoozeSettingsIn):
+    upsert_setting(SNOOZE_MONTHS_SETTING_KEY, str(payload.months))
+    return {"snooze_months": payload.months}
 
 
 class ExternalLinkTemplateIn(BaseModel):

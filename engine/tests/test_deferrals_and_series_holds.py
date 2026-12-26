@@ -587,15 +587,26 @@ def test_migration_gives_undated_maybe_later_books_a_return_date(client: TestCli
         )
         for statement in script.split(";"):
             con.execute(statement)
-        in_a_month = con.execute("SELECT date('now', '+1 month')").fetchone()[0]
+        in_three_months = con.execute("SELECT date('now', '+3 months')").fetchone()[0]
         rows = {
             row["id"]: (row["defer_until"], row["defer_return_status"])
             for row in con.execute("SELECT id, defer_until, defer_return_status FROM candidates")
         }
         previous = con.execute("SELECT previous_defer_until FROM feedback").fetchone()[0]
 
-    assert rows[undated] == (in_a_month, "recommended")
+    assert rows[undated] == (in_three_months, "recommended")
     assert rows[dated] == ("2199-01-01", "saved")
-    assert previous == in_a_month
+    assert previous == in_three_months
     waiting = {b["id"] for b in client.get("/api/recommendations?status=waiting").json()}
     assert undated in waiting
+
+
+def test_snooze_length_defaults_to_three_months_and_can_be_changed(client: TestClient):
+    def current() -> int:
+        return client.get("/api/overview").json()["settings"]["snooze_months"]
+
+    assert current() == 3
+    assert client.put("/api/settings/snooze", json={"months": 6}).json() == {"snooze_months": 6}
+    assert current() == 6
+    assert client.put("/api/settings/snooze", json={"months": 5}).status_code == 422
+    assert current() == 6

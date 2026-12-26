@@ -880,8 +880,6 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 				//    its recommendation_run_id was cleared when it left Discover, so re-triaging does not blame run-ssr-0001!
 				document.querySelector('[data-book-card="902"] [data-card-action="snooze"]').click();
 				await new Promise((r) => setTimeout(r, 20));
-				document.querySelector('[data-defer-submit="902"]').click();
-				await new Promise((r) => setTimeout(r, 20));
 				const historyNav = [...document.querySelectorAll('nav[aria-label="Primary navigation"] button')].find((b) =>
 					b.textContent.includes('History'),
 				);

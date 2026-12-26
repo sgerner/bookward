@@ -102,6 +102,8 @@
     isOnActiveShortlist,
     localDayIso,
     type DeferReason,
+    normalizeSnoozeMonths,
+    snoozeLengthLabel,
   } from "#lib/deferrals.js";
   import { canonicalSeriesKey } from "#lib/muted-series.js";
   import {
@@ -4576,6 +4578,7 @@
   const contentWarningTerms = $derived(
     workspaceProfile.content_warning_terms ?? [],
   );
+  const snoozeMonths = $derived(normalizeSnoozeMonths(workspaceProfile.snooze_months));
   const contentWarningMode = $derived<ContentWarningMode>(
     normalizeContentWarningMode(workspaceProfile.content_warning_mode),
   );
@@ -11448,7 +11451,7 @@
     }
     openDnfSelectorBookId = null;
     openDeferBookId = book.id;
-    deferDraftDate = book.defer_until ?? addMonthsIso(1);
+    deferDraftDate = book.defer_until ?? addMonthsIso(snoozeMonths);
     deferDraftReason = book.defer_reason ?? "date";
   }
 
@@ -18378,6 +18381,26 @@
                   </form>
                 {/if}
               {/snippet}
+              {#snippet snoozeButton()}
+                {@const snoozeLabel = snoozeLengthLabel(snoozeMonths)}
+                <form method="POST" action="?/decide" use:enhance={setPending(`later-${book.id}`, optimisticDecision)}>
+                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                  <input type="hidden" name="id" value={book.id} />
+                  <input type="hidden" name="status" value="maybe_later" />
+                  <input type="hidden" name="defer_until" value={addMonthsIso(snoozeMonths)} />
+                  <input type="hidden" name="defer_reason" value="date" />
+                  <input type="hidden" name="timezone" value={Intl.DateTimeFormat().resolvedOptions().timeZone} />
+                  {#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}
+                  <button
+                    type="submit"
+                    data-card-action="snooze"
+                    class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface"
+                    aria-label={`Snooze ${book.title} for ${snoozeLabel}`}
+                    title={`Snooze for ${snoozeLabel}`}
+                    aria-busy={isPending(`later-${book.id}`)}
+                  >{#if isPending(`later-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<AlarmClock size={16} aria-hidden="true" />{/if}</button>
+                </form>
+              {/snippet}
               {#snippet bookSelect()}
                   {#if view === "discover" && digestVisible && book.status === "recommended"}
                     <label class="grid size-8 shrink-0 cursor-pointer place-items-center preset-filled-surface-50-950 opacity-90 shadow-lg sm:absolute sm:left-3 sm:top-3 sm:z-30" title={`Select ${book.title}`}>
@@ -18770,15 +18793,7 @@
                     {#if librarrConnected}
                       <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find</button>
                     {/if}
-                    <button
-                      type="button"
-                      data-card-action="snooze"
-                      class={`btn btn-icon btn-sm min-h-10 min-w-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
-                      aria-label={`Snooze ${book.title} until a later date`}
-                      aria-expanded={openDeferBookId === book.id}
-                      title="Snooze (keeps your shortlist rank)"
-                      onclick={() => toggleDeferPicker(book)}
-                    ><AlarmClock size={16} aria-hidden="true" /></button>
+                    {@render snoozeButton()}
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
@@ -18793,15 +18808,7 @@
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="pass" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} title="Pass" aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={16} />{/if}</button>
                     </form>
-                    <button
-                      type="button"
-                      data-card-action="snooze"
-                      class={`btn btn-icon btn-sm min-h-10 min-w-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
-                      aria-label={`Snooze ${book.title} until a later date`}
-                      aria-expanded={openDeferBookId === book.id}
-                      title="Snooze"
-                      onclick={() => toggleDeferPicker(book)}
-                    ><AlarmClock size={16} aria-hidden="true" /></button>
+                    {@render snoozeButton()}
                   {:else}
                     {#if book.series_held && book.series_name}
                       {@const heldSeriesKey = book.held_series_key ?? canonicalSeriesKey(book.series_name)}
@@ -18867,14 +18874,7 @@
                     <input type="hidden" name="status" value="maybe_later" />
                     <input type="hidden" name="defer_reason" value={deferDraftReason} />
                     <input type="hidden" name="timezone" value={Intl.DateTimeFormat().resolvedOptions().timeZone} />
-                    {#if view === "discover" && book.recommendation_run_id}
-                      <input type="hidden" name="run_id" value={book.recommendation_run_id} />
-                    {/if}
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                      <span class="text-xs font-semibold text-surface-900-100">
-                        {book.defer_until ? "Change return date" : view === "saved" ? "Snooze from shortlist until" : "Return to Discover on"}
-                      </span>
-                    </div>
+                    <span class="text-xs font-semibold text-surface-900-100">Change return date</span>
                     <div class="flex flex-wrap gap-1.5">
                       {#each presets as preset (preset.key)}
                         <button
@@ -18910,7 +18910,7 @@
                         class="btn btn-sm btn-reflow min-h-9 preset-filled-primary-500"
                         aria-disabled={isPending(`later-${book.id}`)}
                         aria-busy={isPending(`later-${book.id}`)}
-                      >{book.defer_until ? "Update date" : "Snooze"}</button>
+                      >Update date</button>
                       <button
                         type="button"
                         class="btn btn-sm min-h-9 preset-tonal-surface"

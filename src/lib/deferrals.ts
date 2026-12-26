@@ -98,6 +98,22 @@ export function addMonthsIso(months: number, baseDate: Date = new Date()): strin
   );
 }
 
+/** How long Snooze lasts; the engine accepts the same choices. */
+export const SNOOZE_MONTHS_CHOICES = [1, 3, 6, 12] as const;
+export type SnoozeMonths = (typeof SNOOZE_MONTHS_CHOICES)[number];
+export const DEFAULT_SNOOZE_MONTHS: SnoozeMonths = 3;
+
+export function normalizeSnoozeMonths(value: unknown): SnoozeMonths {
+  return (
+    SNOOZE_MONTHS_CHOICES.find((months) => months === Number(value)) ??
+    DEFAULT_SNOOZE_MONTHS
+  );
+}
+
+export function snoozeLengthLabel(months: SnoozeMonths): string {
+  return months === 1 ? "1 month" : `${months} months`;
+}
+
 export type DeferralPreset = {
   key: string;
   label: string;
