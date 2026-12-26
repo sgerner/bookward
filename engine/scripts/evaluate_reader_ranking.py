@@ -32,12 +32,14 @@ from afterword_engine.catalog_ratings import parse_catalog_rating
 from afterword_engine.discovery_slate import diversify_discovery_slate
 from afterword_engine.embeddings import LocalHashingEmbedder
 from afterword_engine.identity import (
-    BookRowIdentityMatcher, book_canonical_author_key, book_identity, book_row_author_identity_keys_readonly,
+    BookRowIdentityMatcher, ReadIdentityIndex,
+    book_canonical_author_key, book_identity, book_row_author_identity_keys_readonly,
     derive_series_metadata,
 )
 from afterword_engine.ranking import _metadata_confidence, rank_candidates_with_profile
 from afterword_engine.rating_picks import PICK_LIMIT, preview_matcher, select_books, suggest_books
 from afterword_engine.read_profile import prepare_read_profile
+from afterword_engine.recommendation_filters import _matches_recommendation_filter
 from afterword_engine.scoring import document
 from afterword_engine.similar_books import adjust_for_fit, local_similarities
 from afterword_engine.subjects import normalize_subjects
@@ -636,6 +638,13 @@ def mixed_ranking(
                     reader_profile(rated[-25:], history[-25:]), candidates, query_vectors,
                     publication_era=False, book_reference=reference,
                 )
+                author_keys = ReadIdentityIndex.from_reads(rated).read_author_keys
+                unfamiliar = {
+                    item["id"] for item in candidates
+                    if _matches_recommendation_filter(
+                        item, author_familiarity="new_authors", read_author_keys=author_keys,
+                    )
+                }
             if audit:
                 # Keep the exact same books, dates, subjects, rating distribution,
                 # community evidence and alternatives. Break only the link between
@@ -651,11 +660,19 @@ def mixed_ranking(
                     profile, simulated, query_vectors, publication_era=False, book_reference=reference,
                 )
             for name, ranked in comparisons.items():
-                slate, _ = diversify_discovery_slate(sorted(ranked, key=lambda r: -r["score"]), vector_map)
+                ordered = sorted(ranked, key=lambda r: -r["score"])
+                slate, _ = diversify_discovery_slate(ordered, vector_map)
                 result[name] = retrieval_metrics(slate[:TOP], outcomes, seen)
                 result[name]["auc_4plus_rated_only"] = _auc(
                     liked, np.array([ranked[p]["score"] for p in positions]),
                 )
+                if long_history:
+                    filtered, _ = diversify_discovery_slate(
+                        [item for item in ordered if item["id"] in unfamiliar], vector_map,
+                    )
+                    metrics = retrieval_metrics(filtered[:TOP], outcomes, seen)
+                    for key in ("hits_4plus", "hits_1_2", "list_size"):
+                        result[name][f"new_authors_filter_{key}"] = metrics[key]
             observations.append(result)
             if audit:
                 for cohort in _history_groups(rated):

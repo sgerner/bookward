@@ -106,7 +106,7 @@ def test_long_histories_use_later_targets_and_keep_the_recent_comparison_paired(
                 key = f"{reader}-{day}"
                 writer.writerow([reader, key, (day % 5) + 1, (day + 1) * study.DAY_MS])
                 books.write(json.dumps({
-                    "parent_asin": key, "title": f"Book {key}", "author": {"name": f"Author {key}"},
+                    "parent_asin": key, "title": f"Book {key}", "author": {"name": f"Author {day % 250}"},
                 }) + "\n")
     prefix, earlier = study.amazon(tmp_path, "test")
     assert all(len(h) == 240 for h in prefix)
@@ -128,6 +128,10 @@ def test_long_histories_use_later_targets_and_keep_the_recent_comparison_paired(
         assert len(history) == 250 and history[-25:] == recent
     assert report["metrics"]["list_size"]["recent25"] == 8
     assert report["metrics"]["auc_4plus_rated_only"]["readers"] == 5
+    # Every author appeared in the distant past. Filter eligibility must
+    # use that history even when the scorer sees just the last 25 books.
+    for arm in ("v4", "recent25", "combined"):
+        assert report["metrics"]["new_authors_filter_list_size"][arm] == 0
 
 
 def test_goodbooks_tags_preserve_multiword_subjects_and_deduplicate_aliases(monkeypatch, tmp_path):

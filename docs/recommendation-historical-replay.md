@@ -2,13 +2,24 @@
 
 `engine/scripts/evaluate_historical_ratings.py` hides each rated book from its own reading history, scores it with the production ranker using books read on strictly earlier days, and compares the score with its actual 1–5 star rating. Books completed on the same day are hidden together. The script uses the existing content-hash checks and work deduplication, and prints aggregate results only.
 
-Run against a private read-only snapshot containing reads and their cached embeddings:
+Run against a private read-only snapshot containing reads and their cached embeddings.
 
 ```sh
 cd engine
 uv run python scripts/evaluate_historical_ratings.py /path/to/private-snapshot.json \
   --backend ollama --model qwen3-embedding:4b
 ```
+
+The current formula uses [v5 reader preferences](reader-ranking.md) and the
+text comparison for the selected backend and model. With community ratings
+enabled, the bundled reference is eligible only for targets read after its
+[September 19, 2017 release](https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0).
+Use `--without-community-ratings` to omit the reference throughout. The
+report identifies the reference digest, cutoff and active text features.
+It omits present-day catalog enrichment, source weights, paid predictions
+and later decisions. Here `earlier` means the original formula before
+neighborhood scoring. For v4 and v5 on the same exposed books, use the
+[scoring outcomes comparison](reader-ranking.md#checking-outcomes-on-one-installation).
 
 The replay splits distinct dated rated works chronologically at whole-day 60/20/20 boundaries. The first period supplies expanding-history calibration examples; the second selects between the current and previous ranking formulas and linear or isotonic 0–100-to-star calibration by mean absolute error; the final period reports the selected choice and comparators. It reports star MAE/RMSE, Spearman correlation, graded NDCG@20, and AUC for 4–5 versus 1–3 stars. A prior-history mean and median are reference predictors. The median can minimize star error while carrying no useful book ordering, so error and ranking metrics should be read together.
 
