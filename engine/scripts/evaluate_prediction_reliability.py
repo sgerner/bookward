@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import compare_scoring_outcomes as audit
 from afterword_engine import evaluation
 from afterword_engine.prediction_reliability import ObservationSnapshot, evaluate_forward
-from afterword_engine.scoring_evidence import load_scoring_batch, replay_scoring_batch
+from afterword_engine.scoring_evidence import V6_SCORING_POLICY_VERSION, load_scoring_batch, replay_scoring_batch
 
 
 def _num(value):
@@ -38,6 +38,8 @@ def _batch_arms(con, batch_id):
     batch = load_scoring_batch(con, batch_id) or {}
     if batch.get("capture_status") != "complete":
         return {}, "missing_batch"
+    if batch.get("decision", {}).get("policy", {}).get("version") != V6_SCORING_POLICY_VERSION:
+        return {}, "other_policy"
     replay = replay_scoring_batch(batch)
     if not replay["verification"]["matches_archived"]:
         return {}, "replay_mismatch"
@@ -104,6 +106,7 @@ def _batch_arms(con, batch_id):
                 continue
             result[(cid, identities[cid], signal)] = {
                 "prediction_policy": policy, "prediction": predicted if signal == "rating" else chance,
+                "scoring_policy_version": V6_SCORING_POLICY_VERSION,
                 "full": full[cid], "half": half_lo, "zero": zero_lo,
                 "scored_at": batch.get("captured_at"),
             }
@@ -133,7 +136,8 @@ def _make_snapshot(con, source, cutoff):
     for signal, kinds in (("save", audit.FACETS["save_vs_pass"]), ("rating", evaluation.RATING_KINDS)):
         for row in evaluation._facet_rows(rows, kinds):
             label = row["label"]
-            if signal == "save" and label == 0.5:
+            if signal == "save" and not audit._explicit_intent(row):
+                exclusions[signal]["ambiguous_intent"] += 1
                 continue
             row["label"] = int(label == 1) if signal == "rating" else int(label > .5)
             observations[row["run_id"]].append((signal, row))

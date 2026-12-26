@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from .evaluation import _time, ips_auc
+from .scoring_evidence import V6_SCORING_POLICY_VERSION
 
 SIGNALS = ("save", "rating")
 _BOOTSTRAP = 1000
@@ -92,6 +93,9 @@ def _cohort(snapshot: ObservationSnapshot, signal: str, policy_id: str, *,
             continue
         if item.get("signal") != signal:
             continue
+        if item.get("scoring_policy_version") != V6_SCORING_POLICY_VERSION:
+            rejected["other_or_missing_scoring_policy"] += 1
+            continue
         identity, run = item.get("identity"), item.get("run_id")
         if not isinstance(identity, str) or not identity or not isinstance(run, str) or not run:
             rejected["missing_identity_or_run"] += 1
@@ -114,6 +118,9 @@ def _cohort(snapshot: ObservationSnapshot, signal: str, policy_id: str, *,
             "rating_positive", "rating_neutral", "rating_negative"}
         label = _number(item.get("label"))
         if kind not in allowed or label not in (0.0, 1.0):
+            rejected["invalid_outcome"] += 1
+            continue
+        if signal == "save" and ((kind == "save" and label != 1) or (kind == "reject" and label != 0)):
             rejected["invalid_outcome"] += 1
             continue
         scores = [_number(item.get(k)) for k in ("full", "half", "zero")]

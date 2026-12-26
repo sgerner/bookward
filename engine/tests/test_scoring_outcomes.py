@@ -177,11 +177,11 @@ def test_prediction_ablations_replay_verified_components_without_mutating_archiv
             return {"verification": {"matches_archived": True}, "v4_base_scores": {1: 40, 2: 40},
                     "candidate_outputs": [{"candidate_id": 1, "base_score": 95}, {"candidate_id": 2, "base_score": 62}]}
         seen.append([item["llm_adjustment"] for item in record["candidate_inputs"]])
-        return {"candidate_outputs": [{"candidate_id": item["id"], "base_score": min(100, 50 + item["llm_adjustment"])} for item in record["candidate_inputs"]]}
+        return {"candidate_outputs": [{"candidate_id": item["id"], "base_score": round(min(100, 50 + item["llm_adjustment"]), 1)} for item in record["candidate_inputs"]]}
 
     monkeypatch.setattr(audit, "replay_scoring_batch", replay)
     scores, _ = audit._batch_scores(None, "batch")
-    assert seen == [[0, 0], [30, 0], [25, 0]]
+    assert seen == [[0, 0], [0, 0], [29.99, 0], [30.01, 0], [24.99, 0], [25.01, 0]]
     assert scores[(1, "one")]["rating_available"] and scores[(1, "one")]["save_available"]
     assert not scores[(2, "two")]["rating_available"]
     assert scores[(1, "one")]["rating_only"] == 80

@@ -3,9 +3,11 @@
 This offline experiment asks whether reducing a saved LLM prediction's contribution
 improves the ordering of observed outcomes for one profile. It is not enabled in
 ranking and does not establish a causal effect. No model calls or writes to the
-source snapshot occur. Existing archives without a verified `prediction_policy`
+source snapshot occur. The adapter includes only verified v6 scoring batches;
+it never pools v5 and v6. Existing archives without a verified `prediction_policy`
 are excluded; a current prediction table cannot establish which model or prompt
-produced an earlier impression.
+produced an earlier impression. The archived policy is the exact provider/model
+key, with the configured taste-policy suffix when applicable.
 
 For a standalone private SQLite backup and two precise UTC cutoffs:
 
@@ -30,7 +32,9 @@ rounded, the adapter replays conservative rounding endpoints and excludes an arm
 if they produce different scores. It does not reconstruct missing predictions,
 unknown model lineage, or unshown outcomes.
 
-The choice channel uses explicit saves and passes. The satisfaction channel
+The choice channel uses explicit binary saves and passes, including legacy
+binary `explicit_feedback`; inconsistent or fractional action labels are
+excluded. The satisfaction channel
 uses explicit ratings of four stars or above versus lower ratings; unrated
 completions and DNF are not ratings. DNF reasons are not treated as passes. A
 policy is fit only on observations strictly prior to its cutoff, with scoring
@@ -63,8 +67,11 @@ report does not establish improvement for unseen books or other readers.
 `ObservationSnapshot`, `fit_policy` and `evaluate_forward` are pure APIs. A
 caller must provide identity-verified exact replay scores and outcome state
 reconstructed at the snapshot cutoff, including reversals. Reconstructing from
-current labels and merely filtering timestamps leaks future information. Before
-any serving integration, capture and version the policy ID, cutoff, fitting data
+current labels and merely filtering timestamps leaks future information. The
+pure API rejects inconsistent action labels, nonfinite values and observations
+without the v6 scoring-policy identifier. It still trusts the caller to verify
+that identifier and the underlying exposure and replay against the archive.
+Before any serving integration, capture and version the policy ID, cutoff, fitting data
 lineage and factors in scoring evidence; rebuild or invalidate any cache after
 feedback, identity correction, deletion, model change and restore. Preserve
 restore fencing and replay compatibility. Future integration also needs a

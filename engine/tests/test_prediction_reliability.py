@@ -19,7 +19,7 @@ def _rows(signal="save", prefix="train", scored="2026-01-01T00:00:00Z",
             # Full has AUC .6; both weaker arms rank perfectly, despite the
             # original prediction retaining positive discrimination.
             result.append({"identity": f"{prefix}-work-{run}-{i}", "run_id": f"{prefix}-run-{run}",
-                "prediction_policy": POLICY, "signal": signal,
+                "prediction_policy": POLICY, "scoring_policy_version": reliability.V6_SCORING_POLICY_VERSION, "signal": signal,
                 "presented_at": shown, "attributed_at": observed, "scored_at": scored,
                 "label_kind": ("save" if label else "reject") if signal == "save" else
                               ("rating_positive" if label else "rating_negative"),
@@ -89,8 +89,8 @@ def test_outcome_policy_and_time_checks_fail_closed():
 
 def test_identity_dedup_and_self_exclusion_do_not_use_score_or_label():
     rows = _rows()
-    duplicate = dict(rows[0], presented_at="2026-02-01T00:00:00Z", attributed_at="2026-02-02T00:00:00Z", label=1)
-    tie = dict(rows[1], label=1)
+    duplicate = dict(rows[0], presented_at="2026-02-01T00:00:00Z", attributed_at="2026-02-02T00:00:00Z", label=1, label_kind="explicit_feedback")
+    tie = dict(rows[1], label=1, label_kind="explicit_feedback")
     policy, report = reliability.fit_policy(_snapshot(rows + [duplicate, tie]), POLICY, exclude_identity=rows[2]["identity"])
     assert policy.save_factor == 1
     assert report["save"]["eligible_works"] == 198
@@ -135,7 +135,7 @@ def test_adapter_replays_exact_identity_and_excludes_ambiguous_rounding(monkeypa
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
     import evaluate_prediction_reliability as adapter
 
-    decision = {"candidate_inputs": [
+    decision = {"policy": {"version": adapter.V6_SCORING_POLICY_VERSION}, "candidate_inputs": [
         {"id": 1, "prediction_policy": POLICY, "llm_predicted_rating": 4.2,
          "llm_save_chance": 75, "llm_rating_adjustment": 3.0,
          "llm_save_adjustment": 2.0, "llm_adjustment": 5.0},
@@ -203,3 +203,20 @@ def test_simultaneous_discounts_are_withheld_without_joint_evidence():
     assert policy.save_factor == policy.rating_factor == 1
     assert report["save"]["simultaneous_discount_withheld"]
     assert report["rating"]["simultaneous_discount_withheld"]
+
+
+def test_pure_boundary_rejects_inconsistent_actions_invalid_numbers_and_other_versions():
+    rows = _rows()
+    rows[0]["label_kind"], rows[0]["label"] = "reject", 1
+    rows[1]["label_kind"], rows[1]["label"] = "save", 0
+    rows[2]["label_kind"], rows[2]["label"] = "explicit_feedback", .75
+    rows[3]["scoring_policy_version"] = "rank-candidates-rating-preferences-v5"
+    del rows[4]["scoring_policy_version"]
+    rows[5]["confidence"] = float("inf")
+    rows[6]["propensity"] = float("nan")
+    rows[7]["full"] = float("inf")
+    policy, result = reliability.fit_policy(_snapshot(rows), POLICY)
+    assert policy.save_factor == 1
+    assert result["save"]["excluded"]["invalid_outcome"] == 3
+    assert result["save"]["excluded"]["other_or_missing_scoring_policy"] == 2
+    assert result["save"]["excluded"]["invalid_scores_or_weights"] == 3

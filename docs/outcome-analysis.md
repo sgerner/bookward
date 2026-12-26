@@ -10,14 +10,19 @@ sensitive and should stay private; do not commit them.
 
 ```bash
 UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_scoring_outcomes.py "$SNAPSHOT"
+# To compare v5 and v6, use only impressions scored with v6:
+UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_scoring_outcomes.py "$SNAPSHOT" --policy v6
 ```
 
 The report checks the archived recommendation exposure, identity, score, input
-freshness and scoring batch. It requires a complete v5 batch whose unchanged
-replay matches the archive, a scoring capture no later than the impression,
+freshness and scoring batch. The default compares v4 and v5 on v5-scored
+impressions; `--policy v6` compares v5 and v6 on v6-scored impressions.
+It never pools those scored versions in the outcome metrics. It requires a complete
+batch of the selected version whose unchanged replay matches the archive, a scoring capture no later than the impression,
 and a reconstructable outcome strictly later than the impression. Missing,
 erased, stale, inconsistent and unverified evidence is excluded and counted by
-reason. It selects the earliest qualifying impression for each book identity
+reason. A date-only earlier event on the same day cannot establish ordering.
+It selects the earliest qualifying labeled impression for each book identity
 within each outcome. The extraction function `extract_observations(con, rows)`
 returns private event-level rows and exclusion counts for offline research; its
 output contains identifiers and must not be published. It is an analysis
@@ -25,8 +30,10 @@ interface, not an automatic weight-training pipeline.
 
 Three outcomes are distinct:
 
-- `save_vs_pass` compares explicit saves and passes. Opens, neutral decisions
-  and silence are not passes.
+- `save_vs_pass` compares explicit saves and passes. It accepts binary legacy
+  `explicit_feedback`, `save` with label 1 and `reject` with label 0. Opens,
+  inconsistent or fractional action labels, neutral decisions and silence are
+  not passes.
 - `completion_vs_dnf` compares recorded completed reads, including unrated
   completions, against taste-relevant DNF events. A pass is not a DNF. This
   describes the selected books that were read or abandoned, not all books.
@@ -34,8 +41,12 @@ Three outcomes are distinct:
   ratings. Unrated reads are not negative ratings. Ratings measure enjoyment
   only among books the reader chose to rate.
 
-Each reports the original v4 and v5 base-score ordering on the same verified
-books. For optional paid predictions, the script replays copies of the same
+Each reports the selected policy and its predecessor's base-score ordering on
+the same verified books. The v6 comparison removes its archived reader-interest
+adjustment and restores archived v5 reference points before replaying v5.
+It evaluates ordering among shown, subsequently labeled books, not the outcome
+of deploying a different ranker or the books that ranker would have shown.
+For optional paid predictions, the script replays copies of the same
 archived candidate inputs after switching off the rating component, save
 component, or both. It preserves the archived component values, clipping,
 source weights, and provider vectors; it does not recompute prediction centers
@@ -49,9 +60,14 @@ Every comparison uses the same observed books on both sides. Rating-only and
 save-only comparisons require the corresponding archived prediction and
 separate adjustment; joint and conditional comparisons require both. Component
 values must reproduce the archived clipped total within rounding tolerance.
+Because archived components are rounded, both possible rounding endpoints are
+replayed; an ablation is excluded when its final rounded scores differ.
 Older or incomplete archives can still contribute to v4/v5 but not an
 unverifiable ablation. Coverage counts reveal these selection differences. The outcome coverage counts
 include impressions without a recorded outcome, which are never treated as negatives.
+These pre-verification coverage counts and the total snapshot impression count
+are explicitly snapshot-wide, may span scoring policies, and are not performance
+estimates; the labeled outcome metrics are restricted to the selected policy.
 The prediction diagnostics report weighted mean prediction, observed positive
 rate and effective sample size; for save probability they also report Brier
 score. Rating predictions are stars, not probabilities of a four-star rating,
