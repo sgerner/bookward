@@ -14,16 +14,28 @@ separately. Raw personal notes and unrelated identity fields are not queried or
 sent. The prompt contains the compact topic evidence, a few locally selected
 reader examples for each candidate, and the candidate's existing title, author,
 year, genres and description. The same profile prefix is cacheable across the
-batches in one scoring job. Unfamiliar or weakly matched books can receive more
-of the bounded evidence allowance.
+batches in one scoring job. Bookward shares a 12,000-character allowance for
+candidate evidence equally across the batch. It leaves a book's evidence
+empty when no relevant examples exist. Output reservations include room for
+[thinking tokens](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-sonnet-5-6),
+up to 16,000 tokens for a full batch. Actual usage replaces the reservation on
+a completed request. A timed-out request can still be billed, so its reservation
+is retained. An incomplete response is logged with token counts, excluding the
+reader's prompt and response.
 
 Taste predictions use a separate cache policy marker. Enabling or disabling the
-setting makes predictions from the other policy ineligible for serving. The
-existing scoring job, batch limits, small-run throttle and shared monthly
-budget govern any refresh; enabling a policy can therefore make the current
-eligible pool due for scoring. No per-book requests or separate spending path
-are added. Check the budget before enabling the setting on a profile that
-already has many eligible recommendations.
+setting changes which predictions the next scoring pass uses. The first run
+under a different model or prompt can **charge for the entire eligible pool**
+over successive batches. The existing small-run throttle and shared monthly
+limit still apply. A score can temporarily lose its LLM adjustment while that
+policy's prediction is pending. Switching back reuses still-current predictions
+from the original policy. Removing a book or correcting its identity clears
+all of its predictions. Clearing reading history clears the cache.
+
+Run the normal scoring job after a configuration change if you want
+materialized scores refreshed immediately. A successful scheduled sync also
+detects the change. The engine does not call the scoring provider while serving
+a recommendation request.
 
 The offline prompt and cache checks use mocked provider responses:
 
@@ -32,7 +44,7 @@ UV_PYTHON=3.12 uv run --project engine --locked pytest -q \
   engine/tests/test_llm_taste.py engine/tests/test_llm_scoring.py
 ```
 
-These tests check prompt bounds, topic calibration, rating contrasts,
-counterexamples, policy separation and spending reservations. They do not claim
-an improvement in reader outcomes; evaluate that separately on private,
-chronological held-out data before relying on the signal.
+These tests cover prompt bounds, rating contrasts, counterexamples, policy
+separation and spending reservations. The [local prompt evaluation](reader-prompt-evaluation.md)
+uses public histories and a different model. Its results cannot establish a
+quality gain for a hosted provider.
