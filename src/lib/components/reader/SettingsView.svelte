@@ -37,6 +37,7 @@
   } from "@lucide/svelte";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
+  import SegmentedTabs from "#lib/components/SegmentedTabs.svelte";
   import StarRating from "#lib/components/StarRating.svelte";
   import StarRatingBadge from "#lib/components/StarRatingBadge.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
@@ -134,6 +135,7 @@
     type TagRenameResult,
   } from "#lib/personal-tags.js";
   import type { DecisionFilter, View } from "#lib/page-state.js";
+  import { SETTINGS_TABS, type SettingsTab } from "#lib/settings-tabs.js";
   import type RemoveReadModalType from "./RemoveReadModal.svelte";
   import {
     deriveRecentReads,
@@ -184,6 +186,7 @@
     historyHydrationError = "",
     onRetryHistoryHydration,
     activeView,
+    activeTab = $bindable("library"),
     sessionKey,
     readingHistoryCacheKey,
     profileHeaders,
@@ -233,6 +236,7 @@
     historyHydrationError?: string;
     onRetryHistoryHydration?: () => void;
     activeView: View;
+    activeTab?: SettingsTab;
     sessionKey: object;
     readingHistoryCacheKey: object;
     profileHeaders: Record<string, string>;
@@ -289,6 +293,9 @@
     motionDuration: (duration: number) => number;
     motionDelay: (index: number, step?: number) => number;
   } = $props();
+
+  // A restore in progress locks everything except Backup.
+  const visibleTab = $derived<SettingsTab>(restoreFenced ? "backup" : activeTab);
 
   const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
 
@@ -2574,13 +2581,37 @@
     Settings.
   </h1>
 </section>
-<section class="grid min-w-0 gap-5 lg:grid-cols-2">
+{#if visibleTab !== "backup" && (backupStatus?.last_error || backupStatus?.recovery_hold || hiddenUnreadableCount > 0)}
+  <div class="mb-5 flex flex-wrap items-center justify-between gap-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm" role="alert">
+    <span>Backups or saved keys need attention.</span>
+    <button type="button" class="btn btn-sm min-h-9 preset-filled-warning-500" onclick={() => (activeTab = "backup")}>Open Backup</button>
+  </div>
+{/if}
+<SegmentedTabs
+  tabs={SETTINGS_TABS.map((tab) => ({ ...tab, disabled: restoreFenced && tab.value !== "backup" }))}
+  value={visibleTab}
+  onSelect={(tab) => (activeTab = tab)}
+  ariaLabel="Settings sections"
+  idPrefix="settings-tab"
+  panelId="settings-active-panel"
+  activeClass="preset-filled-primary-500"
+  inactiveClass="bg-surface-500/10 text-surface-800-200 hover:bg-surface-500/20 hover:text-surface-950-50"
+  class="mb-5 grid min-w-0 grid-cols-2 gap-2 sm:flex sm:flex-wrap"
+/>
+<div
+  id="settings-active-panel"
+  role="tabpanel"
+  tabindex="0"
+  aria-labelledby={`settings-tab-${visibleTab}`}
+  class="settings-panel grid min-w-0 gap-5 lg:grid-cols-2"
+>
   <section
     id="backup-recovery"
+    hidden={visibleTab !== "backup"}
     aria-labelledby="settings-backup-heading"
     bind:this={backupRecoverySection}
     tabindex="-1"
-    class={`card preset-tonal-surface p-5 sm:p-6 lg:col-span-2 ${restoreFenced ? "border border-warning-500/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-warning-500" : ""}`}
+    class={`card bg-surface-50-950/60 p-5 sm:p-6 lg:col-span-2 ${restoreFenced ? "border border-warning-500/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-warning-500" : ""}`}
   >
     <StatusRegion
       message={backupStatus ? "" : "Loading backup status…"}
@@ -2756,7 +2787,7 @@
     <div class="mb-5 grid min-w-0 gap-4 border border-surface-300-700/50 p-4 sm:grid-cols-3">
       <div class="min-w-0">
         <div class="flex flex-wrap items-center gap-2">
-          <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Live database</span>
+          <span class="text-xs font-medium uppercase tracking-wider text-surface-700-300">Live database</span>
           <span class={`badge text-xs ${backupStatus.auto_vacuum_mode === "incremental" ? "preset-tonal-success" : "preset-tonal-surface"}`}>
             {backupStatus.auto_vacuum_mode === "incremental" ? "Incremental vacuum" : "Legacy layout"}
           </span>
@@ -2764,7 +2795,7 @@
         <p class="mt-1 text-xl font-semibold text-surface-950-50">
           {formatStorageSize(backupStatus.live_size_bytes ?? backupStatus.database_size_bytes)}
         </p>
-        <p class="mt-1 text-xs leading-5 text-surface-600-400">
+        <p class="mt-1 text-xs leading-5 text-surface-700-300">
           {#if (backupStatus.reclaimable_bytes ?? 0) > 0}
             {formatStorageSize(backupStatus.reclaimable_bytes)} reclaimable free pages
           {:else}
@@ -2779,7 +2810,7 @@
       <div class="flex min-w-0 flex-col justify-between gap-3">
         <div>
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span id="settings-evidence-quota-heading" class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Evidence quota</span>
+            <span id="settings-evidence-quota-heading" class="text-xs font-medium uppercase tracking-wider text-surface-700-300">Evidence quota</span>
             <span class={`badge text-xs ${backupStatus.evidence_status === "exceeded" ? "preset-tonal-error" : backupStatus.evidence_status === "warning" ? "preset-tonal-warning" : "preset-tonal-success"}`}>
               {backupStatus.evidence_status === "exceeded"
                 ? "Quota reached"
@@ -2791,7 +2822,7 @@
             </span>
           </div>
           <p class="mt-1 text-sm font-medium text-surface-950-50">
-            {formatStorageSize(backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(backupStatus.evidence_quota_bytes ?? 2 * 1024 * 1024 * 1024)}</span>
+            {formatStorageSize(backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-700-300">of {formatStorageSize(backupStatus.evidence_quota_bytes ?? 2 * 1024 * 1024 * 1024)}</span>
           </p>
           <div
             class="mt-2 h-2 w-full overflow-hidden bg-surface-200-800"
@@ -2806,7 +2837,7 @@
               style={`width: ${evidencePercent(backupStatus.evidence_used_bytes, backupStatus.evidence_quota_bytes)}%`}
             ></div>
           </div>
-          <p class="mt-1 text-xs leading-5 text-surface-600-400">
+          <p class="mt-1 text-xs leading-5 text-surface-700-300">
             {#if backupStatus.evidence_rotation_enabled}
               Auto-rotates oldest unattributed snapshots above 80% down to 65%.
             {:else}
@@ -2826,7 +2857,7 @@
       <div class="flex min-w-0 flex-col justify-between gap-3">
         <div>
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Storage hygiene</span>
+            <span class="text-xs font-medium uppercase tracking-wider text-surface-700-300">Storage hygiene</span>
             <span class={`badge text-xs ${backupStatus.retention_enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
               {backupStatus.retention_enabled ? "Retention active" : "Retention off"}
             </span>
@@ -2867,7 +2898,7 @@
             {#if isPending("create-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Create backup now
           </button>
         </form>
-        <p class="mt-3 text-xs leading-5 text-surface-600-400">The snapshots and key recovery files are stored on the server and can be restored here.</p>
+        <p class="mt-3 text-xs leading-5 text-surface-700-300">The snapshots and key recovery files are stored on the server and can be restored here.</p>
         <div class="mt-4 space-y-2">
           {#if backupStatus.backups.length}
             {#each backupStatus.backups as backup (backup.id)}
@@ -2881,20 +2912,20 @@
                     <span class={`badge text-xs ${backupOriginBadgeClass(backup.trigger)}`}>
                       {backupOriginLabel(backup.trigger)}
                     </span>
-                    <span class="text-xs text-surface-600-400">{formatBackupSize(backup.size_bytes)}</span>
+                    <span class="text-xs text-surface-700-300">{formatBackupSize(backup.size_bytes)}</span>
                   </div>
                 </div>
                 {#if summaryCounts}
-                  <p class="mt-1 text-xs leading-5 text-surface-600-400">{summaryCounts}</p>
+                  <p class="mt-1 text-xs leading-5 text-surface-700-300">{summaryCounts}</p>
                 {/if}
               </div>
             {/each}
           {:else if backupDirectoryUnreadable}
-            <p class="py-2 text-sm text-surface-600-400">Snapshots cannot be listed until backup directory access recovers.</p>
+            <p class="py-2 text-sm text-surface-700-300">Snapshots cannot be listed until backup directory access recovers.</p>
           {:else if backupStatus.recovery_hold}
-            <p class="py-2 text-sm text-surface-600-400">No readable recovery snapshots were found in the backup directory.</p>
+            <p class="py-2 text-sm text-surface-700-300">No readable recovery snapshots were found in the backup directory.</p>
           {:else}
-            <p class="py-2 text-sm text-surface-600-400">No backup files are available yet.</p>
+            <p class="py-2 text-sm text-surface-700-300">No backup files are available yet.</p>
           {/if}
         </div>
       </div>
@@ -2926,7 +2957,7 @@
         {:else if backupStatus.recovery_hold}
           <p class="mt-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">No readable recovery snapshots were found in the backup directory.</p>
         {:else}
-          <p class="mt-4 text-sm text-surface-600-400">Create a backup before using restore.</p>
+          <p class="mt-4 text-sm text-surface-700-300">Create a backup before using restore.</p>
         {/if}
       </div>
     </div>
@@ -2936,16 +2967,18 @@
     {/if}
   </section>
   <div
-    class={`grid min-w-0 gap-5 lg:col-span-2 lg:grid-cols-2 ${restoreFenced ? "pointer-events-none opacity-50 select-none" : ""}`}
+    hidden={visibleTab === "backup"}
+    class={`settings-panel grid min-w-0 gap-5 lg:col-span-2 lg:grid-cols-2 ${restoreFenced ? "pointer-events-none opacity-50 select-none" : ""}`}
     inert={restoreFenced || undefined}
     aria-disabled={restoreFenced ? "true" : undefined}
     data-recovery-locked={restoreFenced ? "true" : undefined}
   >
   <section
+    hidden={visibleTab !== "library"}
     id="library-export"
     aria-labelledby="settings-library-export-heading"
     tabindex="-1"
-    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+    class="card bg-surface-50-950/60 p-5 sm:p-6 lg:col-span-2"
   >
     <StatusRegion
       message={libraryExportFormat === "ics"
@@ -2978,7 +3011,7 @@
             <span class="badge preset-tonal-surface">CSV, JSON, Markdown &amp; ICS</span>
           </div>
           <p class="mt-1 text-sm leading-6 text-surface-700-300">
-            Download your active profile&rsquo;s reading history, shortlist, and past decisions in open formats. CSV opens in spreadsheets. Bookward can re-import reading history from CSV, but skips shortlist and decision rows, so their awards are export-only. JSON preserves full reread history, shortlist positions, tags, and notes. Download a Markdown vault (.zip) for one YAML-frontmatter note per book in Obsidian or plain-text folders. Export upcoming releases as an iCalendar (.ics) file to import release dates into Google Calendar, Apple Calendar, or any calendar app.
+            Download your reading history, shortlist, and past decisions. CSV is for spreadsheets and re-imports reading history only. JSON keeps everything, including rereads, tags, and notes. The Markdown vault has one note per book for Obsidian, and the calendar file (.ics) lists upcoming releases.
           </p>
         </div>
       </div>
@@ -3059,13 +3092,14 @@
     {/if}
   </section>
   <form
+    hidden={visibleTab !== "library"}
     aria-labelledby="settings-goodreads-heading"
     in:fly={{
       y: 12,
       duration: motionDuration(300),
       delay: motionDelay(0),
     }}
-    class="card preset-tonal-surface p-5 sm:p-6"
+    class="card bg-surface-50-950/60 p-5 sm:p-6"
     method="POST"
     action="?/connectGoodreads"
     use:enhance={setPending("goodreads-rss")}
@@ -3094,7 +3128,7 @@
       way; import a CSV export to add them.
     </p>
     {#if profile.goodreads_rss_last_sync_at}
-      <p class="mt-2 text-xs text-surface-600-400">
+      <p class="mt-2 text-xs text-surface-700-300">
         Last successful sync (UTC): {profile.goodreads_rss_last_sync_at}
       </p>
     {/if}
@@ -3144,6 +3178,7 @@
     {/if}
   </form>
   <form
+    hidden={visibleTab !== "library"}
     id="csv-import-settings"
     aria-labelledby="settings-csv-import-heading"
     tabindex="-1"
@@ -3152,7 +3187,7 @@
       duration: motionDuration(300),
       delay: motionDelay(1),
     }}
-    class="card scroll-mt-4 preset-tonal-surface p-5 sm:p-6"
+    class="card scroll-mt-4 bg-surface-50-950/60 p-5 sm:p-6"
     method="POST"
     action="?/importCsv"
     enctype="multipart/form-data"
@@ -3183,7 +3218,7 @@
       class="mt-3.5 flex flex-wrap items-center gap-1.5 rounded-lg border border-surface-200-800 bg-surface-100-900/60 px-3 py-2"
       data-testid="csv-recognized-columns"
     >
-      <span class="mr-1 text-xs font-medium text-surface-600-400"
+      <span class="mr-1 text-xs font-medium text-surface-700-300"
         >Recognized columns:</span
       >
       {#each ["Title", "Author", "Rating", "Status", "Date read", "ISBN", "Tags"] as col (col)}
@@ -3289,7 +3324,7 @@
               </ul>
             {/if}
             {#if activeCsvPreview.truncatedSkips || activeCsvPreview.truncatedInvalidRatings}
-              <p class="mt-2 text-surface-600-400">
+              <p class="mt-2 text-surface-700-300">
                 Showing the first {previewIssues.length} diagnostic rows.
               </p>
             {/if}
@@ -3313,7 +3348,7 @@
               </ul>
             {/if}
             {#if activeCsvPreview.truncatedDuplicates}
-              <p class="mt-2 text-surface-600-400">
+              <p class="mt-2 text-surface-700-300">
                 Showing the first {activeCsvPreview.duplicateRows.length} merged duplicates.
               </p>
             {/if}
@@ -3398,7 +3433,7 @@
               </ul>
             {/if}
             {#if activeCsvImport.truncatedSkips || activeCsvImport.truncatedInvalidRatings}
-              <p class="mt-2 text-surface-600-400">
+              <p class="mt-2 text-surface-700-300">
                 Showing the first {importIssues.length} diagnostic rows.
               </p>
             {/if}
@@ -3422,7 +3457,7 @@
               </ul>
             {/if}
             {#if activeCsvImport.truncatedDuplicates}
-              <p class="mt-2 text-surface-600-400">
+              <p class="mt-2 text-surface-700-300">
                 Showing the first {activeCsvImport.duplicateRows.length} merged duplicates.
               </p>
             {/if}
@@ -3455,6 +3490,7 @@
     </div>
   </form>
   <form
+    hidden={visibleTab !== "connections"}
     id="librarr-settings"
     aria-labelledby="settings-librarr-heading"
     tabindex="-1"
@@ -3463,7 +3499,7 @@
       duration: motionDuration(300),
       delay: motionDelay(2),
     }}
-    class="card scroll-mt-4 preset-tonal-surface p-5 sm:p-6"
+    class="card scroll-mt-4 bg-surface-50-950/60 p-5 sm:p-6"
     method="POST"
     action="?/configureLibrar"
     use:enhance={setPending("librarr", optimisticLibrarr)}
@@ -3581,6 +3617,7 @@
     {/if}
   </form>
   <section
+    hidden={visibleTab !== "connections"}
     id="external-links-settings"
     aria-labelledby="settings-external-links-heading"
     tabindex="-1"
@@ -3589,7 +3626,7 @@
       duration: motionDuration(300),
       delay: motionDelay(2),
     }}
-    class="card scroll-mt-4 preset-tonal-surface p-5 sm:p-6"
+    class="card scroll-mt-4 bg-surface-50-950/60 p-5 sm:p-6"
   >
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div class="flex min-w-0 flex-wrap items-center gap-3">
@@ -3640,7 +3677,7 @@
                 </span>
               </div>
               <p
-                class="mt-1 break-all font-mono text-xs text-surface-600-400"
+                class="mt-1 break-all font-mono text-xs text-surface-700-300"
               >
                 {link.url_template}
               </p>
@@ -3762,7 +3799,7 @@
           disabled={savedExternalLinks.length >= MAX_EXTERNAL_LINK_TEMPLATES}
         /></label
       >
-      <p class="mt-2 text-xs leading-5 text-surface-600-400">
+      <p class="mt-2 text-xs leading-5 text-surface-700-300">
         Supported placeholders:
         <code class="font-mono">&#123;isbn&#125;</code>,
         <code class="font-mono">&#123;isbn13&#125;</code>,
@@ -3798,13 +3835,14 @@
     </form>
   </section>
   <section
+    hidden={visibleTab !== "recommendations"}
     aria-labelledby="settings-embeddings-heading"
     in:fly={{
       y: 12,
       duration: motionDuration(300),
       delay: motionDelay(3),
     }}
-    class="card preset-tonal-surface p-5 sm:p-6"
+    class="card bg-surface-50-950/60 p-5 sm:p-6"
   >
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div class="flex min-w-0 flex-wrap items-center gap-3">
@@ -3875,7 +3913,7 @@
             value="hashing-768"
             readonly
             required
-          /><span class="mt-1 block text-xs font-normal text-surface-600-400"
+          /><span class="mt-1 block text-xs font-normal text-surface-700-300"
             >Fixed 768-dimension local CPU hashing vectorizer · no network or model download required.</span
           ></label
         >
@@ -3934,7 +3972,7 @@
         />
         <div class="min-w-0 space-y-3 border border-surface-300-700/50 p-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="text-xs font-semibold uppercase tracking-wide text-surface-600-400"
+            <span class="text-xs font-semibold uppercase tracking-wide text-surface-700-300"
               >{embeddingBackend === "ollama"
                 ? "Installed Ollama models"
                 : "Endpoint model discovery"}</span
@@ -4104,13 +4142,14 @@
     </div>
   </section>
   <section
+    hidden={visibleTab !== "recommendations"}
     aria-labelledby="settings-google-books-heading"
     in:fly={{
       y: 12,
       duration: motionDuration(300),
       delay: motionDelay(4),
     }}
-    class="card preset-tonal-surface p-5 sm:p-6"
+    class="card bg-surface-50-950/60 p-5 sm:p-6"
   >
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div class="flex min-w-0 flex-wrap items-center gap-3">
@@ -4137,7 +4176,7 @@
     <p class="text-sm leading-6 text-surface-700-300">
       A free key is optional. It adds Google Books descriptions, covers, dates and page counts to what Open Library and Apple Books provide.
       <a
-        class="inline-flex min-h-6 items-center gap-1 font-medium text-primary-600-400 underline underline-offset-2"
+        class="inline-flex min-h-6 items-center gap-1 font-medium text-primary-700-300 underline underline-offset-2"
         href="https://developers.google.com/books/docs/v1/using"
         target="_blank"
         rel="noopener noreferrer"
@@ -4246,6 +4285,7 @@
     {/if}
   </section>
   <section
+    hidden={visibleTab !== "recommendations"}
     id="catalog-audit-settings"
     aria-labelledby="settings-catalog-audit-heading"
     in:fly={{
@@ -4253,7 +4293,7 @@
       duration: motionDuration(300),
       delay: motionDelay(4),
     }}
-    class="card preset-tonal-surface p-5 sm:p-6"
+    class="card bg-surface-50-950/60 p-5 sm:p-6"
   >
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div class="flex min-w-0 flex-wrap items-center gap-3">
@@ -4302,7 +4342,7 @@
 
     <div class="mt-4 space-y-2 border border-surface-300-700/50 p-3 text-sm">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="text-xs font-semibold uppercase tracking-wide text-surface-600-400">
+        <span class="text-xs font-semibold uppercase tracking-wide text-surface-700-300">
           {catalogAudit.active || catalogAudit.status === "failed" || catalogAudit.status === "paused"
             ? "Active sweep mode"
             : "Default mode"}
@@ -4319,7 +4359,7 @@
           {catalogAudit.remaining} {catalogAudit.remaining === 1 ? "book" : "books"}
         </strong>
       </div>
-      <p class="text-xs text-surface-600-400">
+      <p class="text-xs text-surface-700-300">
         {catalogStatusCounts.accepted} accepted · {catalogStatusCounts.quarantine} quarantined{#if catalogOutageQuarantineCount > 0}{" "}({catalogOutageQuarantineCount} provider outage){/if}{#if catalogStatusCounts.pending > 0}{" "}· {catalogStatusCounts.pending} pending{/if}
       </p>
       {#if catalogAudit.active}
@@ -4496,13 +4536,14 @@
     </form>
   </section>
   <section
+    hidden={visibleTab !== "recommendations"}
     aria-labelledby="settings-llm-reranker-heading"
     in:fly={{
       y: 12,
       duration: motionDuration(300),
       delay: motionDelay(4),
     }}
-    class="card preset-tonal-surface p-5 sm:p-6"
+    class="card bg-surface-50-950/60 p-5 sm:p-6"
   >
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div class="flex min-w-0 flex-wrap items-center gap-3">
@@ -4530,7 +4571,7 @@
     <p class="text-sm leading-6 text-surface-700-300">
       Optionally rerank top recommendations locally with native Ollama or an OpenAI-compatible server (no API key needed), or connect a cloud provider via
       <a
-        class="inline-flex min-h-6 items-center font-medium text-primary-600-400 underline underline-offset-2"
+        class="inline-flex min-h-6 items-center font-medium text-primary-700-300 underline underline-offset-2"
         href="https://models.dev"
         target="_blank"
         rel="noopener noreferrer"
@@ -4538,7 +4579,7 @@
       >.
     </p>
     {#if llmRerank.last_success_at && !llmStatus.degraded}
-      <p class="mt-2 break-words text-xs text-surface-600-400">
+      <p class="mt-2 break-words text-xs text-surface-700-300">
         Last verified (UTC): {llmRerank.last_success_at}
       </p>
     {/if}
@@ -4646,7 +4687,7 @@
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span
               id="llm-local-models-group-heading"
-              class="text-xs font-semibold uppercase tracking-wide text-surface-600-400"
+              class="text-xs font-semibold uppercase tracking-wide text-surface-700-300"
               >{llmMode === "ollama"
                 ? "Installed Ollama models"
                 : "Endpoint model discovery"}</span
@@ -4717,7 +4758,7 @@
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span
               id="llm-catalog-group-heading"
-              class="text-xs font-semibold uppercase tracking-wide text-surface-600-400"
+              class="text-xs font-semibold uppercase tracking-wide text-surface-700-300"
               >models.dev selector</span
             >
             <button
@@ -4875,13 +4916,14 @@
     </form>
   </section>
   <section
+    hidden={visibleTab !== "connections"}
     aria-labelledby="settings-api-access-heading"
     in:fly={{
       y: 12,
       duration: motionDuration(300),
       delay: motionDelay(4),
     }}
-    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+    class="card bg-surface-50-950/60 p-5 sm:p-6 lg:col-span-2"
   >
     <div class="mb-5 flex items-start gap-3">
       <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"
@@ -4896,19 +4938,19 @@
     </div>
 
     <div class="mb-5 min-w-0 border border-surface-300-700/50 p-3 text-sm">
-      <span class="block text-xs font-semibold uppercase tracking-wide text-surface-600-400">API base URL</span>
+      <span class="block text-xs font-semibold uppercase tracking-wide text-surface-700-300">API base URL</span>
       <code class="url-reflow mt-1 block text-surface-950-50">{page.url.origin}/api/v1</code>
       <span class="text-reflow mt-2 block text-xs leading-5 text-surface-700-300">Send the token as <code class="code-reflow wrap-anywhere">Authorization: Bearer &lt;token&gt;</code>. Read-only tokens allow <code class="code-reflow wrap-anywhere">GET</code> requests; read and write tokens can also manage sources, record choices, and run sync jobs.</span>
       <div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
         <a
-          class="inline-flex min-h-6 items-center gap-1 font-medium text-primary-600-400 underline underline-offset-2"
+          class="inline-flex min-h-6 items-center gap-1 font-medium text-primary-700-300 underline underline-offset-2"
           href="/api/v1/docs"
           target="_blank"
           rel="noopener noreferrer"
           >Interactive API docs <ExternalLink size={13} aria-hidden="true" /></a
         >
         <a
-          class="inline-flex min-h-6 items-center gap-1 font-medium text-primary-600-400 underline underline-offset-2"
+          class="inline-flex min-h-6 items-center gap-1 font-medium text-primary-700-300 underline underline-offset-2"
           href="/api/v1/openapi.json"
           target="_blank"
           rel="noopener noreferrer"
@@ -5031,6 +5073,7 @@
     {/if}
   </section>
   <section
+    hidden={visibleTab !== "connections"}
     id="settings-atom-feeds"
     aria-labelledby="settings-atom-feeds-heading"
     in:fly={{
@@ -5038,7 +5081,7 @@
       duration: motionDuration(300),
       delay: motionDelay(4),
     }}
-    class="card preset-tonal-surface p-5 sm:p-6"
+    class="card bg-surface-50-950/60 p-5 sm:p-6"
   >
     <div class="mb-5 flex items-start gap-3">
       <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"
@@ -5211,6 +5254,7 @@
     {/if}
   </section>
   <section
+    hidden={visibleTab !== "connections"}
     id="settings-bookmarklet"
     aria-labelledby="settings-bookmarklet-heading"
     in:fly={{
@@ -5218,7 +5262,7 @@
       duration: motionDuration(300),
       delay: motionDelay(4),
     }}
-    class="card preset-tonal-surface p-5 sm:p-6"
+    class="card bg-surface-50-950/60 p-5 sm:p-6"
   >
     <div class="mb-5 flex items-start gap-3">
       <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"
@@ -5280,13 +5324,14 @@
     {/if}
   </section>
   <section
+    hidden={visibleTab !== "digest"}
     aria-labelledby="settings-weekly-digest-heading"
     in:fly={{
       y: 12,
       duration: motionDuration(300),
       delay: motionDelay(4),
     }}
-    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+    class="card bg-surface-50-950/60 p-5 sm:p-6 lg:col-span-2"
   >
     <form method="POST" action="?/configureDigest" aria-labelledby="settings-weekly-digest-heading" use:enhance={setPending("digest-settings", optimisticDigestSettings)}>
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
@@ -5318,7 +5363,7 @@
 
       <div class="mt-6 min-w-0">
         <div class="grid min-w-0 gap-5 lg:grid-cols-[0.95fr_1.05fr]">
-          <section aria-labelledby="settings-digest-schedule-heading" class="min-w-0 preset-tonal-surface p-4 sm:p-5">
+          <section aria-labelledby="settings-digest-schedule-heading" class="min-w-0 border border-surface-300-700/60 p-4 sm:p-5">
             <div class="mb-4 flex min-w-0 flex-wrap items-center justify-between gap-3">
               <div class="min-w-0">
                 <h3 id="settings-digest-schedule-heading" class="font-semibold text-surface-950-50">Schedule</h3>
@@ -5423,7 +5468,7 @@
             </div>
           </section>
 
-          <section aria-labelledby="settings-digest-delivery-heading" class="min-w-0 preset-tonal-surface p-4 sm:p-5">
+          <section aria-labelledby="settings-digest-delivery-heading" class="min-w-0 border border-surface-300-700/60 p-4 sm:p-5">
             <div class="mb-4 min-w-0">
               <h3 id="settings-digest-delivery-heading" class="font-semibold text-surface-950-50">Delivery</h3>
               <p class="mt-1 text-sm text-surface-700-300">Configure and test one or more channels before turning on the schedule. Digests can send book titles, authors, scores, recommendation reasons, and source names. JSON webhooks also include book IDs, release dates, genres, the digest period and generation time, and Bookward and review links.</p>
@@ -5638,7 +5683,7 @@
             {#each digestPreview.items as item (item.id)}
               <li class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-surface-800-200">
                 <span class="min-w-0 break-words"><strong class="font-medium text-surface-950-50">{item.title}</strong>{#if item.author}{" — "}{item.author}{/if}</span>
-                <span class="shrink-0 text-xs text-surface-600-400">Score {Number(item.score).toFixed(0)}</span>
+                <span class="shrink-0 text-xs text-surface-700-300">Score {Number(item.score).toFixed(0)}</span>
               </li>
             {/each}
           </ul>
@@ -5681,12 +5726,12 @@
                 {/if}
               </div>
               {#if previewQuote.note}
-                <p class="mt-1 text-xs text-surface-600-400 break-words">
+                <p class="mt-1 text-xs text-surface-700-300 break-words">
                   {previewQuote.note}
                 </p>
               {/if}
             {:else}
-              <p class="mt-1 text-xs text-surface-600-400">
+              <p class="mt-1 text-xs text-surface-700-300">
                 No saved quotes yet. Add quotes in Reading History to include one in your weekly digest.
               </p>
             {/if}
@@ -5714,7 +5759,7 @@
     {/if}
     {#if sentDigestEditionList.length > 0}
       <div class="mt-4 min-w-0 space-y-2 border border-surface-300-700/50 p-4 text-sm">
-        <p class="text-xs font-semibold tracking-wider text-surface-600-400 uppercase">Sent weekly editions</p>
+        <p class="text-xs font-semibold tracking-wider text-surface-700-300 uppercase">Sent weekly editions</p>
         <ul class="space-y-2">
           {#each sentDigestEditionList as edition (edition.period_key)}
             <li class="flex min-w-0 flex-wrap items-center justify-between gap-2 text-surface-800-200">
@@ -5735,13 +5780,14 @@
     {/if}
   </section>
   <section
+    hidden={visibleTab !== "library"}
     aria-label="Recent reads"
     in:fly={{
       y: 12,
       duration: motionDuration(300),
       delay: motionDelay(5),
     }}
-    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+    class="card bg-surface-50-950/60 p-5 sm:p-6 lg:col-span-2"
   >
     <div class="mb-5 flex flex-wrap items-center gap-3">
       <span
@@ -5870,10 +5916,11 @@
       </p>{/if}
   </section>
   <section
+    hidden={visibleTab !== "library"}
     id="personal-tags-settings"
     tabindex="-1"
     aria-labelledby="settings-personal-tags-heading"
-    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+    class="card bg-surface-50-950/60 p-5 sm:p-6 lg:col-span-2"
   >
     <div class="mb-4 flex items-start gap-3">
       <span
@@ -5941,7 +5988,7 @@
           </label>
           <Search
             size={16}
-            class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-surface-600-400"
+            class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-surface-700-300"
             aria-hidden="true"
           />
           <input
@@ -5998,13 +6045,13 @@
                   <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
                       <span
-                        class="inline-flex max-w-full items-center rounded-full border border-surface-300-700/70 bg-surface-50-950 px-2.5 py-1 font-mono text-xs text-surface-600-400 line-through"
+                        class="inline-flex max-w-full items-center rounded-full border border-surface-300-700/70 bg-surface-50-950 px-2.5 py-1 font-mono text-xs text-surface-700-300 line-through"
                       >
                         {entry.tag}
                       </span>
                       <ArrowRight
                         size={15}
-                        class="shrink-0 text-surface-600-400"
+                        class="shrink-0 text-surface-700-300"
                         aria-hidden="true"
                       />
                       <div class="min-w-0 flex-1 sm:max-w-xs">
@@ -6180,10 +6227,11 @@
     {/if}
   </section>
   <section
+    hidden={visibleTab !== "preferences"}
     id="followed-authors-settings"
     aria-labelledby="settings-followed-authors-heading"
     tabindex="-1"
-    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+    class="card bg-surface-50-950/60 p-5 sm:p-6"
   >
     <div class="mb-4 flex items-start gap-3">
       <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary" aria-hidden="true">
@@ -6242,9 +6290,10 @@
     {/if}
   </section>
   <section
+    hidden={visibleTab !== "preferences"}
     id="muted-authors-settings"
     aria-labelledby="settings-muted-authors-heading"
-    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+    class="card bg-surface-50-950/60 p-5 sm:p-6"
   >
     <div class="mb-4 flex items-start gap-3">
       <span class="grid size-10 shrink-0 place-items-center preset-tonal-error" aria-hidden="true">
@@ -6303,9 +6352,10 @@
     {/if}
   </section>
   <section
+    hidden={visibleTab !== "preferences"}
     id="muted-series-settings"
     aria-labelledby="settings-muted-series-heading"
-    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+    class="card bg-surface-50-950/60 p-5 sm:p-6"
   >
     <div class="mb-4 flex items-start gap-3">
       <span class="grid size-10 shrink-0 place-items-center preset-tonal-error" aria-hidden="true">
@@ -6367,9 +6417,10 @@
     {/if}
   </section>
   <section
+    hidden={visibleTab !== "preferences"}
     id="muted-genres-settings"
     aria-labelledby="settings-muted-genres-heading"
-    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+    class="card bg-surface-50-950/60 p-5 sm:p-6"
   >
     <div class="mb-4 flex items-start gap-3">
       <span class="grid size-10 shrink-0 place-items-center preset-tonal-error" aria-hidden="true">
@@ -6478,9 +6529,10 @@
     {/if}
   </section>
   <section
+    hidden={visibleTab !== "preferences"}
     id="content-warnings-settings"
     aria-labelledby="settings-content-warnings-heading"
-    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+    class="card bg-surface-50-950/60 p-5 sm:p-6 lg:col-span-2"
   >
     <div class="mb-4 flex items-start gap-3">
       <span class="grid size-10 shrink-0 place-items-center preset-tonal-warning" aria-hidden="true">
@@ -6662,4 +6714,24 @@
     {/if}
   </section>
   </div>
-</section>
+</div>
+
+<style>
+  /* Runs each time a tab reveals its sections, which stay mounted to keep unsaved input. */
+  .settings-panel > :global(:not([hidden])) {
+    animation: settings-reveal 220ms ease-out;
+  }
+
+  @keyframes settings-reveal {
+    from {
+      opacity: 0;
+      translate: 0 10px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .settings-panel > :global(:not([hidden])) {
+      animation: none;
+    }
+  }
+</style>
