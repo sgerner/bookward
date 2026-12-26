@@ -253,7 +253,8 @@ export function canDismissNotificationsOnEscape(
 		if (root.querySelector('dialog[open]')) return false;
 		if (root.querySelector('[data-popover-root][data-popover-open="true"]')) return false;
 		try {
-			if (root.querySelector(':popover-open')) return false;
+			// A closing modal is an inert popover while it fades out.
+			if (root.querySelector(':popover-open:not([inert])')) return false;
 		} catch {
 			// Ignore environments whose selector engine lacks :popover-open.
 		}

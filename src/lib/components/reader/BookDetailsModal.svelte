@@ -1,10 +1,8 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import { fly } from "svelte/transition";
   import { X } from "@lucide/svelte";
   import ModalDialog from "#lib/components/ModalDialog.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
-  import { motionDuration } from "#lib/motion.js";
 
   let {
     bookId,
@@ -35,7 +33,7 @@
   {onClose}
   class="w-[min(44rem,calc(100vw-2rem))] rounded-container border border-surface-200-800 preset-filled-surface-50-950 p-0 text-left shadow-2xl"
 >
-  <div data-book-details={bookId} in:fly={{ y: 12, duration: motionDuration(200) }}>
+  <div data-book-details={bookId}>
     <header
       class="sticky top-0 z-10 flex items-start justify-between gap-3 border-b border-surface-300-700/50 preset-filled-surface-50-950 px-4 py-3 sm:px-6"
     >

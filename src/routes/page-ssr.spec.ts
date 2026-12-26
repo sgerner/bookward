@@ -601,9 +601,10 @@ describe("+page.svelte URL state & Read history initial render", () => {
       "API access",
       "Weekly digest",
     ];
+    const panel = body.slice(body.indexOf('id="settings-active-panel"'));
     let previousIndex = -1;
     for (const heading of expectedHeadings) {
-      const idx = body.indexOf(heading);
+      const idx = panel.indexOf(heading);
       expect(idx).toBeGreaterThan(previousIndex);
       previousIndex = idx;
     }
@@ -3157,6 +3158,8 @@ describe("+page.svelte URL state & Read history initial render", () => {
           }>;
         }>(`
           (async () => {
+            await new Promise((r) => setTimeout(r, 30));
+            Array.from(document.querySelectorAll('button')).find((b) => b.textContent.trim() === 'Open Backup').click();
             await new Promise((r) => setTimeout(r, 30));
             const warning = () => document.querySelector('[data-unreadable-credentials-warning]');
             const initialHeading = (warning()?.querySelector('h3')?.textContent ?? '').trim();

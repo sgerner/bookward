@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from contextlib import contextmanager
+from dataclasses import replace
 from difflib import SequenceMatcher
 import hashlib
 import json
@@ -90,6 +91,7 @@ from .identity import (
     _OPEN_LIBRARY_EDITION,
     _SERIES_NUMBER,
     _folded_author_match_key,
+    _isbn_match_keys,
     _raw_isbn_disqualified,
     _title_for_catalog_query,
     _title_without_format_suffix,
@@ -4123,6 +4125,44 @@ def is_intrinsically_rejected_candidate(
     return False
 
 
+def with_read_candidate_isbns(
+    index: ReadIdentityIndex, connection=None
+) -> ReadIdentityIndex:
+    """Extend discovery filters without changing imported history or its metadata."""
+    if not index.match_keys:
+        return index
+    if connection is not None:
+        # Reduced audit snapshots can omit verification or mismatch evidence.
+        columns = {col[1] for col in connection.execute("PRAGMA table_info(candidate_quality)")}
+        if not {"isbn_verified", "flags_json", "isbn13", "isbn10"} <= columns:
+            return index
+    # Goodreads widgets omit ISBNs. Only borrow verified identifiers from
+    # catalog entries independently matched to a current read by title/author.
+    sql = """
+        SELECT c.title,c.author,q.isbn13,q.isbn10,q.flags_json
+        FROM candidates c JOIN candidate_quality q ON q.candidate_id=c.id
+        WHERE c.status='read' AND q.quality_status='accepted' AND q.isbn_verified=1
+    """
+    candidates = connection.execute(sql) if connection is not None else rows(sql)
+    keys: set[tuple[str, ...]] = set()
+    for candidate in candidates:
+        if _raw_isbn_disqualified(candidate):
+            continue
+        # A prefix or title-only fallback is too weak to infer an ISBN.
+        exact, _ = book_row_exact_and_prefix_match_keys(
+            {"title": candidate["title"], "author": candidate["author"]}
+        )
+        if exact & index.exact_match_keys:
+            keys.update(_isbn_match_keys(candidate))
+    if not keys:
+        return index
+    return replace(
+        index,
+        match_keys=index.match_keys.union(keys),
+        exact_match_keys=index.exact_match_keys.union(keys),
+    )
+
+
 def _projected_verified_identity_row(item: Mapping[str, Any]) -> dict[str, Any]:
     """Project row identity fields while stripping unaccepted or contradicted identifiers."""
 
@@ -4417,6 +4457,7 @@ def recover_stale_hidden_candidates(
             read_rows, read_metadata_rows
         )
     )
+    read_index = with_read_candidate_isbns(read_index, con)
 
     shortlist_projection = _quality_identity_projection(con, include_flags=True)
     shortlisted_index = WorkIdentityIndex()
@@ -4745,6 +4786,7 @@ def _dedupe_and_hide(
             read_rows, read_metadata_rows
         )
     )
+    read_index = with_read_candidate_isbns(read_index, con)
     _dedupe_checkpoint(
         len(read_rows) if len(read_rows) >= _DEDUPE_YIELD_INTERVAL else 0,
         interval=1,

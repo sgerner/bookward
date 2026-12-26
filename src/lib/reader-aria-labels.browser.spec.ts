@@ -538,6 +538,8 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 					revealedApiToken: 'bkw_live_secret_token',
 				});
 				window.__flush();
+				// Reveal every tab's sections so one audit covers all of Settings
+				for (const el of document.querySelectorAll('#settings-active-panel [hidden]')) el.hidden = false;
 				// Open API token revoke details and click "Load models.dev catalog"
 				for (const details of Array.from(document.querySelectorAll('#app details'))) {
 					details.open = true;

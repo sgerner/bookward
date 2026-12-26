@@ -875,6 +875,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 				for (let i = 0; i < 20 && !document.getElementById('digest-enabled'); i++) {
 					await new Promise((r) => setTimeout(r, 15));
 				}
+				document.getElementById('settings-tab-digest').click();
 				window.__flush();
 			})()
 		`);

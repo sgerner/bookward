@@ -105,6 +105,12 @@ describe('LibrarrModal dismissal guards during active handoffs and post-close an
 						if (url.includes('/api/librarr/search/stream')) {
 							return new Response('', { status: 404 });
 						}
+						if (url.includes('/api/librarr/search') && url.includes('mp3')) {
+							return new Response(
+								JSON.stringify({ results: [{ id: 'nzb-1', title: 'Susanna.Clarke.-.Piranesi.2020MP3-64' }] }),
+								{ status: 200, headers: { 'content-type': 'application/json' } },
+							);
+						}
 						if (url.includes('/api/librarr/search')) {
 							return new Response(
 								JSON.stringify({
@@ -129,6 +135,7 @@ describe('LibrarrModal dismissal guards during active handoffs and post-close an
 							);
 						}
 						if (url.includes('/api/librarr/download')) {
+							Object.assign(window, { __lastDownloadBody: JSON.parse(String(init?.body)) });
 							return await new Promise<Response>((resolve) => {
 								downloadResolvers.push(resolve);
 							});
@@ -323,6 +330,34 @@ describe('LibrarrModal dismissal guards during active handoffs and post-close an
 		expect(afterSuccess.open).toBe(false);
 		expect(afterSuccess.closeCalls).toBe(1);
 		expect(afterSuccess.successes).toContain('Piranesi (Deluxe Edition) added to Librarr.');
+	});
+
+	it('ties an author-first release found with a reworded search to the opened book', async () => {
+		const body = await session.evaluate<{ candidate_id?: number }>(`(async () => {
+			const waitFor = async (predicate, label) => {
+				const deadline = Date.now() + 2000;
+				while (Date.now() < deadline) {
+					if (predicate()) return;
+					await new Promise((r) => setTimeout(r, 10));
+				}
+				throw new Error('Timed out waiting for ' + label);
+			};
+			window.__downloads.clear();
+			window.__guardsHost.openModal();
+			await waitFor(() => document.querySelectorAll('dialog[open] article').length === 2, 'first results');
+			const input = document.querySelector('#librarr-search-query');
+			input.value = 'piranesi clarke mp3';
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			input.closest('form').requestSubmit();
+			await waitFor(() => document.querySelectorAll('dialog[open] article').length === 1, 'reworded results');
+			document.querySelector('dialog[open] article button').click();
+			await waitFor(() => window.__downloads.count() === 1, 'download request');
+			window.__downloads.resolveNext(200, { ok: true, candidate: { id: 88, status: 'imported' } });
+			await waitFor(() => !window.__guardsHost.isOpen(), 'modal close');
+			window.__guardsHost.resetCounts();
+			return window.__lastDownloadBody;
+		})()`);
+		expect(body).toMatchObject({ candidate_id: 88 });
 	});
 
 	it('blocks user dismissal while bulk download is active and still closes programmatically on success', async () => {

@@ -613,6 +613,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         _projected_verified_identity_row,
         active_decision_identity_index,
         recover_stale_hidden_candidates,
+        with_read_candidate_isbns,
     )
 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
@@ -625,6 +626,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
     read_identity_index = ReadIdentityIndex.from_reads(
         read_identity_history, row_keys_out=read_history_keys
     )
+    read_identity_index = with_read_candidate_isbns(read_identity_index)
     time.sleep(_WORKER_YIELD_SECONDS)
     with fenced_write_transaction(
         expected_fence=fence,
