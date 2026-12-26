@@ -1144,4 +1144,53 @@ describe("recommendations endpoint", () => {
     expect(payload.items[0].setting_places).toEqual(["Korea", "Japan"]);
     expect(payload.items[0].setting_periods).toEqual(["20th century", "1910-1989"]);
   });
+
+  it("forwards repeatable mood, pace, and mood_strictness params and rejects unknown slugs with 400", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
+        {
+          ...recommendation(91),
+          status: "recommended",
+          moods: ["dark", "mysterious"],
+          pace: "slow",
+        },
+      ],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
+
+    const response = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&mood=Tense&mood=dark&mood=dark&pace=Slow&mood_strictness=balanced",
+      ),
+    } as never);
+    expect(response.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0&mood=dark&mood=tense&pace=slow&mood_strictness=balanced",
+    );
+
+    engineWithHeadersMock.mockClear();
+    const badMoodRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&mood=dark&mood=bogus",
+      ),
+    } as never);
+    expect(badMoodRes.status).toBe(400);
+    expect(engineWithHeadersMock).not.toHaveBeenCalled();
+
+    const badPaceRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&pace=ludicrous",
+      ),
+    } as never);
+    expect(badPaceRes.status).toBe(400);
+    expect(engineWithHeadersMock).not.toHaveBeenCalled();
+
+    const badStrictnessRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&mood=dark&mood_strictness=fuzzy",
+      ),
+    } as never);
+    expect(badStrictnessRes.status).toBe(400);
+    expect(engineWithHeadersMock).not.toHaveBeenCalled();
+  });
 });

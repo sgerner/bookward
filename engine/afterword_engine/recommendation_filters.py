@@ -26,6 +26,7 @@ from .identity import (
     is_series_starter_volume,
 )
 from .ingestion import parse_page_count
+from .mood_pace import matches_moods_and_pace_filter, normalize_moods, normalize_pace
 from .ranking import normalize_subjects
 from .covers import (
     METADATA_SETTING_PERIOD_LIMIT,
@@ -374,6 +375,8 @@ def _matches_recommendation_filter(
     on_hold_only: bool = False,
     award: str | None = None,
     honor_level: str | None = None,
+    moods: Sequence[str] | None = None,
+    pace: str | None = None,
     today: date | None = None,
 ) -> bool:
     clean_search_mode = str(search_mode or "literal").strip().casefold()
@@ -392,6 +395,8 @@ def _matches_recommendation_filter(
     translator_norm = (normalize_contributor_credit(translator) or "").casefold()
     award_norm = (award or "").strip().casefold()
     clean_honor_level = normalize_honor_level_filter(honor_level)
+    clean_moods = normalize_moods(list(moods or ()))
+    clean_pace = normalize_pace(pace)
     original_language_norm = (
         normalize_original_language(original_language) or ""
     ).casefold()
@@ -427,6 +432,8 @@ def _matches_recommendation_filter(
         and not on_hold_only
         and not award_norm
         and clean_honor_level is None
+        and not clean_moods
+        and clean_pace is None
     ):
         return True
     if owned_only and not bool(item.get("owned")):
@@ -520,6 +527,10 @@ def _matches_recommendation_filter(
         if item_source_id is None or int(item_source_id) != int(source_id):
             return False
     if length_norm and not _matches_length_bucket(item.get("page_count"), length_norm):
+        return False
+    if (clean_moods or clean_pace is not None) and not matches_moods_and_pace_filter(
+        item, clean_moods, clean_pace
+    ):
         return False
     raw_genres = _parse_json_list(item.get("genres"))
     genres = normalize_subjects(raw_genres, limit=8)
