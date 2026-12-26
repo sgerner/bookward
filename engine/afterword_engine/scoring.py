@@ -56,7 +56,7 @@ from .ranking import (
 )
 from .read_profile import ReadProfile, prepare_read_profile
 from .read_dates import normalized_date_sql
-from .lexical import document, vectors_use_local_words
+from .lexical import document, vectors_use_local_words, vectors_use_semantic_model
 from .tenancy import ProfileDeletedError
 
 SCORING_BATCH_SIZE = 256
@@ -997,6 +997,7 @@ def _evidence_cache_kwargs(
     )
     return {
         "exact_word_similarity": vectors_use_local_words(read_vectors),
+        "semantic_interests": vectors_use_semantic_model(read_vectors),
         "read_document_hashes": getattr(read_vectors, "document_hashes", None),
         "candidate_document_hashes": getattr(
             all_candidate_vectors, "document_hashes", None

@@ -138,7 +138,7 @@ def test_consistent_author_interest_survives_an_unrelated_all_favorites_history(
         ratings = np.full(size, 5.0)
         reads = [{"title": str(i), "author": "Maya West" if not i else "Another Author"} for i in range(size)]
         features = RatingPreferences.from_reads(reads, ratings)
-        assert features.adjustment(query, ratings, 5, (0,), (), local_interest=True) == (6, "")
+        assert features.adjustment(query, ratings, 5, (0,), (), use_interests=True) == (6, "")
         assert features.adjustment(query, ratings, 5, (0,), ()) == (0, "")
 
 
@@ -162,7 +162,7 @@ def test_local_interest_uses_single_likes_and_dislikes_without_leaking_a_held_ou
     # should contribute zero additional preference points.
     ratings = np.array([5.0, 1.0])
     features = RatingPreferences.from_reads(mixed, ratings)
-    assert features.adjustment(same_author, ratings, 3, (0, 1), (), local_interest=True) == (0, "")
+    assert features.adjustment(same_author, ratings, 3, (0, 1), (), use_interests=True) == (0, "")
     assert any(
         "mixed ratings" in reason for reason in _score(mixed, same_author, exact_words=True)["explanation"]
     )
@@ -175,10 +175,10 @@ def test_local_title_interest_ignores_editions_and_preserves_signed_support_and_
     ]
     ratings = np.array([5.0, 1.0])
     query = _query(title="Gardening Gardening", description="Unrelated words " * 500)
-    features = RatingPreferences.from_reads(rows, ratings, exact_words=True)
+    features = RatingPreferences.from_reads(rows, ratings, title_interests=True)
 
     def points(book, excluded=()):
-        return features.adjustment(book, ratings, 3, (), excluded, local_interest=True)[0]
+        return features.adjustment(book, ratings, 3, (), excluded, use_interests=True)[0]
 
     assert points(query) == 0
     assert 0 < points(query, (1,)) == -points(query, (0,)) < 6
@@ -186,7 +186,59 @@ def test_local_title_interest_ignores_editions_and_preserves_signed_support_and_
     assert points(_query(title="Kindle Edition"), (1,)) == points(_query(title="A Novel"), (0,)) == 0
     assert features.adjustment(query, ratings, 3, (), (1,))[0] == 0
     assert features.subset([0], ratings[:1]).adjustment(
-        query, ratings[:1], 5, (), (), local_interest=True,
+        query, ratings[:1], 5, (), (), use_interests=True,
     )[0] == points(query, (1,))
     with pytest.raises(TypeError):
         features.title_support["gardening"] = 5
+
+
+@pytest.mark.parametrize("backend", ["fastembed", "ollama", "openai-compatible", "sentence-transformers"])
+def test_named_semantic_profiles_use_signed_cues_without_replacing_their_vectors(backend):
+    from afterword_engine.scoring import _CachedVectorList
+
+    rows = [_read(1, 5, "Botany", title="Wildflowers of the West", author="Eva Brooks")]
+    vectors = _CachedVectorList([[1, 0]], embedding_backend=backend, embedding_model="test-vectors")
+    profile = prepare_read_profile(rows, vectors, retain_full_rows=False)
+    assert profile.words is None and profile.semantic_interests
+    queries = [
+        _query(), _query("Botany"), _query(title="Wildflowers"), _query(author="Eva Brooks"),
+    ]
+    plain = rank_candidates(rows, list(vectors), queries, [[0, 1]] * 4)
+    scores = rank_candidates_with_profile(profile, queries, [[0, 1]] * 4)
+    assert plain[0] == scores[0]
+    assert scores[1]["score"] > plain[1]["score"] and "Botany" in scores[1]["explanation"][0]
+    assert scores[2]["score"] > plain[2]["score"]
+    assert scores[3]["score"] == plain[3]["score"] + 3
+    assert rank_candidates_with_profile(
+        profile, queries, [[0, 1]] * 4, rating_preferences=False,
+    ) == rank_candidates(rows, list(vectors), queries, [[0, 1]] * 4, rating_preferences=False)
+    # No shared text. The provider still supplies the nearest read.
+    match = rank_candidates_with_profile(profile, queries[:1], [[1, 0]])[0]
+    assert match["score"] > plain[0]["score"]
+    assert any(rows[0]["title"] in line for line in match["explanation"])
+
+
+def test_semantic_interest_never_boosts_the_closer_dislike_or_counts_the_target():
+    liked = _read(1, 5, "Botany", title="Wildflowers of the North", author="Eva Brooks")
+    avoided = _read(2, 1, "Snakes", title="Reptiles", author="Lara Wilder")
+    query = _query("Botany", title="Wildflowers", author="Eva Brooks")
+    history = [liked, avoided]
+    vectors = [[1, 0, 0], [0, 1, 0]]
+    nearby, contrary = [0.28, 0, 0.96], [0, 0.28, 0.96]
+
+    def score(vector, **options):
+        return rank_candidates(history, vectors, [query], [vector], **options)[0]
+
+    assert score(contrary, semantic_interests=True) == score(contrary)
+    good = score(nearby, semantic_interests=True)
+    assert good["score"] > score(nearby)["score"]
+    for rating in (1, 3, 5):
+        target = {**query, "rating": rating}
+        cached = prepare_read_profile(
+            [*history, target], [*vectors, nearby], retain_full_rows=False, semantic_interests=True,
+        )
+        for profile in (cached, rehydrate_read_profile_rows(cached, [*history, target]), cached.subset([0, 1])):
+            assert profile.semantic_interests
+            assert rank_candidates_with_profile(
+                profile, [query], [nearby], exclude_candidate_identity=True,
+            )[0] == good

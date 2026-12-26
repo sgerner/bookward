@@ -55,8 +55,8 @@ def test_historical_scoring_uses_exact_words_but_no_reference_before_its_release
     observed = []
     reference = object()
 
-    def score(history, vectors, query, query_vectors, *, book_reference, exact_words):
-        assert exact_words
+    def score(history, vectors, query, query_vectors, *, book_reference, exact_words, semantic_interests):
+        assert exact_words and not semantic_interests
         assert all("rating" in row and "read_at" in row for row in history)
         assert all("rating" not in row and "read_at" not in row for row in query)
         observed.append(book_reference)

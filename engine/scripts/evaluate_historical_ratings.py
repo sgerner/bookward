@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from afterword_engine.book_reference import REFERENCE_SHA256, configured_book_reference
 from afterword_engine.identity import ReadIdentityIndex
-from afterword_engine.lexical import uses_local_words
+from afterword_engine.lexical import uses_local_words, uses_semantic_model
 from afterword_engine.ranking import rank_candidates
 from evaluate_ranking import (
     HISTORY_MODES,
@@ -63,7 +63,7 @@ def whole_day_cuts(records, min_history=100):
 
 def replay(
     records, min_history=100, *, history_mode="expanding", cuts=None,
-    exact_words=False, book_reference=None,
+    exact_words=False, semantic_interests=False, book_reference=None,
 ):
     """A target day's reads and cross-split duplicate editions never enter its history."""
     if history_mode not in HISTORY_MODES:
@@ -108,7 +108,7 @@ def replay(
             if not any(query_index.matches(item) for item in history):
                 ranked = rank_candidates(
                     history, history_vectors, query, query_vectors,
-                    exact_words=exact_words, book_reference=reference,
+                    exact_words=exact_words, semantic_interests=semantic_interests, book_reference=reference,
                 )
                 by_id = {row["id"]: float(row["score"]) for row in ranked}
                 current[start:stop] = [by_id[item["id"]] for item in query]
@@ -125,7 +125,7 @@ def replay(
                         q_vec = query_vectors[offset : offset + 1]
                         ranked = rank_candidates(
                             sub_history, sub_vectors, [q_item], q_vec,
-                            exact_words=exact_words, book_reference=reference,
+                            exact_words=exact_words, semantic_interests=semantic_interests, book_reference=reference,
                         )
                         current[start + offset] = float(ranked[0]["score"])
                         earlier[start + offset] = float(
@@ -253,7 +253,7 @@ def raw_ranking_metrics(ratings, scores):
     }
 
 
-def evaluate(records, *, history_mode="expanding", min_history=100, exact_words=False, book_reference=None):
+def evaluate(records, *, history_mode="expanding", min_history=100, exact_words=False, semantic_interests=False, book_reference=None):
     if history_mode not in HISTORY_MODES:
         raise ValueError(f"Unsupported history_mode {history_mode!r}; expected one of {HISTORY_MODES}")
     if min_history < 1:
@@ -264,7 +264,7 @@ def evaluate(records, *, history_mode="expanding", min_history=100, exact_words=
         min_history=min_history,
         history_mode=history_mode,
         cuts=(train_stop, validation_stop),
-        exact_words=exact_words,
+        exact_words=exact_words, semantic_interests=semantic_interests,
         book_reference=book_reference,
     )
     usable = np.isfinite(current)
@@ -310,6 +310,7 @@ def evaluate(records, *, history_mode="expanding", min_history=100, exact_words=
         "history_mode": history_mode,
         "protocol": protocol,
         "exact_word_similarity": exact_words,
+        "semantic_interests": semantic_interests,
         "reference_sha256": REFERENCE_SHA256 if book_reference is not None else None,
         "reference_after_day": REFERENCE_RELEASE_DAY.isoformat() if book_reference is not None else None,
         "score_definitions": {
@@ -379,7 +380,7 @@ def main():
     )
     result = evaluate(
         records, history_mode=args.history_mode, min_history=args.min_history,
-        exact_words=uses_local_words(*pair),
+        exact_words=uses_local_words(*pair), semantic_interests=uses_semantic_model(*pair),
         book_reference=None if args.without_community_ratings else configured_book_reference(),
     )
     result.update({"backend": pair[0], "model": pair[1], "works": len(records), "excluded": excluded})

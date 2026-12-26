@@ -50,6 +50,17 @@ def vectors_use_local_words(vectors: object) -> bool:
     )
 
 
+def uses_semantic_model(backend: object, model: object) -> bool:
+    """Recognize configured model providers without inferring from vector dimensions."""
+    return bool(model) and backend in ("fastembed", "sentence-transformers", "ollama", "openai-compatible")
+
+
+def vectors_use_semantic_model(vectors: object) -> bool:
+    return uses_semantic_model(
+        getattr(vectors, "embedding_backend", None), getattr(vectors, "embedding_model", None)
+    )
+
+
 @lru_cache(maxsize=1)
 def _analyzer():
     # Reuse the local provider's tokenizer, word pairs and stop word list.

@@ -607,6 +607,7 @@ def _fit_publication_era_for_profile(
                 publication_era=False,
                 rating_preferences=rating_preferences,
                 exact_words=read_profile.words is not None,
+                semantic_interests=read_profile.semantic_interests,
                 legacy_author_keys=read_profile.legacy_author_keys,
                 legacy_read_identity=read_profile.legacy_read_identity,
             )
@@ -1043,13 +1044,15 @@ def rank_candidates_with_profile(
                 elif replay_reference_signals:
                     reference_signal = candidate.get("book_reference")
             has_work = reference_signal is not None and reference_signal["match"] == "work"
-            local_interest = words is not None and not has_work
+            use_interests = not has_work and (words is not None or read_profile.semantic_interests)
             preference_points = 0.0
             preference_reason = ""
             if rating_preferences and n_eff and read_profile.preferences is not None:
                 preference_points, preference_reason = read_profile.preferences.adjustment(
                     candidate, rating_values, global_mean, author_indices, excluded_indices,
-                    local_interest=local_interest,
+                    use_interests=use_interests,
+                    semantic=read_profile.semantic_interests,
+                    stronger_dislike=negative_max > actual_positive_max,
                 )
                 score += preference_points
             score += (float(candidate.get("source_weight") or 1) - 1) * 5
@@ -1101,7 +1104,7 @@ def rank_candidates_with_profile(
             elif (
                 author_ratings
                 and all(rating <= NEGATIVE_RATING_MAX for rating in author_ratings)
-                and (author_delta < 0 or (local_interest and preference_points < 0))
+                and (author_delta < 0 or (use_interests and preference_points < 0))
             ):
                 caveat_reasons.append(
                     "Reduced: you rated a book by this author poorly"
@@ -1287,6 +1290,7 @@ def rank_candidates(
     book_reference: BookReference | None = None,
     read_profile: ReadProfile | None = None,
     exact_words: bool | None = None,
+    semantic_interests: bool | None = None,
     skip_missing_vectors: bool = False,
     read_keys: Sequence[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None = None,
     legacy_author_keys: bool = False,
@@ -1321,6 +1325,7 @@ def rank_candidates(
             read_vectors,
             retain_full_rows=needs_era_rows,
             exact_words=exact_words if rating_preferences else False,
+            semantic_interests=semantic_interests if rating_preferences else False,
             skip_missing_vectors=skip_missing_vectors,
             read_keys=read_keys,
             legacy_author_keys=legacy_author_keys,
@@ -1356,6 +1361,7 @@ def rank_candidates(
                     read_vectors,
                     retain_full_rows=True,
                     exact_words=profile.words is not None,
+                    semantic_interests=profile.semantic_interests,
                     skip_missing_vectors=skip_missing_vectors,
                     read_keys=read_keys,
                     legacy_author_keys=profile.legacy_author_keys,

@@ -563,7 +563,7 @@ def _shuffle_ratings(rated, rng):
     return [{**book, "rating": rating} for book, rating in zip(rated, labels, strict=True)]
 
 
-def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=None, proxy=None, *, audit=False):
+def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=None, proxy=None, *, audit=False, semantic_interests=True):
     """Compare Discover or Find similar in a wider pool of unjudged alternatives."""
     reference = load_book_reference()
     if not samples or reference is None:
@@ -591,6 +591,7 @@ def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=N
         rated, candidates = _rows(history, [(None, k, None) for k in keys], catalog, use_subjects)
         profile = prepare_read_profile(
             rated, [reads[k] for _, k, _ in history], exact_words=isinstance(model, LocalHashingEmbedder),
+            semantic_interests=semantic_interests and not isinstance(model, LocalHashingEmbedder),
         )
         query_vectors = np.stack([vectors[k] for k in keys])
         old = rank_candidates_with_profile(
@@ -617,6 +618,7 @@ def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=N
                 shuffled = prepare_read_profile(
                     _shuffle_ratings(rated, shuffle), [reads[k] for _, k, _ in history],
                     exact_words=isinstance(model, LocalHashingEmbedder),
+                    semantic_interests=semantic_interests and not isinstance(model, LocalHashingEmbedder),
                 )
                 comparisons["shuffled"] = rank_candidates_with_profile(
                     shuffled, candidates, query_vectors, publication_era=False, book_reference=reference,
@@ -676,7 +678,7 @@ def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=N
     return group
 
 
-def evaluate(samples, catalog, model, use_subjects, bootstrap, proxy=None):
+def evaluate(samples, catalog, model, use_subjects, bootstrap, proxy=None, *, semantic_interests=True):
     if not samples:
         raise ValueError("No eligible readers at this cutoff")
     reference = load_book_reference()
@@ -698,6 +700,7 @@ def evaluate(samples, catalog, model, use_subjects, bootstrap, proxy=None):
         profile = prepare_read_profile(
             rated, [history_vectors[key] for _, key, _ in history],
             exact_words=isinstance(model, LocalHashingEmbedder),
+            semantic_interests=semantic_interests and not isinstance(model, LocalHashingEmbedder),
         )
         if profile.size != len(rated):
             raise ValueError("Unexpected duplicate history work")
@@ -767,6 +770,10 @@ def main():
         help="Test on remaining Goodbooks readers or readers unique to the unfiltered Amazon study",
     )
     parser.add_argument("--catalog-proxy", action="store_true", help="Simulate dated aggregates on Amazon")
+    parser.add_argument(
+        "--no-semantic-interests", action="store_true",
+        help="Reproduce the initial embedding comparison without signed interest signals",
+    )
     providers = parser.add_mutually_exclusive_group()
     providers.add_argument("--bge-cache", type=Path, help="Use a local FastEmbed BGE-small cache, offline")
     providers.add_argument("--qwen", action="store_true", help="Use the pinned Qwen 4B model on local Ollama")
@@ -778,6 +785,8 @@ def main():
         if args.phase != "test":
             parser.error("Book-Crossing requires --phase test")
         args.no_read_subjects = True
+    if args.no_semantic_interests and not (args.bge_cache or args.qwen):
+        parser.error("--no-semantic-interests requires --bge-cache or --qwen")
     if args.retrieval and (args.bge_cache or args.qwen):
         parser.error("--retrieval does not use an embedding model")
     if args.compare_ease and (args.dataset != "goodbooks" or not args.retrieval):
@@ -832,6 +841,8 @@ def main():
         "history_subjects": not args.no_read_subjects, "bootstrap": args.bootstrap,
         "book_reference_sha256": REFERENCE_SHA256, "targets_per_reader": TARGETS, "groups": {},
     }
+    if (args.qwen or args.bge_cache) and not args.no_semantic_interests:
+        result["semantic_interests"] = True
     if args.qwen:
         result["embedding_digest"] = QWEN_DIGEST
     if args.confirmation:
@@ -860,10 +871,13 @@ def main():
             elif args.similar or args.discovery or args.reader_audit:
                 group = mixed_ranking(
                     samples, catalog, model, not args.no_read_subjects, args.bootstrap, args.similar, proxy,
-                    audit=args.reader_audit,
+                    audit=args.reader_audit, semantic_interests=not args.no_semantic_interests,
                 )
             else:
-                group = evaluate(samples, catalog, model, not args.no_read_subjects, args.bootstrap, proxy)
+                group = evaluate(
+                    samples, catalog, model, not args.no_read_subjects, args.bootstrap, proxy,
+                    semantic_interests=not args.no_semantic_interests,
+                )
             result["groups"][size] = group
             print(f"Scored {group['readers']} readers at history {size}", file=sys.stderr)
     print(json.dumps(result, allow_nan=False, indent=2))

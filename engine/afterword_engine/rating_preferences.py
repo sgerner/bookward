@@ -52,7 +52,7 @@ class RatingPreferences:
 
     @classmethod
     def from_reads(
-        cls, reads: Iterable[Mapping[str, Any]], ratings: np.ndarray, *, exact_words: bool = False,
+        cls, reads: Iterable[Mapping[str, Any]], ratings: np.ndarray, *, title_interests: bool = False,
     ) -> RatingPreferences:
         series, subjects, titles = [], [], []
         in_worker = threading.current_thread() is not threading.main_thread()
@@ -61,7 +61,7 @@ class RatingPreferences:
                 time.sleep(0.0002)
             series.append(_series(read))
             subjects.append(tuple(preference_subjects(read.get("catalog_subjects") or read.get("genres"))))
-            titles.append(title_terms(read.get("title")) if exact_words else ())
+            titles.append(title_terms(read.get("title")) if title_interests else ())
         return cls._build(tuple(series), tuple(subjects), tuple(titles), ratings)
 
     @classmethod
@@ -99,23 +99,29 @@ class RatingPreferences:
         author_indices: Sequence[int],
         excluded: Sequence[int],
         *,
-        local_interest: bool = False,
+        use_interests: bool = False,
+        semantic: bool = False,
+        stronger_dislike: bool = False,
     ) -> tuple[float, str]:
         """Pool signed deviations, removing the target from every sufficient statistic."""
         size = len(ratings) - len(excluded)
-        if not size or (size < 2 and not local_interest and not author_indices):
+        if not size or (size < 2 and not use_interests and not author_indices):
             return 0.0, ""
         # A history can be all likes or all dislikes. Use the direction of
-        # those ratings where semantics and co-reading evidence are missing.
+        # those ratings where work-specific co-reading evidence is missing.
         # Broad topics become ubiquitous in large libraries. Direct evidence
         # about a particular author still matters as a reader adds books.
-        topic_weight = math.sqrt(16 / (16 + size)) if local_interest else 0.0
+        topic_weight = math.sqrt(16 / (16 + size)) if use_interests else 0.0
+        # Dense models already pick up same-author resemblance. Add only
+        # half the usual author bonus, and avoid promoting a weak match
+        # when a disliked book is closer than every liked one.
+        caution = semantic and stronger_dislike
         author = sum(float(ratings[i]) - mean for i in author_indices)
         author_points = _AUTHOR_POINTS * author / (len(author_indices) + _AUTHOR_PRIOR)
-        if local_interest and author_indices:
+        if use_interests and author_indices:
             signs = {_interest(ratings[i]) for i in author_indices}
-            if 1 in signs and -1 not in signs:
-                author_points += 6
+            if 1 in signs and -1 not in signs and not caution:
+                author_points += 3 if semantic else 6
             elif signs == {-1}:
                 author_points -= 4
         series_points = 0.0
@@ -163,6 +169,8 @@ class RatingPreferences:
         if interests:
             net = sum(support for support, _ in interests) / math.sqrt(topic_count)
             interest_points = topic_weight * max(-6, min(6, 2.5 * math.asinh(net)))
+            if caution:
+                interest_points = min(0.0, interest_points)
         subject_points = relative_points + interest_points
         # Title-only imports can lack every subject. A shared title word
         # still matters when a long candidate synopsis dilutes its cosine.
@@ -177,6 +185,8 @@ class RatingPreferences:
                         support -= _interest(ratings[i])
                 overlap += math.asinh(support)
             title_points = topic_weight ** 2 * max(-6, min(6, 4 * overlap / math.sqrt(len(terms))))
+            if caution:
+                title_points = min(0.0, title_points)
         points = author_points + series_points + subject_points + title_points
         points = min(_MAX_POINTS, max(-_MAX_POINTS, points))
         if abs(points) < 0.05:
