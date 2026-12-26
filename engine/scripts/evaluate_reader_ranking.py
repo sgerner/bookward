@@ -11,7 +11,6 @@ import asyncio
 from bisect import bisect_left
 from collections import Counter, defaultdict
 import csv
-from dataclasses import replace
 from datetime import UTC, datetime
 import gzip
 from hashlib import sha256
@@ -539,8 +538,7 @@ def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=N
         )
         query_vectors = np.stack([vectors[k] for k in keys])
         old = rank_candidates_with_profile(
-            replace(profile, words=None), candidates, query_vectors,
-            publication_era=False, rating_preferences=False,
+            profile, candidates, query_vectors, publication_era=False, rating_preferences=False,
         )
         current = rank_candidates_with_profile(
             profile, candidates, query_vectors, publication_era=False, book_reference=reference,
@@ -654,8 +652,7 @@ def evaluate(samples, catalog, model, use_subjects, bootstrap, proxy=None):
         ])
         results = {
             name: rank_candidates_with_profile(
-                replace(profile, words=None) if name == "v4" else profile,
-                candidates, vectors, publication_era=False, rating_preferences=name != "v4",
+                profile, candidates, vectors, publication_era=False, rating_preferences=name != "v4",
                 book_reference=reference if name == "combined" else None,
             )
             for name in ("v4", "local", "combined")

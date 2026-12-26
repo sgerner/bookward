@@ -699,6 +699,9 @@ def rank_candidates_with_profile(
     positive_titles = read_profile.positive_titles
     negative_titles = read_profile.negative_titles
     use_legacy_authors = read_profile.legacy_author_keys
+    # The v4 comparison always uses the cached vectors, including when a
+    # caller shares a v5 profile between both scoring policies.
+    words = read_profile.words if rating_preferences else None
     projection = None
     if rating_preferences and book_reference is not None and n_total:
         with _single_thread_blas():
@@ -713,8 +716,8 @@ def rank_candidates_with_profile(
         batch = resolved_candidates[start : start + _BATCH_SIZE]
         batch_len = len(batch)
         vectors = candidate_matrix[start : start + batch_len]
-        if read_profile.words is not None:
-            all_sim = read_profile.words.similarities(batch)
+        if words is not None:
+            all_sim = words.similarities(batch)
             positive_sim = all_sim[:, read_profile.positive_history_indices]
             negative_sim = all_sim[:, read_profile.negative_history_indices]
         else:
@@ -1024,7 +1027,7 @@ def rank_candidates_with_profile(
             score += kernel_strength * (kernel_rating - global_mean) * kernel_confidence
             recency_strength = _RECENCY_SCORE_PER_STAR * history_scale
             score += recency_strength * (recent_rating - kernel_rating)
-            if read_profile.words is not None and n_eff:
+            if words is not None and n_eff:
                 # No shared words give no evidence either way. Preserve the
                 # empty-history baseline (42 + 48 * 0.25) as the first liked
                 # book replaces the vector fallback with sparse word matches.
@@ -1040,7 +1043,7 @@ def rank_candidates_with_profile(
                 elif replay_reference_signals:
                     reference_signal = candidate.get("book_reference")
             has_work = reference_signal is not None and reference_signal["match"] == "work"
-            local_interest = rating_preferences and read_profile.words is not None and not has_work
+            local_interest = words is not None and not has_work
             preference_points = 0.0
             preference_reason = ""
             if rating_preferences and n_eff and read_profile.preferences is not None:
@@ -1352,6 +1355,7 @@ def rank_candidates(
                     reads,
                     read_vectors,
                     retain_full_rows=True,
+                    exact_words=profile.words is not None,
                     skip_missing_vectors=skip_missing_vectors,
                     read_keys=read_keys,
                     legacy_author_keys=profile.legacy_author_keys,

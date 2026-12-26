@@ -28,6 +28,22 @@ def test_hash_collisions_can_never_supply_a_lexical_neighbor_or_explanation():
     assert any("Lighthouse" in line for line in result[1]["explanation"])
 
 
+def test_prepared_profile_preserves_lexical_policy_across_era_calibration_and_legacy_comparison():
+    history = [{"id": 1, "title": "Lighthouse", "rating": 5}]
+    candidates = [{"id": 2, "title": "Phoenix", "first_publication_year": 1998}]
+    vectors = [[1.0]]
+    profile = prepare_read_profile(history, vectors, exact_words=True, retain_full_rows=False)
+    current = rank_candidates(history, vectors, candidates, vectors, exact_words=True)
+    legacy = rank_candidates(history, vectors, candidates, vectors, rating_preferences=False)
+    assert current != legacy
+    # Restoring full rows for year calibration must not change the similarity method.
+    assert rank_candidates(history, vectors, candidates, vectors, read_profile=profile) == current
+    assert rank_candidates(history, (), candidates, vectors, read_profile=profile) == current
+    assert rank_candidates_with_profile(
+        rehydrate_read_profile_rows(profile, history), candidates, vectors, rating_preferences=False,
+    ) == legacy
+
+
 def test_first_rating_moves_a_weak_word_match_in_the_right_direction_only():
     queries = [
         {"title": "Lighthouse", "description": "Seaside village " * 120},
