@@ -7413,6 +7413,8 @@
                 {@const active = readingHistorySeriesFilter === series.series_key}
                 {@const mutePendingKey = `mute-series-${series.series_key}`}
                 {@const mutePending = isPending ? isPending(mutePendingKey) : false}
+                {@const holdPendingKey = `hold-series-${series.series_key}`}
+                {@const holdPending = isPending ? isPending(holdPendingKey) : false}
                 {@const isEditingSeriesNote = editingSeriesNoteKey === series.series_key}
                 {@const isSavingSeriesNote = seriesNoteSavingKey === series.series_key}
                 <div
@@ -7446,6 +7448,14 @@
                       {/if}
                       {#if series.upcoming_count > 0}
                         <span class="badge badge-sm preset-tonal-tertiary tabular-nums">{series.upcoming_count} Upcoming</span>
+                      {/if}
+                      {#if series.is_held}
+                        <span
+                          data-started-series-held-badge={series.series_key}
+                          class="badge badge-sm preset-tonal-warning"
+                        >
+                          Waiting until complete
+                        </span>
                       {/if}
                     </span>
                     {#if series.next_candidate_title}
@@ -7506,6 +7516,52 @@
                       {/if}
                     {/if}
                     {#if setPending}
+                      {#if series.is_held}
+                        <form
+                          method="POST"
+                          action="?/releaseSeriesHold"
+                          class="inline-flex"
+                          use:enhance={setPending(holdPendingKey)}
+                        >
+                          <ProfileField profileId={profileId ?? undefined} view={activeView} />
+                          <input type="hidden" name="key" value={series.series_key} />
+                          <input type="hidden" name="name" value={series.display_name} />
+                          <button
+                            type="submit"
+                            data-started-series-release-hold={series.series_key}
+                            class="btn btn-xs btn-reflow min-h-10 preset-tonal-warning"
+                            aria-label={`Release wait-until-complete hold on ${series.display_name}`}
+                            aria-disabled={holdPending}
+                            aria-busy={holdPending}
+                          >
+                            {holdPending ? "Releasing…" : "Release hold"}
+                          </button>
+                        </form>
+                      {:else}
+                        <form
+                          method="POST"
+                          action="?/holdSeries"
+                          class="inline-flex"
+                          use:enhance={setPending(holdPendingKey)}
+                        >
+                          <ProfileField profileId={profileId ?? undefined} view={activeView} />
+                          <input type="hidden" name="series" value={series.display_name} />
+                          {#if series.author}
+                            <input type="hidden" name="author" value={series.author} />
+                          {/if}
+                          <button
+                            type="submit"
+                            data-started-series-hold={series.series_key}
+                            class="btn btn-xs btn-reflow min-h-10 preset-tonal-surface"
+                            aria-label={`Wait until ${series.display_name} is complete`}
+                            title="Move shortlisted books in this series to Waiting until you release the hold"
+                            aria-disabled={holdPending}
+                            aria-busy={holdPending}
+                          >
+                            {holdPending ? "Holding…" : "Wait until complete"}
+                          </button>
+                        </form>
+                      {/if}
                       <form
                         method="POST"
                         action="?/muteSeries"

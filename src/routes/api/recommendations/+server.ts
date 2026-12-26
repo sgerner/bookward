@@ -53,6 +53,7 @@ const querySchema = z
         "decisions",
         "rejected",
         "maybe_later",
+        "waiting",
         "dnf",
       ])
       .default("recommended"),
