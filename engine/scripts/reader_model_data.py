@@ -22,6 +22,7 @@ from evaluate_reader_ranking import (
     _verify_release,
     amazon_phase,
     audit_cases,
+    bookcrossing,
     cases,
     goodbooks,
     normalize_subjects,
@@ -40,7 +41,7 @@ REVIEW_DIGESTS = {
     KINDLE_METADATA: "743be77d95e16cc341e9b3a005325a89ec327e93ff86255b32232967d7f8a9ca",
 }
 PHASES = ("development", "validation", "test")
-Event = tuple[int | None, str, int]
+Event = tuple[int | None, str, float]
 Catalog = dict[str, dict[str, Any]]
 
 
@@ -72,15 +73,27 @@ def goodbooks_trials(directory: Path, phase: str, *, history: int = 25, limit: i
         samples = list(islice(audit_cases(histories, catalog, len(histories), None, 3000), 3200, None))
     else:
         samples = list(cases(histories, catalog, history, len(histories)))
+    return _mixed_trials(samples, catalog, limit), catalog
+
+
+def bookcrossing_trials(directory: Path, *, limit: int = 0):
+    """Repeat the v5 external check. These are prior test readers, without dates."""
+    if limit < 0:
+        raise ValueError("Invalid Book-Crossing selection")
+    histories, catalog = bookcrossing(directory, "test")
+    samples = list(cases(histories, catalog, 25, len(histories)))
+    return _mixed_trials(samples, catalog, limit), catalog
+
+
+def _mixed_trials(samples, catalog, limit):
+    # Keep exactly the v5 identities. Adding the ISBN column after sampling
+    # would give the scorer a different set of duplicate keys.
     rng = random.Random(2612)
     population = [key for _, target in samples for _, key, _ in target]
-    trials = [
+    return [
         Trial(rated, target, _mixed_pool(rated, target, catalog, population, rng))
         for rated, target in samples[:limit or None]
     ]
-    # Keep exactly the v5 identities. Adding the ISBN column after sampling
-    # would give the scorer a different set of duplicate keys.
-    return trials, catalog
 
 
 def _groups(path: Path):
