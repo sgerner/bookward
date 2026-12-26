@@ -1434,6 +1434,8 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             nonNormalCodeCount: number;
             clippedCodeSnippets: string[];
           }>(`(() => {
+            // Reveal every tab's sections so one pass covers all of Settings
+            for (const el of document.querySelectorAll('#settings-active-panel [hidden]')) el.hidden = false;
             for (const details of document.querySelectorAll('details')) {
               details.open = true;
             }

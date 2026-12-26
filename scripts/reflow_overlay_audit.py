@@ -579,7 +579,7 @@ def main(argv: list[str] | None = None) -> None:
                                 shift_tab_clear = False
 
                     mpage.locator('nav[aria-label="Mobile navigation"] button:has-text("Settings")').click()
-                    mpage.wait_for_selector("#librarr-settings")
+                    mpage.wait_for_selector("#settings-active-panel")
                     mpage.wait_for_timeout(80)
                     mpage.evaluate("document.getElementById('main-content').scrollTop = 320")
                     mpage.locator('nav[aria-label="Mobile navigation"] button:has-text("Saved")').click()
@@ -648,7 +648,12 @@ def main(argv: list[str] | None = None) -> None:
 
                     # 1. Settings view (default + expanded conditional subsections)
                     page.goto(f"{origin}/?view=settings", wait_until="domcontentloaded")
+                    page.wait_for_selector("#settings-active-panel")
                     page.wait_for_timeout(250)
+                    # Reveal every tab's sections so one audit covers all of Settings.
+                    page.evaluate(
+                        "document.querySelectorAll('#settings-active-panel [hidden]').forEach((el) => { el.hidden = false; })"
+                    )
                     backup_btn = page.locator('button:has-text("Create backup")')
                     if backup_btn.count() > 0:
                         backup_btn.first.click()
