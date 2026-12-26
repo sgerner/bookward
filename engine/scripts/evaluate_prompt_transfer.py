@@ -9,13 +9,11 @@ never prompts, responses, or book data.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 from hashlib import sha256
 import json
 import math
 from pathlib import Path
 import random
-import statistics
 import sys
 from typing import Any, Mapping, Sequence
 
@@ -56,9 +54,9 @@ from evaluate_reader_prompts import (
     OUTPUT_TOKEN_MARGIN,
     PREDICTION_PROMPT_MODEL,
     LocalOllama,
+    _aggregate as aggregate_prompt_records,
     _checkpoint_record_key,
     _outcomes,
-    _percentile95,
     append_checkpoint,
     deterministic_shuffled_history,
     prediction_output_schema,
@@ -77,6 +75,7 @@ DEFAULT_SEED = 2612
 DEFAULT_PROFILES = 2
 DEFAULT_BOOTSTRAP = 2000
 GOODBOOKS_TARGETS = 24
+GOODBOOKS_SOURCE_POOL = 120
 GOODBOOKS_POOL = 100
 REVIEW_POOL = 40
 PREDICTION_ARMS = ("full_history", "taste_v2", "shuffled_taste_v2")
@@ -84,8 +83,12 @@ PREDICTION_ARMS = ("full_history", "taste_v2", "shuffled_taste_v2")
 
 def _trim_goodbooks_trial(trial: Trial, seed: int) -> Trial:
     """Keep 24 targets and 76 seeded distractors, preserving source pool order."""
-    if len(trial.target) < GOODBOOKS_TARGETS or len(set(trial.pool)) != len(trial.pool):
-        raise ValueError("Goodbooks trials need 24 targets and a unique candidate pool")
+    if (
+        len(trial.target) != GOODBOOKS_TARGETS
+        or len(trial.pool) != GOODBOOKS_SOURCE_POOL
+        or len(set(trial.pool)) != len(trial.pool)
+    ):
+        raise ValueError("Goodbooks trials need 24 targets and a unique 120-book pool")
     target = trial.target[:GOODBOOKS_TARGETS]
     all_target_keys = {key for _stamp, key, _rating in trial.target}
     selected_target_keys = {key for _stamp, key, _rating in target}
@@ -422,6 +425,9 @@ def _fingerprint(
         "prediction_arms": list(arms),
         "goodbooks_pool_policy": POOL_POLICY,
         "history_size": 25 if dataset == "goodbooks" else 10,
+        "source_pool_size": (
+            GOODBOOKS_SOURCE_POOL if dataset == "goodbooks" else REVIEW_POOL
+        ),
         "pool_size": GOODBOOKS_POOL if dataset == "goodbooks" else REVIEW_POOL,
         "batch_count_per_arm": 1,
         "context_size": LARGE_CONTEXT_SIZE,
@@ -450,65 +456,43 @@ def _fingerprint(
     ).hexdigest()
 
 
-def _aggregate_call_stats(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    calls = [record for record in records]
-    latencies = [float(value) for record in calls for value in record.get("latencies_ms", [])]
-    failures = Counter()
-    for record in calls:
-        failures.update(record.get("failure_counts") or {})
-    return {
-        "calls": sum(int(record.get("calls") or 0) for record in calls),
-        "successful_calls": sum(
-            int(record.get("successful_calls") or 0) for record in calls
-        ),
-        "prompt_bytes": sum(int(record.get("input_bytes") or 0) for record in calls),
-        "mean_prompt_bytes_per_call": (
-            statistics.mean(
-                int(record.get("input_bytes") or 0) / max(1, int(record.get("calls") or 0))
-                for record in calls
-                if record.get("calls")
-            )
-            if any(record.get("calls") for record in calls)
-            else None
-        ),
-        "p95_latency_ms": _percentile95(latencies),
-        "provider_failure_counts": dict(failures),
-    }
-
-
-def _mean_metrics(
-    records: Sequence[Mapping[str, Any]], field: str
-) -> dict[str, dict[str, float | int | None]]:
-    names = sorted({name for record in records for name in (record.get(field) or {})})
-    result = {}
-    for name in names:
-        keys = sorted(
+def _aggregate(
+    records: Sequence[Mapping[str, Any]], *, phase: str, bootstrap: int
+) -> dict[str, Any]:
+    summaries = aggregate_prompt_records(
+        [
             {
+                "phase": phase,
+                "arms": record.get("arms", {}),
+                "call_stats": record.get("call_stats", {}),
+                "failure_diagnostics": record.get("failure_diagnostics", {}),
+                "historical_relevance": {},
+            }
+            for record in records
+        ],
+        phase,
+    )
+    quality = aggregate_prompt_records(
+        [
+            {"phase": phase, "arms": record.get("prediction_quality", {})}
+            for record in records
+        ],
+        phase,
+    )["arms"]
+    metrics = summaries["arms"]
+    arm_names = sorted(metrics)
+    for field, summary in (("arms", metrics), ("prediction_quality", quality)):
+        for name in {
+            key for record in records for key in (record.get(field) or {})
+        }:
+            keys = {
                 key
                 for record in records
                 for key in (record.get(field) or {}).get(name, {})
             }
-        )
-        means = {}
-        for key in keys:
-            values = [
-                float(record[field][name][key])
-                for record in records
-                if isinstance(record.get(field, {}).get(name, {}).get(key), (int, float))
-                and not isinstance(record[field][name][key], bool)
-                and math.isfinite(float(record[field][name][key]))
-            ]
-            means[key] = statistics.mean(values) if values else None
-        means["profiles"] = sum(name in record.get(field, {}) for record in records)
-        result[name] = means
-    return result
-
-
-def _aggregate(
-    records: Sequence[Mapping[str, Any]], *, phase: str, bootstrap: int
-) -> dict[str, Any]:
-    metrics = _mean_metrics(records, "arms")
-    arm_names = sorted(metrics)
+            summary.setdefault(name, {"profiles": 0})
+            for key in keys:
+                summary[name].setdefault(key, None)
 
     paired: dict[str, Any] = {}
     pairs = [
@@ -531,26 +515,18 @@ def _aggregate(
             arm_records, bootstrap, (baseline, challenger)
         )
 
-    prediction_quality = _mean_metrics(records, "prediction_quality")
-
-    call_stats = {}
-    failure_diagnostics = {}
-    for name in sorted({key for record in records for key in record.get("call_stats", {})}):
-        call_stats[name] = _aggregate_call_stats(
-            [record["call_stats"][name] for record in records if name in record["call_stats"]]
-        )
-        failures = Counter()
-        for record in records:
-            failures.update(record.get("failure_diagnostics", {}).get(name, {}))
-        failure_diagnostics[name] = dict(failures)
+    call_stats = summaries["call_totals"]
+    for stats in call_stats.values():
+        stats["prompt_bytes"] = stats.pop("input_bytes", 0)
+        stats["provider_failure_counts"] = stats.pop("failure_counts", {})
     return {
         "phase": phase,
         "profiles_completed": len(records),
         "arms": metrics,
-        "prediction_quality": prediction_quality,
+        "prediction_quality": quality,
         "paired_differences": paired,
         "call_stats": call_stats,
-        "failure_diagnostics": failure_diagnostics,
+        "failure_diagnostics": summaries["failure_diagnostics"],
     }
 
 
