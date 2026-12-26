@@ -3864,6 +3864,7 @@
     <form
       id="embedding-settings"
       aria-labelledby="settings-embeddings-heading"
+      tabindex="-1"
       class="space-y-4"
       method="POST"
       action="?/configureEmbeddings"
@@ -6420,6 +6421,7 @@
     hidden={visibleTab !== "preferences"}
     id="muted-genres-settings"
     aria-labelledby="settings-muted-genres-heading"
+    tabindex="-1"
     class="card bg-surface-50-950/60 p-5 sm:p-6"
   >
     <div class="mb-4 flex items-start gap-3">
