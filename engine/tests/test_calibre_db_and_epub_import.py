@@ -508,4 +508,3 @@ def test_epub_metadata_preserves_comma_containing_creators_and_coauthors():
                 "to-read",
             )
         ]
-
