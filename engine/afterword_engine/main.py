@@ -291,6 +291,9 @@ from .database import (
     earliest_completion_read_at_map,
     unfollow_author,
     muted_series_list,
+    BOOK_QUOTE_Q_SELECT_COLUMNS,
+    BOOK_QUOTE_SELECT_COLUMNS,
+    apply_quote_review_action,
     external_link_templates_list,
     fetch_book_quote_tags,
     fetch_book_quotes_map,
@@ -309,7 +312,8 @@ from .database import (
     reading_goals_map,
     rename_personal_tag,
     saved_filter_presets_list,
-    select_resurfaced_quote,
+    select_resurfaced_quote_with_stats,
+    set_quote_review_state,
     validate_reading_goal_year,
     summarize_personal_tags,
     serialize_book_quote,
@@ -336,6 +340,9 @@ from .book_quotes import (
     validate_entity_type,
     validate_quote_location,
     validate_quote_note,
+    validate_quote_review_action,
+    validate_quote_review_state,
+    validate_quote_review_state_filter,
     validate_quote_tags,
     validate_quote_text,
 )
@@ -6068,6 +6075,7 @@ class BookQuoteUpdateIn(BaseModel):
     location_value: Any = None
     note: Any = None
     tags: Any = None
+    review_state: Any = None
 
 
 class EntityNoteUpsertIn(BaseModel):
@@ -13025,8 +13033,7 @@ def create_reading_history_quote(read_id: int, payload: BookQuoteCreateIn):
         quote_id = int(cursor.lastrowid or 0)
         created_row = dict(
             con.execute(
-                "SELECT id, read_id, quote_text, location_type, location_value, "
-                "note, tags, created_at, updated_at, last_surfaced_at "
+                f"SELECT {BOOK_QUOTE_SELECT_COLUMNS} "
                 "FROM book_quotes WHERE id=?",
                 (quote_id,),
             ).fetchone()
@@ -13055,16 +13062,18 @@ def update_reading_history_quote(
     location_value_updated = "location_value" in fields_set
     note_updated = "note" in fields_set
     tags_updated = "tags" in fields_set
+    review_state_updated = "review_state" in fields_set
     if not (
         quote_text_updated
         or location_type_updated
         or location_value_updated
         or note_updated
         or tags_updated
+        or review_state_updated
     ):
         raise HTTPException(
             400,
-            "Provide quote_text, location_type, location_value, note, or tags to update.",
+            "Provide quote_text, location_type, location_value, note, tags, or review_state to update.",
         )
 
     with transaction() as con:
@@ -13075,8 +13084,7 @@ def update_reading_history_quote(
         if not existing_read:
             raise HTTPException(404, "Read entry not found")
         existing_quote = con.execute(
-            "SELECT id, read_id, quote_text, location_type, location_value, "
-            "note, tags, created_at, updated_at "
+            f"SELECT {BOOK_QUOTE_SELECT_COLUMNS} "
             "FROM book_quotes WHERE id=? AND read_id=?",
             (quote_id, read_id),
         ).fetchone()
@@ -13124,28 +13132,41 @@ def update_reading_history_quote(
             else:
                 next_loc_type = existing_quote["location_type"]
                 next_loc_value = existing_quote["location_value"]
+            next_review_state = (
+                validate_quote_review_state(payload.review_state)
+                if review_state_updated
+                else None
+            )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
-        con.execute(
-            "UPDATE book_quotes "
-            "SET quote_text=?, location_type=?, location_value=?, note=?, tags=?, "
-            "updated_at=CURRENT_TIMESTAMP "
-            "WHERE id=? AND read_id=?",
-            (
-                next_quote_text,
-                next_loc_type,
-                next_loc_value,
-                next_note,
-                next_tags_json,
-                quote_id,
-                read_id,
-            ),
-        )
+        if (
+            quote_text_updated
+            or location_type_updated
+            or location_value_updated
+            or note_updated
+            or tags_updated
+        ):
+            con.execute(
+                "UPDATE book_quotes "
+                "SET quote_text=?, location_type=?, location_value=?, note=?, tags=?, "
+                "updated_at=CURRENT_TIMESTAMP "
+                "WHERE id=? AND read_id=?",
+                (
+                    next_quote_text,
+                    next_loc_type,
+                    next_loc_value,
+                    next_note,
+                    next_tags_json,
+                    quote_id,
+                    read_id,
+                ),
+            )
+        if next_review_state is not None:
+            set_quote_review_state(con, quote_id, next_review_state)
         updated_row = dict(
             con.execute(
-                "SELECT id, read_id, quote_text, location_type, location_value, "
-                "note, tags, created_at, updated_at, last_surfaced_at "
+                f"SELECT {BOOK_QUOTE_SELECT_COLUMNS} "
                 "FROM book_quotes WHERE id=?",
                 (quote_id,),
             ).fetchone()
@@ -13193,6 +13214,7 @@ def search_book_quotes(
     q: str = "",
     read_id: int | None = None,
     tag: str = "",
+    review_state: str = "",
     limit: int = 50,
 ):
     """Search saved book quotes across the active profile's reading history."""
@@ -13200,6 +13222,11 @@ def search_book_quotes(
         raise HTTPException(400, "read_id must be a positive integer.")
     if limit < 1 or limit > 200:
         raise HTTPException(400, "limit must be between 1 and 200.")
+
+    try:
+        normalized_review_state = validate_quote_review_state_filter(review_state)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
     term = q.strip()
     normalized_tag = normalize_quote_tag(tag)
@@ -13215,6 +13242,12 @@ def search_book_quotes(
             "EXISTS (SELECT 1 FROM json_each(q.tags) WHERE LOWER(value) = ?)"
         )
         params.append(normalized_tag)
+
+    if normalized_review_state == "retired":
+        where_clauses.append("q.review_state IN ('mastered', 'archived')")
+    elif normalized_review_state:
+        where_clauses.append("q.review_state = ?")
+        params.append(normalized_review_state)
 
     if term:
         pattern = f"%{escape_like_pattern(term.casefold())}%"
@@ -13238,8 +13271,7 @@ def search_book_quotes(
         ).fetchone()
         total = int(total_row["total"]) if total_row else 0
         matched_rows = con.execute(
-            "SELECT q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
-            "q.note, q.tags, q.created_at, q.updated_at, q.last_surfaced_at, "
+            f"SELECT {BOOK_QUOTE_Q_SELECT_COLUMNS}, "
             "r.title AS book_title, r.author AS book_author "
             "FROM book_quotes q "
             "JOIN reads r ON r.id = q.read_id "
@@ -13269,6 +13301,8 @@ def list_book_quote_tags():
 class QuoteResurfaceAdvanceIn(BaseModel):
     exclude_id: int | None = None
     tag: str | None = None
+    quote_id: int | None = None
+    action: str | None = None
 
 
 @app.get("/api/quotes/resurface")
@@ -13276,22 +13310,19 @@ def resurface_book_quote(
     exclude_id: int | None = None,
     tag: str | None = None,
 ):
-    """Preview the next least-recently-surfaced saved quote without mutating state."""
+    """Preview the next due-first active saved quote without mutating state."""
     if exclude_id is not None and exclude_id <= 0:
         raise HTTPException(400, "exclude_id must be a positive integer.")
 
     normalized_tag = normalize_quote_tag(tag) if tag is not None else ""
     with connect() as con:
-        selected, total = select_resurfaced_quote(
+        result = select_resurfaced_quote_with_stats(
             con,
             exclude_id=exclude_id,
             tag=normalized_tag or None,
         )
 
-    return {
-        "quote": selected,
-        "total": total,
-    }
+    return result
 
 
 @app.post("/api/quotes/resurface")
@@ -13300,7 +13331,7 @@ def advance_resurfaced_book_quote(
     exclude_id: int | None = None,
     tag: str | None = None,
 ):
-    """Select the next saved quote in round-robin order and stamp it as surfaced."""
+    """Advance the resurfaced quote queue or record spaced-repetition feedback."""
     effective_exclude_id = (
         payload.exclude_id
         if payload is not None and payload.exclude_id is not None
@@ -13316,17 +13347,57 @@ def advance_resurfaced_book_quote(
     )
     normalized_tag = normalize_quote_tag(raw_tag) if raw_tag is not None else ""
 
+    raw_action = payload.action if payload is not None else None
+    raw_quote_id = payload.quote_id if payload is not None else None
+    has_action = raw_action is not None and str(raw_action).strip() != ""
+
+    if raw_quote_id is not None and not has_action:
+        raise HTTPException(400, "action is required when quote_id is provided.")
+
+    validated_action: str | None = None
+    if has_action:
+        try:
+            validated_action = validate_quote_review_action(raw_action)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if raw_quote_id is None or raw_quote_id <= 0:
+            raise HTTPException(
+                400,
+                "quote_id must be a positive integer when action is provided.",
+            )
+
     with transaction() as con:
-        selected, total = select_resurfaced_quote(
+        if validated_action is not None and raw_quote_id is not None:
+            reviewed_quote = apply_quote_review_action(
+                con,
+                raw_quote_id,
+                validated_action,
+            )
+            if reviewed_quote is None:
+                raise HTTPException(404, "Quote entry not found")
+            next_exclude_id = (
+                effective_exclude_id
+                if effective_exclude_id is not None
+                else raw_quote_id
+            )
+            result = select_resurfaced_quote_with_stats(
+                con,
+                exclude_id=next_exclude_id,
+                tag=normalized_tag or None,
+            )
+            result["reviewed_quote"] = reviewed_quote
+            return result
+
+        result = select_resurfaced_quote_with_stats(
             con,
             exclude_id=effective_exclude_id,
             tag=normalized_tag or None,
         )
+        selected = result["quote"]
         if selected is not None:
             mark_quote_surfaced(con, int(selected["id"]))
             refreshed = con.execute(
-                "SELECT q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
-                "q.note, q.tags, q.created_at, q.updated_at, q.last_surfaced_at, "
+                f"SELECT {BOOK_QUOTE_Q_SELECT_COLUMNS}, "
                 "r.title AS book_title, r.author AS book_author "
                 "FROM book_quotes q "
                 "JOIN reads r ON r.id = q.read_id "
@@ -13334,12 +13405,9 @@ def advance_resurfaced_book_quote(
                 (int(selected["id"]),),
             ).fetchone()
             if refreshed is not None:
-                selected = serialize_book_quote(dict(refreshed))
+                result["quote"] = serialize_book_quote(dict(refreshed))
 
-    return {
-        "quote": selected,
-        "total": total,
-    }
+    return result
 
 
 def _resolve_canonical_entity_key(
