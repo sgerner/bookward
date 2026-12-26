@@ -505,18 +505,11 @@
 
       ok = onUpdateCopy ? await onUpdateCopy(editingCopyId, patch) : false;
     } else {
+      // Spread so a new copy keeps every field, including its classifications.
+      const { replacement_value, ...fields } = parsedFields;
       const input: BookCopyInput = {
-        book_format: parsedFields.book_format,
-        isbn: parsedFields.isbn,
-        shelf_location: parsedFields.shelf_location,
-        acquisition_source: parsedFields.acquisition_source,
-        acquired_at: parsedFields.acquired_at,
-        purchase_price: parsedFields.purchase_price,
-        ...(parsedFields.replacement_value !== null
-          ? { replacement_value: parsedFields.replacement_value }
-          : {}),
-        copy_condition: parsedFields.copy_condition,
-        note: parsedFields.note,
+        ...fields,
+        ...(replacement_value !== null ? { replacement_value } : {}),
         is_primary: draftCopyMakePrimary,
       };
       ok = onCreateCopy ? await onCreateCopy(input) : false;
@@ -781,7 +774,7 @@
   {#if replacementValue}
     <span
       data-replacement-value-badge={`${scope}-${itemId}`}
-      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-surface-400-600/40 px-2.5 py-1 text-xs font-medium preset-tonal-surface"
+      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-container px-2.5 py-1 text-xs font-medium bg-surface-500/10"
     >
       <span class="opacity-75">Replacement:</span>
       <span class="max-w-24 truncate">{replacementValue}</span>
@@ -790,7 +783,7 @@
   {#if dispositionStatus}
     <span
       data-disposition-status-badge={`${scope}-${itemId}`}
-      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-warning-500/40 px-2.5 py-1 text-xs font-medium preset-tonal-warning"
+      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-container px-2.5 py-1 text-xs font-medium preset-tonal-warning"
     >
       <span>Previously owned · {DISPOSITION_STATUS_LABELS[dispositionStatus]}</span>
       {#if deaccessionedAt}
@@ -992,7 +985,7 @@
               aria-disabled={copiesPending}
               aria-busy={copiesPending}
               aria-label={`Record unhaul for ${bookTitle}`}
-              class="btn btn-xs btn-reflow min-h-9 border-warning-500/40 preset-tonal-warning"
+              class="btn btn-xs btn-reflow min-h-9 preset-tonal-warning"
               onclick={() => openUnhaulForm(null)}
             >
               Record unhaul
@@ -1054,7 +1047,7 @@
                 {#if copy.disposition_status}
                   <span
                     data-book-copy-disposition-badge={`${scope}-${itemId}-${copy.id}`}
-                    class="badge preset-tonal-warning text-[10px] font-semibold"
+                    class="badge preset-tonal-warning text-xs font-semibold"
                   >
                     {DISPOSITION_STATUS_LABELS[copy.disposition_status]}
                     {#if copy.deaccessioned_at}
@@ -1097,7 +1090,7 @@
               {#if copy.call_number || copy.ddc || copy.lcc || (copy.is_primary && (workDdc || workLcc))}
                 <p
                   data-book-copy-classification={`${scope}-${itemId}-${copy.id}`}
-                  class="text-[11px] text-surface-600-400"
+                  class="text-xs text-surface-700-300"
                 >
                   {[
                     copy.call_number ? `Call # ${copy.call_number}` : null,
@@ -1143,7 +1136,7 @@
                   aria-disabled={copiesPending}
                   aria-busy={copiesPending}
                   aria-label={`Record unhaul for copy ${copy.id} of ${bookTitle}`}
-                  class="btn btn-xs btn-reflow min-h-9 border-warning-500/40 preset-tonal-warning"
+                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-warning"
                   onclick={() => openUnhaulForm(copy)}
                 >
                   Record unhaul
@@ -1156,7 +1149,7 @@
                   aria-disabled={copiesPending}
                   aria-busy={copiesPending}
                   aria-label={`Restore copy ${copy.id} of ${bookTitle}`}
-                  class="btn btn-xs btn-reflow min-h-9 border border-success-500/40 preset-tonal-success"
+                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-success"
                   onclick={() => void handleRestoreCopy(copy.id)}
                 >
                   Restore copy
@@ -1202,14 +1195,14 @@
         class="grid gap-2.5 rounded-container bg-warning-500/10 p-2.5"
         onsubmit={(event) => void handleUnhaulSubmit(event)}
       >
-        <p class="text-[11px] font-semibold text-surface-800-200">
+        <p class="text-xs font-semibold text-surface-800-200">
           Record unhaul (preserves ownership history)
         </p>
         <div class="grid gap-2 sm:grid-cols-3">
           <div>
             <label
               for={`unhaul-status-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Disposition
             </label>
@@ -1235,7 +1228,7 @@
           <div>
             <label
               for={`unhaul-date-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Date deaccessioned
             </label>
@@ -1254,7 +1247,7 @@
           <div>
             <label
               for={`unhaul-proceeds-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Disposal proceeds
             </label>
@@ -1273,7 +1266,7 @@
         <div>
           <label
             for={`unhaul-note-${scope}-${itemId}`}
-            class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            class="mb-1 block text-xs font-semibold text-surface-700-300"
           >
             Disposition note
           </label>
@@ -1411,7 +1404,7 @@
           <div>
             <label
               for={`copy-ddc-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Dewey (DDC)
             </label>
@@ -1429,7 +1422,7 @@
           <div>
             <label
               for={`copy-lcc-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Library of Congress (LCC)
             </label>
@@ -1447,7 +1440,7 @@
           <div>
             <label
               for={`copy-call-number-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Call number
             </label>
@@ -1504,7 +1497,7 @@
           <div>
             <label
               for={`copy-replacement-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Replacement value
             </label>

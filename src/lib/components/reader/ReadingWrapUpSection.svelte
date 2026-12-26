@@ -1743,14 +1743,14 @@
 
         <div
           data-wrap-up-dewey-breakdown
-          class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+          class="rounded-container bg-surface-500/10 p-3.5"
         >
           <div class="mb-2.5 flex flex-wrap items-baseline justify-between gap-2">
             <h4 class="text-xs font-semibold text-surface-950-50">
               Dewey Decimal (000–999) breakdown
             </h4>
             <p
-              class="text-[11px] text-surface-700-300 tabular-nums"
+              class="text-xs text-surface-700-300 tabular-nums"
               data-wrap-up-dewey-stats
             >
               {wrapUp.deweyBreakdown.classifiedCount.toLocaleString("en-US")} classified · {wrapUp.deweyBreakdown.unclassifiedCount.toLocaleString("en-US")} unclassified
@@ -1765,7 +1765,7 @@
                 <div class="space-y-1" data-wrap-up-dewey-class={bucket.code}>
                   <div class="flex items-center justify-between gap-2 text-xs tabular-nums">
                     <span class="min-w-0 truncate text-surface-800-200" title={`${bucket.range} · ${bucket.label}`}>
-                      <span class="font-mono text-[11px] text-surface-600-400">{bucket.code}</span>
+                      <span class="font-mono text-xs text-surface-700-300">{bucket.code}</span>
                       {" "}{bucket.shortLabel}
                     </span>
                     <span class="shrink-0 text-surface-700-300">
