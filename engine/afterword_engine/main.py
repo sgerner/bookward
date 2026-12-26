@@ -64,6 +64,14 @@ from .opds_feed import (
     serialize_opensearch_description,
 )
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
+from .call_numbers import (
+    normalize_ddc,
+    normalize_lcc,
+    resolve_effective_classification,
+    validate_call_number_input,
+    validate_ddc_input,
+    validate_lcc_input,
+)
 from .contrast import load_contrast_read_rows, rank_contrast_recommendations
 from .dnf_reasons import (
     default_dnf_affects_taste,
@@ -5247,6 +5255,9 @@ class BookCopyIn(BaseModel):
     book_format: str | None = None
     isbn: str | None = None
     shelf_location: str | None = None
+    ddc: str | None = None
+    lcc: str | None = None
+    call_number: str | None = None
     acquisition_source: str | None = None
     acquired_at: str | None = None
     purchase_price: str | None = None
@@ -5276,6 +5287,30 @@ class BookCopyIn(BaseModel):
     def validate_shelf_location(cls, value: Any) -> str | None:
         try:
             return validate_shelf_location_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("ddc", mode="before")
+    @classmethod
+    def validate_ddc(cls, value: Any) -> str | None:
+        try:
+            return validate_ddc_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("lcc", mode="before")
+    @classmethod
+    def validate_lcc(cls, value: Any) -> str | None:
+        try:
+            return validate_lcc_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("call_number", mode="before")
+    @classmethod
+    def validate_call_number(cls, value: Any) -> str | None:
+        try:
+            return validate_call_number_input(value)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -10563,6 +10598,14 @@ def reading_history():
         custom_cover_select_plain = (
             "custom_cover_url," if "custom_cover_url" in reads_columns else "NULL AS custom_cover_url,"
         )
+        rm_columns = {
+            str(col["name"])
+            for col in connection.execute("PRAGMA table_info(read_metadata)").fetchall()
+        }
+        rm_classification_select = (
+            ("m.ddc AS rm_ddc," if "ddc" in rm_columns else "NULL AS rm_ddc,")
+            + ("m.lcc AS rm_lcc," if "lcc" in rm_columns else "NULL AS rm_lcc,")
+        )
         try:
             raw_reads = [
                 dict(item)
@@ -10583,6 +10626,7 @@ def reading_history():
                     "m.description AS rm_description,m.genres AS rm_genres,"
                     "COALESCE(m.setting_places,'[]') AS rm_setting_places,"
                     "COALESCE(m.setting_periods,'[]') AS rm_setting_periods,"
+                    f"{rm_classification_select}"
                     "m.cover_url AS rm_cover_url "
                     "FROM reads r "
                     "LEFT JOIN read_metadata m ON m.read_id=r.id "
@@ -10762,6 +10806,18 @@ def reading_history():
                 )
                 or None
             )
+            read_copies = copies_by_read_id.get(read_id, [])
+            work_ddc = normalize_ddc(
+                verified_meta.get("ddc") if verified_meta is not None else raw.get("rm_ddc")
+            )
+            work_lcc = normalize_lcc(
+                verified_meta.get("lcc") if verified_meta is not None else raw.get("rm_lcc")
+            )
+            effective_classification = resolve_effective_classification(
+                read_copies,
+                work_ddc=work_ddc,
+                work_lcc=work_lcc,
+            )
             items.append(
                 {
                     "id": raw["id"],
@@ -10795,6 +10851,11 @@ def reading_history():
                     "shelf_location": normalize_shelf_location(
                         raw.get("shelf_location")
                     ),
+                    "work_ddc": work_ddc,
+                    "work_lcc": work_lcc,
+                    "ddc": effective_classification["ddc"],
+                    "lcc": effective_classification["lcc"],
+                    "call_number": effective_classification["call_number"],
                     "acquisition_source": normalize_acquisition_source(
                         raw.get("acquisition_source")
                     ),
@@ -10816,9 +10877,9 @@ def reading_history():
                     ),
                     "active_loan": active_loans_by_read_id.get(read_id),
                     "awards": awards_by_read_id.get(read_id, []),
-                    "copies": copies_by_read_id.get(read_id, []),
+                    "copies": read_copies,
                     "components": components_by_read_id.get(read_id, []),
-                    "copy_count": len(copies_by_read_id.get(read_id, [])),
+                    "copy_count": len(read_copies),
                     "content_warnings": _normalize_content_warnings_note(
                         raw.get("content_warnings")
                     ),
@@ -11658,12 +11719,49 @@ def delete_reading_history_component(read_id: int, component_id: int):
     }
 
 
-def _read_copy_sync_summary(row: Mapping[str, Any]) -> dict[str, Any]:
+def _fetch_read_work_classification(con, read_id: int) -> tuple[str | None, str | None]:
+    try:
+        cols = {
+            str(item["name"])
+            for item in con.execute("PRAGMA table_info(read_metadata)").fetchall()
+        }
+    except sqlite3.OperationalError:
+        return None, None
+    if "ddc" not in cols and "lcc" not in cols:
+        return None, None
+    ddc_expr = "ddc" if "ddc" in cols else "NULL AS ddc"
+    lcc_expr = "lcc" if "lcc" in cols else "NULL AS lcc"
+    meta_row = con.execute(
+        f"SELECT {ddc_expr}, {lcc_expr} FROM read_metadata WHERE read_id=?",
+        (read_id,),
+    ).fetchone()
+    if meta_row is None:
+        return None, None
+    return normalize_ddc(meta_row["ddc"]), normalize_lcc(meta_row["lcc"])
+
+
+def _read_copy_sync_summary(
+    row: Mapping[str, Any],
+    *,
+    copies: Sequence[Mapping[str, Any]] = (),
+    work_ddc: str | None = None,
+    work_lcc: str | None = None,
+) -> dict[str, Any]:
+    effective = resolve_effective_classification(
+        copies,
+        work_ddc=work_ddc,
+        work_lcc=work_lcc,
+    )
     return {
         "owned": bool(row.get("owned")),
         "book_format": normalize_book_format(row.get("book_format")),
         "isbn": str(row.get("isbn") or "").strip() or None,
         "shelf_location": normalize_shelf_location(row.get("shelf_location")),
+        "work_ddc": normalize_ddc(work_ddc),
+        "work_lcc": normalize_lcc(work_lcc),
+        "ddc": effective["ddc"],
+        "lcc": effective["lcc"],
+        "call_number": effective["call_number"],
         "acquisition_source": normalize_acquisition_source(row.get("acquisition_source")),
         "acquired_at": normalize_acquired_at(row.get("acquired_at")),
         "purchase_price": normalize_purchase_price(row.get("purchase_price")),
@@ -11686,10 +11784,21 @@ def list_reading_history_copies(read_id: int):
         if not existing:
             raise HTTPException(404, "Read entry not found")
         copies = list_book_copies(con, read_id=read_id)
+        work_ddc, work_lcc = _fetch_read_work_classification(con, read_id)
+    effective = resolve_effective_classification(
+        copies,
+        work_ddc=work_ddc,
+        work_lcc=work_lcc,
+    )
     return {
         "id": read_id,
         "copies": copies,
         "copy_count": len(copies),
+        "work_ddc": work_ddc,
+        "work_lcc": work_lcc,
+        "ddc": effective["ddc"],
+        "lcc": effective["lcc"],
+        "call_number": effective["call_number"],
     }
 
 
@@ -11712,6 +11821,9 @@ def create_reading_history_copy(read_id: int, payload: BookCopyIn):
                 book_format=payload.book_format,
                 isbn=payload.isbn,
                 shelf_location=payload.shelf_location,
+                ddc=payload.ddc,
+                lcc=payload.lcc,
+                call_number=payload.call_number,
                 acquisition_source=payload.acquisition_source,
                 acquired_at=payload.acquired_at,
                 purchase_price=payload.purchase_price,
@@ -11724,6 +11836,7 @@ def create_reading_history_copy(read_id: int, payload: BookCopyIn):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         copies = list_book_copies(con, read_id=read_id)
+        work_ddc, work_lcc = _fetch_read_work_classification(con, read_id)
         refreshed = dict(
             con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
         )
@@ -11732,7 +11845,9 @@ def create_reading_history_copy(read_id: int, payload: BookCopyIn):
         "copy": copy,
         "copies": copies,
         "copy_count": len(copies),
-        **_read_copy_sync_summary(refreshed),
+        **_read_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
@@ -11767,6 +11882,7 @@ def update_reading_history_copy(read_id: int, copy_id: int, payload: BookCopyIn)
         if updated is None:
             raise HTTPException(404, "Copy not found")
         copies = list_book_copies(con, read_id=read_id)
+        work_ddc, work_lcc = _fetch_read_work_classification(con, read_id)
         refreshed = dict(
             con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
         )
@@ -11775,7 +11891,9 @@ def update_reading_history_copy(read_id: int, copy_id: int, payload: BookCopyIn)
         "copy": updated,
         "copies": copies,
         "copy_count": len(copies),
-        **_read_copy_sync_summary(refreshed),
+        **_read_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
@@ -11798,6 +11916,7 @@ def promote_reading_history_copy(read_id: int, copy_id: int):
         if promoted is None:
             raise HTTPException(404, "Copy not found")
         copies = list_book_copies(con, read_id=read_id)
+        work_ddc, work_lcc = _fetch_read_work_classification(con, read_id)
         refreshed = dict(
             con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
         )
@@ -11806,7 +11925,9 @@ def promote_reading_history_copy(read_id: int, copy_id: int):
         "copy": promoted,
         "copies": copies,
         "copy_count": len(copies),
-        **_read_copy_sync_summary(refreshed),
+        **_read_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
@@ -11829,6 +11950,7 @@ def delete_reading_history_copy(read_id: int, copy_id: int):
         if not deleted:
             raise HTTPException(404, "Copy not found")
         copies = list_book_copies(con, read_id=read_id)
+        work_ddc, work_lcc = _fetch_read_work_classification(con, read_id)
         refreshed = dict(
             con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
         )
@@ -11837,7 +11959,9 @@ def delete_reading_history_copy(read_id: int, copy_id: int):
         "deleted_id": copy_id,
         "copies": copies,
         "copy_count": len(copies),
-        **_read_copy_sync_summary(refreshed),
+        **_read_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
@@ -15177,6 +15301,8 @@ def _verified_read_metadata_for_scoring(
         "genres": read.get("rm_genres") or "[]",
         "setting_places": read.get("rm_setting_places") or "[]",
         "setting_periods": read.get("rm_setting_periods") or "[]",
+        "ddc": normalize_ddc(read.get("rm_ddc")),
+        "lcc": normalize_lcc(read.get("rm_lcc")),
         "cover_url": verified_cover_url,
         "catalog_confidence": 1.0,
     }
@@ -16795,7 +16921,14 @@ def _candidate_quality_setting_projection(con=None) -> str:
         cols = set()
     places_expr = "COALESCE(q.setting_places, '[]')" if "setting_places" in cols else "'[]'"
     periods_expr = "COALESCE(q.setting_periods, '[]')" if "setting_periods" in cols else "'[]'"
-    return f"{places_expr} AS setting_places,{periods_expr} AS setting_periods"
+    ddc_expr = "q.ddc" if "ddc" in cols else "NULL"
+    lcc_expr = "q.lcc" if "lcc" in cols else "NULL"
+    return (
+        f"{places_expr} AS setting_places,"
+        f"{periods_expr} AS setting_periods,"
+        f"{ddc_expr} AS work_ddc,"
+        f"{lcc_expr} AS work_lcc"
+    )
 
 
 def _saved_at_projection_sql(
@@ -17185,6 +17318,18 @@ def _eligible_recommendation_rows(
                 item_copies = copies_by_cid.get(cid, []) if cid is not None else []
                 item["copies"] = item_copies
                 item["copy_count"] = len(item_copies)
+                work_ddc = normalize_ddc(item.get("work_ddc"))
+                work_lcc = normalize_lcc(item.get("work_lcc"))
+                effective_classification = resolve_effective_classification(
+                    item_copies,
+                    work_ddc=work_ddc,
+                    work_lcc=work_lcc,
+                )
+                item["work_ddc"] = work_ddc
+                item["work_lcc"] = work_lcc
+                item["ddc"] = effective_classification["ddc"]
+                item["lcc"] = effective_classification["lcc"]
+                item["call_number"] = effective_classification["call_number"]
                 item["components"] = (
                     components_by_cid.get(cid, []) if cid is not None else []
                 )
@@ -19750,11 +19895,50 @@ def delete_candidate_component(candidate_id: int, component_id: int):
     }
 
 
-def _candidate_copy_sync_summary(row: Mapping[str, Any]) -> dict[str, Any]:
+def _fetch_candidate_work_classification(
+    con, candidate_id: int
+) -> tuple[str | None, str | None]:
+    try:
+        cols = {
+            str(item["name"])
+            for item in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
+        }
+    except sqlite3.OperationalError:
+        return None, None
+    if "ddc" not in cols and "lcc" not in cols:
+        return None, None
+    ddc_expr = "ddc" if "ddc" in cols else "NULL AS ddc"
+    lcc_expr = "lcc" if "lcc" in cols else "NULL AS lcc"
+    q_row = con.execute(
+        f"SELECT {ddc_expr}, {lcc_expr} FROM candidate_quality WHERE candidate_id=?",
+        (candidate_id,),
+    ).fetchone()
+    if q_row is None:
+        return None, None
+    return normalize_ddc(q_row["ddc"]), normalize_lcc(q_row["lcc"])
+
+
+def _candidate_copy_sync_summary(
+    row: Mapping[str, Any],
+    *,
+    copies: Sequence[Mapping[str, Any]] = (),
+    work_ddc: str | None = None,
+    work_lcc: str | None = None,
+) -> dict[str, Any]:
+    effective = resolve_effective_classification(
+        copies,
+        work_ddc=work_ddc,
+        work_lcc=work_lcc,
+    )
     return {
         "owned": bool(row.get("owned")),
         "book_format": normalize_book_format(row.get("book_format")),
         "shelf_location": normalize_shelf_location(row.get("shelf_location")),
+        "work_ddc": normalize_ddc(work_ddc),
+        "work_lcc": normalize_lcc(work_lcc),
+        "ddc": effective["ddc"],
+        "lcc": effective["lcc"],
+        "call_number": effective["call_number"],
         "acquisition_source": normalize_acquisition_source(row.get("acquisition_source")),
         "acquired_at": normalize_acquired_at(row.get("acquired_at")),
         "purchase_price": normalize_purchase_price(row.get("purchase_price")),
@@ -19778,11 +19962,22 @@ def list_candidate_copies(candidate_id: int):
         if not existing:
             raise HTTPException(404, "Candidate not found")
         copies = list_book_copies(con, candidate_id=candidate_id)
+        work_ddc, work_lcc = _fetch_candidate_work_classification(con, candidate_id)
         status = str(existing["status"] or "")
+    effective = resolve_effective_classification(
+        copies,
+        work_ddc=work_ddc,
+        work_lcc=work_lcc,
+    )
     return {
         "id": candidate_id,
         "copies": copies,
         "copy_count": len(copies),
+        "work_ddc": work_ddc,
+        "work_lcc": work_lcc,
+        "ddc": effective["ddc"],
+        "lcc": effective["lcc"],
+        "call_number": effective["call_number"],
         "status": status,
     }
 
@@ -19806,6 +20001,9 @@ def create_candidate_copy(candidate_id: int, payload: BookCopyIn):
                 book_format=payload.book_format,
                 isbn=payload.isbn,
                 shelf_location=payload.shelf_location,
+                ddc=payload.ddc,
+                lcc=payload.lcc,
+                call_number=payload.call_number,
                 acquisition_source=payload.acquisition_source,
                 acquired_at=payload.acquired_at,
                 purchase_price=payload.purchase_price,
@@ -19818,6 +20016,7 @@ def create_candidate_copy(candidate_id: int, payload: BookCopyIn):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         copies = list_book_copies(con, candidate_id=candidate_id)
+        work_ddc, work_lcc = _fetch_candidate_work_classification(con, candidate_id)
         refreshed = dict(
             con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
         )
@@ -19826,7 +20025,9 @@ def create_candidate_copy(candidate_id: int, payload: BookCopyIn):
         "copy": copy,
         "copies": copies,
         "copy_count": len(copies),
-        **_candidate_copy_sync_summary(refreshed),
+        **_candidate_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
@@ -19861,6 +20062,7 @@ def update_candidate_copy(candidate_id: int, copy_id: int, payload: BookCopyIn):
         if updated is None:
             raise HTTPException(404, "Copy not found")
         copies = list_book_copies(con, candidate_id=candidate_id)
+        work_ddc, work_lcc = _fetch_candidate_work_classification(con, candidate_id)
         refreshed = dict(
             con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
         )
@@ -19869,7 +20071,9 @@ def update_candidate_copy(candidate_id: int, copy_id: int, payload: BookCopyIn):
         "copy": updated,
         "copies": copies,
         "copy_count": len(copies),
-        **_candidate_copy_sync_summary(refreshed),
+        **_candidate_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
@@ -19892,6 +20096,7 @@ def promote_candidate_copy(candidate_id: int, copy_id: int):
         if promoted is None:
             raise HTTPException(404, "Copy not found")
         copies = list_book_copies(con, candidate_id=candidate_id)
+        work_ddc, work_lcc = _fetch_candidate_work_classification(con, candidate_id)
         refreshed = dict(
             con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
         )
@@ -19900,7 +20105,9 @@ def promote_candidate_copy(candidate_id: int, copy_id: int):
         "copy": promoted,
         "copies": copies,
         "copy_count": len(copies),
-        **_candidate_copy_sync_summary(refreshed),
+        **_candidate_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
@@ -19923,6 +20130,7 @@ def delete_candidate_copy(candidate_id: int, copy_id: int):
         if not deleted:
             raise HTTPException(404, "Copy not found")
         copies = list_book_copies(con, candidate_id=candidate_id)
+        work_ddc, work_lcc = _fetch_candidate_work_classification(con, candidate_id)
         refreshed = dict(
             con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
         )
@@ -19931,7 +20139,9 @@ def delete_candidate_copy(candidate_id: int, copy_id: int):
         "deleted_id": copy_id,
         "copies": copies,
         "copy_count": len(copies),
-        **_candidate_copy_sync_summary(refreshed),
+        **_candidate_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 

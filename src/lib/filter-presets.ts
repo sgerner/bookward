@@ -140,6 +140,9 @@ const VALID_HISTORY_SORTS = new Set<ReadingHistorySort>([
   "rating_low",
   "title",
   "author",
+  "ddc",
+  "lcc",
+  "call_number",
 ]);
 const VALID_HISTORY_RATINGS = new Set<ReadingHistoryRatingFilter>([
   "all",

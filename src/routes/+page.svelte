@@ -16217,6 +16217,9 @@
                   <option value="author">Author A–Z</option>
                   <option value="shortest">Shortest first</option>
                   <option value="longest">Longest first</option>
+                  <option value="ddc">Dewey (DDC)</option>
+                  <option value="lcc">Library of Congress (LCC)</option>
+                  <option value="call_number">Call number</option>
                 </LabeledSelect>
                 <button
                   type="button"
@@ -18762,6 +18765,11 @@
                       copyCount={book.copy_count ?? (book.copies?.length ?? 0)}
                       bookFormat={bookFormat || null}
                       isbn={book.isbn13 ?? book.isbn10 ?? null}
+                      workDdc={book.work_ddc ?? null}
+                      workLcc={book.work_lcc ?? null}
+                      effectiveDdc={book.ddc ?? null}
+                      effectiveLcc={book.lcc ?? null}
+                      effectiveCallNumber={book.call_number ?? null}
                       copiesPending={pendingBookCopyIds.has(book.id)}
                       copiesError={bookCopyErrors[book.id] ?? ""}
                       onCreateCopy={(input) => createBookCopy(book, input)}

@@ -36,6 +36,10 @@ import {
   type HonorLevelFilter,
 } from "./book-awards.js";
 import {
+  compareByEffectiveClassification,
+  type ClassificationSourceItem,
+} from "./call-numbers.js";
+import {
   normalizeMoods,
   normalizePaceFilter,
   type BookMood,
@@ -95,7 +99,10 @@ export type ReadingHistorySort =
   | "rating_high"
   | "rating_low"
   | "title"
-  | "author";
+  | "author"
+  | "ddc"
+  | "lcc"
+  | "call_number";
 
 export type SimilarAnchor = {
   entity_type: "read" | "candidate" | "list";
@@ -3550,7 +3557,7 @@ export function createReadingHistoryScoreController<
 }
 
 export function sortReadingHistory<
-  T extends {
+  T extends ClassificationSourceItem & {
     id: number;
     title: string;
     author?: string;
@@ -3632,6 +3639,12 @@ export function sortReadingHistory<
     if (sort === "author") {
       return (
         (left.author ?? "").localeCompare(right.author ?? "") ||
+        left.title.localeCompare(right.title)
+      );
+    }
+    if (sort === "ddc" || sort === "lcc" || sort === "call_number") {
+      return (
+        compareByEffectiveClassification(left, right, sort) ||
         left.title.localeCompare(right.title)
       );
     }

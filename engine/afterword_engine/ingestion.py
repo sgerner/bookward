@@ -66,6 +66,15 @@ from .book_format import (
 )
 from .book_link_transfers import transfer_book_links_in_connection
 from .book_loans import BookLoanTransferConflictError
+from .call_numbers import (
+    extract_openlibrary_ddc,
+    extract_openlibrary_lcc,
+    normalize_ddc,
+    normalize_lcc,
+    parse_csv_call_number,
+    parse_csv_ddc,
+    parse_csv_lcc,
+)
 from .custom_lists import CustomListNoteMergeConflictError
 from .shelf_acquisition import (
     merge_verification,
@@ -4241,6 +4250,9 @@ def _parse_csv_import(
             moods = parse_csv_moods(row_map)
             pace = parse_csv_pace(row_map)
             shelf_location = parse_csv_shelf_location(row_map)
+            ddc = parse_csv_ddc(row_map)
+            lcc = parse_csv_lcc(row_map)
+            call_number = parse_csv_call_number(row_map)
             acquisition_source = parse_csv_acquisition_source(row_map)
             acquired_at = parse_csv_acquired_at(row_map)
             purchase_price = parse_csv_purchase_price(row_map)
@@ -4249,13 +4261,23 @@ def _parse_csv_import(
             inventory_status = parse_csv_inventory_status(row_map)
             last_verified_at = parse_csv_last_verified_at(row_map)
             csv_copies: list[dict[str, Any]] = []
-            if len(book_formats) > 1 or owned_copy_count > 1:
-                owned = 1
+            if (
+                len(book_formats) > 1
+                or owned_copy_count > 1
+                or ddc is not None
+                or lcc is not None
+                or call_number is not None
+            ):
+                if len(book_formats) > 1 or owned_copy_count > 1:
+                    owned = 1
                 primary_copy = {
                     "is_primary": True,
                     "book_format": book_format,
                     "isbn": isbn,
                     "shelf_location": shelf_location,
+                    "ddc": ddc,
+                    "lcc": lcc,
+                    "call_number": call_number,
                     "acquisition_source": acquisition_source,
                     "acquired_at": acquired_at,
                     "purchase_price": purchase_price,
@@ -4272,6 +4294,9 @@ def _parse_csv_import(
                             "book_format": extra_format,
                             "isbn": None,
                             "shelf_location": shelf_location,
+                            "ddc": ddc,
+                            "lcc": lcc,
+                            "call_number": call_number,
                             "acquisition_source": acquisition_source,
                             "acquired_at": acquired_at,
                             "purchase_price": None,
@@ -4289,6 +4314,9 @@ def _parse_csv_import(
                             "book_format": book_format,
                             "isbn": None,
                             "shelf_location": shelf_location,
+                            "ddc": ddc,
+                            "lcc": lcc,
+                            "call_number": call_number,
                             "acquisition_source": acquisition_source,
                             "acquired_at": acquired_at,
                             "purchase_price": None,
@@ -5064,7 +5092,10 @@ def read_work_identities_refresh_remaining() -> int:
     return total_targets
 
 
-def _persist_read_work_identity_updates(updates: list[tuple[str, str, int]]) -> None:
+def _persist_read_work_identity_updates(
+    updates: list[tuple[str, str, int]],
+    classification_updates: list[tuple[int, str | None, str | None]] | None = None,
+) -> None:
     matched_updates = [
         (work_id, attempted_at, read_id)
         for work_id, attempted_at, read_id in updates
@@ -5087,6 +5118,26 @@ def _persist_read_work_identity_updates(updates: list[tuple[str, str, int]]) -> 
                 "UPDATE reads SET openlibrary_lookup_attempted_at=? WHERE id=?",
                 unmatched_updates,
             )
+        for read_id, edition_ddc, edition_lcc in classification_updates or ():
+            clean_ddc = normalize_ddc(edition_ddc)
+            clean_lcc = normalize_lcc(edition_lcc)
+            if clean_ddc is None and clean_lcc is None:
+                continue
+            read_row = con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+            if read_row is None:
+                continue
+            identity_hash = read_metadata_identity_hash(dict(read_row))
+            work_id_val = str(read_row["openlibrary_work_id"] or "")
+            con.execute(
+                """INSERT INTO read_metadata(
+                    read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash,ddc,lcc
+                )
+                VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(read_id) DO UPDATE SET
+                    ddc=COALESCE(read_metadata.ddc, excluded.ddc),
+                    lcc=COALESCE(read_metadata.lcc, excluded.lcc)""",
+                (read_id, work_id_val, "openlibrary" if work_id_val else "", work_id_val, identity_hash, clean_ddc, clean_lcc),
+            )
 
 
 async def refresh_read_work_identities(
@@ -5107,6 +5158,7 @@ async def refresh_read_work_identities(
         return {"checked": 0, "matched": 0, "lookup_failures": 0, "remaining": 0}
 
     updates = []
+    classification_updates: list[tuple[int, str | None, str | None]] = []
     matched = 0
     lookup_failures = 0
     author_cache: dict[str, str] = {}
@@ -5114,11 +5166,20 @@ async def refresh_read_work_identities(
         for _priority, read in batch:
             isbn13, _isbn10 = isbn_parts(read.get("isbn"))
             work_id = ""
+            edition_ddc: str | None = None
+            edition_lcc: str | None = None
             try:
                 response = await _request_openlibrary_edition(client, isbn13)
                 if response.status_code != 404:
                     response.raise_for_status()
                     edition_payload = response.json()
+                    if isinstance(edition_payload, dict):
+                        edition_ddc = extract_openlibrary_ddc(
+                            edition_payload.get("dewey_decimal_class")
+                        )
+                        edition_lcc = extract_openlibrary_lcc(
+                            edition_payload.get("lc_classifications")
+                        )
                     candidate_work_id = _openlibrary_work_from_edition(
                         edition_payload, isbn13
                     )
@@ -5200,9 +5261,15 @@ async def refresh_read_work_identities(
                     int(read["id"]),
                 )
             )
+            if work_id and (edition_ddc is not None or edition_lcc is not None):
+                classification_updates.append(
+                    (int(read["id"]), edition_ddc, edition_lcc)
+                )
             matched += bool(work_id)
 
-    await asyncio.to_thread(_persist_read_work_identity_updates, updates)
+    await asyncio.to_thread(
+        _persist_read_work_identity_updates, updates, classification_updates
+    )
     return {
         "checked": len(batch),
         "matched": int(matched),
@@ -6281,6 +6348,9 @@ class ExistingReadReconciler:
                                 book_format=copy_item.get("book_format"),
                                 isbn=copy_item.get("isbn"),
                                 shelf_location=copy_item.get("shelf_location"),
+                                ddc=copy_item.get("ddc"),
+                                lcc=copy_item.get("lcc"),
+                                call_number=copy_item.get("call_number"),
                                 acquisition_source=copy_item.get("acquisition_source"),
                                 acquired_at=copy_item.get("acquired_at"),
                                 purchase_price=copy_item.get("purchase_price"),
@@ -6667,6 +6737,9 @@ class ExistingReadReconciler:
                                 book_format=copy_item.get("book_format"),
                                 isbn=copy_item.get("isbn"),
                                 shelf_location=copy_item.get("shelf_location"),
+                                ddc=copy_item.get("ddc"),
+                                lcc=copy_item.get("lcc"),
+                                call_number=copy_item.get("call_number"),
                                 acquisition_source=copy_item.get("acquisition_source"),
                                 acquired_at=copy_item.get("acquired_at"),
                                 purchase_price=copy_item.get("purchase_price"),
@@ -6694,6 +6767,9 @@ class ExistingReadReconciler:
                                 book_format=copy_item.get("book_format"),
                                 isbn=copy_item.get("isbn"),
                                 shelf_location=copy_item.get("shelf_location"),
+                                ddc=copy_item.get("ddc"),
+                                lcc=copy_item.get("lcc"),
+                                call_number=copy_item.get("call_number"),
                                 acquisition_source=copy_item.get("acquisition_source"),
                                 acquired_at=copy_item.get("acquired_at"),
                                 purchase_price=copy_item.get("purchase_price"),
@@ -7474,6 +7550,8 @@ def _persist_read_metadata_attempt(
     release_date: str,
     date_kind: str,
     checked_timestamp: str,
+    ddc: str | None = None,
+    lcc: str | None = None,
 ) -> int:
     with transaction() as con:
         current = con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
@@ -7535,6 +7613,10 @@ def _persist_read_metadata_attempt(
         new_cover = cover_url if cover_url and (not previous_cover or is_weak_cover_url(previous_cover)) else previous_cover
         new_release = previous_release or release_date
         new_date_kind = existing["date_kind"] if existing and previous_release else date_kind
+        previous_ddc = normalize_ddc(existing["ddc"]) if existing and "ddc" in existing.keys() else None
+        previous_lcc = normalize_lcc(existing["lcc"]) if existing and "lcc" in existing.keys() else None
+        new_ddc = normalize_ddc(ddc) or previous_ddc
+        new_lcc = normalize_lcc(lcc) or previous_lcc
         fields_added = {
             "description": bool(description and (not previous_description or description_upgrade)),
             "genres": merged_genres != previous_genres,
@@ -7581,8 +7663,9 @@ def _persist_read_metadata_attempt(
                 read_id,verified_work_id,identity_provider,identity_provider_id,
                 identity_evidence,metadata_provenance,identity_hash,
                 description,description_kind,genres,setting_places,setting_periods,
+                ddc,lcc,
                 cover_url,release_date,date_kind,metadata_checked_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(read_id) DO UPDATE SET
                 verified_work_id=excluded.verified_work_id,
                 identity_provider=excluded.identity_provider,
@@ -7594,6 +7677,8 @@ def _persist_read_metadata_attempt(
                 genres=excluded.genres,
                 setting_places=excluded.setting_places,
                 setting_periods=excluded.setting_periods,
+                ddc=excluded.ddc,
+                lcc=excluded.lcc,
                 cover_url=excluded.cover_url,
                 release_date=excluded.release_date,date_kind=excluded.date_kind,
                 metadata_checked_at=excluded.metadata_checked_at""",
@@ -7605,6 +7690,7 @@ def _persist_read_metadata_attempt(
                 json.dumps(merged_genres, ensure_ascii=False, separators=(",", ":")),
                 json.dumps(merged_setting_places, ensure_ascii=False, separators=(",", ":")),
                 json.dumps(merged_setting_periods, ensure_ascii=False, separators=(",", ":")),
+                new_ddc, new_lcc,
                 new_cover, new_release, new_date_kind, checked_timestamp,
             ),
         )
@@ -7864,6 +7950,8 @@ async def refresh_read_metadata(
             cover_url = safe_cover_url(metadata.get("cover_url", ""))
             release_date = str(metadata.get("release_date") or "")
             date_kind = str(metadata.get("date_kind") or "")
+            meta_ddc = normalize_ddc(metadata.get("ddc"))
+            meta_lcc = normalize_lcc(metadata.get("lcc"))
 
             updated += await asyncio.to_thread(
                 _persist_read_metadata_attempt,
@@ -7885,6 +7973,8 @@ async def refresh_read_metadata(
                 release_date,
                 date_kind,
                 checked_at(),
+                meta_ddc,
+                meta_lcc,
             )
 
     remaining = await asyncio.to_thread(read_metadata_refresh_remaining)
@@ -12404,6 +12494,10 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
                 resolved_page_count = parse_page_count(metadata.get("page_count"))
                 if parse_page_count(enriched.get("page_count")) is None and resolved_page_count is not None:
                     enriched["page_count"] = resolved_page_count
+                if normalize_ddc(enriched.get("ddc")) is None and normalize_ddc(metadata.get("ddc")) is not None:
+                    enriched["ddc"] = normalize_ddc(metadata.get("ddc"))
+                if normalize_lcc(enriched.get("lcc")) is None and normalize_lcc(metadata.get("lcc")) is not None:
+                    enriched["lcc"] = normalize_lcc(metadata.get("lcc"))
                 enriched["_metadata_provider"] = metadata.get("provider", "")
                 enriched["_metadata_provider_id"] = metadata.get("provider_id", "")
                 enriched["_metadata_work_id"] = metadata.get("work_id", "")
@@ -13573,6 +13667,8 @@ def _persist_missing_candidate_metadata(
                     metadata_retry_status=?,
                     setting_places=?,
                     setting_periods=?,
+                    ddc=COALESCE(?, ddc),
+                    lcc=COALESCE(?, lcc),
                     metadata_provider=CASE WHEN ?=1 AND ?!='' THEN ? ELSE metadata_provider END,
                     metadata_provider_id=CASE WHEN ?=1 AND ?!='' THEN ? ELSE metadata_provider_id END,
                     updated_at=CURRENT_TIMESTAMP
@@ -13583,6 +13679,8 @@ def _persist_missing_candidate_metadata(
                     metadata_retry_status,
                     setting_places_json,
                     setting_periods_json,
+                    normalize_ddc(item.get("ddc")),
+                    normalize_lcc(item.get("lcc")),
                     int(description_changed),
                     metadata_provider,
                     metadata_provider,
@@ -14096,7 +14194,9 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             scan_setting_periods = normalize_setting_facets(
                 item.get("setting_periods", []), limit=METADATA_SETTING_PERIOD_LIMIT
             )
-            if scan_setting_places or scan_setting_periods:
+            scan_ddc = normalize_ddc(item.get("ddc"))
+            scan_lcc = normalize_lcc(item.get("lcc"))
+            if scan_setting_places or scan_setting_periods or scan_ddc or scan_lcc:
                 existing_quality = con.execute(
                     "SELECT setting_places, setting_periods FROM candidate_quality WHERE candidate_id=?",
                     (candidate["id"],),
@@ -14121,11 +14221,15 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                     """UPDATE candidate_quality SET
                         setting_places=?,
                         setting_periods=?,
+                        ddc=COALESCE(?, ddc),
+                        lcc=COALESCE(?, lcc),
                         updated_at=CURRENT_TIMESTAMP
                     WHERE candidate_id=?""",
                     (
                         json.dumps(merged_scan_places, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(merged_scan_periods, ensure_ascii=False, separators=(",", ":")),
+                        scan_ddc,
+                        scan_lcc,
                         candidate["id"],
                     ),
                 )

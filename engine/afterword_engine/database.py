@@ -206,6 +206,7 @@ STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_MARKER = (
 BOOK_COMPONENTS_MIGRATION_VERSION = 87
 PREDICTION_IDENTITY_MIGRATION_VERSION = 88
 CATALOG_RATING_MIGRATION_VERSION = 89
+COPY_CALL_NUMBERS_MIGRATION_VERSION = 90
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3235,6 +3236,18 @@ MIGRATIONS = [
         """
         ALTER TABLE candidate_quality ADD COLUMN catalog_rating TEXT
             CHECK(catalog_rating IS NULL OR json_valid(catalog_rating));
+        """,
+    ),
+    (
+        COPY_CALL_NUMBERS_MIGRATION_VERSION,
+        """
+        ALTER TABLE read_metadata ADD COLUMN ddc TEXT;
+        ALTER TABLE read_metadata ADD COLUMN lcc TEXT;
+        ALTER TABLE candidate_quality ADD COLUMN ddc TEXT;
+        ALTER TABLE candidate_quality ADD COLUMN lcc TEXT;
+        ALTER TABLE book_copies ADD COLUMN ddc TEXT;
+        ALTER TABLE book_copies ADD COLUMN lcc TEXT;
+        ALTER TABLE book_copies ADD COLUMN call_number TEXT;
         """,
     ),
 ]

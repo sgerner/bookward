@@ -17,6 +17,14 @@
     type BookCopyInput,
   } from "#lib/book-copies.js";
   import {
+    MAX_CALL_NUMBER_LENGTH,
+    MAX_DDC_LENGTH,
+    MAX_LCC_LENGTH,
+    parseCallNumberPayload,
+    parseDdcPayload,
+    parseLccPayload,
+  } from "#lib/call-numbers.js";
+  import {
     COPY_CONDITION_LABELS,
     COPY_CONDITION_VALUES,
     INVENTORY_STATUS_LABELS,
@@ -54,6 +62,11 @@
     copyCount?: number;
     bookFormat?: BookFormat | null;
     isbn?: string | null;
+    workDdc?: string | null;
+    workLcc?: string | null;
+    effectiveDdc?: string | null;
+    effectiveLcc?: string | null;
+    effectiveCallNumber?: string | null;
     copiesPending?: boolean;
     copiesError?: string;
     onCreateCopy?: (input: BookCopyInput) => Promise<boolean>;
@@ -83,6 +96,11 @@
     copyCount = 0,
     bookFormat = null,
     isbn = null,
+    workDdc = null,
+    workLcc = null,
+    effectiveDdc = null,
+    effectiveLcc = null,
+    effectiveCallNumber = null,
     copiesPending = false,
     copiesError = "",
     onCreateCopy = undefined,
@@ -103,6 +121,9 @@
     book_format: BookFormat | null;
     isbn: string | null;
     shelf_location: string | null;
+    ddc: string | null;
+    lcc: string | null;
+    call_number: string | null;
     acquisition_source: string | null;
     acquired_at: string | null;
     purchase_price: string | null;
@@ -117,6 +138,9 @@
   let draftCopyFormat = $state("");
   let draftCopyIsbn = $state("");
   let draftCopyShelf = $state("");
+  let draftCopyDdc = $state("");
+  let draftCopyLcc = $state("");
+  let draftCopyCallNumber = $state("");
   let draftCopySource = $state("");
   let draftCopyAcquiredAt = $state("");
   let draftCopyPrice = $state("");
@@ -137,6 +161,9 @@
     draftCopyFormat = "";
     draftCopyIsbn = "";
     draftCopyShelf = "";
+    draftCopyDdc = "";
+    draftCopyLcc = "";
+    draftCopyCallNumber = "";
     draftCopySource = "";
     draftCopyAcquiredAt = "";
     draftCopyPrice = "";
@@ -154,6 +181,9 @@
       book_format: copy.book_format ?? null,
       isbn: copy.isbn ?? null,
       shelf_location: copy.shelf_location ?? null,
+      ddc: copy.ddc ?? null,
+      lcc: copy.lcc ?? null,
+      call_number: copy.call_number ?? null,
       acquisition_source: copy.acquisition_source ?? null,
       acquired_at: copy.acquired_at ?? null,
       purchase_price: copy.purchase_price ?? null,
@@ -163,6 +193,9 @@
     draftCopyFormat = copy.book_format ?? "";
     draftCopyIsbn = copy.isbn ?? "";
     draftCopyShelf = copy.shelf_location ?? "";
+    draftCopyDdc = copy.ddc ?? "";
+    draftCopyLcc = copy.lcc ?? "";
+    draftCopyCallNumber = copy.call_number ?? "";
     draftCopySource = copy.acquisition_source ?? "";
     draftCopyAcquiredAt = copy.acquired_at ?? "";
     draftCopyPrice = copy.purchase_price ?? "";
@@ -200,6 +233,21 @@
       localCopyError = shelfRes.message;
       return;
     }
+    const ddcRes = parseDdcPayload(draftCopyDdc || null);
+    if (!ddcRes.ok) {
+      localCopyError = ddcRes.message;
+      return;
+    }
+    const lccRes = parseLccPayload(draftCopyLcc || null);
+    if (!lccRes.ok) {
+      localCopyError = lccRes.message;
+      return;
+    }
+    const callNumberRes = parseCallNumberPayload(draftCopyCallNumber || null);
+    if (!callNumberRes.ok) {
+      localCopyError = callNumberRes.message;
+      return;
+    }
     const sourceRes = parseAcquisitionSourcePayload(draftCopySource || null);
     if (!sourceRes.ok) {
       localCopyError = sourceRes.message;
@@ -230,6 +278,9 @@
       book_format: fmtRes.value,
       isbn: isbnRes.value,
       shelf_location: shelfRes.value,
+      ddc: ddcRes.value,
+      lcc: lccRes.value,
+      call_number: callNumberRes.value,
       acquisition_source: sourceRes.value,
       acquired_at: acquiredRes.value,
       purchase_price: priceRes.value,
@@ -257,6 +308,24 @@
         parsedFields.shelf_location !== editingCopyBaseline.shelf_location
       ) {
         patch.shelf_location = parsedFields.shelf_location;
+      }
+      if (
+        !editingCopyBaseline ||
+        parsedFields.ddc !== editingCopyBaseline.ddc
+      ) {
+        patch.ddc = parsedFields.ddc;
+      }
+      if (
+        !editingCopyBaseline ||
+        parsedFields.lcc !== editingCopyBaseline.lcc
+      ) {
+        patch.lcc = parsedFields.lcc;
+      }
+      if (
+        !editingCopyBaseline ||
+        parsedFields.call_number !== editingCopyBaseline.call_number
+      ) {
+        patch.call_number = parsedFields.call_number;
       }
       if (
         !editingCopyBaseline ||
@@ -757,6 +826,20 @@
               .join(" · ")}
           </p>
         {/if}
+        {#if effectiveCallNumber || effectiveDdc || effectiveLcc || workDdc || workLcc}
+          <p
+            data-book-copy-default-classification={`${scope}-${itemId}`}
+            class="mt-1 text-[11px] text-surface-600-400"
+          >
+            {[
+              effectiveCallNumber ? `Call # ${effectiveCallNumber}` : null,
+              effectiveDdc || workDdc ? `DDC ${effectiveDdc || workDdc}` : null,
+              effectiveLcc || workLcc ? `LCC ${effectiveLcc || workLcc}` : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
+        {/if}
         <p class="mt-1 text-[11px] text-surface-600-400">
           Add another copy to track multiple editions, formats, or shelf locations under this work.
         </p>
@@ -796,6 +879,28 @@
                     copy.acquisition_source,
                     copy.acquired_at,
                     copy.purchase_price,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
+              {/if}
+              {#if copy.call_number || copy.ddc || copy.lcc || (copy.is_primary && (workDdc || workLcc))}
+                <p
+                  data-book-copy-classification={`${scope}-${itemId}-${copy.id}`}
+                  class="text-[11px] text-surface-600-400"
+                >
+                  {[
+                    copy.call_number ? `Call # ${copy.call_number}` : null,
+                    copy.ddc
+                      ? `DDC ${copy.ddc}`
+                      : copy.is_primary && workDdc
+                        ? `DDC ${workDdc} (work default)`
+                        : null,
+                    copy.lcc
+                      ? `LCC ${copy.lcc}`
+                      : copy.is_primary && workLcc
+                        ? `LCC ${workLcc} (work default)`
+                        : null,
                   ]
                     .filter(Boolean)
                     .join(" · ")}
@@ -945,6 +1050,62 @@
               maxlength={MAX_ACQUISITION_SOURCE_LENGTH}
               placeholder="Powell's, Libro.fm, Gift"
               bind:value={draftCopySource}
+              readonly={copiesPending}
+              class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+            />
+          </div>
+        </div>
+        <div class="grid gap-2 sm:grid-cols-3">
+          <div>
+            <label
+              for={`copy-ddc-${scope}-${itemId}`}
+              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            >
+              Dewey (DDC)
+            </label>
+            <input
+              id={`copy-ddc-${scope}-${itemId}`}
+              data-book-copy-ddc-input={`${scope}-${itemId}`}
+              type="text"
+              maxlength={MAX_DDC_LENGTH}
+              placeholder={workDdc ? `Default: ${workDdc}` : "e.g. 813.54"}
+              bind:value={draftCopyDdc}
+              readonly={copiesPending}
+              class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+            />
+          </div>
+          <div>
+            <label
+              for={`copy-lcc-${scope}-${itemId}`}
+              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            >
+              Library of Congress (LCC)
+            </label>
+            <input
+              id={`copy-lcc-${scope}-${itemId}`}
+              data-book-copy-lcc-input={`${scope}-${itemId}`}
+              type="text"
+              maxlength={MAX_LCC_LENGTH}
+              placeholder={workLcc ? `Default: ${workLcc}` : "e.g. PS3562.E42"}
+              bind:value={draftCopyLcc}
+              readonly={copiesPending}
+              class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+            />
+          </div>
+          <div>
+            <label
+              for={`copy-call-number-${scope}-${itemId}`}
+              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            >
+              Call number
+            </label>
+            <input
+              id={`copy-call-number-${scope}-${itemId}`}
+              data-book-copy-call-number-input={`${scope}-${itemId}`}
+              type="text"
+              maxlength={MAX_CALL_NUMBER_LENGTH}
+              placeholder="e.g. FIC LEG, SF 813"
+              bind:value={draftCopyCallNumber}
               readonly={copiesPending}
               class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
             />
