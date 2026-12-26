@@ -3,8 +3,9 @@
 A background job asks Claude how the reader would rate each unscored
 recommendation and whether they would save it, using their full rating history
 and past save/reject decisions. Predictions are saved, so ranking never waits
-on the API and a book is paid for once. The history is a cached prompt prefix shared by every batch, and spending across all profiles
-stops at ``llm_scoring_monthly_budget_usd``.
+on the API. Switching the model or prompt policy invalidates saved predictions.
+The history is a cached prompt prefix shared by every batch, and spending
+across all profiles stops at ``llm_scoring_monthly_budget_usd``.
 """
 
 from __future__ import annotations
@@ -170,6 +171,11 @@ def _prediction_model(model: str, taste_enabled: bool | None = None) -> str:
     return model
 
 
+def configured_prediction_policy() -> str | None:
+    """Policy key shared by prediction lookups, score freshness and audit."""
+    return _prediction_model(settings.llm_scoring_model) if scoring_enabled() else None
+
+
 def build_request(
     model: str,
     history: list[dict[str, Any]],
@@ -261,7 +267,13 @@ def parse_predictions(
 ) -> dict[int, tuple[float, float | None]]:
     """Return (rating, save chance) by candidate id, or nothing for an unusable response."""
     if response.stop_reason != "end_turn":
-        LOGGER.warning("LLM scoring batch was unusable: %s", response.stop_reason)
+        usage = getattr(response, "usage", None)
+        LOGGER.warning(
+            "LLM scoring batch was unusable: %s (input_tokens=%s, output_tokens=%s)",
+            response.stop_reason,
+            getattr(usage, "input_tokens", None),
+            getattr(usage, "output_tokens", None),
+        )
         return {}
     text = "".join(block.text for block in response.content if block.type == "text")
     try:
@@ -565,7 +577,8 @@ def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
     saved predictions. The save chance is ignored for books already saved or
     imported.
     """
-    if not scoring_enabled() or not candidates:
+    policy = configured_prediction_policy()
+    if policy is None or not candidates:
         return
     if not rows(
         "SELECT 1 FROM reads WHERE rating > 0 AND rating <= 5 "
@@ -584,9 +597,18 @@ def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
             "AS save_chance,c.status FROM predicted_ratings p "
             "JOIN candidates c ON c.id=p.candidate_id "
             "WHERE p.model=? AND p.predicted_rating IS NOT NULL",
-            (_prediction_model(settings.llm_scoring_model),),
+            (policy,),
         )
     }
+    apply_predictions(candidates, saved, policy)
+
+
+def apply_predictions(
+    candidates: list[dict[str, Any]],
+    saved: dict[int, tuple[float, float | None, str]],
+    policy: str,
+) -> None:
+    """Center validated predictions on the available pool, including in offline comparisons."""
     if not saved:
         return
     discover = [
@@ -611,6 +633,7 @@ def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
         adjustment = rating_adjustment
         if save_adjustment is not None:
             adjustment += save_adjustment
+        candidate["prediction_policy"] = policy
         candidate["llm_predicted_rating"] = rating
         candidate["llm_rating_adjustment"] = round(rating_adjustment, 2)
         if chance is not None and save_adjustment is not None:

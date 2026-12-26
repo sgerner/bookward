@@ -569,11 +569,14 @@ def test_a_failed_job_does_not_lift_the_weekly_throttle(library, monkeypatch):
     assert llm_scoring.queue_llm_scoring_if_needed() is None
 
 
-def test_unusable_responses_are_paid_for_but_not_saved(library):
+def test_unusable_responses_are_paid_for_but_not_saved(library, caplog):
     result = refresh(api([], [(1, 4.0)], stop_reason="max_tokens"))
     assert result["scored"] == 0
     assert "score_job_id" not in result
     assert spent() > 0
+    assert "max_tokens" in caplog.text
+    assert "output_tokens=" in caplog.text
+    assert "Alpha" not in caplog.text
 
 
 def test_ambiguous_book_numbers_never_replace_another_prediction(library):
@@ -1059,6 +1062,7 @@ def test_attach_llm_scores_attaches_component_deltas_and_omits_save_for_saved_bo
     llm_scoring.attach_llm_scores(candidates)
     alpha, beta, gamma = candidates
 
+    assert all(book["prediction_policy"] == MODEL for book in candidates)
     assert alpha["llm_predicted_rating"] == pytest.approx(4.7)
     assert alpha["llm_rating_adjustment"] == 11.0
     assert alpha["llm_save_chance"] == 15.0
@@ -1125,6 +1129,7 @@ def test_opposing_rating_and_save_chance_explanations_and_replay_parity(library)
 
     with connect() as con:
         batch = load_scoring_batch(con, after["Alpha"]["score_batch_id"])
+    assert {q["prediction_policy"] for q in batch["decision"]["candidate_inputs"]} == {MODEL}
     assert verify_scoring_batch_replay(batch)["matches_archived"] is True
 
 
