@@ -27,6 +27,7 @@ from .book_copies import (
 )
 from .book_format import normalize_book_format
 from .book_relationships import reparent_book_relationships_in_connection
+from .covers import user_safe_cover_url, validate_user_cover_url
 from .custom_lists import (
     MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
     _compact_list_positions_in_connection,
@@ -1001,6 +1002,26 @@ def merge_reading_history_entries(
     else:
         next_audio_minutes = None
 
+    has_custom_cover_url_col = "custom_cover_url" in keeper_row
+    if "custom_cover_url" in overrides:
+        try:
+            next_custom_cover_url = validate_user_cover_url(
+                overrides["custom_cover_url"]
+            )
+        except ValueError as exc:
+            raise DuplicateMergeError(str(exc)) from exc
+    elif has_custom_cover_url_col:
+        next_custom_cover_url = next(
+            (
+                cover_val
+                for row in all_rows
+                if (cover_val := user_safe_cover_url(row.get("custom_cover_url")))
+            ),
+            None,
+        )
+    else:
+        next_custom_cover_url = None
+
     # Pre-validate scalar overrides and conflict-prone note merges before any DB mutation.
     next_title = (
         str(overrides["title"]).strip()
@@ -1696,6 +1717,9 @@ def merge_reading_history_entries(
     if has_audio_minutes_col:
         update_assignments.append("audio_minutes=?")
         update_params.append(next_audio_minutes)
+    if has_custom_cover_url_col:
+        update_assignments.append("custom_cover_url=?")
+        update_params.append(next_custom_cover_url)
     update_params.append(keeper_id)
 
     keeper_isbn_before = str(keeper_row.get("isbn") or "").strip() or None
