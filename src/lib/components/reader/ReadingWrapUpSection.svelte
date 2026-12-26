@@ -236,7 +236,7 @@
   function shiftDeltaToneClass(delta: number): string {
     if (delta > 0) return "font-semibold text-primary-700-300";
     if (delta < 0) return "font-semibold text-warning-700-300";
-    return "text-surface-600-400";
+    return "text-surface-700-300";
   }
 
   function swapSegments() {
@@ -327,7 +327,7 @@
     <div class="flex min-w-0 flex-wrap items-center gap-2">
       <Calendar
         size={15}
-        class="shrink-0 text-primary-600-400"
+        class="shrink-0 text-primary-700-300"
         aria-hidden="true"
       />
       <h3 class="text-sm font-semibold text-surface-950-50">Year in review</h3>
@@ -344,7 +344,7 @@
           {/if}
         </span>
       {:else}
-        <span class="text-xs text-surface-600-400">
+        <span class="text-xs text-surface-700-300">
           Add completion dates to review your reading year
         </span>
       {/if}
@@ -380,7 +380,7 @@
         role="tablist"
         aria-label="Reading wrap-up view"
         data-wrap-up-mode-switch
-        class="inline-flex flex-wrap gap-1 rounded-xl border border-surface-300-700/50 bg-surface-100-900/70 p-1 print:hidden"
+        class="inline-flex flex-wrap gap-1 rounded-container bg-surface-500/10 p-1 print:hidden"
       >
         <button
           bind:this={yearTabEl}
@@ -463,7 +463,7 @@
         >
           <div
             data-segment-compare-controls
-            class="flex flex-wrap items-end justify-between gap-3 rounded-xl border border-surface-300-700/40 bg-surface-100-900/50 p-3 print:hidden"
+            class="flex flex-wrap items-end justify-between gap-3 rounded-container bg-surface-500/10 p-3 print:hidden"
           >
             <div class="flex min-w-0 flex-wrap items-end gap-2.5">
               <div class="flex min-w-0 flex-col gap-1">
@@ -495,7 +495,7 @@
               <button
                 type="button"
                 data-segment-compare-swap
-                class="btn btn-xs btn-reflow focus-ring min-h-10 preset-tonal-surface border border-surface-300-700/60"
+                class="btn btn-xs btn-reflow focus-ring min-h-10 preset-tonal-surface border-surface-300-700/60"
                 aria-label="Swap Segment A and Segment B"
                 onclick={swapSegments}
               >
@@ -552,7 +552,7 @@
           {#if segA.coverageNotice || segB.coverageNotice}
             <div
               data-segment-compare-notices
-              class="space-y-1.5 rounded-xl border border-warning-500/40 bg-warning-500/10 p-3 text-xs text-surface-900-100"
+              class="space-y-1.5 rounded-container bg-warning-500/10 p-3 text-xs text-surface-900-100"
               role="note"
             >
               {#if segA.coverageNotice}
@@ -572,7 +572,7 @@
 
           <div
             data-segment-compare-summary
-            class="space-y-2.5 rounded-xl border border-primary-500/35 bg-primary-500/5 p-3.5"
+            class="space-y-2.5 rounded-container bg-primary-500/5 p-3.5"
           >
             <div class="flex flex-wrap items-baseline justify-between gap-2">
               <h4 class="text-xs font-semibold text-surface-950-50">
@@ -586,7 +586,7 @@
             <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
               <div
                 data-segment-summary-stat="books"
-                class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs tabular-nums"
+                class="rounded-container bg-surface-500/10 p-2.5 text-xs tabular-nums"
               >
                 <p class="font-medium text-surface-700-300">Books</p>
                 <p class="mt-0.5 text-base font-semibold text-surface-950-50">
@@ -599,7 +599,7 @@
 
               <div
                 data-segment-summary-stat="pages"
-                class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs tabular-nums"
+                class="rounded-container bg-surface-500/10 p-2.5 text-xs tabular-nums"
               >
                 <p class="font-medium text-surface-700-300">Average pages</p>
                 <p class="mt-0.5 text-base font-semibold text-surface-950-50">
@@ -620,7 +620,7 @@
 
               <div
                 data-segment-summary-stat="rating"
-                class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs tabular-nums"
+                class="rounded-container bg-surface-500/10 p-2.5 text-xs tabular-nums"
               >
                 <p class="font-medium text-surface-700-300">Average rating</p>
                 <p class="mt-0.5 text-base font-semibold text-surface-950-50">
@@ -644,7 +644,7 @@
           {#if segA.bookCount === 0 || segB.bookCount === 0}
             <p
               data-segment-compare-empty
-              class="text-reflow rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3 text-xs text-surface-700-300"
+              class="text-reflow rounded-container bg-surface-500/10 p-3 text-xs text-surface-700-300"
             >
               {#if segA.bookCount === 0 && segB.bookCount === 0}
                 Both {segA.label} and {segB.label} currently have 0 loaded books.
@@ -663,11 +663,11 @@
             {#each segmentShiftCards as card (card.key)}
               <div
                 data-segment-shift-card={card.key}
-                class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5 text-xs"
+                class="rounded-container bg-surface-500/10 p-3.5 text-xs"
               >
                 <div class="mb-2 flex items-baseline justify-between gap-2">
                   <h4 class="font-semibold text-surface-950-50">{card.title}</h4>
-                  <span class="text-[11px] text-surface-600-400">
+                  <span class="text-xs text-surface-700-300">
                     Largest share gap
                   </span>
                 </div>
@@ -689,7 +689,7 @@
                             {formatSignedPp(shift.percentageDelta)}
                           </span>
                         </div>
-                        <div class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-[11px] text-surface-700-300">
+                        <div class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-xs text-surface-700-300">
                           <span>
                             {shift.segmentACount.toLocaleString("en-US")} ({shift.segmentAPercentage.toFixed(1)}%)
                             vs
@@ -722,7 +722,7 @@
       {#if wrapUp}
         <div
           data-wrap-up-controls
-          class="flex flex-wrap items-end justify-between gap-3 rounded-xl border border-surface-300-700/40 bg-surface-100-900/50 p-3 print:hidden"
+          class="flex flex-wrap items-end justify-between gap-3 rounded-container bg-surface-500/10 p-3 print:hidden"
         >
           <div class="flex flex-wrap items-end gap-3">
             <div class="flex flex-col gap-1">
@@ -786,7 +786,7 @@
             <button
               type="button"
               data-wrap-up-print
-              class="btn btn-xs btn-reflow focus-ring min-h-10 preset-tonal-surface border border-surface-300-700/60"
+              class="btn btn-xs btn-reflow focus-ring min-h-10 preset-tonal-surface border-surface-300-700/60"
               onclick={handlePrintWrapUp}
             >
               <Printer size={14} aria-hidden="true" />
@@ -816,7 +816,7 @@
             baselineWrapUp.totalListeningMinutes > 0}
           <div
             data-wrap-up-comparison
-            class="space-y-3 rounded-xl border border-primary-500/35 bg-primary-500/5 p-3.5"
+            class="space-y-3 rounded-container bg-primary-500/5 p-3.5"
           >
             <div class="flex flex-wrap items-baseline justify-between gap-2">
               <h4 class="text-xs font-semibold text-surface-950-50">
@@ -833,7 +833,7 @@
             >
               <div
                 data-wrap-up-delta="completions"
-                class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs tabular-nums"
+                class="rounded-container bg-surface-500/10 p-2.5 text-xs tabular-nums"
               >
                 <p class="font-medium text-surface-700-300">Completions</p>
                 <p class="mt-0.5 text-base font-semibold text-surface-950-50">
@@ -847,7 +847,7 @@
 
               <div
                 data-wrap-up-delta="pages"
-                class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs tabular-nums"
+                class="rounded-container bg-surface-500/10 p-2.5 text-xs tabular-nums"
               >
                 <p class="font-medium text-surface-700-300">Pages read</p>
                 <p class="mt-0.5 text-base font-semibold text-surface-950-50">
@@ -861,7 +861,7 @@
               {#if showListeningDelta}
                 <div
                   data-wrap-up-delta="listening"
-                  class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs tabular-nums"
+                  class="rounded-container bg-surface-500/10 p-2.5 text-xs tabular-nums"
                 >
                   <p class="font-medium text-surface-700-300">Listening time</p>
                   <p class="mt-0.5 text-base font-semibold text-surface-950-50">
@@ -875,7 +875,7 @@
 
               <div
                 data-wrap-up-delta="rating"
-                class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs tabular-nums"
+                class="rounded-container bg-surface-500/10 p-2.5 text-xs tabular-nums"
               >
                 <p class="font-medium text-surface-700-300">Average rating</p>
                 <p class="mt-0.5 text-base font-semibold text-surface-950-50">
@@ -895,7 +895,7 @@
                 {#if activeFormatShifts.length > 0}
                   <div
                     data-wrap-up-comparison-formats
-                    class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs"
+                    class="rounded-container bg-surface-500/10 p-2.5 text-xs"
                   >
                     <p class="mb-1.5 font-semibold text-surface-950-50">
                       Format mix shift
@@ -916,7 +916,7 @@
                 {#if activeMoodShifts.length > 0}
                   <div
                     data-wrap-up-comparison-moods
-                    class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs"
+                    class="rounded-container bg-surface-500/10 p-2.5 text-xs"
                   >
                     <p class="mb-1.5 font-semibold text-surface-950-50">
                       Top mood shifts
@@ -937,7 +937,7 @@
                 {#if activePaceShifts.length > 0}
                   <div
                     data-wrap-up-comparison-pace
-                    class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2.5 text-xs"
+                    class="rounded-container bg-surface-500/10 p-2.5 text-xs"
                   >
                     <p class="mb-1.5 font-semibold text-surface-950-50">
                       Pace shift
@@ -964,7 +964,7 @@
           data-wrap-up-headlines
         >
           <div
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+            class="rounded-container bg-surface-500/10 p-3"
             data-wrap-up-stat="completions"
           >
             <p class="text-xs font-medium text-surface-700-300">Completions</p>
@@ -982,7 +982,7 @@
           </div>
 
           <div
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+            class="rounded-container bg-surface-500/10 p-3"
             data-wrap-up-stat="pages"
           >
             <p class="text-xs font-medium text-surface-700-300">Pages read</p>
@@ -1002,7 +1002,7 @@
           </div>
 
           <div
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+            class="rounded-container bg-surface-500/10 p-3"
             data-wrap-up-stat="rating"
           >
             <p class="text-xs font-medium text-surface-700-300">Average rating</p>
@@ -1018,7 +1018,7 @@
           </div>
 
           <div
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+            class="rounded-container bg-surface-500/10 p-3"
             data-wrap-up-stat="busiest-month"
           >
             <p class="text-xs font-medium text-surface-700-300">Busiest month</p>
@@ -1036,7 +1036,7 @@
           </div>
           {#if wrapUp.completionsWithAudioMinutes > 0}
             <div
-              class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+              class="rounded-container bg-surface-500/10 p-3"
               data-wrap-up-stat="listening"
             >
               <p class="text-xs font-medium text-surface-700-300">
@@ -1062,7 +1062,7 @@
             (wrapUp.goalProgress.hoursTarget !== null ? 1 : 0)}
           <div
             data-wrap-up-goal
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+            class="rounded-container bg-surface-500/10 p-3"
           >
             <p class="mb-2 text-xs font-semibold text-surface-950-50">
               {wrapUp.year} goal progress
@@ -1153,7 +1153,7 @@
 
         <div
           data-wrap-up-monthly
-          class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+          class="rounded-container bg-surface-500/10 p-3.5"
         >
           <div class="mb-3 flex flex-wrap items-baseline justify-between gap-2">
             <h4 class="text-xs font-semibold text-surface-950-50">
@@ -1202,7 +1202,7 @@
                     ></div>
                   </div>
                   <span
-                    class={`text-[11px] ${isSelectedMonth ? "font-semibold text-surface-950-50" : "text-surface-700-300"}`}
+                    class={`text-xs ${isSelectedMonth ? "font-semibold text-surface-950-50" : "text-surface-700-300"}`}
                   >
                     {bucket.shortLabel}
                   </span>
@@ -1283,7 +1283,7 @@
                 aria-hidden="true"
               >
                 {#each monthlyCalendar.weekdayLabels as weekday (weekday)}
-                  <span class="text-[11px] font-medium text-surface-600-400">
+                  <span class="text-xs font-medium text-surface-700-300">
                     {weekday}
                   </span>
                 {/each}
@@ -1302,9 +1302,9 @@
                   {:else if cell.books.length === 0}
                     <div
                       data-wrap-up-calendar-empty-day={cell.date}
-                      class="flex min-h-14 flex-col justify-between rounded-lg border border-surface-300-700/25 bg-surface-100-900/30 p-1 sm:min-h-20 sm:p-1.5"
+                      class="flex min-h-14 flex-col justify-between rounded-container bg-surface-500/10 p-1 sm:min-h-20 sm:p-1.5"
                     >
-                      <span class="text-[11px] text-surface-600-400 tabular-nums">
+                      <span class="text-xs text-surface-700-300 tabular-nums">
                         {cell.dayOfMonth}
                       </span>
                     </div>
@@ -1319,21 +1319,21 @@
                       aria-pressed={selectedDayDate === cell.date}
                       aria-expanded={selectedDayDate === cell.date}
                       aria-label={`${monthlyCalendar.monthLabel} ${cell.dayOfMonth}, ${monthlyCalendar.yearString}: ${cell.books.length} ${cell.books.length === 1 ? "book" : "books"} finished — ${firstBook.title}${cell.overflowCount > 0 ? ` and ${cell.overflowCount} more` : ""}`}
-                      class={`focus-ring group relative flex min-h-14 flex-col items-center justify-center overflow-hidden rounded-lg border p-1 transition-colors motion-reduce:transition-none sm:min-h-20 ${selectedDayDate === cell.date ? "border-primary-500 bg-primary-500/12 ring-2 ring-primary-500/40" : "border-surface-300-700/60 bg-surface-100-900/60 hover:border-primary-500/60 hover:bg-surface-200-800/60"}`}
+                      class={`focus-ring group relative flex min-h-14 flex-col items-center justify-center overflow-hidden rounded-container p-1 transition-colors motion-reduce:transition-none sm:min-h-20 ${selectedDayDate === cell.date ? "border-primary-500 bg-primary-500/12 ring-2 ring-primary-500/40" : "border-surface-300-700/60 bg-surface-100-900/60 hover:border-primary-500/60 hover:bg-surface-200-800/60"}`}
                       onclick={() => cell.date && toggleCalendarDay(cell.date)}
                     >
-                      <span class="absolute top-1 left-1 z-10 rounded bg-surface-950/75 px-1 py-0.5 text-[10px] leading-none font-semibold text-surface-50 tabular-nums">
+                      <span class="absolute top-1 left-1 z-10 rounded bg-surface-950/75 px-1 py-0.5 text-xs leading-none font-semibold text-surface-50 tabular-nums">
                         {cell.dayOfMonth}
                       </span>
                       {#if cell.overflowCount > 0}
                         <span
                           data-wrap-up-calendar-overflow
-                          class="absolute right-1 bottom-1 z-10 rounded-full bg-primary-600 px-1.5 py-0.5 text-[10px] leading-none font-bold text-white tabular-nums shadow-xs"
+                          class="absolute right-1 bottom-1 z-10 rounded-full bg-primary-600 px-1.5 py-0.5 text-xs leading-none font-bold text-white tabular-nums shadow-xs"
                         >
                           +{cell.overflowCount}
                         </span>
                       {/if}
-                      <div class="relative aspect-[2/3] w-9 overflow-hidden rounded border border-surface-300-700/50 bg-surface-200-800 sm:w-11">
+                      <div class="relative aspect-[2/3] w-9 overflow-hidden rounded-container bg-surface-500/10 sm:w-11">
                         {#if showCoverImage && firstBook.coverUrl}
                           <img
                             src={firstBook.coverUrl}
@@ -1367,7 +1367,7 @@
               {#if selectedDayCell}
                 <div
                   data-wrap-up-calendar-day-detail={selectedDayCell.date}
-                  class="mt-3 rounded-xl border border-primary-500/35 bg-surface-100-900/75 p-3"
+                  class="mt-3 rounded-container bg-surface-500/10 p-3"
                 >
                   <div class="mb-2 flex items-center justify-between gap-2">
                     <p class="text-xs font-semibold text-surface-950-50">
@@ -1397,9 +1397,9 @@
                       )}
                       <li
                         data-wrap-up-calendar-detail-item
-                        class="flex items-center gap-2.5 rounded-lg border border-surface-300-700/40 bg-surface-50-950/70 p-2 text-xs"
+                        class="flex items-center gap-2.5 rounded-container bg-surface-500/10 p-2 text-xs"
                       >
-                        <div class="relative aspect-[2/3] w-8 shrink-0 overflow-hidden rounded border border-surface-300-700/50 bg-surface-200-800">
+                        <div class="relative aspect-[2/3] w-8 shrink-0 overflow-hidden rounded-container bg-surface-500/10">
                           {#if showDetailCover && book.coverUrl}
                             <img
                               src={book.coverUrl}
@@ -1413,7 +1413,7 @@
                           {:else}
                             <div
                               data-wrap-up-calendar-fallback
-                              class="flex h-full w-full items-center justify-center bg-gradient-to-br from-primary-500/20 to-surface-300-700/60 text-[11px] font-bold text-surface-950-50"
+                              class="flex h-full w-full items-center justify-center bg-gradient-to-br from-primary-500/20 to-surface-300-700/60 text-xs font-bold text-surface-950-50"
                             >
                               {book.titleInitials}
                             </div>
@@ -1431,7 +1431,7 @@
                           {#if book.isReread}
                             <span
                               data-wrap-up-calendar-reread
-                              class="rounded-full bg-primary-500/15 px-2 py-0.5 text-[11px] font-medium text-primary-700-300"
+                              class="rounded-full bg-primary-500/15 px-2 py-0.5 text-xs font-medium text-primary-700-300"
                             >
                               Reread
                             </span>
@@ -1470,7 +1470,7 @@
                             · {book.author}
                           </span>
                           {#if book.isReread}
-                            <span class="ml-1 rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-medium text-primary-700-300">
+                            <span class="ml-1 rounded-full bg-primary-500/15 px-1.5 py-0.5 text-xs font-medium text-primary-700-300">
                               Reread
                             </span>
                           {/if}
@@ -1503,7 +1503,7 @@
         <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
           <div
             data-wrap-up-format-mix
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+            class="rounded-container bg-surface-500/10 p-3.5"
           >
             <h4 class="mb-2.5 text-xs font-semibold text-surface-950-50">
               Format mix
@@ -1538,7 +1538,7 @@
 
           <div
             data-wrap-up-ownership
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+            class="rounded-container bg-surface-500/10 p-3.5"
           >
             <h4 class="mb-2.5 text-xs font-semibold text-surface-950-50">
               Ownership split
@@ -1586,7 +1586,7 @@
         <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
           <div
             data-wrap-up-moods
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+            class="rounded-container bg-surface-500/10 p-3.5"
           >
             <h4 class="mb-2.5 text-xs font-semibold text-surface-950-50">
               Moods
@@ -1625,7 +1625,7 @@
 
           <div
             data-wrap-up-pace
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+            class="rounded-container bg-surface-500/10 p-3.5"
           >
             <h4 class="mb-2.5 text-xs font-semibold text-surface-950-50">
               Pace
@@ -1667,14 +1667,14 @@
 
         <div
           data-wrap-up-world-coverage
-          class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+          class="rounded-container bg-surface-500/10 p-3.5"
         >
           <div class="mb-2.5 flex flex-wrap items-baseline justify-between gap-2">
             <h4 class="text-xs font-semibold text-surface-950-50">
               World &amp; translation coverage
             </h4>
             {#if wrapUp.worldCoverage.hasAnyCoverage}
-              <p class="text-[11px] text-surface-700-300 tabular-nums" data-wrap-up-world-coverage-stats>
+              <p class="text-xs text-surface-700-300 tabular-nums" data-wrap-up-world-coverage-stats>
                 {wrapUp.worldCoverage.translatedCount} translated ({Math.round(wrapUp.worldCoverage.translatedPercentage)}%) · {wrapUp.worldCoverage.distinctLanguageCount} {wrapUp.worldCoverage.distinctLanguageCount === 1 ? "language" : "languages"} · {wrapUp.worldCoverage.distinctCountryCount} {wrapUp.worldCoverage.distinctCountryCount === 1 ? "country" : "countries"} · {wrapUp.worldCoverage.coveredRegionCount}/6 regions
               </p>
             {/if}
@@ -1683,7 +1683,7 @@
             <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
               <div class="space-y-2.5">
                 <div>
-                  <p class="mb-1 text-[11px] font-medium text-surface-700-300">Languages</p>
+                  <p class="mb-1 text-xs font-medium text-surface-700-300">Languages</p>
                   {#if wrapUp.worldCoverage.topLanguages.length > 0}
                     <div class="flex flex-wrap gap-1.5" data-wrap-up-top-languages>
                       {#each wrapUp.worldCoverage.topLanguages as lang (lang.name)}
@@ -1693,11 +1693,11 @@
                       {/each}
                     </div>
                   {:else}
-                    <p class="text-xs text-surface-600-400">No original languages tagged for {wrapUp.year}.</p>
+                    <p class="text-xs text-surface-700-300">No original languages tagged for {wrapUp.year}.</p>
                   {/if}
                 </div>
                 <div>
-                  <p class="mb-1 text-[11px] font-medium text-surface-700-300">Countries</p>
+                  <p class="mb-1 text-xs font-medium text-surface-700-300">Countries</p>
                   {#if wrapUp.worldCoverage.topCountries.length > 0}
                     <div class="flex flex-wrap gap-1.5" data-wrap-up-top-countries>
                       {#each wrapUp.worldCoverage.topCountries as entry (entry.name)}
@@ -1707,12 +1707,12 @@
                       {/each}
                     </div>
                   {:else}
-                    <p class="text-xs text-surface-600-400">No countries tagged for {wrapUp.year}.</p>
+                    <p class="text-xs text-surface-700-300">No countries tagged for {wrapUp.year}.</p>
                   {/if}
                 </div>
               </div>
               <div class="space-y-1.5" data-wrap-up-world-regions>
-                <p class="text-[11px] font-medium text-surface-700-300">Regions covered</p>
+                <p class="text-xs font-medium text-surface-700-300">Regions covered</p>
                 {#each wrapUp.worldCoverage.regions as region (region.region)}
                   <div class="space-y-1" data-wrap-up-region={region.region}>
                     <div class="flex items-center justify-between gap-2 text-xs tabular-nums">
@@ -1744,7 +1744,7 @@
         <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
           <div
             data-wrap-up-highlights
-            class="space-y-3 rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+            class="space-y-3 rounded-container bg-surface-500/10 p-3.5"
           >
             <h4 class="text-xs font-semibold text-surface-950-50">
               Yearly highlights
@@ -1752,7 +1752,7 @@
 
             {#if wrapUp.highestRatedBooks.length > 0}
               <div data-wrap-up-highest-rated>
-                <p class="mb-1 text-[11px] font-medium text-surface-700-300">
+                <p class="mb-1 text-xs font-medium text-surface-700-300">
                   Highest-rated reads
                 </p>
                 <ul class="space-y-1 text-xs">
@@ -1777,7 +1777,7 @@
                   data-wrap-up-longest
                   class="rounded-lg bg-surface-200-800/50 p-2 text-xs"
                 >
-                  <p class="text-[11px] font-medium text-surface-700-300">
+                  <p class="text-xs font-medium text-surface-700-300">
                     Longest book
                   </p>
                   <p class="text-reflow mt-0.5 font-medium text-surface-950-50">
@@ -1792,7 +1792,7 @@
                     data-wrap-up-shortest
                     class="rounded-lg bg-surface-200-800/50 p-2 text-xs"
                   >
-                    <p class="text-[11px] font-medium text-surface-700-300">
+                    <p class="text-xs font-medium text-surface-700-300">
                       Shortest book
                     </p>
                     <p class="text-reflow mt-0.5 font-medium text-surface-950-50">
@@ -1812,7 +1812,7 @@
                   data-wrap-up-longest-audiobook
                   class="rounded-lg bg-surface-200-800/50 p-2 text-xs"
                 >
-                  <p class="text-[11px] font-medium text-surface-700-300">
+                  <p class="text-xs font-medium text-surface-700-300">
                     Longest audiobook
                   </p>
                   <p class="text-reflow mt-0.5 font-medium text-surface-950-50">
@@ -1827,7 +1827,7 @@
                     data-wrap-up-shortest-audiobook
                     class="rounded-lg bg-surface-200-800/50 p-2 text-xs"
                   >
-                    <p class="text-[11px] font-medium text-surface-700-300">
+                    <p class="text-xs font-medium text-surface-700-300">
                       Shortest audiobook
                     </p>
                     <p class="text-reflow mt-0.5 font-medium text-surface-950-50">
@@ -1844,7 +1844,7 @@
 
           <div
             data-wrap-up-top-lists
-            class="space-y-3 rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+            class="space-y-3 rounded-container bg-surface-500/10 p-3.5"
           >
             <div>
               <h4 class="mb-2 text-xs font-semibold text-surface-950-50">
@@ -1921,7 +1921,7 @@
         {#if wrapUp.spending.hasData}
           <div
             data-wrap-up-spending
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+            class="rounded-container bg-surface-500/10 p-3.5"
           >
             <div class="flex flex-wrap items-baseline justify-between gap-2">
               <h4 class="text-xs font-semibold text-surface-950-50">
@@ -1939,7 +1939,7 @@
 
             <div class="mt-2.5 grid grid-cols-1 gap-3 md:grid-cols-2">
               <div class="min-w-0 space-y-1.5" data-wrap-up-spending-totals>
-                <p class="text-[11px] font-medium text-surface-700-300">
+                <p class="text-xs font-medium text-surface-700-300">
                   Yearly spend by date acquired
                 </p>
                 {#if wrapUp.spending.totalsByCurrency.length > 0}
@@ -1947,7 +1947,7 @@
                     {#each wrapUp.spending.totalsByCurrency as entry (entry.currencyKey)}
                       <span
                         data-wrap-up-currency={entry.currencyKey}
-                        class="rounded-full border border-surface-300-700/60 bg-surface-200-800/60 px-2.5 py-0.5 text-xs font-semibold text-surface-950-50 tabular-nums"
+                        class="rounded-full bg-surface-500/10 px-2.5 py-0.5 text-xs font-semibold text-surface-950-50 tabular-nums"
                       >
                         {entry.formatted}
                         <span class="font-normal text-surface-700-300">
@@ -1988,14 +1988,14 @@
               </div>
 
               <div class="min-w-0 space-y-1.5" data-wrap-up-spending-sources>
-                <p class="text-[11px] font-medium text-surface-700-300">
+                <p class="text-xs font-medium text-surface-700-300">
                   Top acquisition sources
                 </p>
                 {#if wrapUp.spending.topSources.length > 0}
                   <div class="flex flex-wrap gap-1.5">
                     {#each wrapUp.spending.topSources as source (source.key)}
                       <span
-                        class="rounded-full border border-surface-300-700/60 bg-surface-200-800/60 px-2.5 py-0.5 text-xs text-surface-800-200 tabular-nums"
+                        class="rounded-full bg-surface-500/10 px-2.5 py-0.5 text-xs text-surface-800-200 tabular-nums"
                       >
                         {source.name}: {source.count}
                       </span>
@@ -2014,7 +2014,7 @@
         {#if wrapUp.dnf.totalCount > 0 || wrapUp.dnf.hasMoreUnloaded}
           <div
             data-wrap-up-dnf
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+            class="rounded-container bg-surface-500/10 p-3.5"
           >
             <div class="flex flex-wrap items-baseline justify-between gap-2">
               <h4 class="text-xs font-semibold text-surface-950-50">
@@ -2031,7 +2031,7 @@
               <div class="mt-2 flex flex-wrap gap-1.5">
                 {#each wrapUp.dnf.byReason as reason (reason.key)}
                   <span
-                    class="rounded-full border border-surface-300-700/60 bg-surface-200-800/60 px-2.5 py-0.5 text-xs text-surface-800-200 tabular-nums"
+                    class="rounded-full bg-surface-500/10 px-2.5 py-0.5 text-xs text-surface-800-200 tabular-nums"
                   >
                     {reason.label} ({reason.situational ? "situational" : "taste"}): {reason.count}
                   </span>
@@ -2052,7 +2052,7 @@
       {:else}
         <p
           data-wrap-up-empty
-          class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3 text-xs text-surface-700-300"
+          class="rounded-container bg-surface-500/10 p-3 text-xs text-surface-700-300"
         >
           No completed books with explicit read dates yet. Add a year, month, or date to finished books to generate your annual wrap-up.
         </p>

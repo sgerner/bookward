@@ -230,7 +230,7 @@ describe('RadioGroup shared component reuse', () => {
 		expect(rendered.body.match(/tabindex="0"/g)).toHaveLength(1);
 		expect(rendered.body.match(/tabindex="-1"/g)).toHaveLength(1);
 		expect(rendered.body).toContain('focus-ring');
-		expect(rendered.body).toContain('font-semibold preset-filled-primary-500');
+		expect(rendered.body).toContain('font-semibold preset-filled-secondary-500');
 	});
 });
 

@@ -323,7 +323,7 @@
     >
       <div class="flex min-w-0 flex-1 items-start gap-3">
         <span
-          class="grid size-10 shrink-0 place-items-center rounded-2xl border border-error-500/25 bg-error-500/10 text-error-600-400"
+          class="grid size-10 shrink-0 place-items-center rounded-container bg-error-500/10 text-error-700-300"
           aria-hidden="true"
         >
           <Trash size={18} />
@@ -372,7 +372,7 @@
         <div
           id="remove-read-goodreads-warning"
           data-goodreads-sync-warning
-          class="mt-3 rounded-xl border border-warning-500/30 preset-tonal-warning p-3 text-xs leading-5"
+          class="mt-3 rounded-container preset-tonal-warning p-3 text-xs leading-5"
         >
           <p class="font-semibold text-surface-950-50">
             Goodreads feed sync is active
@@ -421,7 +421,7 @@
               data-active={state.checked ? "true" : "false"}
               data-remove-read-option={entry.value}
               data-modal-initial-focus={state.checked ? "" : undefined}
-              class={`focus-ring flex min-h-11 w-full items-start gap-3 rounded-xl border p-3 text-left transition ${
+              class={`focus-ring flex min-h-11 w-full items-start gap-3 rounded-container p-3 text-left transition ${
                 state.checked
                   ? "border-primary-500 bg-primary-500/12 text-surface-950-50 shadow-sm"
                   : "border-surface-300-700/60 preset-tonal-surface text-surface-900-100"
@@ -436,7 +436,7 @@
             >
               <span
                 aria-hidden="true"
-                class={`mt-0.5 grid size-5 shrink-0 place-items-center rounded-full border ${
+                class={`mt-0.5 grid size-5 shrink-0 place-items-center rounded-full ${
                   state.checked
                     ? "border-primary-500 bg-primary-500 text-surface-50"
                     : "border-surface-400-600 bg-transparent"

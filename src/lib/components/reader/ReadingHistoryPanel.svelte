@@ -6472,7 +6472,7 @@
     {#if synchronizedReadingHistory.length > 0}
       <section
         aria-labelledby="reading-history-taste-heading"
-        class="card mb-5 min-w-0 preset-tonal-surface p-4 sm:p-5"
+        class="card mb-5 min-w-0 bg-surface-50-950/60 p-4 sm:p-5"
         data-taste-summary
       >
         <div class="flex flex-wrap items-center justify-between gap-3">
@@ -6501,7 +6501,7 @@
               <button
                 type="button"
                 data-clear-taste-filters
-                class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
+                class="btn btn-xs btn-reflow min-h-10 text-primary-700-300 underline-offset-2 hover:underline"
                 onclick={clearTasteFilters}
               >
                 Clear taste filters
@@ -6512,7 +6512,7 @@
               type="button"
               id="reading-history-goal-toggle"
               data-reading-goal-toggle
-              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface border border-surface-300-700/60"
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface border-surface-300-700/60"
               aria-expanded={goalFormOpen}
               aria-controls="reading-history-goal-form"
               aria-label={activeYearGoal
@@ -6788,7 +6788,7 @@
                         data-reading-goal-clear
                         aria-disabled={goalPending || undefined}
                         aria-busy={goalPending}
-                        class="btn btn-sm btn-reflow focus-ring min-h-10 shrink-0 preset-tonal-surface border border-surface-300-700/60"
+                        class="btn btn-sm btn-reflow focus-ring min-h-10 shrink-0 preset-tonal-surface border-surface-300-700/60"
                       >
                         Clear goal
                       </button>
@@ -7287,7 +7287,7 @@
                         {/each}
                       </div>
                     {:else}
-                      <p class="text-xs text-surface-600-400">No original languages tagged yet.</p>
+                      <p class="text-xs text-surface-700-300">No original languages tagged yet.</p>
                     {/if}
                   </div>
                   <div>
@@ -7301,7 +7301,7 @@
                         {/each}
                       </div>
                     {:else}
-                      <p class="text-xs text-surface-600-400">No countries tagged yet.</p>
+                      <p class="text-xs text-surface-700-300">No countries tagged yet.</p>
                     {/if}
                   </div>
                 </div>
@@ -7335,7 +7335,7 @@
       {#if visibleStartedSeries.length > 0 || startedSeriesState === "error"}
         <section
           aria-labelledby="reading-history-started-series-heading"
-          class="card mb-5 min-w-0 preset-tonal-surface p-4 sm:p-5"
+          class="card mb-5 min-w-0 bg-surface-50-950/60 p-4 sm:p-5"
           data-started-series-section
         >
           <div class="flex flex-wrap items-center justify-between gap-3">
@@ -7361,7 +7361,7 @@
                   <button
                     type="button"
                     data-clear-started-series-filter
-                    class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
+                    class="btn btn-xs btn-reflow min-h-10 text-primary-700-300 underline-offset-2 hover:underline"
                     onclick={clearSeriesFilter}
                   >
                     Clear series filter
@@ -7449,7 +7449,7 @@
                       {/if}
                     </span>
                     {#if series.next_candidate_title}
-                      <span class="w-full text-xs text-surface-600-400">
+                      <span class="w-full text-xs text-surface-700-300">
                         Next: {series.next_candidate_title}
                       </span>
                     {/if}
@@ -7544,7 +7544,7 @@
                       novalidate
                       data-started-series-note-form={series.series_key}
                       aria-label={`Personal note for series ${series.display_name}`}
-                      class="space-y-2 rounded-lg border border-surface-300-700/50 bg-surface-50-950/70 p-3"
+                      class="space-y-2 rounded-container bg-surface-500/10 p-3"
                       onsubmit={(event) => {
                         event.preventDefault();
                         void saveSeriesNote(series);
@@ -7756,10 +7756,10 @@
         type="button"
         data-reading-history-owned-only
         aria-pressed={readingHistoryOwnedOnly}
-        class={`btn btn-sm btn-reflow min-h-10 border ${
+        class={`btn btn-sm btn-reflow min-h-10 ${
           readingHistoryOwnedOnly
-            ? "border-primary-500/60 preset-tonal-primary"
-            : "border-surface-400-600/40 preset-tonal-surface"
+            ? "preset-tonal-primary"
+            : "preset-tonal-surface"
         }`}
         onclick={() => {
           readingHistoryOwnedOnly = !readingHistoryOwnedOnly;
@@ -7773,10 +7773,10 @@
         data-reading-history-quotes-search-toggle
         aria-expanded={quotesSearchOpen}
         aria-controls="reading-history-quotes-search-panel"
-        class={`btn btn-sm btn-reflow min-h-10 border ${
+        class={`btn btn-sm btn-reflow min-h-10 ${
           quotesSearchOpen
-            ? "border-primary-500/60 preset-tonal-primary"
-            : "border-surface-400-600/40 preset-tonal-surface"
+            ? "preset-tonal-primary"
+            : "preset-tonal-surface"
         }`}
         onclick={() => void toggleQuotesSearchPanel()}
       >
@@ -7788,10 +7788,10 @@
         data-reading-history-quotes-import-toggle
         aria-expanded={quotesImportOpen}
         aria-controls="reading-history-quotes-import-panel"
-        class={`btn btn-sm btn-reflow min-h-10 border ${
+        class={`btn btn-sm btn-reflow min-h-10 ${
           quotesImportOpen
-            ? "border-primary-500/60 preset-tonal-primary"
-            : "border-surface-400-600/40 preset-tonal-surface"
+            ? "preset-tonal-primary"
+            : "preset-tonal-surface"
         }`}
         onclick={() => void toggleQuotesImportPanel()}
       >
@@ -7802,10 +7802,10 @@
         type="button"
         data-reading-history-lists-toggle
         aria-pressed={historyListsPanelOpen}
-        class={`btn btn-sm btn-reflow min-h-10 border ${
+        class={`btn btn-sm btn-reflow min-h-10 ${
           historyListsPanelOpen
-            ? "border-primary-500/60 preset-tonal-primary"
-            : "border-surface-400-600/40 preset-tonal-surface"
+            ? "preset-tonal-primary"
+            : "preset-tonal-surface"
         }`}
         onclick={() => {
           historyListsPanelOpen = !historyListsPanelOpen;
@@ -7822,10 +7822,10 @@
         type="button"
         data-reading-history-on-loan-only
         aria-pressed={readingHistoryOnLoanOnly}
-        class={`btn btn-sm btn-reflow min-h-10 border ${
+        class={`btn btn-sm btn-reflow min-h-10 ${
           readingHistoryOnLoanOnly
             ? "border-warning-500/60 preset-tonal-warning"
-            : "border-surface-400-600/40 preset-tonal-surface"
+            : "preset-tonal-surface"
         }`}
         onclick={() => {
           readingHistoryOnLoanOnly = !readingHistoryOnLoanOnly;
@@ -7838,10 +7838,10 @@
         type="button"
         data-reading-history-on-hold-only
         aria-pressed={readingHistoryOnHoldOnly}
-        class={`btn btn-sm btn-reflow min-h-10 border ${
+        class={`btn btn-sm btn-reflow min-h-10 ${
           readingHistoryOnHoldOnly
-            ? "border-primary-500/60 preset-tonal-primary"
-            : "border-surface-400-600/40 preset-tonal-surface"
+            ? "preset-tonal-primary"
+            : "preset-tonal-surface"
         }`}
         onclick={() => {
           readingHistoryOnHoldOnly = !readingHistoryOnHoldOnly;
@@ -7854,7 +7854,7 @@
         bind:this={duplicateReviewOpenerEl}
         type="button"
         data-reading-history-find-duplicates
-        class="btn btn-sm btn-reflow min-h-10 border border-surface-400-600/40 preset-tonal-surface"
+        class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
         onclick={() => {
           duplicateReviewOpen = true;
         }}
@@ -7990,7 +7990,7 @@
       {#if readingHistoryShelfAuditSummary}
         <div
           data-reading-history-shelf-audit-summary
-          class="flex w-full flex-wrap items-center gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 px-3 py-1.5 text-xs text-surface-700-300"
+          class="flex w-full flex-wrap items-center gap-2 rounded-container bg-surface-500/10 px-3 py-1.5 text-xs text-surface-700-300"
         >
           <span class="font-semibold text-surface-900-100">
             Shelf audit ({readingHistoryShelfFilter.trim()}):
@@ -8012,7 +8012,7 @@
       {#if synchronizedReadingHistory.length > 0}
         <div
           data-reading-history-metadata-audit
-          class="flex w-full flex-col gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 px-3 py-2 text-xs text-surface-700-300"
+          class="flex w-full flex-col gap-2 rounded-container bg-surface-500/10 px-3 py-2 text-xs text-surface-700-300"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <button
@@ -8067,10 +8067,10 @@
                 type="button"
                 data-reading-history-missing-pill="any"
                 aria-pressed={readingHistoryMissingFilter === "any"}
-                class={`btn btn-xs btn-reflow min-h-9 border tabular-nums ${
+                class={`btn btn-xs btn-reflow min-h-9 tabular-nums ${
                   readingHistoryMissingFilter === "any"
-                    ? "border-primary-500/70 preset-filled-primary-500"
-                    : "border-surface-400-600/40 preset-tonal-surface"
+                    ? "border-secondary-500/70 preset-filled-secondary-500"
+                    : "preset-tonal-surface"
                 }`}
                 onclick={() => {
                   readingHistoryMissingFilter =
@@ -8087,10 +8087,10 @@
                   type="button"
                   data-reading-history-missing-pill={opt.field}
                   aria-pressed={active}
-                  class={`btn btn-xs btn-reflow min-h-9 border tabular-nums ${
+                  class={`btn btn-xs btn-reflow min-h-9 tabular-nums ${
                     active
-                      ? "border-primary-500/70 preset-filled-primary-500"
-                      : "border-surface-400-600/40 preset-tonal-surface"
+                      ? "border-secondary-500/70 preset-filled-secondary-500"
+                      : "preset-tonal-surface"
                   }`}
                   onclick={() => {
                     readingHistoryMissingFilter = active ? "" : opt.field;
@@ -8111,16 +8111,16 @@
           data-reading-history-pace-filters
           class="flex flex-wrap items-center gap-1.5"
         >
-          <span class="text-xs font-medium text-surface-700-300">Pace:</span>
+          <span class="text-xs font-medium text-surface-800-200">Pace:</span>
           {#each PACE_OPTIONS as opt (opt.value)}
             <button
               type="button"
               data-reading-history-pace-pill={opt.value}
               aria-pressed={readingHistoryPaceFilter === opt.value}
-              class={`btn btn-xs btn-reflow min-h-9 border ${
+              class={`btn btn-xs btn-reflow min-h-9 ${
                 readingHistoryPaceFilter === opt.value
-                  ? "border-primary-500/70 preset-filled-primary-500"
-                  : "border-surface-400-600/40 preset-tonal-surface"
+                  ? "border-secondary-500/70 preset-filled-secondary-500"
+                  : "preset-tonal-surface"
               }`}
               onclick={() => {
                 readingHistoryPaceFilter =
@@ -8138,17 +8138,17 @@
           data-reading-history-mood-filters
           class="flex flex-wrap items-center gap-1.5"
         >
-          <span class="text-xs font-medium text-surface-700-300">Moods:</span>
+          <span class="text-xs font-medium text-surface-800-200">Moods:</span>
           {#each MOOD_OPTIONS as opt (opt.value)}
             {@const active = readingHistoryMoodFilters.includes(opt.value)}
             <button
               type="button"
               data-reading-history-mood-pill={opt.value}
               aria-pressed={active}
-              class={`btn btn-xs btn-reflow min-h-9 border ${
+              class={`btn btn-xs btn-reflow min-h-9 ${
                 active
-                  ? "border-primary-500/70 preset-filled-primary-500"
-                  : "border-surface-400-600/40 preset-tonal-surface"
+                  ? "border-secondary-500/70 preset-filled-secondary-500"
+                  : "preset-tonal-surface"
               }`}
               onclick={() => {
                 readingHistoryMoodFilters = active
@@ -8180,10 +8180,10 @@
                   type="button"
                   data-reading-history-setting-place-pill={opt.value}
                   aria-pressed={active}
-                  class={`btn btn-xs btn-reflow min-h-9 border ${
+                  class={`btn btn-xs btn-reflow min-h-9 ${
                     active
-                      ? "border-primary-500/70 preset-filled-primary-500"
-                      : "border-surface-400-600/40 preset-tonal-surface"
+                      ? "border-secondary-500/70 preset-filled-secondary-500"
+                      : "preset-tonal-surface"
                   }`}
                   onclick={() => toggleSettingPlaceFilter(opt.value)}
                 >
@@ -8208,10 +8208,10 @@
                   type="button"
                   data-reading-history-setting-period-pill={opt.value}
                   aria-pressed={active}
-                  class={`btn btn-xs btn-reflow min-h-9 border ${
+                  class={`btn btn-xs btn-reflow min-h-9 ${
                     active
-                      ? "border-primary-500/70 preset-filled-primary-500"
-                      : "border-surface-400-600/40 preset-tonal-surface"
+                      ? "border-secondary-500/70 preset-filled-secondary-500"
+                      : "preset-tonal-surface"
                   }`}
                   onclick={() => toggleSettingPeriodFilter(opt.value)}
                 >
@@ -8233,7 +8233,7 @@
         id="reading-history-quotes-search-panel"
         data-quotes-search-panel
         aria-label="Search saved quotes across your library"
-        class="card mb-5 min-w-0 preset-tonal-surface p-4"
+        class="card mb-5 min-w-0 bg-surface-50-950/60 p-4"
       >
         {#if quoteThemeTags.length > 0 || quotesSearchTag}
           <div
@@ -8246,7 +8246,7 @@
               type="button"
               data-quotes-theme-chip=""
               aria-pressed={!quotesSearchTag}
-              class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${!quotesSearchTag ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
+              class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${!quotesSearchTag ? "preset-filled-secondary-500 font-semibold" : "preset-tonal-surface"}`}
               onclick={() => selectQuotesThemeTag("")}
             >
               All themes
@@ -8257,7 +8257,7 @@
                 type="button"
                 data-quotes-theme-chip={entry.tag}
                 aria-pressed={isSelected}
-                class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs tabular-nums ${isSelected ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
+                class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs tabular-nums ${isSelected ? "preset-filled-secondary-500 font-semibold" : "preset-tonal-surface"}`}
                 onclick={() => selectQuotesThemeTag(entry.tag)}
               >
                 <span>#{entry.tag}</span>
@@ -8274,12 +8274,12 @@
           <article
             data-rediscover-quote-card={resurfacedQuote.id}
             aria-labelledby="rediscover-quote-heading"
-            class="mb-4 rounded-xl border border-primary-500/30 bg-surface-50-950/80 p-3.5"
+            class="mb-4 rounded-container bg-surface-500/10 p-3.5"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <h3
                 id="rediscover-quote-heading"
-                class="flex flex-wrap items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-primary-700-300"
+                class="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-primary-700-300"
               >
                 <span>Rediscover a quote</span>
                 {#if quotesSearchTag}
@@ -8340,13 +8340,13 @@
             {#if Array.isArray(resurfacedQuote.tags) && resurfacedQuote.tags.length > 0}
               <div class="mt-2 flex flex-wrap items-center gap-1" data-rediscover-quote-tags>
                 {#each resurfacedQuote.tags as tag (tag)}
-                  <span class="badge badge-sm rounded-full preset-tonal-primary text-[11px]">
+                  <span class="badge badge-sm rounded-full preset-tonal-primary text-xs">
                     #{tag}
                   </span>
                 {/each}
               </div>
             {/if}
-            <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400">
+            <div class="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
               <span class="font-semibold text-surface-900-100">{resurfacedQuote.book_title}</span>
               {#if resurfacedQuote.book_author}
                 <span aria-hidden="true">·</span>
@@ -8378,7 +8378,7 @@
             <Search
               size={15}
               aria-hidden="true"
-              class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-surface-600-400"
+              class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-surface-700-300"
             />
             <input
               id="reading-history-quotes-search"
@@ -8426,13 +8426,13 @@
               {quotesSearchTotal} {quotesSearchTotal === 1 ? "quote" : "quotes"}{quotesSearchTag ? ` tagged #${quotesSearchTag}` : ""}{quotesSearchQuery.trim() ? ` matching “${quotesSearchQuery.trim()}”` : !quotesSearchTag ? " saved across your library" : ""}
             </p>
             {#if quotesSearchResults.length === 0}
-              <p data-quotes-search-empty class="text-xs text-surface-600-400">
+              <p data-quotes-search-empty class="text-xs text-surface-700-300">
                 {quotesSearchQuery.trim() || quotesSearchTag
                   ? "No saved quotes match that search yet."
                   : "No quotes saved yet. Open any book's Quotes drawer below to add one."}
               </p>
             {:else}
-              <div class="divide-y divide-surface-300-700/50 rounded-xl border border-surface-300-700/60 bg-surface-50-950/70">
+              <div class="divide-y divide-surface-300-700/50 rounded-container bg-surface-500/10">
                 {#each quotesSearchResults as match (match.id)}
                   {@const locBadge = formatQuoteLocationBadge(match.location_type, match.location_value)}
                   <div
@@ -8453,7 +8453,7 @@
                           {#each match.tags as tag (tag)}
                             <button
                               type="button"
-                              class="badge badge-sm rounded-full preset-tonal-primary text-[11px] hover:opacity-90"
+                              class="badge badge-sm rounded-full preset-tonal-primary text-xs hover:opacity-90"
                               aria-label={`Filter quotes by theme ${tag}`}
                               onclick={() => selectQuotesThemeTag(tag)}
                             >
@@ -8462,7 +8462,7 @@
                           {/each}
                         </div>
                       {/if}
-                      <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400">
+                      <div class="flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
                         <span class="font-semibold text-surface-900-100">{match.book_title}</span>
                         {#if match.book_author}
                           <span aria-hidden="true">·</span>
@@ -8496,7 +8496,7 @@
         id="reading-history-quotes-import-panel"
         data-quotes-import-panel
         aria-label="Import Kindle clippings or Readwise CSV highlights"
-        class="card mb-5 min-w-0 preset-tonal-surface p-4"
+        class="card mb-5 min-w-0 bg-surface-50-950/60 p-4"
       >
         <div class="flex flex-wrap items-start justify-between gap-2">
           <div>
@@ -8565,7 +8565,7 @@
         {:else if quotesImportState === "done" && quotesImportResult}
           <div
             data-quotes-import-success
-            class="mt-3 rounded-xl border border-success-500/40 bg-success-500/10 p-3 text-xs text-surface-950-50"
+            class="mt-3 rounded-container bg-success-500/10 p-3 text-xs text-surface-950-50"
           >
             <div class="flex flex-wrap items-center gap-2">
               <span class="badge badge-sm rounded-full preset-tonal-success font-semibold">
@@ -8592,7 +8592,7 @@
           {@const canCommit = preview.ready_to_import > 0 || preview.notes_merged > 0}
           <div
             data-quotes-import-preview
-            class="mt-3 space-y-3 rounded-xl border border-surface-300-700/60 bg-surface-50-950/70 p-3"
+            class="mt-3 space-y-3 rounded-container bg-surface-500/10 p-3"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-1.5 text-xs">
@@ -8638,14 +8638,14 @@
             {#if preview.items.length > 0}
               <div
                 data-quotes-import-sample
-                class="max-h-56 divide-y divide-surface-300-700/50 overflow-y-auto rounded-lg border border-surface-300-700/50 bg-surface-50-950/80"
+                class="max-h-56 divide-y divide-surface-300-700/50 overflow-y-auto rounded-container bg-surface-500/10"
               >
                 {#each preview.items as item, index (`${item.read_id}-${index}`)}
                   {@const locBadge = formatQuoteLocationBadge(item.location_type, item.location_value)}
                   <div class="space-y-1 px-3 py-2 text-xs">
                     <div class="flex flex-wrap items-center justify-between gap-1.5">
                       <span class="font-semibold text-surface-900-100">
-                        {item.book_title}{#if item.book_author}<span class="mx-1 font-normal text-surface-600-400" aria-hidden="true">·</span>{item.book_author}{/if}
+                        {item.book_title}{#if item.book_author}<span class="mx-1 font-normal text-surface-700-300" aria-hidden="true">·</span>{item.book_author}{/if}
                       </span>
                       <div class="flex flex-wrap items-center gap-1">
                         {#if locBadge}
@@ -8674,7 +8674,7 @@
                       “{item.quote_text}”
                     </p>
                     {#if item.note}
-                      <p class="line-clamp-1 text-[11px] text-surface-600-400">
+                      <p class="line-clamp-1 text-xs text-surface-700-300">
                         Note: {item.note}
                       </p>
                     {/if}
@@ -8682,12 +8682,12 @@
                 {/each}
               </div>
               {#if preview.truncated_items > 0}
-                <p class="text-[11px] text-surface-600-400 tabular-nums">
+                <p class="text-xs text-surface-700-300 tabular-nums">
                   Showing first {preview.items.length} matched quotes ({preview.truncated_items} more in file).
                 </p>
               {/if}
             {:else if preview.unmatched_books.length === 0}
-              <p class="text-xs text-surface-600-400">
+              <p class="text-xs text-surface-700-300">
                 No importable highlights were found in this file.
               </p>
             {/if}
@@ -8695,15 +8695,15 @@
             {#if preview.unmatched_books.length > 0}
               <div
                 data-quotes-import-unmatched
-                class="rounded-lg border border-warning-500/40 bg-warning-500/10 p-2.5 text-xs"
+                class="rounded-container bg-warning-500/10 p-2.5 text-xs"
               >
                 <p class="font-semibold text-surface-950-50 tabular-nums">
                   Unmatched books ({preview.unmatched_books.length + preview.truncated_unmatched_books}, {preview.unmatched_quotes} {preview.unmatched_quotes === 1 ? "highlight" : "highlights"} skipped)
                 </p>
-                <p class="mt-0.5 text-[11px] text-surface-700-300">
+                <p class="mt-0.5 text-xs text-surface-700-300">
                   Add these books to Reading History and re-import to save their highlights:
                 </p>
-                <ul class="mt-1.5 list-disc space-y-0.5 pl-4 text-[11px] text-surface-800-200">
+                <ul class="mt-1.5 list-disc space-y-0.5 pl-4 text-xs text-surface-800-200">
                   {#each preview.unmatched_books as book (`${book.title}::${book.author}`)}
                     <li>
                       <span class="font-medium">{book.title}</span>{#if book.author}<span class="mx-1" aria-hidden="true">—</span>{book.author}{/if} ({book.quote_count})
@@ -8711,7 +8711,7 @@
                   {/each}
                 </ul>
                 {#if preview.truncated_unmatched_books > 0}
-                  <p class="mt-1 text-[11px] text-surface-600-400 tabular-nums">
+                  <p class="mt-1 text-xs text-surface-700-300 tabular-nums">
                     …and {preview.truncated_unmatched_books} more unmatched {preview.truncated_unmatched_books === 1 ? "book" : "books"}.
                   </p>
                 {/if}
@@ -8753,7 +8753,7 @@
       data-history-bulk-undo-banner
       role="group"
       aria-label="Bulk edit undo notification"
-      class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-success-500/30 preset-tonal-success px-4 py-3 text-sm"
+      class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-container preset-tonal-success px-4 py-3 text-sm"
     >
       <p class="min-w-0 flex-1 text-surface-950-50">{historyBulkUndoBanner.message}</p>
       <div class="flex shrink-0 items-center gap-2">
@@ -8781,9 +8781,9 @@
     </div>
   {/if}
   {#if readingHistoryState === "idle" || readingHistoryState === "loading"}
-    <div class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true"><RefreshCw size={17} class="animate-spin" />Loading your read books…</div>
+    <div class="card flex min-h-48 items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-sm text-surface-700-300" aria-busy="true"><RefreshCw size={17} class="animate-spin" />Loading your read books…</div>
   {:else if readingHistoryState === "error"}
-    <div class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
+    <div class="card flex min-h-48 flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-center">
       <InlineAlert message={readingHistoryError} />
       <button type="button" data-reading-history-retry class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => void loadReadingHistory({ fromRetry: true })}><RefreshCw size={14} /> Try again</button>
     </div>
@@ -8804,7 +8804,7 @@
         <button
           type="button"
           data-clear-started-series-filter
-          class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
+          class="btn btn-xs btn-reflow min-h-10 text-primary-700-300 underline-offset-2 hover:underline"
           onclick={clearSeriesFilter}
         >Clear series filter</button>
       </div>
@@ -8812,7 +8812,7 @@
     {#if activeReadingHistoryIncludedTags.length > 0 || activeReadingHistoryExcludedTags.length > 0}
       <div
         data-reading-history-active-tag-bar
-        class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-surface-200-800 preset-tonal-surface px-3 py-2 text-xs text-surface-700-300"
+        class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-container bg-surface-500/10 px-3 py-2 text-xs text-surface-700-300"
       >
         <div class="flex min-w-0 flex-wrap items-center gap-2">
           <p class="shrink-0">
@@ -8846,13 +8846,13 @@
         <button
           type="button"
           data-clear-reading-history-tag
-          class="focus-ring inline-flex min-h-8 shrink-0 items-center px-1.5 font-medium text-primary-600-400 hover:underline"
+          class="focus-ring inline-flex min-h-8 shrink-0 items-center px-1.5 font-medium text-primary-700-300 hover:underline"
           onclick={clearReadingHistoryTagFilters}
         >{activeReadingHistoryIncludedTags.length + activeReadingHistoryExcludedTags.length > 1 ? "Clear tags" : "Clear tag"}</button>
       </div>
     {/if}
     <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-      <p class="text-xs text-surface-700-300">Showing {visibleReadingHistory.length} of {filteredReadingHistory.length} books</p>
+      <p class="text-xs text-surface-800-200">Showing {visibleReadingHistory.length} of {filteredReadingHistory.length} books</p>
       <div class="flex flex-wrap items-center gap-2">
         <ExportReferencesControl
           books={visibleReadingHistory}
@@ -8896,7 +8896,7 @@
         data-history-bulk-undo-banner
         role="group"
         aria-label="Bulk edit undo notification"
-        class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-success-500/30 preset-tonal-success px-4 py-3 text-sm"
+        class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-container preset-tonal-success px-4 py-3 text-sm"
       >
         <p class="min-w-0 flex-1 text-surface-950-50">{historyBulkUndoBanner.message}</p>
         <div class="flex shrink-0 items-center gap-2">
@@ -8928,7 +8928,7 @@
         bind:this={historyBulkBarEl}
         data-history-bulk-bar
         aria-label="Reading history bulk actions"
-        class="mb-4 flex flex-col gap-3 rounded-2xl border border-secondary-500/30 preset-tonal-secondary p-4"
+        class="mb-4 flex flex-col gap-3 rounded-container preset-tonal-secondary p-4"
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-2">
@@ -9233,7 +9233,7 @@
             {@const savedReadCw = normalizeContentWarningsNote(item.content_warnings)}
             <details
               data-read-content-warning-badge={item.id}
-              class="group/rcw rounded-lg border border-warning-500/40 bg-warning-500/10 px-3 py-1.5 text-xs text-surface-900-100"
+              class="group/rcw rounded-container bg-warning-500/10 px-3 py-1.5 text-xs text-surface-900-100"
             >
               <summary
                 class="focus-ring flex min-h-8 cursor-pointer list-none items-center gap-2 font-medium text-warning-800-200 [&::-webkit-details-marker]:hidden"
@@ -9323,12 +9323,12 @@
                 void ratingSession.controller.update(item, nextRating, "history", trigger, clearedViaButton)}
             />
               {#if item.narrator || item.translator}
-                <p class="text-reflow mt-0.5 text-xs text-surface-600-400" data-read-contributor-credits={item.id}>
+                <p class="text-reflow mt-0.5 text-xs text-surface-700-300" data-read-contributor-credits={item.id}>
                   {#if item.narrator}<span>Narrated by {item.narrator}</span>{/if}{#if item.narrator && item.translator}<span aria-hidden="true"> · </span>{/if}{#if item.translator}<span>Translated by {item.translator}</span>{/if}
                 </p>
               {/if}
               {#if item.original_language || item.country}
-                <p class="text-reflow mt-0.5 text-xs text-surface-600-400" data-read-world-origin={item.id}>
+                <p class="text-reflow mt-0.5 text-xs text-surface-700-300" data-read-world-origin={item.id}>
                   {#if item.original_language}<span>{item.original_language}</span>{/if}{#if item.original_language && item.country}<span aria-hidden="true"> · </span>{/if}{#if item.country}<span>{item.country}</span>{/if}
                 </p>
               {/if}
@@ -9350,7 +9350,7 @@
                       title="Open Library narrative setting (read-only)"
                       class={`badge badge-sm border text-xs transition ${
                         placeActive
-                          ? "border-primary-500/70 preset-filled-primary-500"
+                          ? "border-secondary-500/70 preset-filled-secondary-500"
                           : "border-secondary-500/30 preset-tonal-secondary hover:border-secondary-500/60"
                       }`}
                       onclick={() => leaveReadDetails(() => toggleSettingPlaceFilter(place))}
@@ -9369,7 +9369,7 @@
                       title="Open Library historical period (read-only)"
                       class={`badge badge-sm border text-xs transition ${
                         periodActive
-                          ? "border-primary-500/70 preset-filled-primary-500"
+                          ? "border-secondary-500/70 preset-filled-secondary-500"
                           : "border-tertiary-500/30 preset-tonal-tertiary hover:border-tertiary-500/60"
                       }`}
                       onclick={() => leaveReadDetails(() => toggleSettingPeriodFilter(period))}
@@ -9381,12 +9381,12 @@
               {/if}
             <div data-reading-details={item.id}>
               <dl class="grid gap-2 text-xs">
-                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Imported from</dt><dd class="text-right text-surface-800-200">{readingSourceLabel(item.source)}</dd></div>
+                <div class="flex justify-between gap-3"><dt class="text-surface-700-300">Imported from</dt><dd class="text-right text-surface-800-200">{readingSourceLabel(item.source)}</dd></div>
                 {#if item.isbn && item.isbn.trim()}
-                  <div class="flex justify-between gap-3"><dt class="text-surface-600-400">ISBN</dt><dd class="min-w-0 text-reflow text-right font-mono text-surface-800-200">{item.isbn.trim()}</dd></div>
+                  <div class="flex justify-between gap-3"><dt class="text-surface-700-300">ISBN</dt><dd class="min-w-0 text-reflow text-right font-mono text-surface-800-200">{item.isbn.trim()}</dd></div>
                 {/if}
-                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Read date</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.read_at)}</dd></div>
-                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Added to Bookward</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.created_at)}</dd></div>
+                <div class="flex justify-between gap-3"><dt class="text-surface-700-300">Read date</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.read_at)}</dd></div>
+                <div class="flex justify-between gap-3"><dt class="text-surface-700-300">Added to Bookward</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.created_at)}</dd></div>
               </dl>
               {#if externalLinkTemplates.length > 0}
                 <div class="mt-3 flex flex-wrap items-center gap-2">
@@ -9419,7 +9419,7 @@
                   labelClass="text-xs font-semibold text-surface-950-50"
                   error={readReviewErrors[item.id]}
                   errorRole="alert"
-                  errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                  errorClass="text-xs font-medium leading-4 text-error-700-300"
                 >
                   {#snippet children(field)}
                     <textarea
@@ -9487,7 +9487,7 @@
                   labelClass="text-xs font-semibold text-surface-950-50"
                   error={readContentWarningsErrors[item.id]}
                   errorRole="alert"
-                  errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                  errorClass="text-xs font-medium leading-4 text-error-700-300"
                 >
                   {#snippet children(field)}
                     <textarea
@@ -9569,16 +9569,16 @@
                 {#each readTags as tag (tag)}
                   <span
                     data-read-tag-chip={tag}
-                    class="inline-flex items-center gap-1 rounded-lg border border-surface-300-700/70 bg-surface-100-900/60 px-2 py-0.5 text-xs font-medium text-surface-900-100"
+                    class="inline-flex items-center gap-1 rounded-container bg-surface-500/10 px-2 py-0.5 text-xs font-medium text-surface-900-100"
                   >
-                    <Tag size={11} class="shrink-0 text-surface-600-400" aria-hidden="true" />
+                    <Tag size={11} class="shrink-0 text-surface-700-300" aria-hidden="true" />
                     <span>{tag}</span>
                     <button
                       type="button"
                       data-remove-read-tag={`${item.id}:${tag}`}
                       aria-label={`Remove ${tag} tag from ${item.title}`}
                       disabled={readTagsPending}
-                      class="focus-ring -mr-0.5 inline-flex size-6 items-center justify-center rounded text-surface-600-400 transition-colors hover:text-surface-950-50 disabled:opacity-50"
+                      class="focus-ring -mr-0.5 inline-flex size-6 items-center justify-center rounded text-surface-700-300 transition-colors hover:text-surface-950-50 disabled:opacity-50"
                       onclick={() => void handleRemoveReadTag(item, tag)}
                     >
                       <X size={12} aria-hidden="true" />
@@ -9603,7 +9603,7 @@
                 <form
                   novalidate
                   data-read-tags-form={item.id}
-                  class="mt-2 rounded-lg border border-surface-300-700/60 bg-surface-100-900/50 p-2.5"
+                  class="mt-2 rounded-container bg-surface-500/10 p-2.5"
                   onsubmit={(event) => {
                     event.preventDefault();
                     void submitReadTagAdd(item);
@@ -9616,7 +9616,7 @@
                     class="grid gap-1"
                     error={readTagError}
                     errorRole="alert"
-                    errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                    errorClass="text-xs font-medium leading-4 text-error-700-300"
                   >
                     {#snippet children(field)}
                       <input
@@ -9664,7 +9664,7 @@
                   </div>
                 </form>
               {:else if readTagError}
-                <p role="alert" class="mt-1 text-[11px] font-medium leading-4 text-error-600-400">{readTagError}</p>
+                <p role="alert" class="mt-1 text-xs font-medium leading-4 text-error-700-300">{readTagError}</p>
               {/if}
             </div>
             <BookReviewDimensionsControls
@@ -9704,10 +9704,10 @@
                 aria-label={readOwned
                   ? `Owned · Mark ${item.title} as not owned`
                   : `Mark ${item.title} as owned`}
-                class={`btn btn-xs btn-reflow min-h-9 border ${
+                class={`btn btn-xs btn-reflow min-h-9 ${
                   readOwned
-                    ? "border-primary-500/60 preset-tonal-primary"
-                    : "border-surface-400-600/40 preset-tonal-surface"
+                    ? "preset-tonal-primary"
+                    : "preset-tonal-surface"
                 }`}
                 onclick={() => void persistReadOwnedAndFormat(item, { owned: !readOwned })}
               >
@@ -9988,7 +9988,7 @@
               />
             </div>
             {#if readMetaError}
-              <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{readMetaError}</p>
+              <p role="alert" class="text-xs font-medium leading-4 text-error-700-300">{readMetaError}</p>
             {/if}
             <button
               type="button"
@@ -9999,10 +9999,10 @@
               aria-label={excluded
                 ? `Excluded from recommendations · Include ${item.title}`
                 : `Exclude from recommendations: ${item.title}`}
-              class={`btn btn-xs btn-reflow min-h-9 w-full justify-center gap-1.5 border ${
+              class={`btn btn-xs btn-reflow min-h-9 w-full justify-center gap-1.5 ${
                 excluded
                   ? "border-warning-500/40 preset-tonal-warning"
-                  : "border-surface-400-600/40 preset-tonal-surface"
+                  : "preset-tonal-surface"
               }`}
               onclick={(event) => {
                 if (excludePending) {
@@ -10037,7 +10037,7 @@
               <p
                 role="alert"
                 data-exclude-recs-error={item.id}
-                class="text-[11px] font-medium leading-4 text-error-600-400"
+                class="text-xs font-medium leading-4 text-error-700-300"
               >
                 {readExclusionErrors[item.id]}
               </p>
@@ -10050,16 +10050,16 @@
                   aria-expanded="false"
                   aria-controls={`read-history-panel-${item.id}`}
                   aria-label={`Read history (${itemCompletions.length}) for ${item.title}`}
-                  class="focus-ring flex min-h-9 w-full items-center justify-between rounded-xl border border-surface-300-700/60 bg-surface-50-950/70 px-3 py-2 text-xs font-medium text-surface-900-100 transition-colors hover:bg-surface-50-950"
+                  class="focus-ring flex min-h-9 w-full items-center justify-between rounded-container bg-surface-500/10 px-3 py-2 text-xs font-medium text-surface-900-100 transition-colors hover:bg-surface-50-950"
                   onclick={() => toggleReadHistoryPanel(item.id)}
                 >
                   <span class="tabular-nums">Read history ({itemCompletions.length})</span>
-                  <ChevronDown size={15} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                  <ChevronDown size={15} aria-hidden="true" class="shrink-0 text-surface-700-300" />
                 </button>
               {:else}
                 <div
                   id={`read-history-panel-${item.id}`}
-                  class="overflow-hidden rounded-xl border border-surface-300-700/70 bg-surface-50-950/80"
+                  class="overflow-hidden rounded-container bg-surface-500/10"
                 >
                   <div class="flex flex-wrap items-center justify-between gap-2 border-b border-surface-300-700/50 bg-surface-50-950 px-3 py-2">
                     <button
@@ -10068,17 +10068,17 @@
                       aria-expanded="true"
                       aria-controls={`read-history-panel-${item.id}`}
                       aria-label={`Collapse read history (${itemCompletions.length}) for ${item.title}`}
-                      class="focus-ring inline-flex min-h-8 items-center gap-1.5 rounded text-xs font-medium text-surface-950-50 transition-colors hover:text-primary-600-400"
+                      class="focus-ring inline-flex min-h-8 items-center gap-1.5 rounded text-xs font-medium text-surface-950-50 transition-colors hover:text-primary-700-300"
                       onclick={() => toggleReadHistoryPanel(item.id)}
                     >
-                      <ChevronUp size={15} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                      <ChevronUp size={15} aria-hidden="true" class="shrink-0 text-surface-700-300" />
                       <span class="tabular-nums">Read history ({itemCompletions.length})</span>
                     </button>
                     <button
                       type="button"
                       data-add-readthrough={item.id}
                       disabled={completionPending}
-                      class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold preset-tonal-success transition-colors hover:opacity-90 disabled:opacity-50"
+                      class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold preset-tonal-success transition-colors hover:opacity-90 disabled:opacity-50"
                       aria-label={`Add readthrough for ${item.title}`}
                       onclick={() => void openNewReadthroughForm(item)}
                     >
@@ -10110,10 +10110,10 @@
                                 labelClass="sr-only"
                                 class="min-w-[8rem] flex-1"
                                 hint="Enter YYYY, YYYY-MM, or YYYY-MM-DD. Future dates are not allowed."
-                                hintClass="mt-1 text-[11px] leading-4 text-surface-600-400"
+                                hintClass="mt-1 text-xs leading-4 text-surface-700-300"
                                 error={editCompletionErrors[item.id]}
                                 errorRole="alert"
-                                errorClass="mt-1 text-[11px] font-medium leading-4 text-error-600-400"
+                                errorClass="mt-1 text-xs font-medium leading-4 text-error-700-300"
                                 describedBy={item.source === "goodreads_rss"
                                   ? `read-date-rss-warning-${item.id}`
                                   : undefined}
@@ -10268,7 +10268,7 @@
                                   data-edit-completion={completion.id}
                                   disabled={completionPending}
                                   aria-label={`Edit readthrough ${completion.read_at ?? "undated"} for ${item.title}`}
-                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-600-400 transition-colors hover:bg-surface-200-800 hover:text-surface-950-50 disabled:opacity-40"
+                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-700-300 transition-colors hover:bg-surface-200-800 hover:text-surface-950-50 disabled:opacity-40"
                                   onclick={() => void openEditCompletionForm(item, completion)}
                                 >
                                   <Pencil size={13} aria-hidden="true" />
@@ -10281,7 +10281,7 @@
                                     ? "Remove the book from reading history to delete the only readthrough."
                                     : "Delete readthrough"}
                                   aria-label={`Delete readthrough ${completion.read_at ?? "undated"} for ${item.title}`}
-                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-600-400 transition-colors hover:bg-surface-200-800 hover:text-error-600-400 disabled:opacity-40"
+                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-700-300 transition-colors hover:bg-surface-200-800 hover:text-error-700-300 disabled:opacity-40"
                                   onclick={() => void deleteReadCompletion(item, completion)}
                                 >
                                   <Trash size={13} aria-hidden="true" />
@@ -10303,7 +10303,7 @@
                         void submitNewReadthrough(item);
                       }}
                     >
-                      <div class="text-[11px] font-semibold text-surface-700-300">
+                      <div class="text-xs font-semibold text-surface-700-300">
                         New readthrough
                       </div>
                       <div class="flex flex-wrap items-center gap-2">
@@ -10313,10 +10313,10 @@
                           labelClass="sr-only"
                           class="min-w-[8rem] flex-1"
                           hint="Enter YYYY, YYYY-MM, or YYYY-MM-DD. Future dates are not allowed."
-                          hintClass="mt-1 text-[11px] leading-4 text-surface-600-400"
+                          hintClass="mt-1 text-xs leading-4 text-surface-700-300"
                           error={newReadthroughErrors[item.id]}
                           errorRole="alert"
-                          errorClass="mt-1 text-[11px] font-medium leading-4 text-error-600-400"
+                          errorClass="mt-1 text-xs font-medium leading-4 text-error-700-300"
                           describedBy={item.source === "goodreads_rss"
                             ? `read-date-rss-warning-${item.id}`
                             : undefined}
@@ -10445,7 +10445,7 @@
                     <p
                       role="alert"
                       data-read-history-error={item.id}
-                      class="border-t border-surface-300-700/50 px-3 py-2 text-[11px] font-medium leading-4 text-error-600-400"
+                      class="border-t border-surface-300-700/50 px-3 py-2 text-xs font-medium leading-4 text-error-700-300"
                     >
                       {completionActionErrors[item.id]}
                     </p>
@@ -10461,19 +10461,19 @@
                   aria-expanded="false"
                   aria-controls={`book-quotes-panel-${item.id}`}
                   aria-label={`Quotes (${itemQuoteCount}) for ${item.title}`}
-                  class="focus-ring flex min-h-9 w-full items-center justify-between rounded-xl border border-surface-300-700/60 bg-surface-50-950/70 px-3 py-2 text-xs font-medium text-surface-900-100 transition-colors hover:bg-surface-50-950"
+                  class="focus-ring flex min-h-9 w-full items-center justify-between rounded-container bg-surface-500/10 px-3 py-2 text-xs font-medium text-surface-900-100 transition-colors hover:bg-surface-50-950"
                   onclick={() => toggleBookQuotesPanel(item.id)}
                 >
                   <span class="inline-flex items-center gap-1.5 tabular-nums">
-                    <Quote size={13} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                    <Quote size={13} aria-hidden="true" class="shrink-0 text-surface-700-300" />
                     <span>Quotes ({itemQuoteCount})</span>
                   </span>
-                  <ChevronDown size={15} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                  <ChevronDown size={15} aria-hidden="true" class="shrink-0 text-surface-700-300" />
                 </button>
               {:else}
                 <div
                   id={`book-quotes-panel-${item.id}`}
-                  class="overflow-hidden rounded-xl border border-surface-300-700/70 bg-surface-50-950/80"
+                  class="overflow-hidden rounded-container bg-surface-500/10"
                 >
                   <div class="flex flex-wrap items-center justify-between gap-2 border-b border-surface-300-700/50 bg-surface-50-950 px-3 py-2">
                     <button
@@ -10482,17 +10482,17 @@
                       aria-expanded="true"
                       aria-controls={`book-quotes-panel-${item.id}`}
                       aria-label={`Collapse quotes (${itemQuoteCount}) for ${item.title}`}
-                      class="focus-ring inline-flex min-h-8 items-center gap-1.5 rounded text-xs font-medium text-surface-950-50 transition-colors hover:text-primary-600-400"
+                      class="focus-ring inline-flex min-h-8 items-center gap-1.5 rounded text-xs font-medium text-surface-950-50 transition-colors hover:text-primary-700-300"
                       onclick={() => toggleBookQuotesPanel(item.id)}
                     >
-                      <ChevronUp size={15} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                      <ChevronUp size={15} aria-hidden="true" class="shrink-0 text-surface-700-300" />
                       <span class="tabular-nums">Quotes ({itemQuoteCount})</span>
                     </button>
                     <button
                       type="button"
                       data-add-book-quote={item.id}
                       disabled={quotePending}
-                      class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold preset-tonal-primary transition-colors hover:opacity-90 disabled:opacity-50"
+                      class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold preset-tonal-primary transition-colors hover:opacity-90 disabled:opacity-50"
                       aria-label={`Add quote for ${item.title}`}
                       onclick={() => void openNewQuoteForm(item)}
                     >
@@ -10526,7 +10526,7 @@
                                 labelClass="sr-only"
                                 error={editQuoteErrors[item.id]}
                                 errorRole="alert"
-                                errorClass="mt-1 text-[11px] font-medium leading-4 text-error-600-400"
+                                errorClass="mt-1 text-xs font-medium leading-4 text-error-700-300"
                               >
                                 {#snippet children(field)}
                                   <textarea
@@ -10679,14 +10679,14 @@
                                 {#if Array.isArray(quote.tags) && quote.tags.length > 0}
                                   <div class="flex flex-wrap items-center gap-1" data-book-quote-tags={quote.id}>
                                     {#each quote.tags as tag (tag)}
-                                      <span class="badge badge-sm rounded-full preset-tonal-primary text-[11px]">
+                                      <span class="badge badge-sm rounded-full preset-tonal-primary text-xs">
                                         #{tag}
                                       </span>
                                     {/each}
                                   </div>
                                 {/if}
                                 {#if locBadge || quoteDate}
-                                  <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400 tabular-nums">
+                                  <div class="flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300 tabular-nums">
                                     {#if locBadge}
                                       <span
                                         data-book-quote-location={quote.id}
@@ -10707,7 +10707,7 @@
                                   data-edit-book-quote={quote.id}
                                   disabled={quotePending}
                                   aria-label={`Edit quote from ${item.title}`}
-                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-600-400 transition-colors hover:bg-surface-200-800 hover:text-surface-950-50 disabled:opacity-40"
+                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-700-300 transition-colors hover:bg-surface-200-800 hover:text-surface-950-50 disabled:opacity-40"
                                   onclick={() => void openEditQuoteForm(item, quote)}
                                 >
                                   <Pencil size={13} aria-hidden="true" />
@@ -10717,7 +10717,7 @@
                                   data-delete-book-quote={quote.id}
                                   disabled={quotePending}
                                   aria-label={`Delete quote from ${item.title}`}
-                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-600-400 transition-colors hover:bg-error-500/15 hover:text-error-600-400 disabled:opacity-40"
+                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-700-300 transition-colors hover:bg-error-500/15 hover:text-error-700-300 disabled:opacity-40"
                                   onclick={() => void submitDeleteQuote(item, quote)}
                                 >
                                   <Trash size={13} aria-hidden="true" />
@@ -10729,7 +10729,7 @@
                       {/each}
                     </div>
                   {:else if !newQuoteFormOpen}
-                    <p class="px-3 py-2.5 text-xs text-surface-600-400">
+                    <p class="px-3 py-2.5 text-xs text-surface-700-300">
                       No saved quotes yet. Click Add quote to save a memorable passage.
                     </p>
                   {/if}
@@ -10749,7 +10749,7 @@
                         labelClass="sr-only"
                         error={newQuoteErrors[item.id]}
                         errorRole="alert"
-                        errorClass="mt-1 text-[11px] font-medium leading-4 text-error-600-400"
+                        errorClass="mt-1 text-xs font-medium leading-4 text-error-700-300"
                       >
                         {#snippet children(field)}
                           <textarea
@@ -10893,7 +10893,7 @@
                     <p
                       role="alert"
                       data-book-quotes-error={item.id}
-                      class="border-t border-surface-300-700/50 px-3 py-2 text-[11px] font-medium leading-4 text-error-600-400"
+                      class="border-t border-surface-300-700/50 px-3 py-2 text-xs font-medium leading-4 text-error-700-300"
                     >
                       {quoteActionErrors[item.id]}
                     </p>
@@ -10902,7 +10902,7 @@
               {/if}
             </div>
             {#if item.source === "goodreads_rss"}
-              <p id={`read-date-rss-warning-${item.id}`} class="text-[11px] leading-4 text-surface-600-400">
+              <p id={`read-date-rss-warning-${item.id}`} class="text-xs leading-4 text-surface-700-300">
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
               </p>
             {/if}
@@ -10938,7 +10938,7 @@
       <div class="mt-5 flex justify-center"><button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => { immediate = true; visibleCount += 30; }}><ArrowRight size={14} /> Load more books</button></div>
     {/if}
   {:else}
-    <div class="card mb-5 min-w-0 preset-tonal-surface p-4 sm:p-5">
+    <div class="card mb-5 min-w-0 bg-surface-50-950/60 p-4 sm:p-5">
       <ReadingChallengesSection
         challenges={readingChallenges}
         shortlistBooks={challengeShortlistBooks}
@@ -10951,7 +10951,7 @@
         onError={announceActionError}
       />
     </div>
-    <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
+    <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed bg-surface-50-950/60 p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
         <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryIncludedTags.length > 0 || activeReadingHistoryExcludedTags.length > 0 ? "No read books match these filters" : "No read books yet"}</h2>

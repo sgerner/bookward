@@ -529,7 +529,7 @@
   {#if shelfLocation}
     <span
       data-shelf-location-badge={`${scope}-${itemId}`}
-      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-surface-400-600/40 px-2.5 py-1 text-xs font-medium preset-tonal-surface"
+      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-container px-2.5 py-1 text-xs font-medium bg-surface-500/10"
     >
       <span class="opacity-75">Shelf:</span>
       <span class="max-w-36 truncate">{shelfLocation}</span>
@@ -538,7 +538,7 @@
   {#if acquisitionSource}
     <span
       data-acquisition-source-badge={`${scope}-${itemId}`}
-      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-surface-400-600/40 px-2.5 py-1 text-xs font-medium preset-tonal-surface"
+      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-container px-2.5 py-1 text-xs font-medium bg-surface-500/10"
     >
       <span class="opacity-75">From:</span>
       <span class="max-w-36 truncate">{acquisitionSource}</span>
@@ -547,7 +547,7 @@
   {#if acquiredAt}
     <span
       data-acquired-at-badge={`${scope}-${itemId}`}
-      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-surface-400-600/40 px-2.5 py-1 text-xs font-medium preset-tonal-surface"
+      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-container px-2.5 py-1 text-xs font-medium bg-surface-500/10"
     >
       <span class="opacity-75">Acquired:</span>
       <span>{acquiredAt}</span>
@@ -556,7 +556,7 @@
   {#if purchasePrice}
     <span
       data-purchase-price-badge={`${scope}-${itemId}`}
-      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-surface-400-600/40 px-2.5 py-1 text-xs font-medium preset-tonal-surface"
+      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-container px-2.5 py-1 text-xs font-medium bg-surface-500/10"
     >
       <span class="opacity-75">Price:</span>
       <span class="max-w-24 truncate">{purchasePrice}</span>
@@ -565,7 +565,7 @@
   {#if copyCondition}
     <span
       data-copy-condition-badge={`${scope}-${itemId}`}
-      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-surface-400-600/40 px-2.5 py-1 text-xs font-medium preset-tonal-surface"
+      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-container px-2.5 py-1 text-xs font-medium bg-surface-500/10"
     >
       <span class="opacity-75">Condition:</span>
       <span>{COPY_CONDITION_LABELS[copyCondition]}</span>
@@ -574,7 +574,7 @@
   {#if inventoryStatus}
     <span
       data-inventory-status-badge={`${scope}-${itemId}`}
-      class={`inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium ${
+      class={`inline-flex min-h-9 max-w-full items-center gap-1 rounded-container px-2.5 py-1 text-xs font-medium ${
         inventoryStatus === "present"
           ? "border-success-500/40 preset-tonal-success"
           : "border-warning-500/50 preset-tonal-warning"
@@ -589,7 +589,7 @@
   {#if activeLoan && isBorrowedOrLentLoan(activeLoan)}
     <span
       data-shelf-on-loan-indicator={`${scope}-${itemId}`}
-      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-warning-500/40 px-2.5 py-1 text-xs font-medium preset-tonal-warning"
+      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-container px-2.5 py-1 text-xs font-medium preset-tonal-warning"
     >
       <span class="max-w-44 truncate">
         {activeLoan.direction === "lent"
@@ -606,10 +606,10 @@
     aria-busy={pending}
     aria-pressed={inventoryStatus === "present"}
     aria-label={`Verify present: ${bookTitle}`}
-    class={`btn btn-xs btn-reflow min-h-9 border ${
+    class={`btn btn-xs btn-reflow min-h-9 ${
       inventoryStatus === "present"
         ? "border-success-500/60 preset-tonal-success"
-        : "border-surface-400-600/40 preset-tonal-surface"
+        : "preset-tonal-surface"
     }`}
     onclick={() => void handleQuickVerify("present")}
   >
@@ -622,10 +622,10 @@
     aria-busy={pending}
     aria-pressed={inventoryStatus === "missing"}
     aria-label={`Mark missing: ${bookTitle}`}
-    class={`btn btn-xs btn-reflow min-h-9 border ${
+    class={`btn btn-xs btn-reflow min-h-9 ${
       inventoryStatus === "missing"
         ? "border-warning-500/60 preset-tonal-warning"
-        : "border-surface-400-600/40 preset-tonal-surface"
+        : "preset-tonal-surface"
     }`}
     onclick={() => void handleQuickVerify("missing")}
   >
@@ -638,7 +638,7 @@
       aria-disabled={pending}
       aria-busy={pending}
       aria-label={`Clear verification: ${bookTitle}`}
-      class="btn btn-xs btn-reflow min-h-9 border border-surface-400-600/40 preset-tonal-surface"
+      class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
       onclick={() => void handleClearVerification()}
     >
       Clear verification
@@ -654,10 +654,10 @@
     aria-label={hasMetadata
       ? `Edit shelf and acquisition details for ${bookTitle}`
       : `Add shelf and acquisition details for ${bookTitle}`}
-    class={`btn btn-xs btn-reflow min-h-9 border ${
+    class={`btn btn-xs btn-reflow min-h-9 ${
       editorOpen
-        ? "border-primary-500/60 preset-tonal-primary"
-        : "border-surface-400-600/40 preset-tonal-surface"
+        ? "preset-tonal-primary"
+        : "preset-tonal-surface"
     }`}
     onclick={() => (editorOpen ? void closeEditor() : openEditor())}
   >
@@ -672,7 +672,7 @@
     {#if resolvedCopyCount > 1}
       <span
         data-book-copy-count-badge={`${scope}-${itemId}`}
-        class="badge preset-tonal-primary text-[11px] font-medium"
+        class="badge preset-tonal-primary text-xs font-medium"
       >
         {resolvedCopyCount} copies
       </span>
@@ -684,10 +684,10 @@
       aria-busy={copiesPending}
       aria-expanded={copiesPanelOpen}
       aria-label={`Manage copies and editions for ${bookTitle}`}
-      class={`btn btn-xs btn-reflow min-h-9 border ${
+      class={`btn btn-xs btn-reflow min-h-9 ${
         copiesPanelOpen
-          ? "border-primary-500/60 preset-tonal-primary"
-          : "border-surface-400-600/40 preset-tonal-surface"
+          ? "preset-tonal-primary"
+          : "preset-tonal-surface"
       }`}
       onclick={() => {
         if (copiesPending) return;
@@ -712,7 +712,7 @@
   <section
     aria-label={`Copies and editions for ${bookTitle}`}
     data-book-copies-panel={`${scope}-${itemId}`}
-    class="mt-2 grid w-full gap-2.5 rounded-xl border border-surface-300-700/50 bg-surface-100-900/60 p-3 text-xs"
+    class="mt-2 grid w-full gap-2.5 rounded-container bg-surface-500/10 p-3 text-xs"
   >
     <div class="flex flex-wrap items-center justify-between gap-2">
       <h4 class="text-xs font-semibold text-surface-800-200">
@@ -724,7 +724,7 @@
           data-book-copy-add={`${scope}-${itemId}`}
           aria-disabled={copiesPending}
           aria-busy={copiesPending}
-          class="btn btn-xs btn-reflow min-h-9 border border-primary-500/50 preset-tonal-primary"
+          class="btn btn-xs btn-reflow min-h-9 preset-tonal-primary"
           onclick={openAddCopyForm}
         >
           Add copy
@@ -735,17 +735,17 @@
     {#if copies.length === 0}
       <div
         data-book-copy-default-summary={`${scope}-${itemId}`}
-        class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/50 p-2.5 text-[11px] text-surface-700-300"
+        class="rounded-container bg-surface-500/10 p-2.5 text-xs text-surface-700-300"
       >
         <div class="flex flex-wrap items-center gap-1.5 font-medium text-surface-900-100">
-          <span class="badge preset-tonal-primary text-[10px]">Primary</span>
+          <span class="badge preset-tonal-primary text-xs">Primary</span>
           <span>{formatBookFormatLabel(bookFormat) || "Default copy"}</span>
           {#if isbn}
-            <span class="text-surface-600-400">· ISBN {isbn}</span>
+            <span class="text-surface-700-300">· ISBN {isbn}</span>
           {/if}
         </div>
         {#if shelfLocation || acquisitionSource || acquiredAt || purchasePrice || copyCondition}
-          <p class="mt-1 text-[11px] text-surface-600-400">
+          <p class="mt-1 text-xs text-surface-700-300">
             {[
               shelfLocation,
               acquisitionSource,
@@ -757,7 +757,7 @@
               .join(" · ")}
           </p>
         {/if}
-        <p class="mt-1 text-[11px] text-surface-600-400">
+        <p class="mt-1 text-xs text-surface-700-300">
           Add another copy to track multiple editions, formats, or shelf locations under this work.
         </p>
       </div>
@@ -766,12 +766,12 @@
         {#each copies as copy (copy.id)}
           <li
             data-book-copy-row={`${scope}-${itemId}-${copy.id}`}
-            class="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-surface-300-700/40 bg-surface-50-950/50 p-2.5"
+            class="flex flex-wrap items-start justify-between gap-2 rounded-container bg-surface-500/10 p-2.5"
           >
             <div class="min-w-0 flex-1 space-y-0.5">
               <div class="flex flex-wrap items-center gap-1.5">
                 {#if copy.is_primary}
-                  <span class="badge preset-tonal-primary text-[10px] font-semibold">
+                  <span class="badge preset-tonal-primary text-xs font-semibold">
                     Primary
                   </span>
                 {/if}
@@ -779,18 +779,18 @@
                   {formatBookFormatLabel(copy.book_format) || "Unspecified format"}
                 </span>
                 {#if copy.isbn}
-                  <span class="text-[11px] text-surface-600-400">
+                  <span class="text-xs text-surface-700-300">
                     ISBN {copy.isbn}
                   </span>
                 {/if}
                 {#if copy.copy_condition}
-                  <span class="badge preset-tonal-surface text-[10px]">
+                  <span class="badge preset-tonal-surface text-xs">
                     {COPY_CONDITION_LABELS[copy.copy_condition]}
                   </span>
                 {/if}
               </div>
               {#if copy.shelf_location || copy.acquisition_source || copy.acquired_at || copy.purchase_price}
-                <p class="text-[11px] text-surface-700-300">
+                <p class="text-xs text-surface-700-300">
                   {[
                     copy.shelf_location,
                     copy.acquisition_source,
@@ -802,7 +802,7 @@
                 </p>
               {/if}
               {#if copy.note}
-                <p class="text-[11px] italic text-surface-600-400">
+                <p class="text-xs italic text-surface-700-300">
                   {copy.note}
                 </p>
               {/if}
@@ -815,7 +815,7 @@
                   aria-disabled={copiesPending}
                   aria-busy={copiesPending}
                   aria-label={`Edit copy ${copy.id} of ${bookTitle}`}
-                  class="btn btn-xs btn-reflow min-h-9 border border-surface-400-600/40 preset-tonal-surface"
+                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
                   onclick={() => openEditCopyForm(copy)}
                 >
                   Edit
@@ -828,7 +828,7 @@
                   aria-disabled={copiesPending}
                   aria-busy={copiesPending}
                   aria-label={`Set copy ${copy.id} of ${bookTitle} as primary`}
-                  class="btn btn-xs btn-reflow min-h-9 border border-primary-500/40 preset-tonal-primary"
+                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-primary"
                   onclick={() => void handlePromoteCopy(copy.id)}
                 >
                   Set primary
@@ -841,7 +841,7 @@
                   aria-disabled={copiesPending}
                   aria-busy={copiesPending}
                   aria-label={`Remove copy ${copy.id} of ${bookTitle}`}
-                  class="btn btn-xs btn-reflow min-h-9 border border-error-500/40 preset-tonal-error"
+                  class="btn btn-xs btn-reflow min-h-9 border-error-500/40 preset-tonal-error"
                   onclick={() => void handleDeleteCopy(copy.id)}
                 >
                   Remove
@@ -860,14 +860,14 @@
           ? `Edit copy for ${bookTitle}`
           : `Add copy for ${bookTitle}`}
         data-book-copy-form={`${scope}-${itemId}`}
-        class="grid gap-2.5 rounded-lg border border-surface-300-700/50 bg-surface-50-950/70 p-2.5"
+        class="grid gap-2.5 rounded-container bg-surface-500/10 p-2.5"
         onsubmit={(event) => void handleCopySubmit(event)}
       >
         <div class="grid gap-2 sm:grid-cols-2">
           <div>
             <label
               for={`copy-format-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Format
             </label>
@@ -894,7 +894,7 @@
           <div>
             <label
               for={`copy-isbn-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               ISBN
             </label>
@@ -914,7 +914,7 @@
           <div>
             <label
               for={`copy-shelf-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Shelf location
             </label>
@@ -933,7 +933,7 @@
           <div>
             <label
               for={`copy-source-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Acquisition source
             </label>
@@ -954,7 +954,7 @@
           <div>
             <label
               for={`copy-acquired-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Date acquired
             </label>
@@ -973,7 +973,7 @@
           <div>
             <label
               for={`copy-price-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Purchase price
             </label>
@@ -991,7 +991,7 @@
           <div>
             <label
               for={`copy-cond-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Copy condition
             </label>
@@ -1019,7 +1019,7 @@
         <div>
           <label
             for={`copy-note-${scope}-${itemId}`}
-            class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            class="mb-1 block text-xs font-semibold text-surface-700-300"
           >
             Copy note
           </label>
@@ -1041,10 +1041,10 @@
               data-book-copy-primary-toggle={`${scope}-${itemId}`}
               aria-pressed={draftCopyMakePrimary}
               aria-disabled={copiesPending}
-              class={`btn btn-xs btn-reflow mr-auto min-h-9 border ${
+              class={`btn btn-xs btn-reflow mr-auto min-h-9 ${
                 draftCopyMakePrimary
-                  ? "border-primary-500/60 preset-tonal-primary"
-                  : "border-surface-400-600/40 preset-tonal-surface"
+                  ? "preset-tonal-primary"
+                  : "preset-tonal-surface"
               }`}
               onclick={() => {
                 if (copiesPending) return;
@@ -1082,7 +1082,7 @@
     {#if effectiveCopiesError}
       <p
         role="alert"
-        class="text-[11px] font-medium leading-4 text-error-600-400"
+        class="text-xs font-medium leading-4 text-error-700-300"
       >
         {effectiveCopiesError}
       </p>
@@ -1095,7 +1095,7 @@
   <form
     novalidate
     data-shelf-acquisition-form={`${scope}-${itemId}`}
-    class="mt-2 grid w-full gap-2.5 rounded-xl border border-surface-300-700/50 bg-surface-100-900/60 p-3 text-xs"
+    class="mt-2 grid w-full gap-2.5 rounded-container bg-surface-500/10 p-3 text-xs"
     onkeydown={handleFormKeydown}
     onsubmit={(event) => void handleSubmit(event)}
   >
@@ -1103,7 +1103,7 @@
       <div>
         <label
           for={`shelf-location-${scope}-${itemId}`}
-          class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+          class="mb-1 block text-xs font-semibold text-surface-700-300"
         >
           Shelf location
         </label>
@@ -1122,7 +1122,7 @@
       <div>
         <label
           for={`acquisition-source-${scope}-${itemId}`}
-          class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+          class="mb-1 block text-xs font-semibold text-surface-700-300"
         >
           Acquisition source
         </label>
@@ -1143,7 +1143,7 @@
       <div>
         <label
           for={`acquired-at-${scope}-${itemId}`}
-          class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+          class="mb-1 block text-xs font-semibold text-surface-700-300"
         >
           Date acquired
         </label>
@@ -1162,7 +1162,7 @@
       <div>
         <label
           for={`purchase-price-${scope}-${itemId}`}
-          class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+          class="mb-1 block text-xs font-semibold text-surface-700-300"
         >
           Purchase price
         </label>
@@ -1180,7 +1180,7 @@
       <div>
         <label
           for={`copy-condition-${scope}-${itemId}`}
-          class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+          class="mb-1 block text-xs font-semibold text-surface-700-300"
         >
           Copy condition
         </label>
@@ -1208,7 +1208,7 @@
     {#if effectiveError}
       <p
         role="alert"
-        class="text-[11px] font-medium leading-4 text-error-600-400"
+        class="text-xs font-medium leading-4 text-error-700-300"
       >
         {effectiveError}
       </p>
@@ -1219,7 +1219,7 @@
           type="button"
           data-shelf-acquisition-clear={`${scope}-${itemId}`}
           aria-disabled={pending}
-          class="btn btn-xs btn-reflow mr-auto min-h-9 border border-error-500/40 preset-tonal-error"
+          class="btn btn-xs btn-reflow mr-auto min-h-9 border-error-500/40 preset-tonal-error"
           onclick={() => void handleClear()}
         >
           Clear details
@@ -1247,7 +1247,7 @@
 {:else if error}
   <p
     role="alert"
-    class="mt-1 w-full text-[11px] font-medium leading-4 text-error-600-400"
+    class="mt-1 w-full text-xs font-medium leading-4 text-error-700-300"
   >
     {error}
   </p>

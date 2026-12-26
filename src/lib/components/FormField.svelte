@@ -37,9 +37,9 @@
 		describedBy = null,
 		class: className = 'grid gap-2',
 		labelClass = 'block text-sm font-medium text-surface-800-200',
-		labelMetaClass = 'text-xs text-surface-600-400',
+		labelMetaClass = 'text-xs text-surface-700-300',
 		hintClass = 'text-xs leading-5 text-surface-700-300',
-		errorClass = 'text-xs font-medium leading-5 text-error-600-400',
+		errorClass = 'text-xs font-medium leading-5 text-error-700-300',
 		children
 	}: Props = $props();
 

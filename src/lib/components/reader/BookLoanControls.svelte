@@ -204,11 +204,11 @@
       data-loan-direction={activeLoan.direction}
       data-hold-status={activeIsHold ? (activeLoan.hold_status ?? "waiting") : undefined}
       data-loan-urgency={urgency}
-      class={`inline-flex min-h-9 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-lg border px-2.5 py-1 text-xs font-medium ${badgeToneClass}`}
+      class={`inline-flex min-h-9 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-container px-2.5 py-1 text-xs font-medium ${badgeToneClass}`}
     >
       <span class="truncate max-w-52">{badgeText}</span>
       {#if dueText}
-        <span class="text-[11px] font-semibold opacity-90">· {dueText}</span>
+        <span class="text-xs font-semibold opacity-90">· {dueText}</span>
       {/if}
     </span>
     <button
@@ -219,7 +219,7 @@
       aria-label={activeIsHold
         ? `Edit library hold for ${bookTitle}`
         : `Edit loan for ${bookTitle}`}
-      class="btn btn-xs btn-reflow min-h-9 border border-surface-400-600/40 preset-tonal-surface"
+      class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
       onclick={() => (editorOpen ? void closeEditor() : openEditor())}
     >
       {editorOpen ? "Close" : activeIsHold ? "Edit hold" : "Edit loan"}
@@ -231,7 +231,7 @@
         aria-disabled={pending}
         aria-busy={pending}
         aria-label={`Check out library hold for ${bookTitle}`}
-        class="btn btn-xs btn-reflow min-h-9 border border-primary-500/50 preset-tonal-primary"
+        class="btn btn-xs btn-reflow min-h-9 preset-tonal-primary"
         onclick={() => void handleCheckoutHold()}
       >
         Check out hold
@@ -245,9 +245,9 @@
       aria-label={activeIsHold
         ? `Cancel library hold for ${bookTitle}`
         : `Mark ${bookTitle} as returned`}
-      class={`btn btn-xs btn-reflow min-h-9 border ${
+      class={`btn btn-xs btn-reflow min-h-9 ${
         activeIsHold
-          ? "border-surface-400-600/40 preset-tonal-surface"
+          ? "preset-tonal-surface"
           : "border-success-500/50 preset-tonal-success"
       }`}
       onclick={() => void handleReturn()}
@@ -261,10 +261,10 @@
       aria-disabled={pending}
       aria-expanded={editorOpen}
       aria-label={`Record lent copy, borrowed copy, or library hold for ${bookTitle}`}
-      class={`btn btn-xs btn-reflow min-h-9 border ${
+      class={`btn btn-xs btn-reflow min-h-9 ${
         editorOpen
-          ? "border-primary-500/60 preset-tonal-primary"
-          : "border-surface-400-600/40 preset-tonal-surface"
+          ? "preset-tonal-primary"
+          : "preset-tonal-surface"
       }`}
       onclick={() => (editorOpen ? void closeEditor() : openEditor())}
     >
@@ -278,7 +278,7 @@
   <form
     novalidate
     data-book-loan-form={`${scope}-${itemId}`}
-    class="mt-2 grid w-full gap-2.5 rounded-xl border border-surface-300-700/50 bg-surface-100-900/60 p-3 text-xs"
+    class="mt-2 grid w-full gap-2.5 rounded-container bg-surface-500/10 p-3 text-xs"
     onkeydown={handleFormKeydown}
     onsubmit={(event) => void handleSubmit(event)}
   >
@@ -286,7 +286,7 @@
       <div class="min-w-28 flex-1">
         <label
           for={`loan-direction-${scope}-${itemId}`}
-          class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+          class="mb-1 block text-xs font-semibold text-surface-700-300"
         >
           Type
         </label>
@@ -312,7 +312,7 @@
       <div class="min-w-40 flex-[2]">
         <label
           for={`loan-counterparty-${scope}-${itemId}`}
-          class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+          class="mb-1 block text-xs font-semibold text-surface-700-300"
         >
           {editingHold
             ? "Library or app"
@@ -341,7 +341,7 @@
       <div class="min-w-32 flex-1">
         <label
           for={`loan-date-${scope}-${itemId}`}
-          class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+          class="mb-1 block text-xs font-semibold text-surface-700-300"
         >
           {editingHold ? "Hold placed" : "Loan date"}
         </label>
@@ -359,7 +359,7 @@
         <div class="min-w-32 flex-1">
           <label
             for={`hold-status-${scope}-${itemId}`}
-            class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            class="mb-1 block text-xs font-semibold text-surface-700-300"
           >
             Hold status
           </label>
@@ -386,7 +386,7 @@
         <div class="min-w-32 flex-1">
           <label
             for={`loan-due-${scope}-${itemId}`}
-            class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            class="mb-1 block text-xs font-semibold text-surface-700-300"
           >
             Due date (optional)
           </label>
@@ -406,7 +406,7 @@
         <div class="min-w-28 flex-1">
           <label
             for={`hold-queue-${scope}-${itemId}`}
-            class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            class="mb-1 block text-xs font-semibold text-surface-700-300"
           >
             Queue position (optional)
           </label>
@@ -426,7 +426,7 @@
         <div class="min-w-28 flex-1">
           <label
             for={`hold-wait-${scope}-${itemId}`}
-            class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            class="mb-1 block text-xs font-semibold text-surface-700-300"
           >
             Est. wait days (optional)
           </label>
@@ -446,7 +446,7 @@
         <div class="min-w-32 flex-1">
           <label
             for={`hold-pickup-${scope}-${itemId}`}
-            class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            class="mb-1 block text-xs font-semibold text-surface-700-300"
           >
             Pickup deadline (optional)
           </label>
@@ -464,7 +464,7 @@
     <div>
       <label
         for={`loan-note-${scope}-${itemId}`}
-        class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+        class="mb-1 block text-xs font-semibold text-surface-700-300"
       >
         Note (optional)
       </label>
@@ -484,7 +484,7 @@
     {#if effectiveError}
       <p
         role="alert"
-        class="text-[11px] font-medium leading-4 text-error-600-400"
+        class="text-xs font-medium leading-4 text-error-700-300"
       >
         {effectiveError}
       </p>
@@ -512,7 +512,7 @@
 {:else if error}
   <p
     role="alert"
-    class="mt-1 w-full text-[11px] font-medium leading-4 text-error-600-400"
+    class="mt-1 w-full text-xs font-medium leading-4 text-error-700-300"
   >
     {error}
   </p>

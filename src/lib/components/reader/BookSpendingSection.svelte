@@ -70,7 +70,7 @@
     <div class="flex min-w-0 flex-wrap items-center gap-2">
       <Receipt
         size={15}
-        class="shrink-0 text-primary-600-400"
+        class="shrink-0 text-primary-700-300"
         aria-hidden="true"
       />
       <h3 class="text-sm font-semibold text-surface-950-50">
@@ -85,13 +85,13 @@
         </span>
       {:else if analytics.backlog.unloadedShortlist}
         <span
-          class="text-xs text-surface-600-400"
+          class="text-xs text-surface-700-300"
           data-book-spending-summary
         >
           Open Shortlist to include saved books
         </span>
       {:else}
-        <span class="text-xs text-surface-600-400">
+        <span class="text-xs text-surface-700-300">
           Add purchase prices or sources to track book spending
         </span>
       {/if}
@@ -128,7 +128,7 @@
           data-book-spending-headlines
         >
           <div
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+            class="rounded-container bg-surface-500/10 p-3"
             data-spending-card="totals"
           >
             <p class="text-xs font-medium text-surface-700-300">
@@ -139,7 +139,7 @@
                 {#each analytics.totalsByCurrency as entry (entry.currencyKey)}
                   <span
                     data-spending-currency={entry.currencyKey}
-                    class="rounded-full border border-surface-300-700/60 bg-surface-200-800/60 px-2.5 py-0.5 text-sm font-semibold text-surface-950-50 tabular-nums"
+                    class="rounded-full bg-surface-500/10 px-2.5 py-0.5 text-sm font-semibold text-surface-950-50 tabular-nums"
                   >
                     {entry.formatted}
                   </span>
@@ -170,7 +170,7 @@
           </div>
 
           <div
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+            class="rounded-container bg-surface-500/10 p-3"
             data-spending-card="backlog"
           >
             <p class="text-xs font-medium text-surface-700-300">
@@ -203,7 +203,7 @@
                   {#each analytics.backlog.totalsByCurrency as entry (entry.currencyKey)}
                     <span
                       data-backlog-currency={entry.currencyKey}
-                      class="rounded-full border border-surface-300-700/60 bg-surface-200-800/60 px-2 py-0.5 text-xs font-semibold text-surface-950-50 tabular-nums"
+                      class="rounded-full bg-surface-500/10 px-2 py-0.5 text-xs font-semibold text-surface-950-50 tabular-nums"
                     >
                       {entry.formatted}
                     </span>
@@ -227,7 +227,7 @@
           </div>
 
           <div
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+            class="rounded-container bg-surface-500/10 p-3"
             data-spending-card="sources"
           >
             <p class="text-xs font-medium text-surface-700-300">
@@ -256,7 +256,7 @@
         <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div
             data-spending-yearly
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+            class="rounded-container bg-surface-500/10 p-3.5"
           >
             <h4 class="mb-2 text-xs font-semibold text-surface-950-50">
               Yearly spend by date acquired
@@ -293,12 +293,12 @@
                         </span>
                       {/if}
                       {#if bucket.unparsedCount > 0}
-                        <span class="text-surface-600-400">
+                        <span class="text-surface-700-300">
                           {bucket.unparsedCount.toLocaleString("en-US")} unparsed
                         </span>
                       {/if}
                       {#if bucket.totalsByCurrency.length === 0 && bucket.freeCount === 0 && bucket.unparsedCount === 0}
-                        <span class="text-surface-600-400">No price</span>
+                        <span class="text-surface-700-300">No price</span>
                       {/if}
                     </div>
                   </div>
@@ -312,7 +312,7 @@
                       <span class="font-medium text-surface-700-300">
                         Undated
                       </span>
-                      <span class="text-surface-600-400">
+                      <span class="text-surface-700-300">
                         {analytics.undatedSpend.acquiredCount.toLocaleString("en-US")}
                         {analytics.undatedSpend.acquiredCount === 1
                           ? "book"
@@ -347,7 +347,7 @@
 
           <div
             data-spending-sources
-            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+            class="rounded-container bg-surface-500/10 p-3.5"
           >
             <h4 class="mb-2 text-xs font-semibold text-surface-950-50">
               Top acquisition sources
@@ -387,7 +387,7 @@
         {#if analytics.unparsedCount > 0}
           <p
             data-spending-unparsed-note
-            class="text-reflow rounded-xl border border-surface-300-700/40 bg-surface-100-900/50 px-3 py-2 text-xs text-surface-700-300"
+            class="text-reflow rounded-container bg-surface-500/10 px-3 py-2 text-xs text-surface-700-300"
           >
             {analytics.unparsedCount.toLocaleString("en-US")} purchase
             {analytics.unparsedCount === 1 ? "price" : "prices"} could not be
@@ -399,7 +399,7 @@
       {:else}
         <p
           data-book-spending-empty
-          class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3 text-xs text-surface-700-300"
+          class="rounded-container bg-surface-500/10 p-3 text-xs text-surface-700-300"
         >
           No purchase prices, acquisition dates, or sources recorded yet. Add
           shelf &amp; acquisition details on any read or shortlisted book to see

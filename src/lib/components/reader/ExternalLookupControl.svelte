@@ -172,7 +172,7 @@
     rel="noopener noreferrer"
     data-card-action="external-lookup"
     data-external-lookup-single={singleLink.id}
-    class={`btn btn-reflow ${compact ? "btn-xs min-h-9" : "btn-sm min-h-10"} preset-tonal-surface border border-surface-300-700/40 ${className}`.trim()}
+    class={`btn btn-reflow ${compact ? "btn-xs min-h-9" : "btn-sm min-h-10"} preset-tonal-surface ${className}`.trim()}
     aria-label={`Look up ${bookTitle} on ${singleLink.label} (opens in a new tab)`}
   >
     <Library size={compact ? 14 : 15} aria-hidden="true" />
@@ -220,7 +220,7 @@
             <ExternalLink
               size={14}
               aria-hidden="true"
-              class="shrink-0 text-surface-600-400"
+              class="shrink-0 text-surface-700-300"
             />
           </a>
         {/each}
@@ -229,7 +229,7 @@
           <button
             type="button"
             data-external-lookup-manage
-            class="focus-ring block w-full rounded-base px-3 py-2 text-left text-xs font-medium text-surface-600-400 transition-colors hover:bg-surface-200-800/70 hover:text-primary-600-400"
+            class="focus-ring block w-full rounded-base px-3 py-2 text-left text-xs font-medium text-surface-700-300 transition-colors hover:bg-surface-200-800/70 hover:text-primary-700-300"
             onclick={() => {
               close(false);
               onManageLinks();

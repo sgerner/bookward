@@ -978,6 +978,14 @@
     }
   });
 
+  function sourceHost(url: string) {
+    try {
+      return new URL(url).hostname.replace(/^www\./, "");
+    } catch {
+      return url;
+    }
+  }
+
   function formatSourceScan(source: PageSource) {
     return formatSourceScanStatus(source.last_scanned_at, source.last_status, {
       scanning: isSourceScanning(source),
@@ -1289,20 +1297,22 @@
         {source.label}
       </h3>
       {#if source.kind !== "pasted"}
-        <p class="url-reflow mt-0.5 text-xs text-surface-600-400">
-          {source.url}
+        <p class="url-reflow mt-0.5 text-xs text-surface-700-300" title={source.url}>
+          {sourceHost(source.url)}
         </p>
       {/if}
-      <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-600-400">
+      <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-700-300">
+        {#if source.last_scanned_at || source.last_status}
         <span
           class={sourceCardScanTone(source) === "error"
-            ? "font-medium text-error-600-400"
+            ? "font-medium text-error-700-300"
             : sourceCardScanTone(source) === "warning"
               ? "font-medium text-warning-700-300"
               : ""}
         >{formatSourceScan(source)}</span>
+        {/if}
         {#if source.kind !== "association" && source.kind !== "builtin" && source.kind !== "pasted"}
-          <span aria-hidden="true">·</span>
+          {#if source.last_scanned_at || source.last_status}<span aria-hidden="true">·</span>{/if}
           <form
             class="inline-flex"
             method="POST"
@@ -1319,7 +1329,7 @@
             />
             <button
               id={`source-lifecycle-btn-${source.id}`}
-              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/40 underline-offset-2 hover:text-secondary-800-200 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-700-300 underline decoration-secondary-500/40 underline-offset-2 hover:text-secondary-800-200 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
               type="submit"
               data-source-lifecycle={source.id}
               aria-disabled={isPending(`source-lifecycle-${source.id}`)}
@@ -1346,7 +1356,7 @@
             >
               <summary
                 id={`edit-source-summary-${source.id}`}
-                class="min-h-8 cursor-pointer py-1.5 text-xs font-medium text-secondary-600-400 hover:text-secondary-800-200"
+                class="min-h-8 cursor-pointer py-1.5 text-xs font-medium text-secondary-700-300 hover:text-secondary-800-200"
               >
                 Edit
               </summary>
@@ -1438,7 +1448,7 @@
             >
               <summary
                 id={`append-source-summary-${source.id}`}
-                class="min-h-8 cursor-pointer py-1.5 text-xs font-medium text-secondary-600-400 hover:text-secondary-800-200"
+                class="min-h-8 cursor-pointer py-1.5 text-xs font-medium text-secondary-700-300 hover:text-secondary-800-200"
               >
                 Add books
               </summary>
@@ -1456,7 +1466,7 @@
                   <span class="flex items-center justify-between gap-2">
                     <span>Books to add<span class="sr-only">{` to ${source.label}`}</span></span>
                     {#if appendLineCount > 0}
-                      <span class="font-normal text-surface-600-400">
+                      <span class="font-normal text-surface-700-300">
                         {appendLineCount} line{appendLineCount === 1 ? "" : "s"}
                       </span>
                     {/if}
@@ -1502,7 +1512,7 @@
                           {/each}
                         </ul>
                         {#if (appendPreview.truncatedItems ?? 0) > 0}
-                          <p class="mt-1 text-surface-600-400">
+                          <p class="mt-1 text-surface-700-300">
                             +{appendPreview.truncatedItems} more matched book{appendPreview.truncatedItems === 1 ? "" : "s"}
                           </p>
                         {/if}
@@ -1580,7 +1590,7 @@
             >
               <summary
                 id={`source-filters-summary-${source.id}`}
-                class="min-h-8 cursor-pointer py-1.5 text-xs font-medium text-secondary-600-400 hover:text-secondary-800-200"
+                class="min-h-8 cursor-pointer py-1.5 text-xs font-medium text-secondary-700-300 hover:text-secondary-800-200"
               >
                 Filters{source.filters.include_genres.length || source.filters.exclude_genres.length
                   ? ` · ${source.filters.include_genres.length + source.filters.exclude_genres.length}`
@@ -1745,7 +1755,6 @@
         <SwitchControl
           id={`toggle-source-switch-${source.id}`}
           type="submit"
-          tone="primary"
           checked={sourceEnabled(source)}
           ariaLabel={`Toggle ${source.label}`}
           busy={isPending(`toggle-source-${source.id}`)}
@@ -1764,7 +1773,7 @@
       <h3 id="source-heading-default" class="text-reflow font-medium text-surface-950-50">
         Bookward demo books
       </h3>
-      <span class="mt-0.5 block text-xs text-surface-600-400">Bundled sample</span>
+      <span class="mt-0.5 block text-xs text-surface-700-300">Bundled sample</span>
     </div>
     <div class="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2">
       {#if defaultSourceEnabled && profile.default_source_id != null}
@@ -1790,7 +1799,6 @@
         <SwitchControl
           id="toggle-default-source-switch"
           type="submit"
-          tone="primary"
           checked={defaultSourceEnabled}
           ariaLabel="Toggle Bookward demo books"
           busy={isPending("toggle-default")}
@@ -1871,7 +1879,7 @@
   ariaLabel="Sources sections"
   idPrefix="sources-panel-tab"
   panelId="sources-active-panel"
-  activeClass="preset-filled-primary-500"
+  activeClass="preset-filled-secondary-500"
   inactiveClass="bg-surface-500/10 text-surface-800-200 hover:bg-surface-500/20 hover:text-surface-950-50"
   class="mb-5 grid min-w-0 grid-cols-2 gap-2 sm:flex sm:flex-wrap"
 />
@@ -1883,7 +1891,7 @@
   tabindex="0"
   class="min-w-0"
 >
-  <div class="min-w-0 rounded-2xl border border-surface-200-800 bg-surface-50-950/40 p-4 backdrop-blur-sm sm:p-6">
+  <div class="min-w-0 rounded-container bg-surface-50-950/60 p-4 sm:p-6">
     {#if activePanel !== "import"}
       <div
         role="group"
@@ -1895,7 +1903,7 @@
           <Search
             size={16}
             aria-hidden="true"
-            class="pointer-events-none absolute left-3 text-surface-600-400"
+            class="pointer-events-none absolute left-3 text-surface-700-300"
           />
           <input
             id="sources-search-input"
@@ -1926,7 +1934,7 @@
           {#each statusChips as chip (chip.value)}
             <button
               type="button"
-              class={`btn btn-sm btn-reflow min-h-9 rounded-full ${statusFilter === chip.value ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+              class={`btn btn-sm btn-reflow min-h-9 rounded-full ${statusFilter === chip.value ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
               aria-pressed={statusFilter === chip.value}
               onclick={() => selectStatusFilter(chip.value)}
             >
@@ -1999,7 +2007,7 @@
                         {#if pasteLineCount > 0}
                           <span
                             transition:fade={{ duration: motionDuration(140) }}
-                            class="text-xs font-normal text-surface-600-400"
+                            class="text-xs font-normal text-surface-700-300"
                           >{pasteLineCount} line{pasteLineCount === 1 ? "" : "s"}</span>
                         {/if}
                       </span>
@@ -2033,7 +2041,7 @@
                               {/each}
                             </ul>
                             {#if (pastePreview.truncatedItems ?? 0) > 0}
-                              <p class="mt-1.5 text-surface-600-400">
+                              <p class="mt-1.5 text-surface-700-300">
                                 +{pastePreview.truncatedItems} more matched book{pastePreview.truncatedItems === 1 ? "" : "s"}
                               </p>
                             {/if}
@@ -2058,7 +2066,7 @@
                               </ul>
                             {/if}
                             {#if pastePreview.truncatedSkips}
-                              <p class="mt-1.5 text-surface-600-400">
+                              <p class="mt-1.5 text-surface-700-300">
                                 Showing the first {pastePreview.skipReasons.length} skipped lines.
                               </p>
                             {/if}
@@ -2191,7 +2199,7 @@
                         <input type="hidden" name="fromRatings" value="1" />
                         <fieldset class="min-w-0" disabled={ratingPicksBusy} aria-describedby="rating-warning-coverage">
                           <legend class="sr-only">Choose books to import</legend>
-                          <p class="text-reflow text-xs text-surface-600-400" id="rating-warning-coverage">
+                          <p class="text-reflow text-xs text-surface-700-300" id="rating-warning-coverage">
                             Content warnings here can only check titles and available tags.
                           </p>
                           <div class="flex flex-wrap items-center gap-x-3">
@@ -2205,7 +2213,7 @@
                             >{selectedRatingBooks.length ? "Clear selection" : "Select all"}</button>
                             <button
                               type="button"
-                              class="min-h-11 font-medium text-primary-600-400 underline underline-offset-2"
+                              class="min-h-11 font-medium text-primary-700-300 underline underline-offset-2"
                               aria-controls="rating-list-name"
                               onclick={() => ratingListNameEl?.focus()}
                             >Go to import</button>
@@ -2225,7 +2233,7 @@
                                     <span class="block font-semibold">{book.title}</span>
                                     <span class="block">{book.author}</span>
                                     {#if book.genres.length}
-                                      <span class="block text-xs text-surface-600-400">{book.genres.slice(0, 3).join(" · ")}</span>
+                                      <span class="block text-xs text-surface-700-300">{book.genres.slice(0, 3).join(" · ")}</span>
                                     {/if}
                                     {#if book.reason}
                                       <span class="block text-surface-700-300">{book.reason}</span>
@@ -2254,7 +2262,7 @@
                             disabled={ratingPicksBusy}
                           />
                         </label>
-                        <p class="text-reflow text-xs text-surface-600-400" id="ratings-import-guidance">
+                        <p class="text-reflow text-xs text-surface-700-300" id="ratings-import-guidance">
                           Selected books go to Pasted lists. Bookward may contact catalog providers
                           to check them before they appear in Discover.
                         </p>
@@ -2276,17 +2284,17 @@
                     {:else if ratingPicks}
                       <p class="text-reflow">No new matches. Try rating more books you enjoyed.</p>
                     {/if}
-                    <p class="text-reflow text-xs text-surface-600-400">
+                    <p class="text-reflow text-xs text-surface-700-300">
                       Based on
                       <a
-                        class="inline-flex min-h-6 items-center font-medium text-primary-600-400 underline underline-offset-2"
+                        class="inline-flex min-h-6 items-center font-medium text-primary-700-300 underline underline-offset-2"
                         href="https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0"
                         target="_blank"
                         rel="noopener noreferrer"
                       >Goodbooks-10k</a>
                       by Zygmunt Zając, adapted under
                       <a
-                        class="inline-flex min-h-6 items-center font-medium text-primary-600-400 underline underline-offset-2"
+                        class="inline-flex min-h-6 items-center font-medium text-primary-700-300 underline underline-offset-2"
                         href="https://creativecommons.org/licenses/by-sa/4.0/"
                         target="_blank"
                         rel="noopener noreferrer"
@@ -2305,7 +2313,7 @@
                       use:enhance={handleBookSearchSubmit}
                     >
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <p id="check-book-guidance" class="text-xs text-surface-600-400">
+                      <p id="check-book-guidance" class="text-xs text-surface-700-300">
                         Search Open Library and Google Books by title, author, or a 10-digit or 13-digit ISBN with a valid checksum, then select the right edition to score and act on.
                       </p>
                       <div class="flex flex-col gap-2 sm:flex-row sm:items-end">
@@ -2357,7 +2365,7 @@
                       >
                         {#if bookSearchResults.length > 0}
                           <div class="min-w-0 space-y-2" aria-label="Catalog search matches">
-                            <p class="text-xs font-medium uppercase tracking-wide text-surface-600-400">
+                            <p class="text-xs font-medium text-surface-700-300">
                               Catalog matches ({bookSearchResults.length})
                             </p>
                             <ul class="space-y-2">
@@ -2397,7 +2405,7 @@
                                       data-catalog-match={matchKey}
                                       aria-pressed={isSelected}
                                       aria-busy={isPending(matchPendingKey)}
-                                      class={`flex w-full min-w-0 items-start gap-3 rounded-container border p-3 text-left transition-colors ${isSelected ? "border-primary-500 preset-tonal-primary" : "border-surface-300-700 preset-tonal-surface hover:border-primary-400"}`}
+                                      class={`flex w-full min-w-0 items-start gap-3 rounded-container p-3 text-left transition-colors ${isSelected ? "border-primary-500 preset-tonal-primary" : "border-surface-300-700 preset-tonal-surface hover:border-primary-400"}`}
                                     >
                                       {#if match.cover_url}
                                         <img
@@ -2407,7 +2415,7 @@
                                         />
                                       {:else}
                                         <div
-                                          class="flex h-16 w-11 shrink-0 items-center justify-center rounded border border-surface-300-700 bg-surface-200-800 text-surface-600-400"
+                                          class="flex h-16 w-11 shrink-0 items-center justify-center rounded-container bg-surface-500/10 text-surface-700-300"
                                           aria-hidden="true"
                                         >
                                           <BookOpen size={16} />
@@ -2419,10 +2427,10 @@
                                             {match.title}
                                           </p>
                                           {#if isPending(matchPendingKey)}
-                                            <RefreshCw size={14} class="mt-0.5 shrink-0 animate-spin text-primary-600-400" />
+                                            <RefreshCw size={14} class="mt-0.5 shrink-0 animate-spin text-primary-700-300" />
                                           {/if}
                                         </div>
-                                        <p class="text-xs text-surface-600-400">
+                                        <p class="text-xs text-surface-700-300">
                                           {match.author}{#if match.publish_year}{" · "}{match.publish_year}{/if}
                                         </p>
                                         {#if matchStatus}
@@ -2463,7 +2471,7 @@
                                 />
                               {:else}
                                 <div
-                                  class="flex h-28 w-20 shrink-0 items-center justify-center rounded border border-surface-300-700 bg-surface-200-800 text-surface-600-400"
+                                  class="flex h-28 w-20 shrink-0 items-center justify-center rounded-container bg-surface-500/10 text-surface-700-300"
                                   aria-hidden="true"
                                 >
                                   <BookOpen size={22} />
@@ -2475,11 +2483,11 @@
                                     <h3 class="text-reflow text-lg font-semibold text-surface-950-50">
                                       {check.title}
                                     </h3>
-                                    <p class="text-sm text-surface-600-400">
+                                    <p class="text-sm text-surface-700-300">
                                       {check.author}{#if releaseDisplay}{" · "}{releaseDisplay}{/if}
                                     </p>
                                     {#if check.isbn13 || check.isbn10}
-                                      <p class="mt-0.5 text-xs text-surface-600-400">
+                                      <p class="mt-0.5 text-xs text-surface-700-300">
                                         ISBN {check.isbn13 || check.isbn10}
                                       </p>
                                     {/if}
@@ -2519,7 +2527,7 @@
 
                             {#if check.explanation.length > 0}
                               <div class="space-y-1">
-                                <p class="text-xs font-semibold uppercase tracking-wide text-surface-600-400">
+                                <p class="text-xs font-semibold text-surface-700-300">
                                   Why it fits
                                 </p>
                                 <ul class="space-y-1 text-xs leading-5 text-surface-700-300">
@@ -2532,7 +2540,7 @@
 
                             {#if check.description}
                               <div class="space-y-1">
-                                <p class="text-xs font-semibold uppercase tracking-wide text-surface-600-400">
+                                <p class="text-xs font-semibold text-surface-700-300">
                                   Synopsis
                                 </p>
                                 <p class="text-reflow text-sm leading-relaxed text-surface-800-200">
@@ -2661,7 +2669,7 @@
                                     Send to Paste a list
                                   </button>
                                   {#if check.matched_candidate_id == null}
-                                    <span class="ml-auto text-xs text-surface-600-400">
+                                    <span class="ml-auto text-xs text-surface-700-300">
                                       Not in your sources yet
                                     </span>
                                   {/if}
@@ -2672,7 +2680,7 @@
                         {/if}
                       </div>
                     {:else if bookSearchAttempted}
-                      <p class="rounded-container border border-surface-300-700 preset-tonal-surface p-4 text-sm text-surface-700-300">
+                      <p class="rounded-container bg-surface-500/10 p-4 text-sm text-surface-700-300">
                         No catalog matches found. Try a different title, author name, or 10/13-digit ISBN.
                       </p>
                     {/if}
@@ -2719,7 +2727,7 @@
                         class="border-l-2 border-tertiary-500/30 pl-3"
                         open={Boolean(formState?.sourceZeroMatchConfirm) || undefined}
                       >
-                        <summary class="min-h-8 cursor-pointer py-1.5 text-sm font-medium text-tertiary-600-400 hover:text-tertiary-800-200">
+                        <summary class="min-h-8 cursor-pointer py-1.5 text-sm font-medium text-tertiary-700-300 hover:text-tertiary-800-200">
                           Filters
                         </summary>
                         <div class="mt-2 grid gap-3 sm:grid-cols-2">
@@ -2763,7 +2771,7 @@
                         </div>
                       {/if}
                       <button
-                        class="btn btn-reflow min-h-11 w-full preset-filled-tertiary-500"
+                        class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
                         type="submit"
                         aria-disabled={isPending("source")}
                         aria-busy={isPending("source")}
@@ -2807,7 +2815,7 @@
                         </select>
                       </label>
                       <details class="border-l-2 border-secondary-500/30 pl-3">
-                        <summary class="min-h-8 cursor-pointer py-1.5 text-sm font-medium text-secondary-600-400 hover:text-secondary-800-200">
+                        <summary class="min-h-8 cursor-pointer py-1.5 text-sm font-medium text-secondary-700-300 hover:text-secondary-800-200">
                           Filters
                         </summary>
                         <div class="mt-2 grid gap-3 sm:grid-cols-2">
@@ -2841,7 +2849,7 @@
                         </span>
                       </label>
                       <button
-                        class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500"
+                        class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
                         type="submit"
                         aria-disabled={isPending("opml-import")}
                         aria-busy={isPending("opml-import")}
@@ -2952,7 +2960,7 @@
               aria-label="Bulk source actions"
               data-bulk-source-actions
             >
-              <p class="text-xs text-surface-600-400">
+              <p class="text-xs text-surface-700-300">
                 {visibleCustomSources.length} custom sources shown
               </p>
               <div class="flex min-w-0 flex-wrap items-center gap-2">
@@ -3045,7 +3053,7 @@
               </div>
             {:else}
               <div class="py-8 text-center">
-                <p class="text-sm text-surface-600-400">No permanent sources match these filters.</p>
+                <p class="text-sm text-surface-700-300">No permanent sources match these filters.</p>
                 {#if hasActiveSourceFilter}
                   <button
                     type="button"
@@ -3065,7 +3073,7 @@
               </div>
             {:else if oneTimeSources.length && hasActiveSourceFilter}
               <div class="py-8 text-center">
-                <p class="text-sm text-surface-600-400">No one-time imports match these filters.</p>
+                <p class="text-sm text-surface-700-300">No one-time imports match these filters.</p>
                 <button
                   type="button"
                   data-clear-source-filters
@@ -3075,7 +3083,7 @@
               </div>
             {:else}
               <div class="py-8 text-center">
-                <p class="text-sm text-surface-600-400">No one-time imports yet.</p>
+                <p class="text-sm text-surface-700-300">No one-time imports yet.</p>
                 <button
                   type="button"
                   class="btn btn-sm mt-3 preset-tonal-tertiary"
@@ -3095,7 +3103,7 @@
               </div>
             {:else if pastedSources.length && hasActiveSourceFilter}
               <div class="py-8 text-center">
-                <p class="text-sm text-surface-600-400">No pasted lists match these filters.</p>
+                <p class="text-sm text-surface-700-300">No pasted lists match these filters.</p>
                 <button
                   type="button"
                   data-clear-source-filters
@@ -3105,7 +3113,7 @@
               </div>
             {:else}
               <div class="py-8 text-center">
-                <p class="text-sm text-surface-600-400">No pasted lists yet.</p>
+                <p class="text-sm text-surface-700-300">No pasted lists yet.</p>
                 <button
                   type="button"
                   class="btn btn-sm mt-3 preset-tonal-primary"

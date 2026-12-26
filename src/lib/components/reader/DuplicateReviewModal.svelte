@@ -434,7 +434,7 @@
     <div class="flex shrink-0 items-center gap-2">
       <button
         type="button"
-        class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface"
+        class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
         disabled={scanState === "loading" || pendingClusterId !== null}
         onclick={() => void runScan()}
       >
@@ -462,7 +462,7 @@
     <p
       role="status"
       data-duplicate-review-status
-      class="mt-4 flex items-center gap-2 rounded-lg border border-success-500/40 preset-tonal-success px-3 py-2 text-sm"
+      class="mt-4 flex items-center gap-2 rounded-container preset-tonal-success px-3 py-2 text-sm"
     >
       <Check size={15} aria-hidden="true" />
       <span>{statusNotice}</span>
@@ -492,7 +492,7 @@
       </div>
     {:else if groups.length === 0}
       <div
-        class="rounded-lg border border-surface-300-700/60 preset-tonal-surface p-6 text-center"
+        class="rounded-container bg-surface-500/10 p-6 text-center"
         data-duplicate-review-empty
       >
         <p class="text-base font-semibold text-surface-950-50">
@@ -519,7 +519,7 @@
         {@const clusterError = clusterErrorByCluster[group.cluster_id] ?? ""}
 
         <article
-          class="rounded-xl border border-surface-300-700/80 preset-tonal-surface p-4 sm:p-5"
+          class="rounded-container bg-surface-500/10 p-4 sm:p-5"
           data-duplicate-group={group.cluster_id}
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -537,13 +537,13 @@
           </div>
 
           <fieldset class="mt-3 space-y-2.5">
-            <legend class="text-xs font-semibold uppercase tracking-wide text-surface-700-300">
+            <legend class="text-xs font-semibold text-surface-700-300">
               Choose primary record to keep
             </legend>
             {#each group.reads as entry (entry.id)}
               {@const isKeeper = selectedKeeperId === entry.id}
               <label
-                class={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 transition-colors ${
+                class={`flex cursor-pointer items-start gap-3 rounded-container p-3 transition-colors ${
                   isKeeper
                     ? "border-primary-500 bg-primary-500/5"
                     : "border-surface-300-700/60 hover:border-surface-400-600"
@@ -565,7 +565,7 @@
                       {entry.title}
                     </p>
                     {#if entry.id === group.default_keeper_id}
-                      <span class="badge preset-tonal-surface text-[11px]">
+                      <span class="badge preset-tonal-surface text-xs">
                         Recommended keeper
                       </span>
                     {/if}
@@ -578,7 +578,7 @@
                     {#if entry.isbn} · ISBN {entry.isbn}{/if}
                     {#if entry.source} · {entry.source}{/if}
                   </p>
-                  <div class="mt-2 flex flex-wrap gap-1.5 text-[11px] text-surface-700-300">
+                  <div class="mt-2 flex flex-wrap gap-1.5 text-xs text-surface-700-300">
                     <span class="badge preset-tonal-surface border border-surface-300-700/50">
                       {entry.counts.completions} {entry.counts.completions === 1 ? "completion" : "completions"}
                     </span>
@@ -629,7 +629,7 @@
             <div
               role="alert"
               data-duplicate-loan-conflict={group.cluster_id}
-              class="mt-3 flex items-start gap-2.5 rounded-lg border border-warning-500/60 preset-tonal-warning p-3 text-xs leading-5"
+              class="mt-3 flex items-start gap-2.5 rounded-container preset-tonal-warning p-3 text-xs leading-5"
             >
               <TriangleAlert size={16} aria-hidden="true" class="mt-0.5 shrink-0" />
               <p>
@@ -639,7 +639,7 @@
           {/if}
 
           <div
-            class="mt-3 rounded-lg border border-surface-300-700/60 bg-surface-50-950/60 p-3 text-xs"
+            class="mt-3 rounded-container bg-surface-500/10 p-3 text-xs"
             data-duplicate-preview={group.cluster_id}
           >
             <p class="font-semibold text-surface-950-50">Combined result preview</p>
@@ -663,7 +663,7 @@
 
             {#if draft}
               <details class="mt-2.5">
-                <summary class="cursor-pointer font-medium text-primary-600-400">
+                <summary class="cursor-pointer font-medium text-primary-700-300">
                   Customize merged fields (optional)
                 </summary>
                 <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -781,7 +781,7 @@
             <button
               type="button"
               data-duplicate-dismiss={group.cluster_id}
-              class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+              class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
               aria-disabled={pendingClusterId !== null || undefined}
               aria-busy={isPendingGroup && pendingAction === "dismiss"}
               onclick={() => void handleDismissGroup(group)}

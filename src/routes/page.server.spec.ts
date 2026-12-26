@@ -6643,7 +6643,7 @@ describe("page actions", () => {
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
     expect(result).toEqual({
-      message: "Embedding provider saved and checked.",
+      message: "Book matching settings saved and checked.",
       delta: {
         profile: {
           embedding_backend: "ollama",
@@ -6707,7 +6707,7 @@ describe("page actions", () => {
     } as never);
 
     expect(localResult).toEqual({
-      message: "Embedding provider saved and checked.",
+      message: "Book matching settings saved and checked.",
       delta: {
         profile: {
           embedding_backend: "local",
@@ -6733,7 +6733,7 @@ describe("page actions", () => {
     } as never);
 
     expect(fastembedResult).toEqual({
-      message: "Embedding provider saved and checked.",
+      message: "Book matching settings saved and checked.",
       delta: {
         profile: {
           embedding_backend: "fastembed",
@@ -6774,7 +6774,7 @@ describe("page actions", () => {
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
     expect(result).toEqual({
-      message: "Embedding provider saved and checked. Embedding rebuild queued.",
+      message: "Book matching settings saved and checked. Embedding rebuild queued.",
       job_id: "job-rebuild-123",
       delta: {
         profile: {
@@ -6811,7 +6811,7 @@ describe("page actions", () => {
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
     expect(result).toEqual({
-      message: "Embedding provider saved and checked. Embedding rebuild queued.",
+      message: "Book matching settings saved and checked. Embedding rebuild queued.",
       job_id: "job-rebuild-405",
       delta: {
         profile: {
@@ -6875,7 +6875,7 @@ describe("page actions", () => {
       const warmupResult = await pendingWarmup;
 
       expect(warmupResult).toEqual({
-        message: "Embedding provider saved and checked.",
+        message: "Book matching settings saved and checked.",
         delta: {
           profile: {
             embedding_backend: "fastembed",
@@ -7202,7 +7202,7 @@ describe("page actions", () => {
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
     expect(result).toEqual({
-      message: "Embedding provider saved and checked.",
+      message: "Book matching settings saved and checked.",
       delta: {
         profile: {
           embedding_backend: "openai-compatible",
@@ -10663,7 +10663,7 @@ describe("page actions", () => {
     });
   });
 
-  it("reports 'Embedding provider saved.' when configureEmbeddings skips live verification and verifies standalone testEmbeddings without queuing rebuilds", async () => {
+  it("reports 'Book matching settings saved.' when configureEmbeddings skips live verification and verifies standalone testEmbeddings without queuing rebuilds", async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
@@ -10724,7 +10724,7 @@ describe("page actions", () => {
       }),
     } as never);
     expect(unchangedSaved).toEqual({
-      message: "Embedding provider saved.",
+      message: "Book matching settings saved.",
       delta: {
         profile: {
           embedding_backend: "ollama",

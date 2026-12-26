@@ -244,7 +244,7 @@
       aria-controls={panelId}
       aria-busy={pending}
       disabled={pending}
-      class={`btn btn-xs btn-reflow min-h-9 border border-surface-400-600/40 preset-tonal-surface inline-flex items-center gap-1.5 ${triggerClass}`.trim()}
+      class={`btn btn-xs btn-reflow min-h-9 preset-tonal-surface inline-flex items-center gap-1.5 ${triggerClass}`.trim()}
       onclick={() => (open ? closePicker() : openPicker())}
     >
       <Image size={14} aria-hidden="true" />
@@ -257,10 +257,10 @@
       id={panelId}
       data-cover-picker-panel={`${scope}-${itemId}`}
       aria-label={`Cover picker for ${bookTitle}`}
-      class="mt-2 w-full basis-full rounded-xl border border-surface-300-700/70 p-3 preset-filled-surface-50-950 shadow-sm"
+      class="mt-2 w-full basis-full rounded-container p-3 preset-filled-surface-50-950 shadow-sm"
     >
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <h3 class="text-xs font-semibold uppercase tracking-wide text-surface-700-300">
+        <h3 class="text-xs font-semibold text-surface-700-300">
           Choose edition cover
         </h3>
         <button
@@ -308,15 +308,15 @@
       </form>
 
       {#if searchError}
-        <p role="alert" class="mt-2 text-xs font-medium text-error-600-400">
+        <p role="alert" class="mt-2 text-xs font-medium text-error-700-300">
           {searchError}
         </p>
       {:else if searching}
-        <p class="mt-2 text-xs text-surface-600-400">
+        <p class="mt-2 text-xs text-surface-700-300">
           Searching Open Library and Google Books…
         </p>
       {:else if hasSearched && searchResults.length === 0}
-        <p class="mt-2 text-xs text-surface-600-400">
+        <p class="mt-2 text-xs text-surface-700-300">
           No alternate catalog covers found. Try another ISBN or paste a custom HTTPS URL below.
         </p>
       {:else if searchResults.length > 0}
@@ -336,7 +336,7 @@
               aria-pressed={isSelected}
               aria-label={`Use ${option.label || option.provider} cover ${idx + 1} for ${bookTitle}`}
               disabled={pending}
-              class={`group relative flex flex-col items-center overflow-hidden rounded-lg border p-1 text-left transition focus-ring ${
+              class={`group relative flex flex-col items-center overflow-hidden rounded-container p-1 text-left transition focus-ring ${
                 isSelected
                   ? "border-primary-500 ring-2 ring-primary-500/40 preset-tonal-primary"
                   : "border-surface-300-700/60 preset-tonal-surface hover:border-primary-500/60"
@@ -352,7 +352,7 @@
                   class="h-full w-full object-cover"
                 />
               </div>
-              <span class="mt-1 line-clamp-1 w-full text-[10px] text-surface-700-300">
+              <span class="mt-1 line-clamp-1 w-full text-xs text-surface-700-300">
                 {option.label || option.provider}
                 {#if option.publish_year} · {option.publish_year}{/if}
               </span>
@@ -389,27 +389,27 @@
             <img
               src={livePreviewUrl}
               alt={`Preview cover for ${bookTitle}`}
-              class="h-16 w-11 shrink-0 rounded border border-surface-300-700/60 object-cover"
+              class="h-16 w-11 shrink-0 rounded-container object-cover bg-surface-500/10"
               onerror={() => {
                 previewFailedUrl = livePreviewUrl;
               }}
             />
-            <span class="text-xs text-surface-600-400">
+            <span class="text-xs text-surface-700-300">
               Live HTTPS cover preview
             </span>
           </div>
         {:else if livePreviewUrl && previewFailedUrl === livePreviewUrl}
-          <p class="mt-1.5 text-xs text-surface-600-400" data-cover-custom-preview-fallback={`${scope}-${itemId}`}>
+          <p class="mt-1.5 text-xs text-surface-700-300" data-cover-custom-preview-fallback={`${scope}-${itemId}`}>
             Preview image could not load in the browser, but you can still save if the URL is valid.
           </p>
         {:else if previewValidation && !previewValidation.ok}
-          <p role="alert" class="mt-1.5 text-xs font-medium text-error-600-400">
+          <p role="alert" class="mt-1.5 text-xs font-medium text-error-700-300">
             {previewValidation.message}
           </p>
         {/if}
 
         {#if effectiveError}
-          <p role="alert" data-cover-picker-error={`${scope}-${itemId}`} class="mt-1.5 text-xs font-medium text-error-600-400">
+          <p role="alert" data-cover-picker-error={`${scope}-${itemId}`} class="mt-1.5 text-xs font-medium text-error-700-300">
             {effectiveError}
           </p>
         {/if}
