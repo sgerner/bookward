@@ -40,6 +40,7 @@
     Search,
     Settings2,
     Shuffle,
+    SlidersHorizontal,
     Sparkles,
     Tag,
     ThumbsDown,
@@ -73,6 +74,14 @@
     type BookRelationshipRecord,
     showsBookRelationships,
   } from "#lib/book-relationships.js";
+  import FilterSlot from "#lib/components/reader/FilterSlot.svelte";
+  import {
+    SHORTLIST_FILTER_GROUPS,
+    SHORTLIST_FILTER_IDS,
+    loadShortlistFilters,
+    saveShortlistFilters,
+    type ShortlistFilterId,
+  } from "#lib/shortlist-filters.js";
   import SavedViewsBar from "#lib/components/reader/SavedViewsBar.svelte";
   import ShortlistInsightsCard from "#lib/components/reader/ShortlistInsightsCard.svelte";
   import {
@@ -1255,13 +1264,52 @@
   let savedAgeBucket = $state<ShortlistAgeBucketFilter>("");
   let savedTimeBudget = $state<ShortlistTimeBudgetFilter>("");
   let savedMissingMetadata = $state<MissingMetadataFilter>("");
-  let shortlistMetadataAuditOpen = $state(false);
+  let shortlistExportOpen = $state(false);
+  let shortlistFilterMenuOpen = $state(false);
+  // Filters the reader chose to keep visible, remembered per profile.
+  let pinnedShortlistFilters = $state<ShortlistFilterId[]>([]);
+  // Filters switched on by a link, saved view or insight stay visible until
+  // cleared, so an input never disappears while someone is editing it.
+  let usedShortlistFilters = $state<ShortlistFilterId[]>([]);
+  const activeShortlistFilters = $derived.by(() => {
+    const active: Record<ShortlistFilterId, boolean> = {
+      exclude_genre: savedExcludedGenres.length > 0,
+      tags: savedSelectedTags.length > 0 || savedExcludedTags.length > 0,
+      year: Boolean(savedPublishedAfterInput || savedPublishedBeforeInput),
+      series: savedSeriesMode !== "all",
+      author: savedAuthorFamiliarity !== "all",
+      release: savedReleaseStatus !== "all",
+      awards: savedAward !== "" || savedHonorLevel !== "",
+      origin:
+        savedTranslatedOnly || savedOriginalLanguage !== "" || savedCountry !== "",
+      setting: savedSettingPlace !== "" || savedSettingPeriod !== "",
+      pace: savedPace !== "",
+      moods: savedMoods.length > 0,
+      format: savedBookFormat !== "",
+      availability: savedOwnedOnly || savedOnLoanOnly || savedOnHoldOnly,
+      shelf:
+        savedShelfLocationFilter !== "" ||
+        savedInventoryStatusFilter !== "all" ||
+        savedCopyConditionFilter !== "",
+      acquired: savedAcquisitionSourceFilter !== "",
+      recommended: savedRecommendedByFilter !== "",
+      missing: savedMissingMetadata !== "",
+    };
+    return SHORTLIST_FILTER_IDS.filter((id) => active[id]);
+  });
+  $effect(() => {
+    const added = activeShortlistFilters.filter(
+      (id) => !usedShortlistFilters.includes(id),
+    );
+    if (added.length > 0) usedShortlistFilters = [...usedShortlistFilters, ...added];
+  });
   let readingSpeedPreferences = $state<ReadingSpeedPreferences>({
     ...DEFAULT_READING_SPEED_PREFERENCES,
   });
   const readingSpeedProfileId = $derived(data.user?.profile_id);
   $effect(() => {
     readingSpeedPreferences = loadReadingSpeedPreferences(readingSpeedProfileId);
+    pinnedShortlistFilters = loadShortlistFilters(readingSpeedProfileId);
   });
   let savedLength = $state<BookLengthBucket>(
     untrack(() =>
@@ -3634,7 +3682,7 @@
     shortlistBulkPending = false;
     shortlistBulkError = "";
     savedMissingMetadata = "";
-    shortlistMetadataAuditOpen = false;
+    usedShortlistFilters = [];
     compareModalOpen = false;
     comparedBookIds = [];
     compareModalOpener = null;
@@ -7087,6 +7135,86 @@
     discoverVisibleCount = DISCOVER_PAGE_SIZE;
   }
 
+  function shortlistFilterAvailable(id: ShortlistFilterId): boolean {
+    if (activeShortlistFilters.includes(id)) return true;
+    if (id === "exclude_genre") return genresForView("saved").length > 0;
+    if (id === "tags") return savedTags.length > 0;
+    if (id === "setting") {
+      return savedSettingPlaceOptions.length > 0 || savedSettingPeriodOptions.length > 0;
+    }
+    return id !== "missing" || savedBooks.length > 0;
+  }
+
+  function shortlistFilterShown(id: ShortlistFilterId): boolean {
+    return (
+      activeShortlistFilters.includes(id) ||
+      (shortlistFilterAvailable(id) &&
+        (pinnedShortlistFilters.includes(id) || usedShortlistFilters.includes(id)))
+    );
+  }
+
+  function toggleShortlistFilter(id: ShortlistFilterId) {
+    if (shortlistFilterShown(id)) {
+      // A hidden filter must not keep narrowing the list.
+      clearShortlistFilter(id);
+      usedShortlistFilters = usedShortlistFilters.filter((used) => used !== id);
+      pinnedShortlistFilters = pinnedShortlistFilters.filter((pinned) => pinned !== id);
+    } else {
+      pinnedShortlistFilters = [...pinnedShortlistFilters, id];
+    }
+    saveShortlistFilters(pinnedShortlistFilters, readingSpeedProfileId);
+  }
+
+  function clearShortlistFilter(id: ShortlistFilterId) {
+    if (!activeShortlistFilters.includes(id)) return;
+    const clear: Record<ShortlistFilterId, () => void> = {
+      exclude_genre: () => (savedExcludedGenres = []),
+      tags: () => {
+        savedSelectedTags = [];
+        savedExcludedTags = [];
+      },
+      year: () => {
+        savedPublishedAfterInput = "";
+        savedPublishedBeforeInput = "";
+      },
+      series: () => (savedSeriesMode = "all"),
+      author: () => (savedAuthorFamiliarity = "all"),
+      release: () => (savedReleaseStatus = "all"),
+      awards: () => {
+        savedAward = "";
+        savedHonorLevel = "";
+      },
+      origin: () => {
+        savedTranslatedOnly = false;
+        savedOriginalLanguage = "";
+        savedCountry = "";
+      },
+      setting: () => {
+        savedSettingPlace = "";
+        savedSettingPeriod = "";
+      },
+      pace: () => (savedPace = ""),
+      moods: () => (savedMoods = []),
+      format: () => (savedBookFormat = ""),
+      availability: () => {
+        savedOwnedOnly = false;
+        savedOnLoanOnly = false;
+        savedOnHoldOnly = false;
+      },
+      shelf: () => {
+        savedShelfLocationFilter = "";
+        savedInventoryStatusFilter = "all";
+        savedCopyConditionFilter = "";
+      },
+      acquired: () => (savedAcquisitionSourceFilter = ""),
+      recommended: () => (savedRecommendedByFilter = ""),
+      missing: () => (savedMissingMetadata = ""),
+    };
+    recommendationsImmediate = false;
+    clear[id]();
+    syncViewFilterUrl("saved");
+  }
+
   function clearFiltersForView(view: FilterableView) {
     if (view === "saved") {
       const hadSavedUrlFilters =
@@ -7145,6 +7273,7 @@
       savedMissingMetadata = "";
       savedSettingPlace = "";
       savedSettingPeriod = "";
+      usedShortlistFilters = [];
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -16518,8 +16647,7 @@
           importedDnfLoading,
           importedDnfError: Boolean(importedDnfError),
         })}
-        {#snippet searchControls()}
-          <div class={`flex min-w-0 w-full flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end ${view === "discover" ? "" : view === "saved" ? "xl:max-w-3xl" : "xl:max-w-2xl"}`}>
+        {#snippet searchBox()}
               <div class="input flex min-h-11 w-full min-w-0 items-center gap-1 px-0! py-0! sm:min-w-44 sm:flex-1">
                 <label class="flex min-h-11 min-w-0 flex-1 cursor-text items-center gap-2 self-stretch pl-3 pr-2">
                   <Search size={17} class="shrink-0 text-surface-600-400" />
@@ -16547,6 +16675,8 @@
                   </button>
                 {/if}
               </div>
+        {/snippet}
+        {#snippet genreFilter()}
               {#if viewGenreOptions.length && !(view === "decisions" && decisionFilter === "read")}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
@@ -16559,6 +16689,8 @@
                   {#each viewGenreOptions as genre (genre)}<option value={genre} selected={viewGenre.toLowerCase() === genre.toLowerCase()}>{genreLabel(genre)}</option>{/each}
                 </LabeledSelect>
               {/if}
+        {/snippet}
+        {#snippet excludeGenreFilter()}
               {#if viewSupportsGenreExclusion && viewGenres.length}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
@@ -16572,6 +16704,8 @@
                   {#each viewAvailableExcludeGenres as genre (genre)}<option value={genre}>{genreLabel(genre)}</option>{/each}
                 </LabeledSelect>
               {/if}
+        {/snippet}
+        {#snippet yearFilter()}
               {#if viewSupportsYearFilter}
                 <div class="flex min-w-0 items-end gap-1.5">
                   <label class="block min-w-0 flex-1 text-xs font-medium text-surface-700-300 sm:w-24 sm:flex-none">
@@ -16609,42 +16743,8 @@
                   </label>
                 </div>
               {/if}
-              {#if view === "discover" && !digestVisible && discoverSources.length > 0}
-                <LabeledSelect
-                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
-                  selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
-                  label="Source"
-                  srLabel="for books"
-                  bind:value={() => (effectiveDiscoverSourceId !== null ? String(effectiveDiscoverSourceId) : ""), (next) => selectDiscoverSource(next ? Number(next) : null)}
-                >
-                  <option value="">All sources</option>
-                  {#each discoverSources as source (source.id)}<option value={String(source.id)} selected={effectiveDiscoverSourceId === source.id}>{source.label}</option>{/each}
-                </LabeledSelect>
-              {/if}
-              {#if view === "saved" && savedTags.length > 0}
-                <LabeledSelect
-                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
-                  selectClass={`select mt-1 min-h-11 w-full ${savedSelectedTags.length > 0 ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
-                  label="Tag"
-                  srLabel="to include for shortlist"
-                  disabled={savedAvailableIncludeTags.length === 0 || savedSelectedTags.length >= MAX_PERSONAL_TAGS}
-                  bind:value={() => savedIncludeTagSelectValue(), (next) => addSavedIncludedTag(next)}
-                >
-                  <option value="">{savedAvailableIncludeTags.length === 0 ? "All tags included" : savedSelectedTags.length >= MAX_PERSONAL_TAGS ? "Tag limit reached" : "Include a tag…"}</option>
-                  {#each savedAvailableIncludeTags as tag (tag)}<option value={tag}>{tag}</option>{/each}
-                </LabeledSelect>
-                <LabeledSelect
-                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
-                  selectClass={`select mt-1 min-h-11 w-full ${savedExcludedTags.length > 0 ? "preset-tonal-error ring-1 ring-error-500/60" : "preset-tonal-surface"}`}
-                  label="Exclude tag"
-                  srLabel="from shortlist"
-                  disabled={savedAvailableExcludeTags.length === 0 || savedExcludedTags.length >= MAX_PERSONAL_TAGS}
-                  bind:value={() => savedExcludeTagSelectValue(), (next) => addSavedExcludedTag(next)}
-                >
-                  <option value="">{savedAvailableExcludeTags.length === 0 ? "All tags excluded" : savedExcludedTags.length >= MAX_PERSONAL_TAGS ? "Exclusion limit reached" : "Exclude a tag…"}</option>
-                  {#each savedAvailableExcludeTags as tag (tag)}<option value={tag}>{tag}</option>{/each}
-                </LabeledSelect>
-              {/if}
+        {/snippet}
+        {#snippet lengthFilter()}
               {#if viewSupportsLengthFilter}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-56"
@@ -16659,6 +16759,8 @@
                   <option value="long">Long (500+ pages)</option>
                 </LabeledSelect>
               {/if}
+        {/snippet}
+        {#snippet seriesFilter()}
               {#if viewSupportsSeriesFilter}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-56"
@@ -16672,6 +16774,10 @@
                   <option value="started_series">Started series</option>
                   <option value="series_starter">Book 1 (series starters)</option>
                 </LabeledSelect>
+              {/if}
+        {/snippet}
+        {#snippet authorFilter()}
+              {#if viewSupportsSeriesFilter}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
                   selectClass={`select mt-1 min-h-11 w-full ${viewAuthorFamiliarity !== "all" ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
@@ -16685,6 +16791,8 @@
                   <option value="new_authors">New authors</option>
                 </LabeledSelect>
               {/if}
+        {/snippet}
+        {#snippet releaseFilter()}
               {#if viewSupportsReleaseFilter}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
@@ -16697,6 +16805,30 @@
                   <option value="published">Published now</option>
                   <option value="upcoming">Upcoming</option>
                 </LabeledSelect>
+                {#if viewReleaseStatus === "upcoming"}
+                  <button
+                    type="button"
+                    data-upcoming-calendar-export
+                    class="btn btn-sm btn-reflow min-h-11 shrink-0 gap-1.5 border border-surface-400-600/40 preset-tonal-surface"
+                    aria-disabled={upcomingCalendarExporting || undefined}
+                    aria-busy={upcomingCalendarExporting}
+                    onclick={() =>
+                      void downloadUpcomingCalendar(
+                        view === "saved" ? "shortlist" : "discover",
+                        viewAuthorFamiliarity,
+                      )}
+                  >
+                    {#if upcomingCalendarExporting}
+                      <RefreshCw size={15} class="animate-spin" aria-hidden="true" /> Exporting .ics…
+                    {:else}
+                      <Download size={15} aria-hidden="true" /> Download .ics
+                    {/if}
+                  </button>
+                {/if}
+              {/if}
+        {/snippet}
+        {#snippet awardFilters()}
+              {#if viewSupportsReleaseFilter}
                 <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
                   <span>Award</span>
                   <span class="sr-only">{view === "saved" ? " for shortlist" : " for books"}</span>
@@ -16723,27 +16855,9 @@
                     <option value={opt.value}>{opt.label}</option>
                   {/each}
                 </LabeledSelect>
-                {#if viewReleaseStatus === "upcoming"}
-                  <button
-                    type="button"
-                    data-upcoming-calendar-export
-                    class="btn btn-sm btn-reflow min-h-11 shrink-0 gap-1.5 border border-surface-400-600/40 preset-tonal-surface"
-                    aria-disabled={upcomingCalendarExporting || undefined}
-                    aria-busy={upcomingCalendarExporting}
-                    onclick={() =>
-                      void downloadUpcomingCalendar(
-                        view === "saved" ? "shortlist" : "discover",
-                        viewAuthorFamiliarity,
-                      )}
-                  >
-                    {#if upcomingCalendarExporting}
-                      <RefreshCw size={15} class="animate-spin" aria-hidden="true" /> Exporting .ics…
-                    {:else}
-                      <Download size={15} aria-hidden="true" /> Download .ics
-                    {/if}
-                  </button>
-                {/if}
               {/if}
+        {/snippet}
+        {#snippet originFilters()}
               {#if (view === "discover" && !digestVisible) || view === "saved"}
                 {@const viewTranslatedOnly = view === "saved" ? savedTranslatedOnly : discoverTranslatedOnly}
                 <button
@@ -16766,50 +16880,56 @@
                 >
                   Translated
                 </button>
-                <input
-                  type="search"
-                  data-language-filter
-                  list="bookward-languages"
-                  aria-label={view === "saved" ? "Filter shortlist by original language" : "Filter recommendations by original language"}
-                  placeholder="Language…"
-                  value={view === "saved" ? savedOriginalLanguage : discoverOriginalLanguage}
-                  oninput={(event) => {
-                    const nextVal = (event.currentTarget as HTMLInputElement).value;
-                    if (view === "saved") {
-                      savedOriginalLanguage = nextVal;
-                    } else {
-                      discoverOriginalLanguage = nextVal;
-                    }
-                    syncViewFilterUrl(view);
-                  }}
-                  class={`input min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
-                    (view === "saved" ? savedOriginalLanguage : discoverOriginalLanguage).trim()
-                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-                      : "preset-tonal-surface"
-                  }`}
-                />
-                <input
-                  type="search"
-                  data-country-filter
-                  list="bookward-countries"
-                  aria-label={view === "saved" ? "Filter shortlist by country" : "Filter recommendations by country"}
-                  placeholder="Country…"
-                  value={view === "saved" ? savedCountry : discoverCountry}
-                  oninput={(event) => {
-                    const nextVal = (event.currentTarget as HTMLInputElement).value;
-                    if (view === "saved") {
-                      savedCountry = nextVal;
-                    } else {
-                      discoverCountry = nextVal;
-                    }
-                    syncViewFilterUrl(view);
-                  }}
-                  class={`input min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
-                    (view === "saved" ? savedCountry : discoverCountry).trim()
-                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-                      : "preset-tonal-surface"
-                  }`}
-                />
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
+                  <span>Language</span>
+                  <input
+                    type="search"
+                    data-language-filter
+                    list="bookward-languages"
+                    aria-label={view === "saved" ? "Filter shortlist by original language" : "Filter recommendations by original language"}
+                    placeholder="Language…"
+                    value={view === "saved" ? savedOriginalLanguage : discoverOriginalLanguage}
+                    oninput={(event) => {
+                      const nextVal = (event.currentTarget as HTMLInputElement).value;
+                      if (view === "saved") {
+                        savedOriginalLanguage = nextVal;
+                      } else {
+                        discoverOriginalLanguage = nextVal;
+                      }
+                      syncViewFilterUrl(view);
+                    }}
+                    class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+                      (view === "saved" ? savedOriginalLanguage : discoverOriginalLanguage).trim()
+                        ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                        : "preset-tonal-surface"
+                    }`}
+                  />
+                </label>
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
+                  <span>Country</span>
+                  <input
+                    type="search"
+                    data-country-filter
+                    list="bookward-countries"
+                    aria-label={view === "saved" ? "Filter shortlist by country" : "Filter recommendations by country"}
+                    placeholder="Country…"
+                    value={view === "saved" ? savedCountry : discoverCountry}
+                    oninput={(event) => {
+                      const nextVal = (event.currentTarget as HTMLInputElement).value;
+                      if (view === "saved") {
+                        savedCountry = nextVal;
+                      } else {
+                        discoverCountry = nextVal;
+                      }
+                      syncViewFilterUrl(view);
+                    }}
+                    class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+                      (view === "saved" ? savedCountry : discoverCountry).trim()
+                        ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                        : "preset-tonal-surface"
+                    }`}
+                  />
+                </label>
                 <datalist id="bookward-languages">
                   {#each COMMON_LANGUAGE_OPTIONS as language (language)}
                     <option value={language}></option>
@@ -16820,6 +16940,10 @@
                     <option value={country}></option>
                   {/each}
                 </datalist>
+              {/if}
+        {/snippet}
+        {#snippet settingFilters()}
+              {#if (view === "discover" && !digestVisible) || view === "saved"}
                 {@const activeSettingPlace =
                   view === "saved" ? savedSettingPlace : discoverSettingPlace}
                 {@const activeSettingPeriod =
@@ -16917,6 +17041,32 @@
                   </div>
                 {/if}
               {/if}
+        {/snippet}
+        {#snippet searchControls()}
+          <div class={`flex min-w-0 w-full flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end ${view === "discover" ? "" : "xl:max-w-2xl"}`}>
+                {@render searchBox()}
+                {@render genreFilter()}
+                {@render excludeGenreFilter()}
+                {@render yearFilter()}
+              {#if view === "discover" && !digestVisible && discoverSources.length > 0}
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
+                  label="Source"
+                  srLabel="for books"
+                  bind:value={() => (effectiveDiscoverSourceId !== null ? String(effectiveDiscoverSourceId) : ""), (next) => selectDiscoverSource(next ? Number(next) : null)}
+                >
+                  <option value="">All sources</option>
+                  {#each discoverSources as source (source.id)}<option value={String(source.id)} selected={effectiveDiscoverSourceId === source.id}>{source.label}</option>{/each}
+                </LabeledSelect>
+              {/if}
+                {@render lengthFilter()}
+                {@render seriesFilter()}
+                {@render authorFilter()}
+                {@render releaseFilter()}
+                {@render awardFilters()}
+                {@render originFilters()}
+                {@render settingFilters()}
               {#if view === "discover" && !digestVisible}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-64"
@@ -16930,32 +17080,46 @@
                   <option value="contrast">Outside your comfort zone</option>
                 </LabeledSelect>
               {/if}
-              {#if view === "saved"}
-                <LabeledSelect
-                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
-                  selectClass={`select mt-1 min-h-11 w-full ${savedBookFormat ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
-                  label="Format"
-                  srLabel="for shortlist"
-                  bind:value={() => savedBookFormat, (next) => setSavedBookFormat(next)}
-                >
-                  <option value="">Any format</option>
-                  {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
-                    <option value={opt.value}>{opt.label}</option>
-                  {/each}
-                </LabeledSelect>
+          </div>
+        {/snippet}
+        {#snippet shortlistActions()}
+          <div class="flex min-w-0 flex-col gap-3 xl:max-w-2xl xl:items-end">
+            <div class="flex flex-wrap items-center gap-2">
                 <button
+                  bind:this={pickOneButtonEl}
                   type="button"
-                  data-shortlist-owned-only
-                  aria-pressed={savedOwnedOnly}
-                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
-                    savedOwnedOnly
-                      ? "border-primary-500/60 preset-tonal-primary"
-                      : "border-surface-400-600/40 preset-tonal-surface"
-                  }`}
-                  onclick={() => setSavedOwnedOnly(!savedOwnedOnly)}
+                  data-shortlist-pick-btn
+                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-filled-primary-500"
+                  disabled={shortlistBooks.length === 0}
+                  onclick={() => pickNextShortlistBook(true)}
                 >
-                  Owned only
+                  <Shuffle size={15} aria-hidden="true" /> Pick one for me
                 </button>
+                <button
+                  bind:this={shortlistBracketButtonEl}
+                  type="button"
+                  data-shortlist-bracket-btn
+                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-secondary"
+                  disabled={shortlistBooks.length < MIN_BRACKET_BOOKS}
+                  title={shortlistBooks.length < MIN_BRACKET_BOOKS
+                    ? `Shortlist at least ${MIN_BRACKET_BOOKS} books to start a bracket`
+                    : "Narrow your shortlist with a head-to-head bracket"}
+                  onclick={openShortlistBracketFromToolbar}
+                >
+                  <Trophy size={15} aria-hidden="true" /> Bracket
+                </button>
+                {#if shortlistBooks.length > 0}
+                  <button
+                    bind:this={shortlistSelectToggleButtonEl}
+                    type="button"
+                    data-shortlist-select-toggle
+                    class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${shortlistSelectMode ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+                    aria-pressed={shortlistSelectMode}
+                    onclick={toggleShortlistSelectMode}
+                  >
+                    <Check size={15} aria-hidden="true" /> {shortlistSelectMode ? "Done selecting" : "Select"}
+                  </button>
+                {/if}
                 <button
                   type="button"
                   data-shortlist-lists-toggle
@@ -16974,6 +17138,260 @@
                 >
                   <ListOrdered size={15} aria-hidden="true" />
                   <span>{customLists.length > 0 ? `Lists (${customLists.length})` : "Lists"}</span>
+                </button>
+                <button
+                  type="button"
+                  data-shortlist-export-toggle
+                  aria-expanded={shortlistExportOpen}
+                  aria-controls={shortlistExportOpen ? "shortlist-export" : undefined}
+                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
+                  onclick={() => (shortlistExportOpen = !shortlistExportOpen)}
+                >
+                  <Printer size={15} aria-hidden="true" /> Print &amp; export
+                  <ChevronDown
+                    size={15}
+                    aria-hidden="true"
+                    class={`transition-transform motion-reduce:transition-none ${shortlistExportOpen ? "rotate-180" : ""}`}
+                  />
+                </button>
+            </div>
+            <FilterSlot show={shortlistExportOpen} id="shortlist-export">
+              <div class="flex flex-wrap items-center gap-2 xl:justify-end">
+                <button
+                  type="button"
+                  data-shortlist-print-checklist-btn
+                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
+                  disabled={shortlistChecklistPartial || shortlistChecklistItems.length === 0}
+                  onclick={() => void handlePrintShortlistChecklist()}
+                >
+                  <Printer size={15} aria-hidden="true" /> Print checklist
+                </button>
+                <button
+                  type="button"
+                  data-shortlist-copy-checklist-btn
+                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
+                  disabled={shortlistChecklistPartial || shortlistChecklistItems.length === 0}
+                  onclick={() => void handleCopyShortlistChecklist()}
+                >
+                  <Copy size={15} aria-hidden="true" /> Copy checklist
+                </button>
+                <ExportReferencesControl
+                  books={shortlistBooks}
+                  exportName="bookward-shortlist"
+                  controlId="shortlist"
+                  loadedCount={shortlistBooks.length}
+                  partial={shortlistChecklistPartial}
+                  partialMessage={shortlistChecklistPartial
+                    ? `Exports the ${shortlistBooks.length} currently loaded books. Load more search results to include additional matches.`
+                    : ""}
+                  scopeNoun="view"
+                  includeCopyBibliography={true}
+                  onSuccess={announceShortlistChecklist}
+                  onError={announceActionError}
+                />
+                {#if shortlistChecklistPartial}
+                  <p data-shortlist-checklist-partial class="w-full text-xs text-surface-700-300">
+                    Load all search results to print or copy the checklist.
+                  </p>
+                  <p data-shortlist-export-partial class="w-full text-xs text-surface-700-300">
+                    Reference export covers the {shortlistBooks.length} currently loaded books. Load more search results to include additional matches.
+                  </p>
+                {/if}
+                {#if shortlistBooks.length > 0}
+                  <div
+                    role="group"
+                    aria-label="Checklist options"
+                    data-shortlist-checklist-options
+                    class="flex w-full flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 text-xs text-surface-700-300 xl:justify-end"
+                  >
+                    <label class="inline-flex min-h-10 cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        data-shortlist-checklist-exclude-owned
+                        class="checkbox size-6"
+                        bind:checked={shortlistChecklistExcludeOwned}
+                      />
+                      <span>Exclude owned books</span>
+                    </label>
+                    <label class="inline-flex min-h-10 cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        data-shortlist-checklist-include-notes
+                        class="checkbox size-6"
+                        bind:checked={shortlistChecklistIncludeNotes}
+                      />
+                      <span>Include personal notes</span>
+                    </label>
+                  </div>
+                {/if}
+              </div>
+            </FilterSlot>
+                {#if shortlistChecklistAnnouncement}
+                  <!-- Announced by the StatusRegion below; this copy is for sighted readers. -->
+                  <p data-shortlist-checklist-status aria-hidden="true" class="w-full text-xs text-surface-700-300">
+                    {shortlistChecklistAnnouncement}
+                  </p>
+                {/if}
+          </div>
+        {/snippet}
+        {#snippet shortlistFilters()}
+          <div class="mb-5 flex min-w-0 flex-col gap-3 px-1 sm:px-0" data-shortlist-filters>
+            <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
+                {@render searchBox()}
+                {@render genreFilter()}
+                {@render lengthFilter()}
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
+                  label="Sort by"
+                  srLabel="for shortlist"
+                  bind:value={() => shortlistSort, (next) => setShortlistSort(next)}
+                >
+                  <option value="score">Best match</option>
+                  <option value="release_asc">Soonest release</option>
+                  <option value="custom">Custom order</option>
+                  <option value="oldest_saved">Longest waiting</option>
+                  <option value="newest_saved">Recently saved</option>
+                  <option value="published_newest">Newest published</option>
+                  <option value="published_oldest">Oldest published</option>
+                  <option value="title">Title A–Z</option>
+                  <option value="author">Author A–Z</option>
+                  <option value="shortest">Shortest first</option>
+                  <option value="longest">Longest first</option>
+                </LabeledSelect>
+                <button
+                  type="button"
+                  data-shortlist-filter-menu
+                  aria-expanded={shortlistFilterMenuOpen}
+                  aria-controls={shortlistFilterMenuOpen ? "shortlist-filter-menu" : undefined}
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${shortlistFilterMenuOpen ? "preset-tonal-primary" : "preset-tonal-surface"}`}
+                  onclick={() => (shortlistFilterMenuOpen = !shortlistFilterMenuOpen)}
+                >
+                  <SlidersHorizontal size={15} aria-hidden="true" /> More filters
+                  <ChevronDown
+                    size={15}
+                    aria-hidden="true"
+                    class={`transition-transform motion-reduce:transition-none ${shortlistFilterMenuOpen ? "rotate-180" : ""}`}
+                  />
+                </button>
+                {#if viewHasFilter}
+                  <button
+                    type="button"
+                    data-shortlist-clear-filters
+                    class="btn btn-sm btn-reflow min-h-11 shrink-0"
+                    transition:fade={{ duration: motionDuration(150) }}
+                    onclick={() => clearFiltersForView("saved")}
+                  >
+                    Clear filters
+                  </button>
+                {/if}
+            </div>
+            <FilterSlot show={shortlistFilterMenuOpen} id="shortlist-filter-menu">
+              <div class="flex flex-col gap-4 rounded-2xl border border-surface-200-800 p-4">
+                {#each SHORTLIST_FILTER_GROUPS as group (group.label)}
+                  <div role="group" aria-label={`Show ${group.label.toLowerCase()} filters`}>
+                    <p class="mb-2 text-xs font-medium text-surface-700-300">{group.label}</p>
+                    <div class="flex flex-wrap gap-2">
+                      {#each group.filters.filter(({ id }) => shortlistFilterAvailable(id)) as filter (filter.id)}
+                        {@const shown = shortlistFilterShown(filter.id)}
+                        <button
+                          type="button"
+                          data-shortlist-filter-option={filter.id}
+                          aria-pressed={shown}
+                          class={`btn btn-sm btn-reflow min-h-11 ${shown ? "preset-tonal-primary" : "preset-tonal-surface"}`}
+                          onclick={() => toggleShortlistFilter(filter.id)}
+                        >
+                          {#if shown}<Check size={14} aria-hidden="true" />{:else}<Plus size={14} aria-hidden="true" />{/if}
+                          {filter.label}
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            </FilterSlot>
+            <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end empty:hidden">
+              <FilterSlot show={shortlistFilterShown("exclude_genre")}>
+                {@render excludeGenreFilter()}
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("tags")}>
+                <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass={`select mt-1 min-h-11 w-full ${savedSelectedTags.length > 0 ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                  label="Tag"
+                  srLabel="to include for shortlist"
+                  disabled={savedAvailableIncludeTags.length === 0 || savedSelectedTags.length >= MAX_PERSONAL_TAGS}
+                  bind:value={() => savedIncludeTagSelectValue(), (next) => addSavedIncludedTag(next)}
+                >
+                  <option value="">{savedAvailableIncludeTags.length === 0 ? "All tags included" : savedSelectedTags.length >= MAX_PERSONAL_TAGS ? "Tag limit reached" : "Include a tag…"}</option>
+                  {#each savedAvailableIncludeTags as tag (tag)}<option value={tag}>{tag}</option>{/each}
+                </LabeledSelect>
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass={`select mt-1 min-h-11 w-full ${savedExcludedTags.length > 0 ? "preset-tonal-error ring-1 ring-error-500/60" : "preset-tonal-surface"}`}
+                  label="Exclude tag"
+                  srLabel="from shortlist"
+                  disabled={savedAvailableExcludeTags.length === 0 || savedExcludedTags.length >= MAX_PERSONAL_TAGS}
+                  bind:value={() => savedExcludeTagSelectValue(), (next) => addSavedExcludedTag(next)}
+                >
+                  <option value="">{savedAvailableExcludeTags.length === 0 ? "All tags excluded" : savedExcludedTags.length >= MAX_PERSONAL_TAGS ? "Exclusion limit reached" : "Exclude a tag…"}</option>
+                  {#each savedAvailableExcludeTags as tag (tag)}<option value={tag}>{tag}</option>{/each}
+                </LabeledSelect>
+                </div>
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("year")}>
+                {@render yearFilter()}
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("series")}>
+                {@render seriesFilter()}
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("author")}>
+                {@render authorFilter()}
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("release")}>
+                <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
+                {@render releaseFilter()}
+                </div>
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("awards")}>
+                <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
+                {@render awardFilters()}
+                </div>
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("origin")}>
+                <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
+                {@render originFilters()}
+                </div>
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("format")}>
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass={`select mt-1 min-h-11 w-full ${savedBookFormat ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                  label="Format"
+                  srLabel="for shortlist"
+                  bind:value={() => savedBookFormat, (next) => setSavedBookFormat(next)}
+                >
+                  <option value="">Any format</option>
+                  {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
+                    <option value={opt.value}>{opt.label}</option>
+                  {/each}
+                </LabeledSelect>
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("availability")}>
+                <div role="group" aria-label="Filter shortlist by availability" class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-shortlist-owned-only
+                  aria-pressed={savedOwnedOnly}
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                    savedOwnedOnly
+                      ? "border-primary-500/60 preset-tonal-primary"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => setSavedOwnedOnly(!savedOwnedOnly)}
+                >
+                  Owned only
                 </button>
                 <button
                   type="button"
@@ -17001,109 +17419,62 @@
                 >
                   On hold
                 </button>
-                <input
-                  type="search"
-                  data-shortlist-shelf-filter
-                  list="shortlist-shelf-locations"
-                  aria-label="Filter shortlist by shelf location"
-                  placeholder="Shelf location…"
-                  bind:value={savedShelfLocationFilter}
-                  class={`input min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
-                    savedShelfLocationFilter.trim()
-                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-                      : "preset-tonal-surface"
-                  }`}
-                />
-                <select
-                  data-shortlist-inventory-filter
-                  aria-label="Filter shortlist by shelf verification status"
-                  bind:value={savedInventoryStatusFilter}
-                  class={`select min-h-11 w-40 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
-                    savedInventoryStatusFilter !== "all"
-                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-                      : "preset-tonal-surface"
-                  }`}
-                >
-                  <option value="all">Verification: All</option>
-                  <option value="unverified">Unverified</option>
-                  <option value="present">Verified present</option>
-                  <option value="missing">Marked missing</option>
-                </select>
-                <select
-                  data-shortlist-condition-filter
-                  aria-label="Filter shortlist by copy condition"
-                  bind:value={savedCopyConditionFilter}
-                  class={`select min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
-                    savedCopyConditionFilter
-                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-                      : "preset-tonal-surface"
-                  }`}
-                >
-                  <option value="">Condition: All</option>
-                  {#each COPY_CONDITION_VALUES as condition (condition)}
-                    <option value={condition}>{COPY_CONDITION_LABELS[condition]}</option>
-                  {/each}
-                </select>
-                <input
-                  type="search"
-                  data-shortlist-acquisition-source-filter
-                  list="shortlist-acquisition-sources"
-                  aria-label="Filter shortlist by acquisition source"
-                  placeholder="Acquired from…"
-                  bind:value={savedAcquisitionSourceFilter}
-                  class={`input min-h-11 w-36 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
-                    savedAcquisitionSourceFilter.trim()
-                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-                      : "preset-tonal-surface"
-                  }`}
-                />
-                <input
-                  type="search"
-                  data-shortlist-recommended-by-filter
-                  list="shortlist-recommenders"
-                  aria-label="Filter shortlist by recommender"
-                  placeholder="Recommended by…"
-                  bind:value={savedRecommendedByFilter}
-                  class={`input min-h-11 w-40 shrink-0 rounded-lg px-2.5 py-1 text-xs ${
-                    savedRecommendedByFilter.trim()
-                      ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-                      : "preset-tonal-surface"
-                  }`}
-                />
-                <datalist id="shortlist-shelf-locations">
-                  {#each shortlistShelfLocations as location (location)}
-                    <option value={location}></option>
-                  {/each}
-                </datalist>
-                <datalist id="shortlist-acquisition-sources">
-                  {#each shortlistAcquisitionSources as source (source)}
-                    <option value={source}></option>
-                  {/each}
-                </datalist>
-                <datalist id="shortlist-recommenders">
-                  {#each shortlistRecommenders as recommender (recommender)}
-                    <option value={recommender}></option>
-                  {/each}
-                </datalist>
-                <LabeledSelect
-                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
-                  selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
-                  label="Sort by"
-                  srLabel="for shortlist"
-                  bind:value={() => shortlistSort, (next) => setShortlistSort(next)}
-                >
-                  <option value="score">Best match</option>
-                  <option value="release_asc">Soonest release</option>
-                  <option value="custom">Custom order</option>
-                  <option value="oldest_saved">Longest waiting</option>
-                  <option value="newest_saved">Recently saved</option>
-                  <option value="published_newest">Newest published</option>
-                  <option value="published_oldest">Oldest published</option>
-                  <option value="title">Title A–Z</option>
-                  <option value="author">Author A–Z</option>
-                  <option value="shortest">Shortest first</option>
-                  <option value="longest">Longest first</option>
-                </LabeledSelect>
+                </div>
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("shelf")}>
+                <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
+                  <span>Shelf location</span>
+                  <input
+                    type="search"
+                    data-shortlist-shelf-filter
+                    list="shortlist-shelf-locations"
+                    aria-label="Filter shortlist by shelf location"
+                    placeholder="Shelf location…"
+                    bind:value={savedShelfLocationFilter}
+                    class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+                      savedShelfLocationFilter.trim()
+                        ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                        : "preset-tonal-surface"
+                    }`}
+                  />
+                </label>
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
+                  <span>Verification</span>
+                  <select
+                    data-shortlist-inventory-filter
+                    aria-label="Filter shortlist by shelf verification status"
+                    bind:value={savedInventoryStatusFilter}
+                    class={`select mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+                      savedInventoryStatusFilter !== "all"
+                        ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                        : "preset-tonal-surface"
+                    }`}
+                  >
+                    <option value="all">Any status</option>
+                    <option value="unverified">Unverified</option>
+                    <option value="present">Verified present</option>
+                    <option value="missing">Marked missing</option>
+                  </select>
+                </label>
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
+                  <span>Condition</span>
+                  <select
+                    data-shortlist-condition-filter
+                    aria-label="Filter shortlist by copy condition"
+                    bind:value={savedCopyConditionFilter}
+                    class={`select mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+                      savedCopyConditionFilter
+                        ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                        : "preset-tonal-surface"
+                    }`}
+                  >
+                    <option value="">Any condition</option>
+                    {#each COPY_CONDITION_VALUES as condition (condition)}
+                      <option value={condition}>{COPY_CONDITION_LABELS[condition]}</option>
+                    {/each}
+                  </select>
+                </label>
                 {#if shortlistShelfAuditSummary}
                   <div
                     data-shortlist-shelf-audit-summary
@@ -17126,52 +17497,112 @@
                     </span>
                   </div>
                 {/if}
-                {#if savedBooks.length > 0}
+                </div>
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("acquired")}>
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
+                  <span>Acquired from</span>
+                  <input
+                    type="search"
+                    data-shortlist-acquisition-source-filter
+                    list="shortlist-acquisition-sources"
+                    aria-label="Filter shortlist by acquisition source"
+                    placeholder="Acquired from…"
+                    bind:value={savedAcquisitionSourceFilter}
+                    class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+                      savedAcquisitionSourceFilter.trim()
+                        ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                        : "preset-tonal-surface"
+                    }`}
+                  />
+                </label>
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("recommended")}>
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
+                  <span>Recommended by</span>
+                  <input
+                    type="search"
+                    data-shortlist-recommended-by-filter
+                    list="shortlist-recommenders"
+                    aria-label="Filter shortlist by recommender"
+                    placeholder="Recommended by…"
+                    bind:value={savedRecommendedByFilter}
+                    class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+                      savedRecommendedByFilter.trim()
+                        ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                        : "preset-tonal-surface"
+                    }`}
+                  />
+                </label>
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("setting")} class="w-full">
+                <div class="flex flex-wrap items-center gap-3">
+                {@render settingFilters()}
+                </div>
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("pace")} class="w-full">
                   <div
-                    data-shortlist-metadata-audit
-                    class="flex w-full flex-col gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 px-3 py-2 text-xs text-surface-700-300"
+                    role="group"
+                    aria-label="Filter shortlist by pace"
+                    data-shortlist-pace-filters
+                    class="flex flex-wrap items-center gap-1.5"
                   >
-                    <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="text-xs font-medium text-surface-700-300">Pace:</span>
+                    {#each PACE_OPTIONS as opt (opt.value)}
                       <button
                         type="button"
-                        data-shortlist-metadata-audit-toggle
-                        aria-expanded={shortlistMetadataAuditOpen || savedMissingMetadata !== ""}
-                        aria-controls="shortlist-missing-metadata-filters"
-                        class="focus-ring inline-flex min-h-8 items-center gap-2 rounded-md text-left font-medium text-surface-900-100"
-                        onclick={() => {
-                          shortlistMetadataAuditOpen = !shortlistMetadataAuditOpen;
-                        }}
+                        data-shortlist-pace-pill={opt.value}
+                        aria-pressed={savedPace === opt.value}
+                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                          savedPace === opt.value
+                            ? "border-primary-500/70 preset-filled-primary-500"
+                            : "border-surface-400-600/40 preset-tonal-surface"
+                        }`}
+                        onclick={() => toggleSavedPace(opt.value)}
                       >
-                        <ChevronDown
-                          size={14}
-                          aria-hidden="true"
-                          class={shortlistMetadataAuditOpen || savedMissingMetadata !== ""
-                            ? "rotate-180 transition-transform motion-reduce:transition-none"
-                            : "transition-transform motion-reduce:transition-none"}
-                        />
-                        <span>Metadata audit</span>
-                        <span class="font-normal text-surface-700-300 tabular-nums" data-shortlist-metadata-audit-summary>
+                        {opt.label}
+                      </button>
+                    {/each}
+                  </div>
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("moods")} class="w-full">
+                  <div
+                    role="group"
+                    aria-label="Filter shortlist by mood"
+                    data-shortlist-mood-filters
+                    class="flex flex-wrap items-center gap-1.5"
+                  >
+                    <span class="text-xs font-medium text-surface-700-300">Moods:</span>
+                    {#each MOOD_OPTIONS as opt (opt.value)}
+                      {@const active = savedMoods.includes(opt.value)}
+                      <button
+                        type="button"
+                        data-shortlist-mood-pill={opt.value}
+                        aria-pressed={active}
+                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                          active
+                            ? "border-primary-500/70 preset-filled-primary-500"
+                            : "border-surface-400-600/40 preset-tonal-surface"
+                        }`}
+                        onclick={() => toggleSavedMood(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    {/each}
+                  </div>
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("missing")} class="w-full">
+                <div data-shortlist-metadata-audit class="flex flex-col gap-2 text-xs text-surface-700-300">
+                  <p>
+                    <span class="font-medium">Missing details:</span>
+                    <span class="tabular-nums" data-shortlist-metadata-audit-summary>
                           {#if shortlistCompletenessSummary.hasAnyMissing}
                             {shortlistCompletenessSummary.incompleteCount} of {shortlistCompletenessSummary.totalBooks} {shortlistCompletenessSummary.totalBooks === 1 ? "book" : "books"} missing details
                           {:else}
                             All {shortlistCompletenessSummary.totalBooks} {shortlistCompletenessSummary.totalBooks === 1 ? "book" : "books"} complete
                           {/if}
-                        </span>
-                      </button>
-                      {#if savedMissingMetadata !== ""}
-                        <button
-                          type="button"
-                          data-shortlist-clear-missing-filter
-                          class="focus-ring inline-flex min-h-8 items-center rounded-md px-1.5 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
-                          onclick={() => {
-                            savedMissingMetadata = "";
-                          }}
-                        >
-                          Show all
-                        </button>
-                      {/if}
-                    </div>
-                    {#if shortlistMetadataAuditOpen || savedMissingMetadata !== ""}
+                    </span>
+                  </p>
                       <div
                         id="shortlist-missing-metadata-filters"
                         role="group"
@@ -17215,167 +17646,24 @@
                           </button>
                         {/each}
                       </div>
-                    {/if}
-                  </div>
-                {/if}
-                <div class="flex w-full flex-wrap items-center gap-2 pt-1">
-                  <div
-                    role="group"
-                    aria-label="Filter shortlist by pace"
-                    data-shortlist-pace-filters
-                    class="flex flex-wrap items-center gap-1.5"
-                  >
-                    <span class="text-xs font-medium text-surface-700-300">Pace:</span>
-                    {#each PACE_OPTIONS as opt (opt.value)}
-                      <button
-                        type="button"
-                        data-shortlist-pace-pill={opt.value}
-                        aria-pressed={savedPace === opt.value}
-                        class={`btn btn-xs btn-reflow min-h-9 border ${
-                          savedPace === opt.value
-                            ? "border-primary-500/70 preset-filled-primary-500"
-                            : "border-surface-400-600/40 preset-tonal-surface"
-                        }`}
-                        onclick={() => toggleSavedPace(opt.value)}
-                      >
-                        {opt.label}
-                      </button>
-                    {/each}
-                  </div>
-                  <div
-                    role="group"
-                    aria-label="Filter shortlist by mood"
-                    data-shortlist-mood-filters
-                    class="flex flex-wrap items-center gap-1.5"
-                  >
-                    <span class="text-xs font-medium text-surface-700-300">Moods:</span>
-                    {#each MOOD_OPTIONS as opt (opt.value)}
-                      {@const active = savedMoods.includes(opt.value)}
-                      <button
-                        type="button"
-                        data-shortlist-mood-pill={opt.value}
-                        aria-pressed={active}
-                        class={`btn btn-xs btn-reflow min-h-9 border ${
-                          active
-                            ? "border-primary-500/70 preset-filled-primary-500"
-                            : "border-surface-400-600/40 preset-tonal-surface"
-                        }`}
-                        onclick={() => toggleSavedMood(opt.value)}
-                      >
-                        {opt.label}
-                      </button>
-                    {/each}
-                  </div>
                 </div>
-                <button
-                  bind:this={pickOneButtonEl}
-                  type="button"
-                  data-shortlist-pick-btn
-                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-filled-primary-500"
-                  disabled={shortlistBooks.length === 0}
-                  onclick={() => pickNextShortlistBook(true)}
-                >
-                  <Shuffle size={15} aria-hidden="true" /> Pick one for me
-                </button>
-                <button
-                  bind:this={shortlistBracketButtonEl}
-                  type="button"
-                  data-shortlist-bracket-btn
-                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-secondary"
-                  disabled={shortlistBooks.length < MIN_BRACKET_BOOKS}
-                  title={shortlistBooks.length < MIN_BRACKET_BOOKS
-                    ? `Shortlist at least ${MIN_BRACKET_BOOKS} books to start a bracket`
-                    : "Narrow your shortlist with a head-to-head bracket"}
-                  onclick={openShortlistBracketFromToolbar}
-                >
-                  <Trophy size={15} aria-hidden="true" /> Bracket
-                </button>
-                {#if shortlistBooks.length > 0}
-                  <button
-                    bind:this={shortlistSelectToggleButtonEl}
-                    type="button"
-                    data-shortlist-select-toggle
-                    class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${shortlistSelectMode ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
-                    aria-pressed={shortlistSelectMode}
-                    onclick={toggleShortlistSelectMode}
-                  >
-                    <Check size={15} aria-hidden="true" /> {shortlistSelectMode ? "Done selecting" : "Select"}
-                  </button>
-                {/if}
-                <button
-                  type="button"
-                  data-shortlist-print-checklist-btn
-                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
-                  disabled={shortlistChecklistPartial || shortlistChecklistItems.length === 0}
-                  onclick={() => void handlePrintShortlistChecklist()}
-                >
-                  <Printer size={15} aria-hidden="true" /> Print checklist
-                </button>
-                <button
-                  type="button"
-                  data-shortlist-copy-checklist-btn
-                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
-                  disabled={shortlistChecklistPartial || shortlistChecklistItems.length === 0}
-                  onclick={() => void handleCopyShortlistChecklist()}
-                >
-                  <Copy size={15} aria-hidden="true" /> Copy checklist
-                </button>
-                <ExportReferencesControl
-                  books={shortlistBooks}
-                  exportName="bookward-shortlist"
-                  controlId="shortlist"
-                  loadedCount={shortlistBooks.length}
-                  partial={shortlistChecklistPartial}
-                  partialMessage={shortlistChecklistPartial
-                    ? `Exports the ${shortlistBooks.length} currently loaded books. Load more search results to include additional matches.`
-                    : ""}
-                  scopeNoun="view"
-                  includeCopyBibliography={true}
-                  onSuccess={announceShortlistChecklist}
-                  onError={announceActionError}
-                />
-                {#if shortlistChecklistPartial}
-                  <p data-shortlist-checklist-partial class="w-full text-xs text-surface-700-300">
-                    Load all search results to print or copy the checklist.
-                  </p>
-                  <p data-shortlist-export-partial class="w-full text-xs text-surface-700-300">
-                    Reference export covers the {shortlistBooks.length} currently loaded books. Load more search results to include additional matches.
-                  </p>
-                {/if}
-                {#if shortlistChecklistAnnouncement}
-                  <!-- Announced by the StatusRegion below; this copy is for sighted readers. -->
-                  <p data-shortlist-checklist-status aria-hidden="true" class="w-full text-xs text-surface-700-300">
-                    {shortlistChecklistAnnouncement}
-                  </p>
-                {/if}
-                {#if shortlistBooks.length > 0}
-                  <div
-                    role="group"
-                    aria-label="Checklist options"
-                    data-shortlist-checklist-options
-                    class="flex w-full flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 text-xs text-surface-700-300"
-                  >
-                    <label class="inline-flex min-h-10 cursor-pointer items-center gap-2">
-                      <input
-                        type="checkbox"
-                        data-shortlist-checklist-exclude-owned
-                        class="checkbox size-6"
-                        bind:checked={shortlistChecklistExcludeOwned}
-                      />
-                      <span>Exclude owned books</span>
-                    </label>
-                    <label class="inline-flex min-h-10 cursor-pointer items-center gap-2">
-                      <input
-                        type="checkbox"
-                        data-shortlist-checklist-include-notes
-                        class="checkbox size-6"
-                        bind:checked={shortlistChecklistIncludeNotes}
-                      />
-                      <span>Include personal notes</span>
-                    </label>
-                  </div>
-                {/if}
-              {/if}
+              </FilterSlot>
+            </div>
+                <datalist id="shortlist-shelf-locations">
+                  {#each shortlistShelfLocations as location (location)}
+                    <option value={location}></option>
+                  {/each}
+                </datalist>
+                <datalist id="shortlist-acquisition-sources">
+                  {#each shortlistAcquisitionSources as source (source)}
+                    <option value={source}></option>
+                  {/each}
+                </datalist>
+                <datalist id="shortlist-recommenders">
+                  {#each shortlistRecommenders as recommender (recommender)}
+                    <option value={recommender}></option>
+                  {/each}
+                </datalist>
           </div>
         {/snippet}
         {#snippet savedViews()}
@@ -17413,6 +17701,8 @@
               Search &amp; filters{viewHasFilter ? " · Active" : ""}
               <ChevronDown size={15} class={discoverPanelOpen ? "rotate-180" : ""} />
             </button>
+          {:else if view === "saved"}
+            {@render shortlistActions()}
           {:else}
             {@render searchControls()}
           {/if}
@@ -17434,6 +17724,7 @@
             </div>
           </div>
         {:else}
+          {#if view === "saved"}{@render shortlistFilters()}{/if}
           {@render savedViews()}
         {/if}
         {#if view === "saved" && (savedSelectedTags.length > 0 || savedExcludedTags.length > 0)}
