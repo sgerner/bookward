@@ -711,10 +711,8 @@
     setLibrarrModalMessage("");
     const expectedProfile = profileHeaders["x-bookward-profile"] ?? "";
     try {
-      const detachedDownload =
-        !book ||
-        librarrQueryDetached ||
-        isLibrarrResultDetachedFromBook(result, book);
+      // The chosen result decides, so rewording the search still shortlists this book.
+      const detachedDownload = isLibrarrResultDetachedFromBook(result, book);
       const runId = !detachedDownload && book ? getRunId(book.id) : undefined;
       const response = await fetch("/api/librarr/download", {
         method: "POST",
@@ -991,7 +989,7 @@
           class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-container bg-surface-500/10 p-3 text-sm"
         >
           <span class="text-reflow min-w-0 flex-1 basis-[10rem] text-surface-700-300"
-            >Searching outside <strong class="font-medium text-surface-950-50">{book.title}</strong>. Downloads won’t update this recommendation.</span
+            >Searching outside <strong class="font-medium text-surface-950-50">{book.title}</strong>. Only adding this book will shortlist it.</span
           >
           <button
             type="button"
