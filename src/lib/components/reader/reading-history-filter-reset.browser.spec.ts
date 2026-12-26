@@ -665,12 +665,6 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
 
     // 4. Setting place alone via saved view preset (verifies active preset highlight also clears)
     await session.evaluate(`(() => {
-      document.querySelector('[data-reading-history-saved-views-toggle]').click();
-    })()`);
-    await waitForExpr(
-      `Boolean(document.querySelector('[data-saved-view-chip="zero-match-place"]'))`,
-    );
-    await session.evaluate(`(() => {
       document.querySelector('[data-saved-view-chip="zero-match-place"]').click();
     })()`);
     await waitForExpr(
