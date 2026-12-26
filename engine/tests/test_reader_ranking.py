@@ -71,6 +71,26 @@ def test_bookcrossing_uses_explicit_ratings_and_no_other_user_data(monkeypatch, 
         study.bookcrossing(tmp_path, "test")
 
 
+def test_amazon_confirmation_excludes_every_eligible_reader_in_the_filtered_release(tmp_path, monkeypatch):
+    monkeypatch.setattr(study, "_verify_release", lambda *_: None)
+    (tmp_path / "0core").mkdir()
+    previous = {"earlier": 49, "sparse": 48}
+    new = {"earlier": 70, "sparse": 49, "absent": 53, "short": 48}
+    for release, sizes in (("Books.csv.gz", previous), (study.AMAZON_UNFILTERED, new)):
+        with gzip.open(tmp_path / release, "wt", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["user_id", "parent_asin", "rating", "timestamp"])
+            for reader, count in sizes.items():
+                for day in reversed(range(count)):
+                    writer.writerow([reader, f"{reader}-{day}", 4, day * study.DAY_MS])
+    with gzip.open(tmp_path / "meta_Books.jsonl.gz", "wt") as handle:
+        for reader in new:
+            handle.write(f'{{"title":"{reader}","author":{{"name":"Writer"}},"parent_asin":"{reader}-0"}}\n')
+    histories, catalog = study.amazon(tmp_path, "test", confirmation=True)
+    assert sorted(map(len, histories)) == [49, 53]
+    assert {h[0][1] for h in histories} == set(catalog) == {"absent-0", "sparse-0"}
+
+
 def test_goodbooks_tags_preserve_multiword_subjects_and_deduplicate_aliases(monkeypatch, tmp_path):
     (tmp_path / "tags.csv").write_text(
         "tag_id,tag_name\n1,science-fiction\n2,sci-fi\n3,historical-fiction\n"

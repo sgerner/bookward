@@ -51,6 +51,8 @@ AMAZON_DIGESTS = {
     "Books.csv.gz": "28c5104d0c2f7a7e842da3431606e21a245d8fb317e3434cd20b5c5a7b521615",
     "meta_Books.jsonl.gz": "d41f2348d3e0f3099d2a7ee45b304970282199f92a7ccdfe8ba4b1f753009a10",
 }
+AMAZON_UNFILTERED = "0core/Books.csv.gz"
+AMAZON_UNFILTERED_SHA256 = "752e144c1d3804619711a6b21bd68a5505825064723bfcd5008ac26067abe04b"
 BOOKCROSSING_DIGESTS = {
     "Books.csv": "8a406befc83452ab2dded8050dec47bccb6aa8110edb2512b62d8402f1a3d8dd",
     "Ratings.csv": "fbb819408aa8d42e7675200b26d48d66660b6e712bbd82585e5b564053d29de9",
@@ -118,14 +120,30 @@ def bookcrossing(directory, phase):
     return selected, catalog
 
 
-def amazon(directory, phase):
-    _verify_release(directory, AMAZON_DIGESTS)
-    histories = {}
+def _filtered_amazon_readers(directory):
+    """Every possible participant in an earlier ranking study, across all phases."""
     with gzip.open(directory / "Books.csv.gz", "rt", encoding="utf-8", newline="") as handle:
         rows = csv.reader(handle)
         next(rows)
+        return {
+            reader for reader, group in groupby(rows, key=lambda r: r[0])
+            if sum(1 for _ in group) >= AMAZON_MIN_REVIEWS
+        }
+
+
+def amazon(directory, phase, *, confirmation=False):
+    digests = dict(AMAZON_DIGESTS)
+    if confirmation:
+        digests[AMAZON_UNFILTERED] = AMAZON_UNFILTERED_SHA256
+    _verify_release(directory, digests)
+    previous = _filtered_amazon_readers(directory) if confirmation else set()
+    ratings = AMAZON_UNFILTERED if confirmation else "Books.csv.gz"
+    histories = {}
+    with gzip.open(directory / ratings, "rt", encoding="utf-8", newline="") as handle:
+        rows = csv.reader(handle)
+        next(rows)
         for identifier, group in groupby(rows, key=lambda r: r[0]):
-            if amazon_phase(identifier) != phase:
+            if identifier in previous or (not confirmation and amazon_phase(identifier) != phase):
                 continue
             records = sorted((int(t), key, int(float(rating))) for _, key, rating, t in group)
             if len(records) >= AMAZON_MIN_REVIEWS:
@@ -744,6 +762,10 @@ def main():
     tasks.add_argument("--discovery", action="store_true", help="Mix 24 rated and 96 unjudged books in Discover")
     tasks.add_argument("--similar", type=int, metavar="N", help="Test local Find similar from N past favorites")
     tasks.add_argument("--reader-audit", action="store_true", help="Audit shuffled ratings on separate test readers")
+    parser.add_argument(
+        "--confirmation", action="store_true",
+        help="Test on remaining Goodbooks readers or readers unique to the unfiltered Amazon study",
+    )
     parser.add_argument("--catalog-proxy", action="store_true", help="Simulate dated aggregates on Amazon")
     providers = parser.add_mutually_exclusive_group()
     providers.add_argument("--bge-cache", type=Path, help="Use a local FastEmbed BGE-small cache, offline")
@@ -765,6 +787,13 @@ def main():
         or (args.dataset == "amazon" and args.since_year != 2018)
     ):
         parser.error("--reader-audit requires --phase test --history 25, no proxy and --since-year 2018 on Amazon")
+    if args.confirmation and (
+        args.phase != "test" or args.history != [25] or args.dataset == "bookcrossing"
+        or args.catalog_proxy or args.retrieval or args.similar is not None or args.reader_audit
+        or (args.dataset == "amazon" and args.since_year != 2018)
+    ):
+        parser.error("--confirmation requires ranking or discovery at --phase test --history 25, "
+                     "no proxy and --since-year 2018 on Amazon")
     if args.catalog_proxy and (args.dataset != "amazon" or args.similar is not None or args.retrieval):
         parser.error("--catalog-proxy requires Amazon ranking or discovery")
     if args.similar is not None and (args.bge_cache or args.qwen or not 1 <= args.similar <= min(args.history)):
@@ -789,7 +818,10 @@ def main():
             model_name="BAAI/bge-small-en-v1.5", cache_dir=str(args.bge_cache),
             local_files_only=True, threads=2,
         )
-    histories, catalog = loaders[args.dataset](args.directory, args.phase)
+    if args.confirmation and args.dataset == "amazon":
+        histories, catalog = amazon(args.directory, args.phase, confirmation=True)
+    else:
+        histories, catalog = loaders[args.dataset](args.directory, args.phase)
     result = {
         "dataset": args.dataset, "phase": args.phase, "since_year": args.since_year,
         "embedding": None if args.retrieval else embedding,
@@ -802,9 +834,16 @@ def main():
     }
     if args.qwen:
         result["embedding_digest"] = QWEN_DIGEST
+    if args.confirmation:
+        result["confirmation"] = True
     with threadpool_limits(limits=1):
         ease = full_ease(args.directory) if args.compare_ease else None
-        if args.reader_audit and args.dataset != "bookcrossing":
+        if args.confirmation and args.dataset == "goodbooks":
+            # The earlier shuffled-ratings check used the first 2,000
+            # eligible readers left after excluding all four main groups.
+            remaining = audit_cases(histories, catalog, 2000 + args.readers, since, 3000)
+            groups = {25: list(remaining)[2000:]}
+        elif args.reader_audit and args.dataset != "bookcrossing":
             previous_limit = 3000 if args.dataset == "goodbooks" else 2500
             groups = {25: list(audit_cases(histories, catalog, args.readers, since, previous_limit))}
         else:
