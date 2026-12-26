@@ -72,6 +72,7 @@ from .database import (
     _CANDIDATE_SOURCE_PRIORITY_ORDER,
     connect,
     fenced_async,
+    has_candidate_defer_columns,
     persist_metadata_field_provenance,
     promote_enabled_checked_candidates,
     private_setting,
@@ -79,6 +80,7 @@ from .database import (
     rows,
     transaction,
     upsert_settings,
+    utc_today_iso,
     verify_connection_restore_fence,
     verify_restore_fence,
 )
@@ -4280,12 +4282,22 @@ def active_decision_identity_index(
         f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
         "ORDER BY f.id DESC LIMIT 1), 0) AS latest_feedback_id"
     )
+    has_defer = has_candidate_defer_columns(connection)
+    today_iso = utc_today_iso()
+    defer_select = ",c.defer_until" if has_defer else ""
+    maybe_later_clause = (
+        "(c.status='maybe_later' AND (c.defer_until IS NULL OR c.defer_until > ?))"
+        if has_defer
+        else "c.status='maybe_later'"
+    )
+    decision_params: tuple[object, ...] = (today_iso,) if has_defer else ()
     decision_rows = fetch(
-        "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.genres,c.status,"
+        "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.genres,c.status"
+        f"{defer_select},"
         f"{decision_projection},{latest_feedback_expr} "
         "FROM candidates c "
         "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status IN ('maybe_later', 'dnf') "
+        f"WHERE c.status='dnf' OR {maybe_later_clause} "
         "OR (c.status='rejected' AND ("
         "("
         "SELECT f.action FROM feedback f "
@@ -4300,7 +4312,8 @@ def active_decision_identity_index(
         "ORDER BY e.id DESC LIMIT 1"
         ")='reject'"
         ")"
-        "))"
+        "))",
+        decision_params,
     )
     if not decision_rows:
         return WorkIdentityIndex()

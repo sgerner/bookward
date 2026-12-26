@@ -127,6 +127,13 @@ import {
   normalizeDnfReason,
 } from "#lib/dnf-reasons.js";
 import {
+  formatDeferUntilLabel,
+  normalizeDeferReason,
+  normalizeDeferReturnStatus,
+  normalizeDeferUntil,
+  type DeferReason,
+} from "#lib/deferrals.js";
+import {
   toPageBook,
   toRecommendationsPage,
   type SimilarAnchor,
@@ -464,7 +471,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       : undefined;
   const initialDecisionStatus =
     activeView === "decisions" &&
-    (decisionFilter === "maybe_later" ||
+    (decisionFilter === "waiting" ||
+      decisionFilter === "maybe_later" ||
       decisionFilter === "rejected" ||
       decisionFilter === "dnf")
       ? decisionFilter
@@ -2650,6 +2658,28 @@ export const actions: Actions = {
       }
       affectsTaste = parsedAffects;
     }
+    const rawDeferUntil = data.get("defer_until");
+    const trimmedDeferUntil =
+      typeof rawDeferUntil === "string" ? rawDeferUntil.trim() : "";
+    let deferUntil: string | undefined;
+    if (status.data === "maybe_later" && trimmedDeferUntil) {
+      const parsedDeferUntil = normalizeDeferUntil(trimmedDeferUntil);
+      if (!parsedDeferUntil) {
+        return fail(400, { message: "Choose a valid return date (YYYY-MM-DD)." });
+      }
+      deferUntil = parsedDeferUntil;
+    }
+    const rawDeferReason = data.get("defer_reason");
+    const trimmedDeferReason =
+      typeof rawDeferReason === "string" ? rawDeferReason.trim().toLowerCase() : "";
+    let deferReason: DeferReason | undefined;
+    if (status.data === "maybe_later" && deferUntil && trimmedDeferReason) {
+      const parsedDeferReason = normalizeDeferReason(trimmedDeferReason);
+      if (!parsedDeferReason) {
+        return fail(400, { message: "Invalid deferral reason." });
+      }
+      deferReason = parsedDeferReason;
+    }
     const action = {
       saved: "save",
       rejected: "reject",
@@ -2665,6 +2695,9 @@ export const actions: Actions = {
         positions?: unknown;
         dnf_reason?: unknown;
         affects_taste?: unknown;
+        defer_until?: unknown;
+        defer_reason?: unknown;
+        defer_return_status?: unknown;
       }>(
         `/api/recommendations/${id.data}/feedback`, {
         method: "POST",
@@ -2673,6 +2706,8 @@ export const actions: Actions = {
           ...(runId ? { run_id: runId } : {}),
           ...(dnfReason !== undefined ? { dnf_reason: dnfReason } : {}),
           ...(affectsTaste !== undefined ? { affects_taste: affectsTaste } : {}),
+          ...(deferUntil !== undefined ? { defer_until: deferUntil } : {}),
+          ...(deferReason !== undefined ? { defer_reason: deferReason } : {}),
         }),
       });
       const effectiveStatus =
@@ -2691,22 +2726,53 @@ export const actions: Actions = {
         result !== null &&
         typeof result === "object" &&
         "affects_taste" in result;
+      const hasDeferUntilResult =
+        result !== null &&
+        typeof result === "object" &&
+        "defer_until" in result;
+      const hasDeferReasonResult =
+        result !== null &&
+        typeof result === "object" &&
+        "defer_reason" in result;
+      const hasDeferReturnResult =
+        result !== null &&
+        typeof result === "object" &&
+        "defer_return_status" in result;
       const effectiveDnfReason = hasDnfReasonResult
         ? normalizeDnfReason(result.dnf_reason)
         : undefined;
       const effectiveAffectsTaste = hasAffectsTasteResult
         ? normalizeDnfAffectsTaste(result.affects_taste)
         : undefined;
+      const effectiveDeferUntil = hasDeferUntilResult
+        ? normalizeDeferUntil(result.defer_until)
+        : undefined;
+      const effectiveDeferReason = hasDeferReasonResult
+        ? normalizeDeferReason(result.defer_reason)
+        : undefined;
+      const effectiveDeferReturn = hasDeferReturnResult
+        ? normalizeDeferReturnStatus(result.defer_return_status)
+        : undefined;
       const movedToDormantNew =
         status.data === "recommended" && effectiveStatus === "new";
+      const wokeToShortlist =
+        status.data === "recommended" &&
+        (effectiveStatus === "saved" || effectiveStatus === "imported");
+      const snoozedLabel = effectiveDeferUntil
+        ? formatDeferUntilLabel(effectiveDeferUntil)
+        : "";
       const messages = {
         saved: "Saved to your shortlist.",
         rejected: "Passed on this recommendation.",
-        maybe_later: "Set aside for later.",
+        maybe_later: snoozedLabel
+          ? `Snoozed until ${snoozedLabel}.`
+          : "Set aside for later.",
         dnf: "Marked as Did not finish.",
         recommended: movedToDormantNew
           ? "Removed from your shortlist."
-          : "Returned to Discover.",
+          : wokeToShortlist
+            ? "Returned to your shortlist."
+            : "Returned to Discover.",
       };
       return {
         message: messages[status.data],
@@ -2717,13 +2783,17 @@ export const actions: Actions = {
               id: id.data,
               undo_label: movedToDormantNew
                 ? "removing this book from your shortlist"
-                : {
-                    saved: "shortlisting this book",
-                    rejected: "passing on this book",
-                    maybe_later: "setting this book aside",
-                    dnf: "marking this book as did not finish",
-                    recommended: "restoring this book",
-                  }[status.data],
+                : wokeToShortlist
+                  ? "waking this book back to your shortlist"
+                  : {
+                      saved: "shortlisting this book",
+                      rejected: "passing on this book",
+                      maybe_later: snoozedLabel
+                        ? "snoozing this book"
+                        : "setting this book aside",
+                      dnf: "marking this book as did not finish",
+                      recommended: "restoring this book",
+                    }[status.data],
             }
           : {}),
         delta: {
@@ -2737,6 +2807,11 @@ export const actions: Actions = {
               ...(hasDnfReasonResult ? { dnf_reason: effectiveDnfReason ?? null } : {}),
               ...(hasAffectsTasteResult
                 ? { affects_taste: effectiveAffectsTaste ?? null }
+                : {}),
+              ...(hasDeferUntilResult ? { defer_until: effectiveDeferUntil ?? null } : {}),
+              ...(hasDeferReasonResult ? { defer_reason: effectiveDeferReason ?? null } : {}),
+              ...(hasDeferReturnResult
+                ? { defer_return_status: effectiveDeferReturn ?? null }
                 : {}),
             },
           ],
@@ -2774,6 +2849,9 @@ export const actions: Actions = {
           positions?: unknown;
           dnf_reason?: unknown;
           affects_taste?: unknown;
+          defer_until?: unknown;
+          defer_reason?: unknown;
+          defer_return_status?: unknown;
         }>(
           `/api/recommendations/${decisions[0].id}/undo`,
           {
@@ -2798,6 +2876,12 @@ export const actions: Actions = {
           result !== null && typeof result === "object" && "dnf_reason" in result;
         const hasUndoAffectsTaste =
           result !== null && typeof result === "object" && "affects_taste" in result;
+        const hasUndoDeferUntil =
+          result !== null && typeof result === "object" && "defer_until" in result;
+        const hasUndoDeferReason =
+          result !== null && typeof result === "object" && "defer_reason" in result;
+        const hasUndoDeferReturn =
+          result !== null && typeof result === "object" && "defer_return_status" in result;
         return {
           message: "Decision undone.",
           delta: {
@@ -2813,6 +2897,15 @@ export const actions: Actions = {
                   : {}),
                 ...(hasUndoAffectsTaste
                   ? { affects_taste: normalizeDnfAffectsTaste(result.affects_taste) }
+                  : {}),
+                ...(hasUndoDeferUntil
+                  ? { defer_until: normalizeDeferUntil(result.defer_until) }
+                  : {}),
+                ...(hasUndoDeferReason
+                  ? { defer_reason: normalizeDeferReason(result.defer_reason) }
+                  : {}),
+                ...(hasUndoDeferReturn
+                  ? { defer_return_status: normalizeDeferReturnStatus(result.defer_return_status) }
                   : {}),
               },
             ],
@@ -3176,6 +3269,81 @@ export const actions: Actions = {
             muted_series: mutedSeries,
           },
         },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  holdSeries: async ({ request }) => {
+    const data = await request.formData();
+    const series = z
+      .string()
+      .trim()
+      .min(1, "Series name is required.")
+      .max(256, "Series name is too long.")
+      .safeParse(data.get("series"));
+    const author = z
+      .string()
+      .trim()
+      .max(256)
+      .catch("")
+      .parse(data.get("author"));
+    if (!series.success) {
+      return fail(400, { message: "Series name is required." });
+    }
+    try {
+      const result = await engine<{
+        held?: MutedSeries;
+        added?: boolean;
+        held_series?: MutedSeries[];
+      }>("/api/settings/held-series", {
+        method: "POST",
+        body: JSON.stringify({
+          series: series.data,
+          ...(author ? { author } : {}),
+        }),
+      });
+      const heldName = result?.held?.name?.trim() || series.data;
+      return {
+        message: `Waiting until ${heldName} is complete. Shortlisted books in this series moved to Waiting.`,
+        reloadWorkspace: true,
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  releaseSeriesHold: async ({ request }) => {
+    const data = await request.formData();
+    const key = z
+      .string()
+      .trim()
+      .min(1, "Series key is required.")
+      .max(256, "Series key is too long.")
+      .safeParse(data.get("key"));
+    const fallbackName = z
+      .string()
+      .trim()
+      .max(256)
+      .catch("")
+      .parse(data.get("name"));
+    if (!key.success) {
+      return fail(400, { message: "Series key is required." });
+    }
+    try {
+      const result = await engine<{
+        removed?: boolean;
+        released?: MutedSeries | null;
+        held_series?: MutedSeries[];
+      }>("/api/settings/held-series/release", {
+        method: "POST",
+        body: JSON.stringify({ key: key.data }),
+      });
+      const releasedName = result?.released?.name?.trim() || fallbackName;
+      return {
+        message: releasedName
+          ? `Released hold on ${releasedName}. Books returned to your shortlist.`
+          : "Series hold released.",
+        reloadWorkspace: true,
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });

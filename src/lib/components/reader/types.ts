@@ -543,6 +543,7 @@ export type StartedSeriesSummaryItem = {
   upcoming_count: number;
   next_candidate_title: string | null;
   next_candidate_volume: string | null;
+  is_held?: boolean;
   note?: string;
   note_updated_at?: string | null;
 };

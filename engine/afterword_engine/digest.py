@@ -39,6 +39,7 @@ from .database import (
     content_warning_terms_list,
     fenced_async,
     followed_author_keys,
+    has_candidate_defer_columns,
     is_book_author_muted,
     is_book_genre_muted,
     is_book_series_muted,
@@ -53,6 +54,7 @@ from .database import (
     select_resurfaced_quote,
     transaction,
     upsert_setting,
+    utc_today_iso,
 )
 from .digest_email import render_digest_email
 from .identity import (
@@ -808,6 +810,17 @@ def _candidate_rows(
         if has_candidate_sources
         else "COALESCE(s.enabled, 0)=1"
     )
+    has_defer = has_candidate_defer_columns()
+    today_iso = utc_today_iso()
+    status_clause = (
+        "(c.status='recommended' OR ("
+        "c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until <= ? "
+        "AND COALESCE(NULLIF(c.defer_return_status, ''), 'recommended')='recommended'"
+        "))"
+        if has_defer
+        else "c.status='recommended'"
+    )
+    query_params: list = [today_iso, config["minimum_score"]] if has_defer else list(params)
     query = (
         "SELECT c.*, s.name AS source_name,"
         "COALESCE(s.enabled, 0) AS source_enabled,"
@@ -821,7 +834,7 @@ def _candidate_rows(
         "q.quality_status quality_status,q.audit_version quality_audit_version FROM candidates c "
         "LEFT JOIN sources s ON s.id=c.source_id "
         "JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status='recommended' AND q.quality_status='accepted' "
+        f"WHERE {status_clause} AND q.quality_status='accepted' "
         f"AND c.score>=? AND {enabled_clause} "
     )
     if not include_seen and config["only_new"]:
@@ -837,7 +850,13 @@ def _candidate_rows(
         )
     preset_filters = _preset_filters(preset)
     preset_source_id = _preset_source_id(preset_filters)
-    raw_result = rows(query, params)
+    raw_result = rows(query, query_params)
+    for item in raw_result:
+        if item.get("status") == "maybe_later":
+            item["status"] = "recommended"
+            item["defer_until"] = None
+            item["defer_reason"] = None
+            item["defer_return_status"] = None
     eligible_sources = resolve_eligible_candidate_sources(
         raw_result,
         source_id=preset_source_id,
@@ -931,6 +950,13 @@ def _candidate_rows(
         except sqlite3.OperationalError:
             pass
     shortlist_index = WorkIdentityIndex()
+    shortlist_where = (
+        "WHERE c.status IN ('saved','imported') OR ("
+        "c.status='maybe_later' AND c.defer_return_status IN ('saved','imported') "
+        "AND c.defer_until IS NOT NULL)"
+        if has_defer
+        else "WHERE c.status IN ('saved','imported')"
+    )
     for srow in rows(
         "SELECT c.*,q.openlibrary_work_id quality_openlibrary_work_id,"
         "q.work_id quality_work_id,q.provider quality_provider,"
@@ -940,7 +966,7 @@ def _candidate_rows(
         "COALESCE(q.flags_json,'[]') AS flags_json,"
         "q.quality_status quality_status,q.audit_version quality_audit_version "
         "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status IN ('saved','imported')"
+        f"{shortlist_where}"
     ):
         projected_srow = _projected_verified_identity_row(srow)
         s_keys = book_row_exact_and_prefix_match_keys(projected_srow)
