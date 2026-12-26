@@ -26,7 +26,7 @@ rows that are not duplicated by an event:
 | --- | --- | ---: |
 | Save | Positive | 1.00 |
 | Pass (not interested) | Negative | 1.00 |
-| Maybe later | No label; workflow state only | 0 |
+| Snooze | No label; workflow state only | 0 |
 | Restore | Neutral correction; clears the prior label for that work | 0 |
 | Attributed read rated 5 | Positive | 1.00 |
 | Attributed read rated 4 | Positive | 0.85 |
@@ -36,14 +36,14 @@ rows that are not duplicated by an event:
 | Librarr import | Positive intent, not confirmed enjoyment | 0.70 |
 | Card shown without action, detail/source open, or search | No label | 0 |
 
-Only explicit Pass actions create a negative feedback label. Maybe later is a
-separate persisted state, remains available from Past decisions, and never
-trains as a rejection. Recent shortlist, Pass, and Maybe later actions can be
+Only explicit Pass actions create a negative feedback label. Snooze hides a
+book until its return date, lists it under Waiting in History, and never
+trains as a rejection. Recent shortlist, Pass, and Snooze actions can be
 undone; the engine accepts an undo only while that decision is still the latest
 one for the book. Only reads already attributed to a recommendation impression
 are used. Merely being shown a book or opening its details is never interpreted
 as dislike. The latest decision or read replaces older actions for a canonical
-title-author identity, so a Maybe later decision clears an earlier save or pass
+title-author identity, so snoozing a recommendation clears an earlier pass
 and repeated clicks or duplicate imports do not count as independent books. At
 most 5,000 recent action events are read, and evidence uses a two-year half-life.
 

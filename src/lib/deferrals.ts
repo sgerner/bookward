@@ -69,12 +69,12 @@ export function normalizeDeferReturnStatus(
   return null;
 }
 
-/** The engine clears `defer_until` when a book wakes, so a date means waiting. */
+/** Snoozed books carry the `maybe_later` status until their return date. */
 export function isBookDeferred(book: {
-  defer_until?: string | null;
+  status: string;
   series_held?: boolean | null;
 }): boolean {
-  return book.series_held === true || normalizeDeferUntil(book.defer_until) !== null;
+  return book.series_held === true || book.status === "maybe_later";
 }
 
 /** Series-held books keep their saved status but are off the shortlist. */

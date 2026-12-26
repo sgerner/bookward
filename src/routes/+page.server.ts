@@ -481,7 +481,6 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const initialDecisionStatus =
     activeView === "decisions" &&
     (decisionFilter === "waiting" ||
-      decisionFilter === "maybe_later" ||
       decisionFilter === "rejected" ||
       decisionFilter === "dnf")
       ? decisionFilter
@@ -2741,10 +2740,10 @@ export const actions: Actions = {
     const trimmedDeferUntil =
       typeof rawDeferUntil === "string" ? rawDeferUntil.trim() : "";
     let deferUntil: string | undefined;
-    if (status.data === "maybe_later" && trimmedDeferUntil) {
+    if (status.data === "maybe_later") {
       const parsedDeferUntil = normalizeDeferUntil(trimmedDeferUntil);
       if (!parsedDeferUntil) {
-        return fail(400, { message: "Choose a valid return date (YYYY-MM-DD)." });
+        return fail(400, { message: "Choose a valid return date." });
       }
       deferUntil = parsedDeferUntil;
     }
@@ -2840,15 +2839,11 @@ export const actions: Actions = {
       const wokeToShortlist =
         status.data === "recommended" &&
         (effectiveStatus === "saved" || effectiveStatus === "imported");
-      const snoozedLabel = effectiveDeferUntil
-        ? formatDeferUntilLabel(effectiveDeferUntil)
-        : "";
+      const snoozedLabel = formatDeferUntilLabel(effectiveDeferUntil ?? deferUntil);
       const messages = {
         saved: "Saved to your shortlist.",
         rejected: "Passed on this recommendation.",
-        maybe_later: snoozedLabel
-          ? `Snoozed until ${snoozedLabel}.`
-          : "Set aside for later.",
+        maybe_later: `Snoozed until ${snoozedLabel}.`,
         dnf: "Marked as Did not finish.",
         recommended: movedToDormantNew
           ? "Removed from your shortlist."
@@ -2870,9 +2865,7 @@ export const actions: Actions = {
                   : {
                       saved: "shortlisting this book",
                       rejected: "passing on this book",
-                      maybe_later: snoozedLabel
-                        ? "snoozing this book"
-                        : "setting this book aside",
+                      maybe_later: "snoozing this book",
                       dnf: "marking this book as did not finish",
                       recommended: "restoring this book",
                     }[status.data],

@@ -1188,21 +1188,21 @@ def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(data
         assert second_handoff.status_code == 200
         assert _without_valid_saved_at(second_handoff.json()["candidate"]) == {"id": second_id, "status": "imported"}
 
-        defer_2 = client.post(
+        pass_2 = client.post(
             f"/api/recommendations/{second_id}/feedback",
-            json={"action": "maybe_later"},
+            json={"action": "reject"},
         )
-        assert defer_2.status_code == 200
-        defer_2_decision = defer_2.json()["decision_id"]
+        assert pass_2.status_code == 200
+        pass_2_decision = pass_2.json()["decision_id"]
         undo_2 = client.post(
             f"/api/recommendations/{second_id}/undo",
-            json={"decision_id": defer_2_decision},
+            json={"decision_id": pass_2_decision},
         )
         assert undo_2.status_code == 200
         assert undo_2.json() == {"id": second_id, "status": "imported"}
         assert row(
             "SELECT event_type, run_id, source FROM recommendation_events WHERE event_key=?",
-            (f"undo-feedback:{defer_2_decision}",),
+            (f"undo-feedback:{pass_2_decision}",),
         ) == {"event_type": "librarr_import", "run_id": run_2, "source": "ui_undo"}
 
         third_handoff = client.post(
@@ -1214,21 +1214,21 @@ def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(data
             },
         )
         assert third_handoff.status_code == 200
-        defer_3 = client.post(
+        pass_3 = client.post(
             f"/api/recommendations/{third_id}/feedback",
-            json={"action": "maybe_later"},
+            json={"action": "reject"},
         )
-        assert defer_3.status_code == 200
-        defer_3_decision = defer_3.json()["decision_id"]
+        assert pass_3.status_code == 200
+        pass_3_decision = pass_3.json()["decision_id"]
         undo_3 = client.post(
             f"/api/recommendations/{third_id}/undo",
-            json={"decision_id": defer_3_decision},
+            json={"decision_id": pass_3_decision},
         )
         assert undo_3.status_code == 200
         assert undo_3.json() == {"id": third_id, "status": "imported"}
         assert row(
             "SELECT event_type, run_id, source FROM recommendation_events WHERE event_key=?",
-            (f"undo-feedback:{defer_3_decision}",),
+            (f"undo-feedback:{pass_3_decision}",),
         ) == {"event_type": "librarr_import", "run_id": None, "source": "ui_undo"}
         assert rows(
             "SELECT i.run_id, o.label_kind, o.confidence FROM recommendation_outcomes o "
@@ -2541,7 +2541,7 @@ def test_download_preflight_guard_rejects_dnf_rejected_and_maybe_later_without_m
         assert rejected_resp.status_code == 200
         maybe_resp = client.post(
             "/api/recommendations/3/feedback",
-            json={"action": "maybe_later", "run_id": run_id},
+            json={"action": "maybe_later", "defer_until": "2199-01-01", "run_id": run_id},
         )
         assert maybe_resp.status_code == 200
 

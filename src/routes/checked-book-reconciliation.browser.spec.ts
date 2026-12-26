@@ -793,7 +793,7 @@ describe("Check a book delta reconciliation, override clearing, catalog badge sy
     expect(dnfHistoryNav.locationSearch).toContain("view=decisions");
     expect(dnfHistoryNav.locationSearch).toContain("filter=dnf");
 
-    // Return to Sources, check the maybe_later match, and verify View in History navigates to filter=maybe_later.
+    // Return to Sources, check the maybe_later match, and verify View in History navigates to filter=waiting.
     const maybeLaterHistoryNav = await session.evaluate<{ href: string; locationSearch: string }>(`(async () => {
       const waitFor = async (predicate, label) => {
         for (let i = 0; i < 80; i++) {
@@ -822,12 +822,12 @@ describe("Check a book delta reconciliation, override clearing, catalog badge sy
       const href = link.getAttribute("href") ?? "";
       link.click();
       window.__flush();
-      await waitFor(() => window.location.search.includes("view=decisions") && window.location.search.includes("filter=maybe_later"), "maybe_later history navigation");
+      await waitFor(() => window.location.search.includes("view=decisions") && window.location.search.includes("filter=waiting"), "maybe_later history navigation");
       return { href, locationSearch: window.location.search };
     })()`);
 
-    expect(maybeLaterHistoryNav.href).toBe("/?view=decisions&filter=maybe_later");
+    expect(maybeLaterHistoryNav.href).toBe("/?view=decisions&filter=waiting");
     expect(maybeLaterHistoryNav.locationSearch).toContain("view=decisions");
-    expect(maybeLaterHistoryNav.locationSearch).toContain("filter=maybe_later");
+    expect(maybeLaterHistoryNav.locationSearch).toContain("filter=waiting");
   });
 });

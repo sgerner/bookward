@@ -342,7 +342,7 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
     const cases = [
       { status: "did-not-finish" as const, candidateId: 0, filter: "dnf" },
       { status: "dnf" as const, candidateId: 101, filter: "dnf" },
-      { status: "maybe_later" as const, candidateId: 102, filter: "maybe_later" },
+      { status: "maybe_later" as const, candidateId: 102, filter: "waiting" },
     ];
 
     for (const { status, candidateId, filter } of cases) {

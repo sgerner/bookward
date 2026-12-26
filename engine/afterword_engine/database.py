@@ -215,6 +215,7 @@ COPY_CALL_NUMBERS_MIGRATION_VERSION = 91
 BOOK_QUOTES_SPACED_REPETITION_MIGRATION_VERSION = 92
 DEFERRAL_DATES_MIGRATION_VERSION = 93
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_VERSION = 94
+DATED_SNOOZE_MIGRATION_VERSION = 95
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3452,6 +3453,19 @@ MIGRATIONS = [
     (
         CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_VERSION,
         CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER,
+    ),
+    (
+        # "Maybe later" without a return date is gone; those books now come back in a month.
+        DATED_SNOOZE_MIGRATION_VERSION,
+        """
+        UPDATE candidates
+        SET defer_until=date('now', '+1 month'), defer_reason='date', defer_return_status='recommended'
+        WHERE status='maybe_later' AND defer_until IS NULL;
+        UPDATE feedback
+        SET previous_defer_until=date('now', '+1 month'), previous_defer_reason='date',
+            previous_defer_return_status='recommended'
+        WHERE previous_status='maybe_later' AND previous_defer_until IS NULL;
+        """,
     ),
 ]
 

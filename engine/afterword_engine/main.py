@@ -4721,8 +4721,10 @@ class FeedbackIn(BaseModel):
                 raise ValueError(
                     "defer_until and defer_reason are only supported for maybe_later actions."
                 )
-            if self.defer_until is not None and self.defer_reason is None:
-                self.defer_reason = "date"
+        if self.action == "maybe_later":
+            if self.defer_until is None:
+                raise ValueError("Choose a return date to snooze a book.")
+            self.defer_reason = self.defer_reason or "date"
         return self
 
 
@@ -19716,14 +19718,13 @@ def _apply_feedback(
         next_defer_return_status: str | None = None
         if payload.action == "maybe_later":
             next_defer_until = payload.defer_until
-            next_defer_reason = payload.defer_reason if next_defer_until else None
-            if next_defer_until is not None:
-                if previous_status in {"saved", "imported"}:
-                    next_defer_return_status = previous_status
-                elif was_on_shortlist:
-                    next_defer_return_status = previous_defer_return_status
-                else:
-                    next_defer_return_status = "recommended"
+            next_defer_reason = payload.defer_reason
+            if previous_status in {"saved", "imported"}:
+                next_defer_return_status = previous_status
+            elif was_on_shortlist:
+                next_defer_return_status = previous_defer_return_status
+            else:
+                next_defer_return_status = "recommended"
         if payload.action == "restore":
             if previous_status == "maybe_later" and was_on_shortlist:
                 status = str(previous_defer_return_status)
@@ -19767,10 +19768,7 @@ def _apply_feedback(
         # Snoozing, rescheduling or waking a shortlisted book is not a verdict on
         # it. The "pause" action is invisible to the learners, which keeps the
         # original save standing; no event or outcome changes are recorded.
-        is_pause = stays_on_shortlist and (
-            payload.action == "restore"
-            or (payload.action == "maybe_later" and next_defer_until is not None)
-        )
+        is_pause = stays_on_shortlist and payload.action in {"restore", "maybe_later"}
         if next_defer_until is not None and payload.timezone:
             upsert_setting("defer_timezone", payload.timezone, connection=con)
         compacted_positions: list[dict[str, int]] | None = None

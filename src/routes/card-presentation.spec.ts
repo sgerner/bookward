@@ -74,6 +74,7 @@ function basePageData(overrides: Record<string, unknown> = {}) {
         title: "Deferred Book",
         score: 88.6,
         status: "maybe_later",
+        defer_until: "2199-01-01",
       }),
     ],
     decisions_has_more: false,
@@ -198,7 +199,7 @@ describe("recommendation card presentation", () => {
     expect(body).not.toContain("data-top-pick");
   });
 
-  it("labels Passed and Maybe later cards with their decision and rank", () => {
+  it("labels Passed and snoozed cards with their decision and rank", () => {
     mockedView = "decisions";
     const { body } = render(Page, {
       props: { data: basePageData() as never, form: null },
@@ -210,7 +211,7 @@ describe("recommendation card presentation", () => {
 
     expect(body).toContain("Deferred Book");
     expect(body).toContain("Match 89");
-    expect(body).toContain(">Maybe later</span>");
+    expect(body).toContain(">Waiting</span>");
     expect(body).not.toContain('name="run_id"');
   });
 

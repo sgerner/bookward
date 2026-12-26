@@ -887,13 +887,14 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
           (el) => el.textContent?.trim() ?? ""
         );
 
-        // Exercise Pass (reject) and Maybe later (maybe_later) on Discover -> Shortlist badge stays 1
+        // Exercise Pass and Snooze on Discover -> Shortlist badge stays 1
         const passDiscoverBtn = document.querySelector('article button[data-card-action="pass"]');
         passDiscoverBtn.closest("form").requestSubmit(passDiscoverBtn);
         await new Promise((r) => setTimeout(r, 30));
         h.flush();
-        const laterDiscoverBtn = document.querySelector('article button[data-card-action="later"]');
-        laterDiscoverBtn.closest("form").requestSubmit(laterDiscoverBtn);
+        document.querySelector('article button[data-card-action="snooze"]').click();
+        h.flush();
+        document.querySelector("[data-defer-submit]").click();
         await new Promise((r) => setTimeout(r, 30));
         h.flush();
         const badgeAfterPassAndLater =

@@ -199,7 +199,10 @@ def test_undo_compensation_and_undone_feedback_preserve_prior_impression_fatigue
             cid = cids[action_key]
             decided = client.post(
                 f"/api/recommendations/{cid}/feedback",
-                json={"action": action_key},
+                json={
+                    "action": action_key,
+                    **({"defer_until": "2199-01-01"} if action_key == "maybe_later" else {}),
+                },
             )
             assert decided.status_code == 200
             decision_id = decided.json()["decision_id"]
@@ -208,7 +211,7 @@ def test_undo_compensation_and_undone_feedback_preserve_prior_impression_fatigue
                 json={"decision_id": decision_id},
             )
             assert undone.status_code == 200
-            assert undone.json() == {"id": cid, "status": "recommended"}
+            assert (undone.json()["id"], undone.json()["status"]) == (cid, "recommended")
 
     with transaction() as con:
         counts = load_unacted_visible_impression_counts(

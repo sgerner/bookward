@@ -235,7 +235,7 @@ def test_passing_or_deferring_edition_suppresses_alternate_editions_and_undo_or_
 
     defer_resp = client.post(
         f"/api/recommendations/{defer_primary_id}/feedback",
-        json={"action": "maybe_later"},
+        json={"action": "maybe_later", "defer_until": "2199-01-01"},
     )
     assert defer_resp.status_code == 200
 
@@ -1040,7 +1040,7 @@ def test_decoupled_openlibrary_work_id_and_unverified_v6_isbns_in_decisions_and_
     assert (
         client.post(
             f"/api/recommendations/{deferred_book1_id}/feedback",
-            json={"action": "maybe_later"},
+            json={"action": "maybe_later", "defer_until": "2199-01-01"},
         ).status_code
         == 200
     )

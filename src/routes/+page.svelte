@@ -11,6 +11,7 @@
   import { fade, fly, scale } from "svelte/transition";
   import {
     ArrowRight,
+    AlarmClock,
     ArrowUpToLine,
     Bell,
     BookOpen,
@@ -1808,7 +1809,6 @@
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   const initialDecisionApiStatus =
     initialUrlState.decisionFilter === "waiting" ||
-    initialUrlState.decisionFilter === "maybe_later" ||
     initialUrlState.decisionFilter === "rejected" ||
     initialUrlState.decisionFilter === "dnf"
       ? initialUrlState.decisionFilter
@@ -6704,7 +6704,6 @@
   );
   const activeDecisionApiStatus = $derived(
     decisionFilter === "waiting" ||
-      decisionFilter === "maybe_later" ||
       decisionFilter === "rejected" ||
       decisionFilter === "dnf"
       ? decisionFilter
@@ -9392,10 +9391,10 @@
   function countCommittedDecisionSliceBooks(): number {
     if (decisionFilter === "read") return 0;
     const matchesTab = (book: PageBook) =>
-      (book.status === "rejected" ||
-        book.status === "maybe_later" ||
-        book.status === "dnf") &&
-      (decisionFilter === "all" || book.status === decisionFilter) &&
+      (decisionFilter === "waiting"
+        ? isBookDeferred(book)
+        : ["rejected", "maybe_later", "dnf"].includes(book.status) &&
+          (decisionFilter === "all" || book.status === decisionFilter)) &&
       matchesBookFilter(book, decisionsSearch, decisionsGenre);
     if (isQueriedDecisionMode) {
       if (queriedDecisionLoadedKey !== activeDecisionQueryKey) {
@@ -17525,7 +17524,6 @@
               value={decisionFilter}
               options={[
                 { value: "all", label: "All" },
-                { value: "maybe_later", label: "Maybe later" },
                 { value: "waiting", label: "Waiting" },
                 { value: "rejected", label: "Passed" },
                 { value: "dnf", label: "Did not finish" },
@@ -17536,10 +17534,6 @@
             {#if decisionFilter === "waiting"}
               <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
                 <strong>Waiting</strong> holds books snoozed until a future return date and shortlisted books in started series waiting to finish. Expired return dates resurface automatically in Discover or your Shortlist.
-              </p>
-            {:else if decisionFilter === "maybe_later" || decisionFilter === "all"}
-              <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
-                <strong>Maybe later</strong> without a return date never expires — add a return date to snooze a book in Waiting so it resurfaces automatically.
               </p>
             {:else if decisionFilter === "dnf"}
               <div class="mt-3 flex flex-wrap items-center gap-2.5">
@@ -17741,11 +17735,11 @@
                       type="button"
                       data-spotlight-librarr
                       class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
-                      aria-label={`Find in Librarr: ${spotlightBook.title} by ${spotlightBook.author}`}
+                      aria-label={`Find: ${spotlightBook.title} by ${spotlightBook.author}`}
                       aria-busy={librarrChunkLoadingBookId === spotlightBook.id || undefined}
                       onclick={() => openLibrarrSearch(spotlightBook)}
                     >
-                      {#if librarrChunkLoadingBookId === spotlightBook.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr
+                      {#if librarrChunkLoadingBookId === spotlightBook.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find
                     </button>
                   {/if}
                   <ExternalLookupControl
@@ -17794,7 +17788,7 @@
             {@const isUpcomingRelease = isBookUpcomingRelease(book.published_on, book.published_kind, undefined, book.first_publication_year)}
             {@const pageCountLabel = (view === "discover" || view === "saved") && typeof book.page_count === "number" && book.page_count > 0 ? `${book.page_count} pages` : null}
             {@const savedWaitLabel = view === "saved" ? formatSavedWaitTime(book.saved_at) : null}
-            {@const decisionLabel = book.series_held ? "Waiting" : book.status === "maybe_later" ? (book.defer_until ? "Waiting" : "Maybe later") : book.status === "rejected" ? "Passed" : book.status === "dnf" ? "Did not finish" : "Read"}
+            {@const decisionLabel = book.series_held || book.status === "maybe_later" ? "Waiting" : book.status === "rejected" ? "Passed" : book.status === "dnf" ? "Did not finish" : "Read"}
             {@const decisionVariant = book.series_held || book.status === "maybe_later" || book.status === "dnf" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success"}
             {@const isPastDecision = book.status === "maybe_later" || book.status === "rejected" || book.status === "dnf"}
             {@const isContrastCard = view === "discover" && !digestVisible && discoverSort === "contrast" && book.status === "recommended"}
@@ -18500,11 +18494,21 @@
                   <p class="text-xs text-error-700-300" role="alert">{shortlistPositionErrors[book.id]}</p>
                 {/if}
               {/if}
-                <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-surface-700-300">
+                <div class="flex items-start justify-between gap-3">
+                <div class="flex min-h-8 min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-surface-700-300">
                 {@render bookSelect()}
                   <span class="badge preset-filled-tertiary-500 text-sm font-semibold tabular-nums sm:hidden" title="Relative ranking score, not a probability or star rating">Match {matchScore}</span>
                 {@render bookStatus()}
                   {#if savedWaitLabel && shortlistSort !== "custom"}<span data-saved-age title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
+                </div>
+                  <button
+                    type="button"
+                    data-card-action="details"
+                    class="btn btn-xs min-h-8 shrink-0 preset-tonal-surface"
+                    aria-label={`Details for ${book.title}`}
+                    aria-haspopup="dialog"
+                    onclick={() => openBookDetails(book.id)}
+                  >Details</button>
                 </div>
                 <div class="min-w-0">
                   <h2 class={`text-reflow font-semibold tracking-tight text-surface-950-50 ${isTopPick ? "line-clamp-3 text-2xl sm:text-3xl lg:text-4xl" : "line-clamp-2 text-xl"}`}>{book.title}</h2>
@@ -18542,31 +18546,23 @@
                       onclick={() => openMarkRead(book)}
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
                     {#if librarrConnected}
-                      <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr</button>
+                      <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find</button>
                     {/if}
                     <button
                       type="button"
-                      data-card-action="details"
-                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
-                      aria-label={`Details for ${book.title}`}
-                      aria-haspopup="dialog"
-                      onclick={() => openBookDetails(book.id)}
-                    ><SlidersHorizontal size={15} aria-hidden="true" /> Details</button>
-                    <button
-                      type="button"
                       data-card-action="snooze"
-                      class={`btn btn-sm btn-reflow min-h-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                      class={`btn btn-icon btn-sm min-h-10 min-w-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
                       aria-label={`Snooze ${book.title} until a later date`}
                       aria-expanded={openDeferBookId === book.id}
-                      title="Snooze until a future date without losing your shortlist rank"
+                      title="Snooze (keeps your shortlist rank)"
                       onclick={() => toggleDeferPicker(book)}
-                    ><Clock size={15} aria-hidden="true" /> Snooze</button>
+                    ><AlarmClock size={16} aria-hidden="true" /></button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
                     </form>
                   {:else if book.status === "recommended"}
-                    {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-filled-secondary-500" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} title="Find in Librarr" aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Librarr</button>{/if}
+                    {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-filled-secondary-500" aria-label={`Find: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find</button>{/if}
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
@@ -18575,28 +18571,15 @@
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="pass" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} title="Pass" aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={16} />{/if}</button>
                     </form>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`later-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="maybe_later" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="later" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Maybe later on ${book.title}`} title="Maybe later — hides from Discover and digests; use Snooze to set a return date" aria-busy={isPending(`later-${book.id}`)}>{#if isPending(`later-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Clock size={16} />{/if}</button>
-                    </form>
                     <button
                       type="button"
                       data-card-action="snooze"
-                      class={`btn btn-sm btn-reflow min-h-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                      class={`btn btn-icon btn-sm min-h-10 min-w-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
                       aria-label={`Snooze ${book.title} until a later date`}
                       aria-expanded={openDeferBookId === book.id}
-                      title="Snooze until a future return date"
+                      title="Snooze"
                       onclick={() => toggleDeferPicker(book)}
-                    >Snooze</button>
-                    <button
-                      type="button"
-                      data-card-action="details"
-                      class={`btn btn-sm min-h-10 preset-tonal-surface ${librarrConnected ? "btn-icon min-w-10" : "btn-reflow"}`}
-                      aria-label={`Details for ${book.title}`}
-                      title={librarrConnected ? "Details" : undefined}
-                      aria-haspopup="dialog"
-                      onclick={() => openBookDetails(book.id)}
-                    ><SlidersHorizontal size={15} aria-hidden="true" />{#if !librarrConnected} Details{/if}</button>
+                    ><AlarmClock size={16} aria-hidden="true" /></button>
                     <PopoverDialog
                       bind:open={() => openReadMenuId === book.id, (next) => {
                         if (next) openReadMenuId = book.id;
@@ -18864,14 +18847,6 @@
                       ><Clock size={15} aria-hidden="true" /> Change date</button>
                     {/if}
                     {/if}
-                    <button
-                      type="button"
-                      data-card-action="details"
-                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
-                      aria-label={`Details for ${book.title}`}
-                      aria-haspopup="dialog"
-                      onclick={() => openBookDetails(book.id)}
-                    ><SlidersHorizontal size={15} aria-hidden="true" /> Details</button>
                   {/if}
                 </div>
                 {#if openDeferBookId === book.id}
@@ -19684,7 +19659,7 @@
               </div>
             {:else if viewHasMoreBooks}
               {#if !viewPaginationError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-2 bg-surface-50-950/60 p-8 text-center">
-                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "decisions" ? (decisionFilter === "maybe_later" ? "More deferred books available" : decisionFilter === "rejected" ? "More passed books available" : decisionFilter === "dnf" ? "More did not finish books available" : "More past decisions available") : view === "saved" ? "More matching shortlist books available" : viewHasFilter ? "More matching recommendations available" : "More recommendations available"}</h2>
+                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "decisions" ? (decisionFilter === "waiting" ? "More waiting books available" : decisionFilter === "rejected" ? "More passed books available" : decisionFilter === "dnf" ? "More did not finish books available" : "More past decisions available") : view === "saved" ? "More matching shortlist books available" : viewHasFilter ? "More matching recommendations available" : "More recommendations available"}</h2>
                   <p class="max-w-md text-sm leading-6 text-surface-700-300">{view === "decisions" ? "You cleared this loaded page. Load the next page of decisions below to keep browsing." : view === "saved" ? "You cleared this loaded page. Load the next page of shortlist results below to keep browsing." : "You cleared this loaded page. Load the next page of recommendations below to keep browsing."}</p>
                 </div>{/if}
             {:else if viewEmptyError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-center">
@@ -19719,8 +19694,8 @@
                   {/if}
                 </span>
                 <div>
-                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0 ? "No followed authors yet" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? (discoverSimilarAnchor.entity_type === "list" && discoverSimilarAnchor.total_seed_count === 0 ? "Personal list is empty" : "Similarity data is not cached yet") : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? (discoverSimilarAnchor.entity_type === "list" ? "Personal list not found" : "Anchor book not found") : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" && decisionFilter === "dnf" ? "No did not finish books" : view === "decisions" ? "No past decisions" : digestPeriodRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
-                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0 ? "Follow favorite authors from More options on any Discover book card, or from Top authors in Reading History, to track their releases here." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? (discoverSimilarAnchor.entity_type === "list" ? (discoverSimilarAnchor.total_seed_count === 0 ? `${discoverSimilarAnchor.title || "This personal list"} has no books yet. Add books from your Shortlist or Reading History, or clear the similar filter to return to Discover.` : `Bookward has not cached embeddings for any books in ${discoverSimilarAnchor.title || "this personal list"} under the active embedding model yet. Run scoring or clear the similar filter to return to Discover.`) : `Bookward has not cached an embedding for ${discoverSimilarAnchor.title || "this book"} under the active embedding model yet. Run scoring or check back once scoring finishes.`) : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? (discoverSimilarAnchor.entity_type === "list" ? "That personal list is no longer available. Clear the similar filter to return to Discover." : "That book is no longer available in your library or catalog. Clear the similar filter to return to Discover.") : viewHasFilter ? (view === "discover" && hasActiveDiscoverSimilar ? "Try clearing the search, genre, source, or similar filter to see more books." : view === "discover" && activeDiscoverSource ? "Change the search, genre, or source filter to see more books." : "Change the search or genre filter to see more books.") : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" && decisionFilter === "dnf" ? "Books you mark as Did not finish—or import from a tracker's did-not-finish shelf—will appear here." : view === "decisions" ? "Books you pass on, set aside for later, or mark as Did not finish will appear here." : digestPeriodRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
+                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0 ? "No followed authors yet" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? (discoverSimilarAnchor.entity_type === "list" && discoverSimilarAnchor.total_seed_count === 0 ? "Personal list is empty" : "Similarity data is not cached yet") : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? (discoverSimilarAnchor.entity_type === "list" ? "Personal list not found" : "Anchor book not found") : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "waiting" ? "No books are waiting" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" && decisionFilter === "dnf" ? "No did not finish books" : view === "decisions" ? "No past decisions" : digestPeriodRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
+                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0 ? "Follow favorite authors from More options on any Discover book card, or from Top authors in Reading History, to track their releases here." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? (discoverSimilarAnchor.entity_type === "list" ? (discoverSimilarAnchor.total_seed_count === 0 ? `${discoverSimilarAnchor.title || "This personal list"} has no books yet. Add books from your Shortlist or Reading History, or clear the similar filter to return to Discover.` : `Bookward has not cached embeddings for any books in ${discoverSimilarAnchor.title || "this personal list"} under the active embedding model yet. Run scoring or clear the similar filter to return to Discover.`) : `Bookward has not cached an embedding for ${discoverSimilarAnchor.title || "this book"} under the active embedding model yet. Run scoring or check back once scoring finishes.`) : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? (discoverSimilarAnchor.entity_type === "list" ? "That personal list is no longer available. Clear the similar filter to return to Discover." : "That book is no longer available in your library or catalog. Clear the similar filter to return to Discover.") : viewHasFilter ? (view === "discover" && hasActiveDiscoverSimilar ? "Try clearing the search, genre, source, or similar filter to see more books." : view === "discover" && activeDiscoverSource ? "Change the search, genre, or source filter to see more books." : "Change the search or genre filter to see more books.") : view === "decisions" && decisionFilter === "waiting" ? "Snooze a book and it waits here until its return date." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" && decisionFilter === "dnf" ? "Books you mark as Did not finish—or import from a tracker's did-not-finish shelf—will appear here." : view === "decisions" ? "Books you pass on, set aside for later, or mark as Did not finish will appear here." : digestPeriodRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
                 </div>
                 {#if view === "saved" && shortlistTotalCount === 0}<button in:fly={{ y: 8, duration: motionDuration(220) }} type="button" class="btn btn-reflow preset-filled-primary-500" onclick={() => go("discover")}>Browse recommendations <ArrowRight size={16} /></button>{/if}
                 {#if viewHasFilter && !(view === "saved" && shortlistTotalCount === 0)}
