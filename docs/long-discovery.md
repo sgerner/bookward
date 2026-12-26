@@ -69,6 +69,46 @@ hits, but also more low hits and fewer high hits overall. Among the 100-book
 readers, v6 increased filtered low hits compared with v5. These tradeoffs
 matter when interpreting the additional high hits.
 
+## Fresh Kindle results
+
+The [locked comparison](reader-model-study.md#locked-confirmation-plan)
+used 1,552 readers in 97 groups at 100 earlier books and 320 readers
+in 20 groups at 250 books. At 100 books the change cleared both
+requirements. The lower bound on high hits was positive, and unfamiliar
+authors also gained high hits. This compares the complete scoring
+policies. The study cannot attribute that improvement to a single
+feature. The 250-book results are exploratory.
+
+| Earlier works | Measure | v5 long | v6 recent 25 | v6 long | Change vs v5 long [95% interval] |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 100 | High hits | 3.6153 | 3.1688 | 3.7410 | +0.1256 [+0.0883, +0.1624] |
+| 100 | Low hits | 0.0773 | 0.0844 | 0.0831 | +0.0058 [−0.0019, +0.0135] |
+| 100 | High hits by unfamiliar authors | 0.7075 | 0.9137 | 0.7848 | +0.0773 [+0.0522, +0.1037] |
+| 100 | Low hits by unfamiliar authors | 0.0432 | 0.0567 | 0.0509 | +0.0077 [+0.0006, +0.0155] |
+| 100 | High hits with filter | 0.9175 | 1.1147 | 1.0496 | +0.1321 [+0.1031, +0.1604] |
+| 100 | Low hits with filter | 0.0535 | 0.0689 | 0.0612 | +0.0077 [+0.0006, +0.0155] |
+| 100 | Judged AUC | 0.6188 | 0.5719 | 0.6207 | +0.0019 [−0.0091, +0.0123] |
+| 250 | High hits | 4.3094 | 3.0688 | 4.4156 | +0.1062 [+0.0156, +0.1907] |
+| 250 | Low hits | 0.0250 | 0.0312 | 0.0281 | +0.0031 [0.0000, +0.0094] |
+| 250 | High hits by unfamiliar authors | 0.4062 | 0.5375 | 0.4250 | +0.0187 [−0.0344, +0.0656] |
+| 250 | Low hits by unfamiliar authors | 0.0156 | 0.0219 | 0.0187 | +0.0031 [0.0000, +0.0094] |
+| 250 | High hits with filter | 0.6844 | 0.6813 | 0.6844 | 0.0000 [−0.0375, +0.0375] |
+| 250 | Low hits with filter | 0.0281 | 0.0250 | 0.0250 | −0.0031 [−0.0187, +0.0094] |
+| 250 | Judged AUC | 0.6482 | 0.6133 | 0.6462 | −0.0020 [−0.0196, +0.0173] |
+
+With 100 previous books, v6 found about one extra highly rated book per
+eight slates. Unfamiliar authors accounted for over half the increase.
+There was also about one extra **low** hit by an unfamiliar author per
+129 slates. With the New authors filter, v6 gained both high and low
+hits at 100 books. At 250 books, the two policies found the same number
+of filtered high hits. All filtered slates filled eight slots.
+
+Truncating v6 to 25 earlier books favored unfamiliar authors but reduced
+overall high hits at both history lengths. Within-reader AUC, available
+for 481 and 86 readers respectively, was inconclusive. The evidence is
+stronger for recovering highly rated choices than for telling whether
+a reader will enjoy one judged book more than another.
+
 ## Reproduction
 
 Use a private temporary directory. The stage includes public reading
@@ -84,4 +124,6 @@ uv run --project engine --locked python engine/scripts/evaluate_long_discovery.p
 
 The validation stage SHA-256 was
 `91e9ab1e353d1dd7fbc21941bb7af3859fde5b9c0500e34bc4b4b1f4d1451227`.
-Use a new output path for each phase.
+To reproduce the fresh groups use `--phase test` with a new output path.
+The test stage SHA-256 was
+`e7ea60e0300fb9c4b5ebe6ac20205daae670c07a08746cf3e7acac50d62126d1`.
