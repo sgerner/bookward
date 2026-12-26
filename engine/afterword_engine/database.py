@@ -213,6 +213,10 @@ COPY_DISPOSITION_REPLACEMENT_VALUE_MIGRATION_VERSION = 90
 COPY_CALL_NUMBERS_MIGRATION_VERSION = 91
 BOOK_QUOTES_SPACED_REPETITION_MIGRATION_VERSION = 92
 DEFERRAL_DATES_MIGRATION_VERSION = 93
+CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_VERSION = 94
+CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
+    "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
+)
 
 DEFER_REASONS = ("date", "release_date", "series_complete")
 DEFER_RETURN_STATUSES = ("recommended", "saved", "imported")
@@ -3456,6 +3460,10 @@ MIGRATIONS = [
         );
         """,
     ),
+    (
+        CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_VERSION,
+        CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -5034,6 +5042,8 @@ GOODREADS_SHELF_SOURCES = (
     "hardcover_csv",
     "fable_csv",
     "custom_csv",
+    "calibre_db",
+    "epub_metadata",
     "legacy",
 )
 
@@ -5153,13 +5163,14 @@ def _widen_goodreads_shelf_items_multi_tracker_migration(con: sqlite3.Connection
     )
 
     has_source = "source" in existing_names
-    inner_cols = ["shelf"]
+    inner_cols = ["id", "shelf"]
     if has_source:
         inner_cols.append("source")
     inner_cols.extend(
         ["title", "author", "isbn", "openlibrary_work_id", "added_at", "updated_at", *extra_quoted]
     )
     outer_select_cols = [
+        "id",
         "shelf",
         (
             f"CASE WHEN source IN {allowed_sources_sql} THEN source ELSE 'legacy' END"
@@ -5175,6 +5186,7 @@ def _widen_goodreads_shelf_items_multi_tracker_migration(con: sqlite3.Connection
         *extra_quoted,
     ]
     target_cols = [
+        "id",
         "shelf",
         "source",
         "title",
@@ -5980,6 +5992,7 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         "-- DYNAMIC_SHELF_ITEMS_MULTI_TRACKER_V37" in script
         or HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_MARKER in script
         or CUSTOM_CSV_SHELF_SOURCE_MIGRATION_MARKER in script
+        or CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER in script
     ):
         _widen_goodreads_shelf_items_multi_tracker_migration(con)
         return
