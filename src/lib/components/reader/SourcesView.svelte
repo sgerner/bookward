@@ -16,13 +16,19 @@
     Play,
     Plus,
     RefreshCw,
+    ScanBarcode,
     Search,
     Sparkles,
     TriangleAlert,
     Upload,
     X,
   } from "@lucide/svelte";
+  import {
+    supportsIsbnBarcodeScanner,
+    type IsbnScannerCloseReason,
+  } from "#lib/barcode-scanner.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
+  import IsbnScannerModal from "#lib/components/IsbnScannerModal.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import SegmentedTabs from "#lib/components/SegmentedTabs.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
@@ -179,6 +185,11 @@
   let bookSearchQuery = $state(
     untrack(() => formStateProp?.bookSearch?.query ?? initialBookCheck?.query ?? ""),
   );
+  let bookSearchFormEl = $state<HTMLFormElement | null>(null);
+  let bookSearchInputEl = $state<HTMLInputElement | null>(null);
+  let canScanIsbn = $state(false);
+  let scannerOpen = $state(false);
+  let scannerOpener = $state<HTMLElement | null>(null);
   let bookSearchValidationError = $state(
     untrack(() =>
       formStateProp?.bookSearch ? "" : (initialBookCheck?.error ?? ""),
@@ -367,6 +378,48 @@
     bookSearchValidationError = "";
     return setPending("search-book")(input);
   };
+
+  $effect(() => {
+    let cancelled = false;
+    void supportsIsbnBarcodeScanner().then((supported) => {
+      if (!cancelled) {
+        canScanIsbn = supported;
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  $effect(() => {
+    if (scannerOpen && (activeView !== "sources" || activePanel !== "import" || importMode !== "check")) {
+      scannerOpen = false;
+    }
+  });
+
+  async function handleIsbnScanned(isbn: string) {
+    scannerOpen = false;
+    bookSearchValidationError = "";
+    bookSearchQuery = isbn;
+    await tick();
+    if (bookSearchFormEl) {
+      if (typeof bookSearchFormEl.requestSubmit === "function") {
+        bookSearchFormEl.requestSubmit();
+      } else {
+        bookSearchFormEl.dispatchEvent(
+          new Event("submit", { bubbles: true, cancelable: true }),
+        );
+      }
+    }
+  }
+
+  async function handleIsbnScannerClose(reason?: IsbnScannerCloseReason) {
+    scannerOpen = false;
+    if (reason === "denied") {
+      await tick();
+      bookSearchInputEl?.focus();
+    }
+  }
 
   async function sendCheckedBookToPasteList(check: BookCheckResult) {
     const entry =
@@ -2297,6 +2350,7 @@
                   <section aria-labelledby="sources-check-book-heading" class="space-y-5">
                     <h2 id="sources-check-book-heading" class="sr-only">Check a book</h2>
                     <form
+                      bind:this={bookSearchFormEl}
                       class="space-y-3"
                       method="POST"
                       action="?/searchBook"
@@ -2312,6 +2366,7 @@
                         <label class="block min-w-0 flex-1 text-sm font-medium text-surface-800-200">
                           Title, author, or ISBN
                           <input
+                            bind:this={bookSearchInputEl}
                             class="input mt-1.5 w-full min-w-0 max-w-full"
                             name="q"
                             type="search"
@@ -2325,6 +2380,21 @@
                             aria-describedby={bookSearchValidationError ? "check-book-validation-guidance" : "check-book-guidance"}
                           />
                         </label>
+                        {#if canScanIsbn}
+                          <button
+                            type="button"
+                            class="btn btn-reflow min-h-11 shrink-0 preset-tonal-secondary"
+                            aria-disabled={isPending("search-book")}
+                            onclick={(event) => {
+                              if (isPending("search-book")) return;
+                              scannerOpener = event.currentTarget;
+                              scannerOpen = true;
+                            }}
+                          >
+                            <ScanBarcode size={16} />
+                            Scan ISBN
+                          </button>
+                        {/if}
                         <button
                           class="btn btn-reflow min-h-11 shrink-0 preset-filled-primary-500"
                           type="submit"
@@ -3123,3 +3193,11 @@
     {/key}
   </div>
 </div>
+
+<IsbnScannerModal
+  open={scannerOpen}
+  opener={scannerOpener}
+  fallback={bookSearchInputEl}
+  onDetected={(isbn) => void handleIsbnScanned(isbn)}
+  onClose={(reason) => void handleIsbnScannerClose(reason)}
+/>
