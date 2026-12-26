@@ -206,6 +206,7 @@ STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_MARKER = (
 BOOK_COMPONENTS_MIGRATION_VERSION = 87
 PREDICTION_IDENTITY_MIGRATION_VERSION = 88
 CATALOG_RATING_MIGRATION_VERSION = 89
+COPY_DISPOSITION_REPLACEMENT_VALUE_MIGRATION_VERSION = 90
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3235,6 +3236,26 @@ MIGRATIONS = [
         """
         ALTER TABLE candidate_quality ADD COLUMN catalog_rating TEXT
             CHECK(catalog_rating IS NULL OR json_valid(catalog_rating));
+        """,
+    ),
+    (
+        COPY_DISPOSITION_REPLACEMENT_VALUE_MIGRATION_VERSION,
+        """
+        ALTER TABLE book_copies ADD COLUMN replacement_value TEXT;
+        ALTER TABLE book_copies ADD COLUMN disposition_status TEXT
+            CHECK(disposition_status IS NULL OR disposition_status IN ('sold', 'donated', 'gifted', 'lost', 'discarded'));
+        ALTER TABLE book_copies ADD COLUMN deaccessioned_at TEXT;
+        ALTER TABLE book_copies ADD COLUMN disposal_proceeds TEXT;
+        ALTER TABLE reads ADD COLUMN replacement_value TEXT;
+        ALTER TABLE reads ADD COLUMN disposition_status TEXT
+            CHECK(disposition_status IS NULL OR disposition_status IN ('sold', 'donated', 'gifted', 'lost', 'discarded'));
+        ALTER TABLE reads ADD COLUMN deaccessioned_at TEXT;
+        ALTER TABLE reads ADD COLUMN disposal_proceeds TEXT;
+        ALTER TABLE candidates ADD COLUMN replacement_value TEXT;
+        ALTER TABLE candidates ADD COLUMN disposition_status TEXT
+            CHECK(disposition_status IS NULL OR disposition_status IN ('sold', 'donated', 'gifted', 'lost', 'discarded'));
+        ALTER TABLE candidates ADD COLUMN deaccessioned_at TEXT;
+        ALTER TABLE candidates ADD COLUMN disposal_proceeds TEXT;
         """,
     ),
 ]

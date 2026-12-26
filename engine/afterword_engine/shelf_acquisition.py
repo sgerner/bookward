@@ -10,6 +10,8 @@ from typing import Any
 MAX_SHELF_LOCATION_LENGTH = 120
 MAX_ACQUISITION_SOURCE_LENGTH = 120
 MAX_PURCHASE_PRICE_LENGTH = 40
+MAX_REPLACEMENT_VALUE_LENGTH = 40
+MAX_DISPOSAL_PROCEEDS_LENGTH = 40
 MAX_RECOMMENDED_BY_LENGTH = 120
 
 VALID_COPY_CONDITIONS: tuple[str, ...] = (
@@ -22,6 +24,13 @@ VALID_COPY_CONDITIONS: tuple[str, ...] = (
 VALID_INVENTORY_STATUSES: tuple[str, ...] = (
     "present",
     "missing",
+)
+VALID_DISPOSITION_STATUSES: tuple[str, ...] = (
+    "sold",
+    "donated",
+    "gifted",
+    "lost",
+    "discarded",
 )
 
 SHELF_LOCATION_TYPE_ERROR = "shelf_location must be a string or null."
@@ -57,6 +66,23 @@ LAST_VERIFIED_AT_TYPE_ERROR = (
 )
 LAST_VERIFIED_AT_FORMAT_ERROR = (
     "last_verified_at must use YYYY-MM-DD with a valid calendar date."
+)
+REPLACEMENT_VALUE_TYPE_ERROR = "replacement_value must be a string or null."
+REPLACEMENT_VALUE_LENGTH_ERROR = (
+    f"replacement_value must be {MAX_REPLACEMENT_VALUE_LENGTH} characters or fewer."
+)
+DISPOSITION_STATUS_ERROR = (
+    "disposition_status must be one of sold, donated, gifted, lost, discarded, or null."
+)
+DEACCESSIONED_AT_TYPE_ERROR = (
+    "deaccessioned_at must be a string (YYYY, YYYY-MM, or YYYY-MM-DD) or null."
+)
+DEACCESSIONED_AT_FORMAT_ERROR = (
+    "deaccessioned_at must use YYYY, YYYY-MM, or YYYY-MM-DD with a valid calendar date."
+)
+DISPOSAL_PROCEEDS_TYPE_ERROR = "disposal_proceeds must be a string or null."
+DISPOSAL_PROCEEDS_LENGTH_ERROR = (
+    f"disposal_proceeds must be {MAX_DISPOSAL_PROCEEDS_LENGTH} characters or fewer."
 )
 
 _ACQUIRED_AT_RE = re.compile(r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$")
@@ -146,6 +172,52 @@ LAST_VERIFIED_AT_CSV_HEADERS: tuple[str, ...] = (
     "date_verified",
 )
 
+REPLACEMENT_VALUE_CSV_HEADERS: tuple[str, ...] = (
+    "replacement value",
+    "replacement_value",
+    "insured value",
+    "insured_value",
+    "my value",
+    "my_value",
+    "current value",
+    "current_value",
+    "value",
+)
+
+DISPOSITION_STATUS_CSV_HEADERS: tuple[str, ...] = (
+    "disposition status",
+    "disposition_status",
+    "unhaul status",
+    "unhaul_status",
+    "disposal status",
+    "disposal_status",
+)
+
+DEACCESSIONED_AT_CSV_HEADERS: tuple[str, ...] = (
+    "deaccessioned at",
+    "deaccessioned_at",
+    "date deaccessioned",
+    "date_deaccessioned",
+    "disposal date",
+    "disposal_date",
+    "unhaul date",
+    "unhaul_date",
+    "sold date",
+    "sold_date",
+)
+
+DISPOSAL_PROCEEDS_CSV_HEADERS: tuple[str, ...] = (
+    "disposal proceeds",
+    "disposal_proceeds",
+    "resale proceeds",
+    "resale_proceeds",
+    "sale price",
+    "sale_price",
+    "sold price",
+    "sold_price",
+    "proceeds",
+)
+
 
 def _clean_single_line(raw: str) -> str:
     return " ".join(raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").split())
@@ -232,6 +304,41 @@ def normalize_purchase_price(value: Any) -> str | None:
     if not cleaned:
         return None
     return cleaned[:MAX_PURCHASE_PRICE_LENGTH]
+
+
+def normalize_replacement_value(value: Any) -> str | None:
+    """Normalize a stored or imported replacement value as trimmed multi-currency text or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    cleaned = _clean_single_line(str(value))
+    if not cleaned:
+        return None
+    return cleaned[:MAX_REPLACEMENT_VALUE_LENGTH]
+
+
+def normalize_disposition_status(value: Any) -> str | None:
+    """Normalize a stored or imported copy disposition status or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    cleaned = _clean_single_line(str(value)).casefold()
+    if cleaned in VALID_DISPOSITION_STATUSES:
+        return cleaned
+    return None
+
+
+def normalize_deaccessioned_at(value: Any) -> str | None:
+    """Normalize a stored or imported deaccessioned_at value to YYYY, YYYY-MM, or YYYY-MM-DD."""
+    return normalize_acquired_at(value)
+
+
+def normalize_disposal_proceeds(value: Any) -> str | None:
+    """Normalize stored or imported disposal proceeds as trimmed multi-currency text or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    cleaned = _clean_single_line(str(value))
+    if not cleaned:
+        return None
+    return cleaned[:MAX_DISPOSAL_PROCEEDS_LENGTH]
 
 
 def normalize_recommended_by(value: Any) -> str | None:
@@ -444,6 +551,69 @@ def validate_last_verified_at_input(value: Any) -> str | None:
     return normalized
 
 
+def validate_replacement_value_input(value: Any) -> str | None:
+    """Strictly validate API input for replacement_value (blank or null clears)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(REPLACEMENT_VALUE_TYPE_ERROR)
+    cleaned = _clean_single_line(value)
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_REPLACEMENT_VALUE_LENGTH:
+        raise ValueError(REPLACEMENT_VALUE_LENGTH_ERROR)
+    return cleaned
+
+
+def validate_disposition_status_input(value: Any) -> str | None:
+    """Strictly validate API input for disposition_status (blank or null clears)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(DISPOSITION_STATUS_ERROR)
+    cleaned = _clean_single_line(value).casefold()
+    if not cleaned:
+        return None
+    if cleaned not in VALID_DISPOSITION_STATUSES:
+        raise ValueError(DISPOSITION_STATUS_ERROR)
+    return cleaned
+
+
+def validate_deaccessioned_at_input(value: Any) -> str | None:
+    """Strictly validate API input for deaccessioned_at (YYYY, YYYY-MM, YYYY-MM-DD; blank or null clears)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(DEACCESSIONED_AT_TYPE_ERROR)
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    match = _ACQUIRED_AT_RE.match(cleaned)
+    if not match:
+        raise ValueError(DEACCESSIONED_AT_FORMAT_ERROR)
+    year = int(match.group(1))
+    month = int(match.group(2)) if match.group(2) is not None else None
+    day = int(match.group(3)) if match.group(3) is not None else None
+    normalized = _validate_calendar_parts(year, month, day)
+    if normalized is None:
+        raise ValueError(DEACCESSIONED_AT_FORMAT_ERROR)
+    return normalized
+
+
+def validate_disposal_proceeds_input(value: Any) -> str | None:
+    """Strictly validate API input for disposal_proceeds (blank or null clears)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(DISPOSAL_PROCEEDS_TYPE_ERROR)
+    cleaned = _clean_single_line(value)
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_DISPOSAL_PROCEEDS_LENGTH:
+        raise ValueError(DISPOSAL_PROCEEDS_LENGTH_ERROR)
+    return cleaned
+
+
 def _lookup_csv_header(
     row_map: Mapping[str, str], headers: tuple[str, ...]
 ) -> str | None:
@@ -506,4 +676,32 @@ def parse_csv_last_verified_at(row_map: Mapping[str, str]) -> str | None:
     """Extract normalized verification date (YYYY-MM-DD) from a CSV row map."""
     return normalize_last_verified_at(
         _lookup_csv_header(row_map, LAST_VERIFIED_AT_CSV_HEADERS)
+    )
+
+
+def parse_csv_replacement_value(row_map: Mapping[str, str]) -> str | None:
+    """Extract replacement value text from a CSV row map."""
+    return normalize_replacement_value(
+        _lookup_csv_header(row_map, REPLACEMENT_VALUE_CSV_HEADERS)
+    )
+
+
+def parse_csv_disposition_status(row_map: Mapping[str, str]) -> str | None:
+    """Extract normalized disposition status from a CSV row map."""
+    return normalize_disposition_status(
+        _lookup_csv_header(row_map, DISPOSITION_STATUS_CSV_HEADERS)
+    )
+
+
+def parse_csv_deaccessioned_at(row_map: Mapping[str, str]) -> str | None:
+    """Extract normalized deaccession date from a CSV row map."""
+    return normalize_deaccessioned_at(
+        _lookup_csv_header(row_map, DEACCESSIONED_AT_CSV_HEADERS)
+    )
+
+
+def parse_csv_disposal_proceeds(row_map: Mapping[str, str]) -> str | None:
+    """Extract disposal proceeds text from a CSV row map."""
+    return normalize_disposal_proceeds(
+        _lookup_csv_header(row_map, DISPOSAL_PROCEEDS_CSV_HEADERS)
     )

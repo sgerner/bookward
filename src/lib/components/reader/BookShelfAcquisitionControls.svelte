@@ -9,6 +9,7 @@
     type BookFormat,
   } from "#lib/book-format.js";
   import {
+    isCopyDeaccessioned,
     MAX_COPY_ISBN_LENGTH,
     MAX_COPY_NOTE_LENGTH,
     parseCopyIsbnPayload,
@@ -19,16 +20,25 @@
   import {
     COPY_CONDITION_LABELS,
     COPY_CONDITION_VALUES,
+    DISPOSITION_STATUS_LABELS,
+    DISPOSITION_STATUS_VALUES,
     INVENTORY_STATUS_LABELS,
     MAX_ACQUISITION_SOURCE_LENGTH,
+    MAX_DISPOSAL_PROCEEDS_LENGTH,
     MAX_PURCHASE_PRICE_LENGTH,
+    MAX_REPLACEMENT_VALUE_LENGTH,
     MAX_SHELF_LOCATION_LENGTH,
     parseAcquiredAtPayload,
     parseAcquisitionSourcePayload,
     parseCopyConditionPayload,
+    parseDeaccessionedAtPayload,
+    parseDisposalProceedsPayload,
+    parseDispositionStatusPayload,
     parsePurchasePricePayload,
+    parseReplacementValuePayload,
     parseShelfLocationPayload,
     type CopyCondition,
+    type DispositionStatus,
     type InventoryStatus,
     type ShelfAcquisitionMetadata,
   } from "#lib/shelf-acquisition.js";
@@ -41,9 +51,13 @@
     acquisitionSource?: string | null;
     acquiredAt?: string | null;
     purchasePrice?: string | null;
+    replacementValue?: string | null;
     copyCondition?: CopyCondition | null;
     inventoryStatus?: InventoryStatus | null;
     lastVerifiedAt?: string | null;
+    dispositionStatus?: DispositionStatus | null;
+    deaccessionedAt?: string | null;
+    disposalProceeds?: string | null;
     activeLoan?: BookLoan | null;
     shelfDatalistId?: string;
     sourceDatalistId?: string;
@@ -70,9 +84,13 @@
     acquisitionSource = null,
     acquiredAt = null,
     purchasePrice = null,
+    replacementValue = null,
     copyCondition = null,
     inventoryStatus = null,
     lastVerifiedAt = null,
+    dispositionStatus = null,
+    deaccessionedAt = null,
+    disposalProceeds = null,
     activeLoan = null,
     shelfDatalistId = undefined,
     sourceDatalistId = undefined,
@@ -106,6 +124,7 @@
     acquisition_source: string | null;
     acquired_at: string | null;
     purchase_price: string | null;
+    replacement_value: string | null;
     copy_condition: CopyCondition | null;
     note: string;
   };
@@ -120,9 +139,15 @@
   let draftCopySource = $state("");
   let draftCopyAcquiredAt = $state("");
   let draftCopyPrice = $state("");
+  let draftCopyReplacementValue = $state("");
   let draftCopyConditionVal = $state("");
   let draftCopyNote = $state("");
   let draftCopyMakePrimary = $state(false);
+  let unhaulTargetCopyId = $state<number | "default" | null>(null);
+  let draftUnhaulStatus = $state<DispositionStatus>("sold");
+  let draftUnhaulDate = $state("");
+  let draftUnhaulProceeds = $state("");
+  let draftUnhaulNote = $state("");
   let localCopyError = $state("");
 
   const hasCopiesFeature = $derived(Boolean(onCreateCopy));
@@ -132,6 +157,7 @@
   function openAddCopyForm() {
     if (copiesPending) return;
     localCopyError = "";
+    unhaulTargetCopyId = null;
     editingCopyId = null;
     editingCopyBaseline = null;
     draftCopyFormat = "";
@@ -140,6 +166,7 @@
     draftCopySource = "";
     draftCopyAcquiredAt = "";
     draftCopyPrice = "";
+    draftCopyReplacementValue = "";
     draftCopyConditionVal = "";
     draftCopyNote = "";
     draftCopyMakePrimary = false;
@@ -149,6 +176,7 @@
   function openEditCopyForm(copy: BookCopy) {
     if (copiesPending) return;
     localCopyError = "";
+    unhaulTargetCopyId = null;
     editingCopyId = copy.id;
     editingCopyBaseline = {
       book_format: copy.book_format ?? null,
@@ -157,6 +185,7 @@
       acquisition_source: copy.acquisition_source ?? null,
       acquired_at: copy.acquired_at ?? null,
       purchase_price: copy.purchase_price ?? null,
+      replacement_value: copy.replacement_value ?? null,
       copy_condition: copy.copy_condition ?? null,
       note: copy.note ?? "",
     };
@@ -166,10 +195,104 @@
     draftCopySource = copy.acquisition_source ?? "";
     draftCopyAcquiredAt = copy.acquired_at ?? "";
     draftCopyPrice = copy.purchase_price ?? "";
+    draftCopyReplacementValue = copy.replacement_value ?? "";
     draftCopyConditionVal = copy.copy_condition ?? "";
     draftCopyNote = copy.note ?? "";
     draftCopyMakePrimary = copy.is_primary;
     copyFormOpen = true;
+  }
+
+  function openUnhaulForm(copy: BookCopy | null) {
+    if (copiesPending) return;
+    localCopyError = "";
+    copyFormOpen = false;
+    editingCopyId = null;
+    editingCopyBaseline = null;
+    unhaulTargetCopyId = copy ? copy.id : "default";
+    draftUnhaulStatus = "sold";
+    draftUnhaulDate = formatLocalIsoDate();
+    draftUnhaulProceeds = "";
+    draftUnhaulNote = copy?.note ?? "";
+  }
+
+  function closeUnhaulForm() {
+    if (copiesPending) return;
+    localCopyError = "";
+    unhaulTargetCopyId = null;
+  }
+
+  async function handleUnhaulSubmit(event: SubmitEvent) {
+    event.preventDefault();
+    if (copiesPending || unhaulTargetCopyId === null) return;
+    localCopyError = "";
+
+    const statusRes = parseDispositionStatusPayload(draftUnhaulStatus);
+    if (!statusRes.ok || !statusRes.value) {
+      localCopyError = statusRes.ok
+        ? "Choose a disposition status."
+        : statusRes.message;
+      return;
+    }
+    const dateRes = parseDeaccessionedAtPayload(draftUnhaulDate || null);
+    if (!dateRes.ok) {
+      localCopyError = dateRes.message;
+      return;
+    }
+    const proceedsRes = parseDisposalProceedsPayload(draftUnhaulProceeds || null);
+    if (!proceedsRes.ok) {
+      localCopyError = proceedsRes.message;
+      return;
+    }
+    const noteRes = parseCopyNotePayload(draftUnhaulNote || "");
+    if (!noteRes.ok) {
+      localCopyError = noteRes.message;
+      return;
+    }
+
+    let ok = false;
+    if (unhaulTargetCopyId === "default") {
+      ok = onCreateCopy
+        ? await onCreateCopy({
+            book_format: bookFormat ?? null,
+            isbn: isbn ?? null,
+            shelf_location: shelfLocation ?? null,
+            acquisition_source: acquisitionSource ?? null,
+            acquired_at: acquiredAt ?? null,
+            purchase_price: purchasePrice ?? null,
+            ...(replacementValue ? { replacement_value: replacementValue } : {}),
+            copy_condition: copyCondition ?? null,
+            disposition_status: statusRes.value,
+            deaccessioned_at: dateRes.value,
+            disposal_proceeds: proceedsRes.value,
+            note: noteRes.value,
+            is_primary: false,
+          })
+        : false;
+    } else {
+      ok = onUpdateCopy
+        ? await onUpdateCopy(unhaulTargetCopyId, {
+            disposition_status: statusRes.value,
+            deaccessioned_at: dateRes.value,
+            disposal_proceeds: proceedsRes.value,
+            note: noteRes.value,
+          })
+        : false;
+    }
+
+    if (ok) {
+      unhaulTargetCopyId = null;
+      localCopyError = "";
+    }
+  }
+
+  async function handleRestoreCopy(copyId: number) {
+    if (copiesPending || !onUpdateCopy) return;
+    localCopyError = "";
+    await onUpdateCopy(copyId, {
+      disposition_status: null,
+      deaccessioned_at: null,
+      disposal_proceeds: null,
+    });
   }
 
   function closeCopyForm() {
@@ -215,6 +338,13 @@
       localCopyError = priceRes.message;
       return;
     }
+    const replacementRes = parseReplacementValuePayload(
+      draftCopyReplacementValue || null,
+    );
+    if (!replacementRes.ok) {
+      localCopyError = replacementRes.message;
+      return;
+    }
     const condRes = parseCopyConditionPayload(draftCopyConditionVal || null);
     if (!condRes.ok) {
       localCopyError = condRes.message;
@@ -233,6 +363,7 @@
       acquisition_source: sourceRes.value,
       acquired_at: acquiredRes.value,
       purchase_price: priceRes.value,
+      replacement_value: replacementRes.value,
       copy_condition: condRes.value,
       note: noteRes.value,
     };
@@ -278,6 +409,12 @@
       }
       if (
         !editingCopyBaseline ||
+        parsedFields.replacement_value !== editingCopyBaseline.replacement_value
+      ) {
+        patch.replacement_value = parsedFields.replacement_value;
+      }
+      if (
+        !editingCopyBaseline ||
         parsedFields.copy_condition !== editingCopyBaseline.copy_condition
       ) {
         patch.copy_condition = parsedFields.copy_condition;
@@ -300,7 +437,17 @@
       ok = onUpdateCopy ? await onUpdateCopy(editingCopyId, patch) : false;
     } else {
       const input: BookCopyInput = {
-        ...parsedFields,
+        book_format: parsedFields.book_format,
+        isbn: parsedFields.isbn,
+        shelf_location: parsedFields.shelf_location,
+        acquisition_source: parsedFields.acquisition_source,
+        acquired_at: parsedFields.acquired_at,
+        purchase_price: parsedFields.purchase_price,
+        ...(parsedFields.replacement_value !== null
+          ? { replacement_value: parsedFields.replacement_value }
+          : {}),
+        copy_condition: parsedFields.copy_condition,
+        note: parsedFields.note,
         is_primary: draftCopyMakePrimary,
       };
       ok = onCreateCopy ? await onCreateCopy(input) : false;
@@ -562,6 +709,29 @@
       <span class="max-w-24 truncate">{purchasePrice}</span>
     </span>
   {/if}
+  {#if replacementValue}
+    <span
+      data-replacement-value-badge={`${scope}-${itemId}`}
+      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-surface-400-600/40 px-2.5 py-1 text-xs font-medium preset-tonal-surface"
+    >
+      <span class="opacity-75">Replacement:</span>
+      <span class="max-w-24 truncate">{replacementValue}</span>
+    </span>
+  {/if}
+  {#if dispositionStatus}
+    <span
+      data-disposition-status-badge={`${scope}-${itemId}`}
+      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-warning-500/40 px-2.5 py-1 text-xs font-medium preset-tonal-warning"
+    >
+      <span>Previously owned · {DISPOSITION_STATUS_LABELS[dispositionStatus]}</span>
+      {#if deaccessionedAt}
+        <span class="opacity-80">· {deaccessionedAt}</span>
+      {/if}
+      {#if disposalProceeds}
+        <span class="opacity-80">· {disposalProceeds}</span>
+      {/if}
+    </span>
+  {/if}
   {#if copyCondition}
     <span
       data-copy-condition-badge={`${scope}-${itemId}`}
@@ -695,6 +865,7 @@
         if (!copiesPanelOpen) {
           copyFormOpen = false;
           editingCopyId = null;
+          unhaulTargetCopyId = null;
           localCopyError = "";
         }
       }}
@@ -737,20 +908,36 @@
         data-book-copy-default-summary={`${scope}-${itemId}`}
         class="rounded-lg border border-surface-300-700/40 bg-surface-50-950/50 p-2.5 text-[11px] text-surface-700-300"
       >
-        <div class="flex flex-wrap items-center gap-1.5 font-medium text-surface-900-100">
-          <span class="badge preset-tonal-primary text-[10px]">Primary</span>
-          <span>{formatBookFormatLabel(bookFormat) || "Default copy"}</span>
-          {#if isbn}
-            <span class="text-surface-600-400">· ISBN {isbn}</span>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5 font-medium text-surface-900-100">
+            <span class="badge preset-tonal-primary text-[10px]">Primary</span>
+            <span>{formatBookFormatLabel(bookFormat) || "Default copy"}</span>
+            {#if isbn}
+              <span class="text-surface-600-400">· ISBN {isbn}</span>
+            {/if}
+          </div>
+          {#if onCreateCopy && !dispositionStatus}
+            <button
+              type="button"
+              data-book-copy-unhaul={`${scope}-${itemId}-default`}
+              aria-disabled={copiesPending}
+              aria-busy={copiesPending}
+              aria-label={`Record unhaul for ${bookTitle}`}
+              class="btn btn-xs btn-reflow min-h-9 border border-warning-500/40 preset-tonal-warning"
+              onclick={() => openUnhaulForm(null)}
+            >
+              Record unhaul
+            </button>
           {/if}
         </div>
-        {#if shelfLocation || acquisitionSource || acquiredAt || purchasePrice || copyCondition}
+        {#if shelfLocation || acquisitionSource || acquiredAt || purchasePrice || replacementValue || copyCondition}
           <p class="mt-1 text-[11px] text-surface-600-400">
             {[
               shelfLocation,
               acquisitionSource,
               acquiredAt,
               purchasePrice,
+              replacementValue ? `Replacement ${replacementValue}` : null,
               copyCondition ? COPY_CONDITION_LABELS[copyCondition] : null,
             ]
               .filter(Boolean)
@@ -764,15 +951,35 @@
     {:else}
       <ul class="grid gap-2" data-book-copies-list={`${scope}-${itemId}`}>
         {#each copies as copy (copy.id)}
+          {@const deaccessioned = isCopyDeaccessioned(copy)}
           <li
             data-book-copy-row={`${scope}-${itemId}-${copy.id}`}
-            class="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-surface-300-700/40 bg-surface-50-950/50 p-2.5"
+            data-book-copy-deaccessioned={deaccessioned ? "true" : "false"}
+            class={`flex flex-wrap items-start justify-between gap-2 rounded-lg border p-2.5 ${
+              deaccessioned
+                ? "border-warning-500/30 bg-surface-100-900/40 opacity-85"
+                : "border-surface-300-700/40 bg-surface-50-950/50"
+            }`}
           >
             <div class="min-w-0 flex-1 space-y-0.5">
               <div class="flex flex-wrap items-center gap-1.5">
-                {#if copy.is_primary}
+                {#if copy.is_primary && !deaccessioned}
                   <span class="badge preset-tonal-primary text-[10px] font-semibold">
                     Primary
+                  </span>
+                {/if}
+                {#if copy.disposition_status}
+                  <span
+                    data-book-copy-disposition-badge={`${scope}-${itemId}-${copy.id}`}
+                    class="badge preset-tonal-warning text-[10px] font-semibold"
+                  >
+                    {DISPOSITION_STATUS_LABELS[copy.disposition_status]}
+                    {#if copy.deaccessioned_at}
+                      · {copy.deaccessioned_at}
+                    {/if}
+                    {#if copy.disposal_proceeds}
+                      · {copy.disposal_proceeds}
+                    {/if}
                   </span>
                 {/if}
                 <span class="font-semibold text-surface-900-100">
@@ -789,13 +996,16 @@
                   </span>
                 {/if}
               </div>
-              {#if copy.shelf_location || copy.acquisition_source || copy.acquired_at || copy.purchase_price}
+              {#if copy.shelf_location || copy.acquisition_source || copy.acquired_at || copy.purchase_price || copy.replacement_value}
                 <p class="text-[11px] text-surface-700-300">
                   {[
                     copy.shelf_location,
                     copy.acquisition_source,
                     copy.acquired_at,
                     copy.purchase_price,
+                    copy.replacement_value
+                      ? `Replacement ${copy.replacement_value}`
+                      : null,
                   ]
                     .filter(Boolean)
                     .join(" · ")}
@@ -821,7 +1031,33 @@
                   Edit
                 </button>
               {/if}
-              {#if !copy.is_primary && onPromoteCopy}
+              {#if !deaccessioned && onUpdateCopy}
+                <button
+                  type="button"
+                  data-book-copy-unhaul={`${scope}-${itemId}-${copy.id}`}
+                  aria-disabled={copiesPending}
+                  aria-busy={copiesPending}
+                  aria-label={`Record unhaul for copy ${copy.id} of ${bookTitle}`}
+                  class="btn btn-xs btn-reflow min-h-9 border border-warning-500/40 preset-tonal-warning"
+                  onclick={() => openUnhaulForm(copy)}
+                >
+                  Record unhaul
+                </button>
+              {/if}
+              {#if deaccessioned && onUpdateCopy}
+                <button
+                  type="button"
+                  data-book-copy-restore={`${scope}-${itemId}-${copy.id}`}
+                  aria-disabled={copiesPending}
+                  aria-busy={copiesPending}
+                  aria-label={`Restore copy ${copy.id} of ${bookTitle}`}
+                  class="btn btn-xs btn-reflow min-h-9 border border-success-500/40 preset-tonal-success"
+                  onclick={() => void handleRestoreCopy(copy.id)}
+                >
+                  Restore copy
+                </button>
+              {/if}
+              {#if !copy.is_primary && !deaccessioned && onPromoteCopy}
                 <button
                   type="button"
                   data-book-copy-promote={`${scope}-${itemId}-${copy.id}`}
@@ -840,17 +1076,133 @@
                   data-book-copy-delete={`${scope}-${itemId}-${copy.id}`}
                   aria-disabled={copiesPending}
                   aria-busy={copiesPending}
-                  aria-label={`Remove copy ${copy.id} of ${bookTitle}`}
+                  aria-label={`Delete copy ${copy.id} of ${bookTitle} permanently`}
                   class="btn btn-xs btn-reflow min-h-9 border border-error-500/40 preset-tonal-error"
                   onclick={() => void handleDeleteCopy(copy.id)}
                 >
-                  Remove
+                  Delete permanently
                 </button>
               {/if}
             </div>
           </li>
         {/each}
       </ul>
+    {/if}
+
+    {#if unhaulTargetCopyId !== null}
+      <form
+        novalidate
+        aria-label={`Record unhaul for ${bookTitle}`}
+        data-book-copy-unhaul-form={`${scope}-${itemId}`}
+        class="grid gap-2.5 rounded-lg border border-warning-500/40 bg-surface-50-950/70 p-2.5"
+        onsubmit={(event) => void handleUnhaulSubmit(event)}
+      >
+        <p class="text-[11px] font-semibold text-surface-800-200">
+          Record unhaul (preserves ownership history)
+        </p>
+        <div class="grid gap-2 sm:grid-cols-3">
+          <div>
+            <label
+              for={`unhaul-status-${scope}-${itemId}`}
+              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            >
+              Disposition
+            </label>
+            <select
+              id={`unhaul-status-${scope}-${itemId}`}
+              data-book-copy-unhaul-status={`${scope}-${itemId}`}
+              value={draftUnhaulStatus}
+              aria-disabled={copiesPending}
+              onchange={(event) => {
+                if (copiesPending) {
+                  event.currentTarget.value = draftUnhaulStatus;
+                  return;
+                }
+                draftUnhaulStatus = event.currentTarget.value as DispositionStatus;
+              }}
+              class="select min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+            >
+              {#each DISPOSITION_STATUS_VALUES as status (status)}
+                <option value={status}>{DISPOSITION_STATUS_LABELS[status]}</option>
+              {/each}
+            </select>
+          </div>
+          <div>
+            <label
+              for={`unhaul-date-${scope}-${itemId}`}
+              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            >
+              Date deaccessioned
+            </label>
+            <input
+              id={`unhaul-date-${scope}-${itemId}`}
+              data-book-copy-unhaul-date={`${scope}-${itemId}`}
+              type="text"
+              inputmode="numeric"
+              maxlength={10}
+              placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
+              bind:value={draftUnhaulDate}
+              readonly={copiesPending}
+              class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+            />
+          </div>
+          <div>
+            <label
+              for={`unhaul-proceeds-${scope}-${itemId}`}
+              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            >
+              Disposal proceeds
+            </label>
+            <input
+              id={`unhaul-proceeds-${scope}-${itemId}`}
+              data-book-copy-unhaul-proceeds={`${scope}-${itemId}`}
+              type="text"
+              maxlength={MAX_DISPOSAL_PROCEEDS_LENGTH}
+              placeholder="$12.00, €10"
+              bind:value={draftUnhaulProceeds}
+              readonly={copiesPending}
+              class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+            />
+          </div>
+        </div>
+        <div>
+          <label
+            for={`unhaul-note-${scope}-${itemId}`}
+            class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+          >
+            Disposition note
+          </label>
+          <input
+            id={`unhaul-note-${scope}-${itemId}`}
+            data-book-copy-unhaul-note={`${scope}-${itemId}`}
+            type="text"
+            maxlength={MAX_COPY_NOTE_LENGTH}
+            placeholder="Sold to local bookshop, gifted to a friend…"
+            bind:value={draftUnhaulNote}
+            readonly={copiesPending}
+            class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+          />
+        </div>
+        <div class="flex flex-wrap items-center justify-end gap-2">
+          <button
+            type="button"
+            aria-disabled={copiesPending}
+            class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+            onclick={closeUnhaulForm}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            data-book-copy-unhaul-save={`${scope}-${itemId}`}
+            aria-disabled={copiesPending}
+            aria-busy={copiesPending}
+            class="btn btn-xs btn-reflow min-h-9 preset-filled-warning-500"
+          >
+            {copiesPending ? "Saving…" : "Save unhaul"}
+          </button>
+        </div>
+      </form>
     {/if}
 
     {#if copyFormOpen}
@@ -950,7 +1302,7 @@
             />
           </div>
         </div>
-        <div class="grid gap-2 sm:grid-cols-3">
+        <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <label
               for={`copy-acquired-${scope}-${itemId}`}
@@ -984,6 +1336,24 @@
               maxlength={MAX_PURCHASE_PRICE_LENGTH}
               placeholder="$18.50, Free"
               bind:value={draftCopyPrice}
+              readonly={copiesPending}
+              class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+            />
+          </div>
+          <div>
+            <label
+              for={`copy-replacement-${scope}-${itemId}`}
+              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            >
+              Replacement value
+            </label>
+            <input
+              id={`copy-replacement-${scope}-${itemId}`}
+              data-book-copy-replacement-input={`${scope}-${itemId}`}
+              type="text"
+              maxlength={MAX_REPLACEMENT_VALUE_LENGTH}
+              placeholder="$45.00, €35"
+              bind:value={draftCopyReplacementValue}
               readonly={copiesPending}
               class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
             />
