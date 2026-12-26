@@ -3,7 +3,7 @@
 A background job asks Claude how the reader would rate each unscored
 recommendation and whether they would save it, using their full rating history
 and past save/reject decisions. Predictions are saved, so ranking never waits
-on the API. Switching the model or prompt policy invalidates saved predictions.
+on the API. Saved predictions are cached separately by model and prompt policy.
 The history is a cached prompt prefix shared by every batch, and spending
 across all profiles stops at ``llm_scoring_monthly_budget_usd``.
 """
@@ -386,12 +386,46 @@ def _history_size(history: list[Any], decisions: list[Any]) -> int:
     return len(history) + 2 * len(decisions)
 
 
+def _activate_candidate_policy(con: Any, candidate_id: int, model: str) -> None:
+    # Restore the chosen archived row into the legacy table. Its triggers keep
+    # the archive coherent if an older binary subsequently writes or deletes it.
+    con.execute(
+        "INSERT INTO predicted_ratings "
+        "SELECT candidate_id,predicted_rating,save_chance,model,history_size,scored_at "
+        "FROM predicted_ratings_archive WHERE candidate_id=? AND model=? "
+        "ON CONFLICT(candidate_id) DO UPDATE SET "
+        "predicted_rating=excluded.predicted_rating,save_chance=excluded.save_chance,"
+        "model=excluded.model,history_size=excluded.history_size,scored_at=excluded.scored_at",
+        (candidate_id, model),
+    )
+
+
+def _activate_policy(model: str) -> None:
+    # Avoid taking a write lock for the common case where the active rows match.
+    needs_activation = rows(
+        "SELECT a.candidate_id FROM predicted_ratings_archive a "
+        "LEFT JOIN predicted_ratings p ON p.candidate_id=a.candidate_id "
+        "WHERE a.model=? AND (p.candidate_id IS NULL OR p.model<>a.model "
+        "OR p.predicted_rating IS NOT a.predicted_rating OR p.save_chance IS NOT a.save_chance "
+        "OR p.history_size IS NOT a.history_size OR p.scored_at IS NOT a.scored_at) LIMIT 1", (model,),
+    )
+    if not needs_activation:
+        return
+    with fenced_write_transaction() as con:
+        ids = con.execute(
+            "SELECT candidate_id FROM predicted_ratings_archive WHERE model=?", (model,),
+        ).fetchall()
+        for row in ids:
+            _activate_candidate_policy(con, int(row[0]), model)
+
+
 def _pending_books(history_size: int, model: str) -> list[dict[str, Any]]:
+    _activate_policy(model)
     # Scoring promotes every eligible new book to 'recommended', so 'new' rows
     # are ineligible and not worth paying for.
     pending = rows(
         "SELECT c.id,c.title,c.author,c.release_date,c.genres,c.description FROM candidates c "
-        "LEFT JOIN predicted_ratings s ON s.candidate_id=c.id AND s.model=? "
+        "LEFT JOIN predicted_ratings_archive s ON s.candidate_id=c.id AND s.model=? "
         "WHERE c.status IN ('recommended','saved','maybe_later') "
         "AND (s.candidate_id IS NULL OR ABS(s.history_size-?)>=? "
         "OR (s.predicted_rating IS NULL AND s.scored_at <= datetime('now','-7 days'))) "
@@ -401,7 +435,7 @@ def _pending_books(history_size: int, model: str) -> list[dict[str, Any]]:
     if len(pending) >= MIN_PENDING_BOOKS:
         return pending
     ran_recently = rows(
-        "SELECT 1 FROM predicted_ratings WHERE model=? "
+        "SELECT 1 FROM predicted_ratings_archive WHERE model=? "
         "AND scored_at > datetime('now', ?) LIMIT 1",
         (model, f"-{MIN_DAYS_BETWEEN_SMALL_RUNS} days"),
     )
@@ -432,7 +466,7 @@ def _save_batch(
             # Match the same fields as predicted_ratings_clear_on_identity_change.
             rating, chance = predictions.get(int(book["id"]), (None, None))
             saved = con.execute(
-                "INSERT INTO predicted_ratings"
+                "INSERT INTO predicted_ratings_archive"
                 "(candidate_id,predicted_rating,save_chance,model,history_size) "
                 "SELECT id,?,?,?,? FROM candidates WHERE id=? "
                 "AND trim(title)=trim(?) COLLATE NOCASE AND trim(author)=trim(?) COLLATE NOCASE "
@@ -445,6 +479,8 @@ def _save_batch(
                 "history_size=excluded.history_size,scored_at=CURRENT_TIMESTAMP",
                 (rating, chance, model, history_size, book["id"], book["title"], book["author"]),
             )
+            if saved.rowcount:
+                _activate_candidate_policy(con, int(book["id"]), model)
             if saved.rowcount and rating is not None:
                 scored += 1
         job = enqueue_job("score", dedupe=True, connection=con) if scored else None
@@ -584,6 +620,7 @@ def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
         "AND COALESCE(exclude_from_recommendations, 0) = 0 LIMIT 1"
     ):
         return
+    _activate_policy(policy)
     saved: dict[int, tuple[float, float | None, str]] = {
         int(row["candidate_id"]): (
             float(row["predicted_rating"]),
@@ -593,7 +630,7 @@ def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
         for row in rows(
             "SELECT p.candidate_id,p.predicted_rating,"
             "CASE WHEN c.status NOT IN ('saved','imported') THEN p.save_chance END "
-            "AS save_chance,c.status FROM predicted_ratings p "
+            "AS save_chance,c.status FROM predicted_ratings_archive p "
             "JOIN candidates c ON c.id=p.candidate_id "
             "WHERE p.model=? AND p.predicted_rating IS NOT NULL",
             (policy,),

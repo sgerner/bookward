@@ -1251,13 +1251,13 @@ def test_policy_cache_reuses_predictions_across_taste_and_model_switches(library
     requests = []
     assert refresh(api(requests, [(1, 5.0), (2, 3.0), (3, 2.0)]))["scored"] == 3
     legacy = {r["candidate_id"]: r["predicted_rating"] for r in rows(
-        "SELECT candidate_id,predicted_rating FROM predicted_ratings WHERE model=?", (MODEL,))}
+        "SELECT candidate_id,predicted_rating FROM predicted_ratings_archive WHERE model=?", (MODEL,))}
     monkeypatch.setattr(settings, "llm_taste_enabled", True, raising=False)
     assert refresh(api(requests, [(1, 2.0), (2, 4.0), (3, 5.0)]))["scored"] == 3
     taste_policy = f"{MODEL}:{llm_scoring.TASTE_POLICY_VERSION}"
-    assert len(rows("SELECT * FROM predicted_ratings")) == 6
+    assert len(rows("SELECT * FROM predicted_ratings_archive")) == 6
     assert {r["candidate_id"]: r["predicted_rating"] for r in rows(
-        "SELECT candidate_id,predicted_rating FROM predicted_ratings WHERE model=?", (MODEL,))} == legacy
+        "SELECT candidate_id,predicted_rating FROM predicted_ratings_archive WHERE model=?", (MODEL,))} == legacy
     monkeypatch.setattr(settings, "llm_taste_enabled", False, raising=False)
     assert refresh(api(requests, []))["skipped"] == "nothing_to_score"
     candidates = [{"id": library["Alpha"]}]
@@ -1275,13 +1275,14 @@ def test_policy_cache_reuses_predictions_across_taste_and_model_switches(library
     monkeypatch.setattr(settings, "llm_scoring_model", MODEL)
     assert refresh(api(requests, []))["skipped"] == "nothing_to_score"
     assert len(requests) == 3
-    assert len(rows("SELECT * FROM predicted_ratings")) == 9
+    assert len(rows("SELECT * FROM predicted_ratings_archive")) == 9
 
 
 def test_policy_cache_migration_preserves_rows_identity_trigger_and_cascade(library):
     from afterword_engine.database import PREDICTION_POLICY_CACHE_MIGRATION_VERSION
 
     with transaction() as con:
+        con.execute("DROP TABLE predicted_ratings_archive")
         con.execute("DROP TRIGGER predicted_ratings_clear_on_identity_change")
         con.execute("DROP TABLE predicted_ratings")
         con.execute("CREATE TABLE predicted_ratings (candidate_id INTEGER PRIMARY KEY REFERENCES candidates(id) ON DELETE CASCADE, predicted_rating REAL, save_chance REAL, model TEXT NOT NULL, history_size INTEGER NOT NULL, scored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
@@ -1300,21 +1301,64 @@ def test_policy_cache_migration_preserves_rows_identity_trigger_and_cascade(libr
     with transaction() as con:
         assert not con.execute("PRAGMA foreign_key_check").fetchall()
         assert con.execute("SELECT payload_json FROM llm_pairwise_cache WHERE cache_key=?", ("a" * 64,)).fetchone()[0] == "{}"
-        con.execute("INSERT INTO predicted_ratings(candidate_id,predicted_rating,model,history_size) VALUES(?,?,?,?)", (library["Alpha"], 3, MODEL + ":taste-v1", 37))
+        con.execute("INSERT INTO predicted_ratings(candidate_id,predicted_rating,model,history_size) VALUES(?,?,?,?) ON CONFLICT(candidate_id) DO UPDATE SET predicted_rating=excluded.predicted_rating,model=excluded.model,history_size=excluded.history_size", (library["Alpha"], 3, MODEL + ":taste-v1", 37))
         con.execute("UPDATE candidates SET title=' ALPHA ', author='alpha author' WHERE id=?", (library["Alpha"],))
-    assert len(rows("SELECT 1 FROM predicted_ratings WHERE candidate_id=?", (library["Alpha"],))) == 2
+    assert len(rows("SELECT 1 FROM predicted_ratings_archive WHERE candidate_id=?", (library["Alpha"],))) == 2
     with transaction() as con:
         con.execute("UPDATE candidates SET author='Different Author' WHERE id=?", (library["Alpha"],))
         con.execute("DELETE FROM candidates WHERE id=?", (library["Beta"],))
-    assert rows("SELECT * FROM predicted_ratings") == []
+    assert rows("SELECT * FROM predicted_ratings_archive") == []
     initialize()  # Migration remains idempotent.
+
+
+def test_legacy_upsert_after_downgrade_syncs_archive_on_reupgrade(library):
+    cid = library["Alpha"]
+    taste = MODEL + ":taste-v1"
+    book = {"id": cid, "title": "Alpha", "author": "Alpha Author"}
+    llm_scoring._save_batch([book], {cid: (4.0, 70.0)}, MODEL, 25)
+    llm_scoring._save_batch([book], {cid: (2.0, 10.0)}, taste, 25)
+
+    # This is the legacy binary's candidate-keyed upsert, including its
+    # protection against carrying a different model's values into a NULL result.
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO predicted_ratings(candidate_id,predicted_rating,save_chance,model,history_size) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(candidate_id) DO UPDATE SET "
+            "predicted_rating=COALESCE(excluded.predicted_rating,"
+            "CASE WHEN model=excluded.model THEN predicted_rating END),"
+            "save_chance=CASE WHEN excluded.predicted_rating IS NOT NULL THEN excluded.save_chance "
+            "WHEN model=excluded.model THEN save_chance END,model=excluded.model,"
+            "history_size=excluded.history_size,scored_at=CURRENT_TIMESTAMP",
+            (cid, None, None, MODEL, 26),
+        )
+    initialize()  # Re-upgrading must see the old binary's write, not the old archive.
+    result = rows("SELECT model,predicted_rating,save_chance,history_size FROM predicted_ratings_archive WHERE candidate_id=? ORDER BY model", (cid,))
+    assert [tuple(row.values()) for row in result] == [(MODEL, 4.0, 70.0, 26), (taste, 2.0, 10.0, 25)]
+    llm_scoring._activate_policy(MODEL)
+    assert rows("SELECT model,predicted_rating FROM predicted_ratings WHERE candidate_id=?", (cid,)) == [{"model": MODEL, "predicted_rating": 4.0}]
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO predicted_ratings(candidate_id,predicted_rating,save_chance,model,history_size) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(candidate_id) DO UPDATE SET "
+            "predicted_rating=excluded.predicted_rating,save_chance=excluded.save_chance,"
+            "model=excluded.model,history_size=excluded.history_size",
+            (cid, 3.0, 60.0, MODEL, 27),
+        )
+    initialize()
+    assert rows("SELECT predicted_rating,save_chance,history_size FROM predicted_ratings_archive WHERE candidate_id=? AND model=?", (cid, MODEL)) == [{"predicted_rating": 3.0, "save_chance": 60.0, "history_size": 27}]
+    llm_scoring._activate_policy(taste)
+    assert rows("SELECT model,predicted_rating FROM predicted_ratings WHERE candidate_id=?", (cid,)) == [{"model": taste, "predicted_rating": 2.0}]
+    with transaction() as con:
+        con.execute("DELETE FROM predicted_ratings WHERE candidate_id=?", (cid,))
+    initialize()
+    assert rows("SELECT * FROM predicted_ratings_archive WHERE candidate_id=?", (cid,)) == []
 
 
 def test_policy_cache_refreshes_only_stale_active_policy(library, monkeypatch):
     monkeypatch.setattr(llm_scoring, "MIN_PENDING_BOOKS", 1)
     taste = MODEL + ":taste-v1"
     with transaction() as con:
-        con.executemany("INSERT INTO predicted_ratings(candidate_id,predicted_rating,model,history_size) VALUES(?,?,?,?)", [
+        con.executemany("INSERT INTO predicted_ratings(candidate_id,predicted_rating,model,history_size) VALUES(?,?,?,?) ON CONFLICT(candidate_id) DO UPDATE SET predicted_rating=excluded.predicted_rating,model=excluded.model,history_size=excluded.history_size", [
             (library["Alpha"], 5, MODEL, 25), (library["Alpha"], 2, taste, 25),
             (library["Beta"], 4, MODEL, 25), (library["Beta"], 1, taste, -1000),
             (library["Gamma"], 3, MODEL, 25),
@@ -1332,32 +1376,43 @@ def test_policy_cache_reset_and_backup_restore_preserve_all_policies(library, mo
     entries = [(library["Alpha"], 5.0, 70.0, MODEL, 25),
                (library["Alpha"], 2.0, 20.0, MODEL + ":taste-v1", 25)]
     with transaction() as con:
-        con.executemany("INSERT INTO predicted_ratings(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,?)", entries)
+        con.executemany("INSERT INTO predicted_ratings(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,?) ON CONFLICT(candidate_id) DO UPDATE SET predicted_rating=excluded.predicted_rating,save_chance=excluded.save_chance,model=excluded.model,history_size=excluded.history_size", entries)
     snapshot = backups.create_backup()
     assert reset_profile_history("legacy")["reset"]
-    assert rows("SELECT * FROM predicted_ratings") == []
+    assert rows("SELECT * FROM predicted_ratings_archive") == []
     backups.restore_backup(snapshot["id"])
-    restored = rows("SELECT candidate_id,predicted_rating,save_chance,model,history_size FROM predicted_ratings ORDER BY model")
+    restored = rows("SELECT candidate_id,predicted_rating,save_chance,model,history_size FROM predicted_ratings_archive ORDER BY model")
     assert [tuple(row.values()) for row in restored] == entries
     # Identity correction after restore still removes every archived policy.
     with transaction() as con:
         con.execute("UPDATE candidates SET title='Changed after restore' WHERE id=?", (library["Alpha"],))
-    assert rows("SELECT * FROM predicted_ratings WHERE candidate_id=?", (library["Alpha"],)) == []
+    assert rows("SELECT * FROM predicted_ratings_archive WHERE candidate_id=?", (library["Alpha"],)) == []
+
+
+def test_candidate_deletion_clears_all_policies(library):
+    cid = library["Alpha"]
+    book = {"id": cid, "title": "Alpha", "author": "Alpha Author"}
+    llm_scoring._save_batch([book], {cid: (4.0, 70.0)}, MODEL, 25)
+    llm_scoring._save_batch([book], {cid: (2.0, 10.0)}, MODEL + ":taste-v1", 25)
+    with transaction() as con:
+        con.execute("DELETE FROM candidates WHERE id=?", (cid,))
+    assert rows("SELECT * FROM predicted_ratings WHERE candidate_id=?", (cid,)) == []
+    assert rows("SELECT * FROM predicted_ratings_archive WHERE candidate_id=?", (cid,)) == []
 
 
 def test_policy_refresh_cannot_overwrite_other_policy_or_its_save_chance(library):
     cid = library["Alpha"]
     taste = MODEL + ":taste-v1"
     with transaction() as con:
-        con.executemany("INSERT INTO predicted_ratings(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,?)", [
+        con.executemany("INSERT INTO predicted_ratings(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,?) ON CONFLICT(candidate_id) DO UPDATE SET predicted_rating=excluded.predicted_rating,save_chance=excluded.save_chance,model=excluded.model,history_size=excluded.history_size", [
             (cid, 5, 80, MODEL, 25), (cid, 2, 10, taste, 25),
         ])
     book = {"id": cid, "title": "Alpha", "author": "Alpha Author"}
     llm_scoring._save_batch([book], {cid: (3.0, None)}, MODEL, 30)
-    saved = rows("SELECT model,predicted_rating,save_chance,history_size FROM predicted_ratings WHERE candidate_id=? ORDER BY model", (cid,))
+    saved = rows("SELECT model,predicted_rating,save_chance,history_size FROM predicted_ratings_archive WHERE candidate_id=? ORDER BY model", (cid,))
     assert [tuple(row.values()) for row in saved] == [(MODEL, 3.0, None, 30), (taste, 2.0, 10.0, 25)]
     llm_scoring._save_batch([book], {}, taste, 31)
-    saved = rows("SELECT model,predicted_rating,save_chance,history_size FROM predicted_ratings WHERE candidate_id=? ORDER BY model", (cid,))
+    saved = rows("SELECT model,predicted_rating,save_chance,history_size FROM predicted_ratings_archive WHERE candidate_id=? ORDER BY model", (cid,))
     assert [tuple(row.values()) for row in saved] == [(MODEL, 3.0, None, 30), (taste, 2.0, 10.0, 31)]
 
 

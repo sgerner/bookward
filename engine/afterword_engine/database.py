@@ -3260,8 +3260,7 @@ MIGRATIONS = [
     (
         PREDICTION_POLICY_CACHE_MIGRATION_VERSION,
         """
-        DROP TRIGGER IF EXISTS predicted_ratings_clear_on_identity_change;
-        CREATE TABLE predicted_ratings_policy_migration (
+        CREATE TABLE predicted_ratings_archive (
             candidate_id INTEGER NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
             predicted_rating REAL,
             save_chance REAL,
@@ -3270,19 +3269,37 @@ MIGRATIONS = [
             scored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (candidate_id, model)
         );
-        INSERT INTO predicted_ratings_policy_migration
-            (candidate_id, predicted_rating, save_chance, model, history_size, scored_at)
-        SELECT candidate_id, predicted_rating, save_chance, model, history_size, scored_at
-        FROM predicted_ratings;
-        DROP TABLE predicted_ratings;
-        ALTER TABLE predicted_ratings_policy_migration RENAME TO predicted_ratings;
-        CREATE INDEX idx_predicted_ratings_model_scored_at ON predicted_ratings(model, scored_at);
-        CREATE TRIGGER predicted_ratings_clear_on_identity_change
-        AFTER UPDATE OF title,author ON candidates
-        WHEN trim(OLD.title) != trim(NEW.title) COLLATE NOCASE
-          OR trim(OLD.author) != trim(NEW.author) COLLATE NOCASE
+        INSERT INTO predicted_ratings_archive
+            SELECT candidate_id, predicted_rating, save_chance, model, history_size, scored_at
+            FROM predicted_ratings;
+        CREATE INDEX idx_predicted_ratings_archive_model_scored_at
+            ON predicted_ratings_archive(model, scored_at);
+        -- Old versions continue writing the original candidate-keyed table. Keep
+        -- its changes in the archive even while the application is downgraded.
+        CREATE TRIGGER predicted_ratings_archive_insert AFTER INSERT ON predicted_ratings
         BEGIN
-            DELETE FROM predicted_ratings WHERE candidate_id=OLD.id;
+            INSERT INTO predicted_ratings_archive VALUES
+                (NEW.candidate_id, NEW.predicted_rating, NEW.save_chance,
+                 NEW.model, NEW.history_size, NEW.scored_at)
+            ON CONFLICT(candidate_id,model) DO UPDATE SET
+                predicted_rating=excluded.predicted_rating, save_chance=excluded.save_chance,
+                history_size=excluded.history_size, scored_at=excluded.scored_at;
+        END;
+        CREATE TRIGGER predicted_ratings_archive_update AFTER UPDATE ON predicted_ratings
+        BEGIN
+            INSERT INTO predicted_ratings_archive VALUES
+                (NEW.candidate_id, NEW.predicted_rating, NEW.save_chance,
+                 NEW.model, NEW.history_size, NEW.scored_at)
+            ON CONFLICT(candidate_id,model) DO UPDATE SET
+                predicted_rating=CASE WHEN OLD.model<>NEW.model AND NEW.predicted_rating IS NULL
+                    THEN predicted_ratings_archive.predicted_rating ELSE excluded.predicted_rating END,
+                save_chance=CASE WHEN OLD.model<>NEW.model AND NEW.predicted_rating IS NULL
+                    THEN predicted_ratings_archive.save_chance ELSE excluded.save_chance END,
+                history_size=excluded.history_size, scored_at=excluded.scored_at;
+        END;
+        CREATE TRIGGER predicted_ratings_archive_delete AFTER DELETE ON predicted_ratings
+        BEGIN
+            DELETE FROM predicted_ratings_archive WHERE candidate_id=OLD.candidate_id;
         END;
         """,
     ),
@@ -9832,6 +9849,7 @@ _LEGACY_PERSONAL_TABLES = (
     "book_copies",
     "book_components",
     "predicted_ratings",
+    "predicted_ratings_archive",
     "read_completions",
     "reads",
     "candidate_sources",
@@ -10020,6 +10038,8 @@ def reset_profile_history(
                 con.execute("DELETE FROM embeddings")
                 if _table_exists(con, "predicted_ratings"):
                     con.execute("DELETE FROM predicted_ratings")
+                if _table_exists(con, "predicted_ratings_archive"):
+                    con.execute("DELETE FROM predicted_ratings_archive")
                 con.execute("DELETE FROM association_evidence")
                 con.execute("DELETE FROM association_runs")
                 con.execute("DELETE FROM association_requests")
