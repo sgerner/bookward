@@ -146,6 +146,34 @@ def _served_candidate(con, candidate_id):
     )
 
 
+def test_semantic_title_interest_survives_score_archive_and_policy_comparison(database):
+    class SemanticEmbedder(_CachedEmbedder):
+        name = "ollama"
+
+    _create_production_shape(database)
+    with transaction() as con:
+        # Share a title term with the favorite, without sharing an author.
+        candidate_id = _candidate(con, "Favorite Poems", "Example Poet")
+        _store_vector(con, "candidate", candidate_id, _served_candidate(con, candidate_id), [0, 1, 0])
+        con.execute("UPDATE settings SET value='ollama' WHERE key='embedding_backend'")
+        con.execute("UPDATE embeddings SET backend='ollama'")
+    assert asyncio.run(score_all(embedder=SemanticEmbedder())) == 2
+    with connect() as con:
+        batch_id = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (candidate_id,)).fetchone()[0]
+        batch = load_scoring_batch(con, batch_id)
+    decision = batch["decision"]
+    policy = decision["policy"]
+    assert policy["semantic_interests"] is True
+    assert policy["exact_word_similarity"] is False
+    assert verify_scoring_batch_replay(batch)["matches_archived"]
+    replay = replay_scoring_batch(batch, compare_v4=True)
+    scores = {item["candidate_id"]: item["base_score"] for item in replay["candidate_outputs"]}
+    assert scores[candidate_id] > replay["v4_base_scores"][candidate_id]
+    # A recording without the flag must not silently use today's default.
+    before = {**decision, "policy": {k: v for k, v in policy.items() if k != "semantic_interests"}}
+    assert not verify_scoring_batch_replay(before)["matches_archived"]
+
+
 def test_scoring_job_archives_and_replays_actual_scored_inputs(database):
     rated_id, unrated_id, excluded_id, eligible_id = _create_production_shape(database)
     assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
@@ -969,7 +997,7 @@ def test_scoring_batch_archives_goodreads_shelves_and_replays_zero_drift(databas
             "run_metadata.py",
             "evidence_archive.py",
         }.issubset(decision["policy"]["source_hashes"])
-        assert len(decision["policy"]["source_hashes"]) == 23
+        assert len(decision["policy"]["source_hashes"]) == 31
 
         outputs_by_id = {
             int(item["candidate_id"]): item for item in decision["candidate_outputs"]
@@ -2064,6 +2092,7 @@ def test_scoring_batch_replay_matches_archived_for_v3_and_legacy_v2_contributor_
         legacy_decision["candidate_inputs"],
         [vector_map[("candidate", int(c["id"]))] for c in legacy_decision["candidate_inputs"]],
         legacy_author_keys=True,
+        rating_preferences=False,
     )
     assert legacy_ranked[0]["score"] < v3_loaded["decision"]["candidate_outputs"][0]["score"]
     legacy_decision["candidate_outputs"] = [
@@ -2084,7 +2113,7 @@ def test_scoring_batch_replay_matches_archived_for_v3_and_legacy_v2_contributor_
     assert legacy_verify["max_score_drift"] == 0.0
 
 
-def test_scoring_batch_replay_preserves_legacy_v3_and_v2_duplicate_read_semantics_while_v4_deduplicates_variants(
+def test_scoring_batch_replay_preserves_legacy_scoring_and_duplicate_read_semantics(
     database,
 ):
     from afterword_engine.scoring_evidence import (
@@ -2141,28 +2170,29 @@ def test_scoring_batch_replay_preserves_legacy_v3_and_v2_duplicate_read_semantic
     assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
 
     with connect() as con:
-        v4_batch_id = con.execute(
+        current_batch_id = con.execute(
             "SELECT score_batch_id FROM candidates WHERE id=?", (cid,)
         ).fetchone()[0]
-        v4_loaded = load_scoring_batch(con, v4_batch_id)
+        current_loaded = load_scoring_batch(con, current_batch_id)
 
-    assert SCORING_POLICY_VERSION == "rank-candidates-source-confidence-era-gated-v4"
-    assert v4_loaded["decision"]["policy"]["version"] == SCORING_POLICY_VERSION
-    v4_out = v4_loaded["decision"]["candidate_outputs"][0]
-    assert "You rated a book by this author highly" in v4_out["explanation"]
-    assert not any("mixed ratings" in line for line in v4_out["explanation"])
-    v4_verify = verify_scoring_batch_replay(v4_loaded)
-    assert v4_verify["matches_archived"] is True
-    assert v4_verify["max_score_drift"] == 0.0
+    assert SCORING_POLICY_VERSION == "rank-candidates-rating-preferences-v5"
+    assert current_loaded["decision"]["policy"]["version"] == SCORING_POLICY_VERSION
+    current_out = current_loaded["decision"]["candidate_outputs"][0]
+    assert "You rated a book by this author highly" in current_out["explanation"]
+    assert not any("mixed ratings" in line for line in current_out["explanation"])
+    current_verify = verify_scoring_batch_replay(current_loaded)
+    assert current_verify["matches_archived"] is True
+    assert current_verify["max_score_drift"] == 0.0
 
     vector_map = {
         (item["entity_type"], int(item["entity_id"])): np.frombuffer(
             bytes(item["vector_bytes"]), dtype="<f4"
         )
-        for item in v4_loaded["decision"]["vectors"]
+        for item in current_loaded["decision"]["vectors"]
     }
 
     for legacy_version, legacy_authors, legacy_read_id in (
+        ("rank-candidates-source-confidence-era-gated-v4", False, False),
         ("rank-candidates-source-confidence-era-gated-v3", False, True),
         ("rank-candidates-source-confidence-era-gated-v2", True, True),
     ):
@@ -2170,7 +2200,7 @@ def test_scoring_batch_replay_preserves_legacy_v3_and_v2_duplicate_read_semantic
             json.dumps(
                 {
                     k: v
-                    for k, v in v4_loaded["decision"].items()
+                    for k, v in current_loaded["decision"].items()
                     if k != "vectors" and not k.startswith("_")
                 }
             )
@@ -2183,8 +2213,9 @@ def test_scoring_batch_replay_preserves_legacy_v3_and_v2_duplicate_read_semantic
             [vector_map[("candidate", int(c["id"]))] for c in archived_decision["candidate_inputs"]],
             legacy_author_keys=legacy_authors,
             legacy_read_identity=legacy_read_id,
+            rating_preferences=False,
         )[0]
-        assert expected_ranked["score"] < v4_out["score"]
+        assert expected_ranked["score"] < current_out["score"]
         archived_decision["candidate_outputs"] = [
             {
                 "candidate_id": int(expected_ranked["id"]),
@@ -2196,7 +2227,7 @@ def test_scoring_batch_replay_preserves_legacy_v3_and_v2_duplicate_read_semantic
                 "explanation": list(expected_ranked["explanation"]),
             }
         ]
-        archived_decision["vectors"] = v4_loaded["decision"]["vectors"]
+        archived_decision["vectors"] = current_loaded["decision"]["vectors"]
         replay_check = verify_scoring_batch_replay(archived_decision)
         assert replay_check["matches_archived"] is True
         assert replay_check["max_score_drift"] == 0.0
@@ -4384,3 +4415,53 @@ def test_identical_rescore_reuses_the_stored_scoring_batch(database):
         con.execute("UPDATE candidates SET status='maybe_later'")
     assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
     assert len(batches()) == 3
+
+
+def test_private_outcome_report_uses_archived_scores_only(database, monkeypatch):
+    from datetime import timedelta
+    from afterword_engine.learning import create_recommendation_run, record_event_in_connection
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import compare_scoring_outcomes as audit
+
+    _, _, _, cid = _create_production_shape(database)
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with connect() as con:
+        served = _served_candidate(con, cid)
+        evidence = build_decision_evidence(
+            con, base_pool=[served], personalized_pool=[served], final_pool=[served],
+            interaction_events=[], cached_vectors={cid: np.array([0.7, 0.4, 0.2], dtype=np.float32)},
+            ranking_metadata={}, discovery_slate_metadata={}, request_context={},
+        )
+    run = create_recommendation_run([served], decision_evidence=evidence)
+    path = Path(database)
+    empty = audit.report(path)
+    assert empty["discovery_impressions"] == 1
+    assert not empty["save_vs_pass"]["negative_impressions"]
+    assert not empty["save_vs_pass"]["positive_impressions"]
+    with transaction() as con:
+        feedback = con.execute(
+            "INSERT INTO feedback(candidate_id,action) VALUES(?,'save')", (cid,),
+        ).lastrowid
+        record_event_in_connection(
+            con, event_key=f"feedback:{feedback}", candidate_id=cid,
+            event_type="save", source="ui", run_id=run,
+            occurred_at=(datetime.now(UTC) + timedelta(minutes=2)).isoformat(),
+            label=1.0, label_kind="explicit_feedback", confidence=0.8,
+        )
+        # A later score or opinion in the mutable catalog is not an input.
+        con.execute("UPDATE candidates SET score=0,score_batch_id=NULL WHERE id=?", (cid,))
+        con.execute("UPDATE reads SET rating=1")
+    before = hashlib.sha256(path.read_bytes()).digest()
+    report = audit.report(path)
+    assert hashlib.sha256(path.read_bytes()).digest() == before
+    assert report["save_vs_pass"]["positive_impressions"] == 1, report
+    assert report["save_vs_pass"]["excluded"] == {}
+    assert "ips_auc" not in report["save_vs_pass"]
+    assert report["rating_4plus"]["labeled_impressions"] == 0
+    encoded = json.dumps(report)
+    assert run not in encoded and served["title"] not in encoded and served["author"] not in encoded
+    with transaction() as con:
+        purge_recommendation_evidence(con, run_ids=[run])
+    purged = audit.report(path)
+    assert purged["save_vs_pass"]["labeled_impressions"] == 0

@@ -152,6 +152,48 @@ def test_a_few_new_books_wait_but_a_large_group_does_not(library, monkeypatch):
     assert llm_scoring.queue_llm_scoring_if_needed()
 
 
+def test_only_unchanged_books_receive_predictions_when_catalog_changes_in_flight(library):
+    def correct_books(_):
+        with transaction() as con:
+            con.execute("UPDATE candidates SET author='Actual Author' WHERE title='Alpha'")
+            con.execute("UPDATE candidates SET title='Different Book' WHERE title='Beta'")
+
+    result = refresh(api([], [(1, 5.0), (2, 2.0), (3, 4.0)], on_request=correct_books))
+    assert result["scored"] == 1
+    assert result["score_job_id"]
+    assert [r["candidate_id"] for r in rows("SELECT candidate_id FROM predicted_ratings")] == [library["Gamma"]]
+    assert spent() > 0  # The provider still processed the batch.
+
+
+def test_reused_ids_do_not_keep_or_receive_another_books_predictions(library):
+    def replace_all(_):
+        with transaction() as con:
+            con.execute("DELETE FROM candidates")
+            con.executemany(
+                "INSERT INTO candidates(id,title,author,status,normalized_key) "
+                "VALUES(?,?,'Another Writer','recommended',?)",
+                [(i, f"Replacement {i}", str(i)) for i in library.values()],
+            )
+
+    result = refresh(api([], [(1, 5.0), (2, 1.0)], on_request=replace_all))
+    assert result["scored"] == 0
+    assert "score_job_id" not in result
+    assert not rows("SELECT 1 FROM predicted_ratings")
+    assert not rows("SELECT 1 FROM jobs WHERE kind='score'")
+    assert spent() > 0
+
+
+def test_catalog_identity_change_retires_prediction_but_metadata_and_case_edits_keep_it(library):
+    refresh(api([], [(1, 5.0), (2, 2.0), (3, 4.0)]))
+    with transaction() as con:
+        con.execute("UPDATE candidates SET title='Corrected Title' WHERE title='Alpha'")
+        con.execute("UPDATE candidates SET author='Different Author' WHERE title='Beta'")
+        con.execute("UPDATE candidates SET title=' GAMMA ', author='Gamma author', description='New summary' "
+                    "WHERE title='Gamma'")
+    assert [r["candidate_id"] for r in rows("SELECT candidate_id FROM predicted_ratings")] == [library["Gamma"]]
+    assert llm_scoring.queue_llm_scoring_if_needed() is None  # Keep the normal small-batch throttle.
+
+
 def test_a_failed_refresh_keeps_the_earlier_prediction(library, monkeypatch):
     refresh(api([], [(1, 4.5), (2, 3.0), (3, 2.0)]))
     monkeypatch.setattr(llm_scoring, "REFRESH_AFTER_RATINGS", 0)
@@ -473,6 +515,35 @@ def test_unusable_responses_are_paid_for_but_not_saved(library):
     assert result["scored"] == 0
     assert "score_job_id" not in result
     assert spent() > 0
+
+
+def test_ambiguous_book_numbers_never_replace_another_prediction(library):
+    requests = []
+    # A boolean compares equal to the first book number in Python. Two
+    # predictions for book two conflict, while book three is unambiguous.
+    result = refresh(api(requests, [(True, 5), (2, 1), (3, 4.5), (2, 4)]))
+    assert result["scored"] == 1
+    assert rows("SELECT candidate_id,predicted_rating FROM predicted_ratings WHERE predicted_rating IS NOT NULL") == [
+        {"candidate_id": library["Gamma"], "predicted_rating": 4.5}
+    ]
+    assert refresh(api(requests, []))["skipped"] == "nothing_to_score"
+    assert len(requests) == 1
+
+
+def test_new_rating_without_decision_history_replaces_an_old_save_estimate(library, monkeypatch):
+    with transaction() as con:
+        con.executemany(
+            "INSERT INTO predicted_ratings(candidate_id,predicted_rating,save_chance,model,history_size) "
+            "VALUES(?,2.5,85,?,250)", [(i, MODEL) for i in library.values()],
+        )
+    monkeypatch.setattr(llm_scoring, "MIN_PENDING_BOOKS", 1)
+    requests = []
+    assert refresh(api(requests, [(1, 4.5)]))["scored"] == 1
+    assert "PAST DECISIONS" not in requests[0]["messages"][0]["content"][0]["text"]
+    saved = rows("SELECT predicted_rating,save_chance FROM predicted_ratings ORDER BY candidate_id")
+    assert saved[0] == {"predicted_rating": 4.5, "save_chance": None}
+    # Unanswered requests retain their previous paired estimates.
+    assert saved[1:] == [{"predicted_rating": 2.5, "save_chance": 85}] * 2
 
 
 @pytest.mark.parametrize(

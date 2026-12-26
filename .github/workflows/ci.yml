@@ -399,10 +399,15 @@ jobs:
             python /tmp/community_smoke.py
           docker exec -i bookward-smoke-engine python - <<'PY'
           import os
+          from importlib.resources import files
           from pathlib import Path
           from afterword_engine import backups, profiles
+          from afterword_engine.book_reference import load_book_reference
           from afterword_engine.config import settings
           from afterword_engine.tenancy import profile_scope
+
+          assert load_book_reference() is not None
+          assert files("afterword_engine").joinpath("reference", "NOTICE.md").is_file()
 
           assert os.environ.get("AFTERWORD_BACKUP_DIR") == "/backups"
           assert settings.backup_dir == "/backups"

@@ -97,14 +97,16 @@ def test_read_metadata_job_drains_batches_and_negative_caches_mismatches(databas
     first = asyncio.run(handle_job("read_metadata"))
     assert first["checked"] == 5
     assert first["remaining"] == 2
-    assert first["score_job_id"] is None
-    assert row("SELECT COUNT(*) count FROM jobs WHERE kind='score'")["count"] == 0
+    assert first["score_job_id"] is not None  # verified subjects can now change a ranking
+    assert row("SELECT COUNT(*) count FROM jobs WHERE kind='score'")["count"] == 1
 
     second = asyncio.run(handle_job("read_metadata"))
     third = asyncio.run(handle_job("read_metadata"))
     assert second["checked"] == 2
     assert second["remaining"] == 0
     assert third["checked"] == 0
+    assert third["score_job_id"] is None
+    assert row("SELECT COUNT(*) count FROM jobs WHERE kind='score'")["count"] == 1
     assert len(calls) == 7
 
     reads = rows(
@@ -4554,3 +4556,113 @@ def test_refresh_read_metadata_clears_hard_contradictions_and_resets_lookup_atte
         "openlibrary_lookup_attempted_at": stamped_at,
     }
 
+
+
+def test_verified_genres_affect_scores_cache_and_replay_without_changing_embeddings(database, monkeypatch):
+    from afterword_engine.embeddings import LocalHashingEmbedder
+    from afterword_engine.scoring import document, score_all, _prepare_single_book_scoring_item
+    from afterword_engine.scoring_evidence import load_scoring_batch, verify_scoring_batch_replay
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.executemany(
+            "INSERT INTO reads(title,author,rating,isbn,source) VALUES(?,?,?,?,'test')",
+            [
+                ("Night Bloom", "R. Green", 5, "9780307474278"),
+                ("Afternoon", "D. Fields", 5, "9780061120084"),
+                ("Journey South", "B. Singh", 1, ""),
+            ],
+        )
+        source_id = con.execute("SELECT id FROM sources WHERE url='builtin://upcoming'").fetchone()[0]
+        candidate_id = con.execute(
+            "INSERT INTO candidates(title,author,description,genres,status,normalized_key,source_id) "
+            "VALUES('The Spring','M. Ford','A grounded description.',?,'new','spring',?)",
+            (json.dumps(["Literary fiction"]), source_id),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.90 WHERE candidate_id=?",
+            (candidate_id,),
+        )
+
+    async def resolve(title, author, *, isbn13="", **kwargs):
+        result = _catalog_result(title, author, isbn13)
+        result["release_date"] = ""
+        result["date_kind"] = "unknown"
+        return result
+
+    monkeypatch.setattr(ingestion, "resolve_book_metadata", resolve)
+    before = engine_main._load_reading_history_rater_inputs()[1]
+    embedder = LocalHashingEmbedder()
+    assert asyncio.run(score_all(embedder=embedder)) == 1
+    baseline = row("SELECT score FROM candidates")["score"]
+    first = asyncio.run(handle_job("read_metadata"))
+    assert first["score_job_id"] is not None
+    after = engine_main._load_reading_history_rater_inputs()[1]
+    assert [item.get("catalog_subjects") for item in after] == [
+        ["Literary fiction"], ["Literary fiction"], None,
+    ]
+    assert [document(item) for item in before] == [document(item) for item in after]
+    assert engine_main._rated_read_state_digest(before) != engine_main._rated_read_state_digest(after)
+    _prepare_single_book_scoring_item(before, {"title": "Another"}, None)
+    assert [item.get("catalog_subjects") for item in before] == [item.get("catalog_subjects") for item in after]
+
+    assert asyncio.run(score_all(embedder=embedder)) == 1
+    result = row("SELECT score,explanation,score_batch_id FROM candidates")
+    assert result["score"] > baseline
+    assert "Literary fiction" in result["explanation"]
+    with transaction() as con:
+        con.execute("DELETE FROM read_metadata")
+        con.execute("DELETE FROM metadata_field_provenance WHERE entity_type='read'")
+        evidence = load_scoring_batch(con, result["score_batch_id"])
+    rated = evidence["decision"]["rated_read_inputs"]
+    assert rated[0]["catalog_subjects"] == ["Literary fiction"]
+    assert "metadata_provenance" not in rated[0]
+    assert verify_scoring_batch_replay(evidence)["matches_archived"] is True
+    assert asyncio.run(score_all(embedder=embedder)) == 1
+    assert row("SELECT score FROM candidates")["score"] == baseline
+
+
+def test_only_current_verified_rating_subjects_are_attached(database, monkeypatch):
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title,author,rating,isbn,source) "
+            "VALUES('Linden','J. White',4,'9780307474278','test')"
+        )
+
+    async def resolve(title, author, *, isbn13="", **kwargs):
+        return _catalog_result(title, author, isbn13)
+
+    monkeypatch.setattr(ingestion, "resolve_book_metadata", resolve)
+    # A single favorite has zero variance, but its verified topics still
+    # affect the local ranker. Refresh once, then leave stable scores alone.
+    refresh = asyncio.run(handle_job("read_metadata"))
+    assert refresh["updated"] == 1
+    assert refresh["score_job_id"] is not None
+    assert asyncio.run(handle_job("read_metadata"))["score_job_id"] is None
+    with transaction() as con:
+        read = dict(con.execute("SELECT * FROM reads").fetchone())
+        ingestion.attach_verified_read_subjects(con, [read])
+        assert read["catalog_subjects"] == ["Literary fiction"]
+        for change in ({"isbn": "9780061120084"}, {"title": "Wrong"}, {"exclude_from_recommendations": 1}):
+            stale = {**read, **change}
+            ingestion.attach_verified_read_subjects(con, [stale])
+            assert "catalog_subjects" not in stale
+        for mutation in (
+            "UPDATE read_metadata SET genres='[\"History\"]'",
+            "UPDATE read_metadata SET identity_hash='stale'",
+            "UPDATE read_metadata SET identity_evidence='[]'",
+            "UPDATE read_metadata SET identity_evidence=json_set(identity_evidence,'$.isbn_sha256','old')",
+            "UPDATE read_metadata SET identity_provider='openlibrary'",
+            "UPDATE read_metadata SET metadata_provenance='{}'",
+            "UPDATE metadata_field_provenance SET confidence=0.8",
+            "UPDATE metadata_field_provenance SET provider_id='wrong'",
+            "DELETE FROM metadata_field_provenance WHERE field='genres'",
+        ):
+            con.execute("SAVEPOINT mutate")
+            con.execute(mutation)
+            ingestion.attach_verified_read_subjects(con, [read])
+            assert "catalog_subjects" not in read, mutation
+            con.execute("ROLLBACK TO mutate")
+            con.execute("RELEASE mutate")

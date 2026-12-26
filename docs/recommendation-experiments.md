@@ -1,11 +1,12 @@
 # Recommendation experiments and findings
 
-Last reviewed: November 15, 2026. Current implementation baseline: main `69a754b` (PRs #199–#210). This is the central record of completed recommendation experiments, corrections, and historical proposals. Operational guides remain separate. Private captures, individual books, ratings, vectors, and judgments remain outside Git; aggregate JSON reports and executable evaluators remain available where already tracked.
+Last reviewed December 25, 2026. This is the central record of completed recommendation experiments, corrections, and historical proposals. Operational guides remain separate. Private captures, individual books, ratings, vectors, and judgments remain outside Git; aggregate JSON reports and executable evaluators remain available where already tracked.
 
 ## Current decisions
 
 | Area | Decision and evidence |
 | --- | --- |
+| Personal ranking and discovery (December 25, 2026) | The [reader ranking evaluation](reader-ranking.md) compares v5 with v4 on Goodbooks, Amazon Books, Kindle Store and Book-Crossing. It tests rating order, discovery, Find similar and backlist retrieval separately. Checks include shuffled ratings, additional readers for the revised embedding policy, long histories and a fixed 2021 inventory. The reference covers few newer books. Amazon Books results include more low-rated picks on the default model. Live reader outcomes remain unknown. |
 | Candidate pool & identity hygiene (P1–P3, PRs #199–#201, #210) | Shipped Google Books 429 circuit-breaker and quarantine recovery (recovered 371 candidates), canonical work deduplication with numeric/word title aliases (`"1984"` <-> `"Nineteen Eighty-Four"`) plus leading-article stripping (`a`/`an`/`the` on 4+ word titles), and automatic demotion of `recommended` rows from disabled/non-accepted sources (57 -> 0). |
 | Organic-read benchmark (E1, PR #202) | Shipped `scripts/evaluate_organic_reads.py`. On 25 post-launch organic reads (`2026-09-21` onward), 13 (`52.0%`) were present in the candidate pool and 10 had pre-read scores: high-rated reads (`>=4★`, `n=4`) had median rank `7.0` (`Hit@8=2/4`, `Hit@24=3/4`, `MRR=0.3426`) vs low/mid-rated reads (`<=3★`, `n=6`) at median rank `40.5` (`Hit@8=1/6`, `Hit@24=2/6`, `MRR=0.0517`). |
 | Impression fatigue & tail exploration (E2 + E3, PRs #203, #210) | E2 kept with calibrated defaults: historical audit of 57 `save`/`librarr_import` events (30 unique books) showed `49.1%` (`28/57`) occurred on visible day 2 or 3, so defaults were relaxed from `grace_days=1, penalty=1.5/day, max=9.0` to `grace_days=3, penalty=0.75/day, max=4.5`. E3 (`epsilon_tail_explore`) kept opt-in (`EXPLORATION_ENABLED=false`, `stable_top_k=8`) because unconstrained tail shuffling degraded slot #5 quality on 15% of requests. |
@@ -39,6 +40,7 @@ The original audit below predates delivery. PR #136 preserved valid ISBNs; #141 
 
 ## Study index
 
+- [Personal ranking and discovery, December 25, 2026](reader-ranking.md)
 - [Recommendation quality study](#recommendation-quality)
 - [Already-read eligibility audit and repair](#already-read-exclusion-audit-2026-10-03)
 - [Association source identity correction](#association-source-identity)

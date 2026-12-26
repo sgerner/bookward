@@ -451,6 +451,16 @@ def test_isbnless_read_with_imported_work_id_is_selected_and_enriched_by_refresh
         "description": "A human envoy visits the winter planet Gethen.",
     }
     assert ingestion.read_metadata_refresh_remaining() == 0
+    with transaction() as con:
+        rated = [dict(item) for item in con.execute("SELECT * FROM reads ORDER BY id")]
+        ingestion.attach_verified_read_subjects(con, rated)
+        assert rated[0]["catalog_subjects"] == ["Science fiction", "Hugo Award"]
+        assert "catalog_subjects" not in rated[1]
+        con.execute("UPDATE read_metadata SET verified_work_id='/works/OL123W'")
+        ingestion.attach_verified_read_subjects(con, rated)
+        assert all("catalog_subjects" not in read for read in rated)
+
+
 @respx.mock
 def test_refresh_read_work_identities_verifies_title_and_author_and_preserves_read_metadata(
     database, monkeypatch

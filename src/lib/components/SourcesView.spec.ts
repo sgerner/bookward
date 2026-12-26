@@ -96,12 +96,16 @@ const createReaderData = (sources: PageSource[]): ReaderPageData =>
     profile: baseProfile,
   }) as unknown as ReaderPageData;
 
-const renderSourcesView = (formState: FormState, sources: PageSource[] = [sampleSource]) =>
+const renderSourcesView = (
+  formState: FormState,
+  sources: PageSource[] = [sampleSource],
+  profile: PageProfile = baseProfile,
+) =>
   render(SourcesView, {
     props: {
       data: createReaderData(sources),
       sources,
-      profile: baseProfile,
+      profile,
       formState,
       activeView: "sources",
       defaultSourceEnabled: true,
@@ -504,6 +508,55 @@ describe("SourcesView OPML export scope & filtered bulk pause/resume controls", 
     expect(body).toContain("Browse in Discover");
     expect(body).not.toContain('href="/?source=19"');
     expect(body).not.toContain('data-browse-source="19"');
+  });
+});
+
+describe("SourcesView rating picks", () => {
+  it("omits the preview when community ratings are disabled and blocks stale results", () => {
+    const profile = { ...baseProfile, community_ratings_enabled: false };
+    const browse = renderSourcesView({ ratingPicks: [] }, [], profile);
+    expect(browse.body).toContain("Community ratings are disabled");
+    expect(browse.body).not.toContain("Preview suggestions");
+    const { body } = renderSourcesView(
+      { opmlImport: { imported: 0, duplicates: 0, skipped: 0, skipReasons: [] } },
+      [],
+      profile,
+    );
+    expect(body).toContain("import-mode-tab-paste");
+    expect(body).not.toContain("import-mode-tab-ratings");
+  });
+
+  it("reviews titles, authors and flags before allowing any import", () => {
+    const { body } = renderSourcesView({
+      ratingPicks: [{
+        key: "a".repeat(20), title: "Earth & Sky", author: "A. Reader",
+        reason: "Linked to “Wind & Water” through community ratings.",
+        genres: ["fantasy", "classics"], matched_content_warnings: ["war"],
+      }],
+    });
+    expect(body).toContain('action="?/previewRatingPicks"');
+    expect(body).toContain('aria-labelledby="import-mode-tab-ratings"');
+    expect(body).toContain("Earth &amp; Sky");
+    expect(body).toContain("Linked to “Wind &amp; Water” through community ratings.");
+    expect(body).toContain("A. Reader");
+    expect(body).toContain("fantasy · classics");
+    expect(body).toContain("Flagged for war");
+    expect(body).toContain("0 of 1 selected");
+    expect(body).toContain('name="ratingBook"');
+    expect(body).toContain('name="fromRatings" value="1"');
+    expect(body).toMatch(/<button[^>]*disabled[^>]*>[^]*?Import selected books/);
+    expect(body).toContain("CC BY-SA 4.0");
+  });
+
+  it("offers a way forward for no matches and keeps failures visible in the right tab", () => {
+    const empty = renderSourcesView({ ratingPicks: [] }).body;
+    expect(empty).toContain("Try rating more books you enjoyed.");
+    expect(empty).not.toContain("Import selected books");
+    const failure = renderSourcesView({
+      ratingPicksError: true, error: true, message: "Your suggestions changed.",
+    }).body;
+    expect(failure).toContain("Your suggestions changed.");
+    expect(failure).toContain('action="?/previewRatingPicks"');
   });
 });
 

@@ -11658,6 +11658,59 @@ describe("page actions", () => {
     ).toBe(true);
   });
 
+  it("previews rating picks server-side and sends only selected keys and the list name for import", async () => {
+    const book = {
+      key: "0123456789abcdef0123", title: "Dune", author: "Frank Herbert",
+      reason: "You rated another book by this author highly.",
+      genres: ["science fiction"], matched_content_warnings: ["war"],
+    };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ items: [{ ...book, privateField: 123 }] }))
+      .mockResolvedValueOnce(Response.json({ id: 41, imported: 1, job_id: 26 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const preview = await actions.previewRatingPicks!({} as never);
+    expect(fetchMock.mock.calls[0][0]).toContain("/api/sources/ratings/preview");
+    expect(fetchMock.mock.calls[0][1].method).toBe("POST");
+    expect(preview).toEqual({ ratingPicks: [book], message: "1 suggestion ready to review." });
+    const form = new FormData();
+    form.set("name", "  My picks  ");
+    form.set("fromRatings", "1");
+    form.append("ratingBook", book.key);
+    form.set("text", "Different title by A. Reader");
+    const imported = await actions.pasteSource!({
+      request: new Request("http://afterword.test/?/pasteSource", { method: "POST", body: form }),
+    } as never);
+    expect(fetchMock.mock.calls[1][0]).toMatch(/\/api\/sources\/ratings$/);
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ name: "My picks", keys: [book.key] });
+    expect(imported).toEqual({
+      message: "Imported 1 book from My picks.", job_id: "26",
+      ratingListImport: { id: 41, name: "My picks", imported: 1 },
+    });
+  });
+
+  it("rejects empty, invalid or repeated rating picks and preserves stale suggestion errors", async () => {
+    const key = "a".repeat(20);
+    const fetchMock = vi.fn().mockResolvedValue(
+      Response.json({ detail: "Your suggestions changed." }, { status: 409 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const submit = (keys: string[]) => {
+      const form = new FormData();
+      form.set("fromRatings", "1");
+      for (const k of keys) form.append("ratingBook", k);
+      return actions.pasteSource!({
+        request: new Request("http://afterword.test/?/pasteSource", { method: "POST", body: form }),
+      } as never);
+    };
+    for (const keys of [[], ["invalid"], [key, key], Array.from({ length: 21 }, (_, i) => String(i).padStart(20, "0"))]) {
+      expect(await submit(keys)).toMatchObject({ status: 400, data: { ratingPicksError: true } });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await submit([key])).toMatchObject({
+      status: 409, data: { ratingPicksError: true, message: "Your suggestions changed." },
+    });
+  });
+
   it("returns job_id, delta.sourceUpsert, and pastedSourceImport from pasteSource", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(

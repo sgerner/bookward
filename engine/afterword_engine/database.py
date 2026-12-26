@@ -204,6 +204,8 @@ STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_MARKER = (
     "-- DYNAMIC_BACKFILL_STRANDED_BOOK_COPIES_V86"
 )
 BOOK_COMPONENTS_MIGRATION_VERSION = 87
+PREDICTION_IDENTITY_MIGRATION_VERSION = 88
+CATALOG_RATING_MIGRATION_VERSION = 89
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3212,6 +3214,27 @@ MIGRATIONS = [
         BEGIN
             DELETE FROM book_components WHERE id = NEW.id;
         END;
+        """,
+    ),
+    (
+        PREDICTION_IDENTITY_MIGRATION_VERSION,
+        """
+        -- A catalog correction can replace the author without changing the row id.
+        -- Keep paid predictions through routine metadata and display-case edits.
+        CREATE TRIGGER IF NOT EXISTS predicted_ratings_clear_on_identity_change
+        AFTER UPDATE OF title,author ON candidates
+        WHEN trim(OLD.title) != trim(NEW.title) COLLATE NOCASE
+          OR trim(OLD.author) != trim(NEW.author) COLLATE NOCASE
+        BEGIN
+            DELETE FROM predicted_ratings WHERE candidate_id=OLD.id;
+        END;
+        """,
+    ),
+    (
+        CATALOG_RATING_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidate_quality ADD COLUMN catalog_rating TEXT
+            CHECK(catalog_rating IS NULL OR json_valid(catalog_rating));
         """,
     ),
 ]

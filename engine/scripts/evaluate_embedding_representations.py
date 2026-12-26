@@ -35,23 +35,11 @@ sys.path[:0] = [str(SCRIPTS), str(ENGINE)]
 
 from afterword_engine.identity import read_metadata_identity_hash
 from afterword_engine.ingestion import _clean_text
-from afterword_engine.ranking import (
-    _KERNEL_ESS_PRIOR,
-    _KERNEL_FULL_HISTORY,
-    _KERNEL_NEIGHBORS,
-    _KERNEL_POWER,
-    _KERNEL_SCORE_PER_STAR,
-    _RECENCY_SCORE_PER_STAR,
-    _RECENCY_TIMESCALE_YEARS,
-    _metadata_confidence,
-    _read_day,
-    _top_weighted,
-    rank_candidates,
-)
+from afterword_engine.ranking import rank_candidates
 from afterword_engine.scoring import document
 from afterword_engine.subjects import normalize_subjects
 from evaluate_next_five import development_folds as frozen_development_folds
-from evaluate_ordinal_interests import BASE_NAMES, history_components
+from evaluate_ordinal_interests import BASE_NAMES, history_components, history_components_from_similarities
 from evaluate_ranking import load_corpus, ndcg_at_k, prepare, tail_metrics_at_k
 
 QWEN_MODEL = "qwen3-embedding:4b"
@@ -561,7 +549,7 @@ async def ollama_vectors(texts: list[str], *, model: str, expected_digest: str) 
     started = time.perf_counter()
     result: list[list[float]] = []
     memory_before: dict[str, int] = {}
-    async with httpx.AsyncClient(timeout=240) as client:
+    async with httpx.AsyncClient(timeout=240, trust_env=False) as client:
         tags = (await client.get("http://127.0.0.1:11434/api/tags")).raise_for_status()
         matches = [row for row in tags.json().get("models", []) if row.get("name") == model]
         if len(matches) != 1 or not str(matches[0].get("digest", "")).startswith(expected_digest[:12]):
@@ -921,76 +909,6 @@ def capped_residual_predictions(
     if not np.isfinite(output).all():
         raise ValueError("capped residual output is incomplete")
     return output
-
-
-def history_components_from_similarities(
-    history: list[dict],
-    query: list[dict],
-    similarities: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Apply the production history components to a precomputed cosine matrix."""
-    sims = np.asarray(similarities, dtype=np.float32)
-    if sims.shape != (len(query), len(history)) or not np.isfinite(sims).all():
-        raise ValueError("cosine matrix does not align with history and query rows")
-    ratings = np.asarray([float(item.get("rating") or 0) for item in history], dtype=np.float64)
-    days = np.asarray([
-        _read_day(item.get("read_at")).toordinal() if _read_day(item.get("read_at")) else np.nan
-        for item in history
-    ], dtype=np.float64)
-    positive = ratings >= 4
-    negative = (ratings > 0) & (ratings <= 2)
-    global_mean = float(ratings.mean()) if len(ratings) else 3.0
-    author_ratings: dict[str, list[float]] = defaultdict(list)
-    from afterword_engine.identity import book_identity
-    for item, rating in zip(history, ratings):
-        author_ratings[book_identity("", item.get("author", ""))].append(float(rating))
-    X = np.zeros((len(query), len(BASE_NAMES)), dtype=np.float64)
-    scores = np.zeros(len(query), dtype=np.float64)
-    for row, candidate in enumerate(query):
-        sim = sims[row].astype(np.float64)
-        pos, neg = sim[positive], sim[negative]
-        pos_top = float(_top_weighted(pos[None, :], default=.25)[0]) if len(pos) else .25
-        pos_max = float(np.max(pos)) if len(pos) else .25
-        neg_max = float(np.max(neg)) if len(neg) else 0.0
-        neg_top = float(_top_weighted(neg[None, :], default=0.0)[0]) if len(neg) else 0.0
-        if len(sim) and np.any(sim > 0):
-            neighbors = np.argsort(-sim, kind="stable")[:min(_KERNEL_NEIGHBORS, len(sim))]
-            weights = (np.maximum(sim[neighbors], 0.0) + 1e-8) ** _KERNEL_POWER
-            kernel = float(np.dot(weights, ratings[neighbors]) / weights.sum())
-            ess = float(weights.sum() ** 2 / np.dot(weights, weights))
-            neighbor_days = days[neighbors]
-            known = np.isfinite(neighbor_days)
-            if known.any():
-                ages = np.maximum(0.0, (neighbor_days[known].max() - neighbor_days) / 365.25)
-                ages[~known] = np.median(ages[known])
-                recent_weights = weights * np.exp(-ages / _RECENCY_TIMESCALE_YEARS)
-                recent = float(np.dot(recent_weights, ratings[neighbors]) / recent_weights.sum())
-            else:
-                recent = kernel
-            local = neighbors[:min(5, len(neighbors))]
-            local_weights = np.maximum(sim[local], 0.0) + 1e-4
-            local_rating = float(np.dot(local_weights, ratings[local]) / local_weights.sum())
-        else:
-            kernel = recent = global_mean
-            local_rating = 3.0
-            ess = 0.0
-        from afterword_engine.identity import book_identity
-        values = author_ratings.get(book_identity("", candidate.get("author", "")), [])
-        author_mean = float(np.mean(values)) if values else global_mean
-        author_delta = ((len(values) * author_mean + 5 * global_mean) / (len(values) + 5) - global_mean) if values else 0.0
-        count = len(history)
-        kernel_strength = _KERNEL_SCORE_PER_STAR * min(1.0, count / _KERNEL_FULL_HISTORY)
-        recency_strength = _RECENCY_SCORE_PER_STAR * min(1.0, count / _KERNEL_FULL_HISTORY)
-        X[row] = (pos_top, pos_max, neg_max, neg_top, local_rating - 3.0,
-                  kernel - global_mean, recent - kernel, author_delta,
-                  global_mean - 3.0, np.log1p(count))
-        raw_score = (42.0 + 48.0 * pos_top - 24.0 * neg_max
-                     + 3.5 * (local_rating - 3.0) + 3.5 * author_delta
-                     + kernel_strength * (kernel - global_mean) * ess / (ess + _KERNEL_ESS_PRIOR)
-                     + recency_strength * (recent - kernel)
-                     + (float(candidate.get("source_weight") or 1.0) - 1.0) * 5.0)
-        scores[row] = np.clip(50.0 + _metadata_confidence(candidate) * (raw_score - 50.0), 0.0, 100.0)
-    return X, scores
 
 
 def _unfamiliar_mask(author_groups: np.ndarray, train_stop: int, stop: int) -> np.ndarray:

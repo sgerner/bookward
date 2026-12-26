@@ -10127,7 +10127,7 @@ def test_sub_one_star_storygraph_dislikes_enter_scoring_era_history_scores_and_r
     from pathlib import Path
     import sys
     from afterword_engine.embeddings import content_hash, get_embedder
-    from afterword_engine.main import _rated_publication_years, reading_history_scores
+    from afterword_engine.main import _rated_ranking_metadata, reading_history_scores
     from afterword_engine.publication_era_signal import _rating as era_rating
     from afterword_engine.ranking import rank_candidates
     from afterword_engine.scoring import document, score_all
@@ -10223,10 +10223,10 @@ def test_sub_one_star_storygraph_dislikes_enter_scoring_era_history_scores_and_r
     ).encode("utf-8")
     assert import_csv(dislikes_csv) == {"imported": 3, "source": "storygraph_csv"}
 
-    # All 3 sub-1-star dislikes are included in era signal, _rated_publication_years, score_all, and reading_history_scores.
+    # All 3 sub-1-star dislikes are included in era signal, _rated_ranking_metadata, score_all, and reading_history_scores.
     all_reads = rows("SELECT * FROM reads ORDER BY id")
     assert [era_rating(r) for r in all_reads] == [5.0, 5.0, 4.75, 5.0, 4.75, 0.25, 0.5, 0.75]
-    assert len(_rated_publication_years()) == 8
+    assert len(_rated_ranking_metadata()) == 8
 
     asyncio.run(score_all())
     penalized = row("SELECT score, explanation FROM candidates WHERE id=?", (cid,))

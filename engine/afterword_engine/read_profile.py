@@ -16,6 +16,8 @@ from .identity import (
     book_row_author_identity_keys_readonly,
     book_row_exact_and_prefix_match_keys,
 )
+from .lexical import WordHistory, vectors_use_local_words, vectors_use_semantic_model
+from .rating_preferences import RatingPreferences
 from .read_dates import _parse_read_datetime, read_day as _read_day
 
 
@@ -157,6 +159,9 @@ class ReadProfile:
     contributor_keys: tuple[frozenset[str], ...] = ()
     legacy_author_keys: bool = False
     legacy_read_identity: bool = False
+    preferences: RatingPreferences | None = None
+    words: WordHistory | None = None
+    semantic_interests: bool = False
 
     def __len__(self) -> int:
         return self.size
@@ -325,6 +330,12 @@ class ReadProfile:
             history_read_ids=history_read_ids,
             history_row_keys=history_row_keys,
             history_matcher=subset_matcher,
+            preferences=(
+                self.preferences.subset(idx_list, rating_values)
+                if self.preferences is not None else None
+            ),
+            words=self.words.subset(idx_list) if self.words is not None else None,
+            semantic_interests=self.semantic_interests,
             contributor_keys=contributor_keys,
             legacy_author_keys=self.legacy_author_keys,
             legacy_read_identity=self.legacy_read_identity,
@@ -503,12 +514,21 @@ def prepare_read_profile(
     read_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
     *,
     retain_full_rows: bool = True,
+    exact_words: bool | None = None,
+    semantic_interests: bool | None = None,
     skip_missing_vectors: bool = False,
     read_keys: Sequence[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None = None,
     legacy_author_keys: bool = False,
     legacy_read_identity: bool = False,
 ) -> ReadProfile:
     """Normalize read vectors, deduplicate exact and variant identities, and parse read dates once."""
+    if exact_words is None:
+        exact_words = not legacy_read_identity and not legacy_author_keys and vectors_use_local_words(read_vectors)
+    if semantic_interests is None:
+        semantic_interests = (
+            not exact_words and not legacy_read_identity and not legacy_author_keys
+            and vectors_use_semantic_model(read_vectors)
+        )
     resolved_reads, resolved_vectors, inferred_dims, resolved_keys = _resolve_read_inputs(
         reads,
         read_vectors,
@@ -803,6 +823,11 @@ def prepare_read_profile(
         history_read_ids=history_read_ids,
         history_row_keys=history_row_keys,
         history_matcher=history_matcher,
+        preferences=RatingPreferences.from_reads(
+            (entry[6] for entry in history), rating_values, title_interests=exact_words or semantic_interests,
+        ),
+        words=WordHistory.from_reads(entry[6] for entry in history) if exact_words and history else None,
+        semantic_interests=semantic_interests,
         contributor_keys=contributor_keys,
         legacy_author_keys=legacy_author_keys,
         legacy_read_identity=legacy_read_identity,
@@ -875,6 +900,9 @@ def rehydrate_read_profile_rows(
         history_read_ids=profile.history_read_ids,
         history_row_keys=profile.history_row_keys,
         history_matcher=profile.history_matcher,
+        preferences=profile.preferences,
+        words=profile.words,
+        semantic_interests=profile.semantic_interests,
         contributor_keys=profile.contributor_keys,
         legacy_author_keys=profile.legacy_author_keys,
         legacy_read_identity=profile.legacy_read_identity,

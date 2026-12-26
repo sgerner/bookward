@@ -27,5 +27,6 @@ scripts
 **/*.bookward-restore-in-progress.json*
 *.md
 **/*.md
+!afterword_engine/reference/NOTICE.md
 Dockerfile*
 .dockerignore

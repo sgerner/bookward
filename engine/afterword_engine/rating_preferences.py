@@ -1,0 +1,227 @@
+"""Reader-relative evidence from rated works, independent of the embedding provider."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+import math
+import threading
+import time
+from types import MappingProxyType
+from typing import Any
+
+import numpy as np
+
+from .identity import canonical_series_key, derive_series_metadata
+from .lexical import title_terms
+from .subjects import preference_subjects, resolve_subject_label
+
+
+# Pseudo-observations at this reader's average. A catalog label is weaker
+# evidence than an exact author or a series shared with that author.
+_AUTHOR_PRIOR = 2
+_SUBJECT_PRIOR = 8
+_AUTHOR_POINTS = 18
+_SERIES_POINTS = 18
+_SUBJECT_POINTS = 20
+_MAX_POINTS = 18
+
+
+def _interest(rating: float) -> int:
+    return 1 if rating >= 3.5 else -1 if rating <= 2.5 else 0
+
+
+def _series(book: Mapping[str, Any]) -> tuple[str, int]:
+    series = derive_series_metadata(book.get("title"), book.get("genres"))
+    volume = series.series_volume or ""
+    # Fractional volumes and generic "Book 2" labels cannot establish a
+    # whole-number sequence with a named series.
+    number = int(volume) if volume.isdecimal() and len(volume) <= 3 else 0
+    return canonical_series_key(series.series_name), number
+
+
+@dataclass(frozen=True, slots=True)
+class RatingPreferences:
+    """Features aligned with the deduplicated, rated rows of a ReadProfile."""
+
+    series: tuple[tuple[str, int], ...]
+    subjects: tuple[tuple[str, ...], ...]
+    totals: Mapping[str, tuple[int, float, int]]
+    titles: tuple[tuple[str, ...], ...]
+    title_support: Mapping[str, int]
+
+    @classmethod
+    def from_reads(
+        cls, reads: Iterable[Mapping[str, Any]], ratings: np.ndarray, *, title_interests: bool = False,
+    ) -> RatingPreferences:
+        series, subjects, titles = [], [], []
+        in_worker = threading.current_thread() is not threading.main_thread()
+        for i, read in enumerate(reads):
+            if in_worker and i and i % 64 == 0:
+                time.sleep(0.0002)
+            series.append(_series(read))
+            subjects.append(tuple(preference_subjects(read.get("catalog_subjects") or read.get("genres"))))
+            titles.append(title_terms(read.get("title")) if title_interests else ())
+        return cls._build(tuple(series), tuple(subjects), tuple(titles), ratings)
+
+    @classmethod
+    def _build(
+        cls,
+        series: tuple[tuple[str, int], ...],
+        subjects: tuple[tuple[str, ...], ...],
+        titles: tuple[tuple[str, ...], ...],
+        ratings: np.ndarray,
+    ) -> RatingPreferences:
+        totals: dict[str, tuple[int, float, int]] = {}
+        title_support: dict[str, int] = {}
+        for keys, terms, rating in zip(subjects, titles, ratings, strict=True):
+            sign = _interest(rating)
+            for key in keys:
+                count, total, support = totals.get(key, (0, 0.0, 0))
+                totals[key] = count + 1, total + float(rating), support + sign
+            for term in terms:
+                title_support[term] = title_support.get(term, 0) + sign
+        return cls(series, subjects, MappingProxyType(totals), titles, MappingProxyType(title_support))
+
+    def subset(self, indices: list[int], ratings: np.ndarray) -> RatingPreferences:
+        return self._build(
+            tuple(self.series[i] for i in indices),
+            tuple(self.subjects[i] for i in indices),
+            tuple(self.titles[i] for i in indices),
+            ratings,
+        )
+
+    def adjustment(
+        self,
+        candidate: Mapping[str, Any],
+        ratings: np.ndarray,
+        mean: float,
+        author_indices: Sequence[int],
+        excluded: Sequence[int],
+        *,
+        use_interests: bool = False,
+        semantic: bool = False,
+        stronger_dislike: bool = False,
+    ) -> tuple[float, str]:
+        """Pool signed deviations, removing the target from every sufficient statistic."""
+        size = len(ratings) - len(excluded)
+        if not size or (size < 2 and not use_interests and not author_indices):
+            return 0.0, ""
+        # A history can be all likes or all dislikes. Use the direction of
+        # those ratings where work-specific co-reading evidence is missing.
+        # Broad topics become ubiquitous in large libraries. Direct evidence
+        # about a particular author still matters as a reader adds books.
+        topic_weight = math.sqrt(16 / (16 + size)) if use_interests else 0.0
+        # Dense models already pick up same-author resemblance. Add only
+        # half the usual author bonus, and avoid promoting a weak match
+        # when a disliked book is closer than every liked one.
+        caution = semantic and stronger_dislike
+        author = sum(float(ratings[i]) - mean for i in author_indices)
+        author_points = _AUTHOR_POINTS * author / (len(author_indices) + _AUTHOR_PRIOR)
+        if use_interests and author_indices:
+            signs = {_interest(ratings[i]) for i in author_indices}
+            if 1 in signs and -1 not in signs and not caution:
+                author_points += 3 if semantic else 6
+            elif signs == {-1}:
+                author_points -= 4
+        series_points = 0.0
+        continuation = False
+        if author_indices:
+            name, volume = _series(candidate)
+            same_series = [i for i in author_indices if name and self.series[i][0] == name]
+            series_points = _SERIES_POINTS * sum(
+                float(ratings[i]) - mean for i in same_series
+            ) / (len(same_series) + _AUTHOR_PRIOR)
+            # Give an adjacent sequel some priority over a later installment.
+            # Missing history does not establish that a reader skipped a book.
+            if volume > 1 and same_series:
+                continuation = (
+                    max(self.series[i][1] for i in same_series) == volume - 1
+                    and all(ratings[i] >= 3.5 for i in same_series if self.series[i][1] == volume - 1)
+                )
+                if continuation:
+                    series_points += 4
+
+        topics: list[tuple[float, str]] = []
+        interests: list[tuple[int, str]] = []
+        topic_count = 0
+        if self.totals:
+            labels = candidate.get("genres") or candidate.get("catalog_subjects")
+            keys = preference_subjects(labels)
+            topic_count = len(keys)
+            for key, label in keys.items():
+                count, total, support = self.totals.get(key, (0, 0.0, 0))
+                for i in excluded:
+                    if key in self.subjects[i]:
+                        count -= 1
+                        total -= float(ratings[i])
+                        support -= _interest(ratings[i])
+                if topic_weight and support:
+                    interests.append((support, label))
+                if count >= 2:
+                    delta = (total - mean * count) / (count + _SUBJECT_PRIOR)
+                    topics.append((delta, label))
+        relative_points = (
+            _SUBJECT_POINTS * sum(delta for delta, _ in topics) / math.sqrt(len(topics))
+            if topics else 0.0
+        )
+        interest_points = 0.0
+        if interests:
+            net = sum(support for support, _ in interests) / math.sqrt(topic_count)
+            interest_points = topic_weight * max(-6, min(6, 2.5 * math.asinh(net)))
+            if caution:
+                interest_points = min(0.0, interest_points)
+        subject_points = relative_points + interest_points
+        # Title-only imports can lack every subject. A shared title word
+        # still matters when a long candidate synopsis dilutes its cosine.
+        # Let this weak cue decay faster than an actual shared subject.
+        title_points = 0.0
+        if topic_weight and self.title_support and (terms := title_terms(candidate.get("title"))):
+            overlap = 0.0
+            for term in terms:
+                support = self.title_support.get(term, 0)
+                for i in excluded:
+                    if term in self.titles[i]:
+                        support -= _interest(ratings[i])
+                overlap += math.asinh(support)
+            title_points = topic_weight ** 2 * max(-6, min(6, 4 * overlap / math.sqrt(len(terms))))
+            if caution:
+                title_points = min(0.0, title_points)
+        points = author_points + series_points + subject_points + title_points
+        points = min(_MAX_POINTS, max(-_MAX_POINTS, points))
+        if abs(points) < 0.05:
+            return 0.0, ""
+
+        # Use only the strongest agreeing reason. Author evidence also has
+        # its own existing explanation in the neighborhood ranker.
+        if continuation and points > 0 and series_points > 0:
+            reason = "You liked the previous numbered volume in this series"
+        elif abs(subject_points) > max(abs(series_points), abs(author_points)) and subject_points * points > 0:
+            if abs(interest_points) > abs(relative_points):
+                _, label = max(
+                    (item for item in interests if item[0] * points > 0),
+                    key=lambda item: abs(item[0]),
+                )
+                subject = resolve_subject_label(label)
+                reason = (
+                    f'You liked a book tagged “{subject}”'
+                    if points > 0 else f'Reduced: you rated a book tagged “{subject}” poorly'
+                )
+            else:
+                _, label = max(
+                    (item for item in topics if item[0] * points > 0),
+                    key=lambda item: abs(item[0]),
+                )
+                subject = resolve_subject_label(label)
+                reason = (
+                    f'Your ratings for “{subject}” are above your average'
+                    if points > 0 else f'Reduced: your ratings for “{subject}” are below your average'
+                )
+        elif abs(series_points) >= abs(author_points) and series_points * points > 0:
+            reason = (
+                "Your ratings for this series are above your average"
+                if points > 0 else "Reduced: your ratings for this series are below your average"
+            )
+        else:
+            reason = ""
+        return points, reason

@@ -46,7 +46,8 @@ from .tenancy import ProfileDeletedError
 
 
 LOGGER = logging.getLogger(__name__)
-SCORING_POLICY_VERSION = "rank-candidates-source-confidence-era-gated-v4"
+V5_SCORING_POLICY_VERSION = "rank-candidates-rating-preferences-v5"
+SCORING_POLICY_VERSION = V5_SCORING_POLICY_VERSION
 _LEGACY_AUTHOR_KEY_SCORING_POLICY_VERSIONS = frozenset(
     {
         "",
@@ -87,7 +88,7 @@ _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 READ_FIELDS = (
     "id", "title", "author", "additional_authors", "rating", "read_at", "isbn",
     "openlibrary_work_id", "genres", "description", "first_publication_year", "publication_work_id",
-    "exclude_from_recommendations",
+    "exclude_from_recommendations", "catalog_subjects",
 )
 IDENTITY_READ_FIELDS = (
     "id", "title", "author", "additional_authors", "isbn", "openlibrary_work_id",
@@ -103,7 +104,7 @@ CANDIDATE_FIELDS = (
     "quality_isbn13", "quality_isbn10", "quality_isbn_verified", "quality_audit_version",
     "flags_json", "score_batch_id", "first_publication_year", "publication_work_id",
     "llm_predicted_rating", "llm_save_chance", "llm_rating_adjustment",
-    "llm_save_adjustment", "llm_adjustment",
+    "llm_save_adjustment", "llm_adjustment", "book_reference", "catalog_rating",
 )
 
 
@@ -348,6 +349,8 @@ def build_scoring_batch_evidence(
     backend: str,
     model: str,
     scoring_batch_size: int,
+    exact_word_similarity: bool = False,
+    semantic_interests: bool = False,
     to_read_candidate_ids: Iterable[int] | None = None,
     read_document_hashes: Mapping[int, str] | None = None,
     candidate_document_hashes: Mapping[int, str] | None = None,
@@ -429,10 +432,16 @@ def build_scoring_batch_evidence(
                 _snapshot(item, READ_FIELDS, state=raw_state)
             )
         rated_read_snapshots = _TrackedList(rated_read_snapshots_list, state=raw_state)
+        from .book_reference import REFERENCE_SHA256
+        has_reference = False
         candidate_snapshots_list: list[dict[str, Any]] = []
         for idx, item in enumerate(candidate_items):
             if in_worker and idx and idx % 64 == 0:
                 time.sleep(_WORKER_YIELD_SECONDS)
+            signal = output_by_id[int(item["id"])].get("book_reference")
+            if signal is not None:
+                item = {**item, "book_reference": signal}
+                has_reference = True
             candidate_snapshots_list.append(
                 _snapshot(item, CANDIDATE_FIELDS, state=raw_state)
             )
@@ -748,6 +757,9 @@ def build_scoring_batch_evidence(
             {
                 "name": "materialized_base_score",
                 "version": SCORING_POLICY_VERSION,
+                "exact_word_similarity": exact_word_similarity,
+                "semantic_interests": semantic_interests,
+                "book_reference_sha256": REFERENCE_SHA256 if has_reference else None,
                 "runtime_code_id": lineage["runtime_code_id"],
                 "source_hashes": lineage["source_hashes"],
                 "deployment_build_id": deployment_build_id,
@@ -1748,8 +1760,10 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
     return result
 
 
-def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any]:
-    """Deterministically replay a scoring batch archive including candidate-scoped shelf boosts."""
+def replay_scoring_batch(
+    record_or_decision: Mapping[str, Any], *, compare_v4: bool = False,
+) -> dict[str, Any]:
+    """Replay a scoring batch, optionally comparing v4 on the same verified v5 inputs."""
 
     from .ranking import rank_candidates_with_profile
     from .read_profile import prepare_read_profile
@@ -1895,6 +1909,13 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
     read_profile = prepare_read_profile(
         rated_reads,
         read_vectors,
+        exact_words=(
+            policy_version == SCORING_POLICY_VERSION
+            and policy.get("exact_word_similarity") is True
+        ),
+        semantic_interests=(
+            policy_version == SCORING_POLICY_VERSION and policy.get("semantic_interests") is True
+        ),
         legacy_author_keys=use_legacy_author_keys,
         legacy_read_identity=use_legacy_read_identity,
     )
@@ -1902,6 +1923,8 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
         read_profile,
         candidate_inputs,
         candidate_vectors,
+        rating_preferences=policy_version == SCORING_POLICY_VERSION,
+        replay_reference_signals=True,
     )
     replayed_outputs: list[dict[str, Any]] = []
     for candidate in ranked:
@@ -1989,11 +2012,20 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
             and max_score_drift == 0.0
         ),
     }
-    return {
+    result: dict[str, Any] = {
         "schema_version": schema_version,
         "candidate_outputs": replayed_outputs,
         "verification": verification,
     }
+    if compare_v4 and policy_version == V5_SCORING_POLICY_VERSION and verification["matches_archived"]:
+        # Compare only the pre-shelf base scores. Use exactly the archived
+        # provider vectors, source weights and optional model predictions.
+        # No current catalog, current reading history or live provider calls.
+        previous = rank_candidates_with_profile(
+            read_profile, candidate_inputs, candidate_vectors, rating_preferences=False,
+        )
+        result["v4_base_scores"] = {int(row["id"]): float(row["score"]) for row in previous}
+    return result
 
 
 def verify_scoring_batch_replay(record_or_decision: Mapping[str, Any]) -> dict[str, Any]:

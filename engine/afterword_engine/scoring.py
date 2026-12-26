@@ -8,6 +8,8 @@ from datetime import UTC, datetime
 
 import numpy as np
 
+from .book_reference import configured_book_reference
+from .catalog_ratings import attach_catalog_rating
 from .database import (
     JobClaimError,
     RestoreEpochError,
@@ -54,7 +56,7 @@ from .ranking import (
 )
 from .read_profile import ReadProfile, prepare_read_profile
 from .read_dates import normalized_date_sql
-from .subjects import normalize_subjects
+from .lexical import document, vectors_use_local_words, vectors_use_semantic_model
 from .tenancy import ProfileDeletedError
 
 SCORING_BATCH_SIZE = 256
@@ -143,29 +145,6 @@ async def _checkpoint_stage(*, for_write: bool = True) -> None:
     verify_restore_fence(for_write=for_write)
     if for_write:
         verify_active_job_claim()
-
-
-def document(item):
-    # Read embeddings already exist in production with this exact representation.
-    # Keep it stable so adding cleaner candidate subjects does not invalidate the
-    # cache for every historical read.
-    if "rating" in item:
-        return (
-            f"{item.get('title', '')} {item.get('author', '')} "
-            f"{item.get('genres') or '[]'} {item.get('description', '')}"
-        )
-    genres = normalize_subjects(item.get("genres", "[]"), limit=8)
-    subjects = "; ".join(genres)
-    return " ".join(
-        str(value).strip()
-        for value in (
-            item.get("title", ""),
-            item.get("author", ""),
-            item.get("description", ""),
-            f"Subjects: {subjects}" if subjects else "",
-        )
-        if str(value or "").strip()
-    )
 
 
 class _CachedVectorList(list):
@@ -573,6 +552,28 @@ def _filter_rated_reads(read_history) -> list[dict]:
     ]
 
 
+def _scoring_quality_columns(con) -> str:
+    """Use the same verified fields for single-book checks and the scoring job."""
+    # Scoring can also run against historical schemas during an upgrade.
+    has_ratings = any(col[1] == "catalog_rating" for col in con.execute("PRAGMA table_info(candidate_quality)"))
+    rating_column = "q.catalog_rating" if has_ratings else "NULL"
+    return (
+        "COALESCE(q.openlibrary_work_id, '') AS quality_openlibrary_work_id, "
+        "COALESCE(q.work_id, '') AS quality_work_id, "
+        "COALESCE(q.provider, '') AS quality_provider, "
+        "COALESCE(q.provider_id, '') AS quality_provider_id, "
+        f"{rating_column} AS _catalog_rating, "
+        "COALESCE(q.isbn13, '') AS quality_isbn13, "
+        "COALESCE(q.isbn10, '') AS quality_isbn10, "
+        "COALESCE(q.isbn_verified, 0) AS quality_isbn_verified, "
+        "COALESCE(q.quality_status, '') AS quality_status, "
+        "COALESCE(q.audit_version, '') AS quality_audit_version, "
+        "COALESCE(q.flags_json, '[]') AS flags_json, "
+        "CASE WHEN COALESCE(q.quality_score, 0)>0 THEN q.quality_score "
+        "WHEN q.quality_status='accepted' THEN 0.85 ELSE 0 END AS catalog_confidence"
+    )
+
+
 def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = None):
     verify_restore_fence(for_write=True)
     verify_active_job_claim()
@@ -588,6 +589,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
             fence = read_embedding_target_fence(con)
         else:
             verify_embedding_target_fence(con, fence)
+        quality_columns = _scoring_quality_columns(con)
     read_history = rows("SELECT * FROM reads ORDER BY id")
     reads = _filter_rated_reads(read_history)
     read_metadata_rows = rows(
@@ -596,6 +598,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
     )
     from .ingestion import (
         apply_eligible_source_attribution,
+        attach_verified_read_subjects,
         has_candidate_sources_table,
         read_identity_rows_with_current_verified_work_ids,
         resolve_eligible_candidate_sources,
@@ -642,18 +645,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         "SELECT c.*, COALESCE(s.name, '') AS source_name, "
         "COALESCE(s.weight, 1.0) AS source_weight, "
         "COALESCE(s.enabled, 0) AS source_enabled, "
-        "COALESCE(q.openlibrary_work_id, '') AS quality_openlibrary_work_id, "
-        "COALESCE(q.work_id, '') AS quality_work_id, "
-        "COALESCE(q.provider, '') AS quality_provider, "
-        "COALESCE(q.provider_id, '') AS quality_provider_id, "
-        "COALESCE(q.isbn13, '') AS quality_isbn13, "
-        "COALESCE(q.isbn10, '') AS quality_isbn10, "
-        "COALESCE(q.isbn_verified, 0) AS quality_isbn_verified, "
-        "COALESCE(q.quality_status, '') AS quality_status, "
-        "COALESCE(q.audit_version, '') AS quality_audit_version, "
-        "COALESCE(q.flags_json, '[]') AS flags_json, "
-        "CASE WHEN COALESCE(q.quality_score, 0)>0 THEN q.quality_score "
-        "WHEN q.quality_status='accepted' THEN 0.85 ELSE 0 END AS catalog_confidence "
+        f"{quality_columns} "
         "FROM candidates c "
         "LEFT JOIN sources s ON s.id=c.source_id "
         "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -798,7 +790,12 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
     with connect() as con:
         verify_connection_restore_fence(con, for_write=True)
         verify_active_job_claim(con)
+        attach_verified_read_subjects(con, reads)
         attach_publication_years(con, reads, candidates)
+        for candidate in candidates:
+            if candidate.get("_catalog_rating"):
+                attach_catalog_rating(candidate, candidate)
+            candidate.pop("_catalog_rating", None)
         attach_llm_scores(candidates)
         shelf_rows = con.execute(
             "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
@@ -936,6 +933,7 @@ def _rank_scoring_candidates_stage(
         candidates,
         candidate_vectors,
         era_fit=resolved_era_fit,
+        book_reference=configured_book_reference(),
     )
     time.sleep(_WORKER_YIELD_SECONDS)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
@@ -998,6 +996,8 @@ def _evidence_cache_kwargs(
         and getattr(all_candidate_vectors, "embedding_model", None) == model_name
     )
     return {
+        "exact_word_similarity": vectors_use_local_words(read_vectors),
+        "semantic_interests": vectors_use_semantic_model(read_vectors),
         "read_document_hashes": getattr(read_vectors, "document_hashes", None),
         "candidate_document_hashes": getattr(
             all_candidate_vectors, "document_hashes", None
@@ -2025,35 +2025,63 @@ def _upsert_checked_candidate(
         return int(cursor.lastrowid), DORMANT_CHECK_STATUS
 
 
-def _prepare_single_book_publication_years(
+def _apply_checked_book_metadata(item: dict, record: dict) -> None:
+    """Reuse audited text and confidence only for an uncontradicted title and author."""
+    if record["quality_status"] != "accepted" or book_identity(
+        item.get("title"), item.get("author")
+    ) != book_identity(record["title"], record["author"]):
+        return
+    work = book_openlibrary_work_id(item)
+    if work and book_openlibrary_work_id(record) not in ("", work):
+        return
+    requested, _ = isbn_parts(item.get("isbn13"), item.get("isbn10"), item.get("isbn"))
+    stored, _ = isbn_parts(record["isbn13"], record["isbn10"])
+    if requested and stored and requested != stored:
+        return
+    item["catalog_confidence"] = record["catalog_confidence"]
+    if not item.get("description") and record["description"]:
+        item["description"] = record["description"]
+    if not item.get("genres") and record["genres"]:
+        try:
+            genres = json.loads(record["genres"])
+        except (TypeError, ValueError):
+            genres = []
+        if isinstance(genres, list) and all(isinstance(g, str) for g in genres):
+            item["genres"] = genres
+    attach_catalog_rating(item, record)
+
+
+def _prepare_single_book_scoring_item(
     rated_reads: list[dict],
     item: dict,
     matched_candidate_id: int | None,
 ) -> dict:
-    """Attach verified publication years read-only for single-book scoring."""
+    """Attach verified rating features read-only for single-book scoring."""
+    from .ingestion import attach_verified_read_subjects
     from .publication_year_metadata import attach_publication_years
 
     scoring_item = dict(item)
     with connect() as con:
+        lookup = (
+            "SELECT c.id,c.title,c.author,c.isbn13,c.isbn10,c.description,c.genres,c.release_date,"
+            f"{_scoring_quality_columns(con)} FROM candidates c "
+            "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        )
         existing = None
         if matched_candidate_id is not None:
-            existing = con.execute(
-                "SELECT id, release_date FROM candidates WHERE id=?",
-                (matched_candidate_id,),
-            ).fetchone()
+            existing = con.execute(lookup + "WHERE c.id=?", (matched_candidate_id,)).fetchone()
         if existing is None:
             key = normalize_key(
                 str(scoring_item.get("title") or ""),
                 str(scoring_item.get("author") or "Unknown author"),
             )
-            existing = con.execute(
-                "SELECT id, release_date FROM candidates WHERE normalized_key=?",
-                (key,),
-            ).fetchone()
+            existing = con.execute(lookup + "WHERE c.normalized_key=?", (key,)).fetchone()
         if existing is not None:
             scoring_item["id"] = int(existing["id"])
             if not scoring_item.get("release_date") and existing["release_date"]:
                 scoring_item["release_date"] = existing["release_date"]
+            _apply_checked_book_metadata(scoring_item, dict(existing))
+        attach_verified_read_subjects(con, rated_reads)
         attach_publication_years(con, rated_reads, [scoring_item])
     return scoring_item
 
@@ -2166,6 +2194,7 @@ async def score_single_book(
     )
     score_value: float | None = None
     has_comparison_reads = False
+    scoring_item = item
     if rated_reads:
         if embedder is None:
             embedder = await asyncio.to_thread(get_embedder)
@@ -2177,7 +2206,7 @@ async def score_single_book(
             _as_numpy=True,
         )
         scoring_item = await asyncio.to_thread(
-            _prepare_single_book_publication_years,
+            _prepare_single_book_scoring_item,
             rated_reads,
             item,
             matched_candidate_id,
@@ -2190,7 +2219,7 @@ async def score_single_book(
             del prediction["id"]
             scoring_item = {**scoring_item, **prediction}
         read_profile = await asyncio.to_thread(
-            prepare_read_profile, rated_reads, read_vectors
+            prepare_read_profile, rated_reads, read_vectors,
         )
         if read_profile.history_matcher is not None:
             excluded_indices = read_profile.history_matcher.matching_indices(scoring_item)
@@ -2217,6 +2246,7 @@ async def score_single_book(
                 [candidate_vector],
                 exclude_candidate_identity=True,
                 era_fit=era_fit,
+                book_reference=await asyncio.to_thread(configured_book_reference),
             )
             scored = ranked[0] if ranked else scoring_item
             to_read_rows = library_ctx.get("to_read_rows")
@@ -2259,9 +2289,9 @@ async def score_single_book(
         "candidate_status": candidate_status,
         "title": item["title"],
         "author": item["author"],
-        "description": item.get("description", ""),
+        "description": scoring_item.get("description", ""),
         "cover_url": item.get("cover_url", ""),
-        "genres": item.get("genres") if isinstance(item.get("genres"), list) else [],
+        "genres": scoring_item.get("genres") or [],
         "release_date": item.get("release_date"),
         "date_kind": item.get("date_kind", "unknown"),
         "isbn13": item.get("isbn13", ""),
