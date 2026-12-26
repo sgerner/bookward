@@ -18874,7 +18874,7 @@
                     method="POST"
                     action="?/decide"
                     data-defer-picker={book.id}
-                    class="mt-2 flex flex-col gap-2.5 rounded-xl border border-surface-300-700/70 bg-surface-100-900/70 p-3"
+                    class="mt-2 flex flex-col gap-2.5 rounded-container bg-surface-500/10 p-3"
                     use:enhance={setPending(`later-${book.id}`, optimisticDecision)}
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
@@ -18895,7 +18895,7 @@
                           type="button"
                           data-defer-preset={preset.key}
                           aria-pressed={deferDraftDate === preset.deferUntil && deferDraftReason === preset.deferReason}
-                          class={`btn btn-xs min-h-8 ${deferDraftDate === preset.deferUntil && deferDraftReason === preset.deferReason ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                          class={`btn btn-xs min-h-8 ${deferDraftDate === preset.deferUntil && deferDraftReason === preset.deferReason ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
                           onclick={() => {
                             deferDraftDate = preset.deferUntil;
                             deferDraftReason = preset.deferReason;

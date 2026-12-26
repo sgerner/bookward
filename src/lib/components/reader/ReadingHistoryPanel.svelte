@@ -8779,7 +8779,7 @@
                     type="button"
                     data-rediscover-quote-action="soon"
                     disabled={resurfacedQuoteState === "loading"}
-                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-primary"
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-secondary"
                     onclick={() => {
                       if (resurfacedQuote) {
                         void loadResurfacedQuote({
@@ -8796,7 +8796,7 @@
                     type="button"
                     data-rediscover-quote-action="later"
                     disabled={resurfacedQuoteState === "loading"}
-                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-primary"
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-secondary"
                     onclick={() => {
                       if (resurfacedQuote) {
                         void loadResurfacedQuote({
@@ -8873,7 +8873,7 @@
           <article
             data-rediscover-quote-empty
             aria-labelledby="rediscover-quote-empty-heading"
-            class="mb-4 rounded-xl border border-surface-300-700/60 bg-surface-50-950/70 p-3.5"
+            class="mb-4 rounded-container bg-surface-500/10 p-3.5"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <h3
@@ -8941,7 +8941,7 @@
               type="button"
               data-quotes-review-state-chip={option.value}
               aria-pressed={isSelected}
-              class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${isSelected ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
+              class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${isSelected ? "preset-filled-secondary-500 font-semibold" : "preset-tonal-surface"}`}
               onclick={() => selectQuotesReviewState(option.value)}
             >
               {option.label}

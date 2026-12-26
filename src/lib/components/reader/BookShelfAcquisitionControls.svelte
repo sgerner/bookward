@@ -509,6 +509,9 @@
         book_format: parsedFields.book_format,
         isbn: parsedFields.isbn,
         shelf_location: parsedFields.shelf_location,
+        ddc: parsedFields.ddc,
+        lcc: parsedFields.lcc,
+        call_number: parsedFields.call_number,
         acquisition_source: parsedFields.acquisition_source,
         acquired_at: parsedFields.acquired_at,
         purchase_price: parsedFields.purchase_price,
@@ -1054,7 +1057,7 @@
                 {#if copy.disposition_status}
                   <span
                     data-book-copy-disposition-badge={`${scope}-${itemId}-${copy.id}`}
-                    class="badge preset-tonal-warning text-[10px] font-semibold"
+                    class="badge preset-tonal-warning text-xs font-semibold"
                   >
                     {DISPOSITION_STATUS_LABELS[copy.disposition_status]}
                     {#if copy.deaccessioned_at}
@@ -1097,7 +1100,7 @@
               {#if copy.call_number || copy.ddc || copy.lcc || (copy.is_primary && (workDdc || workLcc))}
                 <p
                   data-book-copy-classification={`${scope}-${itemId}-${copy.id}`}
-                  class="text-[11px] text-surface-600-400"
+                  class="text-xs text-surface-700-300"
                 >
                   {[
                     copy.call_number ? `Call # ${copy.call_number}` : null,
@@ -1202,14 +1205,14 @@
         class="grid gap-2.5 rounded-container bg-warning-500/10 p-2.5"
         onsubmit={(event) => void handleUnhaulSubmit(event)}
       >
-        <p class="text-[11px] font-semibold text-surface-800-200">
+        <p class="text-xs font-semibold text-surface-800-200">
           Record unhaul (preserves ownership history)
         </p>
         <div class="grid gap-2 sm:grid-cols-3">
           <div>
             <label
               for={`unhaul-status-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Disposition
             </label>
@@ -1235,7 +1238,7 @@
           <div>
             <label
               for={`unhaul-date-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Date deaccessioned
             </label>
@@ -1254,7 +1257,7 @@
           <div>
             <label
               for={`unhaul-proceeds-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Disposal proceeds
             </label>
@@ -1273,7 +1276,7 @@
         <div>
           <label
             for={`unhaul-note-${scope}-${itemId}`}
-            class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+            class="mb-1 block text-xs font-semibold text-surface-700-300"
           >
             Disposition note
           </label>
@@ -1411,7 +1414,7 @@
           <div>
             <label
               for={`copy-ddc-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Dewey (DDC)
             </label>
@@ -1429,7 +1432,7 @@
           <div>
             <label
               for={`copy-lcc-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Library of Congress (LCC)
             </label>
@@ -1447,7 +1450,7 @@
           <div>
             <label
               for={`copy-call-number-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Call number
             </label>
@@ -1504,7 +1507,7 @@
           <div>
             <label
               for={`copy-replacement-${scope}-${itemId}`}
-              class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+              class="mb-1 block text-xs font-semibold text-surface-700-300"
             >
               Replacement value
             </label>
