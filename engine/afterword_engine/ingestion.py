@@ -122,6 +122,7 @@ from .covers import (
     resolve_book_metadata,
     resolve_openlibrary_work_metadata,
     safe_cover_url,
+    user_safe_cover_url,
 )
 from . import source_fetch_state
 from .database import (
@@ -5345,7 +5346,7 @@ def transition_matching_shortlist_candidates_to_read(
     shortlisted = [
         dict(row)
         for row in con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,"
+            f"SELECT c.id,c.title,c.author,c.cover_url,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,"
             f"c.narrator,c.translator,c.original_language,c.country,c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,c.recommended_by,"
             f"c.copy_condition,c.inventory_status,c.last_verified_at,c.moods,c.pace,c.audio_minutes,{quality_projection} "
             "FROM candidates c "
@@ -5378,6 +5379,7 @@ def transition_matching_shortlist_candidates_to_read(
     moods_by_read_id: dict[int, list[str]] = {}
     pace_by_read_id: dict[int, str] = {}
     audio_minutes_by_read_id: dict[int, int] = {}
+    custom_cover_url_by_read_id: dict[int, str] = {}
     for candidate in shortlisted:
         matched_rows = read_index.matching_rows(candidate)
         if not matched_rows:
@@ -5434,6 +5436,11 @@ def transition_matching_shortlist_candidates_to_read(
         candidate_moods = parse_stored_moods(candidate.get("moods"))
         candidate_pace = normalize_pace(candidate.get("pace"))
         candidate_audio_minutes = normalize_audio_minutes(candidate.get("audio_minutes"))
+        candidate_custom_cover_url = (
+            user_safe_cover_url(candidate.get("cover_url")) or None
+            if candidate_has_user_cover(con, candidate_id)
+            else None
+        )
         if (
             not candidate_tags
             and not candidate_owned
@@ -5454,6 +5461,7 @@ def transition_matching_shortlist_candidates_to_read(
             and not candidate_moods
             and candidate_pace is None
             and candidate_audio_minutes is None
+            and candidate_custom_cover_url is None
         ):
             continue
         for read_id in target_read_ids:
@@ -5527,6 +5535,11 @@ def transition_matching_shortlist_candidates_to_read(
                 and read_id not in audio_minutes_by_read_id
             ):
                 audio_minutes_by_read_id[read_id] = candidate_audio_minutes
+            if (
+                candidate_custom_cover_url is not None
+                and read_id not in custom_cover_url_by_read_id
+            ):
+                custom_cover_url_by_read_id[read_id] = candidate_custom_cover_url
     for start in range(0, len(matched_ids), 400):
         chunk = matched_ids[start : start + 400]
         placeholders = ",".join("?" for _ in chunk)
@@ -5571,6 +5584,7 @@ def transition_matching_shortlist_candidates_to_read(
                 *moods_by_read_id.keys(),
                 *pace_by_read_id.keys(),
                 *audio_minutes_by_read_id.keys(),
+                *custom_cover_url_by_read_id.keys(),
             )
         )
     )
@@ -5592,9 +5606,12 @@ def transition_matching_shortlist_candidates_to_read(
                 str | None,
                 str | None,
                 str | None,
+                str | None,
+                str | None,
                 list[str],
                 str | None,
                 int | None,
+                str | None,
             ],
         ] = {}
         for start in range(0, len(metadata_read_ids), 400):
@@ -5603,7 +5620,7 @@ def transition_matching_shortlist_candidates_to_read(
             for read_row in con.execute(
                 f"SELECT id,tags,owned,book_format,content_warnings,narrator,translator,original_language,country,"
                 f"shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,"
-                f"copy_condition,inventory_status,last_verified_at,moods,pace,audio_minutes "
+                f"copy_condition,inventory_status,last_verified_at,moods,pace,audio_minutes,custom_cover_url "
                 f"FROM reads WHERE id IN ({placeholders})",
                 chunk,
             ).fetchall():
@@ -5627,6 +5644,7 @@ def transition_matching_shortlist_candidates_to_read(
                     parse_stored_moods(read_row["moods"]),
                     normalize_pace(read_row["pace"]),
                     normalize_audio_minutes(read_row["audio_minutes"]),
+                    user_safe_cover_url(read_row["custom_cover_url"]) or None,
                 )
         for read_id in metadata_read_ids:
             if read_id not in existing_meta_by_read_id:
@@ -5651,6 +5669,7 @@ def transition_matching_shortlist_candidates_to_read(
                 existing_moods,
                 existing_pace,
                 existing_audio_minutes,
+                existing_custom_cover_url,
             ) = existing_meta_by_read_id[read_id]
             incoming_tags = tags_by_read_id.get(read_id, [])
             merged_tags = normalize_personal_tags([*existing_tags, *incoming_tags])
@@ -5697,6 +5716,9 @@ def transition_matching_shortlist_candidates_to_read(
             merged_audio_minutes = (
                 existing_audio_minutes or audio_minutes_by_read_id.get(read_id)
             )
+            merged_custom_cover_url = (
+                existing_custom_cover_url or custom_cover_url_by_read_id.get(read_id)
+            )
             if (
                 merged_tags != existing_tags
                 or merged_owned != existing_owned
@@ -5717,13 +5739,14 @@ def transition_matching_shortlist_candidates_to_read(
                 or merged_moods != existing_moods
                 or merged_pace != existing_pace
                 or merged_audio_minutes != existing_audio_minutes
+                or merged_custom_cover_url != existing_custom_cover_url
             ):
                 con.execute(
                     "UPDATE reads SET tags=?, owned=?, book_format=?, content_warnings=?, "
                     "narrator=?, translator=?, original_language=?, country=?, "
                     "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, "
                     "recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, "
-                    "moods=?, pace=?, audio_minutes=? WHERE id=?",
+                    "moods=?, pace=?, audio_minutes=?, custom_cover_url=? WHERE id=?",
                     (
                         json.dumps(merged_tags, ensure_ascii=False),
                         merged_owned,
@@ -5744,6 +5767,7 @@ def transition_matching_shortlist_candidates_to_read(
                         serialize_moods_for_storage(merged_moods),
                         merged_pace,
                         merged_audio_minutes,
+                        merged_custom_cover_url,
                         read_id,
                     ),
                 )
