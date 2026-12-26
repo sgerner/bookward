@@ -18501,85 +18501,16 @@
                 {@render bookStatus()}
                   {#if savedWaitLabel && shortlistSort !== "custom"}<span data-saved-age title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                 </div>
-                  <button
-                    type="button"
-                    data-card-action="details"
-                    class="btn btn-xs min-h-8 shrink-0 preset-tonal-surface"
-                    aria-label={`Details for ${book.title}`}
-                    aria-haspopup="dialog"
-                    onclick={() => openBookDetails(book.id)}
-                  >Details</button>
-                </div>
-                <div class="min-w-0">
-                  <h2 class={`text-reflow font-semibold tracking-tight text-surface-950-50 ${isTopPick ? "line-clamp-3 text-2xl sm:text-3xl lg:text-4xl" : "line-clamp-2 text-xl"}`}>{book.title}</h2>
-                {@render bookAuthor()}
-                </div>
-                {@render bookWarnings()}
-                {#if synopsisText}
-                  <p class={`text-surface-800-200 ${isTopPick ? "line-clamp-4 max-w-prose text-base leading-7" : "line-clamp-2 text-sm leading-6"}`}>{synopsisText}</p>
-                {/if}
-                {#if topPickReasons.length > 0}
-                  <div class="max-w-prose" data-top-pick-reasons>
-                    <h3 class="flex items-center gap-2 text-sm font-semibold text-tertiary-700-300"><Sparkles size={15} aria-hidden="true" /> {rationaleLabel}</h3>
-                    <ul class="mt-1.5 list-disc space-y-1 pl-5 text-sm leading-6 text-surface-800-200 marker:text-tertiary-500">
-                      {#each topPickReasons as reasonItem, reasonIndex (`${reasonIndex}-${reasonItem}`)}<li>{reasonItem}</li>{/each}
-                    </ul>
-                  </div>
-                {/if}
-                {@render bookMatchedMoodBadges()}
-                {#if view === "saved" && (book.tags ?? []).length > 0}
-                  <ul class="flex flex-wrap gap-1.5" aria-label={`Tags for ${book.title}`} data-book-card-tags={book.id}>
-                    {#each book.tags ?? [] as tag (tag)}
-                      <li class="rounded-container px-2 py-0.5 text-xs text-surface-800-200 bg-surface-500/10">{tag}</li>
-                    {/each}
-                  </ul>
-                {/if}
-                <div class="mt-auto flex flex-wrap items-center gap-2 pt-1">
-                  {#if view === "saved"}
-                    <button
-                      in:fly={{ y: 8, duration: motionDuration(180) }}
-                      type="button"
-                      data-card-action="mark-read"
-                      class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
-                      aria-label={`Mark Read: ${book.title} by ${book.author}`}
-                      aria-busy={markReadChunkLoadingBookId === book.id || undefined}
-                      onclick={() => openMarkRead(book)}
-                    >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
-                    {#if librarrConnected}
-                      <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find</button>
-                    {/if}
+                  <div class="flex shrink-0 items-center gap-1.5">
                     <button
                       type="button"
-                      data-card-action="snooze"
-                      class={`btn btn-icon btn-sm min-h-10 min-w-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
-                      aria-label={`Snooze ${book.title} until a later date`}
-                      aria-expanded={openDeferBookId === book.id}
-                      title="Snooze (keeps your shortlist rank)"
-                      onclick={() => toggleDeferPicker(book)}
-                    ><AlarmClock size={16} aria-hidden="true" /></button>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
-                    </form>
-                  {:else if book.status === "recommended"}
-                    {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-filled-secondary-500" aria-label={`Find: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find</button>{/if}
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
-                    </form>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`pass-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="pass" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} title="Pass" aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={16} />{/if}</button>
-                    </form>
-                    <button
-                      type="button"
-                      data-card-action="snooze"
-                      class={`btn btn-icon btn-sm min-h-10 min-w-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
-                      aria-label={`Snooze ${book.title} until a later date`}
-                      aria-expanded={openDeferBookId === book.id}
-                      title="Snooze"
-                      onclick={() => toggleDeferPicker(book)}
-                    ><AlarmClock size={16} aria-hidden="true" /></button>
+                      data-card-action="details"
+                      class="btn btn-xs min-h-8 shrink-0 preset-tonal-surface"
+                      aria-label={`Details for ${book.title}`}
+                      aria-haspopup="dialog"
+                      onclick={() => openBookDetails(book.id)}
+                    >Details</button>
+                    {#if view !== "saved" && book.status === "recommended"}
                     <PopoverDialog
                       bind:open={() => openReadMenuId === book.id, (next) => {
                         if (next) openReadMenuId = book.id;
@@ -18587,7 +18518,7 @@
                       }}
                       topLayer
                       panelId={`read-menu-panel-${book.id}`}
-                      class="relative ml-auto shrink-0"
+                      class="relative shrink-0"
                       triggerClass="btn btn-icon btn-xs min-h-8 min-w-8 preset-tonal-surface"
                       triggerLabel={`More options for ${book.title}`}
                       triggerTitle="More options"
@@ -18798,6 +18729,79 @@
                         </div>
                       {/snippet}
                     </PopoverDialog>
+                    {/if}
+                  </div>
+                </div>
+                <div class="min-w-0">
+                  <h2 class={`text-reflow font-semibold tracking-tight text-surface-950-50 ${isTopPick ? "line-clamp-3 text-2xl sm:text-3xl lg:text-4xl" : "line-clamp-2 text-xl"}`}>{book.title}</h2>
+                {@render bookAuthor()}
+                </div>
+                {@render bookWarnings()}
+                {#if synopsisText}
+                  <p class={`text-surface-800-200 ${isTopPick ? "line-clamp-4 max-w-prose text-base leading-7" : "line-clamp-2 text-sm leading-6"}`}>{synopsisText}</p>
+                {/if}
+                {#if topPickReasons.length > 0}
+                  <div class="max-w-prose" data-top-pick-reasons>
+                    <h3 class="flex items-center gap-2 text-sm font-semibold text-tertiary-700-300"><Sparkles size={15} aria-hidden="true" /> {rationaleLabel}</h3>
+                    <ul class="mt-1.5 list-disc space-y-1 pl-5 text-sm leading-6 text-surface-800-200 marker:text-tertiary-500">
+                      {#each topPickReasons as reasonItem, reasonIndex (`${reasonIndex}-${reasonItem}`)}<li>{reasonItem}</li>{/each}
+                    </ul>
+                  </div>
+                {/if}
+                {@render bookMatchedMoodBadges()}
+                {#if view === "saved" && (book.tags ?? []).length > 0}
+                  <ul class="flex flex-wrap gap-1.5" aria-label={`Tags for ${book.title}`} data-book-card-tags={book.id}>
+                    {#each book.tags ?? [] as tag (tag)}
+                      <li class="rounded-container px-2 py-0.5 text-xs text-surface-800-200 bg-surface-500/10">{tag}</li>
+                    {/each}
+                  </ul>
+                {/if}
+                <div class="mt-auto flex flex-wrap items-center gap-2 pt-1">
+                  {#if view === "saved"}
+                    <button
+                      in:fly={{ y: 8, duration: motionDuration(180) }}
+                      type="button"
+                      data-card-action="mark-read"
+                      class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                      aria-label={`Mark Read: ${book.title} by ${book.author}`}
+                      aria-busy={markReadChunkLoadingBookId === book.id || undefined}
+                      onclick={() => openMarkRead(book)}
+                    >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
+                    {#if librarrConnected}
+                      <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find</button>
+                    {/if}
+                    <button
+                      type="button"
+                      data-card-action="snooze"
+                      class={`btn btn-icon btn-sm min-h-10 min-w-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                      aria-label={`Snooze ${book.title} until a later date`}
+                      aria-expanded={openDeferBookId === book.id}
+                      title="Snooze (keeps your shortlist rank)"
+                      onclick={() => toggleDeferPicker(book)}
+                    ><AlarmClock size={16} aria-hidden="true" /></button>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
+                    </form>
+                  {:else if book.status === "recommended"}
+                    {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-filled-secondary-500" aria-label={`Find: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find</button>{/if}
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
+                    </form>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`pass-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="pass" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} title="Pass" aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={16} />{/if}</button>
+                    </form>
+                    <button
+                      type="button"
+                      data-card-action="snooze"
+                      class={`btn btn-icon btn-sm min-h-10 min-w-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                      aria-label={`Snooze ${book.title} until a later date`}
+                      aria-expanded={openDeferBookId === book.id}
+                      title="Snooze"
+                      onclick={() => toggleDeferPicker(book)}
+                    ><AlarmClock size={16} aria-hidden="true" /></button>
                   {:else}
                     {#if book.series_held && book.series_name}
                       {@const heldSeriesKey = book.held_series_key ?? canonicalSeriesKey(book.series_name)}
