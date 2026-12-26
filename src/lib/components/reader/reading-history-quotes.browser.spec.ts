@@ -56,6 +56,11 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
             tags: string[];
             created_at: string;
             updated_at: string;
+            review_state?: 'active' | 'mastered' | 'archived';
+            review_interval_days?: number;
+            review_count?: number;
+            next_review_at?: string | null;
+            last_reviewed_at?: string | null;
           }
 
           let nextQuoteId = 300;
@@ -243,6 +248,15 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
               if (parsedBody && 'tags' in parsedBody && Array.isArray(parsedBody.tags)) {
                 quote.tags = parsedBody.tags.map(String);
               }
+              if (parsedBody && 'review_state' in parsedBody && typeof parsedBody.review_state === 'string') {
+                quote.review_state = parsedBody.review_state as 'active' | 'mastered' | 'archived';
+                if (quote.review_state === 'active') {
+                  quote.review_interval_days = 0;
+                  quote.next_review_at = null;
+                } else {
+                  quote.next_review_at = null;
+                }
+              }
               quote.updated_at = '2026-04-11 10:00:00';
               return jsonResponse({
                 quote: structuredClone(quote),
@@ -361,39 +375,118 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
                   ? parsedBody?.tag ?? parsedUrl.searchParams.get('tag')
                   : parsedUrl.searchParams.get('tag');
               const tagFilter = typeof tagRaw === 'string' ? tagRaw.trim().toLowerCase() : '';
-              const all = items
+              const actionRaw =
+                method === 'POST' && typeof parsedBody?.action === 'string'
+                  ? parsedBody.action.trim().toLowerCase()
+                  : '';
+              const actionQuoteId =
+                method === 'POST' && typeof parsedBody?.quote_id === 'number'
+                  ? parsedBody.quote_id
+                  : null;
+
+              let reviewedQuote: (QuoteRow & { book_title: string; book_author: string }) | null = null;
+              if (actionRaw && actionQuoteId) {
+                for (const book of items) {
+                  const found = book.quotes.find((q) => q.id === actionQuoteId);
+                  if (found) {
+                    const currentInterval = found.review_interval_days ?? 0;
+                    const currentCount = found.review_count ?? 0;
+                    if (actionRaw === 'soon') {
+                      found.review_state = 'active';
+                      found.review_interval_days = 1;
+                      found.review_count = currentCount + 1;
+                      found.next_review_at = '2026-05-02 10:00:00.000000';
+                    } else if (actionRaw === 'later') {
+                      found.review_state = 'active';
+                      found.review_interval_days = currentInterval < 3 ? 3 : currentInterval * 2;
+                      found.review_count = currentCount + 1;
+                      found.next_review_at = '2026-05-04 10:00:00.000000';
+                    } else if (actionRaw === 'someday') {
+                      found.review_state = 'active';
+                      found.review_interval_days = Math.max(14, currentInterval * 3);
+                      found.review_count = currentCount + 1;
+                      found.next_review_at = '2026-05-15 10:00:00.000000';
+                    } else if (actionRaw === 'master') {
+                      found.review_state = 'mastered';
+                      found.review_count = currentCount + 1;
+                      found.next_review_at = null;
+                    } else if (actionRaw === 'archive') {
+                      found.review_state = 'archived';
+                      found.next_review_at = null;
+                    }
+                    found.last_reviewed_at = '2026-05-01 10:00:00.000000';
+                    reviewedQuote = {
+                      ...found,
+                      book_title: book.title,
+                      book_author: book.author,
+                    };
+                    break;
+                  }
+                }
+              }
+
+              const scoped = items
                 .flatMap((book) =>
                   book.quotes.map((q) => ({
                     ...q,
+                    review_state: q.review_state ?? 'active',
                     book_title: book.title,
                     book_author: book.author,
                   })),
                 )
                 .filter((q) => !tagFilter || (q.tags ?? []).includes(tagFilter));
-              all.sort((a, b) => a.id - b.id);
+
+              const active = scoped.filter((q) => q.review_state === 'active');
+              const masteredCount = scoped.filter((q) => q.review_state === 'mastered').length;
+              const archivedCount = scoped.filter((q) => q.review_state === 'archived').length;
+              const due = active.filter((q) => !q.next_review_at);
+              const upcoming = active.filter((q) => Boolean(q.next_review_at));
+              due.sort((a, b) => a.id - b.id);
+              upcoming.sort((a, b) =>
+                String(a.next_review_at ?? '').localeCompare(String(b.next_review_at ?? '')) ||
+                a.id - b.id,
+              );
+              const ordered = [...due, ...upcoming];
+              const effectiveExclude = excludeId ?? (actionRaw ? actionQuoteId : null);
               const candidate =
-                (excludeId ? all.find((q) => q.id !== excludeId) : null) ??
-                all[0] ??
+                (effectiveExclude ? ordered.find((q) => q.id !== effectiveExclude) : null) ??
+                ordered[0] ??
                 null;
-              return jsonResponse({
+              const responseBody: Record<string, unknown> = {
                 quote: candidate ? structuredClone(candidate) : null,
-                total: all.length,
-              });
+                total: active.length,
+                due_count: due.length,
+                mastered_count: masteredCount,
+                archived_count: archivedCount,
+                retired_count: masteredCount + archivedCount,
+                is_due: Boolean(candidate && !candidate.next_review_at),
+              };
+              if (reviewedQuote) {
+                responseBody.reviewed_quote = structuredClone(reviewedQuote);
+              }
+              return jsonResponse(responseBody);
             }
 
             if (url.startsWith('/api/quotes') && method === 'GET') {
               const parsedUrl = new URL(url, 'http://bookward.test');
               const term = (parsedUrl.searchParams.get('q') ?? '').trim().toLowerCase();
               const tagFilter = (parsedUrl.searchParams.get('tag') ?? '').trim().toLowerCase();
+              const reviewStateFilter = (parsedUrl.searchParams.get('review_state') ?? '').trim().toLowerCase();
               const all = items.flatMap((book) =>
                 book.quotes.map((q) => ({
                   ...q,
+                  review_state: q.review_state ?? 'active',
                   book_title: book.title,
                   book_author: book.author,
                 })),
               );
               const filtered = all.filter((q) => {
                 if (tagFilter && !(q.tags ?? []).includes(tagFilter)) return false;
+                if (reviewStateFilter === 'retired') {
+                  if (q.review_state !== 'mastered' && q.review_state !== 'archived') return false;
+                } else if (reviewStateFilter && q.review_state !== reviewStateFilter) {
+                  return false;
+                }
                 if (!term) return true;
                 return (
                   q.quote_text.toLowerCase().includes(term) ||
@@ -773,6 +866,60 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
     );
     await waitForExpr(
       `!document.querySelector('[data-started-series-note-preview="the locked tomb"]')`,
+    );
+  }, 60_000);
+
+  it("supports spaced-repetition review actions, caught-up preview, all-retired empty state, and restore", async () => {
+    // Filter to theme #grief (which has 1 active quote) so we can verify caught-up + empty + restore cleanly
+    await session.evaluate(
+      `document.querySelector('[data-quotes-theme-chip="grief"]').click()`,
+    );
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-rediscover-quote-status]')?.textContent?.includes("1 due"))`,
+    );
+
+    // Rate "Soon" -> due count drops to 0 and caught-up banner appears with preview toggle
+    await session.evaluate(
+      `document.querySelector('[data-rediscover-quote-action="soon"]').click()`,
+    );
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-rediscover-quote-caught-up]')) && Boolean(document.querySelector('[data-rediscover-quote-status]')?.textContent?.includes("Caught up"))`,
+    );
+
+    // Click "Preview next scheduled quote" -> reveals quote and Archive action
+    await session.evaluate(
+      `document.querySelector('[data-rediscover-quote-preview-upcoming]').click()`,
+    );
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-rediscover-quote-action="archive"]'))`,
+    );
+
+    // Click "Archive" -> removes from resurfacing and shows all-retired empty state
+    await session.evaluate(
+      `document.querySelector('[data-rediscover-quote-action="archive"]').click()`,
+    );
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-rediscover-quote-empty]'))`,
+    );
+    const emptyText = await session.evaluate<string>(
+      `document.querySelector('[data-rediscover-quote-empty]')?.textContent ?? ""`,
+    );
+    expect(emptyText).toContain("mastered or archived");
+
+    // Click "View archived (1)" -> filters saved quotes list to archived and shows Restore to review
+    await session.evaluate(
+      `document.querySelector('[data-rediscover-quote-view-archived]').click()`,
+    );
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-restore-quote]'))`,
+    );
+
+    // Click "Restore to review" -> restores quote to active resurfacing with "1 due"
+    await session.evaluate(
+      `document.querySelector('[data-restore-quote]').click()`,
+    );
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-rediscover-quote-card]')) && Boolean(document.querySelector('[data-rediscover-quote-status]')?.textContent?.includes("1 due"))`,
     );
   }, 60_000);
 });
