@@ -10,7 +10,6 @@ from datetime import UTC, datetime
 import json
 import hashlib
 import math
-import os
 from pathlib import Path
 import random
 import re
@@ -40,6 +39,10 @@ from afterword_engine.interaction_personalization import (
     personalize_recommendations,
 )
 from afterword_engine.scoring import document, rank_candidates
+from afterword_engine.lexical import uses_local_words, uses_semantic_model
+from afterword_engine.book_reference import REFERENCE_SHA256, load_book_reference
+from afterword_engine.reader_model import MODEL_SHA256, load_reader_model
+from afterword_engine.open_catalog import CATALOG_SHA256, load_open_catalog
 
 
 RECOMPUTED_ARMS = (
@@ -289,10 +292,10 @@ def _cache_items(
     events: list[dict[str, Any]],
     connection: sqlite3.Connection,
     *,
-    corrected_event_key: bool = False,
+    corrected_event_key: bool = True,
 ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
-    # Parity path intentionally passes event rows unchanged. Production cache
-    # lookup keys every item by item.id, so event vectors use event-row IDs.
+    # Current serving looks up event vectors by candidate ID. The legacy path
+    # retains the historical event-ID behavior for frozen audit reproduction.
     cache_items = [*base_rows, *events]
     if corrected_event_key:
         # Diagnostic only: normalize lookup IDs, but keep the original events
@@ -639,6 +642,88 @@ def _known_author_slices(baseline, candidate, reads):
     return result
 
 
+def _current_scoring_context(snapshot: Mapping[str, Any], backend: str, model: str) -> dict[str, Any]:
+    """Local current-policy approximation; never access provider APIs or credentials."""
+    runtime = snapshot.get("runtime") or {}
+    raw_policy = runtime.get("scoring_policy")
+    known_policies = {
+        "v5": "v5", "rank-candidates-rating-preferences-v5": "v5",
+        "v6": "v6", "rank-candidates-reader-model-v6": "v6",
+    }
+    policy = known_policies.get(raw_policy, "v6") if isinstance(raw_policy, str) else "v6"
+    policy_source = "snapshot_runtime" if isinstance(raw_policy, str) and raw_policy in known_policies else "current_policy_assumed"
+    enabled = runtime.get("community_ratings_enabled")
+    if not isinstance(enabled, bool):
+        enabled = True  # Current installation default; explicitly disclosed below.
+        community_source = "current_default_assumed"
+    else:
+        community_source = "snapshot_runtime"
+    reference = load_book_reference() if enabled else None
+    reader_model = load_reader_model() if enabled and policy == "v6" else None
+    catalog = load_open_catalog() if enabled and policy == "v6" else None
+    return {
+        "book_reference": reference, "reader_model": reader_model, "open_catalog": catalog,
+        "exact_words": uses_local_words(backend, model),
+        "semantic_interests": uses_semantic_model(backend, model),
+        "community_source": community_source,
+        "community_enabled": enabled,
+        "policy": policy, "policy_source": policy_source, "reader_interests": policy == "v6",
+        "available": {"book_reference": reference is not None, "reader_model": reader_model is not None,
+                      "open_catalog": catalog is not None},
+        "local_bundle_sha256": {
+            "book_reference": REFERENCE_SHA256 if reference is not None else None,
+            "reader_model": MODEL_SHA256 if reader_model is not None else None,
+            "open_catalog": CATALOG_SHA256 if catalog is not None else None,
+        },
+        "backend": backend, "model": model,
+    }
+
+
+def _captured_llm_inputs(snapshot: Mapping[str, Any], candidates: list[dict[str, Any]]) -> tuple[dict[int, dict[str, Any]], str]:
+    """Accept only explicit as-scored components with matching candidate identity/policy."""
+    raw = snapshot.get("scoring_inputs")
+    runtime = snapshot.get("runtime") or {}
+    policy = runtime.get("prediction_policy")
+    if policy is None and runtime.get("llm_scoring_enabled") is False:
+        return {}, "explicitly_disabled"
+    if not isinstance(raw, list) or not isinstance(policy, str) or not policy.strip():
+        return {}, "unknown_or_not_captured"
+    selected = {int(item["id"]) for item in candidates}
+    by_id = {int(item["id"]): item for item in snapshot.get("candidates", [])}
+    result = {}
+    seen = set()
+    keys = ("llm_predicted_rating", "llm_save_chance", "llm_rating_adjustment", "llm_save_adjustment", "llm_adjustment")
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            raise ValueError("Invalid captured scoring input")
+        cid = entry.get("id")
+        if isinstance(cid, bool) or not isinstance(cid, int) or cid not in by_id or cid in seen:
+            raise ValueError("Invalid captured scoring identity")
+        seen.add(cid)
+        actual = by_id[cid]
+        if not any(key in entry for key in keys):
+            continue
+        if (book_identity(entry.get("title"), entry.get("author")) != book_identity(actual.get("title"), actual.get("author"))
+                or not book_identity(entry.get("title"), entry.get("author")) or entry.get("prediction_policy") != policy):
+            raise ValueError("Captured prediction identity or policy mismatch")
+        values = {key: entry[key] for key in keys if key in entry}
+        if any(value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value))
+               for value in values.values()):
+            raise ValueError("Invalid captured prediction component")
+        if values.get("llm_adjustment") is None or abs(values["llm_adjustment"]) > 45:
+            raise ValueError("Invalid captured prediction adjustment")
+        rating, chance = values.get("llm_predicted_rating"), values.get("llm_save_chance")
+        if (rating is not None and not 0 < rating <= 5) or (chance is not None and not 0 <= chance <= 100):
+            raise ValueError("Invalid captured prediction")
+        if "llm_rating_adjustment" in values or "llm_save_adjustment" in values:
+            combined = (values.get("llm_rating_adjustment") or 0) + (values.get("llm_save_adjustment") or 0)
+            if abs(values["llm_adjustment"] - max(-45.0, min(45.0, combined))) > .011:
+                raise ValueError("Inconsistent captured prediction components")
+        if cid in selected:
+            result[cid] = {**values, "prediction_policy": policy}
+    return result, "identity_checked_supplied_components_not_archive_verified"
+
+
 def _rank_recomputed(
     arm: str,
     *,
@@ -646,18 +731,27 @@ def _rank_recomputed(
     read_vectors: list[np.ndarray],
     candidate_rows: list[dict[str, Any]],
     candidate_vectors: list[np.ndarray],
+    context: Mapping[str, Any] | None = None,
+    llm_inputs: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    candidates = [dict(item) for item in candidate_rows]
-    if arm == "source_neutral":
+    candidates = [{**item, **(llm_inputs or {}).get(int(item["id"]), {})} for item in candidate_rows]
+    if arm in ("source_neutral", "source_and_metadata_neutral"):
         for item in candidates:
             item["source_weight"] = 1.0
-    if arm == "metadata_neutral":
+    if arm in ("metadata_neutral", "source_and_metadata_neutral"):
         # The ranker's documented ledger-free path returns confidence=1.
         # Only these private scorer inputs change; quality/identity eligibility
         # remains exactly the same in the fixture database.
         for item in candidates:
             item["catalog_confidence"] = None
-    return rank_candidates(reads, read_vectors, candidates, candidate_vectors)
+    if context is None:
+        return rank_candidates(reads, read_vectors, candidates, candidate_vectors)
+    return rank_candidates(
+        reads, read_vectors, candidates, candidate_vectors,
+        exact_words=context["exact_words"], semantic_interests=context["semantic_interests"],
+        book_reference=context["book_reference"], reader_model=context["reader_model"],
+        open_catalog=context["open_catalog"], reader_interests=context["reader_interests"],
+    )
 
 
 def _recomputed_arms(
@@ -671,7 +765,8 @@ def _recomputed_arms(
     backend: str,
     model: str,
     runtime: Mapping[str, Any],
-    corrected_event_key: bool = False,
+    corrected_event_key: bool = True,
+    legacy: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     rated_reads = [
         dict(item) for item in connection.execute(
@@ -740,13 +835,20 @@ def _recomputed_arms(
     if not reads_complete or not common_candidates:
         return {"status": "unidentifiable_from_cached_vectors", "arms": {}}, coverage
 
+    context = None if legacy else _current_scoring_context(snapshot, backend, model)
+    llm_inputs, llm_status = ({}, "legacy_omitted") if legacy else _captured_llm_inputs(snapshot, common_candidates)
+    coverage["llm_inputs"] = llm_status
+    coverage["captured_llm_candidates"] = len(llm_inputs)
+    if context is not None:
+        coverage["scoring_context"] = {key: context[key] for key in
+            ("backend", "model", "exact_words", "semantic_interests", "community_source", "community_enabled", "policy", "policy_source", "available", "local_bundle_sha256")}
     base_by_arm: dict[str, list[dict[str, Any]]] = {}
     arm_stages: dict[str, dict[str, Any]] = {}
     # Score each arm on exactly the same currently-recommended population.
     for arm in RECOMPUTED_ARMS:
         rescored = _rank_recomputed(
             arm, reads=rated_reads, read_vectors=read_vectors, candidate_rows=common_candidates,
-            candidate_vectors=common_vectors,
+            candidate_vectors=common_vectors, context=context, llm_inputs=llm_inputs,
         )
         # Rebuild the production SQL order, including status/progress priority
         # and ties. Sorting old rows by their new scores can preserve stale
@@ -856,6 +958,7 @@ def _persisted_scope(
     scope: str,
     reference: Mapping[str, Any],
     runtime: Mapping[str, Any],
+    legacy: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     with _fixture_connection(snapshot) as connection:
         base = recommendation_list(
@@ -865,7 +968,7 @@ def _persisted_scope(
             offset=0,
         )
         events = load_interaction_events(connection)
-        cache, interaction_vectors = _cache_items(base, events, connection)
+        cache, interaction_vectors = _cache_items(base, events, connection, corrected_event_key=not legacy)
         now = _as_datetime(reference.get("clock_utc") or snapshot["exported_at_utc"])
         personalized, learning = personalize_recommendations(
             base, events, now=now,
@@ -899,6 +1002,10 @@ def _persisted_scope(
             "interaction_vectors": sorted(interaction_vectors),
         }
         parity = _compare_reference(generated, reference)
+        if not legacy:
+            parity["selected_stages_match"] = parity["exact"]
+            parity["exact"] = False
+            parity["reason"] = "incomplete_serving_stages_fatigue_and_llm_rerank_not_replayed"
 
         without_interaction, no_interaction_learning, no_interaction_slate = _apply_serving_stages(
             base, events, cache, now=now, runtime=runtime, interaction_enabled=False
@@ -1048,7 +1155,7 @@ def _snapshot_production_commit(snapshot: Mapping[str, Any]) -> str:
     return "unknown"
 
 
-def _run_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+def _run_snapshot(snapshot: Mapping[str, Any], *, legacy: bool = False) -> dict[str, Any]:
     runtime = snapshot.get("runtime") or {}
     references = snapshot.get("serving_reference") or {}
     settings_by_key = {
@@ -1065,7 +1172,7 @@ def _run_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     for scope in SCOPES:
         reference = references.get(scope, {})
         current, base = _persisted_scope(
-            snapshot, scope=scope, reference=reference, runtime=runtime
+            snapshot, scope=scope, reference=reference, runtime=runtime, legacy=legacy
         )
         persisted[scope] = current
         with _fixture_connection(snapshot) as connection:
@@ -1098,16 +1205,19 @@ def _run_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
                 now=_as_datetime(reference.get("clock_utc") or snapshot["exported_at_utc"]),
                 backend=backend,
                 model=model,
-                runtime=runtime,
+                runtime=runtime, corrected_event_key=not legacy, legacy=legacy,
             )
-            corrected_scopes[scope], _ = _recomputed_arms(
-                snapshot, connection, scope=scope, persisted_base=base,
-                events=events, now=_as_datetime(reference.get("clock_utc") or snapshot["exported_at_utc"]),
-                backend=backend, model=model, runtime=runtime, corrected_event_key=True,
-            )
+            if legacy:
+                corrected_scopes[scope], _ = _recomputed_arms(
+                    snapshot, connection, scope=scope, persisted_base=base,
+                    events=events, now=_as_datetime(reference.get("clock_utc") or snapshot["exported_at_utc"]),
+                    backend=backend, model=model, runtime=runtime, corrected_event_key=True, legacy=True,
+                )
+            else:
+                corrected_scopes[scope] = {"status": "included_in_current_path"}
     source_status = _source_hash_status(snapshot.get("source_hashes"))
     return {
-        "protocol": "complete-production-pipeline-audit-v1",
+        "protocol": "legacy-v1-reconstruction" if legacy else "current-policy-base-only-v2",
         "production_commit": _snapshot_production_commit(snapshot),
         "snapshot": {
             "exported_at_utc": snapshot.get("exported_at_utc"),
@@ -1130,12 +1240,12 @@ def _run_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             },
         },
         "persisted_score_serving": {
-            "meaning": "captured Candidate.score plus exact current serving helpers",
+            "meaning": "captured Candidate.score plus selected serving helpers; fatigue and LLM reranking are not replayed",
             "scopes": persisted,
             "neutralization_limit": "stored rounded scores do not contain enough information to remove source or metadata effects exactly",
         },
         "recomputed_score_view": {
-            "meaning": "five fixed arms on a shared complete-vector cohort of currently-recommended rows",
+            "meaning": "five fixed arms on a shared complete-vector cohort; current policy is an approximation, not verified live parity",
             "scopes": recomputed,
             "coverage": coverage,
             "vector_cache": vectors,
@@ -1143,7 +1253,7 @@ def _run_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         },
         "historical_telemetry": _telemetry_summary(snapshot),
         "corrected_loader_recomputed_diagnostic": {
-            "meaning": "same five fixed arms after normalizing only event vector lookup IDs; separate correctness diagnostic, no ranker fitting or utility claim",
+            "meaning": "historical alternate event-key diagnostic; current mode already uses candidate IDs",
             "scopes": corrected_scopes,
         },
         "interpretation_rule": "Rank movement and score changes describe ranking mechanics only. Missing outcomes remain unknown; no preference or utility improvement is inferred.",
@@ -1153,22 +1263,16 @@ def _run_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path, help="private allowlisted pipeline JSON")
-    parser.add_argument("--output", type=Path, help="write aggregate JSON here; default stdout")
+    parser.add_argument("--legacy-v1", action="store_true", help="reproduce the frozen historical audit method")
     args = parser.parse_args()
     snapshot = json.loads(args.snapshot.read_text())
-    report = _run_snapshot(snapshot)
-    if not report["snapshot"]["source_hashes_exact"]:
+    report = _run_snapshot(snapshot, legacy=args.legacy_v1)
+    if args.legacy_v1 and not report["snapshot"]["source_hashes_exact"]:
         raise ValueError("Local production source hashes do not match the capture")
-    if not all(scope["parity"]["exact"] for scope in report["persisted_score_serving"]["scopes"].values()):
+    if args.legacy_v1 and not all(scope["parity"]["exact"] for scope in report["persisted_score_serving"]["scopes"].values()):
         raise ValueError("Current serving helper replay did not match the production reference")
     result = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    if args.output:
-        fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            handle.write(result)
-    else:
-        sys.stdout.write(result)
+    sys.stdout.write(result)
     return 0
 
 

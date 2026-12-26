@@ -1,9 +1,11 @@
 import base64
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from afterword_engine.embeddings import content_hash
 from afterword_engine.scoring import document
@@ -103,11 +105,108 @@ def test_cache_correction_keeps_original_event_id_for_supersession():
     event = {"id": 10, "candidate_id": 11, **{key: snapshot["candidates"][1][key] for key in ("title", "author", "description", "genres")}}
     with audit._fixture_connection(snapshot) as con:
         base = audit.recommendation_list(con, status="recommended", limit=None)
-        buggy, _ = audit._cache_items(base, [event], con)
-        corrected, _ = audit._cache_items(base, [event], con, corrected_event_key=True)
+        buggy, _ = audit._cache_items(base, [event], con, corrected_event_key=False)
+        corrected, _ = audit._cache_items(base, [event], con)
     assert 10 not in buggy
     assert set(corrected) == {10, 11}
     assert event["id"] == 10
+
+
+def test_current_rank_uses_embedding_provenance_and_optional_references(monkeypatch):
+    marker = object()
+    monkeypatch.setattr(audit, "load_book_reference", lambda: marker)
+    monkeypatch.setattr(audit, "load_reader_model", lambda: marker)
+    monkeypatch.setattr(audit, "load_open_catalog", lambda: marker)
+    seen = {}
+    monkeypatch.setattr(audit, "rank_candidates", lambda *args, **kwargs: seen.update(kwargs) or [])
+    context = audit._current_scoring_context({}, "local", "hashing-768")
+    audit._rank_recomputed("current", reads=[], read_vectors=[], candidate_rows=[], candidate_vectors=[], context=context)
+    assert seen["exact_words"] is True and seen["semantic_interests"] is False
+    assert seen["book_reference"] is marker and seen["reader_model"] is marker
+    assert seen["open_catalog"] is marker and seen["reader_interests"] is True
+    context = audit._current_scoring_context({"runtime": {"community_ratings_enabled": False}}, "ollama", "qwen")
+    audit._rank_recomputed("current", reads=[], read_vectors=[], candidate_rows=[], candidate_vectors=[], context=context)
+    assert seen["semantic_interests"] is True and seen["exact_words"] is False
+    assert seen["book_reference"] is None and seen["reader_model"] is None
+    context = audit._current_scoring_context({"runtime": {"scoring_policy": "v5"}}, "local", "hashing-768")
+    audit._rank_recomputed("current", reads=[], read_vectors=[], candidate_rows=[], candidate_vectors=[], context=context)
+    assert seen["book_reference"] is marker and seen["reader_model"] is None
+    assert seen["reader_interests"] is False and context["policy_source"] == "snapshot_runtime"
+
+
+def test_prediction_inputs_require_identity_policy_and_finite_components(monkeypatch):
+    snapshot = fixture_snapshot()
+    selected = snapshot["candidates"]
+    assert audit._captured_llm_inputs(snapshot, selected) == ({}, "unknown_or_not_captured")
+    snapshot["runtime"] = {"prediction_policy": "model:taste-v1"}
+    snapshot["scoring_inputs"] = [{**selected[0], "prediction_policy": "model:taste-v1", "llm_adjustment": 4.0}]
+    inputs, status = audit._captured_llm_inputs(snapshot, selected)
+    assert status == "identity_checked_supplied_components_not_archive_verified"
+    assert inputs[10]["llm_adjustment"] == 4.0
+    seen = []
+    monkeypatch.setattr(audit, "rank_candidates", lambda _r, _rv, candidates, _cv, **_kw: seen.extend(candidates) or [])
+    audit._rank_recomputed("current", reads=[], read_vectors=[], candidate_rows=selected, candidate_vectors=[], llm_inputs=inputs)
+    assert seen[0]["llm_adjustment"] == 4.0 and "llm_adjustment" not in seen[1]
+    for patch in ({"author": "Wrong"}, {"prediction_policy": "other"}, {"llm_adjustment": float("nan")},
+                  {"llm_predicted_rating": 9}, {"llm_rating_adjustment": 20}):
+        snapshot["scoring_inputs"] = [{**selected[0], "prediction_policy": "model:taste-v1", "llm_adjustment": 4.0, **patch}]
+        with pytest.raises(ValueError):
+            audit._captured_llm_inputs(snapshot, selected)
+
+
+def test_prediction_components_stay_fixed_across_current_ablation_arms():
+    snapshot = fixture_snapshot()
+    candidate = {**snapshot["candidates"][0], "catalog_confidence": 1.0, "source_weight": .6}
+    reads = snapshot["reads"]
+    rv = [np.array([1.0, 0.0], dtype=np.float32)] * 2
+    cv = [np.array([.8, .6], dtype=np.float32)]
+    context = {"exact_words": True, "semantic_interests": False, "book_reference": None,
+               "reader_model": None, "open_catalog": None, "reader_interests": True}
+    base = audit._rank_recomputed("current", reads=reads, read_vectors=rv, candidate_rows=[candidate], candidate_vectors=cv, context=context)[0]
+    scores = [audit._rank_recomputed(arm, reads=reads, read_vectors=rv, candidate_rows=[candidate], candidate_vectors=cv,
+              context=context, llm_inputs={10: {"llm_adjustment": 4.0}})[0]
+              for arm in ("current", "source_neutral")]
+    assert scores[0]["score"] == pytest.approx(base["score"] + 4.0)
+    assert scores[0]["llm_adjustment"] == scores[1]["llm_adjustment"] == 4.0
+
+
+def test_current_report_does_not_claim_complete_serving_parity(monkeypatch):
+    monkeypatch.setattr(audit, "load_book_reference", lambda: None)
+    monkeypatch.setattr(audit, "load_reader_model", lambda: None)
+    monkeypatch.setattr(audit, "load_open_catalog", lambda: None)
+    snapshot = fixture_snapshot()
+    snapshot.update(exported_at_utc="2026-10-02T16:43:58Z", serving_reference={}, runtime={})
+    report = audit._run_snapshot(snapshot)
+    assert report["protocol"] == "current-policy-base-only-v2"
+    assert report["recomputed_score_view"]["coverage"]["recommended"]["llm_inputs"] == "unknown_or_not_captured"
+    assert not report["persisted_score_serving"]["scopes"]["recommended"]["parity"]["exact"]
+
+
+def test_judgment_audit_uses_snapshot_model_and_discloses_missing_stages(tmp_path, monkeypatch):
+    import sys
+
+    scripts = str(Path(audit.__file__).parent)
+    monkeypatch.syspath_prepend(scripts)
+    monkeypatch.setitem(sys.modules, "audit_production_pipeline", audit)
+    monkeypatch.setattr(audit, "load_book_reference", lambda: None)
+    monkeypatch.setattr(audit, "load_reader_model", lambda: None)
+    monkeypatch.setattr(audit, "load_open_catalog", lambda: None)
+    spec = importlib.util.spec_from_file_location("test_pipeline_judgments_script", Path(scripts) / "evaluate_pipeline_judgments.py")
+    judgments = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(judgments)
+    snapshot = fixture_snapshot()
+    snapshot.update(exported_at_utc="2026-10-02T16:43:58Z", runtime={})
+    snapshot_path = tmp_path / "snapshot.json"
+    snapshot_path.write_text(json.dumps(snapshot))
+    (tmp_path / "pilot-manifest-private.json").write_text(json.dumps({"sample": [{"blind_id": "a", "id": 10}]}))
+    (tmp_path / "judgments-original-private.json").write_text(json.dumps({"judgments": [{"blind_id": "a", "judgment": "interested"}]}))
+    report = judgments.run(snapshot_path, tmp_path)
+    assert report["protocol"] == "current-policy-base-only-v2"
+    assert report["scoring_context"]["embedding_model"] == "hashing-768"
+    assert report["scoring_context"]["llm_inputs"] == "unknown_or_not_captured"
+    assert any("fatigue" in text for text in report["limitations"])
+    assert not (tmp_path / "pipeline-arm-pools-private.json").exists()
+    assert not (tmp_path / "pipeline-judgment-aggregate.json").exists()
 
 
 def test_identity_and_quality_gates_survive_score_ablation():
