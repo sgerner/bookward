@@ -16740,7 +16740,7 @@
             style:opacity={discoverPanel.current}
           >
             <div class="min-h-0 min-w-0" class:overflow-hidden={discoverPanel.current < 1}>
-              <div class="mb-5 rounded-container p-4 sm:p-5 bg-surface-500/10">
+              <div class="mb-5 rounded-container p-4 sm:p-5 bg-surface-50-950/60">
                 {@render searchControls()}
               </div>
               {@render savedViews()}
@@ -16753,7 +16753,7 @@
           <section
             aria-label="Active tag filters"
             data-shortlist-active-tag-bar
-            class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-container bg-surface-500/10 px-4 py-2 text-sm text-surface-800-200"
+            class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-container bg-surface-50-950/60 px-4 py-2 text-sm text-surface-800-200"
           >
             <div class="flex min-w-0 flex-wrap items-center gap-2">
               <p class="shrink-0 text-xs font-medium text-surface-800-200">
