@@ -47,7 +47,9 @@ from .tenancy import ProfileDeletedError
 
 LOGGER = logging.getLogger(__name__)
 V5_SCORING_POLICY_VERSION = "rank-candidates-rating-preferences-v5"
-SCORING_POLICY_VERSION = V5_SCORING_POLICY_VERSION
+V6_SCORING_POLICY_VERSION = "rank-candidates-reader-model-v6"
+SCORING_POLICY_VERSION = V6_SCORING_POLICY_VERSION
+_RATING_PREFERENCE_POLICIES = frozenset({V5_SCORING_POLICY_VERSION, V6_SCORING_POLICY_VERSION})
 _LEGACY_AUTHOR_KEY_SCORING_POLICY_VERSIONS = frozenset(
     {
         "",
@@ -105,6 +107,7 @@ CANDIDATE_FIELDS = (
     "flags_json", "score_batch_id", "first_publication_year", "publication_work_id",
     "llm_predicted_rating", "llm_save_chance", "llm_rating_adjustment",
     "llm_save_adjustment", "llm_adjustment", "book_reference", "catalog_rating",
+    "prediction_policy", "reader_interest",
 )
 
 
@@ -433,15 +436,29 @@ def build_scoring_batch_evidence(
             )
         rated_read_snapshots = _TrackedList(rated_read_snapshots_list, state=raw_state)
         from .book_reference import REFERENCE_SHA256
+        from .open_catalog import CATALOG_SHA256
+        from .reader_model import MODEL_SHA256
         has_reference = False
+        has_calibration = False
+        has_catalog = False
         candidate_snapshots_list: list[dict[str, Any]] = []
         for idx, item in enumerate(candidate_items):
             if in_worker and idx and idx % 64 == 0:
                 time.sleep(_WORKER_YIELD_SECONDS)
-            signal = output_by_id[int(item["id"])].get("book_reference")
-            if signal is not None:
-                item = {**item, "book_reference": signal}
+            output = output_by_id[int(item["id"])]
+            signal = output.get("book_reference")
+            interest = output.get("reader_interest")
+            if signal is not None or interest is not None or "book_reference" in item or "reader_interest" in item:
+                item = dict(item)
+                for key in ("book_reference", "reader_interest"):
+                    item.pop(key, None)
+                    if output.get(key) is not None:
+                        item[key] = output[key]
+            if isinstance(signal, Mapping):
                 has_reference = True
+                has_calibration |= "v5_points" in signal
+            if isinstance(interest, Mapping):
+                has_catalog |= interest.get("catalog") is True
             candidate_snapshots_list.append(
                 _snapshot(item, CANDIDATE_FIELDS, state=raw_state)
             )
@@ -760,6 +777,8 @@ def build_scoring_batch_evidence(
                 "exact_word_similarity": exact_word_similarity,
                 "semantic_interests": semantic_interests,
                 "book_reference_sha256": REFERENCE_SHA256 if has_reference else None,
+                "reader_model_sha256": MODEL_SHA256 if has_calibration else None,
+                "open_catalog_sha256": CATALOG_SHA256 if has_catalog else None,
                 "runtime_code_id": lineage["runtime_code_id"],
                 "source_hashes": lineage["source_hashes"],
                 "deployment_build_id": deployment_build_id,
@@ -1761,7 +1780,7 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
 
 
 def replay_scoring_batch(
-    record_or_decision: Mapping[str, Any], *, compare_v4: bool = False,
+    record_or_decision: Mapping[str, Any], *, compare_v4: bool = False, compare_v5: bool = False,
 ) -> dict[str, Any]:
     """Replay a scoring batch, optionally comparing v4 on the same verified v5 inputs."""
 
@@ -1910,11 +1929,11 @@ def replay_scoring_batch(
         rated_reads,
         read_vectors,
         exact_words=(
-            policy_version == SCORING_POLICY_VERSION
+            policy_version in _RATING_PREFERENCE_POLICIES
             and policy.get("exact_word_similarity") is True
         ),
         semantic_interests=(
-            policy_version == SCORING_POLICY_VERSION and policy.get("semantic_interests") is True
+            policy_version in _RATING_PREFERENCE_POLICIES and policy.get("semantic_interests") is True
         ),
         legacy_author_keys=use_legacy_author_keys,
         legacy_read_identity=use_legacy_read_identity,
@@ -1923,7 +1942,8 @@ def replay_scoring_batch(
         read_profile,
         candidate_inputs,
         candidate_vectors,
-        rating_preferences=policy_version == SCORING_POLICY_VERSION,
+        rating_preferences=policy_version in _RATING_PREFERENCE_POLICIES,
+        reader_interests=policy_version == V6_SCORING_POLICY_VERSION,
         replay_reference_signals=True,
     )
     replayed_outputs: list[dict[str, Any]] = []
@@ -2017,7 +2037,7 @@ def replay_scoring_batch(
         "candidate_outputs": replayed_outputs,
         "verification": verification,
     }
-    if compare_v4 and policy_version == V5_SCORING_POLICY_VERSION and verification["matches_archived"]:
+    if compare_v4 and policy_version in _RATING_PREFERENCE_POLICIES and verification["matches_archived"]:
         # Compare only the pre-shelf base scores. Use exactly the archived
         # provider vectors, source weights and optional model predictions.
         # No current catalog, current reading history or live provider calls.
@@ -2025,6 +2045,21 @@ def replay_scoring_batch(
             read_profile, candidate_inputs, candidate_vectors, rating_preferences=False,
         )
         result["v4_base_scores"] = {int(row["id"]): float(row["score"]) for row in previous}
+    if compare_v5 and policy_version == V6_SCORING_POLICY_VERSION and verification["matches_archived"]:
+        # Restore the original book estimate and omit the new context term.
+        # Recompute before clipping and rounding, against the same inventory.
+        previous_inputs = []
+        for item in candidate_inputs:
+            entry = dict(item)
+            entry.pop("reader_interest", None)
+            signal = entry.get("book_reference")
+            if isinstance(signal, Mapping) and "v5_points" in signal:
+                entry["book_reference"] = {"match": signal["match"], "points": signal["v5_points"]}
+            previous_inputs.append(entry)
+        previous = rank_candidates_with_profile(
+            read_profile, previous_inputs, candidate_vectors, replay_reference_signals=True,
+        )
+        result["v5_base_scores"] = {int(row["id"]): float(row["score"]) for row in previous}
     return result
 
 

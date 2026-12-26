@@ -14,6 +14,9 @@ import numpy as np
 
 from .book_reference import BookReference, ReaderProjection
 from .catalog_ratings import rating_adjustment
+from .open_catalog import OpenCatalog
+from .reader_interests import InterestProfile, interest_explanation
+from .reader_model import CalibratedReader, ReaderModel
 from .identity import (
     _author_identity_keys_readonly,
     _clean_author_display,
@@ -649,6 +652,9 @@ def rank_candidates_with_profile(
     publication_era: bool = True,
     rating_preferences: bool = True,
     book_reference: BookReference | None = None,
+    reader_model: ReaderModel | None = None,
+    open_catalog: OpenCatalog | None = None,
+    reader_interests: bool = False,
     replay_reference_signals: bool = False,
     skip_missing_vectors: bool = False,
     era_fit: Any = _UNSET,
@@ -704,11 +710,21 @@ def rank_candidates_with_profile(
     # caller shares a v5 profile between both scoring policies.
     words = read_profile.words if rating_preferences else None
     projection = None
+    calibrated = None
     if rating_preferences and book_reference is not None and n_total:
         with _single_thread_blas():
             projection = ReaderProjection.from_history(
                 book_reference, read_profile.history_identities, rating_values
             )
+            if reader_model is not None and not exclude_candidate_identity:
+                calibrated = CalibratedReader.fit(projection, reader_model)
+
+    interests = None
+    if (
+        reader_interests and rating_preferences and n_total >= 2 and read_profile.preferences is not None
+        and (words is not None or read_profile.semantic_interests) and not replay_reference_signals
+    ):
+        interests = InterestProfile.fit(read_profile, open_catalog)
 
     results: list[dict[str, Any]] = []
     for start in range(0, len(resolved_candidates), _BATCH_SIZE):
@@ -716,6 +732,10 @@ def rank_candidates_with_profile(
             time.sleep(0.0002)
         batch = resolved_candidates[start : start + _BATCH_SIZE]
         batch_len = len(batch)
+        estimates: dict[int, float] = {}
+        if calibrated is not None:
+            with _single_thread_blas():
+                estimates = calibrated.batch(batch)
         vectors = candidate_matrix[start : start + batch_len]
         if words is not None:
             all_sim = words.similarities(batch)
@@ -752,6 +772,11 @@ def rank_candidates_with_profile(
             if in_worker and offset and offset % 16 == 0:
                 time.sleep(0.0002)
             raw_author = candidate.get("author", "")
+            # Only an explicit archive replay may supply precomputed adjustments.
+            if not replay_reference_signals and ("book_reference" in candidate or "reader_interest" in candidate):
+                candidate = dict(candidate)
+                candidate.pop("book_reference", None)
+                candidate.pop("reader_interest", None)
             excluded_indices: list[int] = []
             if exclude_candidate_identity:
                 if use_legacy_authors:
@@ -1040,21 +1065,55 @@ def rank_candidates_with_profile(
             reference_signal = None
             if rating_preferences and n_eff:
                 if projection is not None:
-                    reference_signal = projection.signal(candidate, excluded_indices)
+                    current = projection._without(excluded_indices)
+                    reference_signal = current.signal(candidate, ())
+                    if (
+                        reader_model is not None and reference_signal is not None
+                        and reference_signal["match"] == "work"
+                    ):
+                        index = current.reference.works[book_identity(candidate.get("title"), raw_author)]
+                        adjustment = calibrated
+                        estimate = estimates.get(index)
+                        if exclude_candidate_identity:
+                            # Rebuild all fitted terms from the remaining history.
+                            # The single-book check must agree with rescoring the
+                            # same candidate after removing its previous rating.
+                            with _single_thread_blas():
+                                adjustment = CalibratedReader.fit(current, reader_model)
+                                if adjustment is not None:
+                                    estimate = float(adjustment.estimates(np.array([index]))[0])
+                        if adjustment is not None and estimate is not None:
+                            before = reference_signal["points"]
+                            reference_signal = {
+                                **reference_signal, "v5_points": before,
+                                "points": adjustment.combine(before, estimate),
+                            }
                 elif replay_reference_signals:
                     reference_signal = candidate.get("book_reference")
             has_work = reference_signal is not None and reference_signal["match"] == "work"
             use_interests = not has_work and (words is not None or read_profile.semantic_interests)
             preference_points = 0.0
             preference_reason = ""
+            interest_signal = None
             if rating_preferences and n_eff and read_profile.preferences is not None:
                 preference_points, preference_reason = read_profile.preferences.adjustment(
                     candidate, rating_values, global_mean, author_indices, excluded_indices,
                     use_interests=use_interests,
                     semantic=read_profile.semantic_interests,
                     stronger_dislike=negative_max > actual_positive_max,
+                    exclude_store_labels=reader_interests,
                 )
                 score += preference_points
+                if use_interests and interests is not None:
+                    interest_signal = interests.signal(
+                        candidate, excluded_indices, read_profile, global_mean,
+                        caution=read_profile.semantic_interests and negative_max > actual_positive_max,
+                        known_author=bool(author_indices),
+                    )
+                elif use_interests and replay_reference_signals and reader_interests:
+                    interest_signal = candidate.get("reader_interest")
+                if interest_signal is not None:
+                    score += float(interest_signal["points"])
             score += (float(candidate.get("source_weight") or 1) - 1) * 5
             metadata_confidence = _metadata_confidence(candidate)
             # Sparse catalog records produce weak text vectors. Shrink their
@@ -1117,6 +1176,10 @@ def rank_candidates_with_profile(
                     positive_reasons.append(preference_reason)
                 else:
                     caveat_reasons.append(preference_reason)
+
+            if interest_signal and abs(metadata_confidence * interest_signal["points"]) >= 1:
+                reasons = positive_reasons if interest_signal["points"] > 0 else caveat_reasons
+                reasons.append(interest_explanation(interest_signal))
 
             if reference_signal is not None and abs(reference_points) >= 1:
                 evidence = (
@@ -1262,6 +1325,7 @@ def rank_candidates_with_profile(
                     "score": round(score, 1),
                     "metadata_confidence": metadata_confidence,
                     **({"book_reference": reference_signal} if reference_signal is not None else {}),
+                    **({"reader_interest": interest_signal} if interest_signal is not None else {}),
                     **(
                         {
                             "publication_era": {
@@ -1288,6 +1352,9 @@ def rank_candidates(
     publication_era: bool = True,
     rating_preferences: bool = True,
     book_reference: BookReference | None = None,
+    reader_model: ReaderModel | None = None,
+    open_catalog: OpenCatalog | None = None,
+    reader_interests: bool = False,
     read_profile: ReadProfile | None = None,
     exact_words: bool | None = None,
     semantic_interests: bool | None = None,
@@ -1378,6 +1445,9 @@ def rank_candidates(
         publication_era=publication_era,
         rating_preferences=rating_preferences,
         book_reference=book_reference,
+        reader_model=reader_model,
+        open_catalog=open_catalog,
+        reader_interests=reader_interests,
         skip_missing_vectors=skip_missing_vectors,
         era_fit=era_fit,
     )

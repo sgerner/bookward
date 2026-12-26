@@ -9,6 +9,8 @@ from datetime import UTC, datetime
 import numpy as np
 
 from .book_reference import configured_book_reference
+from .open_catalog import configured_open_catalog
+from .reader_model import configured_reader_model
 from .catalog_ratings import attach_catalog_rating
 from .database import (
     JobClaimError,
@@ -936,6 +938,9 @@ def _rank_scoring_candidates_stage(
         candidate_vectors,
         era_fit=resolved_era_fit,
         book_reference=configured_book_reference(),
+        reader_model=configured_reader_model(),
+        open_catalog=configured_open_catalog(),
+        reader_interests=True,
     )
     time.sleep(_WORKER_YIELD_SECONDS)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
@@ -2249,6 +2254,9 @@ async def score_single_book(
                 exclude_candidate_identity=True,
                 era_fit=era_fit,
                 book_reference=await asyncio.to_thread(configured_book_reference),
+                reader_model=await asyncio.to_thread(configured_reader_model),
+                open_catalog=await asyncio.to_thread(configured_open_catalog),
+                reader_interests=True,
             )
             scored = ranked[0] if ranked else scoring_item
             to_read_rows = library_ctx.get("to_read_rows")

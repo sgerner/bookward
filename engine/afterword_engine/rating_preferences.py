@@ -102,6 +102,7 @@ class RatingPreferences:
         use_interests: bool = False,
         semantic: bool = False,
         stronger_dislike: bool = False,
+        exclude_store_labels: bool = False,
     ) -> tuple[float, str]:
         """Pool signed deviations, removing the target from every sufficient statistic."""
         size = len(ratings) - len(excluded)
@@ -148,6 +149,9 @@ class RatingPreferences:
         if self.totals:
             labels = candidate.get("genres") or candidate.get("catalog_subjects")
             keys = preference_subjects(labels)
+            if exclude_store_labels:
+                for store in ("kindle store", "kindle ebooks", "kindle unlimited"):
+                    keys.pop(store, None)
             topic_count = len(keys)
             for key, label in keys.items():
                 count, total, support = self.totals.get(key, (0, 0.0, 0))

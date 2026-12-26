@@ -36,6 +36,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from . import google_books_access, source_fetch_state
 from .book_reference import configured_book_reference
+from .open_catalog import configured_open_catalog
+from .reader_model import configured_reader_model
 from .lexical import document, uses_local_words
 from .similar_books import adjust_for_fit, local_similarities
 from .rating_picks import PICK_LIMIT, rating_picks
@@ -15448,6 +15450,9 @@ def _rank_and_format_reading_history_scores(
         candidate_vectors,
         exclude_candidate_identity=True,
         book_reference=configured_book_reference(),
+        reader_model=configured_reader_model(),
+        open_catalog=configured_open_catalog(),
+        reader_interests=True,
     )
     ranked_by_id = {int(item["id"]): item for item in ranked}
     return [

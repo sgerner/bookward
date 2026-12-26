@@ -992,12 +992,17 @@ def test_scoring_batch_archives_goodreads_shelves_and_replays_zero_drift(databas
         assert {
             "impression_fatigue.py",
             "llm_reranker.py",
+            "llm_taste.py",
+            "pairwise_cache.py",
+            "reader_model.py",
+            "reader_interests.py",
+            "open_catalog.py",
             "read_profile.py",
             "read_dates.py",
             "run_metadata.py",
             "evidence_archive.py",
         }.issubset(decision["policy"]["source_hashes"])
-        assert len(decision["policy"]["source_hashes"]) == 31
+        assert len(decision["policy"]["source_hashes"]) == 36
 
         outputs_by_id = {
             int(item["candidate_id"]): item for item in decision["candidate_outputs"]
@@ -2175,7 +2180,7 @@ def test_scoring_batch_replay_preserves_legacy_scoring_and_duplicate_read_semant
         ).fetchone()[0]
         current_loaded = load_scoring_batch(con, current_batch_id)
 
-    assert SCORING_POLICY_VERSION == "rank-candidates-rating-preferences-v5"
+    assert SCORING_POLICY_VERSION == "rank-candidates-reader-model-v6"
     assert current_loaded["decision"]["policy"]["version"] == SCORING_POLICY_VERSION
     current_out = current_loaded["decision"]["candidate_outputs"][0]
     assert "You rated a book by this author highly" in current_out["explanation"]
@@ -4453,7 +4458,8 @@ def test_private_outcome_report_uses_archived_scores_only(database, monkeypatch)
         con.execute("UPDATE candidates SET score=0,score_batch_id=NULL WHERE id=?", (cid,))
         con.execute("UPDATE reads SET rating=1")
     before = hashlib.sha256(path.read_bytes()).digest()
-    report = audit.report(path)
+    report = audit.report(path, policy="v6")
+    assert audit.report(path, policy="v5")["save_vs_pass"]["excluded"] == {"other_policy": 1}
     assert hashlib.sha256(path.read_bytes()).digest() == before
     assert report["save_vs_pass"]["positive_impressions"] == 1, report
     assert report["save_vs_pass"]["excluded"] == {}
@@ -4463,5 +4469,5 @@ def test_private_outcome_report_uses_archived_scores_only(database, monkeypatch)
     assert run not in encoded and served["title"] not in encoded and served["author"] not in encoded
     with transaction() as con:
         purge_recommendation_evidence(con, run_ids=[run])
-    purged = audit.report(path)
+    purged = audit.report(path, policy="v6")
     assert purged["save_vs_pass"]["labeled_impressions"] == 0

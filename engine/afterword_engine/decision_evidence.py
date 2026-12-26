@@ -381,12 +381,16 @@ def _runtime_source_lineage() -> dict[str, Any]:
         "lexical.py",
         "read_profile.py",
         "rating_preferences.py",
+        "reader_model.py",
+        "reader_interests.py",
+        "open_catalog.py",
         "book_reference.py",
         "catalog_ratings.py",
         "rating_picks.py",
         "similar_books.py",
         "quality.py",
         "llm_scoring.py",
+        "llm_taste.py",
         "read_dates.py",
         "publication_era_signal.py",
         "publication_year_metadata.py",
@@ -394,6 +398,7 @@ def _runtime_source_lineage() -> dict[str, Any]:
         "impression_fatigue.py",
         "discovery_slate.py",
         "llm_reranker.py",
+        "pairwise_cache.py",
         "exploration.py",
         "embeddings.py",
         "subjects.py",
@@ -566,6 +571,7 @@ def _normalize_llm_rerank_stage(
     llm_rerank_rankings: Sequence[Mapping[str, Any]] | None,
     ranking_metadata: Mapping[str, Any] | None,
     pool_ids: set[int],
+    pairwise_base_order: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     cfg = llm_rerank_settings if isinstance(llm_rerank_settings, Mapping) else {}
     fallback_out = (
@@ -670,12 +676,16 @@ def _normalize_llm_rerank_stage(
     if str(raw_out.get("mode") or "").strip().lower() == "pairwise":
         from .llm_reranker import PAIRWISE_MAX_SCORE_GAP
 
+        pairwise_applied = bool(raw_out.get("applied", False))
         raw_expected_ids = raw_out.get("expected_head_ids")
-        if not isinstance(raw_expected_ids, Sequence) or isinstance(
-            raw_expected_ids, (str, bytes)
-        ) or not raw_expected_ids or len(raw_expected_ids) > top_k:
+        if pairwise_applied and (
+            not isinstance(raw_expected_ids, Sequence)
+            or isinstance(raw_expected_ids, (str, bytes))
+            or not raw_expected_ids
+            or len(raw_expected_ids) > top_k
+        ):
             raise _EvidenceLimitError("invalid_pairwise_rerank_inputs")
-        if isinstance(raw_expected_ids, Sequence):
+        if pairwise_applied:
             for raw_id in raw_expected_ids:
                 if isinstance(raw_id, bool):
                     continue
@@ -685,15 +695,29 @@ def _normalize_llm_rerank_stage(
                     continue
                 if candidate_id > 0 and candidate_id in pool_ids:
                     pairwise_expected_head_ids.append(candidate_id)
-        if (
+        else:
+            # Failed, stale, or ineligible pairwise outcomes are still exact
+            # no-ops. Archive the actual pre-rerank recommended head so replay
+            # can verify that order without requiring comparison metadata.
+            for item in pairwise_base_order[:top_k]:
+                if not isinstance(item, Mapping) or isinstance(item.get("id"), bool):
+                    continue
+                try:
+                    candidate_id = int(item["id"])
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+                if candidate_id > 0 and candidate_id in pool_ids:
+                    pairwise_expected_head_ids.append(candidate_id)
+            if len(pairwise_expected_head_ids) != min(len(pairwise_base_order), top_k):
+                raise _EvidenceLimitError("invalid_pairwise_rerank_inputs")
+
+        if pairwise_applied and (
             len(pairwise_expected_head_ids) != len(raw_expected_ids)
             or len(pairwise_expected_head_ids) != len(set(pairwise_expected_head_ids))
         ):
             raise _EvidenceLimitError("invalid_pairwise_rerank_inputs")
-        raw_swaps = raw_out.get("swaps")
-        bounded_swaps = _bounded_materialize(
-            raw_swaps or (), limit=4, reason="rerank_limit_exceeded"
-        )
+        raw_swaps = raw_out.get("swaps") if pairwise_applied else ()
+        bounded_swaps = _bounded_materialize(raw_swaps or (), limit=4, reason="rerank_limit_exceeded")
         used_pairwise_ids: set[int] = set()
         for entry in bounded_swaps:
             if not isinstance(entry, Mapping):
@@ -763,7 +787,7 @@ def _normalize_llm_rerank_stage(
             mode = "listwise"
         else:
             mode = "none"
-    if not applied:
+    if not applied and mode != "pairwise":
         mode = "none"
 
     diagnostics = _safe_llm_rerank_diagnostics(raw_out)
@@ -1642,6 +1666,11 @@ def build_decision_evidence(
                 llm_rerank_rankings,
                 ranking_metadata,
                 pool_ids,
+                [
+                    item
+                    for item in personalized_items
+                    if str(item.get("status") or "").strip().lower() == "recommended"
+                ],
             ),
             raw_state,
         )
@@ -2830,6 +2859,18 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
                     top_k=top_k,
                     max_score_gap=pairwise_gap,
                 )
+                archived_diagnostics = llm_stage.get("diagnostics") or {}
+                if isinstance(archived_diagnostics, Mapping) and not bool(
+                    archived_diagnostics.get("applied", False)
+                ):
+                    llm_diag = {
+                        **llm_diag,
+                        "applied": False,
+                        "mode": "pairwise",
+                        "reason": str(
+                            archived_diagnostics.get("reason") or "pairwise_no_op"
+                        ),
+                    }
         if slate_policy.get("reason") == "digest_review":
             slate_diag = empty_slate_diagnostics(
                 "digest_review",

@@ -1544,6 +1544,18 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
         )
 
 
+def test_empty_pairwise_fallback_retains_the_empty_order():
+    from afterword_engine.decision_evidence import _normalize_llm_rerank_stage
+
+    stage = _normalize_llm_rerank_stage(
+        {"top_k": 5}, {"mode": "pairwise", "applied": False, "reason": "no_close_pairs"},
+        None, None, None, set(), [],
+    )
+    assert stage["mode"] == "pairwise"
+    assert stage["pairwise_expected_head_ids"] == stage["pairwise_swaps"] == []
+    assert stage["diagnostics"]["reason"] == "no_close_pairs"
+
+
 def test_pairwise_llm_order_replays_from_exact_ordered_head_without_network(database):
     from afterword_engine.llm_reranker import apply_pairwise_order_swaps
 
@@ -1578,19 +1590,21 @@ def test_pairwise_llm_order_replays_from_exact_ordered_head_without_network(data
             max_score_gap=2.5,
         )
         diag.update({"compared_count": 1, "swapped_count": 1})
+        slated, slate_diag = diversify_discovery_slate(
+            served,
+            vectors,
+            legacy_author_keys=True,
+        )
+        assert [item["id"] for item in slated] == [item["id"] for item in served]
         evidence = build_decision_evidence(
             con,
             base_pool=pool,
             personalized_pool=pool,
-            final_pool=served,
+            final_pool=slated,
             interaction_events=[],
             cached_vectors=vectors,
             ranking_metadata={"llm_rerank": diag},
-            discovery_slate_metadata={
-                "policy_version": "discovery-slate-v1",
-                "applied": False,
-                "reason": "no_qualifying_swaps",
-            },
+            discovery_slate_metadata=slate_diag,
             request_context={
                 "status": "recommended",
                 "limit": 3,
@@ -1619,8 +1633,88 @@ def test_pairwise_llm_order_replays_from_exact_ordered_head_without_network(data
     replayed = replay_decision_evidence(evidence)
     assert replayed["verification"]["matches_archived"] is True
     assert [item["id"] for item in replayed["pools"]["served"]] == [
-        item["id"] for item in served
+        item["id"] for item in slated
     ]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "no_close_pairs",
+        "pairwise_requires_ollama",
+        "stale_order",
+        "malformed_pairwise_metadata",
+    ],
+)
+def test_pairwise_noop_archives_base_order_reason_and_replays(
+    database, reason: str
+):
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='excluded'")
+        pool = [
+            _candidate(con, "No-op First", "A. Writer", score=82.0),
+            _candidate(con, "No-op Second", "B. Writer", score=81.0),
+            _candidate(con, "No-op Third", "C. Writer", score=79.0),
+        ]
+        expected_ids = [int(item["id"]) for item in pool]
+        vectors = {
+            int(item["id"]): np.eye(3, dtype=np.float32)[position]
+            for position, item in enumerate(pool)
+        }
+        _set_embeddings(con, pool, vectors)
+        outcome = {
+            "mode": "pairwise",
+            "applied": False,
+            "reason": reason,
+            "top_k": 3,
+            "max_score_gap": 2.5,
+            # An absent or malformed head must not make a safe no-op archive
+            # incomplete; the actual personalized order is captured instead.
+            "expected_head_ids": [],
+            "swaps": [],
+        }
+        evidence = build_decision_evidence(
+            con,
+            base_pool=pool,
+            personalized_pool=pool,
+            final_pool=pool,
+            interaction_events=[],
+            cached_vectors=vectors,
+            ranking_metadata={"llm_rerank": outcome},
+            discovery_slate_metadata={
+                "policy_version": "discovery-slate-v1",
+                "applied": False,
+                "reason": "no_qualifying_swaps",
+            },
+            request_context={
+                "status": "recommended",
+                "limit": 3,
+                "offset": 0,
+                "ranking_at": "2026-12-26T09:00:00-07:00",
+                "exploration_enabled": False,
+            },
+            llm_rerank_settings={
+                "enabled": True,
+                "configured": True,
+                "mode": "ollama",
+                "provider": "ollama",
+                "api_url": "http://localhost:11434",
+                "model": "qwen2.5:7b",
+                "top_k": 3,
+                "max_delta": 1.2,
+            },
+            llm_rerank_output=outcome,
+        )
+
+    assert evidence["capture_status"] == "complete", evidence
+    stage = evidence["stage_inputs"]["llm_rerank"]
+    assert stage["mode"] == "pairwise"
+    assert stage["pairwise_expected_head_ids"] == expected_ids
+    assert stage["pairwise_swaps"] == []
+    assert stage["diagnostics"]["reason"] == reason
+    replayed = replay_decision_evidence(evidence)
+    assert replayed["verification"]["matches_archived"] is True
+    assert [item["id"] for item in replayed["pools"]["served"]] == expected_ids
 
 
 def test_runtime_source_lineage_covers_ranking_modules_and_tracks_stage_edits(
@@ -1631,7 +1725,7 @@ def test_runtime_source_lineage_covers_ranking_modules_and_tracks_stage_edits(
     decision_evidence_module._runtime_source_lineage.cache_clear()
     try:
         lineage = decision_evidence_module._runtime_source_lineage()
-        assert len(lineage["source_hashes"]) == 31
+        assert len(lineage["source_hashes"]) == 36
         assert {
             "impression_fatigue.py",
             "llm_reranker.py",
