@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { CdpBrowserSession, compileSvelteClientBundle } from '../svelte-dom-test-harness';
+import { CdpBrowserSession, OPEN_BOOK_DETAILS, compileSvelteClientBundle } from '../svelte-dom-test-harness';
 
 describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', () => {
 	let session: CdpBrowserSession;
@@ -215,12 +215,21 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 			card1Badge: boolean;
 			card2Pressed: string | null;
 			card2Badge: boolean;
-		}>(`({
-			card1Pressed: document.querySelector('[data-exclude-recs-toggle="1"]')?.getAttribute('aria-pressed'),
-			card1Badge: Boolean(document.querySelector('[data-excluded-recs-badge="1"]')),
-			card2Pressed: document.querySelector('[data-exclude-recs-toggle="2"]')?.getAttribute('aria-pressed'),
-			card2Badge: Boolean(document.querySelector('[data-excluded-recs-badge="2"]')),
-		})`);
+		}>(`(async () => {
+			${OPEN_BOOK_DETAILS}
+			const pressed = async (id) => {
+				await openDetails(id);
+				return document.querySelector('[data-exclude-recs-toggle="' + id + '"]').getAttribute('aria-pressed');
+			};
+			const result = {
+				card1Pressed: await pressed(1),
+				card1Badge: Boolean(document.querySelector('[data-excluded-recs-badge="1"]')),
+				card2Pressed: await pressed(2),
+				card2Badge: Boolean(document.querySelector('[data-excluded-recs-badge="2"]')),
+			};
+			document.querySelector('[data-book-details-close]').click();
+			return result;
+		})()`);
 		expect(initial).toEqual({
 			card1Pressed: 'false',
 			card1Badge: false,
@@ -262,6 +271,8 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 			busy: string | null;
 			badgeVisible: boolean;
 		}>(`(async () => {
+			${OPEN_BOOK_DETAILS}
+			await openDetails(1);
 			window.__exclusionHarness.setHoldNextPut(true);
 			const btn = document.querySelector('[data-exclude-recs-toggle="1"]');
 			btn.click();
@@ -314,6 +325,8 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 			errorText: string;
 			lastAnnouncement: { kind: string; message: string } | undefined;
 		}>(`(async () => {
+			${OPEN_BOOK_DETAILS}
+			await openDetails(3);
 			window.__exclusionHarness.setFailNextPut(true);
 			document.querySelector('[data-exclude-recs-toggle="3"]').click();
 			for (let i = 0; i < 40 && !document.querySelector('[data-exclude-recs-error="3"]'); i++) {
@@ -339,68 +352,43 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 		});
 	});
 
-	it('recovers focus to the adjacent toggle and then to #reading-history-recommendations-filter when filtered cards unmount', async () => {
-		// Switch to Excluded filter: Piranesi (id=1) and Sea of Tranquility (id=2) are visible
-		const adjacentFocus = await session.evaluate<{
-			visibleTitlesBefore: string[];
-			activeToggleAfterFirst: string | null;
-			visibleTitlesAfterFirst: string[];
-		}>(`(async () => {
-			const select = document.getElementById('reading-history-recommendations-filter');
-			select.value = 'excluded';
-			select.dispatchEvent(new Event('change', { bubbles: true }));
-			await new Promise((r) => setTimeout(r, 20));
-			const visibleTitlesBefore = Array.from(
-				document.querySelectorAll('section[aria-label="Read books"] article h2')
-			).map((el) => el.textContent?.trim() ?? '');
+	it('keeps a book in place until its details close, then moves focus to its neighbour or the filtered-out view heading', async () => {
+		const includeAndClose = (id: number) =>
+			session.evaluate<{ titlesWhileOpen: number; titlesAfterClose: string[]; active: string | null }>(`(async () => {
+				${OPEN_BOOK_DETAILS}
+				await openDetails(${id});
+				document.querySelector('[data-exclude-recs-toggle="${id}"]').click();
+				await new Promise((r) => setTimeout(r, 40));
+				const titlesWhileOpen = document.querySelectorAll('[data-read-card]').length;
+				document.querySelector('[data-book-details-close]').click();
+				await new Promise((r) => setTimeout(r, 40));
+				return {
+					titlesWhileOpen,
+					titlesAfterClose: Array.from(document.querySelectorAll('[data-read-card] h2')).map((el) => el.textContent.trim()),
+					active: document.activeElement?.closest('[data-read-card]')?.getAttribute('data-read-card') ?? null,
+				};
+			})()`);
+		const setFilter = (value: string) =>
+			session.evaluate(`(async () => {
+				document.querySelector('[data-book-details-close]')?.click();
+				const select = document.getElementById('reading-history-recommendations-filter');
+				select.value = '${value}';
+				select.dispatchEvent(new Event('change', { bubbles: true }));
+				await new Promise((r) => setTimeout(r, 20));
+			})()`);
 
-			const toggle1 = document.querySelector('[data-exclude-recs-toggle="1"]');
-			toggle1.focus();
-			toggle1.click();
-			await new Promise((r) => setTimeout(r, 40));
-
-			return {
-				visibleTitlesBefore,
-				activeToggleAfterFirst: document.activeElement?.getAttribute('data-exclude-recs-toggle') ?? null,
-				visibleTitlesAfterFirst: Array.from(
-					document.querySelectorAll('section[aria-label="Read books"] article h2')
-				).map((el) => el.textContent?.trim() ?? ''),
-			};
-		})()`);
-
-		expect(adjacentFocus).toEqual({
-			visibleTitlesBefore: ['Piranesi', 'Sea of Tranquility'],
-			activeToggleAfterFirst: '2',
-			visibleTitlesAfterFirst: ['Sea of Tranquility'],
+		await setFilter('excluded');
+		expect(await includeAndClose(1)).toEqual({
+			titlesWhileOpen: 2,
+			titlesAfterClose: ['Sea of Tranquility'],
+			active: '2',
 		});
-
-		// Toggle the last remaining card (id=2): focus falls back to #reading-history-recommendations-filter
-		const lastCardFocus = await session.evaluate<{
-			activeElementId: string | null;
-			visibleCount: number;
-		}>(`(async () => {
-			const toggle2 = document.querySelector('[data-exclude-recs-toggle="2"]');
-			toggle2.focus();
-			toggle2.click();
-			await new Promise((r) => setTimeout(r, 40));
-			return {
-				activeElementId: document.activeElement?.id ?? null,
-				visibleCount: document.querySelectorAll('section[aria-label="Read books"] article').length,
-			};
-		})()`);
-
-		expect(lastCardFocus).toEqual({
-			activeElementId: 'reading-history-recommendations-filter',
-			visibleCount: 0,
+		expect(await includeAndClose(2)).toEqual({
+			titlesWhileOpen: 1,
+			titlesAfterClose: [],
+			active: null,
 		});
-
-		// Reset filter back to all
-		await session.evaluate(`(async () => {
-			const select = document.getElementById('reading-history-recommendations-filter');
-			select.value = 'all';
-			select.dispatchEvent(new Event('change', { bubbles: true }));
-			await new Promise((r) => setTimeout(r, 20));
-		})()`);
+		await setFilter('all');
 	});
 
 	it('keeps exclusion saves, rescore tracking, pending state, score invalidation, and rollback errors alive across unmount and remount', async () => {
@@ -409,6 +397,8 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 			pressedAfterRemount: string | null;
 			duplicateBlocked: boolean;
 		}>(`(async () => {
+			${OPEN_BOOK_DETAILS}
+			await openDetails(1);
 			const putCountBefore = window.__exclusionHarness.getPutBodies().length;
 			window.__exclusionHarness.setHoldNextPut(true);
 			document.querySelector('[data-exclude-recs-toggle="1"]').click();
@@ -418,9 +408,7 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 			window.__exclusionCallbacks.setMounted(false);
 			await new Promise((r) => setTimeout(r, 20));
 			window.__exclusionCallbacks.setMounted(true);
-			for (let i = 0; i < 40 && !document.querySelector('[data-exclude-recs-toggle="1"]'); i++) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await openDetails(1);
 
 			const toggle = document.querySelector('[data-exclude-recs-toggle="1"]');
 			const busyAfterRemount = toggle?.getAttribute('aria-busy') ?? null;
@@ -446,6 +434,7 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 			pressedAfterRemount: string | null;
 			busyAfterRemount: string | null;
 		}>(`(async () => {
+			${OPEN_BOOK_DETAILS}
 			const jobsBefore = window.__exclusionCallbacks.getQueuedJobs().length;
 			window.__exclusionCallbacks.setMounted(false);
 			await new Promise((r) => setTimeout(r, 20));
@@ -464,6 +453,7 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 				await new Promise((r) => setTimeout(r, 20));
 			}
 
+			await openDetails(1);
 			const toggle = document.querySelector('[data-exclude-recs-toggle="1"]');
 			return {
 				queuedWhileUnmounted,
@@ -494,6 +484,8 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 			errorRole: string | null;
 			errorText: string;
 		}>(`(async () => {
+			${OPEN_BOOK_DETAILS}
+			await openDetails(2);
 			const announcementsBefore = window.__exclusionCallbacks.getAnnouncements().length;
 			window.__exclusionHarness.setHoldNextPut(true);
 			window.__exclusionHarness.setFailNextPut(true);
@@ -510,9 +502,7 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 			const lastAnnouncement = window.__exclusionCallbacks.getAnnouncements().at(-1);
 
 			window.__exclusionCallbacks.setMounted(true);
-			for (let i = 0; i < 40 && !document.querySelector('[data-exclude-recs-toggle="2"]'); i++) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await openDetails(2);
 			return {
 				lastAnnouncement,
 				pressedAfterRemount:

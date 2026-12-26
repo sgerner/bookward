@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import {
   CdpBrowserSession,
+  OPEN_BOOK_DETAILS,
   compileSvelteClientBundle,
   createTestBuildPlugins,
 } from "#lib/components/svelte-dom-test-harness.js";
@@ -1288,10 +1289,9 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       }
       window.__ratingJobId = RATING_JOB;
       window.__jobPayloads[RATING_JOB] = { id: RATING_JOB, kind: 'score', status: 'running' };
-      const targetArticle = Array.from(
-        document.querySelectorAll('section[aria-label="Read books"] article'),
-      ).find((el) => el.textContent?.includes('Left Hand of Darkness'));
-      const starBtn = targetArticle?.querySelector('[role="radio"][aria-label*="4"]');
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(12);
+      const starBtn = document.querySelector('[data-rating-star="history-12-4"]');
       starBtn.click();
       for (let i = 0; i < 45 && !window.__jobPolls.includes(RATING_JOB); i++) {
         await new Promise((r) => setTimeout(r, 80));
@@ -2215,11 +2215,10 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       const initialHydrationTag = document.activeElement?.tagName ?? null;
 
       window.__remount('http://bookward.test/?view=decisions&filter=read');
-      for (let i = 0; i < 30 && !document.querySelector('[data-rating-star="history-11-5"]'); i++) {
-        await new Promise((r) => setTimeout(r, 15));
-      }
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(11);
 
-      // Focus StarRating radio inside ReadingHistoryPanel, then popstate to ?view=decisions (All filter)
+      // Focus StarRating radio inside the open history Details dialog, then popstate to ?view=decisions (All filter)
       const duneFiveStar = document.querySelector('[data-rating-star="history-11-5"]');
       duneFiveStar.focus();
       window.history.pushState({}, '', new URL('http://bookward.test/?view=decisions'));
@@ -2956,8 +2955,10 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
 
       const initialSourceOptions = getSourceFilterLabels();
 
-      // Edit starter read rating inline (5 -> 4 stars) -> server promotes demo -> manual_history and queues RATING_JOB_UUID:
-      const fourStarBtn = readSection()?.querySelector('[role="radio"][aria-label*="4"]');
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(11);
+      // Edit starter read rating in Details (5 -> 4 stars) -> server promotes demo -> manual_history and queues RATING_JOB_UUID:
+      const fourStarBtn = document.querySelector('[data-rating-star="history-11-4"]');
       fourStarBtn?.click();
 
       for (let i = 0; i < 40 && !getSourceFilterLabels().includes('Past read added in Bookward'); i++) {

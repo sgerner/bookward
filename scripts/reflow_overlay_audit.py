@@ -536,8 +536,8 @@ def main(argv: list[str] | None = None) -> None:
                           const banner = document.querySelector('[aria-label^="Decision undo notification"]');
                           if (!banner) return;
                           main.scrollTop = main.scrollHeight;
-                          const summaries = Array.from(main.querySelectorAll('article summary'));
-                          const target = summaries.at(-1);
+                          const detailsButtons = Array.from(main.querySelectorAll('article [data-card-action="details"]'));
+                          const target = detailsButtons.at(-1);
                           if (!target) return;
                           const rect = target.getBoundingClientRect();
                           if (rect.top <= banner.getBoundingClientRect().bottom + 8) {

@@ -1735,7 +1735,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 		// Wait for ReadingHistoryPanel initial fetch to reach ready state
 		await session.evaluate(`(async () => {
 			for (let i = 0; i < 30; i += 1) {
-				if (document.querySelector('[data-read-history-toggle="301"]')) break;
+				if (document.querySelector('[data-read-card="301"]')) break;
 				await new Promise((r) => setTimeout(r, 15));
 			}
 			window.__flush();
@@ -1791,6 +1791,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 		await session.evaluate(`window.__flush()`);
 
 		// 2. ReadingHistoryPanel #edit-completion-date-301-3010 omits inputmode="numeric", ignores IME composing Enter, validates on Enter, and saves valid slash-separated dates on Enter
+		await session.openDetails(301);
 		await session.evaluate(`
 			(() => {
 				document.querySelector('[data-read-history-toggle="301"]').click();
@@ -1914,7 +1915,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			const sourceSelect = document.getElementById('reading-history-source-filter');
 			return {
 				sourceFilterValue: sourceSelect?.value ?? '',
-				visibleCount: document.querySelectorAll('[data-read-history-toggle]').length,
+				visibleCount: document.querySelectorAll('[data-read-card]').length,
 				activeTag: document.activeElement?.tagName ?? '',
 				activeEditAttr: document.activeElement?.getAttribute('data-edit-completion') ?? null
 			};
@@ -2415,35 +2416,43 @@ describe('reader modals and reading history FormField accessibility in Chromium 
 			window.__mountHistory();
 			window.__flush();
 			for (let i = 0; i < 30; i += 1) {
-				if (document.querySelector('[data-read-history-toggle="101"]')) break;
+				if (document.querySelector('[data-read-card="101"]')) break;
 				await new Promise((r) => setTimeout(r, 15));
 				window.__flush();
 			}
-			document.querySelector('[data-read-history-toggle="101"]').click();
-			document.querySelector('[data-read-history-toggle="102"]').click();
-			window.__flush();
-			document.querySelector('[data-edit-completion="1010"]').click();
-			document.querySelector('[data-edit-completion="1020"]').click();
-			window.__flush();
 		})()`);
+		const openDateForm = async (readId: number, completionId: number) => {
+			await session.openDetails(readId);
+			await session.evaluate(`(() => {
+				document.querySelector('[data-read-history-toggle="${readId}"]')?.getAttribute('aria-expanded') === 'false' &&
+					document.querySelector('[data-read-history-toggle="${readId}"]').click();
+				window.__flush();
+				document.querySelector('[data-edit-completion="${completionId}"]')?.click();
+				window.__flush();
+			})()`);
+		};
+		await openDateForm(102, 1020);
+		const describedBy102 = await session.evaluate<string | null>(
+			`document.getElementById('edit-completion-date-102-1020')?.getAttribute('aria-describedby') ?? null`
+		);
+		const rssWarning102 = await session.evaluate<string | null>(
+			`document.getElementById('read-date-rss-warning-102')?.textContent?.trim() ?? null`
+		);
+		await openDateForm(101, 1010);
 
 		const initialDom = await session.evaluate<{
 			hint101: string;
 			describedBy101: string | null;
-			describedBy102: string | null;
-			rssWarning102: string | null;
 		}>(`(() => ({
 			hint101: document.getElementById('edit-completion-date-101-1010-hint')?.textContent?.trim() ?? '',
 			describedBy101: document.getElementById('edit-completion-date-101-1010')?.getAttribute('aria-describedby') ?? null,
-			describedBy102: document.getElementById('edit-completion-date-102-1020')?.getAttribute('aria-describedby') ?? null,
-			rssWarning102: document.getElementById('read-date-rss-warning-102')?.textContent?.trim() ?? null,
 		}))()`);
 
 		expect(initialDom.hint101).toContain('YYYY, YYYY-MM, or YYYY-MM-DD');
 		expect(initialDom.hint101.toLowerCase()).toContain('future');
 		expect(initialDom.describedBy101).toBe('edit-completion-date-101-1010-hint');
-		expect(initialDom.describedBy102).toBe('edit-completion-date-102-1020-hint read-date-rss-warning-102');
-		expect(initialDom.rssWarning102).toContain('Goodreads RSS');
+		expect(describedBy102).toBe('edit-completion-date-102-1020-hint read-date-rss-warning-102');
+		expect(rssWarning102).toContain('Goodreads RSS');
 
 		// Typing "null" renders READ_DATE_INPUT_VALIDATION_MESSAGE without mentioning "null", sets aria-invalid, prepends error id, and focuses #edit-completion-date-101-1010
 		const afterNull = await session.evaluate<
@@ -2524,6 +2533,7 @@ describe('reader modals and reading history FormField accessibility in Chromium 
 			slashActiveId: 'edit-completion-date-101-1010'
 		});
 
+		await openDateForm(102, 1020);
 		// Submitting a future date on Goodreads RSS card #edit-completion-date-102-1020 prepends error before hint and RSS warning and focuses #edit-completion-date-102-1020
 		const afterFuture102 = await session.evaluate<
 			Promise<{
@@ -2557,6 +2567,7 @@ describe('reader modals and reading history FormField accessibility in Chromium 
 			activeId: 'edit-completion-date-102-1020'
 		});
 
+		await openDateForm(101, 1010);
 		// Valid save that fails on server rolls back and announces error containing item.title
 		const rollbackAnnouncements = await session.evaluate<Promise<string[]>>(`(async () => {
 			const input = document.getElementById('edit-completion-date-101-1010');

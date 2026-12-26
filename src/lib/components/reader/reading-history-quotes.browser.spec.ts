@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  CdpBrowserSession,
+  CdpBrowserSession, OPEN_BOOK_DETAILS,
   compileSvelteClientBundle,
 } from "../svelte-dom-test-harness";
 
@@ -436,19 +436,23 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
   }
 
   it("supports per-book quote drawer add, validation, edit, delete, focus restoration, and cross-library search", async () => {
-    await waitForExpr(`Boolean(document.querySelector('[data-book-quotes-toggle="1"]'))`);
 
     const initialCounts = await session.evaluate<{
       piranesi: string | undefined;
       leftHand: string | undefined;
-    }>(`(() => ({
-      piranesi: document.querySelector('[data-book-quotes-toggle="1"]')?.textContent?.trim(),
-      leftHand: document.querySelector('[data-book-quotes-toggle="2"]')?.textContent?.trim(),
-    }))()`);
+    }>(`(async () => {
+      ${OPEN_BOOK_DETAILS}
+      const toggleText = async (id) => {
+        await openDetails(id);
+        return document.querySelector('[data-book-quotes-toggle="' + id + '"]').textContent.trim();
+      };
+      return { piranesi: await toggleText(1), leftHand: await toggleText(2) };
+    })()`);
     expect(initialCounts.piranesi).toContain("Quotes (1)");
     expect(initialCounts.leftHand).toContain("Quotes (0)");
 
     // Expand Quotes drawer on Piranesi (read 1)
+    await session.openDetails(1);
     await session.evaluate(
       `document.querySelector('[data-book-quotes-toggle="1"]').click()`,
     );
@@ -460,6 +464,7 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
     expect(existingBadge).toBe("p. 19");
 
     // Open Add quote form on The Left Hand of Darkness (read 2)
+    await session.openDetails(2);
     await session.evaluate(
       `document.querySelector('[data-book-quotes-toggle="2"]').click()`,
     );

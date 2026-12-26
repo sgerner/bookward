@@ -280,24 +280,27 @@ describe("ReadingHistoryPanel reread completions timeline in Chromium", () => {
   }
 
   it("shows Read N× badge, expands Read history timeline, adds/edits/deletes readthroughs, and disables deleting the final entry", async () => {
-    await waitForExpr(`Boolean(document.querySelector('[data-read-history-toggle="1"]'))`);
+    const toggleText = async (id: number) => {
+      await session.openDetails(id);
+      return session.evaluate<string>(
+        `document.querySelector('[data-read-history-toggle="${id}"]').textContent.trim()`,
+      );
+    };
+    const toggle1Text = await toggleText(1);
+    const toggle2Text = await toggleText(2);
 
     const initialState = await session.evaluate<{
       badge1: string | null;
       badge2: string | null;
-      toggle1Text: string | null;
-      toggle2Text: string | null;
     }>(`(() => ({
       badge1: document.querySelector('[data-read-count-badge="1"]')?.textContent?.trim() ?? null,
       badge2: document.querySelector('[data-read-count-badge="2"]')?.textContent?.trim() ?? null,
-      toggle1Text: document.querySelector('[data-read-history-toggle="1"]')?.textContent?.trim() ?? null,
-      toggle2Text: document.querySelector('[data-read-history-toggle="2"]')?.textContent?.trim() ?? null,
     }))()`);
 
     expect(initialState.badge1).toBe("Read 2×");
     expect(initialState.badge2).toBe("Read");
-    expect(initialState.toggle1Text).toContain("Read history (2)");
-    expect(initialState.toggle2Text).toContain("Read history (1)");
+    expect(toggle1Text).toContain("Read history (2)");
+    expect(toggle2Text).toContain("Read history (1)");
 
     // Expand book 2 (1 completion) and verify delete button is disabled on the final entry
     await session.evaluate(`document.querySelector('[data-read-history-toggle="2"]').click()`);
@@ -308,6 +311,7 @@ describe("ReadingHistoryPanel reread completions timeline in Chromium", () => {
     expect(singleDeleteDisabled).toBe(true);
 
     // Expand book 1 (2 completions) and log a new readthrough
+    await session.openDetails(1);
     await session.evaluate(`document.querySelector('[data-read-history-toggle="1"]').click()`);
     await waitForExpr(`Boolean(document.querySelector('[data-add-readthrough="1"]'))`);
     await session.evaluate(`document.querySelector('[data-add-readthrough="1"]').click()`);
@@ -354,6 +358,7 @@ describe("ReadingHistoryPanel reread completions timeline in Chromium", () => {
   });
 
   it("keeps inline rating and review edits when opening and saving the edit-completion date form", async () => {
+    await session.openDetails(2);
     await waitForExpr(`Boolean(document.querySelector('[data-rating-star="history-2-3"]'))`);
 
     // 1. Edit rating inline on book 2 (from 4.5 -> 3)
@@ -417,6 +422,7 @@ describe("ReadingHistoryPanel reread completions timeline in Chromium", () => {
   });
 
   it("immediately updates year filter matching and year-scoped taste summary counts after an inline date edit", async () => {
+    await session.closeDetails();
     await waitForExpr(`Boolean(document.querySelector('[data-taste-year="2025"]'))`);
 
     // Filter by 2025: book 2 (2025-12-01) matches, taste summary shows 1 book read
@@ -425,7 +431,7 @@ describe("ReadingHistoryPanel reread completions timeline in Chromium", () => {
       `(document.querySelector('[data-taste-summary-stats]')?.textContent ?? '').includes('1 book read')`,
     );
     const hasBook2In2025 = await session.evaluate<boolean>(
-      `Boolean(document.querySelector('[data-read-history-toggle="2"]'))`,
+      `Boolean(document.querySelector('[data-read-card="2"]'))`,
     );
     expect(hasBook2In2025).toBe(true);
 
@@ -436,7 +442,7 @@ describe("ReadingHistoryPanel reread completions timeline in Chromium", () => {
     )`);
 
     // While still on 2025 filter, book 2 disappears and 2025 count drops to 0 immediately
-    await waitForExpr(`!document.querySelector('[data-read-history-toggle="2"]')`);
+    await waitForExpr(`!document.querySelector('[data-read-card="2"]')`);
     const statsIn2025 = await session.evaluate<string>(
       `document.querySelector('[data-taste-summary-stats]')?.textContent?.trim() ?? ''`,
     );
@@ -448,7 +454,7 @@ describe("ReadingHistoryPanel reread completions timeline in Chromium", () => {
       `(document.querySelector('[data-taste-summary-stats]')?.textContent ?? '').includes('2 books read')`,
     );
     const hasBook2In2026 = await session.evaluate<boolean>(
-      `Boolean(document.querySelector('[data-read-history-toggle="2"]'))`,
+      `Boolean(document.querySelector('[data-read-card="2"]'))`,
     );
     expect(hasBook2In2026).toBe(true);
   });

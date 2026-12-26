@@ -410,7 +410,8 @@ describe("personal tags keyboard focus, URL reload, and stale filter sync in Chr
         throw new Error("Timed out waiting for: " + label);
       };
 
-      await waitFor(() => Boolean(document.querySelector('[data-remove-read-tag="401:favorites"]')), "reading history loaded");
+      ${OPEN_BOOK_DETAILS}
+      await waitFor(() => Boolean(document.querySelector('[data-read-card="401"]')), "reading history loaded");
 
       // 1. Select "favorites" in tag filter select
       const tagSelect = Array.from(document.querySelectorAll('select')).find((sel) =>
@@ -422,6 +423,7 @@ describe("personal tags keyboard focus, URL reload, and stale filter sync in Chr
       await waitFor(() => document.querySelectorAll('article').length === 1, "filtered to 1 read card");
 
       // 2. Escape & Cancel focus recovery
+      await openDetails(401);
       const addBtn = document.querySelector('[data-add-read-tag="401"]');
       addBtn.focus();
       addBtn.click();

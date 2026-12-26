@@ -623,7 +623,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 	});
 
 	it('wires BookCoverTrigger, LabeledSelect, and Weekly Digest SwitchControl interactions end-to-end in +page.svelte', async () => {
-		// 1. Discover view: BookCoverTrigger button names card without Rank and toggles <details>
+		// 1. Discover view: BookCoverTrigger button names card without Rank and opens the Details dialog
 		const firstCoverBtnSelector = 'article button[aria-expanded]';
 		const coverAx = await session.getAxSummary(firstCoverBtnSelector);
 		expect(coverAx.name).toBe('The Left Hand of Darkness view details');
@@ -634,12 +634,14 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 			detailsOpen: boolean;
 			text: string;
 		}>(`
-			(() => {
+			(async () => {
 				const article = document.querySelector('article');
 				const coverBtn = article.querySelector('button[aria-expanded]');
 				coverBtn.click();
-				window.__flush();
-				const details = article.querySelector('details');
+				for (let i = 0; i < 40 && !article.querySelector('details[id^="book-rationale-"]'); i++) {
+					await new Promise((r) => setTimeout(r, 15));
+				}
+				const details = article.querySelector('details[id^="book-rationale-"]');
 				return {
 					ariaExpanded: coverBtn.getAttribute('aria-expanded'),
 					detailsOpen: details.open,
@@ -647,6 +649,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 				};
 			})()
 		`);
+		await session.closeDetails();
 		expect(expandedReason.ariaExpanded).toBe('true');
 		expect(expandedReason.detailsOpen).toBe(true);
 		expect(expandedReason.text).toContain(

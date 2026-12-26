@@ -259,8 +259,8 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
       injectedProfileId: "profile-shell-1",
     });
 
-    // 2. Verify BookCoverTrigger aria-controls -> #book-rationale-101 and aria-expanded sync in Discover
-    const coverSelector = 'article[data-book-card="101"] button[aria-controls="book-rationale-101"]';
+    // 2. Verify the cover opens the Details dialog with its rationale, and aria-expanded follows
+    const coverSelector = 'article[data-book-card="101"] button[aria-labelledby][aria-expanded]';
     const initialCoverAx = await session.getAxSummary(coverSelector);
     expect(initialCoverAx.role).toBe("button");
     expect(initialCoverAx.name).toBe("Ancillary Justice view details");
@@ -269,11 +269,12 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
     const expandedCoverState = await session.evaluate<{
       detailsExists: boolean;
       detailsOpenAfterClick: boolean;
-    }>(`(() => {
-      const btn = document.querySelector(${JSON.stringify(coverSelector)});
+    }>(`(async () => {
+      document.querySelector(${JSON.stringify(coverSelector)}).click();
+      for (let i = 0; i < 40 && !document.getElementById("book-rationale-101"); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
       const details = document.getElementById("book-rationale-101");
-      btn.click();
-      window.__flush();
       return {
         detailsExists: Boolean(details),
         detailsOpenAfterClick: Boolean(details?.open),
@@ -283,7 +284,13 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
       detailsExists: true,
       detailsOpenAfterClick: true,
     });
-    expect((await session.getAxSummary(coverSelector)).expanded).toBe(true);
+    expect(
+      await session.evaluate<string>(
+        `document.querySelector(${JSON.stringify(coverSelector)}).getAttribute("aria-expanded")`,
+      ),
+    ).toBe("true");
+    await session.closeDetails();
+    expect((await session.getAxSummary(coverSelector)).expanded).toBe(false);
 
     // 3. Arm persistent chunk failures and navigate via shallow goto('?view=sources') & goto('?view=settings')
     // Must emit exactly 1 chunk import attempt per failed navigation (no reactive page.shallow loop!) and 2 after Try again.

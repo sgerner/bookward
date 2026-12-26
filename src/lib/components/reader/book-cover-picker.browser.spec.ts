@@ -34,11 +34,6 @@ describe("BookCoverPicker and BookCoverTrigger in Chromium", () => {
             onclick={() => {
               detailsExpanded = !detailsExpanded;
             }}
-            onEditCover={() => {
-              pickerOpen = !pickerOpen;
-            }}
-            editCoverExpanded={pickerOpen}
-            editCoverControls="cover-picker-recommendation-42"
           />
 
           <BookCoverPicker
@@ -75,7 +70,7 @@ describe("BookCoverPicker and BookCoverTrigger in Chromium", () => {
     await session?.close();
   });
 
-  it("keeps detail toggle and cover edit as non-nested sibling buttons, searches alternates, validates custom HTTPS URLs, and resets", async () => {
+  it("opens details from the cover, searches alternates, validates custom HTTPS URLs, and resets", async () => {
     const result = await session.evaluate<{
       nestedButtons: number;
       detailsToggled: boolean;
@@ -113,7 +108,7 @@ describe("BookCoverPicker and BookCoverTrigger in Chromium", () => {
       await new Promise((r) => setTimeout(r, 20));
       const detailsToggled = Boolean(window.__detailsExpanded());
 
-      const editBtn = document.querySelector("[data-book-cover-edit-trigger]");
+      const editBtn = document.querySelector('[aria-controls="cover-picker-recommendation-42"]');
       editBtn.click();
       await new Promise((r) => setTimeout(r, 80));
 

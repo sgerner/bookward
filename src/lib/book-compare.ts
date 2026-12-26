@@ -23,9 +23,6 @@ import {
   type ReadingSpeedPreferences,
 } from "./reading-time.js";
 
-export const MIN_COMPARE_BOOKS = 2;
-export const MAX_COMPARE_BOOKS = 4;
-
 export type ComparableBook = {
   id: number;
   title: string;
@@ -90,49 +87,6 @@ export type BookComparisonEntry = {
   recommenderLabel: string;
   hasRecommender: boolean;
 };
-
-export function canCompareBookCount(count: number): boolean {
-  return (
-    Number.isInteger(count) &&
-    count >= MIN_COMPARE_BOOKS &&
-    count <= MAX_COMPARE_BOOKS
-  );
-}
-
-/**
- * Resolves selected book entries in shortlist order, deduplicated and capped
- * at MAX_COMPARE_BOOKS.
- */
-export function resolveComparedBooks<T extends { id: number }>(
-  shortlistBooks: readonly T[],
-  selectedIds: ReadonlySet<number> | readonly number[],
-): T[] {
-  const idSet =
-    selectedIds instanceof Set ? selectedIds : new Set<number>(selectedIds);
-  if (idSet.size === 0) return [];
-  const resolved: T[] = [];
-  const seen = new Set<number>();
-  for (const book of shortlistBooks) {
-    if (!idSet.has(book.id) || seen.has(book.id)) continue;
-    seen.add(book.id);
-    resolved.push(book);
-    if (resolved.length >= MAX_COMPARE_BOOKS) break;
-  }
-  return resolved;
-}
-
-/**
- * Filters compared book IDs down to books still present in the shortlist,
- * preserving shortlist order.
- */
-export function pruneComparedBookIds(
-  comparedIds: readonly number[],
-  shortlistBooks: ReadonlyArray<{ id: number }>,
-): number[] {
-  return resolveComparedBooks(shortlistBooks, comparedIds).map(
-    (book) => book.id,
-  );
-}
 
 export function formatFitScore(score: number | null | undefined): {
   value: number | null;

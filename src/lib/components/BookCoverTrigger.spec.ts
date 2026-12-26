@@ -105,7 +105,6 @@ describe('BookCoverTrigger component and +page.svelte wiring', () => {
 				'score',
 				'hasCover',
 				'expanded',
-				'ariaControls',
 				'onclick',
 			]),
 		);

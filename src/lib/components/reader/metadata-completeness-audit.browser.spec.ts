@@ -400,12 +400,14 @@ describe("ReadingHistoryPanel missing-metadata audit strip, goal/world gaps, and
     ]);
 
     // 5. Inline edit country on book 102 -> missing country count drops from 2 to 1
+    await session.openDetails(102);
     await session.evaluate(`(() => {
       const input = document.querySelector('[data-read-country-input="102"]');
       input.value = "Japan";
       input.dispatchEvent(new Event("change", { bubbles: true }));
     })()`);
     await waitForExpr(`(document.querySelector('[data-reading-history-missing-pill="country"]')?.textContent ?? "").includes("(1)")`);
+    await session.closeDetails();
 
     const remainingCountryTitles = await session.evaluate<string[]>(
       `Array.from(document.querySelectorAll("article h2")).map((el) => el.textContent?.trim() ?? "")`,
