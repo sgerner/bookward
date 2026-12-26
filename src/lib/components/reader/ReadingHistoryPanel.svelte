@@ -7678,7 +7678,7 @@
   {/if}
   <div hidden={historyTab === "stats" && synchronizedReadingHistory.length > 0} data-history-books>
   {#if readingHistoryState === "ready"}
-    <div class="mb-3 grid grid-cols-2 items-end gap-3 sm:flex sm:flex-wrap" role="group" aria-label="Filter and sort read books">
+    <div class="mb-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] items-end gap-3 sm:flex sm:flex-wrap" role="group" aria-label="Filter and sort read books">
       <LabeledSelect
         id="reading-history-rating-filter"
         class="block min-w-0 text-xs font-medium text-surface-800-200 sm:w-44"
