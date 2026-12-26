@@ -505,4 +505,151 @@ describe('Check a book native ISBN barcode scanner in Chromium', () => {
 		expect(result.hiddenStopped).toBeGreaterThan(result.escapeStopped);
 		expect(result.hiddenClosed).toBe(true);
 	});
+
+	it('keeps a newer camera session running when an older preview play settles', async () => {
+		const result = await session.evaluate<{
+			firstPlayStarted: boolean;
+			secondPlayStarted: boolean;
+			newStreamStillRunning: boolean;
+			newSessionKeptScanning: boolean;
+			dialogStillOpen: boolean;
+		}>(`(async () => {
+			let firstPlayResolve;
+			let playCount = 0;
+			let detectCalls = 0;
+			const stoppedTracks = [0, 0];
+			const streams = [new MediaStream(), new MediaStream()];
+			streams.forEach((stream, index) => {
+				stream.getTracks = () => [{ stop() { stoppedTracks[index] += 1; } }];
+			});
+			let streamIndex = 0;
+
+			Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true });
+			Object.defineProperty(HTMLMediaElement.prototype, 'readyState', {
+				configurable: true,
+				get() { return 4; },
+			});
+			HTMLMediaElement.prototype.play = function () {
+				playCount += 1;
+				if (playCount === 1) {
+					return new Promise((resolve) => { firstPlayResolve = resolve; });
+				}
+				return Promise.resolve();
+			};
+			HTMLMediaElement.prototype.pause = function () {};
+			Object.defineProperty(window, 'BarcodeDetector', {
+				configurable: true,
+				writable: true,
+				value: class {
+					static async getSupportedFormats() { return ['ean_13']; }
+					async detect() {
+						detectCalls += 1;
+						return [];
+					}
+				},
+			});
+			Object.defineProperty(navigator, 'mediaDevices', {
+				configurable: true,
+				value: { getUserMedia: async () => streams[streamIndex++] },
+			});
+
+			window.__remountHarness();
+			await new Promise((r) => setTimeout(r, 100));
+			const scanButton = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('Scan ISBN'));
+			scanButton?.click();
+			await new Promise((r) => setTimeout(r, 100));
+			const firstPlayStarted = playCount === 1 && typeof firstPlayResolve === 'function';
+
+			Array.from(document.querySelectorAll('#isbn-scanner-dialog button')).find((b) => b.textContent?.includes('Cancel'))?.click();
+			await new Promise((r) => setTimeout(r, 120));
+			Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('Scan ISBN'))?.click();
+			await new Promise((r) => setTimeout(r, 120));
+			const secondPlayStarted = playCount === 2;
+
+			firstPlayResolve?.();
+			await new Promise((r) => setTimeout(r, 240));
+			const newStreamStillRunning = stoppedTracks[1] === 0;
+			const newSessionKeptScanning = detectCalls > 0;
+			const dialogStillOpen = Boolean(document.getElementById('isbn-scanner-dialog'));
+
+			Array.from(document.querySelectorAll('#isbn-scanner-dialog button')).find((b) => b.textContent?.includes('Cancel'))?.click();
+			await new Promise((r) => setTimeout(r, 80));
+			return {
+				firstPlayStarted,
+				secondPlayStarted,
+				newStreamStillRunning,
+				newSessionKeptScanning,
+				dialogStillOpen,
+			};
+		})()`);
+
+		expect(result.firstPlayStarted).toBe(true);
+		expect(result.secondPlayStarted).toBe(true);
+		expect(result.newStreamStillRunning).toBe(true);
+		expect(result.newSessionKeptScanning).toBe(true);
+		expect(result.dialogStillOpen).toBe(true);
+	});
+
+	it('shows recovery options when camera preview playback is rejected', async () => {
+		const result = await session.evaluate<{
+			alertText: string;
+			hasRetry: boolean;
+			hasManualEntry: boolean;
+			retryStartedCamera: boolean;
+		}>(`(async () => {
+			let playCount = 0;
+			const streams = [new MediaStream(), new MediaStream()];
+			let streamIndex = 0;
+
+			Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true });
+			Object.defineProperty(HTMLMediaElement.prototype, 'readyState', {
+				configurable: true,
+				get() { return 4; },
+			});
+			HTMLMediaElement.prototype.play = function () {
+				playCount += 1;
+				if (playCount === 1) return Promise.reject(new Error('Playback blocked'));
+				return Promise.resolve();
+			};
+			HTMLMediaElement.prototype.pause = function () {};
+			Object.defineProperty(window, 'BarcodeDetector', {
+				configurable: true,
+				writable: true,
+				value: class {
+					static async getSupportedFormats() { return ['ean_13']; }
+					async detect() { return []; }
+				},
+			});
+			Object.defineProperty(navigator, 'mediaDevices', {
+				configurable: true,
+				value: { getUserMedia: async () => streams[streamIndex++] },
+			});
+
+			window.__remountHarness();
+			await new Promise((r) => setTimeout(r, 100));
+			Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('Scan ISBN'))?.click();
+			await new Promise((r) => setTimeout(r, 120));
+
+			const dialog = document.getElementById('isbn-scanner-dialog');
+			const alertText = dialog?.querySelector('[role="alert"]')?.textContent ?? '';
+			const buttons = Array.from(dialog?.querySelectorAll('button') ?? []);
+			const hasRetry = buttons.some((b) => b.textContent?.includes('Try again'));
+			const hasManualEntry = buttons.some((b) => b.textContent?.includes('Type ISBN manually'));
+			buttons.find((b) => b.textContent?.includes('Try again'))?.click();
+			await new Promise((r) => setTimeout(r, 220));
+			const retryStartedCamera =
+				playCount === 2 &&
+				(document.getElementById('isbn-scanner-dialog')?.querySelector('[role="status"]')?.textContent ?? '').includes('Camera ready');
+
+			Array.from(document.querySelectorAll('#isbn-scanner-dialog button')).find((b) => b.textContent?.includes('Cancel'))?.click();
+			await new Promise((r) => setTimeout(r, 80));
+			return { alertText, hasRetry, hasManualEntry, retryStartedCamera };
+		})()`);
+
+		expect(result.alertText).toMatch(/could not start the camera preview/i);
+		expect(result.alertText).toMatch(/type the ISBN manually/i);
+		expect(result.hasRetry).toBe(true);
+		expect(result.hasManualEntry).toBe(true);
+		expect(result.retryStartedCamera).toBe(true);
+	});
 });

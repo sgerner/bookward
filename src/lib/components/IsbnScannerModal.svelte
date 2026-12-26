@@ -82,6 +82,20 @@
 		}
 	}
 
+	function stopStaleStream(stream: MediaStream, video: HTMLVideoElement) {
+		if (activeStream === stream) return;
+
+		stopMediaStream(stream);
+		if (video.srcObject === stream) {
+			try {
+				video.pause();
+			} catch {
+				// Ignore pause errors while releasing an outdated camera stream.
+			}
+			video.srcObject = null;
+		}
+	}
+
 	function handleDismiss(reason?: IsbnScannerCloseReason) {
 		const effectiveReason =
 			reason ?? (errorReason === 'denied' ? 'denied' : errorReason ? 'error' : 'cancel');
@@ -236,12 +250,24 @@
 			try {
 				await video.play();
 			} catch {
-				// Some headless or autoplay-restricted environments resolve readyState without play().
+				if (sessionId !== activeSessionId) {
+					stopStaleStream(stream, video);
+					return;
+				}
+
+				stopScanner();
+				scannerState = 'error';
+				errorMessage =
+					'Could not start the camera preview. Try again or close this dialog to type the ISBN manually.';
+				errorReason = 'unknown';
+				canRetry = true;
+				announceStatus(errorMessage);
+				return;
 			}
 		}
 
 		if (sessionId !== activeSessionId) {
-			stopScanner();
+			if (video) stopStaleStream(stream, video);
 			return;
 		}
 
