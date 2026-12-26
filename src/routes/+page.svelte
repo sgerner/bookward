@@ -16019,7 +16019,7 @@
                 </datalist>
         {/snippet}
         {#snippet searchControls()}
-          <div class={`flex min-w-0 w-full flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end ${view === "discover" ? "" : "xl:max-w-2xl"}`}>
+          <div class={`flex min-w-0 w-full flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end ${view === "discover" ? "" : "xl:max-w-md"}`}>
                 {@render searchBox()}
                 {@render genreFilter()}
                 {@render excludeGenreFilter()}

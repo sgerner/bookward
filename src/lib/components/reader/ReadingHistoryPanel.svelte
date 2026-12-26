@@ -122,7 +122,7 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import { flushSync, onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, BookOpen, Check, ChevronDown, ChevronUp, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, SlidersHorizontal, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, X } from "@lucide/svelte";
+  import { ArrowRight, Bookmark, BookOpen, Check, ChevronDown, ChevronUp, ListOrdered, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, SlidersHorizontal, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, Wrench, X } from "@lucide/svelte";
   import {
     CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
     MAX_CONTENT_WARNINGS_NOTE_LENGTH,
@@ -139,6 +139,8 @@
   } from "#lib/filter-presets.js";
   import { focusFirstInvalidControl } from "#lib/form-errors.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
+  import SegmentedTabs from "#lib/components/SegmentedTabs.svelte";
+  import FilterSlot from "./FilterSlot.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
   import DuplicateReviewModal from "./DuplicateReviewModal.svelte";
   import type { MergeReadResponse } from "#lib/reading-history-duplicates.js";
@@ -837,7 +839,10 @@
   let readingHistoryAuthorFilter = $state<string | null>(null);
   let readingHistoryYearFilter = $state<ReadingHistoryYearFilter>("all");
   let readingHistorySeriesFilter = $state<string | null>(null);
-  let tasteSummaryOpen = $state(true);
+  let historyTab = $state<"books" | "stats">("books");
+  let moreFiltersOpen = $state(false);
+  let savedViewsOpen = $state(false);
+  let toolsOpen = $state(false);
   const followedAuthorKeySet = $derived(
     buildFollowedAuthorKeySet(followedAuthors),
   );
@@ -4593,6 +4598,8 @@
       readingHistoryFormatFilter = "";
     }
     readingHistoryMissingFilter = field;
+    historyTab = "books";
+    toolsOpen = true;
     metadataAuditOpen = true;
     immediate = false;
     await tick();
@@ -4750,6 +4757,41 @@
       readingHistoryMoodFilters.length > 0 ||
       Boolean(readingHistoryPaceFilter),
   );
+
+  // Filters that sit behind "More filters", so its button can say how many are on.
+  const moreFiltersCount = $derived(
+    [
+      activeReadingHistorySourceFilter !== "all",
+      activeReadingHistoryIncludedTags.length > 0,
+      activeReadingHistoryExcludedTags.length > 0,
+      readingHistoryExclusionFilter !== "all",
+      readingHistoryOwnedOnly,
+      readingHistoryOnLoanOnly,
+      readingHistoryOnHoldOnly,
+      Boolean(readingHistoryShelfFilter.trim()),
+      readingHistoryInventoryFilter !== "all",
+      Boolean(readingHistoryConditionFilter),
+      Boolean(readingHistoryAcquisitionSourceFilter.trim()),
+      Boolean(readingHistoryRecommendedByFilter.trim()),
+      Boolean(readingHistoryPaceFilter),
+      readingHistoryMoodFilters.length > 0,
+      Boolean(readingHistorySettingPlaceFilter),
+      Boolean(readingHistorySettingPeriodFilter),
+    ].filter(Boolean).length,
+  );
+  // Filters picked on the Stats tab that have no control on the Books tab.
+  const statsOnlyFilterActive = $derived(
+    readingHistoryLengthFilter !== "all" ||
+      readingHistoryGenreFilter !== null ||
+      readingHistoryAuthorFilter !== null ||
+      readingHistoryYearFilter !== "all",
+  );
+
+  async function showFilteredBooks() {
+    historyTab = "books";
+    await tick();
+    document.getElementById("reading-history-tab-books")?.focus();
+  }
 
   function toggleStarBandFilter(band: ReadingHistoryStarBandKey) {
     readingHistoryRatingFilter =
@@ -5175,6 +5217,10 @@
   });
 
   async function openReadDetails(id: number) {
+    if (historyTab !== "books") {
+      historyTab = "books";
+      await tick();
+    }
     const card = document.querySelector(`[data-read-card="${id}"]`);
     if (card?.contains(document.activeElement)) {
       detailsReadOpener = document.activeElement;
@@ -6468,8 +6514,21 @@
   aria-busy={readingHistoryState === "idle" || readingHistoryState === "loading"}
   class="min-w-0"
 >
-  {#if readingHistoryState === "ready"}
-    {#if synchronizedReadingHistory.length > 0}
+  {#if readingHistoryState === "ready" && synchronizedReadingHistory.length > 0}
+    <SegmentedTabs
+      tabs={[
+        { value: "books", label: "Books" },
+        { value: "stats", label: "Stats" },
+      ]}
+      bind:value={historyTab}
+      variant="underline"
+      activeClass="text-surface-950-50"
+      inactiveClass="text-surface-800-200 hover:text-surface-950-50"
+      ariaLabel="Reading history sections"
+      idPrefix="reading-history-tab"
+      class="mb-5 flex min-w-0 flex-wrap items-center gap-2"
+    />
+    <div hidden={historyTab !== "stats"} data-history-stats>
       <section
         aria-labelledby="reading-history-taste-heading"
         class="card mb-5 min-w-0 bg-surface-50-950/60 p-4 sm:p-5"
@@ -6522,23 +6581,16 @@
             >
               {activeYearGoal ? "Edit goal" : `Set ${activeGoalYear} goal`}
             </button>
-            <button
-              type="button"
-              id="reading-history-taste-toggle"
-              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
-              aria-expanded={tasteSummaryOpen}
-              aria-controls="reading-history-taste-summary-body"
-              onclick={() => (tasteSummaryOpen = !tasteSummaryOpen)}
-            >
-              <span>{tasteSummaryOpen ? "Hide summary" : "Show summary"}</span>
-              <ChevronDown
-                size={15}
-                aria-hidden="true"
-                class={tasteSummaryOpen
-                  ? "rotate-180 transition-transform"
-                  : "transition-transform"}
-              />
-            </button>
+            {#if hasActiveTasteFilters || readingHistorySeriesFilter !== null}
+              <button
+                type="button"
+                data-show-filtered-books
+                class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-filled-primary-500"
+                onclick={() => void showFilteredBooks()}
+              >
+                Show {filteredReadingHistory.length} {filteredReadingHistory.length === 1 ? "book" : "books"}
+              </button>
+            {/if}
           </div>
         </div>
         {#if goalProgress.hasGoal || goalFormOpen}
@@ -6831,7 +6883,6 @@
           {shortlistCount}
           {shortlistLoaded}
         />
-        {#if tasteSummaryOpen}
           <div
             id="reading-history-taste-summary-body"
             class="mt-4 grid grid-cols-1 gap-5 border-t border-surface-300-700/40 pt-4 md:grid-cols-2 xl:grid-cols-3"
@@ -7330,7 +7381,6 @@
               </div>
             {/if}
           </div>
-        {/if}
       </section>
       {#if visibleStartedSeries.length > 0 || startedSeriesState === "error"}
         <section
@@ -7624,22 +7674,15 @@
           {/if}
         </section>
       {/if}
-    {/if}
-    <SavedViewsBar
-      view="history"
-      profileId={profileId ?? undefined}
-      allPresets={savedFilterPresets}
-      currentFilters={currentHistoryPresetFilters}
-      presetCounts={historyPresetCounts}
-      isPending={isPending ?? (() => false)}
-      setPending={setPending ?? (() => noopSubmit)}
-      onApply={applyHistoryFilterPreset}
-    />
-    <div class={`mb-5 grid gap-3 ${readingHistoryTags.length > 0 ? "sm:grid-cols-2 lg:grid-cols-5" : "sm:grid-cols-2 lg:grid-cols-4"}`} role="group" aria-label="Filter and sort read books">
+    </div>
+  {/if}
+  <div hidden={historyTab === "stats" && synchronizedReadingHistory.length > 0} data-history-books>
+  {#if readingHistoryState === "ready"}
+    <div class="mb-3 grid grid-cols-2 items-end gap-3 sm:flex sm:flex-wrap" role="group" aria-label="Filter and sort read books">
       <LabeledSelect
         id="reading-history-rating-filter"
-        class="block text-sm font-medium text-surface-800-200"
-        selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
+        class="block min-w-0 text-xs font-medium text-surface-800-200 sm:w-44"
+        selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
         label="Rating"
         srLabel="for read books"
         bind:value={readingHistoryRatingFilter}
@@ -7652,78 +7695,9 @@
         {/each}
       </LabeledSelect>
       <LabeledSelect
-        id="reading-history-source-filter"
-        class="block text-sm font-medium text-surface-800-200"
-        selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
-        label="Source"
-        srLabel="for read books"
-        bind:value={readingHistorySourceFilter}
-        onchange={() => (immediate = false)}
-      >
-        <option value="all">All sources</option>
-        {#each readingHistorySources as source (source)}
-          <option value={source}>{readingSourceLabel(source)}</option>
-        {/each}
-      </LabeledSelect>
-      {#if readingHistoryTags.length > 0}
-        <div class="min-w-0">
-          <LabeledSelect
-            id="reading-history-tag-filter"
-            class="block text-sm font-medium text-surface-800-200"
-            selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryIncludedTags.length > 0 ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
-            label="Tag"
-            srLabel="to include for read books"
-            disabled={availableReadingHistoryIncludeTags.length === 0 || activeReadingHistoryIncludedTags.length >= MAX_PERSONAL_TAGS}
-            bind:value={() => readingHistoryIncludeTagSelectValue(), (next) => addReadingHistoryIncludedTag(next)}
-          >
-            <option value="">{availableReadingHistoryIncludeTags.length === 0 ? "All tags included" : activeReadingHistoryIncludedTags.length >= MAX_PERSONAL_TAGS ? "Tag limit reached" : "Include a tag…"}</option>
-            {#each availableReadingHistoryIncludeTags as tag (tag)}
-              <option value={tag}>{tag}</option>
-            {/each}
-          </LabeledSelect>
-          {#if onManageTags}
-            <button
-              type="button"
-              data-manage-personal-tags
-              class="focus-ring mt-1.5 inline-flex min-h-8 items-center gap-1 rounded-md px-1 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
-              onclick={onManageTags}
-            >
-              Manage tags
-            </button>
-          {/if}
-        </div>
-        <LabeledSelect
-          id="reading-history-exclude-tag-filter"
-          class="block text-sm font-medium text-surface-800-200"
-          selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryExcludedTags.length > 0 ? "preset-tonal-error ring-1 ring-error-500/60" : "preset-tonal-surface"}`}
-          label="Exclude tag"
-          srLabel="from read books"
-          disabled={availableReadingHistoryExcludeTags.length === 0 || activeReadingHistoryExcludedTags.length >= MAX_PERSONAL_TAGS}
-          bind:value={() => readingHistoryExcludeTagSelectValue(), (next) => addReadingHistoryExcludedTag(next)}
-        >
-          <option value="">{availableReadingHistoryExcludeTags.length === 0 ? "All tags excluded" : activeReadingHistoryExcludedTags.length >= MAX_PERSONAL_TAGS ? "Exclusion limit reached" : "Exclude a tag…"}</option>
-          {#each availableReadingHistoryExcludeTags as tag (tag)}
-            <option value={tag}>{tag}</option>
-          {/each}
-        </LabeledSelect>
-      {/if}
-      <LabeledSelect
-        id="reading-history-recommendations-filter"
-        class="block text-sm font-medium text-surface-800-200"
-        selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
-        label="Recommendations"
-        srLabel="for read books"
-        bind:value={readingHistoryExclusionFilter}
-        onchange={() => (immediate = false)}
-      >
-        <option value="all">All reads</option>
-        <option value="included">Included in recs</option>
-        <option value="excluded">Excluded from recs</option>
-      </LabeledSelect>
-      <LabeledSelect
         id="reading-history-format-filter"
-        class="block text-sm font-medium text-surface-800-200"
-        selectClass={`select mt-2 min-h-10 w-full ${readingHistoryFormatFilter ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+        class="block min-w-0 text-xs font-medium text-surface-800-200 sm:w-44"
+        selectClass={`select mt-1 min-h-11 w-full ${readingHistoryFormatFilter ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
         label="Format"
         srLabel="for read books"
         bind:value={readingHistoryFormatFilter}
@@ -7735,8 +7709,8 @@
         {/each}
       </LabeledSelect>
       <LabeledSelect
-        class="block text-sm font-medium text-surface-800-200"
-        selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
+        class="block min-w-0 text-xs font-medium text-surface-800-200 sm:w-44"
+        selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
         label="Sort by"
         srLabel="for read books"
         bind:value={readingHistorySort}
@@ -7750,192 +7724,75 @@
         <option value="title">Title A–Z</option>
         <option value="author">Author A–Z</option>
       </LabeledSelect>
+      <button
+        type="button"
+        data-reading-history-more-filters
+        aria-expanded={moreFiltersOpen}
+        aria-controls="reading-history-more-filters"
+        class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${moreFiltersOpen ? "preset-tonal-primary" : "preset-tonal-surface"}`}
+        onclick={() => (moreFiltersOpen = !moreFiltersOpen)}
+      >
+        <SlidersHorizontal size={15} aria-hidden="true" /> {moreFiltersCount > 0 ? `More filters (${moreFiltersCount})` : "More filters"}
+        <ChevronDown
+          size={15}
+          aria-hidden="true"
+          class={`transition-transform motion-reduce:transition-none ${moreFiltersOpen ? "rotate-180" : ""}`}
+        />
+      </button>
+      <div class="col-span-full flex flex-wrap items-center gap-2 sm:ml-auto">
+        <button
+          type="button"
+          data-reading-history-lists-toggle
+          aria-pressed={historyListsPanelOpen}
+          class={`btn btn-sm btn-reflow min-h-11 ${
+            historyListsPanelOpen
+              ? "preset-tonal-primary"
+              : "preset-tonal-surface"
+          }`}
+          onclick={() => {
+            historyListsPanelOpen = !historyListsPanelOpen;
+            if (historyListsPanelOpen) {
+              void refreshHistoryCustomLists();
+            }
+          }}
+        >
+          <ListOrdered size={15} aria-hidden="true" />
+          {effectiveCustomLists.length > 0
+            ? `Lists (${effectiveCustomLists.length})`
+            : "Lists"}
+        </button>
+        <button
+          type="button"
+          data-reading-history-saved-views-toggle
+          aria-expanded={savedViewsOpen}
+          aria-controls="reading-history-saved-views"
+          class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${savedViewsOpen ? "preset-tonal-primary" : "preset-tonal-surface"}`}
+          onclick={() => (savedViewsOpen = !savedViewsOpen)}
+        >
+          <Bookmark size={15} aria-hidden="true" /> Saved views
+          <ChevronDown
+            size={15}
+            aria-hidden="true"
+            class={`transition-transform motion-reduce:transition-none ${savedViewsOpen ? "rotate-180" : ""}`}
+          />
+        </button>
+        <button
+          type="button"
+          data-reading-history-tools-toggle
+          aria-expanded={toolsOpen}
+          aria-controls="reading-history-tools"
+          class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${toolsOpen ? "preset-tonal-primary" : "preset-tonal-surface"}`}
+          onclick={() => (toolsOpen = !toolsOpen)}
+        >
+          <Wrench size={15} aria-hidden="true" /> Tools
+          <ChevronDown
+            size={15}
+            aria-hidden="true"
+            class={`transition-transform motion-reduce:transition-none ${toolsOpen ? "rotate-180" : ""}`}
+          />
+        </button>
+      </div>
     </div>
-    <div class="mb-5 flex flex-wrap items-center gap-2">
-      <button
-        type="button"
-        data-reading-history-owned-only
-        aria-pressed={readingHistoryOwnedOnly}
-        class={`btn btn-sm btn-reflow min-h-10 ${
-          readingHistoryOwnedOnly
-            ? "preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-        onclick={() => {
-          readingHistoryOwnedOnly = !readingHistoryOwnedOnly;
-          immediate = false;
-        }}
-      >
-        Owned only
-      </button>
-      <button
-        type="button"
-        data-reading-history-quotes-search-toggle
-        aria-expanded={quotesSearchOpen}
-        aria-controls="reading-history-quotes-search-panel"
-        class={`btn btn-sm btn-reflow min-h-10 ${
-          quotesSearchOpen
-            ? "preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-        onclick={() => void toggleQuotesSearchPanel()}
-      >
-        <Quote size={14} aria-hidden="true" />
-        <span>Search quotes</span>
-      </button>
-      <button
-        type="button"
-        data-reading-history-quotes-import-toggle
-        aria-expanded={quotesImportOpen}
-        aria-controls="reading-history-quotes-import-panel"
-        class={`btn btn-sm btn-reflow min-h-10 ${
-          quotesImportOpen
-            ? "preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-        onclick={() => void toggleQuotesImportPanel()}
-      >
-        <Upload size={14} aria-hidden="true" />
-        <span>Import highlights</span>
-      </button>
-      <button
-        type="button"
-        data-reading-history-lists-toggle
-        aria-pressed={historyListsPanelOpen}
-        class={`btn btn-sm btn-reflow min-h-10 ${
-          historyListsPanelOpen
-            ? "preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-        onclick={() => {
-          historyListsPanelOpen = !historyListsPanelOpen;
-          if (historyListsPanelOpen) {
-            void refreshHistoryCustomLists();
-          }
-        }}
-      >
-        {effectiveCustomLists.length > 0
-          ? `Lists (${effectiveCustomLists.length})`
-          : "Lists"}
-      </button>
-      <button
-        type="button"
-        data-reading-history-on-loan-only
-        aria-pressed={readingHistoryOnLoanOnly}
-        class={`btn btn-sm btn-reflow min-h-10 ${
-          readingHistoryOnLoanOnly
-            ? "border-warning-500/60 preset-tonal-warning"
-            : "preset-tonal-surface"
-        }`}
-        onclick={() => {
-          readingHistoryOnLoanOnly = !readingHistoryOnLoanOnly;
-          immediate = false;
-        }}
-      >
-        On loan / Due soon
-      </button>
-      <button
-        type="button"
-        data-reading-history-on-hold-only
-        aria-pressed={readingHistoryOnHoldOnly}
-        class={`btn btn-sm btn-reflow min-h-10 ${
-          readingHistoryOnHoldOnly
-            ? "preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-        onclick={() => {
-          readingHistoryOnHoldOnly = !readingHistoryOnHoldOnly;
-          immediate = false;
-        }}
-      >
-        On hold
-      </button>
-      <button
-        bind:this={duplicateReviewOpenerEl}
-        type="button"
-        data-reading-history-find-duplicates
-        class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
-        onclick={() => {
-          duplicateReviewOpen = true;
-        }}
-      >
-        <Search size={14} aria-hidden="true" />
-        <span>Find duplicates</span>
-      </button>
-      <input
-        type="search"
-        data-reading-history-shelf-filter
-        list="reading-history-shelf-locations"
-        aria-label="Filter read books by shelf location"
-        placeholder="Shelf location…"
-        bind:value={readingHistoryShelfFilter}
-        oninput={() => (immediate = false)}
-        class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
-          readingHistoryShelfFilter.trim()
-            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-      />
-      <select
-        data-reading-history-inventory-filter
-        aria-label="Filter read books by shelf verification status"
-        bind:value={readingHistoryInventoryFilter}
-        onchange={() => (immediate = false)}
-        class={`select min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
-          readingHistoryInventoryFilter !== "all"
-            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-      >
-        <option value="all">Verification: All</option>
-        <option value="unverified">Unverified</option>
-        <option value="present">Verified present</option>
-        <option value="missing">Marked missing</option>
-      </select>
-      <select
-        data-reading-history-condition-filter
-        aria-label="Filter read books by copy condition"
-        bind:value={readingHistoryConditionFilter}
-        onchange={() => (immediate = false)}
-        class={`select min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
-          readingHistoryConditionFilter
-            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-      >
-        <option value="">Condition: All</option>
-        {#each COPY_CONDITION_VALUES as condition (condition)}
-          <option value={condition}>{COPY_CONDITION_LABELS[condition]}</option>
-        {/each}
-      </select>
-      <input
-        type="search"
-        data-reading-history-acquisition-source-filter
-        list="reading-history-acquisition-sources"
-        aria-label="Filter read books by acquisition source"
-        placeholder="Acquired from…"
-        bind:value={readingHistoryAcquisitionSourceFilter}
-        oninput={() => (immediate = false)}
-        class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
-          readingHistoryAcquisitionSourceFilter.trim()
-            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-      />
-      <input
-        type="search"
-        data-reading-history-recommended-by-filter
-        list="reading-history-recommenders"
-        aria-label="Filter read books by recommender"
-        placeholder="Recommended by…"
-        bind:value={readingHistoryRecommendedByFilter}
-        oninput={() => (immediate = false)}
-        class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
-          readingHistoryRecommendedByFilter.trim()
-            ? "ring-1 ring-primary-500/60 preset-tonal-primary"
-            : "preset-tonal-surface"
-        }`}
-      />
       <datalist id="reading-history-shelf-locations">
         {#each readingHistoryShelfLocations as location (location)}
           <option value={location}></option>
@@ -7961,6 +7818,489 @@
           <option value={country}></option>
         {/each}
       </datalist>
+    <FilterSlot id="reading-history-more-filters" show={moreFiltersOpen}>
+      <div class="mb-3 flex flex-col gap-4 rounded-container bg-surface-50-950/60 p-4">
+        <div class="grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <LabeledSelect
+            id="reading-history-source-filter"
+            class="block text-sm font-medium text-surface-800-200"
+            selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
+            label="Source"
+            srLabel="for read books"
+            bind:value={readingHistorySourceFilter}
+            onchange={() => (immediate = false)}
+          >
+            <option value="all">All sources</option>
+            {#each readingHistorySources as source (source)}
+              <option value={source}>{readingSourceLabel(source)}</option>
+            {/each}
+          </LabeledSelect>
+          {#if readingHistoryTags.length > 0}
+            <div class="min-w-0">
+              <LabeledSelect
+                id="reading-history-tag-filter"
+                class="block text-sm font-medium text-surface-800-200"
+                selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryIncludedTags.length > 0 ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                label="Tag"
+                srLabel="to include for read books"
+                disabled={availableReadingHistoryIncludeTags.length === 0 || activeReadingHistoryIncludedTags.length >= MAX_PERSONAL_TAGS}
+                bind:value={() => readingHistoryIncludeTagSelectValue(), (next) => addReadingHistoryIncludedTag(next)}
+              >
+                <option value="">{availableReadingHistoryIncludeTags.length === 0 ? "All tags included" : activeReadingHistoryIncludedTags.length >= MAX_PERSONAL_TAGS ? "Tag limit reached" : "Include a tag…"}</option>
+                {#each availableReadingHistoryIncludeTags as tag (tag)}
+                  <option value={tag}>{tag}</option>
+                {/each}
+              </LabeledSelect>
+              {#if onManageTags}
+                <button
+                  type="button"
+                  data-manage-personal-tags
+                  class="focus-ring mt-1.5 inline-flex min-h-8 items-center gap-1 rounded-md px-1 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
+                  onclick={onManageTags}
+                >
+                  Manage tags
+                </button>
+              {/if}
+            </div>
+            <LabeledSelect
+              id="reading-history-exclude-tag-filter"
+              class="block text-sm font-medium text-surface-800-200"
+              selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryExcludedTags.length > 0 ? "preset-tonal-error ring-1 ring-error-500/60" : "preset-tonal-surface"}`}
+              label="Exclude tag"
+              srLabel="from read books"
+              disabled={availableReadingHistoryExcludeTags.length === 0 || activeReadingHistoryExcludedTags.length >= MAX_PERSONAL_TAGS}
+              bind:value={() => readingHistoryExcludeTagSelectValue(), (next) => addReadingHistoryExcludedTag(next)}
+            >
+              <option value="">{availableReadingHistoryExcludeTags.length === 0 ? "All tags excluded" : activeReadingHistoryExcludedTags.length >= MAX_PERSONAL_TAGS ? "Exclusion limit reached" : "Exclude a tag…"}</option>
+              {#each availableReadingHistoryExcludeTags as tag (tag)}
+                <option value={tag}>{tag}</option>
+              {/each}
+            </LabeledSelect>
+          {/if}
+          <LabeledSelect
+            id="reading-history-recommendations-filter"
+            class="block text-sm font-medium text-surface-800-200"
+            selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
+            label="Recommendations"
+            srLabel="for read books"
+            bind:value={readingHistoryExclusionFilter}
+            onchange={() => (immediate = false)}
+          >
+            <option value="all">All reads</option>
+            <option value="included">Included in recs</option>
+            <option value="excluded">Excluded from recs</option>
+          </LabeledSelect>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-reading-history-owned-only
+            aria-pressed={readingHistoryOwnedOnly}
+            class={`btn btn-sm btn-reflow min-h-10 ${
+              readingHistoryOwnedOnly
+                ? "preset-filled-secondary-500"
+                : "preset-tonal-surface"
+            }`}
+            onclick={() => {
+              readingHistoryOwnedOnly = !readingHistoryOwnedOnly;
+              immediate = false;
+            }}
+          >
+            Owned only
+          </button>
+          <button
+            type="button"
+            data-reading-history-on-loan-only
+            aria-pressed={readingHistoryOnLoanOnly}
+            class={`btn btn-sm btn-reflow min-h-10 ${
+              readingHistoryOnLoanOnly
+                ? "preset-filled-secondary-500"
+                : "preset-tonal-surface"
+            }`}
+            onclick={() => {
+              readingHistoryOnLoanOnly = !readingHistoryOnLoanOnly;
+              immediate = false;
+            }}
+          >
+            On loan / Due soon
+          </button>
+          <button
+            type="button"
+            data-reading-history-on-hold-only
+            aria-pressed={readingHistoryOnHoldOnly}
+            class={`btn btn-sm btn-reflow min-h-10 ${
+              readingHistoryOnHoldOnly
+                ? "preset-filled-secondary-500"
+                : "preset-tonal-surface"
+            }`}
+            onclick={() => {
+              readingHistoryOnHoldOnly = !readingHistoryOnHoldOnly;
+              immediate = false;
+            }}
+          >
+            On hold
+          </button>
+          <input
+            type="search"
+            data-reading-history-shelf-filter
+            list="reading-history-shelf-locations"
+            aria-label="Filter read books by shelf location"
+            placeholder="Shelf location…"
+            bind:value={readingHistoryShelfFilter}
+            oninput={() => (immediate = false)}
+            class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+              readingHistoryShelfFilter.trim()
+                ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                : "preset-tonal-surface"
+            }`}
+          />
+          <select
+            data-reading-history-inventory-filter
+            aria-label="Filter read books by shelf verification status"
+            bind:value={readingHistoryInventoryFilter}
+            onchange={() => (immediate = false)}
+            class={`select min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+              readingHistoryInventoryFilter !== "all"
+                ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                : "preset-tonal-surface"
+            }`}
+          >
+            <option value="all">Verification: All</option>
+            <option value="unverified">Unverified</option>
+            <option value="present">Verified present</option>
+            <option value="missing">Marked missing</option>
+          </select>
+          <select
+            data-reading-history-condition-filter
+            aria-label="Filter read books by copy condition"
+            bind:value={readingHistoryConditionFilter}
+            onchange={() => (immediate = false)}
+            class={`select min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+              readingHistoryConditionFilter
+                ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                : "preset-tonal-surface"
+            }`}
+          >
+            <option value="">Condition: All</option>
+            {#each COPY_CONDITION_VALUES as condition (condition)}
+              <option value={condition}>{COPY_CONDITION_LABELS[condition]}</option>
+            {/each}
+          </select>
+          <input
+            type="search"
+            data-reading-history-acquisition-source-filter
+            list="reading-history-acquisition-sources"
+            aria-label="Filter read books by acquisition source"
+            placeholder="Acquired from…"
+            bind:value={readingHistoryAcquisitionSourceFilter}
+            oninput={() => (immediate = false)}
+            class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+              readingHistoryAcquisitionSourceFilter.trim()
+                ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                : "preset-tonal-surface"
+            }`}
+          />
+          <input
+            type="search"
+            data-reading-history-recommended-by-filter
+            list="reading-history-recommenders"
+            aria-label="Filter read books by recommender"
+            placeholder="Recommended by…"
+            bind:value={readingHistoryRecommendedByFilter}
+            oninput={() => (immediate = false)}
+            class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
+              readingHistoryRecommendedByFilter.trim()
+                ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                : "preset-tonal-surface"
+            }`}
+          />
+        </div>
+        <div class="flex w-full flex-wrap items-center gap-2 pt-1">
+          <div
+            role="group"
+            aria-label="Filter read books by pace"
+            data-reading-history-pace-filters
+            class="flex flex-wrap items-center gap-1.5"
+          >
+            <span class="text-xs font-medium text-surface-800-200">Pace:</span>
+            {#each PACE_OPTIONS as opt (opt.value)}
+              <button
+                type="button"
+                data-reading-history-pace-pill={opt.value}
+                aria-pressed={readingHistoryPaceFilter === opt.value}
+                class={`btn btn-xs btn-reflow min-h-9 ${
+                  readingHistoryPaceFilter === opt.value
+                    ? "preset-filled-secondary-500"
+                    : "preset-tonal-surface"
+                }`}
+                onclick={() => {
+                  readingHistoryPaceFilter =
+                    readingHistoryPaceFilter === opt.value ? "" : opt.value;
+                  immediate = false;
+                }}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+          <div
+            role="group"
+            aria-label="Filter read books by mood"
+            data-reading-history-mood-filters
+            class="flex flex-wrap items-center gap-1.5"
+          >
+            <span class="text-xs font-medium text-surface-800-200">Moods:</span>
+            {#each MOOD_OPTIONS as opt (opt.value)}
+              {@const active = readingHistoryMoodFilters.includes(opt.value)}
+              <button
+                type="button"
+                data-reading-history-mood-pill={opt.value}
+                aria-pressed={active}
+                class={`btn btn-xs btn-reflow min-h-9 ${
+                  active
+                    ? "preset-filled-secondary-500"
+                    : "preset-tonal-surface"
+                }`}
+                onclick={() => {
+                  readingHistoryMoodFilters = active
+                    ? readingHistoryMoodFilters.filter((entry) => entry !== opt.value)
+                    : normalizeMoods([...readingHistoryMoodFilters, opt.value]);
+                  immediate = false;
+                }}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+        {#if readingHistorySettingPlaceOptions.length > 0 || readingHistorySettingPeriodOptions.length > 0}
+          <div class="flex w-full flex-wrap items-center gap-2 pt-1">
+            {#if readingHistorySettingPlaceOptions.length > 0}
+              <div
+                role="group"
+                aria-label="Filter read books by setting place"
+                data-reading-history-setting-place-filters
+                class="flex flex-wrap items-center gap-1.5"
+              >
+                <span class="text-xs font-medium text-surface-700-300">Setting:</span>
+                {#each readingHistorySettingPlaceOptions as opt (opt.value)}
+                  {@const active =
+                    readingHistorySettingPlaceFilter.toLowerCase() ===
+                    opt.value.toLowerCase()}
+                  <button
+                    type="button"
+                    data-reading-history-setting-place-pill={opt.value}
+                    aria-pressed={active}
+                    class={`btn btn-xs btn-reflow min-h-9 ${
+                      active
+                        ? "preset-filled-secondary-500"
+                        : "preset-tonal-surface"
+                    }`}
+                    onclick={() => toggleSettingPlaceFilter(opt.value)}
+                  >
+                    {opt.value}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+            {#if readingHistorySettingPeriodOptions.length > 0}
+              <div
+                role="group"
+                aria-label="Filter read books by historical period"
+                data-reading-history-setting-period-filters
+                class="flex flex-wrap items-center gap-1.5"
+              >
+                <span class="text-xs font-medium text-surface-700-300">Era:</span>
+                {#each readingHistorySettingPeriodOptions as opt (opt.value)}
+                  {@const active =
+                    readingHistorySettingPeriodFilter.toLowerCase() ===
+                    opt.value.toLowerCase()}
+                  <button
+                    type="button"
+                    data-reading-history-setting-period-pill={opt.value}
+                    aria-pressed={active}
+                    class={`btn btn-xs btn-reflow min-h-9 ${
+                      active
+                        ? "preset-filled-secondary-500"
+                        : "preset-tonal-surface"
+                    }`}
+                    onclick={() => toggleSettingPeriodFilter(opt.value)}
+                  >
+                    {opt.value}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    </FilterSlot>
+    <FilterSlot id="reading-history-saved-views" show={savedViewsOpen}>
+      <SavedViewsBar
+        view="history"
+        profileId={profileId ?? undefined}
+        allPresets={savedFilterPresets}
+        currentFilters={currentHistoryPresetFilters}
+        presetCounts={historyPresetCounts}
+        isPending={isPending ?? (() => false)}
+        setPending={setPending ?? (() => noopSubmit)}
+        onApply={applyHistoryFilterPreset}
+      />
+    </FilterSlot>
+    <FilterSlot id="reading-history-tools" show={toolsOpen || readingHistoryMissingFilter !== ""}>
+      <div class="mb-3 flex flex-col gap-3 rounded-container bg-surface-50-950/60 p-4">
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-reading-history-quotes-search-toggle
+            aria-expanded={quotesSearchOpen}
+            aria-controls="reading-history-quotes-search-panel"
+            class={`btn btn-sm btn-reflow min-h-10 ${
+              quotesSearchOpen
+                ? "preset-tonal-primary"
+                : "preset-tonal-surface"
+            }`}
+            onclick={() => void toggleQuotesSearchPanel()}
+          >
+            <Quote size={14} aria-hidden="true" />
+            <span>Search quotes</span>
+          </button>
+          <button
+            type="button"
+            data-reading-history-quotes-import-toggle
+            aria-expanded={quotesImportOpen}
+            aria-controls="reading-history-quotes-import-panel"
+            class={`btn btn-sm btn-reflow min-h-10 ${
+              quotesImportOpen
+                ? "preset-tonal-primary"
+                : "preset-tonal-surface"
+            }`}
+            onclick={() => void toggleQuotesImportPanel()}
+          >
+            <Upload size={14} aria-hidden="true" />
+            <span>Import highlights</span>
+          </button>
+          <button
+            bind:this={duplicateReviewOpenerEl}
+            type="button"
+            data-reading-history-find-duplicates
+            class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+            onclick={() => {
+              duplicateReviewOpen = true;
+            }}
+          >
+            <Search size={14} aria-hidden="true" />
+            <span>Find duplicates</span>
+          </button>
+        </div>
+        {#if synchronizedReadingHistory.length > 0}
+          <div
+            data-reading-history-metadata-audit
+            class="flex w-full flex-col gap-2 rounded-container bg-surface-500/10 px-3 py-2 text-xs text-surface-700-300"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                data-reading-history-metadata-audit-toggle
+                aria-expanded={metadataAuditOpen || readingHistoryMissingFilter !== ""}
+                aria-controls="reading-history-missing-metadata-filters"
+                class="focus-ring inline-flex min-h-8 items-center gap-2 rounded-md text-left font-medium text-surface-900-100"
+                onclick={() => {
+                  metadataAuditOpen = !metadataAuditOpen;
+                }}
+              >
+                <ChevronDown
+                  size={14}
+                  aria-hidden="true"
+                  class={metadataAuditOpen || readingHistoryMissingFilter !== ""
+                    ? "rotate-180 transition-transform motion-reduce:transition-none"
+                    : "transition-transform motion-reduce:transition-none"}
+                />
+                <span>Metadata audit</span>
+                <span class="font-normal text-surface-700-300 tabular-nums" data-reading-history-metadata-audit-summary>
+                  {#if readingHistoryCompletenessSummary.hasAnyMissing}
+                    {readingHistoryCompletenessSummary.incompleteCount} of {readingHistoryCompletenessSummary.totalBooks} {readingHistoryCompletenessSummary.totalBooks === 1 ? "book" : "books"} missing details
+                  {:else}
+                    All {readingHistoryCompletenessSummary.totalBooks} {readingHistoryCompletenessSummary.totalBooks === 1 ? "book" : "books"} complete
+                  {/if}
+                </span>
+              </button>
+              {#if readingHistoryMissingFilter !== ""}
+                <button
+                  type="button"
+                  data-reading-history-clear-missing-filter
+                  class="focus-ring inline-flex min-h-8 items-center rounded-md px-1.5 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
+                  onclick={() => {
+                    readingHistoryMissingFilter = "";
+                    immediate = false;
+                  }}
+                >
+                  Show all
+                </button>
+              {/if}
+            </div>
+            {#if metadataAuditOpen || readingHistoryMissingFilter !== ""}
+              <div
+                id="reading-history-missing-metadata-filters"
+                role="group"
+                aria-label="Filter read books by missing metadata"
+                data-reading-history-missing-filters
+                class="flex flex-wrap items-center gap-1.5"
+              >
+                <button
+                  type="button"
+                  data-reading-history-missing-pill="any"
+                  aria-pressed={readingHistoryMissingFilter === "any"}
+                  class={`btn btn-xs btn-reflow min-h-9 tabular-nums ${
+                    readingHistoryMissingFilter === "any"
+                      ? "preset-filled-secondary-500"
+                      : "preset-tonal-surface"
+                  }`}
+                  onclick={() => {
+                    readingHistoryMissingFilter =
+                      readingHistoryMissingFilter === "any" ? "" : "any";
+                    immediate = false;
+                  }}
+                >
+                  Any missing ({readingHistoryCompletenessSummary.incompleteCount})
+                </button>
+                {#each MISSING_METADATA_FIELD_OPTIONS as opt (opt.field)}
+                  {@const active = readingHistoryMissingFilter === opt.field}
+                  {@const count = readingHistoryCompletenessSummary.counts[opt.field]}
+                  <button
+                    type="button"
+                    data-reading-history-missing-pill={opt.field}
+                    aria-pressed={active}
+                    class={`btn btn-xs btn-reflow min-h-9 tabular-nums ${
+                      active
+                        ? "preset-filled-secondary-500"
+                        : "preset-tonal-surface"
+                    }`}
+                    onclick={() => {
+                      readingHistoryMissingFilter = active ? "" : opt.field;
+                      immediate = false;
+                    }}
+                  >
+                    {opt.label} ({count})
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    </FilterSlot>
+    <div class="mb-3 flex flex-wrap items-center gap-2 empty:hidden">
+      {#if statsOnlyFilterActive}
+        <button
+          type="button"
+          data-clear-stats-filters
+          class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+          onclick={clearTasteFilters}
+        >
+          <X size={14} aria-hidden="true" /> Clear filters from Stats
+        </button>
+      {/if}
       {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0 || readingHistoryMissingFilter !== "" || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter)}
         <button
           type="button"
@@ -8007,219 +8347,6 @@
           <span class="opacity-75">
             ({readingHistoryShelfAuditSummary.total} total)
           </span>
-        </div>
-      {/if}
-      {#if synchronizedReadingHistory.length > 0}
-        <div
-          data-reading-history-metadata-audit
-          class="flex w-full flex-col gap-2 rounded-container bg-surface-500/10 px-3 py-2 text-xs text-surface-700-300"
-        >
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <button
-              type="button"
-              data-reading-history-metadata-audit-toggle
-              aria-expanded={metadataAuditOpen || readingHistoryMissingFilter !== ""}
-              aria-controls="reading-history-missing-metadata-filters"
-              class="focus-ring inline-flex min-h-8 items-center gap-2 rounded-md text-left font-medium text-surface-900-100"
-              onclick={() => {
-                metadataAuditOpen = !metadataAuditOpen;
-              }}
-            >
-              <ChevronDown
-                size={14}
-                aria-hidden="true"
-                class={metadataAuditOpen || readingHistoryMissingFilter !== ""
-                  ? "rotate-180 transition-transform motion-reduce:transition-none"
-                  : "transition-transform motion-reduce:transition-none"}
-              />
-              <span>Metadata audit</span>
-              <span class="font-normal text-surface-700-300 tabular-nums" data-reading-history-metadata-audit-summary>
-                {#if readingHistoryCompletenessSummary.hasAnyMissing}
-                  {readingHistoryCompletenessSummary.incompleteCount} of {readingHistoryCompletenessSummary.totalBooks} {readingHistoryCompletenessSummary.totalBooks === 1 ? "book" : "books"} missing details
-                {:else}
-                  All {readingHistoryCompletenessSummary.totalBooks} {readingHistoryCompletenessSummary.totalBooks === 1 ? "book" : "books"} complete
-                {/if}
-              </span>
-            </button>
-            {#if readingHistoryMissingFilter !== ""}
-              <button
-                type="button"
-                data-reading-history-clear-missing-filter
-                class="focus-ring inline-flex min-h-8 items-center rounded-md px-1.5 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
-                onclick={() => {
-                  readingHistoryMissingFilter = "";
-                  immediate = false;
-                }}
-              >
-                Show all
-              </button>
-            {/if}
-          </div>
-          {#if metadataAuditOpen || readingHistoryMissingFilter !== ""}
-            <div
-              id="reading-history-missing-metadata-filters"
-              role="group"
-              aria-label="Filter read books by missing metadata"
-              data-reading-history-missing-filters
-              class="flex flex-wrap items-center gap-1.5"
-            >
-              <button
-                type="button"
-                data-reading-history-missing-pill="any"
-                aria-pressed={readingHistoryMissingFilter === "any"}
-                class={`btn btn-xs btn-reflow min-h-9 tabular-nums ${
-                  readingHistoryMissingFilter === "any"
-                    ? "border-secondary-500/70 preset-filled-secondary-500"
-                    : "preset-tonal-surface"
-                }`}
-                onclick={() => {
-                  readingHistoryMissingFilter =
-                    readingHistoryMissingFilter === "any" ? "" : "any";
-                  immediate = false;
-                }}
-              >
-                Any missing ({readingHistoryCompletenessSummary.incompleteCount})
-              </button>
-              {#each MISSING_METADATA_FIELD_OPTIONS as opt (opt.field)}
-                {@const active = readingHistoryMissingFilter === opt.field}
-                {@const count = readingHistoryCompletenessSummary.counts[opt.field]}
-                <button
-                  type="button"
-                  data-reading-history-missing-pill={opt.field}
-                  aria-pressed={active}
-                  class={`btn btn-xs btn-reflow min-h-9 tabular-nums ${
-                    active
-                      ? "border-secondary-500/70 preset-filled-secondary-500"
-                      : "preset-tonal-surface"
-                  }`}
-                  onclick={() => {
-                    readingHistoryMissingFilter = active ? "" : opt.field;
-                    immediate = false;
-                  }}
-                >
-                  {opt.label} ({count})
-                </button>
-              {/each}
-            </div>
-          {/if}
-        </div>
-      {/if}
-      <div class="flex w-full flex-wrap items-center gap-2 pt-1">
-        <div
-          role="group"
-          aria-label="Filter read books by pace"
-          data-reading-history-pace-filters
-          class="flex flex-wrap items-center gap-1.5"
-        >
-          <span class="text-xs font-medium text-surface-800-200">Pace:</span>
-          {#each PACE_OPTIONS as opt (opt.value)}
-            <button
-              type="button"
-              data-reading-history-pace-pill={opt.value}
-              aria-pressed={readingHistoryPaceFilter === opt.value}
-              class={`btn btn-xs btn-reflow min-h-9 ${
-                readingHistoryPaceFilter === opt.value
-                  ? "border-secondary-500/70 preset-filled-secondary-500"
-                  : "preset-tonal-surface"
-              }`}
-              onclick={() => {
-                readingHistoryPaceFilter =
-                  readingHistoryPaceFilter === opt.value ? "" : opt.value;
-                immediate = false;
-              }}
-            >
-              {opt.label}
-            </button>
-          {/each}
-        </div>
-        <div
-          role="group"
-          aria-label="Filter read books by mood"
-          data-reading-history-mood-filters
-          class="flex flex-wrap items-center gap-1.5"
-        >
-          <span class="text-xs font-medium text-surface-800-200">Moods:</span>
-          {#each MOOD_OPTIONS as opt (opt.value)}
-            {@const active = readingHistoryMoodFilters.includes(opt.value)}
-            <button
-              type="button"
-              data-reading-history-mood-pill={opt.value}
-              aria-pressed={active}
-              class={`btn btn-xs btn-reflow min-h-9 ${
-                active
-                  ? "border-secondary-500/70 preset-filled-secondary-500"
-                  : "preset-tonal-surface"
-              }`}
-              onclick={() => {
-                readingHistoryMoodFilters = active
-                  ? readingHistoryMoodFilters.filter((entry) => entry !== opt.value)
-                  : normalizeMoods([...readingHistoryMoodFilters, opt.value]);
-                immediate = false;
-              }}
-            >
-              {opt.label}
-            </button>
-          {/each}
-        </div>
-      </div>
-      {#if readingHistorySettingPlaceOptions.length > 0 || readingHistorySettingPeriodOptions.length > 0}
-        <div class="flex w-full flex-wrap items-center gap-2 pt-1">
-          {#if readingHistorySettingPlaceOptions.length > 0}
-            <div
-              role="group"
-              aria-label="Filter read books by setting place"
-              data-reading-history-setting-place-filters
-              class="flex flex-wrap items-center gap-1.5"
-            >
-              <span class="text-xs font-medium text-surface-700-300">Setting:</span>
-              {#each readingHistorySettingPlaceOptions as opt (opt.value)}
-                {@const active =
-                  readingHistorySettingPlaceFilter.toLowerCase() ===
-                  opt.value.toLowerCase()}
-                <button
-                  type="button"
-                  data-reading-history-setting-place-pill={opt.value}
-                  aria-pressed={active}
-                  class={`btn btn-xs btn-reflow min-h-9 ${
-                    active
-                      ? "border-secondary-500/70 preset-filled-secondary-500"
-                      : "preset-tonal-surface"
-                  }`}
-                  onclick={() => toggleSettingPlaceFilter(opt.value)}
-                >
-                  {opt.value}
-                </button>
-              {/each}
-            </div>
-          {/if}
-          {#if readingHistorySettingPeriodOptions.length > 0}
-            <div
-              role="group"
-              aria-label="Filter read books by historical period"
-              data-reading-history-setting-period-filters
-              class="flex flex-wrap items-center gap-1.5"
-            >
-              <span class="text-xs font-medium text-surface-700-300">Era:</span>
-              {#each readingHistorySettingPeriodOptions as opt (opt.value)}
-                {@const active =
-                  readingHistorySettingPeriodFilter.toLowerCase() ===
-                  opt.value.toLowerCase()}
-                <button
-                  type="button"
-                  data-reading-history-setting-period-pill={opt.value}
-                  aria-pressed={active}
-                  class={`btn btn-xs btn-reflow min-h-9 ${
-                    active
-                      ? "border-secondary-500/70 preset-filled-secondary-500"
-                      : "preset-tonal-surface"
-                  }`}
-                  onclick={() => toggleSettingPeriodFilter(opt.value)}
-                >
-                  {opt.value}
-                </button>
-              {/each}
-            </div>
-          {/if}
         </div>
       {/if}
     </div>
@@ -9350,7 +9477,7 @@
                       title="Open Library narrative setting (read-only)"
                       class={`badge badge-sm border text-xs transition ${
                         placeActive
-                          ? "border-secondary-500/70 preset-filled-secondary-500"
+                          ? "preset-filled-secondary-500"
                           : "border-secondary-500/30 preset-tonal-secondary hover:border-secondary-500/60"
                       }`}
                       onclick={() => leaveReadDetails(() => toggleSettingPlaceFilter(place))}
@@ -9369,7 +9496,7 @@
                       title="Open Library historical period (read-only)"
                       class={`badge badge-sm border text-xs transition ${
                         periodActive
-                          ? "border-secondary-500/70 preset-filled-secondary-500"
+                          ? "preset-filled-secondary-500"
                           : "border-tertiary-500/30 preset-tonal-tertiary hover:border-tertiary-500/60"
                       }`}
                       onclick={() => leaveReadDetails(() => toggleSettingPeriodFilter(period))}
@@ -10968,6 +11095,7 @@
       </div>
     </div>
   {/if}
+  </div>
   <DuplicateReviewModal
     open={duplicateReviewOpen}
     opener={duplicateReviewOpenerEl}
