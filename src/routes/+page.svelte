@@ -44,7 +44,6 @@
     Tag,
     ThumbsDown,
     TriangleAlert,
-    Trophy,
     Upload,
     UserCheck,
     UserMinus,
@@ -478,11 +477,7 @@
     RemoveReadBookItem,
   } from "#lib/components/reader/types.js";
   import type AuthorBacklistModalType from "#lib/components/reader/AuthorBacklistModal.svelte";
-  import type ShortlistBracketModalType from "#lib/components/reader/ShortlistBracketModal.svelte";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
-  import {
-    MIN_BRACKET_BOOKS,
-  } from "#lib/shortlist-bracket.js";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
   import AssignToPromptControl from "#lib/components/reader/AssignToPromptControl.svelte";
@@ -702,7 +697,6 @@
   >(null);
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
   let AuthorBacklistModalComponent = $state<typeof AuthorBacklistModalType | null>(null);
-  let ShortlistBracketModalComponent = $state<typeof ShortlistBracketModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
   type AuthorModalTarget = { author: string; key?: string | null };
@@ -719,7 +713,6 @@
     null;
   let markReadModalPromise: Promise<typeof MarkReadModalType> | null = null;
   let authorBacklistModalPromise: Promise<typeof AuthorBacklistModalType> | null = null;
-  let shortlistBracketModalPromise: Promise<typeof ShortlistBracketModalType> | null = null;
   let librarrModalPromise: Promise<typeof LibrarrModalType> | null = null;
 
   function loadSourcesView() {
@@ -825,24 +818,6 @@
         throw error;
       });
     return authorBacklistModalPromise;
-  }
-
-  function loadShortlistBracketModal() {
-    if (ShortlistBracketModalComponent) {
-      return Promise.resolve(ShortlistBracketModalComponent);
-    }
-    shortlistBracketModalPromise ??= import(
-      "#lib/components/reader/ShortlistBracketModal.svelte"
-    )
-      .then((mod) => {
-        ShortlistBracketModalComponent = mod.default;
-        return mod.default;
-      })
-      .catch((error) => {
-        shortlistBracketModalPromise = null;
-        throw error;
-      });
-    return shortlistBracketModalPromise;
   }
 
   function openAuthorBacklistModal(
@@ -1971,10 +1946,6 @@
   let librarrNeedsInvalidate = false;
   let digestMode = $state(initialUrlState.digestMode);
   let selectedDigestIds = $state<Set<number>>(new Set());
-  let shortlistBracketButtonEl = $state<HTMLButtonElement | null>(null);
-  let bracketModalOpen = $state(false);
-  let bracketModalOpener = $state<Element | null>(null);
-  let bracketModalError = $state("");
   let apiTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
   let revealedApiToken = $state<string | null>(null);
   let feedTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
@@ -6371,10 +6342,6 @@
     book: PageBook,
     targetPosition: number,
     controlKind: "input" | "top" | "up" | "down",
-    options: {
-      restoreCardFocus?: boolean;
-      onError?: (message: string) => void;
-    } = {},
   ) {
     if (pendingShortlistPosition) return;
     const totalCount = allShortlistCustomOrder.length;
@@ -6439,7 +6406,7 @@
       shortlistPositionAnnouncementSeq += 1;
       pendingShortlistPosition = false;
       await tick();
-      if (!isStale() && options.restoreCardFocus !== false) {
+      if (!isStale()) {
         focusShortlistReorderControl(book.id, controlKind);
       }
     } catch (error) {
@@ -6452,11 +6419,7 @@
         ...shortlistPositionErrors,
         [book.id]: errorMessage,
       };
-      if (options.onError) {
-        options.onError(errorMessage);
-      } else {
-        announceActionError(errorMessage);
-      }
+      announceActionError(errorMessage);
     } finally {
       if (!isStale()) {
         pendingShortlistPosition = false;
@@ -12975,62 +12938,6 @@
     }
   }
 
-  $effect(() => {
-    if (activeView !== "saved" && bracketModalOpen) closeShortlistBracketModal();
-  });
-
-  function resolveShortlistBracketFallback(): HTMLElement | null {
-    return shortlistBracketButtonEl?.disabled === false
-      ? shortlistBracketButtonEl
-      : pickOneButtonEl;
-  }
-
-  function openShortlistBracketFromToolbar() {
-    if (shortlistBooks.length < MIN_BRACKET_BOOKS) return;
-    bracketModalError = "";
-    shortlistPositionAnnouncement = "";
-    bracketModalOpener =
-      shortlistBracketButtonEl ??
-      (typeof document !== "undefined" ? document.activeElement : null);
-    bracketModalOpen = true;
-    if (!ShortlistBracketModalComponent) {
-      void loadShortlistBracketModal().catch(() => {
-        bracketModalOpen = false;
-        announceActionError("Shortlist bracket dialog could not be loaded.");
-      });
-    }
-  }
-
-  function closeShortlistBracketModal() {
-    bracketModalOpen = false;
-    bracketModalOpener = null;
-    bracketModalError = "";
-  }
-
-  function handleBracketMoveToTop(book: { id: number }) {
-    const target = shortlistBooks.find((candidate) => candidate.id === book.id);
-    if (!target) return;
-    bracketModalError = "";
-    return updateShortlistPosition(target, 1, "top", {
-      restoreCardFocus: false,
-      onError: (message) => {
-        if (bracketModalOpen) {
-          bracketModalError = message;
-        } else {
-          announceActionError(message);
-        }
-      },
-    });
-  }
-
-  async function handleBracketMarkRead(book: { id: number }) {
-    const target = shortlistBooks.find((candidate) => candidate.id === book.id);
-    if (!target) return;
-    closeShortlistBracketModal();
-    await tick();
-    openMarkRead(target);
-  }
-
   function exitDigestMode() {
     const hadDigestFocus =
       typeof document !== "undefined" &&
@@ -15260,7 +15167,6 @@
             (markReadBook && MarkReadModalComponent) ||
               (authorModalTarget && AuthorBacklistModalComponent) ||
               (detailsBookId !== null && BookDetailsModalComponent) ||
-              (bracketModalOpen && ShortlistBracketModalComponent) ||
               (librarrSearchOpen && LibrarrModalComponent) ||
               (removeReadItem && RemoveReadModalComponent),
           )}
@@ -16205,19 +16111,6 @@
                   onclick={() => pickNextShortlistBook(true)}
                 >
                   <Shuffle size={15} aria-hidden="true" /> Pick one for me
-                </button>
-                <button
-                  bind:this={shortlistBracketButtonEl}
-                  type="button"
-                  data-shortlist-bracket-btn
-                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-secondary"
-                  disabled={shortlistBooks.length < MIN_BRACKET_BOOKS}
-                  title={shortlistBooks.length < MIN_BRACKET_BOOKS
-                    ? `Shortlist at least ${MIN_BRACKET_BOOKS} books to start a bracket`
-                    : "Narrow your shortlist with a head-to-head bracket"}
-                  onclick={openShortlistBracketFromToolbar}
-                >
-                  <Trophy size={15} aria-hidden="true" /> Bracket
                 </button>
                 {@render panelToggle("lists", ListOrdered, customLists.length > 0 ? `Lists (${customLists.length})` : "Lists")}
                 {@render panelToggle("views", Bookmark, "Saved views")}
@@ -17499,7 +17392,7 @@
                       enabled: view === "discover" && book.status === "recommended",
                     }}
                     out:fade={{ duration: motionDuration(160) }}
-                    class={`relative isolate card group grid h-full min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
+                    class={`relative isolate card group grid h-full min-w-0 grid-cols-1 bg-surface-50-950/60 shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
                   >
                     <BookCoverTrigger
                       title={book.title}
@@ -17594,7 +17487,7 @@
                         type="button"
                         data-author-search
                         data-author-backlist-trigger
-                        class="group focus-ring inline-flex min-h-8 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-left text-base text-surface-700-300 transition-colors hover:text-primary-600-400"
+                        class="group focus-ring inline-flex min-h-8 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-left text-base text-surface-700-300 transition-colors hover:text-primary-700-300"
                         aria-label={`View backlist for ${book.author}`}
                         title={`View all books by ${book.author}`}
                         onclick={(event) => openAuthorBacklistModal(book.author, event.currentTarget)}
@@ -18101,7 +17994,7 @@
                     </button>
                   </div>
                   {#if savedWaitLabel}
-                    <span data-saved-age class="shrink-0 text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>
+                    <span data-saved-age class="shrink-0 text-xs text-surface-700-300" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>
                   {/if}
                 </div>
                 {#if shortlistPositionErrors[book.id]}
@@ -19759,25 +19652,6 @@
           ></span>{/if}</button
       >{/each}
   </nav>
-  {#if bracketModalOpen && ShortlistBracketModalComponent}
-    {@const ShortlistBracketModal = ShortlistBracketModalComponent}
-    <ShortlistBracketModal
-      open={bracketModalOpen}
-      shortlistBooks={shortlistBooks}
-      shortlistPositionsById={globalShortlistPositionById}
-      today={todayIsoDate}
-      speedPreferences={readingSpeedPreferences}
-      pendingPosition={pendingShortlistPosition}
-      actionError={bracketModalError}
-      statusAnnouncement={shortlistPositionAnnouncement}
-      statusAnnouncementKey={`shortlist-position-${shortlistPositionAnnouncementSeq}`}
-      opener={bracketModalOpener}
-      fallback={resolveShortlistBracketFallback}
-      onMoveToTop={handleBracketMoveToTop}
-      onMarkRead={handleBracketMarkRead}
-      onClose={closeShortlistBracketModal}
-    />
-  {/if}
   {#if authorModalTarget && AuthorBacklistModalComponent}
     {@const AuthorBacklistModal = AuthorBacklistModalComponent}
     <AuthorBacklistModal

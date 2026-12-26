@@ -9152,7 +9152,7 @@
         {@const readFormat = normalizeBookFormat(item.book_format) ?? ""}
         {@const readMetaPending = pendingReadMetadataIds.has(item.id)}
         {@const readMetaError = readMetadataErrors[item.id] ?? ""}
-        <article data-read-card={item.id} class="relative isolate card group grid h-full min-w-0 grid-cols-1 overflow-hidden preset-tonal-success sm:grid-cols-[10rem_minmax(0,1fr)]">
+        <article data-read-card={item.id} class="relative isolate card group grid h-full min-w-0 grid-cols-1 overflow-hidden bg-surface-50-950/60 shadow-lg shadow-primary-500/5 sm:grid-cols-[10rem_minmax(0,1fr)]">
           <BookCoverTrigger
             title={item.title}
             hasCover={Boolean(item.cover_url)}
@@ -9212,7 +9212,7 @@
                   <button
                     type="button"
                     data-history-author-trigger={item.id}
-                    class="focus-ring inline-flex min-h-8 max-w-full cursor-pointer items-center gap-1 rounded-sm text-left text-sm text-surface-700-300 transition-colors hover:text-primary-600-400"
+                    class="focus-ring inline-flex min-h-8 max-w-full cursor-pointer items-center gap-1 rounded-sm text-left text-sm text-surface-700-300 transition-colors hover:text-primary-700-300"
                     aria-label={`View backlist for ${item.author || contributors}`}
                     title={`View all books by ${item.author || contributors}`}
                     onclick={(event) =>
