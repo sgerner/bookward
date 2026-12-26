@@ -440,7 +440,7 @@ describe("Shortlist time filters and saved views panel in Chromium", () => {
 
   it("keeps saved views behind a button", async () => {
     await mountFresh();
-    const toggle = "[data-shortlist-saved-views-toggle]";
+    const toggle = "[data-shortlist-panel-toggle=views]";
     const expanded = () =>
       session.evaluate<string>(
         `document.querySelector("${toggle}").getAttribute("aria-expanded")`,
@@ -454,7 +454,7 @@ describe("Shortlist time filters and saved views panel in Chromium", () => {
 
     await click(toggle);
     await waitForCondition(
-      'Boolean(document.querySelector("#shortlist-saved-views [data-open-save-view-btn]"))',
+      'Boolean(document.querySelector("#shortlist-panel-views [data-open-save-view-btn]"))',
       "saved views panel open",
     );
     expect(await expanded()).toBe("true");
@@ -463,6 +463,35 @@ describe("Shortlist time filters and saved views panel in Chromium", () => {
     await waitForCondition(
       'document.querySelector("[data-saved-views-bar]") === null',
       "saved views panel closed",
+    );
+  });
+
+  it("opens Lists, Saved views and Print & export in the same place, one at a time", async () => {
+    await mountFresh();
+    const tops: number[] = [];
+    for (const panel of ["lists", "views", "export"]) {
+      await click(`[data-shortlist-panel-toggle=${panel}]`);
+      await waitForCondition(
+        `Array.from(document.querySelectorAll('[id^="shortlist-panel-"]')).map((el) => el.id).join() === "shortlist-panel-${panel}"`,
+        `only the ${panel} panel open`,
+      );
+      expect(
+        await session.evaluate<string[]>(
+          `Array.from(document.querySelectorAll('[data-shortlist-panel-toggle][aria-expanded="true"]')).map((el) => el.getAttribute("data-shortlist-panel-toggle"))`,
+        ),
+      ).toEqual([panel]);
+      tops.push(
+        await session.evaluate<number>(
+          `Math.round(document.getElementById("shortlist-panel-${panel}").getBoundingClientRect().top + window.scrollY)`,
+        ),
+      );
+    }
+    expect(new Set(tops).size).toBe(1);
+
+    await click("[data-shortlist-panel-toggle=export]");
+    await waitForCondition(
+      `document.querySelector('[id^="shortlist-panel-"]') === null`,
+      "all panels closed",
     );
   });
 });

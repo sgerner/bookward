@@ -576,7 +576,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     const waitUndoIdx = mobileUndoSection.indexOf(
       'wait_for_selector(\'[aria-label^="Decision undo notification"]\')',
     );
-    const summaryIdx = mobileUndoSection.indexOf("article summary");
+    const detailsIdx = mobileUndoSection.indexOf('article [data-card-action="details"]');
     const shiftTabIdx = mobileUndoSection.indexOf('press("Shift+Tab")');
     const settingsNavIdx = mobileUndoSection.indexOf(
       'nav[aria-label="Mobile navigation"] button:has-text("Settings")',
@@ -589,7 +589,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     for (const idx of [
       shortlistIdx,
       waitUndoIdx,
-      summaryIdx,
+      detailsIdx,
       shiftTabIdx,
       settingsNavIdx,
       savedNavIdx,
@@ -599,8 +599,8 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     }
 
     expect(shortlistIdx).toBeLessThan(waitUndoIdx);
-    expect(waitUndoIdx).toBeLessThan(summaryIdx);
-    expect(summaryIdx).toBeLessThan(shiftTabIdx);
+    expect(waitUndoIdx).toBeLessThan(detailsIdx);
+    expect(detailsIdx).toBeLessThan(shiftTabIdx);
     expect(shiftTabIdx).toBeLessThan(settingsNavIdx);
     expect(settingsNavIdx).toBeLessThan(savedNavIdx);
     expect(savedNavIdx).toBeLessThan(setupLibrarrIdx);
@@ -724,8 +724,8 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
         await cdp.evaluate(`(() => {
           const main = document.getElementById('main-content');
           main.scrollTop = 520;
-          const summaries = main.querySelectorAll('article summary');
-          summaries[2].focus({ preventScroll: true });
+          const detailButtons = main.querySelectorAll('article [data-card-action="details"]');
+          detailButtons[2].focus({ preventScroll: true });
         })()`);
 
         const shiftTabClearance = [];
@@ -1189,6 +1189,10 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
           assignButtonHit: boolean;
         }>(`(async () => {
           let trigger = null;
+          for (let i = 0; i < 100 && !document.querySelector('[data-book-details]'); i++) {
+            document.querySelector('[data-read-card] [data-card-action="details"]')?.click();
+            await new Promise((r) => setTimeout(r, 20));
+          }
           for (let i = 0; i < 60; i++) {
             trigger = document.querySelector('#main-content button[aria-label^="Assign "][aria-controls]');
             if (trigger) break;

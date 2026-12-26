@@ -256,7 +256,7 @@
 <section
   aria-label="Saved views"
   data-saved-views-bar
-  class="mb-6 rounded-xl border border-surface-200-800 preset-tonal-surface px-4 py-2.5"
+  class="mb-6 rounded-2xl border border-surface-300-700/70 bg-surface-50-950/90 p-4"
 >
   <div class="flex min-w-0 flex-wrap items-center justify-between gap-3">
     <div class="flex min-w-0 flex-wrap items-center gap-2">

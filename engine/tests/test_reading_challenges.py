@@ -451,46 +451,11 @@ def test_bulk_shortlist_removal_clears_prompts_and_resists_resurrection(
         json={"candidate_id": kept_cid},
     )
 
-    # Tag-only bulk edit must NOT clear active shortlist prompt links.
-    tag_resp = client.post(
-        "/api/recommendations/bulk-edit",
-        headers=headers,
-        json={
-            "ids": [saved_cid, kept_cid],
-            "add_tags": ["priority"],
-            "remove_from_shortlist": False,
-        },
-    )
-    assert tag_resp.status_code == 200, tag_resp.text
-
-    # Bulk tag restore must NOT clear active shortlist prompt links.
-    restore_resp = client.post(
-        "/api/recommendations/bulk-edit",
-        headers=headers,
-        json={
-            "restore_items": [{"id": saved_cid, "tags": []}, {"id": kept_cid, "tags": []}],
-        },
-    )
-    assert restore_resp.status_code == 200, restore_resp.text
-
-    with connect() as con:
-        rows = {
-            int(r["id"]): r["candidate_id"]
-            for r in con.execute(
-                "SELECT id, candidate_id FROM reading_challenge_prompts WHERE challenge_id = ?",
-                (challenge_id,),
-            ).fetchall()
-        }
-    assert rows == {p_saved: saved_cid, p_imported: imported_cid, p_kept: kept_cid}
-
     # Bulk remove saved_cid and imported_cid from Shortlist.
     bulk_remove = client.post(
-        "/api/recommendations/bulk-edit",
+        "/api/recommendations/bulk-feedback",
         headers=headers,
-        json={
-            "ids": [saved_cid, imported_cid],
-            "remove_from_shortlist": True,
-        },
+        json={"ids": [saved_cid, imported_cid], "action": "restore"},
     )
     assert bulk_remove.status_code == 200, bulk_remove.text
 
@@ -843,11 +808,11 @@ def test_bulk_remove_and_bulk_feedback_persist_and_restore_cleared_prompts(
         == 200
     )
 
-    # 1) Bulk shortlist removal via /api/recommendations/bulk-edit
+    # 1) Bulk shortlist removal via /api/recommendations/bulk-feedback + bulk-undo
     bulk_edit_resp = client.post(
-        "/api/recommendations/bulk-edit",
+        "/api/recommendations/bulk-feedback",
         headers=headers,
-        json={"ids": [c1, c2, c3], "remove_from_shortlist": True},
+        json={"ids": [c1, c2, c3], "action": "restore"},
     )
     assert bulk_edit_resp.status_code == 200, bulk_edit_resp.text
     edit_decisions = bulk_edit_resp.json()["decisions"]

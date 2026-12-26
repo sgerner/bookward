@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { CdpBrowserSession, compileSvelteClientBundle } from '../svelte-dom-test-harness';
+import { CdpBrowserSession, OPEN_BOOK_DETAILS, compileSvelteClientBundle } from '../svelte-dom-test-harness';
 
 describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel inline date form in Chromium AXTree', () => {
 	let session: CdpBrowserSession;
@@ -405,10 +405,8 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 	it('submits modified completion date via Enter with one PUT and exposes AX readonly: true and disabled: false while saving', async () => {
 		await session.evaluate(`
 			(async () => {
-				for (let i = 0; i < 50; i++) {
-					if (document.querySelector('[data-read-history-toggle="4"]')) break;
-					await new Promise((r) => setTimeout(r, 15));
-				}
+				${OPEN_BOOK_DETAILS}
+				await openDetails(4);
 				document.querySelector('[data-read-history-toggle="4"]').click();
 				await new Promise((r) => setTimeout(r, 20));
 				document.querySelector('[data-edit-completion="401"]').click();
@@ -493,13 +491,11 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 	});
 
 	it('recovers focus to #read-review-${id} when Save review or Clear disables, handles validation and manual Tab, and isolates stale responses across cacheKey switches and unmount', async () => {
-		// Open Reading details so the personal review form is visible
+		// Open the book details so the personal review form is visible
 		await session.evaluate(`
 			(async () => {
-				const summary = document.querySelector('article details > summary');
-				summary.click();
-				window.__flush();
-				await new Promise((r) => setTimeout(r, 15));
+				${OPEN_BOOK_DETAILS}
+				await openDetails(4);
 			})()
 		`);
 
@@ -654,6 +650,7 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 			newProfileCachedReview: string;
 		}>(`
 			(async () => {
+				${OPEN_BOOK_DETAILS}
 				const oldKey = window.__panelControls.getInitialCacheKey();
 				const textarea = document.getElementById('read-review-4');
 				textarea.value = 'Stale Profile A review';
@@ -674,8 +671,7 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 				}
 
 				// Expand details on Profile B and start a review save for the SAME item.id = 4
-				document.querySelector('article details > summary').click();
-				window.__flush();
+				await openDetails(4);
 				const profileBTextarea = document.getElementById('read-review-4');
 				profileBTextarea.value = 'Profile B pending edit';
 				profileBTextarea.dispatchEvent(new Event('input', { bubbles: true }));
@@ -741,12 +737,11 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 			remountedAriaBusy: string | null;
 		}>(`
 			(async () => {
+				${OPEN_BOOK_DETAILS}
 				const currentKey = window.__panelControls.getCurrentCacheKey();
 				window.__panelControls.setPanelMounted(true);
 				window.__flush();
-				await new Promise((r) => setTimeout(r, 15));
-				document.querySelector('article details > summary').click();
-				window.__flush();
+				await openDetails(4);
 
 				const textarea = document.getElementById('read-review-4');
 				textarea.value = 'Draft that fails while unmounted';
@@ -769,9 +764,7 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 
 				window.__panelControls.setPanelMounted(true);
 				window.__flush();
-				await new Promise((r) => setTimeout(r, 15));
-				document.querySelector('article details > summary').click();
-				window.__flush();
+				await openDetails(4);
 
 				const remountedTextarea = document.getElementById('read-review-4');
 				const alertEl = document.querySelector('[data-read-review-field="4"] [role="alert"]');
@@ -804,6 +797,7 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 			cachedReviewAfterSecondUnmount: string;
 		}>(`
 			(async () => {
+				${OPEN_BOOK_DETAILS}
 				const currentKey = window.__panelControls.getCurrentCacheKey();
 				const textarea = document.getElementById('read-review-4');
 				textarea.value = 'Committed while remounted';
@@ -818,9 +812,7 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 				window.__flush();
 				window.__panelControls.setPanelMounted(true);
 				window.__flush();
-				await new Promise((r) => setTimeout(r, 15));
-				document.querySelector('article details > summary').click();
-				window.__flush();
+				await openDetails(4);
 
 				const inFlightTextarea = document.getElementById('read-review-4');
 				const inFlightRemountedValue = inFlightTextarea.value;
@@ -867,12 +859,11 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 			announcements: Array<{ type: 'success' | 'error'; msg: string }>;
 		}>(`
 			(async () => {
+				${OPEN_BOOK_DETAILS}
 				const currentKey = window.__panelControls.getCurrentCacheKey();
 				window.__panelControls.setPanelMounted(true);
 				window.__flush();
-				await new Promise((r) => setTimeout(r, 15));
-				document.querySelector('article details > summary').click();
-				window.__flush();
+				await openDetails(4);
 
 				window.__panelControls.clearAnnouncements();
 				document.querySelector('[data-clear-read-review="4"]').click();
@@ -882,9 +873,7 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 				window.__flush();
 				window.__panelControls.setPanelMounted(true);
 				window.__flush();
-				await new Promise((r) => setTimeout(r, 15));
-				document.querySelector('article details > summary').click();
-				window.__flush();
+				await openDetails(4);
 
 				const inFlightTextarea = document.getElementById('read-review-4');
 				const inFlightRemountedValue = inFlightTextarea.value;

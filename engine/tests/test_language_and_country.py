@@ -274,12 +274,6 @@ def test_bulk_edit_endpoints_update_language_and_country_without_rescore(isolate
                 "INSERT INTO reads (title, author, source) VALUES ('Read Two', 'Author B', 'manual')"
             ).lastrowid
         )
-        c1 = _insert_candidate(
-            con, title="Cand One", author="Author C", status="saved"
-        )
-        c2 = _insert_candidate(
-            con, title="Cand Two", author="Author D", status="saved"
-        )
 
     client = TestClient(app)
     headers = authenticated_headers()
@@ -295,17 +289,6 @@ def test_bulk_edit_endpoints_update_language_and_country_without_rescore(isolate
     assert body["job_id"] is None
     assert all(item["original_language"] == "Korean" for item in body["items"])
     assert all(item["country"] == "South Korea" for item in body["items"])
-
-    bulk_cands = client.post(
-        "/api/recommendations/bulk-edit",
-        json={"ids": [c1, c2], "original_language": "fr", "country": "FR"},
-        headers=headers,
-    )
-    assert bulk_cands.status_code == 200
-    c_body = bulk_cands.json()
-    assert c_body["updated"] == 2
-    assert all(item["original_language"] == "French" for item in c_body["items"])
-    assert all(item["country"] == "France" for item in c_body["items"])
 
 
 def test_recommendation_filters_translated_only_original_language_and_country(

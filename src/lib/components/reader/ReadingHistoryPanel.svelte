@@ -121,8 +121,8 @@
 
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
-  import { onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, BookOpen, Check, ChevronDown, ChevronUp, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, X } from "@lucide/svelte";
+  import { flushSync, onDestroy, tick, untrack } from "svelte";
+  import { ArrowRight, BookOpen, Check, ChevronDown, ChevronUp, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, SlidersHorizontal, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, X } from "@lucide/svelte";
   import {
     CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
     MAX_CONTENT_WARNINGS_NOTE_LENGTH,
@@ -143,7 +143,6 @@
   import DuplicateReviewModal from "./DuplicateReviewModal.svelte";
   import type { MergeReadResponse } from "#lib/reading-history-duplicates.js";
   import StarRating from "#lib/components/StarRating.svelte";
-  import StarRatingBadge from "#lib/components/StarRatingBadge.svelte";
   import { formatReadingHistoryStatus } from "#lib/live-status.js";
   import {
     isScoreReadingHistorySort,
@@ -155,15 +154,12 @@
   } from "#lib/actions/modal-focus.js";
   import {
     buildReadHistoryDateFocusFallbacks,
-    buildReadHistoryExclusionFocusFallbacks,
     buildReadHistoryReviewFocusFallbacks,
     captureReadHistoryDateFocus,
-    captureReadHistoryExclusionFocus,
     captureReadHistoryReviewFocus,
     captureRetryFocusContext,
     isDocumentFocusLost,
     reconcileReadHistoryDateFocus,
-    reconcileReadHistoryExclusionFocus,
     reconcileReadHistoryReviewFocus,
     reconcileRetryFocusAfterUpdate,
   } from "#lib/pending-focus.js";
@@ -309,6 +305,8 @@
   import BookAwardControls from "./BookAwardControls.svelte";
   import BookComponentsControl from "./BookComponentsControl.svelte";
   import BookCoverPicker from "./BookCoverPicker.svelte";
+  import StarRatingBadge from "#lib/components/StarRatingBadge.svelte";
+  import BookCoverTrigger from "#lib/components/BookCoverTrigger.svelte";
   import BookShelfAcquisitionControls from "./BookShelfAcquisitionControls.svelte";
   import BookMoodPaceControls from "./BookMoodPaceControls.svelte";
   import {
@@ -480,6 +478,7 @@
     onNavigateToLinkedBook = undefined,
     onClearSearch = undefined,
     focusReadId = null,
+    detailsNotice = null,
     onReadFocused = undefined,
     dnfDecisions = [],
     decisionsHasMore = false,
@@ -565,6 +564,8 @@
     onRefreshBookRelationships?: () => Promise<void> | void;
     onNavigateToLinkedBook?: (book: BookRelationshipBookRef) => void;
     focusReadId?: number | null;
+    /** Latest page notice, repeated inside the details dialog. */
+    detailsNotice?: { id: number | string; message: string; isError: boolean } | null;
     onReadFocused?: () => void;
     onClearSearch?: () => void;
     dnfDecisions?: readonly SegmentComparisonDnfItem[];
@@ -787,6 +788,7 @@
     }
     ensureReadHistoryItemVisible(readId);
     await tick();
+    await openReadDetails(readId);
     const targetEl = document.querySelector<HTMLElement>(
       `[data-book-relationships-toggle="read-${readId}"]`,
     );
@@ -904,7 +906,6 @@
   let pendingReadCopyIds = $state<Set<number>>(new Set());
   let readCopyErrors = $state<Record<number, string>>({});
   let readingHistorySort = $state<ReadingHistorySort>("recent");
-  let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
   let readDateErrors = $state<Record<number, string>>({});
   let openReadTagsIds = $state<Set<number>>(new Set());
@@ -2103,6 +2104,7 @@
     }
     ensureReadHistoryItemVisible(readId);
     await tick();
+    await openReadDetails(readId);
     if (typeof document !== "undefined") {
       const target = document.querySelector(
         `[data-book-quotes-toggle="${readId}"]`,
@@ -2786,7 +2788,7 @@
     const cardFocusableFallback = () => {
       const card = document
         .querySelector<HTMLElement>(`[data-read-tags-section="${id}"]`)
-        ?.closest<HTMLElement>("article");
+        ?.closest<HTMLElement>("[data-book-details]");
       if (!card) return null;
       return Array.from(
         card.querySelectorAll<HTMLElement>(
@@ -4292,11 +4294,6 @@
     const removedViaCache = pendingRemovedCacheIds.delete(deletedId);
     const beforeLen = readingHistory.length;
     readingHistory = readingHistory.filter((entry) => entry.id !== deletedId);
-    if (expandedReadingDetails.includes(deletedId)) {
-      expandedReadingDetails = expandedReadingDetails.filter(
-        (id) => id !== deletedId,
-      );
-    }
     if (deletedId in readDateDrafts) {
       const nextDrafts = { ...readDateDrafts };
       delete nextDrafts[deletedId];
@@ -4361,11 +4358,6 @@
 
   function readingSourceLabel(source: string) {
     return formatReadingSourceLabel(source);
-  }
-  function toggleReadingDetails(id: number) {
-    expandedReadingDetails = expandedReadingDetails.includes(id)
-      ? expandedReadingDetails.filter((itemId) => itemId !== id)
-      : [...expandedReadingDetails, id];
   }
 
   const synchronizedReadingHistory = $derived(
@@ -5153,9 +5145,83 @@
     }
   });
 
-  const visibleReadingHistory = $derived(
-    filteredReadingHistory.slice(0, visibleCount),
-  );
+  let detailsReadId = $state<number | null>(null);
+  let detailsReadIndex = 0;
+  let detailsReadOpener = $state.raw<Element | null>(null);
+  let BookDetailsModalComponent = $state.raw<
+    typeof import("./BookDetailsModal.svelte").default | null
+  >(null);
+
+  // An edit can stop a book matching the filters. Keep it in place until its
+  // details close, so the dialog does not vanish mid-edit.
+  const visibleReadingHistory = $derived.by(() => {
+    const visible = filteredReadingHistory.slice(0, visibleCount);
+    if (detailsReadId === null || visible.some((item) => item.id === detailsReadId)) {
+      return visible;
+    }
+    const open = synchronizedReadingHistory.find((item) => item.id === detailsReadId);
+    return open ? visible.toSpliced(detailsReadIndex, 0, open) : visible;
+  });
+
+  async function loadBookDetailsModal() {
+    BookDetailsModalComponent ??= (await import("./BookDetailsModal.svelte")).default;
+  }
+
+  // Fetch the dialog early so the first Details click opens at once.
+  $effect(() => {
+    if (isOpen && visibleReadingHistory.length > 0) {
+      void loadBookDetailsModal().catch(() => {});
+    }
+  });
+
+  async function openReadDetails(id: number) {
+    const card = document.querySelector(`[data-read-card="${id}"]`);
+    if (card?.contains(document.activeElement)) {
+      detailsReadOpener = document.activeElement;
+    } else {
+      // Followed from elsewhere on the page: closing lands on the book's card.
+      card?.scrollIntoView({ block: "center" });
+      detailsReadOpener = card?.querySelector('[data-card-action="details"]') ?? null;
+    }
+    detailsReadIndex = Math.max(0, visibleReadingHistory.findIndex((item) => item.id === id));
+    detailsReadId = id;
+    try {
+      await loadBookDetailsModal();
+      await tick();
+    } catch {
+      detailsReadId = null;
+      announceActionError("Book details could not be loaded. Try again.");
+    }
+  }
+
+  function closeReadDetails() {
+    if (detailsReadId === null) return;
+    // Leaving a field commits its edit, including when Escape closes the dialog.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    const closedId = detailsReadId;
+    flushSync(() => (detailsReadId = null));
+    if (visibleReadingHistory.some((item) => item.id === closedId)) return;
+    // The book no longer matches the filters, so move on to its neighbour.
+    void tick().then(() => {
+      if (!isDocumentFocusLost(document, document.activeElement)) return;
+      const buttons = document.querySelectorAll<HTMLElement>(
+        '[data-read-card] [data-card-action="details"]',
+      );
+      (
+        buttons[Math.min(detailsReadIndex, buttons.length - 1)] ??
+        document.querySelector<HTMLElement>("[data-view-heading]")
+      )?.focus();
+    });
+  }
+
+  function leaveReadDetails(next: () => void) {
+    closeReadDetails();
+    next();
+  }
+
+  $effect(() => {
+    if (!isOpen) detailsReadId = null;
+  });
 
   const selectedHistoryCount = $derived(selectedHistoryIds.size);
   const selectedHistoryTags = $derived.by(() => {
@@ -6221,58 +6287,13 @@
 
   async function toggleReadExclusion(item: ReadingHistoryItem) {
     if (pendingExclusionIds.has(item.id)) return;
-    const doc = typeof document !== "undefined" ? document : null;
-    const requestCacheKey = activeCacheKey;
-    const generation = readingHistoryGeneration;
-    const isStale = () =>
-      generation !== readingHistoryGeneration ||
-      requestCacheKey !== activeCacheKey;
-    const hadFocus = captureReadHistoryExclusionFocus(doc, item.id);
-    const listIds = visibleReadingHistory.map((entry) => entry.id);
-    const idx = listIds.indexOf(item.id);
-    const nextFocusId =
-      idx >= 0
-        ? (listIds[idx + 1] ?? listIds[idx - 1] ?? null)
-        : (listIds.find((id) => id !== item.id) ?? null);
-    const focusFallbacks = buildReadHistoryExclusionFocusFallbacks({
-      itemId: item.id,
-      nextFocusId,
-    });
-
-    const togglePromise = exclusionSession.toggleExclusion({
-      cacheKey: requestCacheKey,
+    await exclusionSession.toggleExclusion({
+      cacheKey: activeCacheKey,
       id: item.id,
       title: item.title,
       previousExcluded: Boolean(item.exclude_from_recommendations),
       profileHeaders,
     });
-    if (hadFocus) {
-      void tick().then(() => {
-        if (!isStale()) {
-          reconcileReadHistoryExclusionFocus({
-            doc,
-            itemId: item.id,
-            hadFocus,
-            fallback: focusFallbacks,
-          });
-        }
-      });
-    }
-    try {
-      await togglePromise;
-    } finally {
-      if (hadFocus && !isStale()) {
-        await tick();
-        if (!isStale()) {
-          reconcileReadHistoryExclusionFocus({
-            doc,
-            itemId: item.id,
-            hadFocus,
-            fallback: focusFallbacks,
-          });
-        }
-      }
-    }
   }
 
   $effect(() => {
@@ -6378,7 +6399,7 @@
       readComponentErrors = {};
       pendingReadCopyIds = new Set();
       readCopyErrors = {};
-      expandedReadingDetails = [];
+      detailsReadId = null;
       unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
         nextCacheKey,
         handleCachedItemsUpdate,
@@ -8766,7 +8787,7 @@
       <InlineAlert message={readingHistoryError} />
       <button type="button" data-reading-history-retry class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => void loadReadingHistory({ fromRetry: true })}><RefreshCw size={14} /> Try again</button>
     </div>
-  {:else if readingHistoryState === "ready" && filteredReadingHistory.length > 0}
+  {:else if readingHistoryState === "ready" && visibleReadingHistory.length > 0}
     <datalist id="reading-history-tag-suggestions">
       {#each readingHistoryTags as suggestion (suggestion)}
         <option value={suggestion}></option>
@@ -9096,7 +9117,7 @@
         {/if}
       </section>
     {/if}
-    <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+    <div class="grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-2">
       {#each visibleReadingHistory as item (item.id)}
         {@const contributors = formatReadContributors(item.author, item.additional_authors)}
         {@const savedReview = item.review ?? ""}
@@ -9131,9 +9152,31 @@
         {@const readFormat = normalizeBookFormat(item.book_format) ?? ""}
         {@const readMetaPending = pendingReadMetadataIds.has(item.id)}
         {@const readMetaError = readMetadataErrors[item.id] ?? ""}
-        <article class="card min-w-0 preset-tonal-success p-4">
-          <div class="flex flex-wrap items-start gap-3">
-            {#if historySelectMode}
+        <article data-read-card={item.id} class="relative isolate card group grid h-full min-w-0 grid-cols-1 overflow-hidden preset-tonal-success sm:grid-cols-[10rem_minmax(0,1fr)]">
+          <BookCoverTrigger
+            title={item.title}
+            hasCover={Boolean(item.cover_url)}
+            expanded={detailsReadId === item.id}
+            class="sm:min-h-60 sm:self-stretch"
+            onclick={() => openReadDetails(item.id)}
+          >
+            {#if item.cover_url}
+              <img
+                src={item.cover_url}
+                alt=""
+                width="160"
+                height="240"
+                loading="lazy"
+                decoding="async"
+                data-read-cover-img={item.id}
+                class="absolute inset-0 h-full w-full object-cover"
+                onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
+              />
+            {/if}
+          </BookCoverTrigger>
+          <div class="z-10 flex min-w-0 flex-col gap-2 p-3 sm:z-auto sm:gap-2.5 sm:p-4">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-surface-700-300">
+              {#if historySelectMode}
               <label class="grid size-9 shrink-0 cursor-pointer place-items-center rounded-lg preset-filled-surface-50-950 shadow-sm" title={`Select ${item.title}`}>
                 <input
                   class="checkbox size-6 accent-secondary-500"
@@ -9144,26 +9187,26 @@
                   aria-label={`Select ${item.title}`}
                 />
               </label>
-            {:else if item.cover_url}
-              <span class="relative grid h-12 w-8 shrink-0 place-items-center overflow-hidden rounded preset-tonal-primary shadow-xs">
-                <BookOpen size={14} aria-hidden="true" />
-                <img
-                  src={item.cover_url}
-                  alt=""
-                  width="32"
-                  height="48"
-                  loading="lazy"
-                  decoding="async"
-                  data-read-cover-img={item.id}
-                  class="absolute inset-0 h-full w-full object-cover"
-                  onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
-                />
-              </span>
-            {:else}
-              <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary"><BookOpen size={16} /></span>
-            {/if}
-            <div class="min-w-0 flex-1 basis-[8rem]">
-              <h2 class="text-reflow font-semibold leading-5 text-surface-950-50">{item.title}</h2>
+              {/if}
+              <span class="badge badge-sm preset-tonal-success tabular-nums" data-read-count-badge={item.id}>{itemCompletions.length > 1 ? `Read ${itemCompletions.length}×` : "Read"}</span>
+              {#if excluded}
+                <span
+                  class="badge badge-sm border border-warning-500/40 preset-tonal-warning"
+                  data-excluded-recs-badge={item.id}
+                >Excluded from recs</span>
+              {/if}
+              {#if item.series_label}
+                <span class="badge badge-sm preset-tonal-surface tabular-nums" data-read-series-badge={item.id}>{item.series_label}</span>
+              {/if}
+              {#if item.rating !== null && item.rating > 0}
+                <StarRatingBadge rating={item.rating} />
+              {:else}
+                <span class="badge badge-sm preset-tonal-surface">Unrated</span>
+              {/if}
+              {#if item.read_at}<span>{formatHistoryDate(item.read_at)}</span>{/if}
+            </div>
+            <div class="min-w-0">
+              <h2 class="text-reflow line-clamp-2 text-xl font-semibold tracking-tight text-surface-950-50">{item.title}</h2>
               {#if onOpenAuthorModal && (item.author || contributors)}
                 <p class="mt-1 text-sm text-surface-700-300">
                   <button
@@ -9184,6 +9227,101 @@
               {:else}
                 <p class="text-reflow mt-1 text-sm text-surface-700-300">{contributors}</p>
               {/if}
+            </div>
+              <p class="text-xs text-surface-700-300">Bookward score <span class="font-semibold text-surface-950-50">{item.algorithm_score === null ? isReadingHistoryItemScorePending(item) ? "Calculating…" : "Unavailable" : `${item.algorithm_score.toFixed(1)} / 100`}</span></p>
+          {#if normalizeContentWarningsNote(item.content_warnings)}
+            {@const savedReadCw = normalizeContentWarningsNote(item.content_warnings)}
+            <details
+              data-read-content-warning-badge={item.id}
+              class="group/rcw rounded-lg border border-warning-500/40 bg-warning-500/10 px-3 py-1.5 text-xs text-surface-900-100"
+            >
+              <summary
+                class="focus-ring flex min-h-8 cursor-pointer list-none items-center gap-2 font-medium text-warning-800-200 [&::-webkit-details-marker]:hidden"
+              >
+                <TriangleAlert size={14} class="shrink-0" aria-hidden="true" />
+                <span>Content note</span>
+                <ChevronDown
+                  size={14}
+                  class="ml-auto shrink-0 transition group-open/rcw:rotate-180"
+                  aria-hidden="true"
+                />
+              </summary>
+              <p class="mt-2 whitespace-pre-wrap border-t border-warning-500/25 pt-2 text-reflow text-xs leading-5 text-surface-900-100">
+                {savedReadCw}
+              </p>
+            </details>
+          {/if}
+            {#if savedReview}
+              <p class="line-clamp-2 text-sm leading-6 text-surface-800-200">{savedReview}</p>
+            {/if}
+            <div class="mt-auto flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                data-card-action="details"
+                class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                aria-label={`Details for ${item.title}`}
+                aria-haspopup="dialog"
+                onclick={() => openReadDetails(item.id)}
+              ><SlidersHorizontal size={15} aria-hidden="true" /> Details</button>
+                {#if onFindSimilar}
+                  <button
+                    type="button"
+                    data-find-similar-read={item.id}
+                    class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                    aria-label={`Find similar books to ${item.title} by ${contributors}`}
+                    onclick={() =>
+                      onFindSimilar({
+                        id: item.id,
+                        title: item.title,
+                        author: item.author,
+                      })}
+                  >
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>Find similar</span>
+                  </button>
+                {/if}
+              {#if onRequestRemoveRead}
+                <button
+                  type="button"
+                  data-remove-read-trigger={`history-${item.id}`}
+                  class="btn btn-sm min-h-10 preset-tonal-surface"
+                  aria-label={`Remove from read: ${item.title} by ${contributors}`}
+                  onclick={(event) =>
+                    onRequestRemoveRead({
+                      item: {
+                        id: item.id,
+                        title: item.title,
+                        author: contributors,
+                        source: item.source,
+                      },
+                      surface: "history",
+                      listIds: visibleReadingHistory.map((entry) => entry.id),
+                      opener: event.currentTarget,
+                      modalComponent: RemoveReadModal,
+                    })}
+                >
+                  Remove
+                </button>
+              {/if}
+            </div>
+            {#if detailsReadId === item.id && BookDetailsModalComponent}
+              {@const BookDetailsModal = BookDetailsModalComponent}
+              <BookDetailsModal
+                bookId={item.id}
+                title={item.title}
+                author={contributors}
+                opener={detailsReadOpener}
+                notice={detailsNotice}
+                onClose={closeReadDetails}
+              >
+            <StarRating
+              value={item.rating}
+              label={`Rating for ${item.title}`}
+              busy={pendingRatingIds.has(item.id)}
+              groupKey={`history-${item.id}`}
+              onchange={(nextRating, trigger, clearedViaButton) =>
+                void ratingSession.controller.update(item, nextRating, "history", trigger, clearedViaButton)}
+            />
               {#if item.narrator || item.translator}
                 <p class="text-reflow mt-0.5 text-xs text-surface-600-400" data-read-contributor-credits={item.id}>
                   {#if item.narrator}<span>Narrated by {item.narrator}</span>{/if}{#if item.narrator && item.translator}<span aria-hidden="true"> · </span>{/if}{#if item.translator}<span>Translated by {item.translator}</span>{/if}
@@ -9192,11 +9330,6 @@
               {#if item.original_language || item.country}
                 <p class="text-reflow mt-0.5 text-xs text-surface-600-400" data-read-world-origin={item.id}>
                   {#if item.original_language}<span>{item.original_language}</span>{/if}{#if item.original_language && item.country}<span aria-hidden="true"> · </span>{/if}{#if item.country}<span>{item.country}</span>{/if}
-                </p>
-              {/if}
-              {#if item.series_label}
-                <p class="mt-1.5">
-                  <span class="badge badge-sm preset-tonal-surface tabular-nums" data-read-series-badge={item.id}>{item.series_label}</span>
                 </p>
               {/if}
               {#if normalizeSettingFacets(item.setting_places).length > 0 || normalizeSettingFacets(item.setting_periods).length > 0}
@@ -9220,7 +9353,7 @@
                           ? "border-primary-500/70 preset-filled-primary-500"
                           : "border-secondary-500/30 preset-tonal-secondary hover:border-secondary-500/60"
                       }`}
-                      onclick={() => toggleSettingPlaceFilter(place)}
+                      onclick={() => leaveReadDetails(() => toggleSettingPlaceFilter(place))}
                     >
                       {place}
                     </button>
@@ -9239,31 +9372,198 @@
                           ? "border-primary-500/70 preset-filled-primary-500"
                           : "border-tertiary-500/30 preset-tonal-tertiary hover:border-tertiary-500/60"
                       }`}
-                      onclick={() => toggleSettingPeriodFilter(period)}
+                      onclick={() => leaveReadDetails(() => toggleSettingPeriodFilter(period))}
                     >
                       {period}
                     </button>
                   {/each}
                 </div>
               {/if}
-              <p class="mt-2 text-xs text-surface-700-300">Bookward score <span class="font-semibold text-surface-950-50">{item.algorithm_score === null ? isReadingHistoryItemScorePending(item) ? "Calculating…" : "Unavailable" : `${item.algorithm_score.toFixed(1)} / 100`}</span></p>
-            </div>
-            <div class="ml-auto flex shrink-0 flex-col items-end gap-2">
-              <span class="badge badge-sm preset-tonal-success tabular-nums" data-read-count-badge={item.id}>{itemCompletions.length > 1 ? `Read ${itemCompletions.length}×` : "Read"}</span>
-              {#if item.rating !== null && item.rating > 0}
-                <StarRatingBadge rating={item.rating} />
-              {:else}
-                <span class="badge preset-tonal-surface">Unrated</span>
+            <div data-reading-details={item.id}>
+              <dl class="grid gap-2 text-xs">
+                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Imported from</dt><dd class="text-right text-surface-800-200">{readingSourceLabel(item.source)}</dd></div>
+                {#if item.isbn && item.isbn.trim()}
+                  <div class="flex justify-between gap-3"><dt class="text-surface-600-400">ISBN</dt><dd class="min-w-0 text-reflow text-right font-mono text-surface-800-200">{item.isbn.trim()}</dd></div>
+                {/if}
+                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Read date</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.read_at)}</dd></div>
+                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Added to Bookward</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.created_at)}</dd></div>
+              </dl>
+              {#if externalLinkTemplates.length > 0}
+                <div class="mt-3 flex flex-wrap items-center gap-2">
+                  <ExternalLookupControl
+                    book={{
+                      title: item.title,
+                      author: item.author,
+                      isbn: item.isbn,
+                    }}
+                    templates={externalLinkTemplates}
+                    controlId={`history-${item.id}`}
+                    onManageLinks={onManageExternalLinks && (() => leaveReadDetails(() => onManageExternalLinks()))}
+                    compact
+                  />
+                </div>
               {/if}
-              {#if excluded}
-                <span
-                  class="badge badge-sm border border-warning-500/40 preset-tonal-warning"
-                  data-excluded-recs-badge={item.id}
-                >Excluded from recs</span>
-              {/if}
+              <form
+                novalidate
+                data-read-review-field={item.id}
+                class="mt-3 border-t border-surface-300-700/40 pt-3"
+                onsubmit={(event) => {
+                  event.preventDefault();
+                  void saveReadHistoryReview(item);
+                }}
+              >
+                <FormField
+                  id={`read-review-${item.id}`}
+                  label="Personal review"
+                  class="grid gap-2"
+                  labelClass="text-xs font-semibold text-surface-950-50"
+                  error={readReviewErrors[item.id]}
+                  errorRole="alert"
+                  errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                >
+                  {#snippet children(field)}
+                    <textarea
+                      {...field}
+                      rows="3"
+                      maxlength={MAX_READ_REVIEW_LENGTH}
+                      placeholder="Add a private note or review…"
+                      value={reviewDraft}
+                      readonly={reviewPending}
+                      aria-busy={reviewPending}
+                      oninput={(event) => {
+                        if (reviewPending) return;
+                        reviewSession.setDraft(
+                          activeCacheKey,
+                          item.id,
+                          (event.currentTarget as HTMLTextAreaElement).value,
+                        );
+                        reviewSession.clearError(activeCacheKey, item.id);
+                      }}
+                      class="textarea w-full resize-y rounded-lg px-2.5 py-2 text-xs leading-5 preset-tonal-surface"
+                    ></textarea>
+                  {/snippet}
+                </FormField>
+                <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="submit"
+                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
+                    aria-label={`Save personal review for ${item.title}`}
+                    data-save-read-review={item.id}
+                    disabled={reviewUnchanged && !reviewPending}
+                    aria-disabled={reviewPending}
+                    aria-busy={reviewPending}
+                  >Save review</button>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                    aria-label={`Clear personal review for ${item.title}`}
+                    data-clear-read-review={item.id}
+                    disabled={!savedReview && !reviewDraft && !reviewPending}
+                    aria-disabled={reviewPending}
+                    aria-busy={reviewPending}
+                    onclick={(event) => {
+                      if (reviewPending) {
+                        event.preventDefault();
+                        return;
+                      }
+                      void saveReadHistoryReview(item, "");
+                    }}
+                  >Clear</button>
+                </div>
+              </form>
+              <form
+                novalidate
+                data-read-content-warnings-field={item.id}
+                class="mt-3 border-t border-surface-300-700/40 pt-3"
+                onsubmit={(event) => {
+                  event.preventDefault();
+                  void saveReadHistoryContentWarnings(item);
+                }}
+              >
+                <FormField
+                  id={`read-content-warnings-${item.id}`}
+                  label="Content warning note"
+                  class="grid gap-2"
+                  labelClass="text-xs font-semibold text-surface-950-50"
+                  error={readContentWarningsErrors[item.id]}
+                  errorRole="alert"
+                  errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                >
+                  {#snippet children(field)}
+                    <textarea
+                      {...field}
+                      rows="2"
+                      maxlength={MAX_CONTENT_WARNINGS_NOTE_LENGTH}
+                      placeholder="Add sensitive themes to remember for rereads or backups…"
+                      value={readCwDraft}
+                      readonly={readCwPending}
+                      aria-busy={readCwPending}
+                      oninput={(event) => {
+                        if (readCwPending) return;
+                        readContentWarningsDrafts = {
+                          ...readContentWarningsDrafts,
+                          [item.id]: (event.currentTarget as HTMLTextAreaElement).value,
+                        };
+                        if (Object.prototype.hasOwnProperty.call(readContentWarningsErrors, item.id)) {
+                          const nextErrors = { ...readContentWarningsErrors };
+                          delete nextErrors[item.id];
+                          readContentWarningsErrors = nextErrors;
+                        }
+                      }}
+                      class="textarea w-full resize-y rounded-lg px-2.5 py-2 text-xs leading-5 preset-tonal-surface"
+                    ></textarea>
+                  {/snippet}
+                </FormField>
+                <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="submit"
+                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-warning"
+                    aria-label={`Save content warning note for ${item.title}`}
+                    data-save-read-content-warnings={item.id}
+                    disabled={readCwUnchanged && !readCwPending}
+                    aria-disabled={readCwPending}
+                    aria-busy={readCwPending}
+                  >Save content note</button>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                    aria-label={`Clear content warning note for ${item.title}`}
+                    data-clear-read-content-warnings={item.id}
+                    disabled={!savedReadCwNote && !readCwDraft && !readCwPending}
+                    aria-disabled={readCwPending}
+                    aria-busy={readCwPending}
+                    onclick={(event) => {
+                      if (readCwPending) {
+                        event.preventDefault();
+                        return;
+                      }
+                      void saveReadHistoryContentWarnings(item, "");
+                    }}
+                  >Clear</button>
+                </div>
+              </form>
+              <div class="mt-3 border-t border-surface-300-700/40 pt-3 text-xs leading-5">
+                {#if item.algorithm_score !== null}
+                  <p class="font-semibold text-surface-950-50">Current profile score: {item.algorithm_score.toFixed(1)} / 100</p>
+                  <p class="mt-1 text-surface-700-300">This relative score compares the book with your other rated reads, excluding this title to avoid a self-match. It is not a probability or star rating.</p>
+                  {#if item.algorithm_explanation.length}
+                    <ul class="mt-2 list-disc space-y-1 pl-4 text-surface-700-300">
+                      {#each item.algorithm_explanation as reason (reason)}<li>{reason}</li>{/each}
+                    </ul>
+                  {:else}
+                    <p class="mt-2 text-surface-700-300">There are not yet other rated reads to compare with this title.</p>
+                  {/if}
+                {:else}
+                  <p class="text-surface-700-300">Bookward could not calculate a current profile score. Try again later.</p>
+                {/if}
+                {#if item.rank_score !== null}
+                  <p class="mt-3 border-t border-surface-300-700/40 pt-3 font-semibold text-surface-950-50">Score when Bookward last recommended it: {item.rank_score.toFixed(1)} / 100</p>
+                {:else}
+                  <p class="mt-3 border-t border-surface-300-700/40 pt-3 text-surface-700-300">Bookward had not previously recommended this title.</p>
+                {/if}
+              </div>
             </div>
-          </div>
-          <div class="mt-3 flex flex-col gap-2 border-t border-surface-300-700/40 pt-3">
+                <div class="flex flex-col gap-3 border-t border-surface-300-700/40 pt-4">
             <div data-read-tags-section={item.id} class="pb-1">
               <div class="flex flex-wrap items-center gap-1.5">
                 {#each readTags as tag (tag)}
@@ -9367,14 +9667,6 @@
                 <p role="alert" class="mt-1 text-[11px] font-medium leading-4 text-error-600-400">{readTagError}</p>
               {/if}
             </div>
-            <StarRating
-              value={item.rating}
-              label={`Rating for ${item.title}`}
-              busy={pendingRatingIds.has(item.id)}
-              groupKey={`history-${item.id}`}
-              onchange={(nextRating, trigger, clearedViaButton) =>
-                void ratingSession.controller.update(item, nextRating, "history", trigger, clearedViaButton)}
-            />
             <BookReviewDimensionsControls
               itemId={item.id}
               bookTitle={item.title}
@@ -9388,9 +9680,11 @@
               {profileHeaders}
               onListsChanged={refreshHistoryCustomLists}
               onOpenList={(id) => {
-                selectedHistoryListId = id;
-                historyListsPanelOpen = true;
-                void refreshHistoryCustomLists();
+                leaveReadDetails(() => {
+                  selectedHistoryListId = id;
+                  historyListsPanelOpen = true;
+                  void refreshHistoryCustomLists();
+                });
               }}
             />
             <BookRelationshipsControl
@@ -9398,7 +9692,7 @@
               relationships={effectiveBookRelationships}
               {profileHeaders}
               onRelationshipsChanged={refreshHistoryBookRelationships}
-              onNavigateToBook={handleNavigateToLinkedBook}
+              onNavigateToBook={(book) => leaveReadDetails(() => handleNavigateToLinkedBook(book))}
             />
             <div class="flex flex-wrap items-center gap-2">
               <button
@@ -10612,25 +10906,7 @@
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
               </p>
             {/if}
-            <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-              <div class="flex flex-wrap items-center gap-2">
-                {#if onFindSimilar}
-                  <button
-                    type="button"
-                    data-find-similar-read={item.id}
-                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
-                    aria-label={`Find similar books to ${item.title} by ${contributors}`}
-                    onclick={() =>
-                      onFindSimilar({
-                        id: item.id,
-                        title: item.title,
-                        author: item.author,
-                      })}
-                  >
-                    <Sparkles size={14} aria-hidden="true" />
-                    <span>Find similar</span>
-                  </button>
-                {/if}
+            <div class="flex flex-wrap items-center gap-2 pt-0.5">
                 <AssignToPromptControl
                   mode="read"
                   bookId={item.id}
@@ -10650,255 +10926,11 @@
                   onSuccess={announceActionSuccess}
                   onError={announceActionError}
                 />
-              </div>
-              {#if onRequestRemoveRead}
-                <button
-                  type="button"
-                  data-remove-read-trigger={`history-${item.id}`}
-                  class="btn btn-xs btn-reflow ml-auto min-h-9 preset-tonal-error"
-                  aria-label={`Remove from read: ${item.title} by ${contributors}`}
-                  onclick={(event) =>
-                    onRequestRemoveRead({
-                      item: {
-                        id: item.id,
-                        title: item.title,
-                        author: contributors,
-                        source: item.source,
-                      },
-                      surface: "history",
-                      listIds: visibleReadingHistory.map((entry) => entry.id),
-                      opener: event.currentTarget,
-                      modalComponent: RemoveReadModal,
-                    })}
-                >
-                  <Trash size={13} /> Remove from read
-                </button>
-              {/if}
             </div>
+                </div>
+              </BookDetailsModal>
+            {/if}
           </div>
-          {#if normalizeContentWarningsNote(item.content_warnings)}
-            {@const savedReadCw = normalizeContentWarningsNote(item.content_warnings)}
-            <details
-              data-read-content-warning-badge={item.id}
-              class="group/rcw mt-2 rounded-lg border border-warning-500/40 bg-warning-500/10 px-3 py-1.5 text-xs text-surface-900-100"
-            >
-              <summary
-                class="focus-ring flex min-h-8 cursor-pointer list-none items-center gap-2 font-medium text-warning-800-200 [&::-webkit-details-marker]:hidden"
-              >
-                <TriangleAlert size={14} class="shrink-0" aria-hidden="true" />
-                <span>Content note</span>
-                <ChevronDown
-                  size={14}
-                  class="ml-auto shrink-0 transition group-open/rcw:rotate-180"
-                  aria-hidden="true"
-                />
-              </summary>
-              <p class="mt-2 whitespace-pre-wrap border-t border-warning-500/25 pt-2 text-reflow text-xs leading-5 text-surface-900-100">
-                {savedReadCw}
-              </p>
-            </details>
-          {/if}
-          <details
-            class="group/details mt-3 border-t border-surface-300-700/40 pt-2"
-            open={expandedReadingDetails.includes(item.id)}
-            ontoggle={(event) => {
-              const open = (event.currentTarget as HTMLDetailsElement).open;
-              const isExpanded = expandedReadingDetails.includes(item.id);
-              if (open !== isExpanded) toggleReadingDetails(item.id);
-            }}
-          >
-            <summary
-              class="flex min-h-9 cursor-pointer list-none items-center gap-2 text-left text-sm font-medium text-primary-600-400 [&::-webkit-details-marker]:hidden"
-              aria-label={`Reading details for ${item.title} by ${contributors}`}
-            >
-              <span>Reading details</span>
-              <ChevronDown size={15} aria-hidden="true" class="ml-auto transition group-open/details:rotate-180" />
-            </summary>
-            <div class="pt-2">
-              <dl class="grid gap-2 text-xs">
-                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Imported from</dt><dd class="text-right text-surface-800-200">{readingSourceLabel(item.source)}</dd></div>
-                {#if item.isbn && item.isbn.trim()}
-                  <div class="flex justify-between gap-3"><dt class="text-surface-600-400">ISBN</dt><dd class="min-w-0 text-reflow text-right font-mono text-surface-800-200">{item.isbn.trim()}</dd></div>
-                {/if}
-                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Read date</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.read_at)}</dd></div>
-                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Added to Bookward</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.created_at)}</dd></div>
-              </dl>
-              {#if externalLinkTemplates.length > 0}
-                <div class="mt-3 flex flex-wrap items-center gap-2">
-                  <ExternalLookupControl
-                    book={{
-                      title: item.title,
-                      author: item.author,
-                      isbn: item.isbn,
-                    }}
-                    templates={externalLinkTemplates}
-                    controlId={`history-${item.id}`}
-                    onManageLinks={onManageExternalLinks}
-                    compact
-                  />
-                </div>
-              {/if}
-              <form
-                novalidate
-                data-read-review-field={item.id}
-                class="mt-3 border-t border-surface-300-700/40 pt-3"
-                onsubmit={(event) => {
-                  event.preventDefault();
-                  void saveReadHistoryReview(item);
-                }}
-              >
-                <FormField
-                  id={`read-review-${item.id}`}
-                  label="Personal review"
-                  class="grid gap-2"
-                  labelClass="text-xs font-semibold text-surface-950-50"
-                  error={readReviewErrors[item.id]}
-                  errorRole="alert"
-                  errorClass="text-[11px] font-medium leading-4 text-error-600-400"
-                >
-                  {#snippet children(field)}
-                    <textarea
-                      {...field}
-                      rows="3"
-                      maxlength={MAX_READ_REVIEW_LENGTH}
-                      placeholder="Add a private note or review…"
-                      value={reviewDraft}
-                      readonly={reviewPending}
-                      aria-busy={reviewPending}
-                      oninput={(event) => {
-                        if (reviewPending) return;
-                        reviewSession.setDraft(
-                          activeCacheKey,
-                          item.id,
-                          (event.currentTarget as HTMLTextAreaElement).value,
-                        );
-                        reviewSession.clearError(activeCacheKey, item.id);
-                      }}
-                      class="textarea w-full resize-y rounded-lg px-2.5 py-2 text-xs leading-5 preset-tonal-surface"
-                    ></textarea>
-                  {/snippet}
-                </FormField>
-                <div class="mt-2 flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="submit"
-                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
-                    aria-label={`Save personal review for ${item.title}`}
-                    data-save-read-review={item.id}
-                    disabled={reviewUnchanged && !reviewPending}
-                    aria-disabled={reviewPending}
-                    aria-busy={reviewPending}
-                  >Save review</button>
-                  <button
-                    type="button"
-                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
-                    aria-label={`Clear personal review for ${item.title}`}
-                    data-clear-read-review={item.id}
-                    disabled={!savedReview && !reviewDraft && !reviewPending}
-                    aria-disabled={reviewPending}
-                    aria-busy={reviewPending}
-                    onclick={(event) => {
-                      if (reviewPending) {
-                        event.preventDefault();
-                        return;
-                      }
-                      void saveReadHistoryReview(item, "");
-                    }}
-                  >Clear</button>
-                </div>
-              </form>
-              <form
-                novalidate
-                data-read-content-warnings-field={item.id}
-                class="mt-3 border-t border-surface-300-700/40 pt-3"
-                onsubmit={(event) => {
-                  event.preventDefault();
-                  void saveReadHistoryContentWarnings(item);
-                }}
-              >
-                <FormField
-                  id={`read-content-warnings-${item.id}`}
-                  label="Content warning note"
-                  class="grid gap-2"
-                  labelClass="text-xs font-semibold text-surface-950-50"
-                  error={readContentWarningsErrors[item.id]}
-                  errorRole="alert"
-                  errorClass="text-[11px] font-medium leading-4 text-error-600-400"
-                >
-                  {#snippet children(field)}
-                    <textarea
-                      {...field}
-                      rows="2"
-                      maxlength={MAX_CONTENT_WARNINGS_NOTE_LENGTH}
-                      placeholder="Add sensitive themes to remember for rereads or backups…"
-                      value={readCwDraft}
-                      readonly={readCwPending}
-                      aria-busy={readCwPending}
-                      oninput={(event) => {
-                        if (readCwPending) return;
-                        readContentWarningsDrafts = {
-                          ...readContentWarningsDrafts,
-                          [item.id]: (event.currentTarget as HTMLTextAreaElement).value,
-                        };
-                        if (Object.prototype.hasOwnProperty.call(readContentWarningsErrors, item.id)) {
-                          const nextErrors = { ...readContentWarningsErrors };
-                          delete nextErrors[item.id];
-                          readContentWarningsErrors = nextErrors;
-                        }
-                      }}
-                      class="textarea w-full resize-y rounded-lg px-2.5 py-2 text-xs leading-5 preset-tonal-surface"
-                    ></textarea>
-                  {/snippet}
-                </FormField>
-                <div class="mt-2 flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="submit"
-                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-warning"
-                    aria-label={`Save content warning note for ${item.title}`}
-                    data-save-read-content-warnings={item.id}
-                    disabled={readCwUnchanged && !readCwPending}
-                    aria-disabled={readCwPending}
-                    aria-busy={readCwPending}
-                  >Save content note</button>
-                  <button
-                    type="button"
-                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
-                    aria-label={`Clear content warning note for ${item.title}`}
-                    data-clear-read-content-warnings={item.id}
-                    disabled={!savedReadCwNote && !readCwDraft && !readCwPending}
-                    aria-disabled={readCwPending}
-                    aria-busy={readCwPending}
-                    onclick={(event) => {
-                      if (readCwPending) {
-                        event.preventDefault();
-                        return;
-                      }
-                      void saveReadHistoryContentWarnings(item, "");
-                    }}
-                  >Clear</button>
-                </div>
-              </form>
-              <div class="mt-3 border-t border-surface-300-700/40 pt-3 text-xs leading-5">
-                {#if item.algorithm_score !== null}
-                  <p class="font-semibold text-surface-950-50">Current profile score: {item.algorithm_score.toFixed(1)} / 100</p>
-                  <p class="mt-1 text-surface-700-300">This relative score compares the book with your other rated reads, excluding this title to avoid a self-match. It is not a probability or star rating.</p>
-                  {#if item.algorithm_explanation.length}
-                    <ul class="mt-2 list-disc space-y-1 pl-4 text-surface-700-300">
-                      {#each item.algorithm_explanation as reason (reason)}<li>{reason}</li>{/each}
-                    </ul>
-                  {:else}
-                    <p class="mt-2 text-surface-700-300">There are not yet other rated reads to compare with this title.</p>
-                  {/if}
-                {:else}
-                  <p class="text-surface-700-300">Bookward could not calculate a current profile score. Try again later.</p>
-                {/if}
-                {#if item.rank_score !== null}
-                  <p class="mt-3 border-t border-surface-300-700/40 pt-3 font-semibold text-surface-950-50">Score when Bookward last recommended it: {item.rank_score.toFixed(1)} / 100</p>
-                {:else}
-                  <p class="mt-3 border-t border-surface-300-700/40 pt-3 text-surface-700-300">Bookward had not previously recommended this title.</p>
-                {/if}
-              </div>
-            </div>
-          </details>
         </article>
       {/each}
     </div>

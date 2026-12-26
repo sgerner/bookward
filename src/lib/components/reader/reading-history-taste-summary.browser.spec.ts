@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { CdpBrowserSession, compileSvelteClientBundle } from '../svelte-dom-test-harness';
+import { CdpBrowserSession, OPEN_BOOK_DETAILS, compileSvelteClientBundle } from '../svelte-dom-test-harness';
 
 describe('ReadingHistoryPanel taste summary and star-bucket filter in Chromium', () => {
 	let session: CdpBrowserSession;
@@ -375,10 +375,13 @@ describe('ReadingHistoryPanel taste summary and star-bucket filter in Chromium',
 			undatedExists: boolean;
 			getCount: number;
 		}>(`(async () => {
+			${OPEN_BOOK_DETAILS}
+			await openDetails(4);
 			const star5 = document.querySelector('[data-rating-star="history-4-5"]');
 			star5.click();
 			await new Promise((r) => setTimeout(r, 50));
 
+			await openDetails(5);
 			document.querySelector('[data-read-history-toggle="5"]').click();
 			await new Promise((r) => setTimeout(r, 20));
 			document.querySelector('[data-edit-completion="501"]').click();

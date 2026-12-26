@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  CdpBrowserSession,
+  CdpBrowserSession, OPEN_BOOK_DETAILS,
   compileSvelteClientBundle,
 } from "../lib/components/svelte-dom-test-harness";
 
@@ -284,6 +284,8 @@ describe("book links on a direct load of Reading History", () => {
         if (!found) throw new Error("Missing " + selector);
         return found;
       };
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(401);
       const pill = (await find('[data-book-relationship-pill="1"]')).textContent;
       (await find('[data-book-relationships-toggle="read-401"]')).click();
       const option = (await find('[data-book-relationship-option="candidate:201"]')).textContent;
@@ -298,7 +300,9 @@ describe("book links on a direct load of Reading History", () => {
     const focused = await session.evaluate<string>(`(async () => {
       document.querySelector('[data-book-relationships-toggle="read-401"]').focus();
       document.querySelector('[data-book-relationship-nav="1"]').click();
-      await new Promise((r) => setTimeout(r, 100));
+      for (let i = 0; i < 40 && document.activeElement?.getAttribute("data-book-relationships-toggle") !== "read-402"; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
       return document.activeElement?.getAttribute("data-book-relationships-toggle") ?? "";
     })()`);
 
@@ -582,6 +586,7 @@ describe("deferred Shortlist focus from a direct load of Reading History", () =>
     });
 
     try {
+      await session.openDetails(401);
       await waitForExpr(
         session,
         `Boolean(document.querySelector('[data-book-relationship-nav="2"]'))`,
@@ -662,6 +667,7 @@ describe("deferred Shortlist focus from a direct load of Reading History", () =>
     });
 
     try {
+      await session.openDetails(401);
       await waitForExpr(
         session,
         `Boolean(document.querySelector('[data-book-relationship-nav="3"]'))`,
@@ -714,6 +720,7 @@ describe("deferred Shortlist focus from a direct load of Reading History", () =>
     });
 
     try {
+      await session.openDetails(401);
       await waitForExpr(
         session,
         `Boolean(document.querySelector('[data-book-relationship-nav="4"]'))`,
@@ -776,6 +783,7 @@ describe("deferred Shortlist focus from a direct load of Reading History", () =>
     });
 
     try {
+      await session.openDetails(401);
       await waitForExpr(
         session,
         `Boolean(document.querySelector('[data-book-relationship-nav="5"]'))`,

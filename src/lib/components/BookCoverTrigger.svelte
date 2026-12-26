@@ -1,22 +1,19 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import { scale } from 'svelte/transition';
-	import { BookOpen, Image } from '@lucide/svelte';
+	import { BookOpen } from '@lucide/svelte';
 	import type { MouseEventHandler } from 'svelte/elements';
 	import { motionDuration } from '#lib/motion.js';
 
 	type Props = {
 		title: string;
-		score: number;
+		score?: number;
 		hasCover?: boolean;
 		expanded?: boolean;
 		ariaControls?: string;
 		id?: string;
 		class?: string;
 		onclick?: MouseEventHandler<HTMLButtonElement>;
-		onEditCover?: MouseEventHandler<HTMLButtonElement>;
-		editCoverExpanded?: boolean;
-		editCoverControls?: string;
 		children?: Snippet;
 	};
 
@@ -29,9 +26,6 @@
 		id,
 		class: className = 'aspect-[2/3] self-start',
 		onclick,
-		onEditCover,
-		editCoverExpanded = false,
-		editCoverControls,
 		children,
 	}: Props = $props();
 
@@ -73,25 +67,13 @@
 	>
 		<span id={actionId} class="sr-only">view details</span>
 	</button>
-	{#if onEditCover}
-		<button
-			type="button"
-			data-book-cover-edit-trigger
-			class="focus-ring-inset hidden min-h-9 min-w-9 items-center justify-center rounded-lg border border-surface-300-700/70 bg-surface-50/90 p-1.5 text-surface-900 shadow-sm backdrop-blur-xs transition hover:bg-surface-100 dark:bg-surface-950/85 dark:text-surface-50 dark:hover:bg-surface-900 sm:absolute sm:top-2 sm:right-2 sm:z-30 sm:inline-flex"
-			aria-label={`Change cover for ${title}`}
-			title={`Change cover for ${title}`}
-			aria-expanded={editCoverExpanded}
-			aria-controls={editCoverControls}
-			onclick={onEditCover}
-		>
-			<Image size={15} aria-hidden="true" />
-		</button>
+	{#if score !== undefined}
+		<span class="pointer-events-none absolute bottom-3 left-3 z-20 hidden sm:block">
+			<span
+				in:scale={{ duration: motionDuration(160) }}
+				class="badge pointer-events-none preset-filled-primary-500"
+				title="Relative ranking score, not a probability or star rating"
+			>Rank {formattedScore}</span>
+		</span>
 	{/if}
-	<span class="pointer-events-none absolute bottom-3 left-3 z-20 hidden sm:block">
-		<span
-			in:scale={{ duration: motionDuration(160) }}
-			class="badge pointer-events-none preset-filled-primary-500"
-			title="Relative ranking score, not a probability or star rating"
-		>Rank {formattedScore}</span>
-	</span>
 </div>

@@ -1,11 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  MAX_COMPARE_BOOKS,
-  MIN_COMPARE_BOOKS,
-  canCompareBookCount,
   formatBookComparison,
-  pruneComparedBookIds,
-  resolveComparedBooks,
   type ComparableBook,
 } from "./book-compare.js";
 
@@ -43,50 +38,6 @@ function makeBook(overrides: Partial<ComparableBook> = {}): ComparableBook {
     ...overrides,
   };
 }
-
-describe("book-compare bounds and selection helpers", () => {
-  it("enforces MIN_COMPARE_BOOKS = 2 and MAX_COMPARE_BOOKS = 4", () => {
-    expect(MIN_COMPARE_BOOKS).toBe(2);
-    expect(MAX_COMPARE_BOOKS).toBe(4);
-    expect(canCompareBookCount(0)).toBe(false);
-    expect(canCompareBookCount(1)).toBe(false);
-    expect(canCompareBookCount(2)).toBe(true);
-    expect(canCompareBookCount(3)).toBe(true);
-    expect(canCompareBookCount(4)).toBe(true);
-    expect(canCompareBookCount(5)).toBe(false);
-    expect(canCompareBookCount(2.5)).toBe(false);
-  });
-
-  it("resolves selected books in shortlist order, deduplicates, and caps at 4", () => {
-    const shortlist = [
-      makeBook({ id: 10, title: "First" }),
-      makeBook({ id: 20, title: "Second" }),
-      makeBook({ id: 30, title: "Third" }),
-      makeBook({ id: 40, title: "Fourth" }),
-      makeBook({ id: 50, title: "Fifth" }),
-    ];
-
-    const resolvedFromArray = resolveComparedBooks(shortlist, [
-      50, 30, 10, 30, 999, 20, 40,
-    ]);
-    expect(resolvedFromArray.map((book) => book.id)).toEqual([10, 20, 30, 40]);
-
-    const resolvedFromSet = resolveComparedBooks(
-      shortlist,
-      new Set([40, 20]),
-    );
-    expect(resolvedFromSet.map((book) => book.id)).toEqual([20, 40]);
-  });
-
-  it("prunes compared book IDs when books leave the shortlist", () => {
-    const shortlist = [
-      makeBook({ id: 10 }),
-      makeBook({ id: 30 }),
-    ];
-    expect(pruneComparedBookIds([30, 20, 10], shortlist)).toEqual([10, 30]);
-    expect(pruneComparedBookIds([20, 40], shortlist)).toEqual([]);
-  });
-});
 
 describe("formatBookComparison", () => {
   it("formats populated metadata using Bookward formatters", () => {

@@ -4,7 +4,7 @@ import {
   compileSvelteClientBundle,
 } from "../lib/components/svelte-dom-test-harness";
 
-describe("Shortlist missing-metadata filter chips and bulk country/language edit (Chromium)", () => {
+describe("Shortlist missing-metadata filter chips (Chromium)", () => {
   let session: CdpBrowserSession;
 
   beforeAll(async () => {
@@ -143,9 +143,6 @@ describe("Shortlist missing-metadata filter chips and bulk country/language edit
             },
           ];
 
-          const bulkRequests: Array<Record<string, unknown>> = [];
-          (window as unknown as Record<string, unknown>).__shortlistBulkRequests = bulkRequests;
-
           const jsonResponse = (body: unknown) =>
             new Response(JSON.stringify(body), {
               status: 200,
@@ -154,89 +151,6 @@ describe("Shortlist missing-metadata filter chips and bulk country/language edit
 
           window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
             const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-            const method = (init?.method ?? "GET").toUpperCase();
-
-            if (url.includes("/api/recommendations/bulk-edit") && method === "POST") {
-              const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-              bulkRequests.push(body);
-              const restoreItems = Array.isArray(body.restore_items)
-                ? (body.restore_items as Array<Record<string, unknown>>)
-                : null;
-              const itemsOut: Array<Record<string, unknown>> = [];
-              let updated = 0;
-
-              if (restoreItems) {
-                for (const restore of restoreItems) {
-                  const rec = shortlistRecords.find((r) => r.id === restore.id);
-                  if (!rec) continue;
-                  const prevLang = (rec.original_language as string | null) ?? null;
-                  const prevCountry = (rec.country as string | null) ?? null;
-                  if ("original_language" in restore) {
-                    rec.original_language = restore.original_language ?? null;
-                  }
-                  if ("country" in restore) {
-                    rec.country = restore.country ?? null;
-                  }
-                  updated += 1;
-                  itemsOut.push({
-                    id: rec.id,
-                    tags: rec.tags ?? [],
-                    previous_tags: rec.tags ?? [],
-                    original_language: rec.original_language ?? null,
-                    previous_original_language: prevLang,
-                    country: rec.country ?? null,
-                    previous_country: prevCountry,
-                    status: rec.status,
-                    previous_status: rec.status,
-                    decision_id: null,
-                    changed: true,
-                    capped_tags: [],
-                  });
-                }
-              } else {
-                const ids = Array.isArray(body.ids) ? (body.ids as number[]) : [];
-                for (const id of ids) {
-                  const rec = shortlistRecords.find((r) => r.id === id);
-                  if (!rec) continue;
-                  const prevLang = (rec.original_language as string | null) ?? null;
-                  const prevCountry = (rec.country as string | null) ?? null;
-                  if ("original_language" in body) {
-                    rec.original_language = body.original_language ?? null;
-                  }
-                  if ("country" in body) {
-                    rec.country = body.country ?? null;
-                  }
-                  const changed =
-                    rec.original_language !== prevLang || rec.country !== prevCountry;
-                  if (changed) updated += 1;
-                  itemsOut.push({
-                    id: rec.id,
-                    tags: rec.tags ?? [],
-                    previous_tags: rec.tags ?? [],
-                    original_language: rec.original_language ?? null,
-                    previous_original_language: prevLang,
-                    country: rec.country ?? null,
-                    previous_country: prevCountry,
-                    status: rec.status,
-                    previous_status: rec.status,
-                    decision_id: null,
-                    changed,
-                    capped_tags: [],
-                  });
-                }
-              }
-
-              return jsonResponse({
-                updated,
-                skipped: 0,
-                capped_count: 0,
-                items: itemsOut,
-                decisions: [],
-                positions: [],
-                job_id: null,
-              });
-            }
-
             return jsonResponse({});
           }) as typeof fetch;
 
@@ -401,7 +315,7 @@ describe("Shortlist missing-metadata filter chips and bulk country/language edit
     await waitForExpr(`document.querySelector("#shortlist-filter-menu") === null`);
   });
 
-  it("filters shortlisted books with missing-field chips and bulk-edits country with undo", async () => {
+  it("filters shortlisted books with missing-field chips", async () => {
     await waitForExpr(`Boolean(document.querySelector("[data-shortlist-filter-menu]"))`);
     expect(
       await session.evaluate(`Boolean(document.querySelector("[data-shortlist-metadata-audit]"))`),
@@ -429,40 +343,5 @@ describe("Shortlist missing-metadata filter chips and bulk country/language edit
     );
     expect(filteredTitles).toContain("Shortlist Missing Country And Cover");
     expect(filteredTitles).not.toContain("Complete Shortlist Book");
-
-    // Open bulk select mode, select visible, set country to "France"
-    await session.evaluate(`(() => {
-      document.querySelector("[data-shortlist-select-toggle]")?.click();
-    })()`);
-    await waitForExpr(`Boolean(document.querySelector("[data-shortlist-bulk-bar]"))`);
-
-    await session.evaluate(`(() => {
-      document.querySelector("[data-shortlist-select-all]")?.click();
-    })()`);
-    await waitForExpr(`(document.querySelector("[data-shortlist-selected-count]")?.textContent ?? "").trim().startsWith("1 selected")`);
-
-    await session.evaluate(`(() => {
-      const input = document.querySelector("[data-shortlist-bulk-country-input]");
-      input.value = "France";
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      document.querySelector("[data-shortlist-bulk-country-btn]")?.click();
-    })()`);
-
-    await waitForExpr(`(document.querySelector('[data-shortlist-missing-pill="country"]')?.textContent ?? "").includes("(0)")`);
-
-    const requests = await session.evaluate<Array<Record<string, unknown>>>(
-      `window.__shortlistBulkRequests`,
-    );
-    expect(requests[0]).toMatchObject({
-      ids: [402],
-      country: "France",
-    });
-
-    // Click Undo in the notification banner -> restores missing country count to 1
-    await waitForExpr(`Boolean(document.querySelector("[data-shortlist-bulk-undo-btn]"))`);
-    await session.evaluate(`(() => {
-      document.querySelector("[data-shortlist-bulk-undo-btn]")?.click();
-    })()`);
-    await waitForExpr(`(document.querySelector('[data-shortlist-missing-pill="country"]')?.textContent ?? "").includes("(1)")`);
   }, 60_000);
 });

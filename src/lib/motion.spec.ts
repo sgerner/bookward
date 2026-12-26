@@ -60,6 +60,7 @@ function createSettingsPageData(deliveryStatus: 'pending' | 'sent' | 'failed') {
 				cover_url: 'https://covers.example/lhod.jpg',
 				published_on: '1969-03-01',
 				published_kind: 'day',
+				content_warnings: 'Grief',
 				synopsis: 'An envoy visits the winter world of Gethen.',
 				explanation: ['Matches high-rated speculative classics.'],
 				reason: '',

@@ -207,7 +207,7 @@ describe("mobile target sizes and modal bounds", () => {
     const visibleCheckboxes = checkboxes.filter(
       ({ element }) => !getRawAttrSlice(source, element, "class").includes("sr-only"),
     );
-    expect(visibleCheckboxes.length).toBe(18);
+    expect(visibleCheckboxes.length).toBe(17);
     expect(visibleCheckboxes.some(({ element }) => getStaticAttr(element, "name") === "ratingBook")).toBe(true);
 
     for (const { element, ancestors } of visibleCheckboxes) {

@@ -331,7 +331,7 @@ describe("Shortlist semantic search forwards ownership/format filters, paginates
 
     // Trigger a pagination error on page 2 and verify inline error recovery without wiping page 1.
     failNextPage2 = true;
-    await session.evaluate(`document.querySelector('[data-shortlist-export-toggle]').click()`);
+    await session.evaluate(`document.querySelector('[data-shortlist-panel-toggle="export"]').click()`);
     await waitForCondition(
       `Boolean(document.querySelector('[data-shortlist-print-checklist-btn]'))`,
       "print and export actions shown",

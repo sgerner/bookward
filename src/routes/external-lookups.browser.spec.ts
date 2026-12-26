@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  CdpBrowserSession,
+  CdpBrowserSession, OPEN_BOOK_DETAILS,
   compileSvelteClientBundle,
 } from "../lib/components/svelte-dom-test-harness";
 
@@ -358,11 +358,10 @@ describe("ExternalLookupControl on Reading History and Passed/DNF cards in Chrom
       const cards = Array.from(document.querySelectorAll('section[aria-label="Read books"] article'));
       const findCard = (title) => cards.find((card) => card.querySelector('h2')?.textContent?.trim() === title);
 
+      ${OPEN_BOOK_DETAILS}
       const openDetailsAndCollectLinks = async (title) => {
         const card = findCard(title);
-        const summary = card.querySelector('details summary');
-        summary.click();
-        await new Promise((r) => setTimeout(r, 30));
+        await openDetails(card.getAttribute('data-read-card'));
         const trigger = card.querySelector('button[data-card-action="external-lookup-menu"]');
         trigger.click();
         await new Promise((r) => setTimeout(r, 30));
@@ -381,8 +380,7 @@ describe("ExternalLookupControl on Reading History and Passed/DNF cards in Chrom
       const stationLinks = await openDetailsAndCollectLinks('Station Eleven');
 
       const modernCard = findCard('Modern Press Book');
-      modernCard.querySelector('details summary').click();
-      await new Promise((r) => setTimeout(r, 30));
+      await openDetails(modernCard.getAttribute('data-read-card'));
       const singleLink = modernCard.querySelector('a[data-external-lookup-single="catalog-isbn13"]');
       const modernHasMenu = Boolean(modernCard.querySelector('button[data-card-action="external-lookup-menu"]'));
 
@@ -432,14 +430,10 @@ describe("ExternalLookupControl on Reading History and Passed/DNF cards in Chrom
         await new Promise((r) => setTimeout(r, 25));
       }
 
-      const rejectedCard = document.querySelector('[data-book-card="501"]');
-      const dnfCard = document.querySelector('[data-book-card="502"]');
-
-      const rejectedTrigger = rejectedCard?.querySelector('button[data-card-action="external-lookup-menu"]');
-      const dnfTrigger = dnfCard?.querySelector('button[data-card-action="external-lookup-menu"]');
-
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(501);
+      const rejectedTrigger = document.querySelector('[data-book-details="501"] button[data-card-action="external-lookup-menu"]');
       const rejectedControlsId = rejectedTrigger?.getAttribute('aria-controls') ?? null;
-      const dnfControlsId = dnfTrigger?.getAttribute('aria-controls') ?? null;
 
       rejectedTrigger?.click();
       await new Promise((r) => setTimeout(r, 30));
@@ -451,6 +445,9 @@ describe("ExternalLookupControl on Reading History and Passed/DNF cards in Chrom
       rejectedTrigger?.click();
       await new Promise((r) => setTimeout(r, 20));
 
+      await openDetails(502);
+      const dnfTrigger = document.querySelector('[data-book-details="502"] button[data-card-action="external-lookup-menu"]');
+      const dnfControlsId = dnfTrigger?.getAttribute('aria-controls') ?? null;
       dnfTrigger?.click();
       await new Promise((r) => setTimeout(r, 30));
       const dnfPanel = dnfControlsId ? document.getElementById(dnfControlsId) : null;
@@ -467,8 +464,8 @@ describe("ExternalLookupControl on Reading History and Passed/DNF cards in Chrom
       };
     })()`);
 
-    expect(result.rejectedControlsId).toBe("external-lookup-panel-rejected-501");
-    expect(result.dnfControlsId).toBe("external-lookup-panel-dnf-502");
+    expect(result.rejectedControlsId).toBe("external-lookup-panel-decisions-501");
+    expect(result.dnfControlsId).toBe("external-lookup-panel-decisions-502");
     expect(result.rejectedControlsId).not.toBe(result.dnfControlsId);
     expect(result.rejectedLinks).toEqual([
       {

@@ -428,6 +428,10 @@ describe("Remove Read reloads reading challenges and preserves hydrated challeng
         return (section?.textContent ?? "").replace(/\\s+/g, " ").trim();
       };
 
+      const challengesToggle = document.querySelector("[data-reading-challenges-toggle]");
+      if (challengesToggle?.getAttribute("aria-expanded") === "false") challengesToggle.click();
+      window.__flush();
+
       const initialFetchCount = window.__getChallengesFetchCount();
       const initialChallengeText = readChallengeText();
 

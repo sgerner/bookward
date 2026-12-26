@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { EngineError } from "#lib/server/engine.js";
 import {
-  CdpBrowserSession,
+  CdpBrowserSession, OPEN_BOOK_DETAILS,
   compileSvelteClientBundle,
 } from "../../lib/components/svelte-dom-test-harness";
 
@@ -1020,25 +1020,21 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
         readTabBtn.click();
         window.__flush();
         for (let i = 0; i < 40; i++) {
-          if (document.querySelector('[data-read-history-toggle="313"]')) break;
+          if (document.querySelector('[data-read-card="313"]')) break;
           await new Promise((r) => setTimeout(r, 15));
           window.__flush();
         }
         await new Promise((r) => setTimeout(r, 50));
         window.__flush();
 
-        const openDetailsText = (label) => {
-          const summary = document.querySelector(\`summary[aria-label="\${label}"]\`);
-          const details = summary.closest('details');
-          if (!details.open) {
-            summary.click();
-            window.__flush();
-          }
-          return details.textContent ?? '';
+        ${OPEN_BOOK_DETAILS}
+        const openDetailsText = async (id) => {
+          await openDetails(id);
+          return document.querySelector('[data-reading-details="' + id + '"]').textContent;
         };
         return {
-          score301: openDetailsText('Reading details for Station Eleven by Emily St. John Mandel'),
-          score313: openDetailsText('Reading details for The Dispossessed by Ursula K. Le Guin'),
+          score301: await openDetailsText(301),
+          score313: await openDetailsText(313),
         };
       })()
     `);
@@ -1057,6 +1053,8 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
         window.__scorePhase = 'refreshed';
         window.__datePutMode = 'deferred-commit';
 
+        ${OPEN_BOOK_DETAILS}
+        await openDetails(313);
         document.querySelector('[data-read-history-toggle="313"]').click();
         window.__flush();
         document.querySelector('[data-edit-completion="3130"]').click();
@@ -1071,6 +1069,7 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
 
         // Concurrently update ratings while 313's date PUT is still in flight.
         document.querySelector('[data-rating-star="history-313-5"]').click();
+        await openDetails(301);
         document.querySelector('[data-rating-star="history-301-5"]').click();
         await new Promise((r) => setTimeout(r, 30));
         window.__flush();
@@ -1141,24 +1140,20 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
         viewHistoryBtn.click();
         window.__flush();
         for (let i = 0; i < 40; i++) {
-          if (document.querySelector('[data-read-history-toggle="313"]')) break;
+          if (document.querySelector('[data-read-card="313"]')) break;
           await new Promise((r) => setTimeout(r, 15));
           window.__flush();
         }
         await new Promise((r) => setTimeout(r, 50));
         window.__flush();
 
-        const getDetails = (label) => {
-          const summary = document.querySelector(\`summary[aria-label="\${label}"]\`);
-          const details = summary.closest('details');
-          if (!details.open) {
-            summary.click();
-            window.__flush();
-          }
-          return details;
+        ${OPEN_BOOK_DETAILS}
+        const readDetails = async (id) => {
+          await openDetails(id);
+          return document.querySelector('[data-book-details="' + id + '"]').cloneNode(true);
         };
-        const details313 = getDetails('Reading details for The Dispossessed by Ursula K. Le Guin');
-        const details301 = getDetails('Reading details for Station Eleven by Emily St. John Mandel');
+        const details313 = await readDetails(313);
+        const details301 = await readDetails(301);
         const readDateRow313 = [...details313.querySelectorAll('dl > div')].find(
           (row) => (row.querySelector('dt')?.textContent ?? '').trim() === 'Read date',
         );
@@ -1168,9 +1163,9 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
           recent313FiveStarAfterCommit,
           readDate313: (readDateRow313?.querySelector('dd')?.textContent ?? '').trim(),
           history313FiveStar:
-            document.querySelector('[data-rating-star="history-313-5"]')?.getAttribute('aria-checked') ?? null,
+            details313.querySelector('[data-rating-star="history-313-5"]')?.getAttribute('aria-checked') ?? null,
           history301FiveStar:
-            document.querySelector('[data-rating-star="history-301-5"]')?.getAttribute('aria-checked') ?? null,
+            details301.querySelector('[data-rating-star="history-301-5"]')?.getAttribute('aria-checked') ?? null,
           details313Text: details313.textContent ?? '',
           details301Text: details301.textContent ?? '',
         };
@@ -1200,6 +1195,8 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
     }>(`
       (async () => {
         window.__datePutMode = 'deferred-fail';
+        ${OPEN_BOOK_DETAILS}
+        await openDetails(301);
         document.querySelector('[data-read-history-toggle="301"]').click();
         window.__flush();
         document.querySelector('[data-edit-completion="3010"]').click();
@@ -1222,12 +1219,7 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
         await new Promise((r) => setTimeout(r, 50));
         window.__flush();
 
-        const summary301 = document.querySelector('summary[aria-label="Reading details for Station Eleven by Emily St. John Mandel"]');
-        const details301 = summary301.closest('details');
-        if (!details301.open) {
-          summary301.click();
-          window.__flush();
-        }
+        const details301 = document.querySelector('[data-book-details="301"]');
         const readDateRow301 = [...details301.querySelectorAll('dl > div')].find(
           (row) => (row.querySelector('dt')?.textContent ?? '').trim() === 'Read date',
         );
@@ -1321,32 +1313,27 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
         window.__flush();
 
         const getVisibleCardTitles = () =>
-          [...document.querySelectorAll('article.card h2')].map((el) => (el.textContent ?? '').trim());
+          [...document.querySelectorAll('[data-read-card] > div > div > h2')].map((el) => (el.textContent ?? '').trim());
 
         const card303 = [...document.querySelectorAll('article.card')].find(
           (card) => (card.querySelector('h2')?.textContent ?? '').trim() === 'Archive Book 303',
         );
         const historyCardByline303 = (card303?.querySelector('h2 + p')?.textContent ?? '').trim();
 
-        const openDetailsAndReadIsbn = (label) => {
-          const summary = document.querySelector(\`summary[aria-label="\${label}"]\`);
-          const details = summary.closest('details');
-          if (!details.open) {
-            summary.click();
-            window.__flush();
-          }
+        ${OPEN_BOOK_DETAILS}
+        const openDetailsAndReadIsbn = async (id) => {
+          await openDetails(id);
+          const details = document.querySelector('[data-reading-details="' + id + '"]');
           const isbnRow = [...details.querySelectorAll('dl > div')].find(
             (row) => (row.querySelector('dt')?.textContent ?? '').trim() === 'ISBN',
           );
           return isbnRow ? (isbnRow.querySelector('dd')?.textContent ?? '').trim() : null;
         };
 
-        const isbnRow303 = openDetailsAndReadIsbn(
-          'Reading details for Archive Book 303 by Archive Author 303, Neil Gaiman',
-        );
-        const isbnRow302 = openDetailsAndReadIsbn(
-          'Reading details for Piranesi by Susanna Clarke',
-        );
+        const isbnRow303 = await openDetailsAndReadIsbn(303);
+        const isbnRow302 = await openDetailsAndReadIsbn(302);
+        document.querySelector('[data-book-details-close]').click();
+        window.__flush();
 
         const scoreFetchesBefore = window.__scoreFetchCount ?? 0;
 
@@ -1384,6 +1371,7 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
         const scoreFetchesDelta = (window.__scoreFetchCount ?? 0) - scoreFetchesBefore;
 
         // Inline rating edit on 303 preserves contributor byline and ISBN without page refresh
+        await openDetails(303);
         document.querySelector('[data-rating-star="history-303-5"]').click();
         await new Promise((r) => setTimeout(r, 40));
         window.__flush();
@@ -1392,9 +1380,7 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
           (card) => (card.querySelector('h2')?.textContent ?? '').trim() === 'Archive Book 303',
         );
         const bylineAfterRate303 = (updatedCard303?.querySelector('h2 + p')?.textContent ?? '').trim();
-        const isbnAfterRate303 = openDetailsAndReadIsbn(
-          'Reading details for Archive Book 303 by Archive Author 303, Neil Gaiman',
-        );
+        const isbnAfterRate303 = await openDetailsAndReadIsbn(303);
 
         return {
           recentByline303,

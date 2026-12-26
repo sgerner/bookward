@@ -1986,6 +1986,15 @@ export class CdpBrowserSession {
 		};
 	}
 
+	/** Opens (or switches to) the Details dialog of a book card. */
+	async openDetails(id: number): Promise<void> {
+		await this.evaluate(`(async () => { ${OPEN_BOOK_DETAILS} await openDetails(${id}); })()`);
+	}
+
+	async closeDetails(): Promise<void> {
+		await this.evaluate(`document.querySelector('[data-book-details-close]')?.click()`);
+	}
+
 	async close() {
 		this.terminalError ??= new Error('CDP session closed');
 		for (const [, waiter] of this.pending) {
@@ -1996,13 +2005,13 @@ export class CdpBrowserSession {
 	}
 }
 
-/** Browser-side helper: opens (or switches to) the Details dialog of a shortlist card. */
+/** Browser-side helper: opens (or switches to) the Details dialog of a book card. */
 export const OPEN_BOOK_DETAILS = `
 	const openDetails = async (id) => {
 		document.querySelector('[data-book-details-close]')?.click();
 		for (let i = 0; i < 100; i++) {
 			if (document.querySelector('[data-book-details="' + id + '"]')) return;
-			document.querySelector('[data-book-card="' + id + '"] [data-card-action="details"]')?.click();
+			document.querySelector(':is([data-book-card="' + id + '"], [data-read-card="' + id + '"]) [data-card-action="details"]')?.click();
 			await new Promise((r) => setTimeout(r, 20));
 		}
 		throw new Error('Details dialog did not open for book ' + id);

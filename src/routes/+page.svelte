@@ -22,7 +22,6 @@
     CircleQuestionMark,
     CircleUserRound,
     Clock,
-    Columns2,
     Compass,
     Copy,
     Download,
@@ -217,12 +216,6 @@
   import { formatReadingSourceProvider } from "#lib/reading-sources.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
-    MAX_BULK_CURATION_IDS,
-    type BulkRecommendationsEditResponse,
-    parseBulkTagInput,
-    pruneBulkSelectionToVisible,
-  } from "#lib/bulk-curation.js";
-  import {
     compareBooksByReleaseAsc,
     formatSavedWaitTime,
     groupBooksByReleaseMonth,
@@ -323,8 +316,6 @@
     matchesWorldCoverageFilter,
     normalizeCountry,
     normalizeOriginalLanguage,
-    parseCountryPayload,
-    parseOriginalLanguagePayload,
   } from "#lib/world-coverage.js";
   import {
     MISSING_METADATA_FIELD_OPTIONS,
@@ -487,19 +478,10 @@
     RemoveReadBookItem,
   } from "#lib/components/reader/types.js";
   import type AuthorBacklistModalType from "#lib/components/reader/AuthorBacklistModal.svelte";
-  import type BookCompareModalType from "#lib/components/reader/BookCompareModal.svelte";
   import type ShortlistBracketModalType from "#lib/components/reader/ShortlistBracketModal.svelte";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
   import {
-    MAX_COMPARE_BOOKS,
-    MIN_COMPARE_BOOKS,
-    canCompareBookCount,
-    resolveComparedBooks,
-  } from "#lib/book-compare.js";
-  import {
-    MAX_BRACKET_BOOKS,
     MIN_BRACKET_BOOKS,
-    canBracketBookCount,
   } from "#lib/shortlist-bracket.js";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
@@ -720,7 +702,6 @@
   >(null);
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
   let AuthorBacklistModalComponent = $state<typeof AuthorBacklistModalType | null>(null);
-  let BookCompareModalComponent = $state<typeof BookCompareModalType | null>(null);
   let ShortlistBracketModalComponent = $state<typeof ShortlistBracketModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
@@ -738,7 +719,6 @@
     null;
   let markReadModalPromise: Promise<typeof MarkReadModalType> | null = null;
   let authorBacklistModalPromise: Promise<typeof AuthorBacklistModalType> | null = null;
-  let bookCompareModalPromise: Promise<typeof BookCompareModalType> | null = null;
   let shortlistBracketModalPromise: Promise<typeof ShortlistBracketModalType> | null = null;
   let librarrModalPromise: Promise<typeof LibrarrModalType> | null = null;
 
@@ -845,24 +825,6 @@
         throw error;
       });
     return authorBacklistModalPromise;
-  }
-
-  function loadBookCompareModal() {
-    if (BookCompareModalComponent) {
-      return Promise.resolve(BookCompareModalComponent);
-    }
-    bookCompareModalPromise ??= import(
-      "#lib/components/reader/BookCompareModal.svelte"
-    )
-      .then((mod) => {
-        BookCompareModalComponent = mod.default;
-        return mod.default;
-      })
-      .catch((error) => {
-        bookCompareModalPromise = null;
-        throw error;
-      });
-    return bookCompareModalPromise;
   }
 
   function loadShortlistBracketModal() {
@@ -1266,9 +1228,11 @@
   let savedMissingMetadata = $state<MissingMetadataFilter>("");
   let detailsBookId = $state<number | null>(null);
   let detailsBookIndex = 0;
-  let shortlistExportOpen = $state(false);
+  // Lists, saved views and export share one spot below the header, so only
+  // one of them is open at a time.
+  type ShortlistPanel = "lists" | "views" | "export";
+  let shortlistPanel = $state<ShortlistPanel | null>(null);
   let shortlistFilterMenuOpen = $state(false);
-  let shortlistSavedViewsOpen = $state(false);
   // Filters the reader chose to keep visible, remembered per profile.
   let pinnedShortlistFilters = $state<ShortlistFilterId[]>([]);
   // Filters switched on by a link or saved view stay visible until
@@ -1403,9 +1367,6 @@
   let spotlightHeadingEl = $state<HTMLHeadingElement | null>(null);
   let profileMenuOpen = $state(false);
   let expandedRecommendationDetails = $state(new Set<number>());
-  let expandedSynopses = $state(new Set<number>());
-  let measuredSynopses = $state(new Set<number>());
-  let overflowingSynopses = $state(new Set<number>());
   let openReadMenuId = $state<number | null>(null);
   let pendingSettingsAnchorId = $state<
     | "librarr-settings"
@@ -2010,31 +1971,8 @@
   let librarrNeedsInvalidate = false;
   let digestMode = $state(initialUrlState.digestMode);
   let selectedDigestIds = $state<Set<number>>(new Set());
-  let shortlistSelectMode = $state(false);
-  let selectedShortlistIds = $state<Set<number>>(new Set());
-  let shortlistBulkTagInput = $state("");
-  let shortlistBulkRemoveTag = $state("");
-  let shortlistBulkOriginalLanguage = $state("");
-  let shortlistBulkCountry = $state("");
-  let shortlistBulkPending = $state(false);
-  let shortlistBulkError = $state("");
-  let shortlistSelectToggleButtonEl = $state<HTMLButtonElement | null>(null);
-  let shortlistBulkBarEl = $state<HTMLElement | null>(null);
-  let shortlistBulkSelectAllButtonEl = $state<HTMLButtonElement | null>(null);
-  let shortlistBulkCompareButtonEl = $state<HTMLButtonElement | null>(null);
   let shortlistBracketButtonEl = $state<HTMLButtonElement | null>(null);
-  let shortlistBulkBracketButtonEl = $state<HTMLButtonElement | null>(null);
-  let shortlistBulkClearButtonEl = $state<HTMLButtonElement | null>(null);
-  let shortlistBulkDoneButtonEl = $state<HTMLButtonElement | null>(null);
-  let shortlistBulkUndoCounter = 0;
-  let comparedBookIds = $state<number[]>([]);
-  let compareModalOpen = $state(false);
-  let compareModalOpener = $state<Element | null>(null);
-  let compareModalError = $state("");
-  let compareModalErrorBookId = $state<number | null>(null);
   let bracketModalOpen = $state(false);
-  let bracketModalLaunchMode = $state<"toolbar" | "selection">("toolbar");
-  let bracketModalSelectedIds = $state<number[]>([]);
   let bracketModalOpener = $state<Element | null>(null);
   let bracketModalError = $state("");
   let apiTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
@@ -2135,7 +2073,6 @@
   let shortlistPositionAnnouncementSeq = $state(0);
   let customLists = $state<CustomListSummary[]>([]);
   let customListsLoaded = $state(false);
-  let customListsPanelOpen = $state(false);
   let selectedCustomListId = $state<number | null>(null);
   let customListsPanelRef = $state<{
     reloadDetail: (id?: number | null) => Promise<void>;
@@ -2235,7 +2172,7 @@
       ) {
         selectedCustomListId = nextLists[0]?.id ?? null;
       }
-      if (customListsPanelOpen && customListsPanelRef) {
+      if (shortlistPanel === "lists" && customListsPanelRef) {
         await customListsPanelRef.reloadDetail();
       }
     } catch {
@@ -2243,9 +2180,14 @@
     }
   }
 
+  function toggleShortlistPanel(panel: ShortlistPanel) {
+    shortlistPanel = shortlistPanel === panel ? null : panel;
+    if (shortlistPanel === "lists") void loadCustomLists(true);
+  }
+
   function openCustomListDetail(listId: number) {
     selectedCustomListId = listId;
-    customListsPanelOpen = true;
+    shortlistPanel = "lists";
     void loadCustomLists(true);
   }
 
@@ -2254,7 +2196,7 @@
     void profileKey;
     customLists = [];
     customListsLoaded = false;
-    customListsPanelOpen = false;
+    shortlistPanel = null;
     selectedCustomListId = null;
     shortlistChecklistAnnouncement = "";
     bookRelationships = [];
@@ -2266,7 +2208,7 @@
     if (
       activeView === "saved" ||
       (activeView === "decisions" && decisionFilter === "read") ||
-      customListsPanelOpen
+      shortlistPanel === "lists"
     ) {
       void loadCustomLists(false);
     }
@@ -3664,21 +3606,8 @@
     bookComponentErrors = {};
     pendingBookCopyIds = new Set();
     bookCopyErrors = {};
-    shortlistSelectMode = false;
-    selectedShortlistIds = new Set();
-    shortlistBulkTagInput = "";
-    shortlistBulkRemoveTag = "";
-    shortlistBulkOriginalLanguage = "";
-    shortlistBulkCountry = "";
-    shortlistBulkPending = false;
-    shortlistBulkError = "";
     savedMissingMetadata = "";
     usedShortlistFilters = [];
-    compareModalOpen = false;
-    comparedBookIds = [];
-    compareModalOpener = null;
-    compareModalError = "";
-    compareModalErrorBookId = null;
   }
   function clearBookTagError(bookId: number) {
     if (!(bookId in bookTagErrors)) return;
@@ -8459,7 +8388,6 @@
     onViewChange: () => {
       notifications.dismissUndo();
       undoBookSnapshots.clear();
-      exitShortlistSelectMode({ restoreFocus: false });
     },
     onResetDecisionPagination: () => {
       readingHistoryVisibleCount = 30;
@@ -8582,6 +8510,16 @@
     else next.add(id);
     expandedRecommendationDetails = next;
   }
+  // Cards on every view keep a fixed shape; the rest of a book is in its dialog.
+  const detailsBooks = $derived(
+    activeView === "discover"
+      ? discoverViewVisibleBooks
+      : activeView === "saved"
+        ? shortlistBooks
+        : activeView === "decisions" && decisionFilter !== "read"
+          ? decisionBooks
+          : [],
+  );
   let detailsOpener = $state.raw<Element | null>(null);
   let BookDetailsModalComponent = $state.raw<
     typeof import("#lib/components/reader/BookDetailsModal.svelte").default | null
@@ -8594,7 +8532,7 @@
   async function openBookDetails(id: number) {
     expandedRecommendationDetails = new Set(expandedRecommendationDetails).add(id);
     detailsOpener = document.activeElement;
-    detailsBookIndex = Math.max(0, shortlistBooks.findIndex((book) => book.id === id));
+    detailsBookIndex = Math.max(0, detailsBooks.findIndex((book) => book.id === id));
     detailsBookId = id;
     try {
       await loadBookDetailsModal();
@@ -8605,13 +8543,14 @@
   }
   // Fetch the dialog early so the first Details click opens at once.
   $effect(() => {
-    if (activeView === "saved") void loadBookDetailsModal().catch(() => {});
+    if (detailsBooks.length > 0) void loadBookDetailsModal().catch(() => {});
   });
   // The opener leaves with its card, so move on to the card that took its place.
   function focusAfterBookLeft() {
+    const view = activeView;
     // Wait for the leaving card, and the dialog inside it, to fade out.
     setTimeout(() => {
-      if (activeView !== "saved" || !isDocumentFocusLost(document, document.activeElement)) return;
+      if (activeView !== view || !isDocumentFocusLost(document, document.activeElement)) return;
       const buttons = document.querySelectorAll<HTMLElement>(
         '[data-book-card] [data-card-action="details"]',
       );
@@ -8628,7 +8567,7 @@
     // Unmount now: a view change would keep the dialog up while the old view fades.
     const closedId = detailsBookId;
     flushSync(() => (detailsBookId = null));
-    if (!shortlistBooks.some((book) => book.id === closedId)) focusAfterBookLeft();
+    if (!detailsBooks.some((book) => book.id === closedId)) focusAfterBookLeft();
   }
   function leaveBookDetails(next: () => void) {
     closeBookDetails();
@@ -8637,66 +8576,12 @@
   $effect(() => {
     if (
       detailsBookId !== null &&
-      (activeView !== "saved" || !shortlistBooks.some((book) => book.id === detailsBookId))
+      !detailsBooks.some((book) => book.id === detailsBookId)
     ) {
       detailsBookId = null;
       focusAfterBookLeft();
     }
   });
-  function toggleSynopsis(id: number) {
-    const next = new Set(expandedSynopses);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    expandedSynopses = next;
-  }
-  const synopsisChecks = new Map<Element, () => void>();
-  let synopsisObserver: ResizeObserver | null = null;
-
-  function measureSynopsisOverflow(node: HTMLElement, id: number) {
-    let currentId = id;
-    const check = () => {
-      if (untrack(() => expandedSynopses.has(currentId))) return;
-      const overflows = node.scrollHeight > node.clientHeight + 1;
-      untrack(() => {
-        if (!measuredSynopses.has(currentId)) {
-          const nextMeasured = new Set(measuredSynopses);
-          nextMeasured.add(currentId);
-          measuredSynopses = nextMeasured;
-        }
-        if (overflowingSynopses.has(currentId) !== overflows) {
-          const nextOverflow = new Set(overflowingSynopses);
-          if (overflows) nextOverflow.add(currentId);
-          else nextOverflow.delete(currentId);
-          overflowingSynopses = nextOverflow;
-        }
-      });
-    };
-    if (typeof ResizeObserver === "undefined") {
-      check();
-    } else {
-      synopsisObserver ??= new ResizeObserver((entries) => {
-        for (const entry of entries) synopsisChecks.get(entry.target)?.();
-      });
-      synopsisChecks.set(node, check);
-      // The observer's initial notification measures after layout.
-      synopsisObserver.observe(node);
-    }
-    return {
-      update(nextId: number) {
-        if (currentId === nextId) return;
-        currentId = nextId;
-        check();
-      },
-      destroy() {
-        if (!synopsisChecks.delete(node)) return;
-        synopsisObserver?.unobserve(node);
-        if (synopsisChecks.size === 0) {
-          synopsisObserver?.disconnect();
-          synopsisObserver = null;
-        }
-      },
-    };
-  }
   function ensureDiscoverRunLoaded() {
     if (
       typeof window !== "undefined" &&
@@ -8755,43 +8640,6 @@
     }
     urlNavigation.goHome();
     ensureDiscoverRunLoaded();
-  }
-  async function refreshCurrentView() {
-    if (typeof window === "undefined") return;
-    const currentLocation = new URL(window.location.href);
-    const preserveDigestPeriod =
-      digestMode &&
-      Boolean(currentLocation.searchParams.get("digest_period")?.trim()) &&
-      data.digestReview.requested;
-    const refreshUrl = buildViewUrl(currentLocation, {
-      view: activeView,
-      decisionFilter,
-      digestMode,
-      discoverSourceId: effectiveDiscoverSourceId,
-      searchQuery: activeView === "saved" ? savedSearch : discoverSearch,
-      genre: activeView === "saved" ? savedGenre : discoverGenre,
-      discoverSort: activeView === "discover" ? discoverSort : "score",
-      shortlistSort: activeView === "saved" ? shortlistSort : "score",
-      excludeGenres:
-        activeView === "saved" ? savedExcludedGenres : discoverExcludedGenres,
-      publishedAfter:
-        activeView === "saved" ? savedPublishedAfter : discoverPublishedAfter,
-      publishedBefore:
-        activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
-      releaseStatus:
-        activeView === "saved" ? savedReleaseStatus : discoverReleaseStatus,
-      award: activeView === "saved" ? savedAward : discoverAward,
-      honorLevel:
-        activeView === "saved" ? savedHonorLevel : discoverHonorLevel,
-      seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
-      authorFamiliarity:
-        activeView === "saved"
-          ? savedAuthorFamiliarity
-          : discoverAuthorFamiliarity,
-      length: activeView === "saved" ? savedLength : discoverLength,
-      clearDigestPeriod: !preserveDigestPeriod,
-    });
-    await goto(refreshUrl, { replace: true, reset: false, refreshAll: true });
   }
   async function jumpToSettingsSection(
     sectionId:
@@ -9716,7 +9564,7 @@
         workspaceHistory = appliedRead.history;
         workspaceReadCount = appliedRead.readCount;
       }
-      if (customListsLoaded || customListsPanelOpen) {
+      if (customListsLoaded || shortlistPanel === "lists") {
         void loadCustomLists(true);
       }
       void loadBookRelationships();
@@ -13127,171 +12975,20 @@
     }
   }
 
-  const selectedShortlistCount = $derived(selectedShortlistIds.size);
-  const canCompareSelectedShortlist = $derived(
-    canCompareBookCount(selectedShortlistCount),
-  );
-  const canBracketSelectedShortlist = $derived(
-    canBracketBookCount(selectedShortlistCount),
-  );
-  const comparedBooks = $derived(
-    resolveComparedBooks(shortlistBooks, comparedBookIds),
-  );
-  const bracketSelectedBooks = $derived.by(() => {
-    if (bracketModalSelectedIds.length === 0) return [] as PageBook[];
-    const idSet = new Set<number>(bracketModalSelectedIds);
-    const resolved: PageBook[] = [];
-    for (const book of shortlistBooks) {
-      if (!idSet.has(book.id)) continue;
-      resolved.push(book);
-      if (resolved.length >= MAX_BRACKET_BOOKS) break;
-    }
-    return resolved;
-  });
-  const selectedShortlistTags = $derived.by(() => {
-    if (!selectedShortlistIds.size) return [] as string[];
-    const selectedBooks = shortlistBooks.filter((book) =>
-      selectedShortlistIds.has(book.id),
-    );
-    return collectUniqueTags(selectedBooks);
-  });
-
   $effect(() => {
-    if (activeView !== "saved" && (shortlistSelectMode || selectedShortlistIds.size > 0 || compareModalOpen || bracketModalOpen)) {
-      shortlistSelectMode = false;
-      selectedShortlistIds = new Set();
-      shortlistBulkTagInput = "";
-      shortlistBulkRemoveTag = "";
-      shortlistBulkOriginalLanguage = "";
-      shortlistBulkCountry = "";
-      shortlistBulkError = "";
-      compareModalOpen = false;
-      comparedBookIds = [];
-      compareModalOpener = null;
-      compareModalError = "";
-      compareModalErrorBookId = null;
-      bracketModalOpen = false;
-      bracketModalSelectedIds = [];
-      bracketModalOpener = null;
-      bracketModalError = "";
-    }
+    if (activeView !== "saved" && bracketModalOpen) closeShortlistBracketModal();
   });
-
-  function resolveShortlistCompareFallback(): HTMLElement | null {
-    if (
-      shortlistBulkCompareButtonEl !== null &&
-      !shortlistBulkCompareButtonEl.disabled
-    ) {
-      return shortlistBulkCompareButtonEl;
-    }
-    if (
-      shortlistBooks.length > 0 &&
-      shortlistBulkSelectAllButtonEl !== null &&
-      !shortlistBulkSelectAllButtonEl.disabled
-    ) {
-      return shortlistBulkSelectAllButtonEl;
-    }
-    return shortlistBulkDoneButtonEl ?? shortlistSelectToggleButtonEl;
-  }
-
-  function openBookCompareModal() {
-    const resolved = resolveComparedBooks(shortlistBooks, selectedShortlistIds);
-    if (resolved.length < MIN_COMPARE_BOOKS) {
-      shortlistBulkError = `Select between ${MIN_COMPARE_BOOKS} and ${MAX_COMPARE_BOOKS} books to compare.`;
-      return;
-    }
-    shortlistBulkError = "";
-    compareModalError = "";
-    compareModalErrorBookId = null;
-    shortlistPositionAnnouncement = "";
-    comparedBookIds = resolved.map((book) => book.id);
-    compareModalOpener =
-      shortlistBulkCompareButtonEl ??
-      (typeof document !== "undefined" ? document.activeElement : null);
-    compareModalOpen = true;
-    if (!BookCompareModalComponent) {
-      void loadBookCompareModal().catch(() => {
-        compareModalOpen = false;
-        comparedBookIds = [];
-        shortlistBulkError = "Book comparison dialog could not be loaded.";
-        announceActionError(shortlistBulkError);
-      });
-    }
-  }
-
-  function closeBookCompareModal() {
-    compareModalOpen = false;
-    comparedBookIds = [];
-    compareModalOpener = null;
-    compareModalError = "";
-    compareModalErrorBookId = null;
-  }
-
-  function removeBookFromCompare(bookId: number) {
-    if (compareModalErrorBookId === bookId) {
-      compareModalError = "";
-      compareModalErrorBookId = null;
-    }
-    const remaining = comparedBookIds.filter((id) => id !== bookId);
-    if (remaining.length < MIN_COMPARE_BOOKS) {
-      closeBookCompareModal();
-      void tick().then(() => {
-        resolveShortlistCompareFallback()?.focus({ preventScroll: true });
-      });
-      return;
-    }
-    comparedBookIds = remaining;
-  }
-
-  function handleCompareMoveToTop(book: { id: number }) {
-    const target = comparedBooks.find((candidate) => candidate.id === book.id);
-    if (!target) return;
-    compareModalError = "";
-    compareModalErrorBookId = null;
-    return updateShortlistPosition(target, 1, "top", {
-      restoreCardFocus: false,
-      onError: (message) => {
-        if (compareModalOpen && comparedBookIds.includes(target.id)) {
-          compareModalError = message;
-          compareModalErrorBookId = target.id;
-        } else {
-          announceActionError(message);
-        }
-      },
-    });
-  }
-
-  async function handleCompareMarkRead(book: { id: number }) {
-    const target = comparedBooks.find((candidate) => candidate.id === book.id);
-    if (!target) return;
-    closeBookCompareModal();
-    await tick();
-    openMarkRead(target);
-  }
 
   function resolveShortlistBracketFallback(): HTMLElement | null {
-    if (
-      bracketModalLaunchMode === "selection" &&
-      shortlistBulkBracketButtonEl !== null &&
-      !shortlistBulkBracketButtonEl.disabled
-    ) {
-      return shortlistBulkBracketButtonEl;
-    }
-    if (
-      shortlistBracketButtonEl !== null &&
-      !shortlistBracketButtonEl.disabled
-    ) {
-      return shortlistBracketButtonEl;
-    }
-    return pickOneButtonEl ?? shortlistBulkDoneButtonEl ?? shortlistSelectToggleButtonEl;
+    return shortlistBracketButtonEl?.disabled === false
+      ? shortlistBracketButtonEl
+      : pickOneButtonEl;
   }
 
   function openShortlistBracketFromToolbar() {
     if (shortlistBooks.length < MIN_BRACKET_BOOKS) return;
     bracketModalError = "";
     shortlistPositionAnnouncement = "";
-    bracketModalLaunchMode = "toolbar";
-    bracketModalSelectedIds = [];
     bracketModalOpener =
       shortlistBracketButtonEl ??
       (typeof document !== "undefined" ? document.activeElement : null);
@@ -13304,38 +13001,8 @@
     }
   }
 
-  function openShortlistBracketFromSelection() {
-    const selectedInOrder = shortlistBooks.filter((book) =>
-      selectedShortlistIds.has(book.id),
-    );
-    if (!canBracketBookCount(selectedInOrder.length)) {
-      shortlistBulkError = `Select between ${MIN_BRACKET_BOOKS} and ${MAX_BRACKET_BOOKS} books to start a bracket.`;
-      return;
-    }
-    shortlistBulkError = "";
-    bracketModalError = "";
-    shortlistPositionAnnouncement = "";
-    bracketModalLaunchMode = "selection";
-    bracketModalSelectedIds = selectedInOrder
-      .slice(0, MAX_BRACKET_BOOKS)
-      .map((book) => book.id);
-    bracketModalOpener =
-      shortlistBulkBracketButtonEl ??
-      (typeof document !== "undefined" ? document.activeElement : null);
-    bracketModalOpen = true;
-    if (!ShortlistBracketModalComponent) {
-      void loadShortlistBracketModal().catch(() => {
-        bracketModalOpen = false;
-        bracketModalSelectedIds = [];
-        shortlistBulkError = "Shortlist bracket dialog could not be loaded.";
-        announceActionError(shortlistBulkError);
-      });
-    }
-  }
-
   function closeShortlistBracketModal() {
     bracketModalOpen = false;
-    bracketModalSelectedIds = [];
     bracketModalOpener = null;
     bracketModalError = "";
   }
@@ -13362,630 +13029,6 @@
     closeShortlistBracketModal();
     await tick();
     openMarkRead(target);
-  }
-
-  $effect(() => {
-    if (!compareModalOpen) return;
-    if (comparedBooks.length >= MIN_COMPARE_BOOKS) return;
-    compareModalOpen = false;
-    comparedBookIds = [];
-    compareModalOpener = null;
-    compareModalError = "";
-    compareModalErrorBookId = null;
-    void tick().then(() => {
-      resolveShortlistCompareFallback()?.focus({ preventScroll: true });
-    });
-  });
-
-  function focusShortlistBulkToolbarFallback() {
-    const selectAllFocusable =
-      shortlistBooks.length > 0 &&
-      shortlistBulkSelectAllButtonEl !== null &&
-      !shortlistBulkSelectAllButtonEl.disabled
-        ? shortlistBulkSelectAllButtonEl
-        : null;
-    (
-      selectAllFocusable ??
-      shortlistBulkDoneButtonEl ??
-      shortlistSelectToggleButtonEl
-    )?.focus({ preventScroll: true });
-  }
-
-  function reconcileShortlistSelection(): Set<number> {
-    const pruned = pruneBulkSelectionToVisible(
-      selectedShortlistIds,
-      shortlistBooks,
-    );
-    if (pruned === null) return selectedShortlistIds;
-    const shouldRestoreFocus =
-      pruned.size === 0 &&
-      typeof document !== "undefined" &&
-      shortlistBulkClearButtonEl !== null &&
-      document.activeElement === shortlistBulkClearButtonEl;
-    selectedShortlistIds = pruned;
-    if (shouldRestoreFocus) {
-      focusShortlistBulkToolbarFallback();
-    }
-    return pruned;
-  }
-
-  $effect(() => {
-    if (!shortlistSelectMode || selectedShortlistIds.size === 0) return;
-    reconcileShortlistSelection();
-  });
-
-  $effect(() => {
-    if (
-      shortlistBulkRemoveTag &&
-      !selectedShortlistTags.some(
-        (tag) => tag.toLowerCase() === shortlistBulkRemoveTag.toLowerCase(),
-      )
-    ) {
-      shortlistBulkRemoveTag = "";
-    }
-  });
-
-  function toggleShortlistSelectMode() {
-    if (shortlistSelectMode) {
-      exitShortlistSelectMode({ restoreFocus: false });
-      return;
-    }
-    shortlistSelectMode = true;
-    selectedShortlistIds = new Set();
-    shortlistBulkTagInput = "";
-    shortlistBulkRemoveTag = "";
-    shortlistBulkOriginalLanguage = "";
-    shortlistBulkCountry = "";
-    shortlistBulkError = "";
-  }
-
-  function exitShortlistSelectMode(
-    options: { restoreFocus?: boolean } = { restoreFocus: true },
-  ) {
-    const hadFocusInside =
-      options.restoreFocus !== false &&
-      typeof document !== "undefined" &&
-      document.activeElement instanceof Node &&
-      ((shortlistBulkBarEl !== null &&
-        shortlistBulkBarEl.contains(document.activeElement)) ||
-        (document.activeElement instanceof HTMLElement &&
-          document.activeElement.hasAttribute("data-shortlist-select-checkbox")));
-    shortlistSelectMode = false;
-    selectedShortlistIds = new Set();
-    shortlistBulkTagInput = "";
-    shortlistBulkRemoveTag = "";
-    shortlistBulkOriginalLanguage = "";
-    shortlistBulkCountry = "";
-    shortlistBulkError = "";
-    compareModalOpen = false;
-    comparedBookIds = [];
-    compareModalOpener = null;
-    compareModalError = "";
-    compareModalErrorBookId = null;
-    if (hadFocusInside) {
-      void tick().then(() => {
-        shortlistSelectToggleButtonEl?.focus({ preventScroll: true });
-      });
-    }
-  }
-
-  function toggleShortlistBook(id: number) {
-    shortlistBulkError = "";
-    const next = new Set(selectedShortlistIds);
-    if (next.has(id)) {
-      next.delete(id);
-    } else {
-      if (next.size >= MAX_BULK_CURATION_IDS) {
-        shortlistBulkError = `You can select up to ${MAX_BULK_CURATION_IDS} books at a time.`;
-        return;
-      }
-      next.add(id);
-    }
-    selectedShortlistIds = next;
-  }
-
-  function selectVisibleShortlistBooks(books: Array<{ id: number }>) {
-    const limited = books.slice(0, MAX_BULK_CURATION_IDS).map((book) => book.id);
-    selectedShortlistIds = new Set(limited);
-    shortlistBulkError =
-      books.length > MAX_BULK_CURATION_IDS
-        ? `Selected the first ${MAX_BULK_CURATION_IDS} visible books (maximum per batch).`
-        : "";
-  }
-
-  function clearShortlistSelection(
-    options: { restoreFocus?: boolean } = { restoreFocus: true },
-  ) {
-    const shouldRestoreFocus =
-      options.restoreFocus !== false &&
-      typeof document !== "undefined" &&
-      shortlistBulkClearButtonEl !== null &&
-      document.activeElement === shortlistBulkClearButtonEl;
-    selectedShortlistIds = new Set();
-    shortlistBulkRemoveTag = "";
-    shortlistBulkError = "";
-    if (shouldRestoreFocus) {
-      focusShortlistBulkToolbarFallback();
-    }
-  }
-
-  async function applyShortlistBulkEdit(action: {
-    addTags?: string[];
-    removeTags?: string[];
-    removeFromShortlist?: boolean;
-    originalLanguage?: string | null;
-    country?: string | null;
-  }) {
-    if (shortlistBulkPending) return;
-    const ids = [...reconcileShortlistSelection()];
-    if (!ids.length) {
-      shortlistBulkError = "Select at least one book first.";
-      return;
-    }
-    const addTags = action.addTags ?? [];
-    const removeTags = action.removeTags ?? [];
-    const removeFromShortlist = Boolean(action.removeFromShortlist);
-    const hasOriginalLanguage = Object.prototype.hasOwnProperty.call(
-      action,
-      "originalLanguage",
-    );
-    const hasCountry = Object.prototype.hasOwnProperty.call(action, "country");
-    if (
-      !addTags.length &&
-      !removeTags.length &&
-      !removeFromShortlist &&
-      !hasOriginalLanguage &&
-      !hasCountry
-    ) {
-      return;
-    }
-
-    const capturedEpoch = bookTagsEpoch;
-    const capturedProfileId = data.user?.profile_id;
-    const isStale = () =>
-      capturedEpoch !== bookTagsEpoch ||
-      capturedProfileId !== data.user?.profile_id;
-
-    shortlistBulkPending = true;
-    shortlistBulkError = "";
-    try {
-      const response = await fetch("/api/recommendations/bulk-edit", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...profileHeaders,
-        },
-        body: JSON.stringify({
-          ids,
-          add_tags: addTags,
-          remove_tags: removeTags,
-          remove_from_shortlist: removeFromShortlist,
-          ...(hasOriginalLanguage
-            ? { original_language: action.originalLanguage ?? null }
-            : {}),
-          ...(hasCountry ? { country: action.country ?? null } : {}),
-        }),
-      });
-      const payload = (await response.json().catch(() => ({}))) as Partial<
-        BulkRecommendationsEditResponse
-      > & { message?: string; detail?: string };
-      if (isStale()) return;
-      if (!response.ok) {
-        throw new Error(
-          payloadErrorMessage(payload, "Bulk shortlist edit could not be saved."),
-        );
-      }
-
-      const items = Array.isArray(payload.items) ? payload.items : [];
-      const decisions = Array.isArray(payload.decisions) ? payload.decisions : [];
-      const positions = Array.isArray(payload.positions) ? payload.positions : [];
-      const cappedCount = Number(payload.capped_count ?? 0);
-
-      // Single-pass bookTagsOverrides and world-coverage overrides update
-      const tagChangedItems = items.filter((item) => {
-        const prev = item.previous_tags ?? [];
-        const next = item.tags ?? [];
-        return (
-          prev.length !== next.length || prev.some((tag, idx) => tag !== next[idx])
-        );
-      });
-      const languageChangedItems = hasOriginalLanguage
-        ? items.filter(
-            (item) =>
-              normalizeOriginalLanguage(item.original_language) !==
-              normalizeOriginalLanguage(item.previous_original_language),
-          )
-        : [];
-      const countryChangedItems = hasCountry
-        ? items.filter(
-            (item) =>
-              normalizeCountry(item.country) !==
-              normalizeCountry(item.previous_country),
-          )
-        : [];
-      const metadataChangedItems = items.filter((item) => {
-        const prevTags = item.previous_tags ?? [];
-        const nextTags = item.tags ?? [];
-        const tagsDiff =
-          prevTags.length !== nextTags.length ||
-          prevTags.some((tag, idx) => tag !== nextTags[idx]);
-        const langDiff =
-          hasOriginalLanguage &&
-          normalizeOriginalLanguage(item.original_language) !==
-            normalizeOriginalLanguage(item.previous_original_language);
-        const countryDiff =
-          hasCountry &&
-          normalizeCountry(item.country) !==
-            normalizeCountry(item.previous_country);
-        return tagsDiff || langDiff || countryDiff;
-      });
-      if (tagChangedItems.length > 0) {
-        const nextTagOverrides: Record<number, string[]> = { ...bookTagsOverrides };
-        for (const item of tagChangedItems) {
-          nextTagOverrides[item.id] = normalizePersonalTags(item.tags);
-        }
-        bookTagsOverrides = nextTagOverrides;
-      }
-      if (languageChangedItems.length > 0) {
-        const nextLangOverrides: Record<number, string | null> = {
-          ...bookOriginalLanguageOverrides,
-        };
-        for (const item of languageChangedItems) {
-          nextLangOverrides[item.id] = normalizeOriginalLanguage(
-            item.original_language,
-          );
-        }
-        bookOriginalLanguageOverrides = nextLangOverrides;
-      }
-      if (countryChangedItems.length > 0) {
-        const nextCountryOverrides: Record<number, string | null> = {
-          ...bookCountryOverrides,
-        };
-        for (const item of countryChangedItems) {
-          nextCountryOverrides[item.id] = normalizeCountry(item.country);
-        }
-        bookCountryOverrides = nextCountryOverrides;
-      }
-
-      if (removeFromShortlist) {
-        const removedItems = items.filter(
-          (item) => item.status !== item.previous_status,
-        );
-        if (removedItems.length > 0) {
-          const fallbackSnapshots = new Map<number, PageBook>();
-          for (const item of removedItems) {
-            const book = allBooks.find((entry) => entry.id === item.id);
-            if (!book) continue;
-            const snapshotBook: PageBook = { ...book };
-            fallbackSnapshots.set(item.id, snapshotBook);
-            if (book.status !== "read") {
-              const discoverIndex = additionalDiscoverBooks.findIndex(
-                (entry) => entry.id === item.id,
-              );
-              const discoverViewIndex = unfilteredDiscoverBooks.findIndex(
-                (entry) => entry.id === item.id,
-              );
-              const filteredDiscoverIndex =
-                filteredDiscoverLoadedKey !== "" &&
-                filteredDiscoverLoadedKey === activeDiscoverFilterKey
-                  ? discoverBooks.findIndex((entry) => entry.id === item.id)
-                  : -1;
-              const filteredDiscoverKey =
-                filteredDiscoverIndex >= 0 ? filteredDiscoverLoadedKey : "";
-              const decisionIndex = additionalDecisionBooks.findIndex(
-                (entry) => entry.id === item.id,
-              );
-              const decisionViewIndex = unfilteredDecisionBooks.findIndex(
-                (entry) => entry.id === item.id,
-              );
-              const queriedDecisionIndex = queriedDecisionBooks.findIndex(
-                (entry) => entry.id === item.id,
-              );
-              const queriedDecisionKey = queriedDecisionLoadedKey;
-              undoBookSnapshots.set(item.id, {
-                book: { ...snapshotBook, recommendation_run_id: "" },
-                previousStatus: book.status,
-                sliceRunIds: captureSliceRunIds(item.id),
-                discoverIndex,
-                discoverViewIndex,
-                filteredDiscoverIndex,
-                filteredDiscoverKey,
-                decisionIndex,
-                decisionViewIndex,
-                queriedDecisionIndex,
-                queriedDecisionKey,
-              });
-            }
-          }
-          commitBookStatusDeltas(
-            removedItems.map((item) => ({
-              id: item.id,
-              status: item.status,
-              shortlist_position: null,
-            })),
-            fallbackSnapshots,
-            { skipRefill: true },
-          );
-          if (positions.length > 0) {
-            applyShortlistPositions(positions);
-          }
-
-          const removedSet = new Set(removedItems.map((item) => item.id));
-          const remainingSelected = new Set(
-            [...selectedShortlistIds].filter((id) => !removedSet.has(id)),
-          );
-          selectedShortlistIds = remainingSelected;
-          void refreshCurrentView();
-          void hydrateReadingChallengesIfNeeded({ force: true });
-          void tick().then(() => {
-            if (typeof document !== "undefined" && isFocusLost()) {
-              (
-                shortlistBulkSelectAllButtonEl ??
-                shortlistBulkDoneButtonEl ??
-                shortlistSelectToggleButtonEl
-              )?.focus({ preventScroll: true });
-            }
-          });
-        }
-      }
-
-      if (addTags.length > 0) {
-        shortlistBulkTagInput = "";
-      }
-      if (removeTags.length > 0) {
-        shortlistBulkRemoveTag = "";
-      }
-      if (hasOriginalLanguage) {
-        shortlistBulkOriginalLanguage = "";
-      }
-      if (hasCountry) {
-        shortlistBulkCountry = "";
-      }
-
-      const updatedCount = Number(payload.updated ?? 0);
-      const capSuffix =
-        cappedCount > 0
-          ? ` ${cappedCount} ${cappedCount === 1 ? "book" : "books"} reached the ${MAX_PERSONAL_TAGS}-tag limit.`
-          : "";
-
-      let summaryMessage = "";
-      let undoLabel = "this bulk edit";
-      if (removeFromShortlist) {
-        const removedCount = decisions.length;
-        summaryMessage =
-          removedCount > 0
-            ? `Removed ${removedCount} ${removedCount === 1 ? "book" : "books"} from your shortlist.${capSuffix}`
-            : `No shortlisted books were removed.${capSuffix}`;
-        undoLabel = `removing ${removedCount} ${removedCount === 1 ? "book" : "books"} from shortlist`;
-      } else if (
-        hasOriginalLanguage &&
-        addTags.length === 0 &&
-        removeTags.length === 0 &&
-        !hasCountry
-      ) {
-        const langLabel = action.originalLanguage ?? "empty";
-        summaryMessage =
-          updatedCount > 0
-            ? `Set original language to “${langLabel}” on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
-            : `All selected books already had original language “${langLabel}”.`;
-        undoLabel = `setting original language on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}`;
-      } else if (
-        hasCountry &&
-        addTags.length === 0 &&
-        removeTags.length === 0 &&
-        !hasOriginalLanguage
-      ) {
-        const countryLabel = action.country ?? "empty";
-        summaryMessage =
-          updatedCount > 0
-            ? `Set country to “${countryLabel}” on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
-            : `All selected books already had country “${countryLabel}”.`;
-        undoLabel = `setting country on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}`;
-      } else if (
-        addTags.length > 0 &&
-        removeTags.length === 0 &&
-        !hasOriginalLanguage &&
-        !hasCountry
-      ) {
-        summaryMessage =
-          updatedCount > 0
-            ? `Added ${addTags.length === 1 ? `“${addTags[0]}”` : `${addTags.length} tags`} to ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.${capSuffix}`
-            : `All selected books already had ${addTags.length === 1 ? `“${addTags[0]}”` : "those tags"}.${capSuffix}`;
-        undoLabel = `adding tags to ${updatedCount} ${updatedCount === 1 ? "book" : "books"}`;
-      } else if (
-        removeTags.length > 0 &&
-        addTags.length === 0 &&
-        !hasOriginalLanguage &&
-        !hasCountry
-      ) {
-        summaryMessage =
-          updatedCount > 0
-            ? `Removed ${removeTags.length === 1 ? `“${removeTags[0]}”` : `${removeTags.length} tags`} from ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
-            : `None of the selected books had ${removeTags.length === 1 ? `“${removeTags[0]}”` : "those tags"}.`;
-        undoLabel = `removing tags from ${updatedCount} ${updatedCount === 1 ? "book" : "books"}`;
-      } else {
-        summaryMessage = `Updated ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.${capSuffix}`;
-      }
-
-      if (
-        removeFromShortlist &&
-        decisions.length > 0 &&
-        metadataChangedItems.length === 0
-      ) {
-        notifications.applyForm({
-          message: summaryMessage,
-          undo_decisions: decisions,
-          undo_label: undoLabel,
-          profileId: capturedProfileId,
-        });
-      } else if (metadataChangedItems.length > 0) {
-        const undoKey = `shortlist-bulk-undo-${++shortlistBulkUndoCounter}`;
-        notifications.applyForm({
-          message: summaryMessage,
-          undo_bulk_edit: {
-            key: undoKey,
-            tagSnapshots: metadataChangedItems.map((item) => ({
-              id: item.id,
-              tags: item.previous_tags,
-              ...(hasOriginalLanguage
-                ? {
-                    original_language: normalizeOriginalLanguage(
-                      item.previous_original_language,
-                    ),
-                  }
-                : {}),
-              ...(hasCountry
-                ? { country: normalizeCountry(item.previous_country) }
-                : {}),
-            })),
-            ...(decisions.length ? { decisions } : {}),
-          },
-          undo_label: undoLabel,
-          profileId: capturedProfileId,
-        });
-      } else {
-        announceActionSuccess(summaryMessage);
-      }
-    } catch (error) {
-      if (isStale()) return;
-      shortlistBulkError =
-        error instanceof Error
-          ? error.message
-          : "Bulk shortlist edit could not be saved.";
-    } finally {
-      if (!isStale()) {
-        shortlistBulkPending = false;
-      }
-    }
-  }
-
-  function submitShortlistBulkAddTags() {
-    const parsed = parseBulkTagInput(shortlistBulkTagInput);
-    if (!parsed.ok) {
-      shortlistBulkError = parsed.message;
-      return;
-    }
-    void applyShortlistBulkEdit({ addTags: parsed.tags });
-  }
-
-  function submitShortlistBulkRemoveTag() {
-    if (!shortlistBulkRemoveTag.trim()) {
-      shortlistBulkError = "Choose a tag to remove.";
-      return;
-    }
-    void applyShortlistBulkEdit({ removeTags: [shortlistBulkRemoveTag] });
-  }
-
-  function submitShortlistBulkOriginalLanguage() {
-    const parsed = parseOriginalLanguagePayload(shortlistBulkOriginalLanguage);
-    if (!parsed.ok) {
-      shortlistBulkError = parsed.message;
-      return;
-    }
-    if (!parsed.value) {
-      shortlistBulkError = "Enter an original language to set.";
-      return;
-    }
-    void applyShortlistBulkEdit({ originalLanguage: parsed.value });
-  }
-
-  function submitShortlistBulkCountry() {
-    const parsed = parseCountryPayload(shortlistBulkCountry);
-    if (!parsed.ok) {
-      shortlistBulkError = parsed.message;
-      return;
-    }
-    if (!parsed.value) {
-      shortlistBulkError = "Enter a country to set.";
-      return;
-    }
-    void applyShortlistBulkEdit({ country: parsed.value });
-  }
-
-  async function undoShortlistBulkEdit(banner: UndoBanner) {
-    const bulk = banner.bulkEditUndo;
-    if (!bulk || isPending(banner.key)) return;
-    const capturedEpoch = bookTagsEpoch;
-    const capturedProfileId = data.user?.profile_id;
-    const isStale = () =>
-      capturedEpoch !== bookTagsEpoch ||
-      capturedProfileId !== data.user?.profile_id;
-    const nextPending = new Set(pendingActions);
-    nextPending.add(banner.key);
-    pendingActions = nextPending;
-    try {
-      const restoresWorldFields = bulk.tagSnapshots.some(
-        (snap) =>
-          Object.prototype.hasOwnProperty.call(snap, "original_language") ||
-          Object.prototype.hasOwnProperty.call(snap, "country"),
-      );
-      if (bulk.tagSnapshots.length > 0) {
-        const response = await fetch("/api/recommendations/bulk-edit", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            ...profileHeaders,
-          },
-          body: JSON.stringify({
-            restore_items: bulk.tagSnapshots,
-          }),
-        });
-        const payload = (await response.json().catch(() => ({}))) as Partial<
-          BulkRecommendationsEditResponse
-        > & { message?: string; detail?: string };
-        if (isStale()) return;
-        if (!response.ok) {
-          throw new Error(
-            payloadErrorMessage(payload, "Bulk shortlist edit could not be undone."),
-          );
-        }
-        const restoredItems = Array.isArray(payload.items) ? payload.items : [];
-        const nextTagOverrides: Record<number, string[]> = { ...bookTagsOverrides };
-        let nextLangOverrides: Record<number, string | null> | null = null;
-        let nextCountryOverrides: Record<number, string | null> | null = null;
-        for (const item of restoredItems) {
-          nextTagOverrides[item.id] = normalizePersonalTags(item.tags);
-          if (item.original_language !== undefined) {
-            if (!nextLangOverrides) {
-              nextLangOverrides = { ...bookOriginalLanguageOverrides };
-            }
-            nextLangOverrides[item.id] = normalizeOriginalLanguage(
-              item.original_language,
-            );
-          }
-          if (item.country !== undefined) {
-            if (!nextCountryOverrides) {
-              nextCountryOverrides = { ...bookCountryOverrides };
-            }
-            nextCountryOverrides[item.id] = normalizeCountry(item.country);
-          }
-        }
-        bookTagsOverrides = nextTagOverrides;
-        if (nextLangOverrides) {
-          bookOriginalLanguageOverrides = nextLangOverrides;
-        }
-        if (nextCountryOverrides) {
-          bookCountryOverrides = nextCountryOverrides;
-        }
-      }
-      notifications.dismissUndo(banner.key);
-      announceActionSuccess(
-        restoresWorldFields
-          ? "Restored previous shortlist values."
-          : "Restored previous tags.",
-      );
-    } catch (error) {
-      if (isStale()) return;
-      notifications.announceError(
-        error instanceof Error
-          ? error.message
-          : "Bulk shortlist edit could not be undone.",
-      );
-    } finally {
-      const cleaned = new Set(pendingActions);
-      cleaned.delete(banner.key);
-      pendingActions = cleaned;
-    }
   }
 
   function exitDigestMode() {
@@ -14331,7 +13374,7 @@
   async function refreshAfterRemoveRead() {
     await runCoordinatedWorkspaceRefresh({ preserveReadingHistory: true });
     await loadBookRelationships();
-    if (customListsLoaded || customListsPanelOpen) {
+    if (customListsLoaded || shortlistPanel === "lists") {
       await loadCustomLists(true);
     }
     await hydrateReadingChallengesIfNeeded({ force: true });
@@ -16217,7 +15260,6 @@
             (markReadBook && MarkReadModalComponent) ||
               (authorModalTarget && AuthorBacklistModalComponent) ||
               (detailsBookId !== null && BookDetailsModalComponent) ||
-              (compareModalOpen && BookCompareModalComponent) ||
               (bracketModalOpen && ShortlistBracketModalComponent) ||
               (librarrSearchOpen && LibrarrModalComponent) ||
               (removeReadItem && RemoveReadModalComponent),
@@ -16365,22 +15407,6 @@
                           Undo
                         </button>
                       </form>
-                    {:else if banner.bulkEditUndo}
-                      <div class="mt-3">
-                        <button
-                          type="button"
-                          class="btn btn-sm min-h-9 preset-tonal-primary"
-                          data-undo-button={banner.key}
-                          data-shortlist-bulk-undo-btn
-                          disabled={isPending(banner.key)}
-                          aria-busy={isPending(banner.key)}
-                          aria-label={`Undo ${banner.undo_label ?? "this bulk edit"}`}
-                          onclick={() => void undoShortlistBulkEdit(banner)}
-                        >
-                          {#if isPending(banner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
-                          Undo
-                        </button>
-                      </div>
                     {:else if banner.mutedGenre}
                       {@const mutedGenre = banner.mutedGenre}
                       <form
@@ -17149,6 +16175,24 @@
               {/if}
           </div>
         {/snippet}
+        {#snippet panelToggle(panel: ShortlistPanel, Icon: typeof Printer, label: string)}
+          {@const open = shortlistPanel === panel}
+          <button
+            type="button"
+            data-shortlist-panel-toggle={panel}
+            aria-expanded={open}
+            aria-controls={open ? `shortlist-panel-${panel}` : undefined}
+            class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${open ? "preset-tonal-primary" : "preset-tonal-surface"}`}
+            onclick={() => toggleShortlistPanel(panel)}
+          >
+            <Icon size={15} aria-hidden="true" /> {label}
+            <ChevronDown
+              size={15}
+              aria-hidden="true"
+              class={`transition-transform motion-reduce:transition-none ${open ? "rotate-180" : ""}`}
+            />
+          </button>
+        {/snippet}
         {#snippet shortlistActions()}
           <div class="flex min-w-0 flex-col gap-3 xl:max-w-3xl xl:items-end">
             <div class="flex flex-wrap items-center gap-2">
@@ -17175,70 +16219,36 @@
                 >
                   <Trophy size={15} aria-hidden="true" /> Bracket
                 </button>
-                {#if shortlistBooks.length > 0}
-                  <button
-                    bind:this={shortlistSelectToggleButtonEl}
-                    type="button"
-                    data-shortlist-select-toggle
-                    class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${shortlistSelectMode ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
-                    aria-pressed={shortlistSelectMode}
-                    onclick={toggleShortlistSelectMode}
-                  >
-                    <Check size={15} aria-hidden="true" /> {shortlistSelectMode ? "Done selecting" : "Select"}
-                  </button>
-                {/if}
-                <button
-                  type="button"
-                  data-shortlist-lists-toggle
-                  aria-pressed={customListsPanelOpen}
-                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 gap-1.5 border ${
-                    customListsPanelOpen
-                      ? "border-primary-500/60 preset-tonal-primary"
-                      : "border-surface-400-600/40 preset-tonal-surface"
-                  }`}
-                  onclick={() => {
-                    customListsPanelOpen = !customListsPanelOpen;
-                    if (customListsPanelOpen) {
-                      void loadCustomLists(true);
-                    }
-                  }}
-                >
-                  <ListOrdered size={15} aria-hidden="true" />
-                  <span>{customLists.length > 0 ? `Lists (${customLists.length})` : "Lists"}</span>
-                </button>
-                <button
-                  type="button"
-                  data-shortlist-saved-views-toggle
-                  aria-expanded={shortlistSavedViewsOpen}
-                  aria-controls={shortlistSavedViewsOpen ? "shortlist-saved-views" : undefined}
-                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${shortlistSavedViewsOpen ? "preset-tonal-primary" : "preset-tonal-surface"}`}
-                  onclick={() => (shortlistSavedViewsOpen = !shortlistSavedViewsOpen)}
-                >
-                  <Bookmark size={15} aria-hidden="true" /> Saved views
-                  <ChevronDown
-                    size={15}
-                    aria-hidden="true"
-                    class={`transition-transform motion-reduce:transition-none ${shortlistSavedViewsOpen ? "rotate-180" : ""}`}
-                  />
-                </button>
-                <button
-                  type="button"
-                  data-shortlist-export-toggle
-                  aria-expanded={shortlistExportOpen}
-                  aria-controls={shortlistExportOpen ? "shortlist-export" : undefined}
-                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
-                  onclick={() => (shortlistExportOpen = !shortlistExportOpen)}
-                >
-                  <Printer size={15} aria-hidden="true" /> Print &amp; export
-                  <ChevronDown
-                    size={15}
-                    aria-hidden="true"
-                    class={`transition-transform motion-reduce:transition-none ${shortlistExportOpen ? "rotate-180" : ""}`}
-                  />
-                </button>
+                {@render panelToggle("lists", ListOrdered, customLists.length > 0 ? `Lists (${customLists.length})` : "Lists")}
+                {@render panelToggle("views", Bookmark, "Saved views")}
+                {@render panelToggle("export", Printer, "Print & export")}
             </div>
-            <FilterSlot show={shortlistExportOpen} id="shortlist-export">
-              <div class="flex flex-wrap items-center gap-2 xl:justify-end">
+          </div>
+        {/snippet}
+        {#snippet shortlistFilters()}
+          <div class="mb-5 flex min-w-0 flex-col gap-3 px-1 sm:px-0" data-shortlist-filters>
+            <FilterSlot show={shortlistPanel === "lists"} id="shortlist-panel-lists" class="[&>section]:mb-0">
+              <CustomListsPanel
+                bind:this={customListsPanelRef}
+                lists={customLists}
+                selectedListId={selectedCustomListId}
+                {profileHeaders}
+                onSelectList={(id) => (selectedCustomListId = id)}
+                onListsChanged={() => loadCustomLists(true)}
+                onFindSimilarList={(list) =>
+                  selectDiscoverSimilar({
+                    entityType: "list",
+                    entityId: list.id,
+                    title: list.name,
+                  })}
+                onClose={() => (shortlistPanel = null)}
+              />
+            </FilterSlot>
+            <FilterSlot show={shortlistPanel === "views"} id="shortlist-panel-views" class="[&>section]:mb-0">
+              {@render savedViews()}
+            </FilterSlot>
+            <FilterSlot show={shortlistPanel === "export"} id="shortlist-panel-export">
+              <section aria-label="Print and export" class="flex flex-wrap items-center gap-2 rounded-2xl border border-surface-300-700/70 bg-surface-50-950/90 p-4">
                 <button
                   type="button"
                   data-shortlist-print-checklist-btn
@@ -17284,7 +16294,7 @@
                     role="group"
                     aria-label="Checklist options"
                     data-shortlist-checklist-options
-                    class="flex w-full flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 text-xs text-surface-700-300 xl:justify-end"
+                    class="flex w-full flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 text-xs text-surface-700-300"
                   >
                     <label class="inline-flex min-h-10 cursor-pointer items-center gap-2">
                       <input
@@ -17306,20 +16316,13 @@
                     </label>
                   </div>
                 {/if}
-              </div>
-            </FilterSlot>
                 {#if shortlistChecklistAnnouncement}
                   <!-- Announced by the StatusRegion below; this copy is for sighted readers. -->
                   <p data-shortlist-checklist-status aria-hidden="true" class="w-full text-xs text-surface-700-300">
                     {shortlistChecklistAnnouncement}
                   </p>
                 {/if}
-          </div>
-        {/snippet}
-        {#snippet shortlistFilters()}
-          <div class="mb-5 flex min-w-0 flex-col gap-3 px-1 sm:px-0" data-shortlist-filters>
-            <FilterSlot show={shortlistSavedViewsOpen} id="shortlist-saved-views" class="[&>section]:mb-0">
-              {@render savedViews()}
+              </section>
             </FilterSlot>
             <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
                 {@render searchBox()}
@@ -17924,23 +16927,6 @@
               <option value={suggestion}></option>
             {/each}
           </datalist>
-          {#if customListsPanelOpen}
-            <CustomListsPanel
-              bind:this={customListsPanelRef}
-              lists={customLists}
-              selectedListId={selectedCustomListId}
-              {profileHeaders}
-              onSelectList={(id) => (selectedCustomListId = id)}
-              onListsChanged={() => loadCustomLists(true)}
-              onFindSimilarList={(list) =>
-                selectDiscoverSimilar({
-                  entityType: "list",
-                  entityId: list.id,
-                  title: list.name,
-                })}
-              onClose={() => (customListsPanelOpen = false)}
-            />
-          {/if}
           {#if shortlistChecklistItems.length > 0}
             <PrintableChecklistSheet
               active={shortlistChecklistPrintActive}
@@ -18276,231 +17262,6 @@
             </div>
           </section>
         {/if}
-        {#if view === "saved" && shortlistSelectMode}
-          <section
-            bind:this={shortlistBulkBarEl}
-            data-shortlist-bulk-bar
-            class="mb-6 flex flex-col gap-3 rounded-2xl border border-secondary-500/30 preset-tonal-secondary p-4"
-            aria-label="Shortlist bulk actions"
-          >
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="badge preset-filled-secondary-500 tabular-nums" data-shortlist-selected-count>
-                  {selectedShortlistCount} selected
-                </span>
-                <button
-                  bind:this={shortlistBulkSelectAllButtonEl}
-                  type="button"
-                  data-shortlist-select-all
-                  class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
-                  disabled={shortlistBulkPending || viewVisibleBooks.length === 0}
-                  onclick={() => selectVisibleShortlistBooks(viewVisibleBooks)}
-                >
-                  Select all visible
-                </button>
-                <button
-                  bind:this={shortlistBulkCompareButtonEl}
-                  type="button"
-                  data-shortlist-bulk-compare-btn
-                  class={`btn btn-sm btn-reflow min-h-9 ${canCompareSelectedShortlist ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
-                  disabled={shortlistBulkPending || !canCompareSelectedShortlist}
-                  title={canCompareSelectedShortlist
-                    ? `Compare ${selectedShortlistCount} selected books side by side`
-                    : `Select ${MIN_COMPARE_BOOKS} to ${MAX_COMPARE_BOOKS} books to compare`}
-                  onclick={openBookCompareModal}
-                >
-                  <Columns2 size={14} aria-hidden="true" />
-                  <span>Compare ({selectedShortlistCount})</span>
-                </button>
-                <button
-                  bind:this={shortlistBulkBracketButtonEl}
-                  type="button"
-                  data-shortlist-bulk-bracket-btn
-                  class={`btn btn-sm btn-reflow min-h-9 ${canBracketSelectedShortlist ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
-                  disabled={shortlistBulkPending || !canBracketSelectedShortlist}
-                  title={canBracketSelectedShortlist
-                    ? `Start a head-to-head bracket with ${selectedShortlistCount} selected books`
-                    : `Select ${MIN_BRACKET_BOOKS} to ${MAX_BRACKET_BOOKS} books to start a bracket`}
-                  onclick={openShortlistBracketFromSelection}
-                >
-                  <Trophy size={14} aria-hidden="true" />
-                  <span>Start bracket ({selectedShortlistCount})</span>
-                </button>
-                {#if selectedShortlistCount > 0}
-                  <button
-                    bind:this={shortlistBulkClearButtonEl}
-                    type="button"
-                    data-shortlist-clear-selection
-                    class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
-                    disabled={shortlistBulkPending}
-                    onclick={() => clearShortlistSelection()}
-                  >
-                    Clear selection
-                  </button>
-                {/if}
-              </div>
-              <button
-                bind:this={shortlistBulkDoneButtonEl}
-                type="button"
-                data-shortlist-select-done
-                class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
-                disabled={shortlistBulkPending}
-                onclick={() => exitShortlistSelectMode({ restoreFocus: true })}
-              >
-                Done
-              </button>
-            </div>
-            <div class="flex flex-wrap items-end gap-2.5">
-              <form
-                class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
-                onsubmit={(event) => {
-                  event.preventDefault();
-                  submitShortlistBulkAddTags();
-                }}
-              >
-                <label class="block min-w-0 flex-1 text-xs font-medium text-surface-800-200">
-                  <span>Add tags (comma-separated)</span>
-                  <input
-                    type="text"
-                    data-shortlist-bulk-add-input
-                    list="shortlist-bulk-tag-suggestions"
-                    class="input mt-1 min-h-10 w-full preset-tonal-surface"
-                    placeholder="e.g. summer, book club"
-                    bind:value={shortlistBulkTagInput}
-                    disabled={shortlistBulkPending}
-                  />
-                </label>
-                <button
-                  type="submit"
-                  data-shortlist-bulk-add-btn
-                  class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-filled-primary-500"
-                  disabled={shortlistBulkPending || selectedShortlistCount === 0}
-                  aria-busy={shortlistBulkPending}
-                >
-                  {#if shortlistBulkPending}<RefreshCw size={14} class="animate-spin" />{:else}<Tag size={14} aria-hidden="true" />{/if}
-                  Add tags
-                </button>
-              </form>
-              <datalist id="shortlist-bulk-tag-suggestions">
-                {#each savedTags as tag (tag)}
-                  <option value={tag}></option>
-                {/each}
-              </datalist>
-              {#if selectedShortlistTags.length > 0}
-                <div class="flex flex-wrap items-end gap-2">
-                  <label class="block min-w-[10rem] text-xs font-medium text-surface-800-200">
-                    <span>Remove tag</span>
-                    <select
-                      data-shortlist-bulk-remove-select
-                      class="select mt-1 min-h-10 w-full preset-tonal-surface"
-                      bind:value={shortlistBulkRemoveTag}
-                      disabled={shortlistBulkPending}
-                    >
-                      <option value="">Choose tag…</option>
-                      {#each selectedShortlistTags as tag (tag)}
-                        <option value={tag}>{tag}</option>
-                      {/each}
-                    </select>
-                  </label>
-                  <button
-                    type="button"
-                    data-shortlist-bulk-remove-tag-btn
-                    class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
-                    disabled={shortlistBulkPending || !shortlistBulkRemoveTag}
-                    onclick={submitShortlistBulkRemoveTag}
-                  >
-                    Remove tag
-                  </button>
-                </div>
-              {/if}
-              <form
-                class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
-                onsubmit={(event) => {
-                  event.preventDefault();
-                  submitShortlistBulkOriginalLanguage();
-                }}
-              >
-                <label class="block min-w-0 flex-1 text-xs font-medium text-surface-800-200">
-                  <span>Original language</span>
-                  <input
-                    type="text"
-                    data-shortlist-bulk-language-input
-                    list="shortlist-bulk-languages"
-                    maxlength={MAX_ORIGINAL_LANGUAGE_LENGTH}
-                    class="input mt-1 min-h-10 w-full preset-tonal-surface"
-                    placeholder="e.g. Japanese"
-                    bind:value={shortlistBulkOriginalLanguage}
-                    disabled={shortlistBulkPending}
-                  />
-                </label>
-                <button
-                  type="submit"
-                  data-shortlist-bulk-language-btn
-                  class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
-                  disabled={shortlistBulkPending || selectedShortlistCount === 0}
-                  aria-busy={shortlistBulkPending}
-                >
-                  Set language
-                </button>
-              </form>
-              <form
-                class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
-                onsubmit={(event) => {
-                  event.preventDefault();
-                  submitShortlistBulkCountry();
-                }}
-              >
-                <label class="block min-w-0 flex-1 text-xs font-medium text-surface-800-200">
-                  <span>Country</span>
-                  <input
-                    type="text"
-                    data-shortlist-bulk-country-input
-                    list="shortlist-bulk-countries"
-                    maxlength={MAX_COUNTRY_LENGTH}
-                    class="input mt-1 min-h-10 w-full preset-tonal-surface"
-                    placeholder="e.g. Japan"
-                    bind:value={shortlistBulkCountry}
-                    disabled={shortlistBulkPending}
-                  />
-                </label>
-                <button
-                  type="submit"
-                  data-shortlist-bulk-country-btn
-                  class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
-                  disabled={shortlistBulkPending || selectedShortlistCount === 0}
-                  aria-busy={shortlistBulkPending}
-                >
-                  Set country
-                </button>
-              </form>
-              <datalist id="shortlist-bulk-languages">
-                {#each COMMON_LANGUAGE_OPTIONS as language (language)}
-                  <option value={language}></option>
-                {/each}
-              </datalist>
-              <datalist id="shortlist-bulk-countries">
-                {#each COMMON_COUNTRY_OPTIONS as country (country)}
-                  <option value={country}></option>
-                {/each}
-              </datalist>
-              <button
-                type="button"
-                data-shortlist-bulk-remove-books-btn
-                class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-error"
-                disabled={shortlistBulkPending || selectedShortlistCount === 0}
-                aria-busy={shortlistBulkPending}
-                onclick={() => void applyShortlistBulkEdit({ removeFromShortlist: true })}
-              >
-                <Bookmark size={14} aria-hidden="true" /> Remove from shortlist
-              </button>
-            </div>
-            {#if shortlistBulkError}
-              <p class="text-xs font-medium text-error-700-300" role="alert" data-shortlist-bulk-error>
-                {shortlistBulkError}
-              </p>
-            {/if}
-          </section>
-        {/if}
         {#if viewInitialLoading && viewVisibleBooks.length > 0}
           <p
             aria-hidden="true"
@@ -18692,7 +17453,7 @@
           : null}
         <section
           data-release-month-groups={showReleaseMonthGroups ? "" : undefined}
-          class={`grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-2 ${view === "saved" ? "" : "lg:items-start"}`}
+          class={`grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-2`}
           aria-busy={viewUnhydratedLoading || (viewInitialLoading && viewVisibleBooks.length === 0) || undefined}
         >
           {#each viewVisibleBooks as book, index (book.id)}
@@ -18703,18 +17464,17 @@
             {@const savedWaitLabel = view === "saved" ? formatSavedWaitTime(book.saved_at) : null}
             {@const decisionLabel = book.status === "maybe_later" ? "Maybe later" : book.status === "rejected" ? "Passed" : book.status === "dnf" ? "Did not finish" : "Read"}
             {@const decisionVariant = book.status === "maybe_later" || book.status === "dnf" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success"}
+            {@const isPastDecision = book.status === "maybe_later" || book.status === "rejected" || book.status === "dnf"}
             {@const isContrastCard = view === "discover" && !digestVisible && discoverSort === "contrast" && book.status === "recommended"}
             {@const contrastChips = isContrastCard ? extractContrastChips(book.explanation) : []}
             {@const rationaleLabel = book.status === "rejected" ? "Why Bookward showed this" : book.status === "maybe_later" || book.status === "dnf" ? "Why Bookward suggested this" : isContrastCard ? "Why this stretches your taste" : "Why this might be for you"}
             {@const synopsisText = (book.synopsis ?? "").trim()}
-            {@const synopsisExpanded = expandedSynopses.has(book.id)}
-            {@const showSynopsisToggle = synopsisExpanded || (measuredSynopses.has(book.id) ? overflowingSynopses.has(book.id) : synopsisText.length > 140)}
             {@const formattedRank = Number(book.score).toFixed(1)}
             <div
               animate:flip={{ duration: motionDuration(360) }}
               class={showReleaseMonthGroups
                 ? "contents"
-                : `min-w-0 ${index === 0 && view === "discover" ? "lg:col-span-2" : ""}`}
+                : "min-w-0"}
             >
               {#if groupHeader}
                 <div
@@ -18739,22 +17499,15 @@
                       enabled: view === "discover" && book.status === "recommended",
                     }}
                     out:fade={{ duration: motionDuration(160) }}
-                    class={`relative isolate card group grid ${view === "saved" ? "h-full" : ""} min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${!showReleaseMonthGroups && index === 0 && view === "discover" ? "lg:grid-cols-[12rem_minmax(0,1fr)]" : ""} ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
+                    class={`relative isolate card group grid h-full min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
                   >
                     <BookCoverTrigger
                       title={book.title}
                       score={book.score}
                       hasCover={Boolean(book.cover_url)}
-                      expanded={view === "saved" ? detailsBookId === book.id : expandedRecommendationDetails.has(book.id)}
-                      ariaControls={view === "saved" ? undefined : `book-rationale-${book.id}`}
-                      class={view === "saved" ? "sm:min-h-60 sm:self-stretch" : "aspect-[2/3] self-start"}
-                      onclick={() => view === "saved" ? openBookDetails(book.id) : toggleRecommendationDetails(book.id)}
-                      onEditCover={view === "saved" ? undefined : () => {
-                        openCoverPickerBookId =
-                          openCoverPickerBookId === book.id ? null : book.id;
-                      }}
-                      editCoverExpanded={openCoverPickerBookId === book.id}
-                      editCoverControls={`cover-picker-recommendation-${book.id}`}
+                      expanded={detailsBookId === book.id}
+                      class="sm:min-h-60 sm:self-stretch"
+                      onclick={() => openBookDetails(book.id)}
                     >
                       {#if book.cover_url}<img
                           class="absolute inset-0 h-full w-full scale-105 object-cover opacity-75 blur-[2px] sm:scale-100 sm:opacity-100 sm:blur-none sm:transition sm:duration-500 sm:group-hover:scale-[1.05]"
@@ -18768,7 +17521,7 @@
                           onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
                         />{/if}
                     </BookCoverTrigger>
-              {#snippet bookBadges()}
+              {#snippet bookStatus()}
                   <span class="badge badge-sm preset-filled-primary-500 sm:hidden" title="Relative ranking score, not a probability or star rating">Rank {formattedRank}</span>
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
                   {#if view === "decisions" && book.status === "dnf"}
@@ -18790,23 +17543,26 @@
                   {#if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
                   {#if isUpcomingRelease}<span class="badge badge-sm preset-tonal-primary" data-upcoming-badge>Upcoming</span>{/if}
                   {#if releaseLabel || pageCountLabel}<span class="inline-flex items-center gap-1.5">{#if releaseLabel}<span>{releaseLabel}</span>{/if}{#if releaseLabel && pageCountLabel}<span aria-hidden="true">•</span>{/if}{#if pageCountLabel}<span data-page-count>{pageCountLabel}</span>{/if}</span>{/if}
+                  {#if book.series_continuation && book.series_context}<span
+                      class="badge badge-sm preset-tonal-primary inline-flex max-w-full items-center gap-1"
+                      data-series-continuity-badge
+                    ><BookOpen size={13} aria-hidden="true" class="shrink-0" /><span class="truncate">{book.series_context}</span></span>{/if}
+                  {#if book.known_author}<span
+                      class="badge badge-sm preset-tonal-primary inline-flex max-w-full items-center gap-1"
+                      data-known-author-badge
+                    ><UserCheck size={13} aria-hidden="true" class="shrink-0" /><span>Read author</span></span>{/if}
+              {/snippet}
+              {#snippet bookBadges()}
+                  {@render bookStatus()}
                   {#if book.series_label}{@const seriesSearchTerm = book.series_name?.trim() || book.series_label}<button
                       type="button"
                       class="badge badge-sm preset-tonal-secondary focus-ring min-h-8 max-w-full cursor-pointer whitespace-normal px-2.5 text-left transition-colors hover:preset-filled-secondary-500"
                       data-series-badge
                       aria-label={`Search books in ${seriesSearchTerm}`}
                       title={`Search for ${seriesSearchTerm}`}
-                      onclick={() => setSearchForView(view, seriesSearchTerm)}
+                      onclick={() => leaveBookDetails(() => setSearchForView(view, seriesSearchTerm))}
                     >{book.series_label}</button>{/if}
-                  {#if book.series_continuation && book.series_context}<span
-                      class="badge badge-sm preset-tonal-primary inline-flex min-h-8 max-w-full items-center gap-1 whitespace-normal px-2.5 text-left"
-                      data-series-continuity-badge
-                    ><BookOpen size={13} aria-hidden="true" class="shrink-0" /><span>{book.series_context}</span></span>{/if}
-                  {#if book.known_author}<span
-                      class="badge badge-sm preset-tonal-primary inline-flex min-h-8 max-w-full items-center gap-1 whitespace-normal px-2.5 text-left"
-                      data-known-author-badge
-                    ><UserCheck size={13} aria-hidden="true" class="shrink-0" /><span>Read author</span></span>{/if}
-                  {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => setGenreForView(view, next ? canonicalGenreForView(view, genre) : "")} />{/each}
+                  {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => leaveBookDetails(() => setGenreForView(view, next ? canonicalGenreForView(view, genre) : ""))} />{/each}
                   {#if savedWaitLabel && !(view === "saved" && shortlistSort === "custom")}<span data-saved-age class="text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
                   {#if view === "discover" && !digestVisible && book.source_id != null && book.source_name && discoverSources.some((source) => source.id === book.source_id)}
@@ -18817,7 +17573,7 @@
                       ariaLabel={`${book.source_name} source filter`}
                       activeClass="preset-filled-primary-500"
                       inactiveClass="preset-tonal-primary"
-                      onToggle={(next) => selectDiscoverSource(next ? book.source_id : null)}
+                      onToggle={(next) => leaveBookDetails(() => selectDiscoverSource(next ? book.source_id : null))}
                     />
                   {/if}
                   {#if book.source_url}<a
@@ -19055,7 +17811,6 @@
                   error={bookMetadataErrors[book.id] ?? ""}
                   {profileHeaders}
                   open={openCoverPickerBookId === book.id}
-                  triggerClass={view === "saved" ? "" : "sm:hidden"}
                   onOpenChange={(nextOpen) => {
                     openCoverPickerBookId = nextOpen
                       ? book.id
@@ -19254,17 +18009,6 @@
                         aria-label={`Select ${book.title} for shortlist`}
                       />
                     </label>
-                  {:else if view === "saved" && shortlistSelectMode}
-                    <label class="grid size-8 shrink-0 cursor-pointer place-items-center preset-filled-surface-50-950 opacity-90 shadow-lg sm:absolute sm:left-3 sm:top-3 sm:z-30" title={`Select ${book.title}`}>
-                      <input
-                        class="checkbox size-6 accent-secondary-500"
-                        type="checkbox"
-                        data-shortlist-select-checkbox={book.id}
-                        checked={selectedShortlistIds.has(book.id)}
-                        onchange={() => toggleShortlistBook(book.id)}
-                        aria-label={`Select ${book.title}`}
-                      />
-                    </label>
                   {/if}
               {/snippet}
               <div class="z-10 flex min-w-0 flex-col gap-2 p-3 sm:z-auto sm:gap-2.5 sm:p-4">
@@ -19364,19 +18108,9 @@
                   <p class="text-xs text-error-700-300" role="alert">{shortlistPositionErrors[book.id]}</p>
                 {/if}
               {/if}
-              {#if view === "saved"}
-                  {@const bookOwned = Boolean(book.owned)}
-                  {@const bookFormat = normalizeBookFormat(book.book_format) ?? ""}
-                  {@const bookMetaPending = pendingBookMetadataIds.has(book.id)}
-                  {@const bookMetaError = bookMetadataErrors[book.id] ?? ""}
-                  {@const showBookAudioDuration =
-                    bookFormat === "audiobook" || book.audio_minutes != null}
                 <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-surface-700-300">
                 {@render bookSelect()}
-                  {#if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
-                  {#if isUpcomingRelease}<span class="badge badge-sm preset-tonal-primary" data-upcoming-badge>Upcoming</span>{/if}
-                  {#if releaseLabel}<span>{releaseLabel}</span>{/if}
-                  {#if pageCountLabel}<span data-page-count>{pageCountLabel}</span>{/if}
+                {@render bookStatus()}
                   {#if savedWaitLabel && shortlistSort !== "custom"}<span data-saved-age title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                 </div>
                 <div class="min-w-0">
@@ -19387,7 +18121,7 @@
                 {#if synopsisText}
                   <p class="line-clamp-2 text-sm leading-6 text-surface-800-200">{synopsisText}</p>
                 {/if}
-                {#if (book.tags ?? []).length > 0}
+                {#if view === "saved" && (book.tags ?? []).length > 0}
                   <ul class="flex flex-wrap gap-1.5" aria-label={`Tags for ${book.title}`} data-book-card-tags={book.id}>
                     {#each book.tags ?? [] as tag (tag)}
                       <li class="rounded-lg border border-surface-300-700/70 px-2 py-0.5 text-xs text-surface-800-200">{tag}</li>
@@ -19395,6 +18129,7 @@
                   </ul>
                 {/if}
                 <div class="mt-auto flex flex-wrap items-center gap-2 pt-1">
+                  {#if view === "saved"}
                     <button
                       in:fly={{ y: 8, duration: motionDuration(180) }}
                       type="button"
@@ -19419,6 +18154,275 @@
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
                     </form>
+                  {:else if book.status === "recommended"}
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
+                    </form>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`pass-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="pass" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} title="Pass" aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={16} />{/if}</button>
+                    </form>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`later-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="maybe_later" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="later" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Maybe later on ${book.title}`} title="Maybe later — never expires; hides from Discover and digests until you act on it in History" aria-busy={isPending(`later-${book.id}`)}>{#if isPending(`later-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Clock size={16} />{/if}</button>
+                    </form>
+                    {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} title="Find in Librarr" aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if}</button>{/if}
+                    <button
+                      type="button"
+                      data-card-action="details"
+                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                      aria-label={`Details for ${book.title}`}
+                      aria-haspopup="dialog"
+                      onclick={() => openBookDetails(book.id)}
+                    ><SlidersHorizontal size={15} aria-hidden="true" /> Details</button>
+                    <PopoverDialog
+                      bind:open={() => openReadMenuId === book.id, (next) => {
+                        if (next) openReadMenuId = book.id;
+                        else if (openReadMenuId === book.id) openReadMenuId = null;
+                      }}
+                      topLayer
+                      panelId={`read-menu-panel-${book.id}`}
+                      class="relative ml-auto shrink-0"
+                      triggerClass="btn btn-icon btn-xs min-h-8 min-w-8 preset-tonal-surface"
+                      triggerLabel={`More options for ${book.title}`}
+                      triggerTitle="More options"
+                      triggerCardAction="read-menu"
+                      triggerBusy={markReadChunkLoadingBookId === book.id}
+                      dialogLabel={`More options for ${book.title}`}
+                      panelClass="fixed left-0 top-0 right-auto bottom-auto z-50 m-0 min-w-0 w-[min(14rem,calc(100vw-2rem))] overflow-x-hidden overflow-y-auto rounded-container border border-surface-200-800 preset-filled-surface-50-950 p-3 text-left normal-case shadow-xl"
+                    >
+                      {#snippet trigger()}
+                        {#if markReadChunkLoadingBookId === book.id}
+                          <RefreshCw size={15} class="animate-spin" aria-hidden="true" />
+                        {:else}
+                          <EllipsisVertical size={15} aria-hidden="true" />
+                        {/if}
+                      {/snippet}
+                      {#snippet children({ close, panelId })}
+                        <div use:positionReadMenu={{ open: openReadMenuId === book.id, panelId }}>
+                          <p class="text-reflow text-sm font-semibold text-surface-950-50">Already read this?</p>
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-reflow mt-3 min-h-10 w-full preset-filled-primary-500"
+                            aria-label={`Mark Read: ${book.title} by ${book.author}`}
+                            onclick={() => {
+                              close(true);
+                              openMarkRead(book, { historical: true });
+                            }}
+                          ><BookOpen size={14} aria-hidden="true" /> Mark Read</button>
+                          <button
+                            type="button"
+                            data-card-action="dnf"
+                            class="btn btn-sm btn-reflow mt-2 min-h-10 w-full preset-tonal-warning"
+                            aria-label={`Did not finish: ${book.title} by ${book.author}`}
+                            aria-expanded={openDnfSelectorBookId === book.id}
+                            aria-busy={isPending(`dnf-${book.id}`)}
+                            onclick={() => toggleDnfSelector(book.id)}
+                          >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<BookX size={14} aria-hidden="true" />{/if} Did not finish</button>
+                          {#if openDnfSelectorBookId === book.id}
+                            <form
+                              method="POST"
+                              action="?/decide"
+                              data-dnf-reason-form={book.id}
+                              class="mt-2 space-y-2.5 rounded-lg border border-surface-300-700/70 bg-surface-100-900/70 p-2.5"
+                              use:enhance={setPending(`dnf-${book.id}`, (formData) => {
+                                close(true);
+                                return optimisticDecision(formData);
+                              })}
+                            >
+                              <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                              <input type="hidden" name="id" value={book.id} />
+                              <input type="hidden" name="status" value="dnf" />
+                              {#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}
+                              {#if dnfDraftReason}<input type="hidden" name="dnf_reason" value={dnfDraftReason} />{/if}
+                              <input type="hidden" name="affects_taste" value={String(dnfDraftAffectsTaste)} />
+                              <p class="text-xs font-medium text-surface-700-300">Why did you stop? (optional)</p>
+                              <div class="flex flex-wrap gap-1.5" role="group" aria-label="Did not finish reason">
+                                {#each DNF_REASON_OPTIONS as option (option.value)}
+                                  <button
+                                    type="button"
+                                    data-dnf-reason-option={option.value}
+                                    aria-pressed={dnfDraftReason === option.value}
+                                    class={`btn btn-sm min-h-8 px-2.5 text-xs ${dnfDraftReason === option.value ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                                    onclick={() => selectDnfDraftReason(option.value)}
+                                  >{option.label}</button>
+                                {/each}
+                              </div>
+                              <div class="flex items-center justify-between gap-2 pt-0.5">
+                                <span class="text-xs text-surface-700-300">
+                                  {dnfDraftAffectsTaste ? "Counts against taste profile" : "Neutral pause (revisit later)"}
+                                </span>
+                                <button
+                                  type="button"
+                                  data-dnf-affects-taste-toggle
+                                  aria-pressed={dnfDraftAffectsTaste}
+                                  aria-label="Affects taste recommendations"
+                                  class={`btn btn-sm min-h-8 px-2.5 text-xs ${dnfDraftAffectsTaste ? "preset-filled-warning-500" : "preset-tonal-secondary"}`}
+                                  onclick={() => (dnfDraftAffectsTaste = !dnfDraftAffectsTaste)}
+                                >{dnfDraftAffectsTaste ? "Taste: On" : "Taste: Off"}</button>
+                              </div>
+                              <div class="flex flex-wrap items-center gap-2 pt-0.5">
+                                <button
+                                  type="submit"
+                                  data-dnf-submit={book.id}
+                                  class="btn btn-sm btn-reflow min-h-9 flex-1 preset-filled-warning-500"
+                                  aria-disabled={isPending(`dnf-${book.id}`)}
+                                  aria-busy={isPending(`dnf-${book.id}`)}
+                                >Save Did not finish</button>
+                                <button
+                                  type="button"
+                                  class="btn btn-sm min-h-9 preset-tonal-surface"
+                                  onclick={() => (openDnfSelectorBookId = null)}
+                                >Cancel</button>
+                              </div>
+                            </form>
+                          {/if}
+                              {#if book.series_name?.trim()}
+                                <form
+                                  method="POST"
+                                  action="?/muteSeries"
+                                  use:enhance={setPending(
+                                    `mute-series-${book.id}`,
+                                    optimisticMuteSeries(book.series_name, book.author, () => close(true)),
+                                  )}
+                                >
+                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                  <input type="hidden" name="series" value={book.series_name} />
+                                  {#if book.author.trim()}<input type="hidden" name="author" value={book.author} />{/if}
+                                  <button
+                                    type="submit"
+                                    data-card-action="mute-series"
+                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
+                                    aria-label={`Mute series ${book.series_name}`}
+                                    aria-busy={isPending(`mute-series-${book.id}`)}
+                                  >{#if isPending(`mute-series-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute series</button>
+                                </form>
+                              {/if}
+                              {#each book.genres.slice(0, 2) as genre (genre)}
+                                {@const genreKey = canonicalGenreKey(genre)}
+                                <form
+                                  method="POST"
+                                  action="?/muteGenre"
+                                  use:enhance={setPending(
+                                    `mute-genre-${book.id}-${genreKey}`,
+                                    optimisticMuteGenre(genre, () => close(true)),
+                                  )}
+                                >
+                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                  <input type="hidden" name="genre" value={genre} />
+                                  <button
+                                    type="submit"
+                                    data-card-action="mute-genre"
+                                    data-mute-genre={genre}
+                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
+                                    aria-label={`Mute genre ${genre}`}
+                                    aria-busy={isPending(`mute-genre-${book.id}-${genreKey}`)}
+                                  >{#if isPending(`mute-genre-${book.id}-${genreKey}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute {genre}</button>
+                                </form>
+                              {/each}
+                          {#if book.author.trim()}
+                            {@const primaryBookAuthor = extractPrimaryFollowedAuthor(book.author)}
+                            {@const cardAuthorFollowed = isAuthorFollowed(book.author, followedAuthorKeys)}
+                            {@const matchedCardFollowed = findMatchedFollowedAuthor(book.author, followedAuthors)}
+                            {@const unfollowTargetKey = matchedCardFollowed?.key ?? primaryBookAuthor?.key ?? book.author}
+                            {@const unfollowTargetName = matchedCardFollowed?.name ?? primaryBookAuthor?.name ?? book.author}
+                            <div class="mt-3 space-y-2 border-t border-surface-200-800 pt-3">
+                              {#if cardAuthorFollowed}
+                                <form
+                                  method="POST"
+                                  action="?/unfollowAuthor"
+                                  use:enhance={setPending(
+                                    `unfollow-author-${book.id}`,
+                                    optimisticUnfollowAuthor(
+                                      unfollowTargetKey,
+                                      () => close(true),
+                                    ),
+                                  )}
+                                >
+                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                  <input type="hidden" name="key" value={unfollowTargetKey} />
+                                  <input type="hidden" name="name" value={unfollowTargetName} />
+                                  <button
+                                    type="submit"
+                                    data-card-action="unfollow-author"
+                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-primary"
+                                    aria-label={`Unfollow author ${unfollowTargetName}`}
+                                    aria-busy={isPending(`unfollow-author-${book.id}`)}
+                                  >{#if isPending(`unfollow-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<UserMinus size={14} aria-hidden="true" />{/if} Unfollow author</button>
+                                </form>
+                              {:else}
+                                <form
+                                  method="POST"
+                                  action="?/followAuthor"
+                                  use:enhance={setPending(
+                                    `follow-author-${book.id}`,
+                                    optimisticFollowAuthor(book.author, () => close(true)),
+                                  )}
+                                >
+                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                  <input type="hidden" name="author" value={book.author} />
+                                  <button
+                                    type="submit"
+                                    data-card-action="follow-author"
+                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-primary"
+                                    aria-label={`Follow author ${book.author}`}
+                                    aria-busy={isPending(`follow-author-${book.id}`)}
+                                  >{#if isPending(`follow-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<UserPlus size={14} aria-hidden="true" />{/if} Follow author</button>
+                                </form>
+                              {/if}
+                              <form
+                                method="POST"
+                                action="?/muteAuthor"
+                                use:enhance={setPending(
+                                  `mute-author-${book.id}`,
+                                  optimisticMuteAuthor(book, () => close(true)),
+                                )}
+                              >
+                                <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                <input type="hidden" name="author" value={book.author} />
+                                <button
+                                  type="submit"
+                                  data-card-action="mute-author"
+                                  class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
+                                  aria-label={`Mute author ${book.author}`}
+                                  aria-busy={isPending(`mute-author-${book.id}`)}
+                                >{#if isPending(`mute-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute author</button>
+                              </form>
+                            </div>
+                          {/if}
+                        </div>
+                      {/snippet}
+                    </PopoverDialog>
+                  {:else}
+                    {#if isPastDecision}
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
+                    </form>
+                    <button
+                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
+                      type="button"
+                      data-card-action="mark-read"
+                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
+                      aria-label={`Mark Read: ${book.title} by ${book.author}`}
+                      aria-busy={markReadChunkLoadingBookId === book.id || undefined}
+                      onclick={() => openMarkRead(book)}
+                    >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} title={isBookRestorable(book) ? "Return to Discover" : disabledRestoreMessage(book)} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return</button>
+                    </form>
+                    {/if}
+                    <button
+                      type="button"
+                      data-card-action="details"
+                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                      aria-label={`Details for ${book.title}`}
+                      aria-haspopup="dialog"
+                      onclick={() => openBookDetails(book.id)}
+                    ><SlidersHorizontal size={15} aria-hidden="true" /> Details</button>
+                  {/if}
                 </div>
                 {#if librarrChunkError && librarrChunkErrorBook?.id === book.id && librarrConnected}
                   <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -19462,6 +18466,7 @@
                       {#if synopsisText}<p class="text-reflow text-sm leading-6 text-surface-800-200">{synopsisText}</p>{/if}
                 {@render bookRationale()}
                       <div class="flex flex-wrap items-center gap-2">
+                    {#if !isPastDecision}
                     <button
                       in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
                       type="button"
@@ -19478,6 +18483,14 @@
                           }),
                         )}
                     ><Sparkles size={15} aria-hidden="true" /> Find similar</button>
+                    {/if}
+                    {#if view === "decisions" && (book.status === "maybe_later")}
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`pass-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" /><button type="submit" data-card-action="pass" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} aria-disabled={isPending(`pass-${book.id}`)} aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={15} />{/if} Pass</button>
+                    </form>
+                    {/if}
+                    {#if view === "saved" || book.status === "maybe_later" || book.status === "rejected"}
                     <button
                       in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }}
                       type="button"
@@ -19489,6 +18502,8 @@
                       aria-busy={isPending(`dnf-${book.id}`)}
                       onclick={() => toggleDnfSelector(book.id)}
                     >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
+                    {/if}
+                    {#if view === "saved"}
                     {#if librarrConnected}
                       {#if book.status === "saved"}
                         <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/importLibrar" onsubmit={() => setTimeout(closeBookDetails)} use:enhance={setPending(`import-${book.id}`, optimisticImport)}>
@@ -19516,16 +18531,45 @@
                       onSuccess={announceActionSuccess}
                       onError={announceActionError}
                     />
+                    {/if}
                     <ExternalLookupControl
                       book={book}
                       templates={externalLinkTemplates}
-                      controlId={`shortlist-${book.id}`}
+                      controlId={`${view}-${book.id}`}
                       onManageLinks={() => leaveBookDetails(goToExternalLinksSettings)}
                       class="ml-auto"
                     />
                       </div>
+                {#if isPastDecision && !isBookRestorable(book)}
+                  <p class="text-xs leading-5 text-surface-700-300">{disabledRestoreMessage(book)}</p>
+                {/if}
+                {#if view === "discover" && (book.awards?.length ?? 0) > 0}
+                  <div class="flex flex-wrap items-center gap-1.5 pt-1" data-discover-book-awards={book.id}>
+                    {#each book.awards as award (award.id)}
+                      <span
+                        data-book-award-badge={`discover-${book.id}-${award.id}`}
+                        data-award-honor-level={award.honor_level}
+                        class="inline-flex min-h-8 max-w-full items-center rounded-lg border border-warning-500/45 px-2.5 py-0.5 text-xs font-medium preset-tonal-warning text-warning-950-50"
+                      >
+                        <span class="truncate max-w-56">{formatAwardBadgeText(award)}</span>
+                      </span>
+                    {/each}
+                  </div>
+                {/if}
                 {@render bookDnfForm()}
                     </div>
+                {#if view !== "saved"}
+                    <section class="flex flex-col gap-3 border-t border-surface-300-700/50 pt-4" aria-label="Your edits">
+                {@render bookNote()}
+                {@render bookCoverPicker()}
+                    </section>
+                {:else}
+                  {@const bookOwned = Boolean(book.owned)}
+                  {@const bookFormat = normalizeBookFormat(book.book_format) ?? ""}
+                  {@const bookMetaPending = pendingBookMetadataIds.has(book.id)}
+                  {@const bookMetaError = bookMetadataErrors[book.id] ?? ""}
+                  {@const showBookAudioDuration =
+                    bookFormat === "audiobook" || book.audio_minutes != null}
                     <section class="border-t border-surface-300-700/50 pt-4">
                       <h3 class="mb-3 text-sm font-semibold text-surface-950-50">Notes</h3>
                 <div class="flex flex-col gap-3">
@@ -20080,467 +19124,9 @@
                     <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{bookMetaError}</p>
                   {/if}
                     </section>
+                {/if}
                   </BookDetailsModal>
                 {/if}
-              {:else}
-              <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-surface-600-400 sm:text-sm">
-                {@render bookSelect()}
-                {@render bookBadges()}
-                </div>
-                <div class="min-w-0">
-                  <h2 class="text-reflow text-2xl font-semibold tracking-tight text-surface-950-50 sm:text-3xl">{book.title}</h2>
-                  {#if book.author}
-                    {@const bookAuthorFollowed = isAuthorFollowed(book.author, followedAuthorKeys)}
-                    <div class="mt-1 flex flex-wrap items-center gap-2 text-base text-surface-700-300">
-                      <button
-                        type="button"
-                        data-author-search
-                        data-author-backlist-trigger
-                        class="group focus-ring inline-flex min-h-8 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-left text-base text-surface-700-300 transition-colors hover:text-primary-600-400"
-                        aria-label={`View backlist for ${book.author}`}
-                        title={`View all books by ${book.author}`}
-                        onclick={(event) => openAuthorBacklistModal(book.author, event.currentTarget)}
-                      ><span class="text-reflow">{book.author}</span><BookOpen size={14} class="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" /></button>
-                      {#if bookAuthorFollowed}
-                        <span
-                          class="badge badge-sm preset-tonal-primary inline-flex items-center gap-1"
-                          data-following-author-badge
-                        ><Check size={12} aria-hidden="true" /><span>Following</span></span>
-                      {/if}
-                    </div>
-                  {/if}
-                {@render bookAuthor()}
-                {@render bookFacts()}
-                </div>
-                {@render bookWarnings()}
-                {#if synopsisText}
-                  <div class="space-y-1">
-                    <p
-                      id={`book-synopsis-${book.id}`}
-                      use:measureSynopsisOverflow={book.id}
-                      class={`text-sm leading-6 text-surface-800-200 sm:text-base ${synopsisExpanded ? "" : "line-clamp-3"}`}
-                    >{synopsisText}</p>
-                    {#if showSynopsisToggle}
-                      <button
-                        type="button"
-                        class="focus-ring inline-flex min-h-8 items-center text-sm font-medium text-secondary-700-300 underline decoration-secondary-500/60 underline-offset-4 hover:text-secondary-900-100"
-                        aria-expanded={synopsisExpanded}
-                        aria-controls={`book-synopsis-${book.id}`}
-                        onclick={() => toggleSynopsis(book.id)}
-                      >{synopsisExpanded ? "Show less" : "Read full summary"}</button>
-                    {/if}
-                  </div>
-                {/if}
-                {@render bookRationale()}
-                {#if view === "discover" && (book.awards?.length ?? 0) > 0}
-                  <div class="flex flex-wrap items-center gap-1.5 pt-1" data-discover-book-awards={book.id}>
-                    {#each book.awards as award (award.id)}
-                      <span
-                        data-book-award-badge={`discover-${book.id}-${award.id}`}
-                        data-award-honor-level={award.honor_level}
-                        class="inline-flex min-h-8 max-w-full items-center rounded-lg border border-warning-500/45 px-2.5 py-0.5 text-xs font-medium preset-tonal-warning text-warning-950-50"
-                      >
-                        <span class="truncate max-w-56">{formatAwardBadgeText(award)}</span>
-                      </span>
-                    {/each}
-                  </div>
-                {/if}
-                {@render bookCoverPicker()}
-                {@render bookNote()}
-                <div class="mt-auto flex flex-wrap items-center gap-2 pt-0.5">
-                  {#if book.status === "recommended"}
-                    {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr</button>{/if}
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
-                    </form>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`pass-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="pass" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} title="Pass" aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={16} />{/if}</button>
-                    </form>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`later-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="maybe_later" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="later" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Maybe later on ${book.title}`} title="Maybe later — never expires; hides from Discover and digests until you act on it in History" aria-busy={isPending(`later-${book.id}`)}>{#if isPending(`later-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Clock size={16} />{/if}</button>
-                    </form>
-                    <button
-                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(4, 20) }}
-                      type="button"
-                      data-card-action="find-similar"
-                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
-                      aria-label={`Find similar books to ${book.title} by ${book.author}`}
-                      onclick={() =>
-                        selectDiscoverSimilar({
-                          entityType: "candidate",
-                          entityId: book.id,
-                          title: book.title,
-                          author: book.author,
-                        })}
-                    ><Sparkles size={15} aria-hidden="true" /> Find similar</button>
-                    <ExternalLookupControl
-                      book={book}
-                      templates={externalLinkTemplates}
-                      controlId={`discover-${book.id}`}
-                      onManageLinks={goToExternalLinksSettings}
-                    />
-                    <PopoverDialog
-                      bind:open={() => openReadMenuId === book.id, (next) => {
-                        if (next) openReadMenuId = book.id;
-                        else if (openReadMenuId === book.id) openReadMenuId = null;
-                      }}
-                      topLayer
-                      panelId={`read-menu-panel-${book.id}`}
-                      class="relative ml-auto shrink-0"
-                      triggerClass="btn btn-icon btn-xs min-h-8 min-w-8 preset-tonal-surface"
-                      triggerLabel={`More options for ${book.title}`}
-                      triggerTitle="More options"
-                      triggerCardAction="read-menu"
-                      triggerBusy={markReadChunkLoadingBookId === book.id}
-                      dialogLabel={`More options for ${book.title}`}
-                      panelClass="fixed left-0 top-0 right-auto bottom-auto z-50 m-0 min-w-0 w-[min(14rem,calc(100vw-2rem))] overflow-x-hidden overflow-y-auto rounded-container border border-surface-200-800 preset-filled-surface-50-950 p-3 text-left normal-case shadow-xl"
-                    >
-                      {#snippet trigger()}
-                        {#if markReadChunkLoadingBookId === book.id}
-                          <RefreshCw size={15} class="animate-spin" aria-hidden="true" />
-                        {:else}
-                          <EllipsisVertical size={15} aria-hidden="true" />
-                        {/if}
-                      {/snippet}
-                      {#snippet children({ close, panelId })}
-                        <div use:positionReadMenu={{ open: openReadMenuId === book.id, panelId }}>
-                          <p class="text-reflow text-sm font-semibold text-surface-950-50">Already read this?</p>
-                          <button
-                            type="button"
-                            class="btn btn-sm btn-reflow mt-3 min-h-10 w-full preset-filled-primary-500"
-                            aria-label={`Mark Read: ${book.title} by ${book.author}`}
-                            onclick={() => {
-                              close(true);
-                              openMarkRead(book, { historical: true });
-                            }}
-                          ><BookOpen size={14} aria-hidden="true" /> Mark Read</button>
-                          <button
-                            type="button"
-                            data-card-action="dnf"
-                            class="btn btn-sm btn-reflow mt-2 min-h-10 w-full preset-tonal-warning"
-                            aria-label={`Did not finish: ${book.title} by ${book.author}`}
-                            aria-expanded={openDnfSelectorBookId === book.id}
-                            aria-busy={isPending(`dnf-${book.id}`)}
-                            onclick={() => toggleDnfSelector(book.id)}
-                          >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<BookX size={14} aria-hidden="true" />{/if} Did not finish</button>
-                          {#if openDnfSelectorBookId === book.id}
-                            <form
-                              method="POST"
-                              action="?/decide"
-                              data-dnf-reason-form={book.id}
-                              class="mt-2 space-y-2.5 rounded-lg border border-surface-300-700/70 bg-surface-100-900/70 p-2.5"
-                              use:enhance={setPending(`dnf-${book.id}`, (formData) => {
-                                close(true);
-                                return optimisticDecision(formData);
-                              })}
-                            >
-                              <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                              <input type="hidden" name="id" value={book.id} />
-                              <input type="hidden" name="status" value="dnf" />
-                              {#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}
-                              {#if dnfDraftReason}<input type="hidden" name="dnf_reason" value={dnfDraftReason} />{/if}
-                              <input type="hidden" name="affects_taste" value={String(dnfDraftAffectsTaste)} />
-                              <p class="text-xs font-medium text-surface-700-300">Why did you stop? (optional)</p>
-                              <div class="flex flex-wrap gap-1.5" role="group" aria-label="Did not finish reason">
-                                {#each DNF_REASON_OPTIONS as option (option.value)}
-                                  <button
-                                    type="button"
-                                    data-dnf-reason-option={option.value}
-                                    aria-pressed={dnfDraftReason === option.value}
-                                    class={`btn btn-sm min-h-8 px-2.5 text-xs ${dnfDraftReason === option.value ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
-                                    onclick={() => selectDnfDraftReason(option.value)}
-                                  >{option.label}</button>
-                                {/each}
-                              </div>
-                              <div class="flex items-center justify-between gap-2 pt-0.5">
-                                <span class="text-xs text-surface-700-300">
-                                  {dnfDraftAffectsTaste ? "Counts against taste profile" : "Neutral pause (revisit later)"}
-                                </span>
-                                <button
-                                  type="button"
-                                  data-dnf-affects-taste-toggle
-                                  aria-pressed={dnfDraftAffectsTaste}
-                                  aria-label="Affects taste recommendations"
-                                  class={`btn btn-sm min-h-8 px-2.5 text-xs ${dnfDraftAffectsTaste ? "preset-filled-warning-500" : "preset-tonal-secondary"}`}
-                                  onclick={() => (dnfDraftAffectsTaste = !dnfDraftAffectsTaste)}
-                                >{dnfDraftAffectsTaste ? "Taste: On" : "Taste: Off"}</button>
-                              </div>
-                              <div class="flex flex-wrap items-center gap-2 pt-0.5">
-                                <button
-                                  type="submit"
-                                  data-dnf-submit={book.id}
-                                  class="btn btn-sm btn-reflow min-h-9 flex-1 preset-filled-warning-500"
-                                  aria-disabled={isPending(`dnf-${book.id}`)}
-                                  aria-busy={isPending(`dnf-${book.id}`)}
-                                >Save Did not finish</button>
-                                <button
-                                  type="button"
-                                  class="btn btn-sm min-h-9 preset-tonal-surface"
-                                  onclick={() => (openDnfSelectorBookId = null)}
-                                >Cancel</button>
-                              </div>
-                            </form>
-                          {/if}
-                              {#if book.series_name?.trim()}
-                                <form
-                                  method="POST"
-                                  action="?/muteSeries"
-                                  use:enhance={setPending(
-                                    `mute-series-${book.id}`,
-                                    optimisticMuteSeries(book.series_name, book.author, () => close(true)),
-                                  )}
-                                >
-                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                                  <input type="hidden" name="series" value={book.series_name} />
-                                  {#if book.author.trim()}<input type="hidden" name="author" value={book.author} />{/if}
-                                  <button
-                                    type="submit"
-                                    data-card-action="mute-series"
-                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
-                                    aria-label={`Mute series ${book.series_name}`}
-                                    aria-busy={isPending(`mute-series-${book.id}`)}
-                                  >{#if isPending(`mute-series-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute series</button>
-                                </form>
-                              {/if}
-                              {#each book.genres.slice(0, 2) as genre (genre)}
-                                {@const genreKey = canonicalGenreKey(genre)}
-                                <form
-                                  method="POST"
-                                  action="?/muteGenre"
-                                  use:enhance={setPending(
-                                    `mute-genre-${book.id}-${genreKey}`,
-                                    optimisticMuteGenre(genre, () => close(true)),
-                                  )}
-                                >
-                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                                  <input type="hidden" name="genre" value={genre} />
-                                  <button
-                                    type="submit"
-                                    data-card-action="mute-genre"
-                                    data-mute-genre={genre}
-                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
-                                    aria-label={`Mute genre ${genre}`}
-                                    aria-busy={isPending(`mute-genre-${book.id}-${genreKey}`)}
-                                  >{#if isPending(`mute-genre-${book.id}-${genreKey}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute {genre}</button>
-                                </form>
-                              {/each}
-                          {#if book.author.trim()}
-                            {@const primaryBookAuthor = extractPrimaryFollowedAuthor(book.author)}
-                            {@const cardAuthorFollowed = isAuthorFollowed(book.author, followedAuthorKeys)}
-                            {@const matchedCardFollowed = findMatchedFollowedAuthor(book.author, followedAuthors)}
-                            {@const unfollowTargetKey = matchedCardFollowed?.key ?? primaryBookAuthor?.key ?? book.author}
-                            {@const unfollowTargetName = matchedCardFollowed?.name ?? primaryBookAuthor?.name ?? book.author}
-                            <div class="mt-3 space-y-2 border-t border-surface-200-800 pt-3">
-                              {#if cardAuthorFollowed}
-                                <form
-                                  method="POST"
-                                  action="?/unfollowAuthor"
-                                  use:enhance={setPending(
-                                    `unfollow-author-${book.id}`,
-                                    optimisticUnfollowAuthor(
-                                      unfollowTargetKey,
-                                      () => close(true),
-                                    ),
-                                  )}
-                                >
-                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                                  <input type="hidden" name="key" value={unfollowTargetKey} />
-                                  <input type="hidden" name="name" value={unfollowTargetName} />
-                                  <button
-                                    type="submit"
-                                    data-card-action="unfollow-author"
-                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-primary"
-                                    aria-label={`Unfollow author ${unfollowTargetName}`}
-                                    aria-busy={isPending(`unfollow-author-${book.id}`)}
-                                  >{#if isPending(`unfollow-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<UserMinus size={14} aria-hidden="true" />{/if} Unfollow author</button>
-                                </form>
-                              {:else}
-                                <form
-                                  method="POST"
-                                  action="?/followAuthor"
-                                  use:enhance={setPending(
-                                    `follow-author-${book.id}`,
-                                    optimisticFollowAuthor(book.author, () => close(true)),
-                                  )}
-                                >
-                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                                  <input type="hidden" name="author" value={book.author} />
-                                  <button
-                                    type="submit"
-                                    data-card-action="follow-author"
-                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-primary"
-                                    aria-label={`Follow author ${book.author}`}
-                                    aria-busy={isPending(`follow-author-${book.id}`)}
-                                  >{#if isPending(`follow-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<UserPlus size={14} aria-hidden="true" />{/if} Follow author</button>
-                                </form>
-                              {/if}
-                              <form
-                                method="POST"
-                                action="?/muteAuthor"
-                                use:enhance={setPending(
-                                  `mute-author-${book.id}`,
-                                  optimisticMuteAuthor(book, () => close(true)),
-                                )}
-                              >
-                                <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                                <input type="hidden" name="author" value={book.author} />
-                                <button
-                                  type="submit"
-                                  data-card-action="mute-author"
-                                  class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
-                                  aria-label={`Mute author ${book.author}`}
-                                  aria-busy={isPending(`mute-author-${book.id}`)}
-                                >{#if isPending(`mute-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute author</button>
-                              </form>
-                            </div>
-                          {/if}
-                        </div>
-                      {/snippet}
-                    </PopoverDialog>
-                  {:else if book.status === "maybe_later"}
-                    <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
-                    </form>
-                    <button
-                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
-                      type="button"
-                      data-card-action="mark-read"
-                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
-                      aria-label={`Mark Read: ${book.title} by ${book.author}`}
-                      aria-busy={markReadChunkLoadingBookId === book.id || undefined}
-                      onclick={() => openMarkRead(book)}
-                    >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`pass-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" /><button type="submit" data-card-action="pass" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} aria-disabled={isPending(`pass-${book.id}`)} aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={15} />{/if} Pass</button>
-                    </form>
-                    <button
-                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }}
-                      type="button"
-                      data-card-action="dnf"
-                      class={`btn btn-sm btn-reflow min-h-10 ${openDnfSelectorBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
-                      aria-label={`Did not finish: ${book.title} by ${book.author}`}
-                      aria-expanded={openDnfSelectorBookId === book.id}
-                      aria-disabled={isPending(`dnf-${book.id}`)}
-                      aria-busy={isPending(`dnf-${book.id}`)}
-                      onclick={() => toggleDnfSelector(book.id)}
-                    >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(4, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
-                    </form>
-                    <ExternalLookupControl
-                      book={book}
-                      templates={externalLinkTemplates}
-                      controlId={`later-${book.id}`}
-                      onManageLinks={goToExternalLinksSettings}
-                    />
-                    {#if !isBookRestorable(book)}
-                      <p class="w-full text-xs leading-5 text-surface-700-300">
-                        {disabledRestoreMessage(book)}
-                      </p>
-                    {/if}
-                  {:else if book.status === "rejected"}
-                    <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
-                    </form>
-                    <button
-                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
-                      type="button"
-                      data-card-action="mark-read"
-                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
-                      aria-label={`Mark Read: ${book.title} by ${book.author}`}
-                      aria-busy={markReadChunkLoadingBookId === book.id || undefined}
-                      onclick={() => openMarkRead(book)}
-                    >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
-                    <button
-                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }}
-                      type="button"
-                      data-card-action="dnf"
-                      class={`btn btn-sm btn-reflow min-h-10 ${openDnfSelectorBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
-                      aria-label={`Did not finish: ${book.title} by ${book.author}`}
-                      aria-expanded={openDnfSelectorBookId === book.id}
-                      aria-disabled={isPending(`dnf-${book.id}`)}
-                      aria-busy={isPending(`dnf-${book.id}`)}
-                      onclick={() => toggleDnfSelector(book.id)}
-                    >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
-                    </form>
-                    <ExternalLookupControl
-                      book={book}
-                      templates={externalLinkTemplates}
-                      controlId={`rejected-${book.id}`}
-                      onManageLinks={goToExternalLinksSettings}
-                    />
-                    {#if !isBookRestorable(book)}
-                      <p class="w-full text-xs leading-5 text-surface-700-300">
-                        {disabledRestoreMessage(book)}
-                      </p>
-                    {/if}
-                  {:else if book.status === "dnf"}
-                    <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
-                    </form>
-                    <button
-                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
-                      type="button"
-                      data-card-action="mark-read"
-                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
-                      aria-label={`Mark Read: ${book.title} by ${book.author}`}
-                      aria-busy={markReadChunkLoadingBookId === book.id || undefined}
-                      onclick={() => openMarkRead(book)}
-                    >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
-                    </form>
-                    <ExternalLookupControl
-                      book={book}
-                      templates={externalLinkTemplates}
-                      controlId={`dnf-${book.id}`}
-                      onManageLinks={goToExternalLinksSettings}
-                    />
-                    {#if !isBookRestorable(book)}
-                      <p class="w-full text-xs leading-5 text-surface-700-300">
-                        {disabledRestoreMessage(book)}
-                      </p>
-                    {/if}
-                  {/if}
-                </div>
-                {@render bookDnfForm()}
-                {#if librarrChunkError && librarrChunkErrorBook?.id === book.id && librarrConnected}
-                  <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    <InlineAlert size="sm" message={librarrChunkError} />
-                    <button
-                      type="button"
-                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
-                      onclick={retryLibrarrSearch}
-                    >
-                      <RefreshCw size={14} /> Try again
-                    </button>
-                  </div>
-                {/if}
-                {#if markReadChunkError && markReadChunkErrorRequest?.book.id === book.id}
-                  <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    <InlineAlert size="sm" message={markReadChunkError} />
-                    <button
-                      type="button"
-                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
-                      onclick={retryMarkRead}
-                    >
-                      <RefreshCw size={14} /> Try again
-                    </button>
-                  </div>
-                {/if}
-              {/if}
               </div>
                   </article>
             </div>
@@ -20865,6 +19451,7 @@
             {bookRelationships}
             onRefreshBookRelationships={() => loadBookRelationships()}
             {focusReadId}
+            detailsNotice={transientNotice ? { id: transientNotice.id, message: transientNotice.message, isError: formIsError } : null}
             onReadFocused={() => (focusReadId = null)}
             onClearSearch={() => clearFiltersForView("decisions")}
             onNavigateToLinkedBook={navigateToLinkedBook}
@@ -20935,7 +19522,7 @@
         immediate={true}
         contextKey={`shortlist-position-${shortlistPositionAnnouncementSeq}`}
         announceOnMount={true}
-        paused={activeView !== "saved" || compareModalOpen}
+        paused={activeView !== "saved"}
       />
       <StatusRegion
         message={shortlistChecklistAnnouncement}
@@ -21172,33 +19759,11 @@
           ></span>{/if}</button
       >{/each}
   </nav>
-  {#if compareModalOpen && comparedBooks.length >= MIN_COMPARE_BOOKS && BookCompareModalComponent}
-    {@const BookCompareModal = BookCompareModalComponent}
-    <BookCompareModal
-      open={compareModalOpen}
-      books={comparedBooks}
-      shortlistPositionsById={globalShortlistPositionById}
-      today={todayIsoDate}
-      speedPreferences={readingSpeedPreferences}
-      pendingPosition={pendingShortlistPosition}
-      actionError={compareModalError}
-      statusAnnouncement={shortlistPositionAnnouncement}
-      statusAnnouncementKey={`shortlist-position-${shortlistPositionAnnouncementSeq}`}
-      opener={compareModalOpener}
-      fallback={resolveShortlistCompareFallback}
-      onMoveToTop={handleCompareMoveToTop}
-      onMarkRead={handleCompareMarkRead}
-      onRemoveBook={removeBookFromCompare}
-      onClose={closeBookCompareModal}
-    />
-  {/if}
   {#if bracketModalOpen && ShortlistBracketModalComponent}
     {@const ShortlistBracketModal = ShortlistBracketModalComponent}
     <ShortlistBracketModal
       open={bracketModalOpen}
       shortlistBooks={shortlistBooks}
-      initialSelectedBooks={bracketSelectedBooks}
-      launchMode={bracketModalLaunchMode}
       shortlistPositionsById={globalShortlistPositionById}
       today={todayIsoDate}
       speedPreferences={readingSpeedPreferences}

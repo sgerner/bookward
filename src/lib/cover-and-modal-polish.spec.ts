@@ -103,7 +103,7 @@ describe("cover proportions, intrinsic image sizes, and modal viewports", () => 
     }
   });
 
-  it("mounts a single 2:3 top-aligned cover per card, filling the column only on short shortlist cards", () => {
+  it("mounts a single cover per card that fills the column of an equal-height card", () => {
     const source = readTemplate("../routes/+page.svelte");
     const ast = parse(source, { modern: true }).fragment;
 
@@ -128,9 +128,7 @@ describe("cover proportions, intrinsic image sizes, and modal viewports", () => 
         node.end >= bookLoop.end,
     ).at(-1);
     expect(cardGridSection).toBeDefined();
-    expect(source.slice(cardGridSection!.start, bookLoop.start)).toContain(
-      'view === "saved" ? "" : "lg:items-start"',
-    );
+    expect(source.slice(cardGridSection!.start, bookLoop.start)).not.toContain("items-start");
 
     const cardArticles = collectNodes(
       bookLoop.body,
@@ -146,9 +144,7 @@ describe("cover proportions, intrinsic image sizes, and modal viewports", () => 
     expect(hasAttribute(cardImages[0], "onerror")).toBe(true);
 
     const cardSnippet = source.slice(cardArticles[0].start, cardArticles[0].end);
-    expect(cardSnippet).toContain(
-      'view === "saved" ? "sm:min-h-60 sm:self-stretch" : "aspect-[2/3] self-start"',
-    );
+    expect(cardSnippet).toContain('class="sm:min-h-60 sm:self-stretch"');
     expect(cardSnippet).toContain("blur-[2px]");
     expect(cardSnippet).toContain("sm:blur-none");
   });

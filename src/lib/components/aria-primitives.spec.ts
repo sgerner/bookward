@@ -196,18 +196,6 @@ describe('ChipToggle primitive', () => {
 				`${label} must not use single-color 500 focus outlines`,
 			).not.toMatch(/focus-visible:outline-(primary|secondary|tertiary|success|warning|error|surface)-500\b/);
 		}
-
-		const synopsisButtons = collectAstElements(parse(pageSource, { modern: true }).fragment).filter(
-			(el) =>
-				el.type === 'RegularElement' &&
-				el.name === 'button' &&
-				el.attributes.some(
-					(attr) => attr.type === 'Attribute' && attr.name === 'aria-controls',
-				) &&
-				pageSource.slice(el.start, el.end).includes('Read full summary'),
-		);
-		expect(synopsisButtons).toHaveLength(1);
-		expect(getStaticAttr(synopsisButtons[0], 'class')).toContain('focus-ring');
 	});
 });
 

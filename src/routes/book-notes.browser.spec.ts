@@ -482,8 +482,12 @@ describe("inline personal note editor and local note search on Shortlist and His
     }>(`(async () => {
       await window.__bookNotesHarness.goToView('decisions');
       await new Promise((r) => setTimeout(r, 60));
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(301);
       const note301 = document.querySelector('[data-book-note-display="301"] p')?.textContent?.trim() ?? '';
+      await openDetails(302);
       const hasAdd302 = Boolean(document.querySelector('[data-add-book-note="302"]'));
+      document.querySelector('[data-book-details-close]').click();
       const input = document.querySelector('input[aria-label="Search past decisions"]');
       input.value = 'book club';
       input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -502,6 +506,8 @@ describe("inline personal note editor and local note search on Shortlist and His
     }>(`(async () => {
       await window.__bookNotesHarness.goToView('discover');
       await new Promise((r) => setTimeout(r, 60));
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(101);
       return {
         cardIds: Array.from(document.querySelectorAll('[data-book-card]')).map((el) => Number(el.getAttribute('data-book-card'))),
         noteControlCount: document.querySelectorAll('[data-add-book-note], [data-book-note-display], [data-book-note-form]').length,

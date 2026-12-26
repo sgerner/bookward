@@ -151,7 +151,7 @@ function basePageData(overrides: Record<string, unknown> = {}) {
 }
 
 describe("recommendation card presentation", () => {
-  it("renders inline clamped synopsis, Read full summary toggle, one-decimal Rank badge, and clean explanation list in Discover", () => {
+  it("keeps Discover cards to a clamped synopsis, a one-decimal Rank badge and a Details button, and names each author once", () => {
     mockedView = "discover";
     const { body } = render(Page, {
       props: {
@@ -174,22 +174,14 @@ describe("recommendation card presentation", () => {
     expect(body).not.toContain("Rank 81.24");
     expect(body).not.toContain("Rank 81.25");
     expect(body).toContain("A lone human emissary is sent to Winter");
-    expect(body).toContain("line-clamp-3");
-    expect(body).toContain("Read full summary");
-    expect(body).toContain("Why this might be for you");
-    expect(body).not.toContain("Book summary");
-    expect(body).toMatch(/<ul[^>]*>[\s\S]*<li>Similar to "The Dispossessed" \(5★\)<\/li>/);
-    expect(body).toContain(
-      "<li>Lowered after appearing on several recent days without a decision</li>",
-    );
-
-    // Inline synopsis appears before the collapsible rationale disclosure.
-    expect(body.indexOf("A lone human emissary is sent to Winter")).toBeLessThan(
-      body.indexOf("Why this might be for you"),
-    );
+    expect(body).toContain("line-clamp-2");
+    expect(body.match(/data-card-action="details"/g)).toHaveLength(2);
+    expect(body.match(/data-author-search/g)).toHaveLength(2);
+    // The rationale and genre filters live in the Details dialog.
+    expect(body).not.toContain("Why this might be for you");
   });
 
-  it("renders status-appropriate rationale headings on Passed and Maybe later cards", () => {
+  it("labels Passed and Maybe later cards with their decision and rank", () => {
     mockedView = "decisions";
     const { body } = render(Page, {
       props: { data: basePageData() as never, form: null },
@@ -197,12 +189,11 @@ describe("recommendation card presentation", () => {
 
     expect(body).toContain("Passed Book");
     expect(body).toContain("Rank 74.0");
-    expect(body).toContain("Why Bookward showed this");
+    expect(body).toContain(">Passed</span>");
 
     expect(body).toContain("Deferred Book");
     expect(body).toContain("Rank 88.6");
-    expect(body).toContain("Why Bookward suggested this");
-    expect(body).not.toContain("Book summary");
+    expect(body).toContain(">Maybe later</span>");
     expect(body).not.toContain('name="run_id"');
   });
 
@@ -273,45 +264,6 @@ describe("recommendation card presentation", () => {
     expect(body).toContain(
       "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read.",
     );
-  });
-
-  it("renders a read-only series badge alongside clean topical genre chips on Discover cards when series_label is present", () => {
-    mockedView = "discover";
-    const { body } = render(Page, {
-      props: {
-        data: basePageData({
-          books: [
-            sampleBook({
-              id: 301,
-              title: "Caliban's War",
-              series_label: "The Expanse #2",
-              genres: ["Science fiction", "Space opera"],
-            }),
-            sampleBook({
-              id: 302,
-              title: "Hell Bent",
-              series_label: "Alex Stern",
-              genres: ["Fantasy", "Dark academia"],
-            }),
-            sampleBook({
-              id: 303,
-              title: "Standalone Novel",
-              series_label: null,
-              genres: ["Literary fiction"],
-            }),
-          ],
-        }) as never,
-        form: null,
-      },
-    });
-
-    const badgeMatches = body.match(/data-series-badge/g) ?? [];
-    expect(badgeMatches).toHaveLength(2);
-    expect(body).toContain("The Expanse #2");
-    expect(body).toContain("Alex Stern");
-    expect(body).toContain("Space opera");
-    expect(body).toContain("Dark academia");
-    expect(body).not.toContain("series:alex_stern");
   });
 
   it("suppresses the Upcoming badge on decision archive cards for reissued classics with verified first_publication_year", () => {

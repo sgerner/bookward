@@ -41,17 +41,6 @@ export type UndoMutedGenre = {
 	name: string;
 };
 
-export type UndoBulkEdit = {
-	key: string;
-	tagSnapshots: Array<{
-		id: number;
-		tags: string[];
-		original_language?: string | null;
-		country?: string | null;
-	}>;
-	decisions?: UndoDecisionItem[];
-};
-
 export type UndoBanner = {
 	key: string;
 	decisions: UndoDecisionItem[];
@@ -59,7 +48,6 @@ export type UndoBanner = {
 	followedAuthor?: UndoFollowedAuthor;
 	mutedSeries?: UndoMutedSeries;
 	mutedGenre?: UndoMutedGenre;
-	bulkEditUndo?: UndoBulkEdit;
 	id?: number;
 	undo_id?: number;
 	message: string;
@@ -85,7 +73,6 @@ export type NotificationFormPayload = {
 	undo_followed_author?: UndoFollowedAuthor;
 	undo_muted_series?: UndoMutedSeries;
 	undo_muted_genre?: UndoMutedGenre;
-	undo_bulk_edit?: UndoBulkEdit;
 	undo_label?: string;
 	profileId?: string;
 } | null | undefined;
@@ -115,23 +102,6 @@ function formatNarrowedBulkBannerCopy(
 }
 
 function buildNarrowedBanner(banner: UndoBanner, remaining: UndoDecisionItem[]): UndoBanner | null {
-	if (banner.bulkEditUndo) {
-		const nextBulkEdit: UndoBulkEdit = {
-			...banner.bulkEditUndo,
-			...(remaining.length ? { decisions: remaining } : {})
-		};
-		if (!remaining.length) {
-			delete nextBulkEdit.decisions;
-		}
-		if (!remaining.length && !nextBulkEdit.tagSnapshots.length) {
-			return null;
-		}
-		return {
-			...banner,
-			decisions: remaining,
-			bulkEditUndo: nextBulkEdit
-		};
-	}
 	if (!remaining.length) return null;
 	const single = remaining.length === 1 ? remaining[0] : undefined;
 	const copy = formatNarrowedBulkBannerCopy(banner, remaining.length);
@@ -397,48 +367,6 @@ export function createNotificationChannels(
 						...(resolvedProfileId ? { profileId: resolvedProfileId } : {})
 					};
 					const pruned = undoBanners.filter((banner) => banner.key !== bannerKey);
-					undoBanners = [nextBanner, ...pruned].slice(0, maxUndoBanners);
-					announcedUndo = nextBanner;
-					emit();
-					return;
-				}
-				const bulkEditUndo = form.undo_bulk_edit;
-				if (
-					bulkEditUndo?.key?.trim() &&
-					(bulkEditUndo.tagSnapshots.length > 0 || (bulkEditUndo.decisions?.length ?? 0) > 0)
-				) {
-					const resolvedProfileId = formProfileId ?? activeProfileId;
-					const bannerKey = bulkEditUndo.key.trim();
-					const nextBanner: UndoBanner = {
-						key: bannerKey,
-						decisions: bulkEditUndo.decisions ?? [],
-						bulkEditUndo: {
-							key: bannerKey,
-							tagSnapshots: bulkEditUndo.tagSnapshots.map((snap) => ({
-								id: snap.id,
-								tags: [...snap.tags],
-								...(Object.prototype.hasOwnProperty.call(snap, "original_language")
-									? { original_language: snap.original_language ?? null }
-									: {}),
-								...(Object.prototype.hasOwnProperty.call(snap, "country")
-									? { country: snap.country ?? null }
-									: {})
-							})),
-							...(bulkEditUndo.decisions?.length ? { decisions: [...bulkEditUndo.decisions] } : {})
-						},
-						message: form.message.trim(),
-						undo_label: form.undo_label,
-						...(resolvedProfileId ? { profileId: resolvedProfileId } : {})
-					};
-					const touchedBookIds = new Set(
-						(bulkEditUndo.decisions ?? []).map((item) => item.id)
-					);
-					const pruned = undoBanners
-						.filter((banner) => banner.key !== bannerKey)
-						.map((banner) =>
-							touchedBookIds.size ? narrowBannerExcludingBooks(banner, touchedBookIds) : banner
-						)
-						.filter((banner): banner is UndoBanner => banner !== null);
 					undoBanners = [nextBanner, ...pruned].slice(0, maxUndoBanners);
 					announcedUndo = nextBanner;
 					emit();

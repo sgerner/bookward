@@ -1813,8 +1813,8 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
 
       const cardNote = (id) => {
         const card = document.querySelector('[data-book-card="' + id + '"]');
-        const note = card?.querySelector('p.text-xs');
-        return (note?.textContent || '').trim();
+        const restore = card?.querySelector('[data-card-action="restore"]');
+        return restore?.disabled ? restore.title : '';
       };
       const enabledRestoreIds = () =>
         Array.from(document.querySelectorAll('[data-book-card]'))
@@ -1942,7 +1942,7 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
       };
     })()`);
 
-    expect(report.passed501Actions).toEqual(["save", "mark-read", "dnf", "restore"]);
+    expect(report.passed501Actions).toEqual(["save", "mark-read", "restore", "details"]);
     expect(report.save501Primary).toBe(true);
     expect(report.restore501Tonal).toBe(true);
     expect(report.restore501Primary).toBe(false);

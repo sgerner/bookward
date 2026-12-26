@@ -18,33 +18,6 @@ export const MAX_BULK_CURATION_IDS = 100;
 
 export const BULK_CURATION_IDS_VALIDATION_MESSAGE = `Select between 1 and ${MAX_BULK_CURATION_IDS} books at a time.`;
 
-export type BulkRecommendationItemResult = {
-  id: number;
-  tags: string[];
-  previous_tags: string[];
-  original_language?: string | null;
-  previous_original_language?: string | null;
-  country?: string | null;
-  previous_country?: string | null;
-  status: string;
-  previous_status: string;
-  shortlist_position?: number | null;
-  previous_shortlist_position?: number | null;
-  decision_id: number | null;
-  changed: boolean;
-  capped_tags: string[];
-};
-
-export type BulkRecommendationsEditResponse = {
-  updated: number;
-  skipped: number;
-  capped_count: number;
-  items: BulkRecommendationItemResult[];
-  decisions: Array<{ id: number; decision_id: number }>;
-  positions: Array<{ id: number; shortlist_position: number }>;
-  job_id: string | null;
-};
-
 export type BulkReadingHistoryItemResult = {
   id: number;
   tags: string[];
@@ -67,13 +40,6 @@ export type BulkReadingHistoryEditResponse = {
   exclusion_changed_count: number;
   items: BulkReadingHistoryItemResult[];
   job_id: string | null;
-};
-
-export type BulkRecommendationRestoreItem = {
-  id: number;
-  tags: string[];
-  original_language?: string | null;
-  country?: string | null;
 };
 
 export type BulkReadingHistoryRestoreItem = {
@@ -149,55 +115,6 @@ export function parseBulkTagDeltaPayload(
   return parsePersonalTagsPayload(value);
 }
 
-export function parseBulkRecommendationRestoreItems(
-  value: unknown,
-):
-  | { ok: true; value: BulkRecommendationRestoreItem[] }
-  | { ok: false; message: string } {
-  if (
-    !Array.isArray(value) ||
-    value.length === 0 ||
-    value.length > MAX_BULK_CURATION_IDS
-  ) {
-    return { ok: false, message: BULK_CURATION_IDS_VALIDATION_MESSAGE };
-  }
-  const result: BulkRecommendationRestoreItem[] = [];
-  const seen = new Set<number>();
-  for (const raw of value) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      return { ok: false, message: "Invalid restore_items entry." };
-    }
-    const record = raw as Record<string, unknown>;
-    if (
-      typeof record.id !== "number" ||
-      !Number.isInteger(record.id) ||
-      record.id <= 0
-    ) {
-      return { ok: false, message: "Book IDs must be positive integers." };
-    }
-    const parsedTags = parsePersonalTagsPayload(record.tags ?? []);
-    if (!parsedTags.ok) return parsedTags;
-    const entry: BulkRecommendationRestoreItem = {
-      id: record.id,
-      tags: parsedTags.value,
-    };
-    if (Object.prototype.hasOwnProperty.call(record, "original_language")) {
-      const parsedLang = parseOriginalLanguagePayload(record.original_language);
-      if (!parsedLang.ok) return parsedLang;
-      entry.original_language = parsedLang.value;
-    }
-    if (Object.prototype.hasOwnProperty.call(record, "country")) {
-      const parsedCountry = parseCountryPayload(record.country);
-      if (!parsedCountry.ok) return parsedCountry;
-      entry.country = parsedCountry.value;
-    }
-    if (seen.has(record.id)) continue;
-    seen.add(record.id);
-    result.push(entry);
-  }
-  return { ok: true, value: result };
-}
-
 export function parseBulkReadingHistoryRestoreItems(
   value: unknown,
 ):
@@ -257,41 +174,6 @@ export function parseBulkReadingHistoryRestoreItems(
     result.push(entry);
   }
   return { ok: true, value: result };
-}
-
-export function normalizeBulkRecommendationResponse(
-  raw: BulkRecommendationsEditResponse,
-): BulkRecommendationsEditResponse {
-  return {
-    updated: Number(raw.updated ?? 0),
-    skipped: Number(raw.skipped ?? 0),
-    capped_count: Number(raw.capped_count ?? 0),
-    items: (raw.items ?? []).map((item) => ({
-      ...item,
-      tags: normalizePersonalTags(item.tags),
-      previous_tags: normalizePersonalTags(item.previous_tags),
-      ...(item.original_language !== undefined
-        ? { original_language: normalizeOriginalLanguage(item.original_language) }
-        : {}),
-      ...(item.previous_original_language !== undefined
-        ? {
-            previous_original_language: normalizeOriginalLanguage(
-              item.previous_original_language,
-            ),
-          }
-        : {}),
-      ...(item.country !== undefined
-        ? { country: normalizeCountry(item.country) }
-        : {}),
-      ...(item.previous_country !== undefined
-        ? { previous_country: normalizeCountry(item.previous_country) }
-        : {}),
-      capped_tags: normalizePersonalTags(item.capped_tags),
-    })),
-    decisions: raw.decisions ?? [],
-    positions: raw.positions ?? [],
-    job_id: raw.job_id ?? null,
-  };
 }
 
 export function pruneBulkSelectionToVisible(

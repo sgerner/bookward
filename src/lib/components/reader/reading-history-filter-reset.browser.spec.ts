@@ -289,24 +289,24 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
   }
 
   it("clears hold, verification, and condition filters and expands pagination when following a hidden linked read", async () => {
-    await waitForExpr(
-      `Boolean(document.querySelector('[data-book-relationship-nav="11"]'))`,
-    );
+    await waitForExpr(`Boolean(document.querySelector('[data-read-card="1"]'))`);
 
     // 1. On-hold filter hides read 35 (which is also past the initial 30-item page)
     await session.evaluate(`(() => {
       document.querySelector('[data-reading-history-on-hold-only]').click();
     })()`);
     await waitForExpr(
-      `document.querySelector('[data-reading-history-on-hold-only]')?.getAttribute('aria-pressed') === 'true' && !document.querySelector('[data-book-relationships-toggle="read-35"]')`,
+      `document.querySelector('[data-reading-history-on-hold-only]')?.getAttribute('aria-pressed') === 'true' && !document.querySelector('[data-read-card="35"]')`,
     );
 
+    await session.openDetails(1);
     await session.evaluate(`(() => {
-      document.querySelector('[data-book-relationship-nav="11"]').click();
+      document.querySelector('[data-book-relationship-nav=\"11\"]').click();
     })()`);
     await waitForExpr(
       `document.activeElement?.getAttribute('data-book-relationships-toggle') === 'read-35'`,
     );
+    await session.closeDetails();
 
     const holdReset = await session.evaluate<string | null>(
       `document.querySelector('[data-reading-history-on-hold-only]')?.getAttribute('aria-pressed') ?? null`,
@@ -320,15 +320,17 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
       sel.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
     await waitForExpr(
-      `!document.querySelector('[data-book-relationships-toggle="read-35"]')`,
+      `!document.querySelector('[data-read-card="35"]')`,
     );
 
+    await session.openDetails(1);
     await session.evaluate(`(() => {
-      document.querySelector('[data-book-relationship-nav="11"]').click();
+      document.querySelector('[data-book-relationship-nav=\"11\"]').click();
     })()`);
     await waitForExpr(
       `document.activeElement?.getAttribute('data-book-relationships-toggle') === 'read-35'`,
     );
+    await session.closeDetails();
 
     const inventoryReset = await session.evaluate<string>(
       `document.querySelector('[data-reading-history-inventory-filter]')?.value ?? ''`,
@@ -342,15 +344,17 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
       sel.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
     await waitForExpr(
-      `!document.querySelector('[data-book-relationships-toggle="read-35"]')`,
+      `!document.querySelector('[data-read-card="35"]')`,
     );
 
+    await session.openDetails(1);
     await session.evaluate(`(() => {
-      document.querySelector('[data-book-relationship-nav="11"]').click();
+      document.querySelector('[data-book-relationship-nav=\"11\"]').click();
     })()`);
     await waitForExpr(
       `document.activeElement?.getAttribute('data-book-relationships-toggle') === 'read-35'`,
     );
+    await session.closeDetails();
 
     const conditionReset = await session.evaluate<string>(
       `document.querySelector('[data-reading-history-condition-filter]')?.value ?? ''`,
@@ -365,15 +369,17 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
       sel.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
     await waitForExpr(
-      `document.querySelector('[data-reading-history-condition-filter]')?.value === 'fine' && Boolean(document.querySelector('[data-book-relationships-toggle="read-2"]'))`,
+      `document.querySelector('[data-reading-history-condition-filter]')?.value === 'fine' && Boolean(document.querySelector('[data-read-card="2"]'))`,
     );
 
+    await session.openDetails(1);
     await session.evaluate(`(() => {
-      document.querySelector('[data-book-relationship-nav="12"]').click();
+      document.querySelector('[data-book-relationship-nav=\"12\"]').click();
     })()`);
     await waitForExpr(
       `document.activeElement?.getAttribute('data-book-relationships-toggle') === 'read-2'`,
     );
+    await session.closeDetails();
 
     const conditionAfter = await session.evaluate<string>(
       `document.querySelector('[data-reading-history-condition-filter]')?.value ?? ''`,
@@ -401,7 +407,7 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
       document.querySelector('[data-reading-history-on-loan-only]').click();
     })()`);
     await waitForExpr(
-      `document.querySelector('[data-reading-history-on-loan-only]')?.getAttribute('aria-pressed') === 'true' && !document.querySelector('[data-book-quotes-toggle="35"]')`,
+      `document.querySelector('[data-reading-history-on-loan-only]')?.getAttribute('aria-pressed') === 'true' && !document.querySelector('[data-read-card="35"]')`,
     );
 
     await session.evaluate(`(() => {
@@ -410,6 +416,7 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
     await waitForExpr(
       `document.activeElement?.getAttribute('data-book-quotes-toggle') === '35'`,
     );
+    await session.closeDetails();
 
     const loanReset = await session.evaluate<string | null>(
       `document.querySelector('[data-reading-history-on-loan-only]')?.getAttribute('aria-pressed') ?? null`,
@@ -421,7 +428,7 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
       document.querySelector('[data-reading-history-on-hold-only]').click();
     })()`);
     await waitForExpr(
-      `document.querySelector('[data-reading-history-on-hold-only]')?.getAttribute('aria-pressed') === 'true' && !document.querySelector('[data-book-quotes-toggle="35"]')`,
+      `document.querySelector('[data-reading-history-on-hold-only]')?.getAttribute('aria-pressed') === 'true' && !document.querySelector('[data-read-card="35"]')`,
     );
 
     await session.evaluate(`(() => {
@@ -430,6 +437,7 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
     await waitForExpr(
       `document.activeElement?.getAttribute('data-book-quotes-toggle') === '35'`,
     );
+    await session.closeDetails();
 
     const holdReset = await session.evaluate<string | null>(
       `document.querySelector('[data-reading-history-on-hold-only]')?.getAttribute('aria-pressed') ?? null`,
@@ -441,7 +449,7 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
       window.__filterResetHost.setSearch("Piranesi");
     })()`);
     await waitForExpr(
-      `window.__filterResetHost.getSearch() === "Piranesi" && !document.querySelector('[data-book-quotes-toggle="35"]')`,
+      `window.__filterResetHost.getSearch() === "Piranesi" && !document.querySelector('[data-read-card="35"]')`,
     );
 
     await session.evaluate(`(() => {
@@ -450,6 +458,10 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
     await waitForExpr(
       `document.activeElement?.getAttribute('data-book-quotes-toggle') === '35'`,
     );
+    await session.evaluate(
+      `(window.__drawerOpen = Boolean(document.querySelector('[data-book-quotes-section="35"]')))`,
+    );
+    await session.closeDetails();
 
     const searchState = await session.evaluate<{
       search: string;
@@ -458,7 +470,7 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
     }>(`(() => ({
       search: window.__filterResetHost.getSearch(),
       clearCalls: window.__filterResetHost.getClearSearchCalls(),
-      drawerOpen: Boolean(document.querySelector('[data-book-quotes-section="35"]')),
+      drawerOpen: window.__drawerOpen,
     }))()`);
     expect(searchState.search).toBe("");
     expect(searchState.clearCalls).toBeGreaterThan(0);
