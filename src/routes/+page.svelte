@@ -8709,6 +8709,9 @@
   async function goToFollowedAuthorsSettings() {
     await jumpToSettingsSection("followed-authors-settings");
   }
+  async function goToMutedGenresSettings() {
+    await jumpToSettingsSection("muted-genres-settings");
+  }
   async function goToEmbeddingSettings() {
     await jumpToSettingsSection("embedding-settings");
   }
@@ -16900,7 +16903,7 @@
               <button
                 type="button"
                 class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
-                onclick={() => go("settings")}
+                onclick={goToMutedGenresSettings}
               >
                 Manage in Settings
               </button>
