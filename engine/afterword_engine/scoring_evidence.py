@@ -46,7 +46,8 @@ from .tenancy import ProfileDeletedError
 
 
 LOGGER = logging.getLogger(__name__)
-SCORING_POLICY_VERSION = "rank-candidates-rating-preferences-v5"
+V5_SCORING_POLICY_VERSION = "rank-candidates-rating-preferences-v5"
+SCORING_POLICY_VERSION = V5_SCORING_POLICY_VERSION
 _LEGACY_AUTHOR_KEY_SCORING_POLICY_VERSIONS = frozenset(
     {
         "",
@@ -1757,8 +1758,10 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
     return result
 
 
-def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any]:
-    """Deterministically replay a scoring batch archive including candidate-scoped shelf boosts."""
+def replay_scoring_batch(
+    record_or_decision: Mapping[str, Any], *, compare_v4: bool = False,
+) -> dict[str, Any]:
+    """Replay a scoring batch, optionally comparing v4 on the same verified v5 inputs."""
 
     from .ranking import rank_candidates_with_profile
     from .read_profile import prepare_read_profile
@@ -2004,11 +2007,20 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
             and max_score_drift == 0.0
         ),
     }
-    return {
+    result: dict[str, Any] = {
         "schema_version": schema_version,
         "candidate_outputs": replayed_outputs,
         "verification": verification,
     }
+    if compare_v4 and policy_version == V5_SCORING_POLICY_VERSION and verification["matches_archived"]:
+        # Compare only the pre-shelf base scores. Use exactly the archived
+        # provider vectors, source weights and optional model predictions.
+        # No current catalog, current reading history or live provider calls.
+        previous = rank_candidates_with_profile(
+            read_profile, candidate_inputs, candidate_vectors, rating_preferences=False,
+        )
+        result["v4_base_scores"] = {int(row["id"]): float(row["score"]) for row in previous}
+    return result
 
 
 def verify_scoring_batch_replay(record_or_decision: Mapping[str, Any]) -> dict[str, Any]:

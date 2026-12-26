@@ -4387,3 +4387,53 @@ def test_identical_rescore_reuses_the_stored_scoring_batch(database):
         con.execute("UPDATE candidates SET status='maybe_later'")
     assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
     assert len(batches()) == 3
+
+
+def test_private_outcome_report_uses_archived_scores_only(database, monkeypatch):
+    from datetime import timedelta
+    from afterword_engine.learning import create_recommendation_run, record_event_in_connection
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import compare_scoring_outcomes as audit
+
+    _, _, _, cid = _create_production_shape(database)
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with connect() as con:
+        served = _served_candidate(con, cid)
+        evidence = build_decision_evidence(
+            con, base_pool=[served], personalized_pool=[served], final_pool=[served],
+            interaction_events=[], cached_vectors={cid: np.array([0.7, 0.4, 0.2], dtype=np.float32)},
+            ranking_metadata={}, discovery_slate_metadata={}, request_context={},
+        )
+    run = create_recommendation_run([served], decision_evidence=evidence)
+    path = Path(database)
+    empty = audit.report(path)
+    assert empty["discovery_impressions"] == 1
+    assert not empty["save_vs_pass"]["negative_impressions"]
+    assert not empty["save_vs_pass"]["positive_impressions"]
+    with transaction() as con:
+        feedback = con.execute(
+            "INSERT INTO feedback(candidate_id,action) VALUES(?,'save')", (cid,),
+        ).lastrowid
+        record_event_in_connection(
+            con, event_key=f"feedback:{feedback}", candidate_id=cid,
+            event_type="save", source="ui", run_id=run,
+            occurred_at=(datetime.now(UTC) + timedelta(minutes=2)).isoformat(),
+            label=1.0, label_kind="explicit_feedback", confidence=0.8,
+        )
+        # A later score or opinion in the mutable catalog is not an input.
+        con.execute("UPDATE candidates SET score=0,score_batch_id=NULL WHERE id=?", (cid,))
+        con.execute("UPDATE reads SET rating=1")
+    before = hashlib.sha256(path.read_bytes()).digest()
+    report = audit.report(path)
+    assert hashlib.sha256(path.read_bytes()).digest() == before
+    assert report["save_vs_pass"]["positive_impressions"] == 1, report
+    assert report["save_vs_pass"]["excluded"] == {}
+    assert "ips_auc" not in report["save_vs_pass"]
+    assert report["rating_4plus"]["labeled_impressions"] == 0
+    encoded = json.dumps(report)
+    assert run not in encoded and served["title"] not in encoded and served["author"] not in encoded
+    with transaction() as con:
+        purge_recommendation_evidence(con, run_ids=[run])
+    purged = audit.report(path)
+    assert purged["save_vs_pass"]["labeled_impressions"] == 0

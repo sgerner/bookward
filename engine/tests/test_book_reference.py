@@ -19,7 +19,7 @@ from afterword_engine.identity import book_identity
 from afterword_engine.isbn import canonical_isbn
 from afterword_engine.ranking import rank_candidates
 from afterword_engine.scoring import score_all, score_single_book
-from afterword_engine.scoring_evidence import load_scoring_batch, verify_scoring_batch_replay
+from afterword_engine.scoring_evidence import load_scoring_batch, replay_scoring_batch, verify_scoring_batch_replay
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from goodbooks_data import edition_isbn, partition
@@ -299,6 +299,24 @@ def test_live_reference_and_exact_points_survive_archive_replay_with_model_disab
     monkeypatch.setattr(settings, "community_ratings_enabled", False)
     monkeypatch.setattr(book_reference, "load_book_reference", lambda: pytest.fail("replay loaded model"))
     assert verify_scoring_batch_replay(evidence)["matches_archived"] is True
+    # The optional comparison must use the original hash vectors, no v5
+    # preference terms and no reference, including archived adjustments.
+    archived = replay_scoring_batch(evidence, compare_v4=True)
+    vectors = {
+        (r["entity_type"], r["entity_id"]): np.frombuffer(r["vector_bytes"], dtype="<f4")
+        for r in decision["vectors"]
+    }
+    query = decision["candidate_inputs"][0]
+    legacy = rank_candidates(
+        decision["rated_read_inputs"],
+        [vectors["read", r["id"]] for r in decision["rated_read_inputs"]],
+        [query], [vectors["candidate", query["id"]]], rating_preferences=False,
+    )
+    assert archived["v4_base_scores"] == {query["id"]: legacy[0]["score"]}
+    assert legacy[0]["score"] != archived["candidate_outputs"][0]["base_score"]
+    assert "v4_base_scores" not in replay_scoring_batch(evidence)
+    bad = {**decision, "candidate_outputs": [{**decision["candidate_outputs"][0], "score": -1}]}
+    assert "v4_base_scores" not in replay_scoring_batch(bad, compare_v4=True)
     assert asyncio.run(score_all(embedder=embedder)) == 1
     with connect() as con:
         updated = con.execute("SELECT score,score_batch_id FROM candidates").fetchone()
