@@ -13,6 +13,14 @@ import {
   type HonorLevelFilter,
 } from "./book-awards.js";
 import {
+  normalizeMoodStrictness,
+  normalizeMoods,
+  normalizePaceFilter,
+  type BookMood,
+  type BookPaceFilter,
+  type MoodStrictness,
+} from "./mood-pace.js";
+import {
   appendPagedBooks,
   applyBookStatusDeltas,
   fetchRecommendationsPage,
@@ -969,6 +977,9 @@ export type DiscoverSessionContext = {
   country?: string;
   settingPlace?: string;
   settingPeriod?: string;
+  moods?: readonly BookMood[];
+  pace?: BookPaceFilter;
+  moodStrictness?: MoodStrictness;
   sort?: DiscoverSort;
   digestRequested: boolean;
   digestVisible?: boolean;
@@ -1088,6 +1099,9 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedCountry?: string,
     selectedSettingPlace?: string,
     selectedSettingPeriod?: string,
+    selectedMoods?: readonly BookMood[],
+    selectedPace?: BookPaceFilter,
+    selectedMoodStrictness?: MoodStrictness,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1706,6 +1720,9 @@ export function createDiscoverSessionController<
     selectedCountry = "",
     selectedSettingPlace = "",
     selectedSettingPeriod = "",
+    selectedMoods: readonly BookMood[] = [],
+    selectedPace: BookPaceFilter = "",
+    selectedMoodStrictness?: MoodStrictness,
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1812,6 +1829,18 @@ export function createDiscoverSessionController<
             : {}),
           ...(selectedSettingPeriod.trim()
             ? { settingPeriod: selectedSettingPeriod.trim() }
+            : {}),
+          ...(normalizeMoods(selectedMoods).length > 0
+            ? { moods: normalizeMoods(selectedMoods) }
+            : {}),
+          ...(normalizePaceFilter(selectedPace)
+            ? { pace: normalizePaceFilter(selectedPace) }
+            : {}),
+          ...(selectedMoodStrictness &&
+          (normalizeMoods(selectedMoods).length > 0 ||
+            normalizePaceFilter(selectedPace) !== "" ||
+            normalizeBookLength(selectedLength) !== "")
+            ? { moodStrictness: normalizeMoodStrictness(selectedMoodStrictness) }
             : {}),
           ...(selectedSort && selectedSort !== "score"
             ? { sort: selectedSort }
@@ -1988,6 +2017,9 @@ export function createDiscoverSessionController<
       ctx.country ?? "",
       ctx.settingPlace ?? "",
       ctx.settingPeriod ?? "",
+      ctx.moods ?? [],
+      ctx.pace ?? "",
+      ctx.moodStrictness,
     );
   }
 
@@ -2141,6 +2173,18 @@ export function createDiscoverSessionController<
                 : {}),
               ...(ctx.settingPeriod?.trim()
                 ? { settingPeriod: ctx.settingPeriod.trim() }
+                : {}),
+              ...(normalizeMoods(ctx.moods ?? []).length > 0
+                ? { moods: normalizeMoods(ctx.moods ?? []) }
+                : {}),
+              ...(normalizePaceFilter(ctx.pace)
+                ? { pace: normalizePaceFilter(ctx.pace) }
+                : {}),
+              ...(ctx.moodStrictness &&
+              (normalizeMoods(ctx.moods ?? []).length > 0 ||
+                normalizePaceFilter(ctx.pace) !== "" ||
+                normalizeBookLength(ctx.length) !== "")
+                ? { moodStrictness: normalizeMoodStrictness(ctx.moodStrictness) }
                 : {}),
               ...(ctx.sort && ctx.sort !== "score"
                 ? { sort: ctx.sort }

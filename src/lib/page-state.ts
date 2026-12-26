@@ -36,10 +36,12 @@ import {
   type HonorLevelFilter,
 } from "./book-awards.js";
 import {
+  normalizeMoodStrictness,
   normalizeMoods,
   normalizePaceFilter,
   type BookMood,
   type BookPaceFilter,
+  type MoodStrictness,
 } from "./mood-pace.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
@@ -857,6 +859,9 @@ export function buildDiscoverFilterKey(params: {
   country?: string | null;
   settingPlace?: string | null;
   settingPeriod?: string | null;
+  moods?: readonly string[] | null;
+  pace?: BookPaceFilter | string | null;
+  moodStrictness?: MoodStrictness | string | null;
 }): string {
   const search = (params.search ?? "").trim().toLowerCase();
   const searchMode = readSearchMode(params.searchMode);
@@ -896,7 +901,16 @@ export function buildDiscoverFilterKey(params: {
     settingPlaceKey || settingPeriodKey
       ? `\u0000sp:${settingPlaceKey}\u0000st:${settingPeriodKey}`
       : "";
-  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${awardKey}\u0000${honorLevelKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}${worldSuffix}${settingSuffix}`;
+  const moodsKey = normalizeMoods(params.moods ?? []).join(",");
+  const paceKey = normalizePaceFilter(params.pace);
+  const strictnessKey = params.moodStrictness
+    ? normalizeMoodStrictness(params.moodStrictness)
+    : "";
+  const moodSuffix =
+    moodsKey || paceKey || strictnessKey
+      ? `\u0000m:${moodsKey}\u0000p:${paceKey}\u0000ms:${strictnessKey}`
+      : "";
+  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${awardKey}\u0000${honorLevelKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}${worldSuffix}${settingSuffix}${moodSuffix}`;
   const loanSuffix = `${params.onLoanOnly ? "\u0000loan" : ""}${params.onHoldOnly ? "\u0000hold" : ""}`;
   return search && searchMode === "semantic"
     ? `${baseKey}${loanSuffix}\u0000semantic`
@@ -2666,6 +2680,9 @@ export type PagedRecommendationsQuery = {
   country?: string | null;
   settingPlace?: string | null;
   settingPeriod?: string | null;
+  moods?: readonly BookMood[];
+  pace?: BookPaceFilter;
+  moodStrictness?: MoodStrictness;
   onLoanOnly?: boolean;
   onHoldOnly?: boolean;
   sort?: DiscoverSort;
@@ -2814,6 +2831,16 @@ export function buildRecommendationsSearchParams(
   const settingPeriod = query.settingPeriod?.trim();
   if (settingPeriod) {
     params.set("setting_period", settingPeriod);
+  }
+  for (const moodSlug of normalizeMoods(query.moods ?? [])) {
+    params.append("mood", moodSlug);
+  }
+  const pace = normalizePaceFilter(query.pace);
+  if (pace) {
+    params.set("pace", pace);
+  }
+  if (query.moodStrictness) {
+    params.set("mood_strictness", normalizeMoodStrictness(query.moodStrictness));
   }
   const sort = normalizeDiscoverSort(query.sort);
   if (sort !== "score") {

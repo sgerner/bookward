@@ -191,10 +191,13 @@ from .reading_history_duplicates import (
     scan_reading_history_duplicates,
 )
 from .mood_pace import (
+    DEFAULT_MOOD_STRICTNESS,
     merge_moods,
     normalize_pace,
     parse_stored_moods,
+    rank_items_by_mood_pace_length,
     serialize_moods_for_storage,
+    validate_mood_strictness_input,
     validate_moods_input,
     validate_pace_input,
 )
@@ -6894,6 +6897,46 @@ def _validate_length_query(length: str | None) -> str | None:
     return normalized
 
 
+def _validate_mood_query(mood: Sequence[str] | None) -> list[str]:
+    if not mood:
+        return []
+    try:
+        return validate_moods_input(list(mood))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _validate_pace_query(pace: str | None) -> str | None:
+    if pace is None:
+        return None
+    try:
+        return validate_pace_input(pace)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _validate_mood_strictness_query(mood_strictness: str | None) -> str | None:
+    if mood_strictness is None:
+        return None
+    try:
+        return validate_mood_strictness_input(mood_strictness)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _resolve_effective_mood_strictness(
+    mood_strictness: str | None,
+    *,
+    moods: Sequence[str],
+    pace: str | None,
+) -> str:
+    if mood_strictness is not None:
+        return mood_strictness
+    if moods or pace is not None:
+        return DEFAULT_MOOD_STRICTNESS
+    return "exact"
+
+
 _VALID_RELEASE_STATUSES = frozenset({"all", "published", "upcoming"})
 
 
@@ -7839,6 +7882,9 @@ def _prepare_tracked_recommendations(
     on_hold_only: bool = False,
     award: str | None = None,
     honor_level: str | None = None,
+    moods: Sequence[str] | None = None,
+    pace: str | None = None,
+    mood_strictness: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -7926,6 +7972,14 @@ def _prepare_tracked_recommendations(
     clean_on_hold_only = bool(on_hold_only)
     clean_award = _validate_award_query(award)
     clean_honor_level = _validate_honor_level_query(honor_level)
+    clean_moods = _validate_mood_query(moods)
+    clean_pace = _validate_pace_query(pace)
+    clean_mood_strictness = _validate_mood_strictness_query(mood_strictness)
+    effective_mood_strictness = _resolve_effective_mood_strictness(
+        clean_mood_strictness,
+        moods=clean_moods,
+        pace=clean_pace,
+    )
     is_filtered = bool(
         (search and search.strip())
         or (genre and genre.strip())
@@ -7951,6 +8005,8 @@ def _prepare_tracked_recommendations(
         or clean_on_hold_only
         or clean_award is not None
         or clean_honor_level is not None
+        or clean_moods
+        or clean_pace is not None
         or clean_sort != "score"
     )
     base_pool = personalized_pool = None
@@ -8369,6 +8425,9 @@ def _prepare_tracked_recommendations(
             on_hold_only=clean_on_hold_only,
             award=clean_award,
             honor_level=clean_honor_level,
+            moods=clean_moods,
+            pace=clean_pace,
+            mood_strictness=clean_mood_strictness,
             sort=clean_sort,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -8434,6 +8493,9 @@ def _prepare_tracked_recommendations(
         "on_hold_only": clean_on_hold_only,
         "award": clean_award,
         "honor_level": clean_honor_level,
+        "moods": clean_moods,
+        "pace": clean_pace,
+        "mood_strictness": effective_mood_strictness,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
         "page_summary": page_summary,
@@ -8530,6 +8592,15 @@ def _complete_tracked_recommendations(
     on_hold_only = bool(prepared.get("on_hold_only"))
     award = prepared.get("award")
     honor_level = prepared.get("honor_level")
+    moods = prepared.get("moods") or ()
+    pace = prepared.get("pace")
+    mood_strictness = str(prepared.get("mood_strictness") or "exact")
+    soft_mood_ranking_active = mood_strictness != "exact" and bool(
+        moods or pace is not None or length is not None
+    )
+    hard_length_filter = None if soft_mood_ranking_active else length
+    hard_moods_filter = moods if mood_strictness == "exact" else None
+    hard_pace_filter = pace if mood_strictness == "exact" else None
     is_filtered = prepared["is_filtered"]
     identity_context = prepared.get("identity_context")
     pool_summary = prepared["pool_summary"]
@@ -8631,7 +8702,7 @@ def _complete_tracked_recommendations(
                 published_after is not None
                 or published_before is not None
                 or release_status is not None
-                or length
+                or hard_length_filter
                 or owned_only
                 or book_format is not None
                 or narrator is not None
@@ -8645,6 +8716,8 @@ def _complete_tracked_recommendations(
                 or on_hold_only
                 or award is not None
                 or honor_level is not None
+                or hard_moods_filter
+                or hard_pace_filter is not None
             ):
                 fallback_recommended = [
                     item
@@ -8654,7 +8727,7 @@ def _complete_tracked_recommendations(
                         published_after=published_after,
                         published_before=published_before,
                         release_status=release_status,
-                        length=length,
+                        length=hard_length_filter,
                         owned_only=owned_only,
                         book_format=book_format,
                         narrator=narrator,
@@ -8668,6 +8741,8 @@ def _complete_tracked_recommendations(
                         on_hold_only=on_hold_only,
                         award=award,
                         honor_level=honor_level,
+                        moods=hard_moods_filter,
+                        pace=hard_pace_filter,
                     )
                 ]
                 fallback_other = [
@@ -8678,7 +8753,7 @@ def _complete_tracked_recommendations(
                         published_after=published_after,
                         published_before=published_before,
                         release_status=release_status,
-                        length=length,
+                        length=hard_length_filter,
                         owned_only=owned_only,
                         book_format=book_format,
                         narrator=narrator,
@@ -8692,6 +8767,8 @@ def _complete_tracked_recommendations(
                         on_hold_only=on_hold_only,
                         award=award,
                         honor_level=honor_level,
+                        moods=hard_moods_filter,
+                        pace=hard_pace_filter,
                     )
                 ]
             if series_mode or (search and search.strip()):
@@ -8748,19 +8825,61 @@ def _complete_tracked_recommendations(
                     if _matches_recommendation_filter(item, search=search)
                 ]
         if sort == "release_asc":
+            if soft_mood_ranking_active:
+                fallback_recommended = rank_items_by_mood_pace_length(
+                    fallback_recommended,
+                    selected_moods=moods,
+                    selected_pace=pace,
+                    selected_length=length,
+                    strictness=mood_strictness,
+                    preserve_order=True,
+                )
+                fallback_other = rank_items_by_mood_pace_length(
+                    fallback_other,
+                    selected_moods=moods,
+                    selected_pace=pace,
+                    selected_length=length,
+                    strictness=mood_strictness,
+                    preserve_order=True,
+                )
             fallback_recommended.sort(key=release_date_sort_key)
             fallback_other.sort(key=release_date_sort_key)
         elif sort == "contrast" and fallback_recommended:
-            _hydrate_recommendation_series_labels(
+            if soft_mood_ranking_active:
+                fallback_recommended = rank_items_by_mood_pace_length(
+                    fallback_recommended,
+                    selected_moods=moods,
+                    selected_pace=pace,
+                    selected_length=length,
+                    strictness=mood_strictness,
+                    preserve_order=True,
+                )
+            if fallback_recommended:
+                _hydrate_recommendation_series_labels(
+                    fallback_recommended,
+                    connection=fb_connection,
+                    started_series=started_series,
+                )
+                contrast_reads = _load_contrast_read_rows(fb_connection)
+                fallback_recommended = rank_contrast_recommendations(
+                    fallback_recommended,
+                    contrast_reads,
+                    cached_vectors=None,
+                )
+        elif soft_mood_ranking_active:
+            fallback_recommended = rank_items_by_mood_pace_length(
                 fallback_recommended,
-                connection=fb_connection,
-                started_series=started_series,
+                selected_moods=moods,
+                selected_pace=pace,
+                selected_length=length,
+                strictness=mood_strictness,
             )
-            contrast_reads = _load_contrast_read_rows(fb_connection)
-            fallback_recommended = rank_contrast_recommendations(
-                fallback_recommended,
-                contrast_reads,
-                cached_vectors=None,
+            fallback_other = rank_items_by_mood_pace_length(
+                fallback_other,
+                selected_moods=moods,
+                selected_pace=pace,
+                selected_length=length,
+                strictness=mood_strictness,
             )
         elif (
             settings.exploration_enabled
@@ -8973,7 +9092,7 @@ def _complete_tracked_recommendations(
                     published_after is not None
                     or published_before is not None
                     or release_status is not None
-                    or length
+                    or hard_length_filter
                     or owned_only
                     or book_format is not None
                     or narrator is not None
@@ -8987,6 +9106,8 @@ def _complete_tracked_recommendations(
                     or on_hold_only
                     or award is not None
                     or honor_level is not None
+                    or hard_moods_filter
+                    or hard_pace_filter is not None
                 ):
                     recommended = [
                         item
@@ -8996,7 +9117,7 @@ def _complete_tracked_recommendations(
                             published_after=published_after,
                             published_before=published_before,
                             release_status=release_status,
-                            length=length,
+                            length=hard_length_filter,
                             owned_only=owned_only,
                             book_format=book_format,
                             narrator=narrator,
@@ -9010,6 +9131,8 @@ def _complete_tracked_recommendations(
                             on_hold_only=on_hold_only,
                             award=award,
                             honor_level=honor_level,
+                            moods=hard_moods_filter,
+                            pace=hard_pace_filter,
                         )
                     ]
                     non_recommended = [
@@ -9020,7 +9143,7 @@ def _complete_tracked_recommendations(
                             published_after=published_after,
                             published_before=published_before,
                             release_status=release_status,
-                            length=length,
+                            length=hard_length_filter,
                             owned_only=owned_only,
                             book_format=book_format,
                             narrator=narrator,
@@ -9034,6 +9157,8 @@ def _complete_tracked_recommendations(
                             on_hold_only=on_hold_only,
                             award=award,
                             honor_level=honor_level,
+                            moods=hard_moods_filter,
+                            pace=hard_pace_filter,
                         )
                     ]
                 if series_mode or (search and search.strip()):
@@ -9094,12 +9219,38 @@ def _complete_tracked_recommendations(
                     "digest_review" if recommended else "no_recommended_candidates"
                 )
             elif sort == "release_asc":
+                if soft_mood_ranking_active:
+                    recommended = rank_items_by_mood_pace_length(
+                        recommended,
+                        selected_moods=moods,
+                        selected_pace=pace,
+                        selected_length=length,
+                        strictness=mood_strictness,
+                        preserve_order=True,
+                    )
+                    non_recommended = rank_items_by_mood_pace_length(
+                        non_recommended,
+                        selected_moods=moods,
+                        selected_pace=pace,
+                        selected_length=length,
+                        strictness=mood_strictness,
+                        preserve_order=True,
+                    )
                 recommended.sort(key=release_date_sort_key)
                 non_recommended.sort(key=release_date_sort_key)
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "explicit_sort" if recommended else "no_recommended_candidates"
                 )
             elif sort == "contrast":
+                if soft_mood_ranking_active and recommended:
+                    recommended = rank_items_by_mood_pace_length(
+                        recommended,
+                        selected_moods=moods,
+                        selected_pace=pace,
+                        selected_length=length,
+                        strictness=mood_strictness,
+                        preserve_order=True,
+                    )
                 if recommended:
                     _hydrate_recommendation_series_labels(
                         recommended,
@@ -9114,6 +9265,24 @@ def _complete_tracked_recommendations(
                     )
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "contrast_sort" if recommended else "no_recommended_candidates"
+                )
+            elif soft_mood_ranking_active:
+                recommended = rank_items_by_mood_pace_length(
+                    recommended,
+                    selected_moods=moods,
+                    selected_pace=pace,
+                    selected_length=length,
+                    strictness=mood_strictness,
+                )
+                non_recommended = rank_items_by_mood_pace_length(
+                    non_recommended,
+                    selected_moods=moods,
+                    selected_pace=pace,
+                    selected_length=length,
+                    strictness=mood_strictness,
+                )
+                discovery_metadata = empty_discovery_slate_diagnostics(
+                    "mood_pace_sort" if recommended else "no_recommended_candidates"
                 )
             elif recommended:
                 if recommended_limit is not None and status is None and offset == 0:
@@ -9556,6 +9725,9 @@ def tracked_recommendations_page(
     on_hold_only: bool = False,
     award: str | None = None,
     honor_level: str | None = None,
+    moods: Sequence[str] | None = None,
+    pace: str | None = None,
+    mood_strictness: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -9605,6 +9777,9 @@ def tracked_recommendations_page(
         on_hold_only=on_hold_only,
         award=award,
         honor_level=honor_level,
+        moods=moods,
+        pace=pace,
+        mood_strictness=mood_strictness,
         sort=sort,
         connection=connection,
         recommended_limit=recommended_limit,
@@ -9659,6 +9834,9 @@ def tracked_recommendations(
     on_hold_only: bool = False,
     award: str | None = None,
     honor_level: str | None = None,
+    moods: Sequence[str] | None = None,
+    pace: str | None = None,
+    mood_strictness: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -9711,6 +9889,9 @@ def tracked_recommendations(
             on_hold_only=on_hold_only,
             award=award,
             honor_level=honor_level,
+            moods=moods,
+            pace=pace,
+            mood_strictness=mood_strictness,
             sort=sort,
             connection=connection,
             recommended_limit=recommended_limit,
@@ -9769,6 +9950,9 @@ def tracked_recommendations(
             on_hold_only=on_hold_only,
             award=award,
             honor_level=honor_level,
+            moods=moods,
+            pace=pace,
+            mood_strictness=mood_strictness,
             sort=sort,
             connection=read_con,
             recommended_limit=recommended_limit,
@@ -17226,6 +17410,9 @@ def _recommendation_rows(
     on_hold_only: bool = False,
     award: str | None = None,
     honor_level: str | None = None,
+    moods: Sequence[str] | None = None,
+    pace: str | None = None,
+    mood_strictness: str | None = None,
     sort: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
@@ -17308,6 +17495,20 @@ def _recommendation_rows(
     clean_on_hold_only = bool(on_hold_only)
     clean_award = _validate_award_query(award)
     clean_honor_level = _validate_honor_level_query(honor_level)
+    clean_moods = _validate_mood_query(moods)
+    clean_pace = _validate_pace_query(pace)
+    clean_mood_strictness = _validate_mood_strictness_query(mood_strictness)
+    effective_mood_strictness = _resolve_effective_mood_strictness(
+        clean_mood_strictness,
+        moods=clean_moods,
+        pace=clean_pace,
+    )
+    soft_mood_ranking_active = effective_mood_strictness != "exact" and bool(
+        clean_moods or clean_pace is not None or clean_length is not None
+    )
+    hard_length_filter = None if soft_mood_ranking_active else clean_length
+    hard_moods_filter = clean_moods if effective_mood_strictness == "exact" else None
+    hard_pace_filter = clean_pace if effective_mood_strictness == "exact" else None
     read_author_keys = (
         getattr(read_identity_index, "read_author_keys", None) or frozenset()
     )
@@ -17324,7 +17525,7 @@ def _recommendation_rows(
         or clean_published_after is not None
         or clean_published_before is not None
         or clean_release_status is not None
-        or clean_length is not None
+        or hard_length_filter is not None
         or clean_series_mode is not None
         or clean_author_familiarity is not None
         or clean_owned_only
@@ -17340,6 +17541,8 @@ def _recommendation_rows(
         or clean_on_hold_only
         or clean_award is not None
         or clean_honor_level is not None
+        or hard_moods_filter
+        or hard_pace_filter is not None
     )
     if has_filters:
         if clean_series_mode is not None or (search and search.strip()):
@@ -17378,7 +17581,7 @@ def _recommendation_rows(
                 published_after=clean_published_after,
                 published_before=clean_published_before,
                 release_status=clean_release_status,
-                length=clean_length,
+                length=hard_length_filter,
                 series_mode=clean_series_mode,
                 started_series=started_series,
                 author_familiarity=clean_author_familiarity,
@@ -17397,6 +17600,8 @@ def _recommendation_rows(
                 on_hold_only=clean_on_hold_only,
                 award=clean_award,
                 honor_level=clean_honor_level,
+                moods=hard_moods_filter,
+                pace=hard_pace_filter,
             )
         ]
     if (
@@ -17464,14 +17669,40 @@ def _recommendation_rows(
         else:
             visible = semantic_visible
     if clean_sort == "release_asc":
+        if soft_mood_ranking_active:
+            visible = rank_items_by_mood_pace_length(
+                visible,
+                selected_moods=clean_moods,
+                selected_pace=clean_pace,
+                selected_length=clean_length,
+                strictness=effective_mood_strictness,
+                preserve_order=True,
+            )
         visible.sort(key=release_date_sort_key)
     elif clean_sort == "contrast":
+        if soft_mood_ranking_active:
+            visible = rank_items_by_mood_pace_length(
+                visible,
+                selected_moods=clean_moods,
+                selected_pace=clean_pace,
+                selected_length=clean_length,
+                strictness=effective_mood_strictness,
+                preserve_order=True,
+            )
         rec_items = [item for item in visible if item.get("status") == "recommended"]
         other_items = [item for item in visible if item.get("status") != "recommended"]
         if rec_items:
             contrast_reads = _load_contrast_read_rows(connection)
             rec_items = rank_contrast_recommendations(rec_items, contrast_reads)
         visible = [*rec_items, *other_items]
+    elif soft_mood_ranking_active:
+        visible = rank_items_by_mood_pace_length(
+            visible,
+            selected_moods=clean_moods,
+            selected_pace=clean_pace,
+            selected_length=clean_length,
+            strictness=effective_mood_strictness,
+        )
     end = None if limit is None else offset + limit
     if page_summary is not None:
         page_summary["has_more"] = bool(end is not None and len(visible) > end)
@@ -17659,6 +17890,9 @@ def recommendation_list(
     on_hold_only: bool = False,
     award: str | None = None,
     honor_level: str | None = None,
+    moods: Sequence[str] | None = None,
+    pace: str | None = None,
+    mood_strictness: str | None = None,
     sort: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -17723,6 +17957,9 @@ def recommendation_list(
             on_hold_only=on_hold_only,
             award=award,
             honor_level=honor_level,
+            moods=moods,
+            pace=pace,
+            mood_strictness=mood_strictness,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -17762,6 +17999,9 @@ def recommendation_list(
                 on_hold_only=on_hold_only,
                 award=award,
                 honor_level=honor_level,
+                moods=moods,
+                pace=pace,
+                mood_strictness=mood_strictness,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 suppressed_shelf_index=suppressed_shelf_index,
@@ -17814,6 +18054,9 @@ def recommendation_list(
             on_hold_only=on_hold_only,
             award=award,
             honor_level=honor_level,
+            moods=moods,
+            pace=pace,
+            mood_strictness=mood_strictness,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -17922,6 +18165,9 @@ def recommendations(
     on_hold_only: Annotated[bool, Query()] = False,
     award: Annotated[str | None, Query(max_length=200)] = None,
     honor_level: Annotated[str | None, Query(max_length=32)] = None,
+    mood: Annotated[list[str] | None, Query()] = None,
+    pace: Annotated[str | None, Query(max_length=32)] = None,
+    mood_strictness: Annotated[str | None, Query(max_length=32)] = None,
     sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
@@ -17965,6 +18211,9 @@ def recommendations(
     clean_translator = normalize_contributor_credit(translator)
     clean_award = _validate_award_query(award)
     clean_honor_level = _validate_honor_level_query(honor_level)
+    clean_moods = _validate_mood_query(mood)
+    clean_pace = _validate_pace_query(pace)
+    clean_mood_strictness = _validate_mood_strictness_query(mood_strictness)
     clean_original_language = normalize_original_language(original_language)
     clean_country = normalize_country(country)
     clean_setting_place = str(setting_place or "").strip()[:80] or None
@@ -18014,6 +18263,9 @@ def recommendations(
             on_hold_only=on_hold_only,
             award=clean_award,
             honor_level=clean_honor_level,
+            moods=clean_moods,
+            pace=clean_pace,
+            mood_strictness=clean_mood_strictness,
             sort=clean_sort,
             include_imported=status in {"saved", "imported", "all"},
             page_summary=page_summary,
