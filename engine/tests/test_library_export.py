@@ -1921,4 +1921,3 @@ def test_export_library_includes_replacement_value_and_disposition_across_format
             assert 'disposition_status: "sold"' in note
             assert 'deaccessioned_at: "2026-04-12"' in note
             assert 'disposal_proceeds: "+$14.00"' in note
-

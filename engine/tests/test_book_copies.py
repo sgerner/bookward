@@ -1477,4 +1477,3 @@ def test_copy_disposition_and_replacement_value_validation():
         json={"replacement_value": "$" + "9" * 50},
     )
     assert bad_val.status_code == 400
-

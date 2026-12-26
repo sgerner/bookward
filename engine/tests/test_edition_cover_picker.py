@@ -1251,4 +1251,3 @@ def test_duplicate_merge_preserves_custom_cover_url():
                 ).fetchone()["custom_cover_url"]
                 == override_cover
             )
-

@@ -191,7 +191,6 @@ def copy_dedupe_key(
     str | None,
     str | None,
     str | None,
-    str | None,
     str,
 ]:
     """Return a canonical case-insensitive deduplication key for a copy's metadata."""
