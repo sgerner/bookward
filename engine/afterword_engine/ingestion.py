@@ -3825,9 +3825,50 @@ def _load_calibre_db_rows(content: bytes) -> tuple[list[str], list[list[str]]]:
                 con.close()
 
 
+def _extract_epub_metadata_creators(item: dict[str, Any]) -> list[str]:
+    """Extract an ordered, deduplicated list of intact OPF creator names."""
+    candidates: list[str] = []
+    raw_creators = item.get("creators")
+    if isinstance(raw_creators, list):
+        for entry in raw_creators:
+            name = str(entry or "").strip()
+            if name:
+                candidates.append(name)
+    primary = str(item.get("author") or "").strip()
+    if primary:
+        candidates.append(primary)
+    raw_addl = item.get("additional_authors")
+    if isinstance(raw_addl, list):
+        for entry in raw_addl:
+            name = str(entry or "").strip()
+            if name:
+                candidates.append(name)
+    elif isinstance(raw_addl, str):
+        addl_name = raw_addl.strip()
+        if addl_name:
+            candidates.append(addl_name)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for name in candidates:
+        key = name.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(name)
+    return deduped
+
+
+def _format_structured_additional_authors(extra_creators: Sequence[str]) -> str:
+    cleaned = [name.strip() for name in extra_creators if name and name.strip()]
+    if not cleaned:
+        return ""
+    separator = "; " if any("," in name for name in cleaned) else ", "
+    return separator.join(cleaned)[:500]
+
+
 def _try_load_epub_metadata_json(
     content: bytes,
-) -> tuple[list[str], list[list[str]], list[dict[str, Any]]] | None:
+) -> tuple[list[str], list[list[object]], list[dict[str, Any]]] | None:
     """Detect and parse browser-extracted EPUB/OPF metadata JSON payloads."""
     stripped = content.lstrip()
     if not stripped.startswith(b"{"):
@@ -3863,6 +3904,7 @@ def _try_load_epub_metadata_json(
         "title",
         "author",
         "additional_authors",
+        "creators",
         "isbn",
         "rating",
         "read_at",
@@ -3872,18 +3914,14 @@ def _try_load_epub_metadata_json(
         "original_language",
         "book_format",
     ]
-    rows: list[list[str]] = []
+    rows: list[list[object]] = []
     for item in raw_items:
         if not isinstance(item, dict):
             continue
         title = str(item.get("title") or "").strip()
-        author = str(item.get("author") or "").strip()
-        raw_addl = item.get("additional_authors")
-        addl = (
-            ", ".join(str(a).strip() for a in raw_addl if str(a).strip())
-            if isinstance(raw_addl, list)
-            else str(raw_addl or "").strip()
-        )
+        creators = _extract_epub_metadata_creators(item)
+        author = creators[0] if creators else ""
+        addl = _format_structured_additional_authors(creators[1:])
         isbn = str(item.get("isbn") or "").strip()
         raw_rating = item.get("rating")
         rating_str = "" if raw_rating is None else str(raw_rating).strip()
@@ -3903,6 +3941,7 @@ def _try_load_epub_metadata_json(
                 title,
                 author,
                 addl,
+                creators,
                 isbn,
                 rating_str,
                 read_at,
@@ -3999,12 +4038,25 @@ def _parse_csv_import(
                 raise ValueError("CSV exceeds the 20,000-book limit")
             if row_number % 25 == 0:
                 _import_worker_batch_yield()
-            if not any(str(cell or "").strip() for cell in raw_cells):
+            if not any(
+                (bool(cell) if isinstance(cell, (list, tuple)) else bool(str(cell or "").strip()))
+                for cell in raw_cells
+            ):
                 continue
             total_rows += 1
             row_map: dict[str, str] = {}
+            structured_creators: list[str] = []
             for header, cell in zip(normalized_headers, raw_cells):
                 if not header:
+                    continue
+                if (
+                    source == "epub_metadata"
+                    and header == "creators"
+                    and isinstance(cell, (list, tuple))
+                ):
+                    structured_creators = [
+                        str(entry).strip() for entry in cell if str(entry or "").strip()
+                    ]
                     continue
                 val = str(cell or "").strip()
                 if header not in row_map or (val and not row_map[header]):
@@ -4221,26 +4273,13 @@ def _parse_csv_import(
                         shelf = tag_shelf
                 raw_tag_values = (tags_raw,)
             elif source == "epub_metadata":
-                author, parsed_additional = _split_author_contributors(
-                    row_map.get("author", "")
-                )
-                extra_additional = [
-                    part.strip()
-                    for part in row_map.get("additional_authors", "").split(",")
-                    if part.strip()
-                ]
-                additional_authors = ", ".join(
-                    dict.fromkeys(
-                        [
-                            *(
-                                [p.strip() for p in parsed_additional.split(",") if p.strip()]
-                                if parsed_additional
-                                else []
-                            ),
-                            *extra_additional,
-                        ]
-                    )
-                )
+                creators = list(structured_creators)
+                if not creators:
+                    fallback_author = row_map.get("author", "").strip()
+                    if fallback_author:
+                        creators = [fallback_author]
+                author = creators[0][:300] if creators else ""
+                additional_authors = _format_structured_additional_authors(creators[1:])
                 isbn = _extract_canonical_isbn(row_map.get("isbn"))
                 rating_raw = row_map.get("rating", "")
                 read_at = _read_date_value(row_map.get("read_at"))

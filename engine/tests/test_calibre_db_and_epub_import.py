@@ -422,3 +422,91 @@ def test_migration_90_preserves_sparse_shelf_item_ids_across_repeated_startups(
             (107, "currently-reading", "goodreads_csv", "Sparse Goodreads Book", "Author Two"),
         ]
 
+
+def test_epub_metadata_preserves_comma_containing_creators_and_coauthors():
+    initialize(seed_demo=False)
+    payload = json.dumps(
+        {
+            "format": "bookward_epub_metadata_v1",
+            "items": [
+                {
+                    "filename": "earthsea.opf",
+                    "title": "A Wizard of Earthsea",
+                    "author": "Le Guin, Ursula K.",
+                    "additional_authors": [],
+                    "isbn": "9780547773742",
+                    "rating": 5.0,
+                    "read_at": "2024-06-12",
+                    "tags": ["fantasy"],
+                },
+                {
+                    "filename": "anthology.epub",
+                    "title": "The Norton Book of Science Fiction",
+                    "author": "Le Guin, Ursula K.",
+                    "additional_authors": ["Brian Attebery"],
+                    "isbn": "9780393972412",
+                    "rating": 4.5,
+                    "read_at": "2024-07-01",
+                    "tags": ["sci-fi"],
+                },
+                {
+                    "filename": "coauthored-inverted.epub",
+                    "title": "Inverted Coauthors",
+                    "author": "Le Guin, Ursula K.",
+                    "additional_authors": ["Clarke, Susanna", "Vinge, Vernor"],
+                    "status": "to-read",
+                    "tags": ["to-read"],
+                },
+            ],
+            "skipped": [],
+        }
+    ).encode("utf-8")
+
+    preview = preview_csv(payload)
+    assert preview["source"] == "epub_metadata"
+    assert preview["ready_to_import"] == 2
+    assert preview["shelves"]["to-read"] == 1
+    preview_by_title = {item["title"]: item for item in preview["items"]}
+    assert preview_by_title["A Wizard of Earthsea"]["author"] == "Le Guin, Ursula K."
+    assert (
+        preview_by_title["The Norton Book of Science Fiction"]["author"]
+        == "Le Guin, Ursula K."
+    )
+
+    imported = import_csv(payload, include_shelves=True, include_diagnostics=True)
+    assert imported["source"] == "epub_metadata"
+    assert imported["imported"] == 2
+    assert imported["shelves"]["to-read"] == 1
+
+    with connect() as con:
+        reads = con.execute(
+            "SELECT title, author, additional_authors FROM reads "
+            "WHERE source='epub_metadata' ORDER BY title"
+        ).fetchall()
+        assert [
+            (r["title"], r["author"], r["additional_authors"]) for r in reads
+        ] == [
+            ("A Wizard of Earthsea", "Le Guin, Ursula K.", ""),
+            (
+                "The Norton Book of Science Fiction",
+                "Le Guin, Ursula K.",
+                "Brian Attebery",
+            ),
+        ]
+        shelves = con.execute(
+            "SELECT title, author, additional_authors, shelf FROM goodreads_shelf_items "
+            "WHERE source='epub_metadata'"
+        ).fetchall()
+        assert [
+            (s["title"], s["author"], s["additional_authors"], s["shelf"])
+            for s in shelves
+        ] == [
+            (
+                "Inverted Coauthors",
+                "Le Guin, Ursula K.",
+                "Clarke, Susanna; Vinge, Vernor",
+                "to-read",
+            )
+        ]
+
+

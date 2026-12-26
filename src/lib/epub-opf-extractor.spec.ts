@@ -396,4 +396,18 @@ describe("epub-opf-extractor", () => {
     ).rejects.toThrow("Corrupt ZIP/EPUB entry size");
     expect(sliceCalls).toBe(0);
   });
+
+  it("preserves comma-containing OPF creator names intact alongside a second creator", () => {
+    const opfXml = `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title>The Norton Book of Science Fiction</dc:title>
+    <dc:creator opf:role="aut">Le Guin, Ursula K.</dc:creator>
+    <dc:creator opf:role="aut">Brian Attebery</dc:creator>
+  </metadata>
+</package>`;
+    const parsed = parseOpfMetadata(opfXml, "norton-sf.opf", parseTestXml);
+    expect(parsed.author).toBe("Le Guin, Ursula K.");
+    expect(parsed.additional_authors).toEqual(["Brian Attebery"]);
+  });
 });
