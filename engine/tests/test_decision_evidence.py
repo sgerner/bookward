@@ -1544,6 +1544,85 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
         )
 
 
+def test_pairwise_llm_order_replays_from_exact_ordered_head_without_network(database):
+    from afterword_engine.llm_reranker import apply_pairwise_order_swaps
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='excluded'")
+        first = _candidate(con, "Pairwise First", "A. Writer", score=82.0)
+        second = _candidate(con, "Pairwise Second", "B. Writer", score=81.0)
+        third = _candidate(con, "Pairwise Third", "C. Writer", score=79.0)
+        pool = [first, second, third]
+        vectors = {
+            int(first["id"]): np.asarray([1.0, 0.0, 0.0], dtype=np.float32),
+            int(second["id"]): np.asarray([0.0, 1.0, 0.0], dtype=np.float32),
+            int(third["id"]): np.asarray([0.0, 0.0, 1.0], dtype=np.float32),
+        }
+        _set_embeddings(con, pool, vectors)
+
+        expected_ids = [int(item["id"]) for item in pool]
+        pairwise_swaps = [
+            {
+                "first_id": int(first["id"]),
+                "second_id": int(second["id"]),
+                "first_position": 0,
+                "second_position": 1,
+                "reason": "Supported by the reader's completed-book preferences.",
+            }
+        ]
+        served, diag = apply_pairwise_order_swaps(
+            pool,
+            pairwise_swaps,
+            expected_head_ids=expected_ids,
+            top_k=3,
+            max_score_gap=2.5,
+        )
+        diag.update({"compared_count": 1, "swapped_count": 1})
+        evidence = build_decision_evidence(
+            con,
+            base_pool=pool,
+            personalized_pool=pool,
+            final_pool=served,
+            interaction_events=[],
+            cached_vectors=vectors,
+            ranking_metadata={"llm_rerank": diag},
+            discovery_slate_metadata={
+                "policy_version": "discovery-slate-v1",
+                "applied": False,
+                "reason": "no_qualifying_swaps",
+            },
+            request_context={
+                "status": "recommended",
+                "limit": 3,
+                "offset": 0,
+                "ranking_at": "2026-12-26T09:00:00-07:00",
+                "exploration_enabled": False,
+            },
+            llm_rerank_settings={
+                "enabled": True,
+                "configured": True,
+                "mode": "ollama",
+                "provider": "ollama",
+                "api_url": "http://localhost:11434",
+                "model": "qwen2.5:7b",
+                "top_k": 3,
+                "max_delta": 1.2,
+            },
+            llm_rerank_output=diag,
+        )
+
+    assert evidence["capture_status"] == "complete", evidence
+    stage = evidence["stage_inputs"]["llm_rerank"]
+    assert stage["mode"] == "pairwise"
+    assert stage["pairwise_expected_head_ids"] == expected_ids
+    assert len(stage["pairwise_swaps"]) == 1
+    replayed = replay_decision_evidence(evidence)
+    assert replayed["verification"]["matches_archived"] is True
+    assert [item["id"] for item in replayed["pools"]["served"]] == [
+        item["id"] for item in served
+    ]
+
+
 def test_runtime_source_lineage_covers_ranking_modules_and_tracks_stage_edits(
     tmp_path: Path, monkeypatch
 ):

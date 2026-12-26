@@ -8217,6 +8217,7 @@ def _prepare_tracked_recommendations(
                                         if seed_rerank_state.get("max_delta") is not None
                                         else settings.llm_rerank_max_delta
                                     ),
+                                    rerank_enabled=llm_cfg["enabled"],
                                     mode=llm_cfg.get("mode", ""),
                                 )
                             llm_needs_network = False
@@ -8284,6 +8285,7 @@ def _prepare_tracked_recommendations(
                                         model=llm_cfg["model"],
                                         top_k=top_k,
                                         max_delta=settings.llm_rerank_max_delta,
+                                        rerank_enabled=llm_cfg["enabled"],
                                         mode=llm_cfg.get("mode", ""),
                                     )
                                 llm_needs_network = not cache_only and cached_llm_result is None
@@ -8879,6 +8881,7 @@ def _complete_tracked_recommendations(
                                 "background_on_miss": True,
                             }
                             if rerank_fn is llm_reranker._DEFAULT_RERANK_SYNC_FN:
+                                rerank_kwargs["rerank_enabled"] = llm_cfg["enabled"]
                                 rerank_kwargs["database_path"] = prepared[
                                     "llm_database_path"
                                 ]
@@ -8925,6 +8928,8 @@ def _complete_tracked_recommendations(
                         not in {
                             "adjustments",
                             "rankings",
+                            "swaps",
+                            "expected_head_ids",
                             "cache_key",
                             "restore_epoch",
                         }
@@ -25738,6 +25743,7 @@ def safe_llm_rerank_settings(connection=None, private=None) -> dict:
     )
     return {
         "enabled": effective["enabled"],
+        "pairwise_enabled": bool(settings.llm_pairwise_enabled),
         "mode": effective.get("mode", ""),
         "provider": effective["provider"],
         "api_url": effective["api_url"],
