@@ -5,15 +5,26 @@ reranker. It compares at most four disjoint adjacent pairs near the first eight
 results and the visible boundary. A pair is eligible only when its base-score
 gap is at most `2.5`; scores are used for selection and safety checks, and are
 never sent in the prompt. Each selected pair is shown twice with A and B
-reversed in one batched request.
+reversed in one batched request. Pair order and presentation order are shuffled;
+the model receives distinct opaque response IDs and randomized initial A/B
+orientation. The adapter retains the local mapping needed to validate answers.
 
-The model must choose the same book in both orientations. `uncertain`, a
-missing answer, a disagreement between orientations, a changed ordered head, or
-a score gap above `2.5` leaves that pair in its original order. Accepted
-preferences can swap only the two adjacent books in their pair. The base scores
-stay unchanged, and the disjoint-pair cap means a book can move by at most one
-slot. Candidate IDs are used only by the local adapter to validate and apply
-the response; the prompt uses opaque comparison IDs and book metadata.
+The two reversed presentations form one position-bias consistency check, not
+independent evidence. The model must choose the same book in both orientations.
+`uncertain`, a missing answer, a disagreement between orientations, a changed
+ordered head, or a score gap above `2.5` leaves that pair in its original order.
+Accepted preferences can swap only the two adjacent books in their pair. The
+base scores stay unchanged, and the disjoint-pair cap means a book can move by
+at most one slot. Candidate IDs are used only by the local adapter to validate
+and apply the response; the prompt uses short opaque response IDs and book
+metadata. A rationale is limited to eight words or can be empty; applied
+rationales are clipped to that length.
+
+Pairwise order is applied before discovery-slate diversification. Diversity
+constraints can therefore override a pairwise preference when they justify a
+later slate reorder. Exact decision evidence records and replays the pairwise
+stage result; it also stores the pre-rerank head and reason for failed or
+ineligible pairwise calls so an unchanged order can replay exactly.
 
 ## Local deployment
 
@@ -23,7 +34,13 @@ the Ollama adapter, a local endpoint whose hostname is present in
 `LLM_RERANK_ALLOWED_HOSTS`, and a model name that does not end in `-cloud` or
 `:cloud`. Pairwise mode also rejects a configured API key. Unsupported settings
 return the existing personalized base order; they do not fall back to a cloud
-model.
+model. `LLM_PAIRWISE_ENABLED` is deployment-wide, while reranker settings are
+profile-specific. If the global pairwise toggle is enabled for a deployment and
+a profile uses a non-Ollama mode, that profile's request fails closed to its
+personalized base order without making the profile's normal listwise provider
+request. Keep the toggle off when existing cloud/listwise profiles must continue
+to rerank; enable it only when all active reranker profiles are intended to use
+allowlisted local Ollama.
 
 For a Compose Ollama service, configure the equivalent values in the local
 `.env` file:
@@ -74,9 +91,13 @@ from afterword_engine.llm_reranker import (
     apply_pairwise_preferences,
     build_pairwise_rerank_prompt,
     select_pairwise_comparisons,
+    shuffle_pairwise_comparisons,
 )
 
-pairs = select_pairwise_comparisons(candidates, top_k=24)
+pairs = shuffle_pairwise_comparisons(
+    select_pairwise_comparisons(candidates, top_k=24),
+    seed=20261226,
+)
 messages = build_pairwise_rerank_prompt(
     reads,
     candidates,
@@ -93,10 +114,17 @@ reranked, diagnostics = apply_pairwise_preferences(
 )
 ```
 
-For public-data scoring, compute the returned order against the observed reader
-outcomes; do not use the model's rationale as an evaluation label. The prompt
-includes the same reader-specific history used by the existing grounded
-reranker, and it excludes active decisions about works present in the slate.
+For public-data scoring, apply the same presentation transform to selective
+and random-control pairs before building prompts and parsing output. Use the
+transformed records for both `build_pairwise_rerank_prompt` and
+`apply_pairwise_preferences`. Each pair record's `forward_first_is_a` field
+maps the original first candidate to A in its first orientation; the reverse
+orientation uses the complement. Combine the two answers into one pair-level
+consistency result; do not count them as independent judgments. For a randomized
+control, use a different seed. Compute returned orders against observed reader
+outcomes and do not use rationales as evaluation labels. The prompt includes
+the same reader-specific history used by the existing grounded reranker, and it
+excludes active decisions about works present in the slate.
 
 Run the focused offline coverage with:
 

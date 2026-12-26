@@ -9,6 +9,7 @@ from afterword_engine import llm_reranker
 from afterword_engine import pairwise_cache
 from afterword_engine.config import settings
 from afterword_engine.database import initialize
+from afterword_engine.discovery_slate import diversify_discovery_slate
 
 
 def _candidates() -> list[dict[str, object]]:
@@ -37,12 +38,16 @@ def _pairwise_decisions(
             [
                 {
                     "comparison_id": str(pair["forward_comparison_id"]),
-                    "choice": "B" if pair_id in selected else "uncertain",
+                    "choice": (
+                        "B" if pair.get("forward_first_is_a", True) else "A"
+                    ) if pair_id in selected else "uncertain",
                     "reason": "Matches the reader's completed-book preferences.",
                 },
                 {
                     "comparison_id": str(pair["reverse_comparison_id"]),
-                    "choice": "A" if pair_id in selected else "uncertain",
+                    "choice": (
+                        "A" if pair.get("forward_first_is_a", True) else "B"
+                    ) if pair_id in selected else "uncertain",
                     "reason": "Matches the reader's completed-book preferences.",
                 },
             ]
@@ -112,6 +117,43 @@ def test_pairwise_prompt_is_score_free_balanced_and_excludes_slate_feedback() ->
     )
     assert forward["A"]["title"] == reverse["B"]["title"]
     assert forward["B"]["title"] == reverse["A"]["title"]
+    output_ids = [item["comparison_id"] for item in payload["comparisons"]]
+    assert len(output_ids) == len(set(output_ids)) == 4
+    assert all(len(comparison_id) == 10 for comparison_id in output_ids)
+    assert "reverse-order" not in messages[0]["content"]
+    assert "consistency check" not in messages[0]["content"]
+
+
+def test_pairwise_opaque_transform_is_stable_and_shuffles_presentations() -> None:
+    candidates = _candidates()
+    raw_pairs = llm_reranker.select_pairwise_comparisons(
+        candidates, top_k=10, max_pairs=3
+    )
+    transformed = llm_reranker.shuffle_pairwise_comparisons(raw_pairs, seed=20261226)
+    repeated = llm_reranker.shuffle_pairwise_comparisons(raw_pairs, seed=20261226)
+
+    assert transformed == repeated
+    assert [pair["pair_id"] for pair in transformed] != [pair["pair_id"] for pair in raw_pairs]
+    output_ids = [
+        str(comparison_id)
+        for pair in transformed
+        for comparison_id in (
+            pair["forward_comparison_id"],
+            pair["reverse_comparison_id"],
+        )
+    ]
+    assert len(output_ids) == len(set(output_ids)) == 6
+    assert all(len(comparison_id) == 10 for comparison_id in output_ids)
+    assert all(isinstance(pair["forward_first_is_a"], bool) for pair in transformed)
+
+    messages = llm_reranker.build_pairwise_rerank_prompt(
+        [], candidates, top_k=10, comparisons=transformed
+    )
+    actual_order = [
+        item["comparison_id"] for item in json.loads(messages[1]["content"])["comparisons"]
+    ]
+    assert set(actual_order) == set(output_ids)
+    assert actual_order != output_ids
 
 
 def test_pairwise_apply_requires_reversed_agreement_and_preserves_scores() -> None:
@@ -166,6 +208,67 @@ def test_pairwise_apply_rejects_stale_order_and_over_gap_swaps() -> None:
     assert [item["id"] for item in unchanged] == [item["id"] for item in far_apart]
 
 
+def test_pairwise_swap_survives_slate_when_no_diversity_conflict() -> None:
+    candidates = _candidates()
+    pairs = llm_reranker.select_pairwise_comparisons(
+        candidates, top_k=10, max_pairs=1
+    )
+    decisions = _pairwise_decisions(pairs, choose_second={str(pairs[0]["pair_id"])})
+    pairwise_order, pairwise_diag = llm_reranker.apply_pairwise_preferences(
+        candidates, pairs, decisions, top_k=10
+    )
+    vectors = {
+        int(candidate["id"]): [
+            1.0 if index == candidate_id - 1 else 0.0 for index in range(10)
+        ]
+        for candidate_id, candidate in enumerate(candidates, start=1)
+    }
+
+    final_order, slate_diag = diversify_discovery_slate(pairwise_order, vectors)
+
+    assert pairwise_diag["swapped_count"] == 1
+    assert slate_diag["reason"] == "no_qualifying_swaps"
+    assert [item["id"] for item in final_order] == [
+        item["id"] for item in pairwise_order
+    ]
+
+
+def test_discovery_slate_can_override_pairwise_swap_for_author_variety() -> None:
+    candidates = [
+        {"id": 1, "title": "First shared author", "author": "Shared Author", "score": 90.0, "source_id": 1},
+        {"id": 2, "title": "Second shared author", "author": "Shared Author", "score": 89.0, "source_id": 2},
+        {"id": 3, "title": "Other author", "author": "Other Author", "score": 88.0, "source_id": 3},
+        {"id": 4, "title": "Third shared author", "author": "Shared Author", "score": 87.0, "source_id": 4},
+        {"id": 5, "title": "Fifth author", "author": "Fifth Author", "score": 86.0, "source_id": 5},
+    ]
+    pair = {
+        "pair_id": "pair_1",
+        "first_id": 3,
+        "second_id": 4,
+        "first_position": 2,
+        "second_position": 3,
+        "expected_head_ids": [1, 2, 3, 4, 5],
+        "forward_comparison_id": "forward-test",
+        "reverse_comparison_id": "reverse-test",
+    }
+    decisions = _pairwise_decisions([pair], choose_second={"pair_1"})
+    pairwise_order, pairwise_diag = llm_reranker.apply_pairwise_preferences(
+        candidates, [pair], decisions, top_k=5
+    )
+    vectors = {
+        candidate_id: [1.0 if index == candidate_id - 1 else 0.0 for index in range(5)]
+        for candidate_id in range(1, 6)
+    }
+
+    final_order, slate_diag = diversify_discovery_slate(pairwise_order, vectors)
+
+    assert pairwise_diag["swapped_count"] == 1
+    assert slate_diag["author_repeat_swaps"] >= 1
+    assert [item["id"] for item in pairwise_order] == [1, 2, 4, 3, 5]
+    final_ids = [item["id"] for item in final_order]
+    assert final_ids.index(3) < final_ids.index(4)
+
+
 def test_pairwise_local_request_caps_output_without_changing_other_modes(monkeypatch) -> None:
     requests: list[dict[str, object]] = []
 
@@ -214,16 +317,6 @@ def test_pairwise_cache_ignores_score_jitter_and_uses_one_local_call(monkeypatch
                     "reason": "",
                 }
             )
-        first_pair_id = str(payload["comparisons"][0]["comparison_id"]).removesuffix(
-            "_forward"
-        )
-        for decision in decisions:
-            if decision["comparison_id"] == f"{first_pair_id}_forward":
-                decision["choice"] = "B"
-                decision["reason"] = "Supported by completed reading history."
-            elif decision["comparison_id"] == f"{first_pair_id}_reverse":
-                decision["choice"] = "A"
-                decision["reason"] = "Supported by completed reading history."
         return "pairwise", decisions
 
     monkeypatch.setattr(llm_reranker, "_request_rerank_payload", fake_request)
@@ -280,14 +373,25 @@ def test_pairwise_durable_cache_writes_only_in_background_and_replays_after_rest
     def fake_request(_url, _key, _model, _timeout, messages, *_args, **_kwargs):
         calls.append(messages)
         payload = json.loads(messages[1]["content"])
-        first_pair = payload["comparisons"][0]["comparison_id"].removesuffix("_forward")
+        first = payload["comparisons"][0]
+        reverse = next(
+            item for item in payload["comparisons"][1:]
+            if item["A"]["title"] == first["B"]["title"]
+            and item["B"]["title"] == first["A"]["title"]
+        )
+        winner = max(
+            (first["A"]["title"], first["B"]["title"]),
+            key=lambda title: int(title.removeprefix("Book ")),
+        )
         decisions = []
         for comparison in payload["comparisons"]:
-            choice = "uncertain"
-            if comparison["comparison_id"] == f"{first_pair}_forward":
-                choice = "B"
-            elif comparison["comparison_id"] == f"{first_pair}_reverse":
-                choice = "A"
+            is_target = comparison["comparison_id"] in {
+                first["comparison_id"],
+                reverse["comparison_id"],
+            }
+            choice = (
+                "A" if comparison["A"]["title"] == winner else "B"
+            ) if is_target else "uncertain"
             decisions.append(
                 {"comparison_id": comparison["comparison_id"], "choice": choice, "reason": ""}
             )
@@ -425,3 +529,23 @@ def test_pairwise_fails_closed_outside_allowlisted_local_ollama(monkeypatch) -> 
     )
     assert local_diag["reason"] == "pairwise_requires_allowlisted_local_endpoint"
     assert [item["id"] for item in unchanged] == [item["id"] for item in candidates]
+
+
+def test_pairwise_truncation_guard_is_opt_in_for_the_bounded_request(monkeypatch) -> None:
+    payload = {
+        "done_reason": "length",
+        "message": {"content": '{"comparisons": []}'},
+    }
+    monkeypatch.setattr(llm_reranker, "_read_llm_json_response", lambda _response: payload)
+
+    assert llm_reranker._extract_response_content(
+        object(), mode="ollama", reject_truncated=False
+    ) == {"comparisons": []}
+    try:
+        llm_reranker._extract_response_content(
+            object(), mode="ollama", reject_truncated=True
+        )
+    except ValueError as exc:
+        assert "truncated" in str(exc)
+    else:
+        raise AssertionError("capped pairwise output should reject explicit truncation")

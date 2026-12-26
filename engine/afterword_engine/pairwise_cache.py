@@ -65,8 +65,17 @@ def normalize_decisions(
             forward_choice = str(forward.get("choice") or "").strip().upper()
             reverse_choice = str(reverse.get("choice") or "").strip().upper()
             if forward_choice in {"A", "B"} and reverse_choice in {"A", "B"}:
-                forward_winner = first_id if forward_choice == "A" else second_id
-                reverse_winner = second_id if reverse_choice == "A" else first_id
+                forward_first_is_a = pair.get("forward_first_is_a") is not False
+                forward_winner = (
+                    first_id
+                    if (forward_choice == "A") == forward_first_is_a
+                    else second_id
+                )
+                reverse_winner = (
+                    first_id
+                    if (reverse_choice == "A") != forward_first_is_a
+                    else second_id
+                )
                 if forward_winner == reverse_winner:
                     winner_id = forward_winner
         normalized_pairs.append(
@@ -102,12 +111,14 @@ def decisions_for_pairs(
         ):
             return None
         winner_id = outcome["winner_id"]
+        first_won = winner_id == first_id
+        forward_first_is_a = pair.get("forward_first_is_a") is not False
         forward_choice = (
-            "A" if winner_id == first_id else "B" if winner_id == second_id else "uncertain"
-        )
+            "A" if first_won == forward_first_is_a else "B"
+        ) if winner_id else "uncertain"
         reverse_choice = (
-            "B" if winner_id == first_id else "A" if winner_id == second_id else "uncertain"
-        )
+            "A" if first_won != forward_first_is_a else "B"
+        ) if winner_id else "uncertain"
         decisions.extend(
             [
                 {

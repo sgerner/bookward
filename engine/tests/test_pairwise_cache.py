@@ -136,3 +136,29 @@ def test_clear_removes_profile_rows(tmp_path: Path) -> None:
     with sqlite3.connect(path) as con:
         assert con.execute("SELECT count(*) FROM llm_pairwise_cache").fetchone()[0] == 0
 
+
+def test_cache_round_trip_preserves_randomized_forward_orientation() -> None:
+    pair = {
+        "first_id": 11,
+        "second_id": 12,
+        "first_position": 7,
+        "forward_comparison_id": "8a70d390c1",
+        "reverse_comparison_id": "07ddac397c",
+        "forward_first_is_a": False,
+    }
+    decisions = [
+        {"comparison_id": "8a70d390c1", "choice": "A"},
+        {"comparison_id": "07ddac397c", "choice": "B"},
+    ]
+
+    outcome = pairwise_cache.normalize_decisions([pair], decisions)
+    restored = pairwise_cache.decisions_for_pairs([pair], outcome)
+
+    assert outcome["pairs"] == [
+        {"first_id": 11, "second_id": 12, "position": 7, "winner_id": 12}
+    ]
+    assert restored == [
+        {"comparison_id": "8a70d390c1", "choice": "A", "reason": ""},
+        {"comparison_id": "07ddac397c", "choice": "B", "reason": ""},
+    ]
+
