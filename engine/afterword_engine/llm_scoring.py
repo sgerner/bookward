@@ -21,7 +21,7 @@ import anthropic
 import httpx2
 
 from .config import settings
-from .database import rows
+from .database import is_on_shortlist, rows
 from .event_reversals import feedback_active_sql
 from .llm_taste import (
     ReaderTasteProfile,
@@ -394,7 +394,8 @@ def load_decisions() -> list[dict[str, Any]]:
         "SELECT MAX(f2.id) FROM feedback f2 "
         f"WHERE f2.candidate_id=c.id AND f2.action!='pause' AND {feedback_active_sql('f2')}"
         ") "
-        "AND ((f.action='save' AND c.status IN ('saved','imported','read')) "
+        "AND ((f.action='save' AND (c.status IN ('saved','imported','read') "
+        "OR (c.status='maybe_later' AND c.defer_return_status IN ('saved','imported')))) "
         "OR (f.action='reject' AND c.status='rejected')) ORDER BY f.id"
     )[-MAX_DECISIONS:]
     saves = sum(int(item["saved"]) for item in decisions)
@@ -447,7 +448,8 @@ def _pending_books(history_size: int, model: str) -> list[dict[str, Any]]:
     pending = rows(
         "SELECT c.id,c.title,c.author,c.release_date,c.genres,c.description FROM candidates c "
         "LEFT JOIN predicted_ratings_archive s ON s.candidate_id=c.id AND s.model=? "
-        "WHERE c.status IN ('recommended','saved','maybe_later') "
+        "WHERE (c.status IN ('recommended','saved') "
+        "OR (c.status='maybe_later' AND c.defer_return_status IS NOT 'imported')) "
         "AND (s.candidate_id IS NULL OR ABS(s.history_size-?)>=? "
         "OR (s.predicted_rating IS NULL AND s.scored_at <= datetime('now','-7 days'))) "
         "ORDER BY s.candidate_id IS NOT NULL, c.score DESC, c.id LIMIT ?",
@@ -642,21 +644,24 @@ def attach_llm_scores(candidates: list[dict[str, Any]]) -> None:
     ):
         return
     _activate_policy(policy)
-    saved: dict[int, tuple[float, float | None, str]] = {
-        int(row["candidate_id"]): (
+    saved: dict[int, tuple[float, float | None, str]] = {}
+    for row in rows(
+        "SELECT p.candidate_id,p.predicted_rating,p.save_chance,c.status,c.defer_return_status "
+        "FROM predicted_ratings_archive p JOIN candidates c ON c.id=p.candidate_id "
+        "WHERE p.model=? AND p.predicted_rating IS NOT NULL",
+        (policy,),
+    ):
+        # A snooze changes visibility only. Keep the same prediction pool
+        # and avoid asking how likely the reader is to save a saved book.
+        status = row["status"]
+        shortlisted = is_on_shortlist(status, row["defer_return_status"])
+        if shortlisted and status == "maybe_later":
+            status = row["defer_return_status"]
+        saved[int(row["candidate_id"])] = (
             float(row["predicted_rating"]),
-            float(row["save_chance"]) if row["save_chance"] is not None else None,
-            str(row["status"] or ""),
+            float(row["save_chance"]) if not shortlisted and row["save_chance"] is not None else None,
+            str(status or ""),
         )
-        for row in rows(
-            "SELECT p.candidate_id,p.predicted_rating,"
-            "CASE WHEN c.status NOT IN ('saved','imported') THEN p.save_chance END "
-            "AS save_chance,c.status FROM predicted_ratings_archive p "
-            "JOIN candidates c ON c.id=p.candidate_id "
-            "WHERE p.model=? AND p.predicted_rating IS NOT NULL",
-            (policy,),
-        )
-    }
     apply_predictions(candidates, saved, policy)
 
 

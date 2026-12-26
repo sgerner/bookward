@@ -705,6 +705,32 @@ def test_past_decisions_join_the_prompt_once_both_kinds_are_common(library):
     assert rows("SELECT save_chance FROM predicted_ratings WHERE save_chance=50")
 
 
+@pytest.mark.parametrize("status", ["saved", "imported"])
+def test_snoozing_a_standing_save_keeps_the_decision_history(library, status):
+    decide(10, saved=False)
+    decide(10, saved=True)
+    before = llm_scoring.load_decisions()
+    assert len(before) == 20
+    with transaction() as con:
+        cid = con.execute("SELECT id FROM candidates WHERE title='Saved 0'").fetchone()[0]
+        con.execute(
+            "UPDATE candidates SET status='maybe_later',defer_return_status=? WHERE id=?",
+            (status, cid),
+        )
+        con.execute("INSERT INTO feedback(candidate_id,action) VALUES(?,'pause')", (cid,))
+    assert llm_scoring.load_decisions() == before
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status=defer_return_status,defer_return_status=NULL WHERE id=?",
+            (cid,),
+        )
+    assert llm_scoring.load_decisions() == before
+    # An ordinary deferral has no standing shortlist membership.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='maybe_later',defer_return_status='recommended' WHERE id=?", (cid,))
+    assert llm_scoring.load_decisions() == []
+
+
 def test_undone_decisions_are_left_out(library):
     decide(11, saved=False)
     decide(10, saved=True)
@@ -816,6 +842,44 @@ def test_centering_excludes_rejected_saved_and_non_discover_rows(library):
     assert candidates[3]["llm_adjustment"] == pytest.approx((4.5 - 3.8) * 20.0)
     assert candidates[4]["llm_predicted_rating"] == 4.3
     assert candidates[4]["llm_adjustment"] == pytest.approx((4.3 - 3.8) * 20.0)
+
+
+def test_snoozed_shortlist_keeps_prediction_eligibility_and_does_not_shift_discover(library):
+    def pending():
+        return {row["id"] for row in llm_scoring._pending_books(25, MODEL)}
+
+    def scores():
+        candidates = [{"id": library[name]} for name in ("Alpha", "Beta", "Gamma")]
+        llm_scoring.attach_llm_scores(candidates)
+        return candidates
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE title='Beta'")
+        con.execute("UPDATE candidates SET status='imported' WHERE title='Gamma'")
+    expected = {library["Alpha"], library["Beta"]}
+    assert pending() == expected
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET defer_return_status=status,status='maybe_later' "
+            "WHERE status IN ('saved','imported')"
+        )
+    assert pending() == expected
+    with transaction() as con:
+        con.executemany(
+            "INSERT INTO predicted_ratings"
+            "(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,25)",
+            [(library["Alpha"], 3.0, 40, MODEL), (library["Beta"], 4.0, 85, MODEL),
+             (library["Gamma"], 4.5, 95, MODEL)],
+        )
+    snoozed = scores()
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status=defer_return_status,defer_return_status=NULL "
+            "WHERE status='maybe_later'"
+        )
+    assert scores() == snoozed
+    assert snoozed[0]["llm_adjustment"] == 0
+    assert all("llm_save_chance" not in c for c in snoozed[1:])
 
 
 def test_centering_includes_maybe_later_and_falls_back_to_all_when_no_discover(library):

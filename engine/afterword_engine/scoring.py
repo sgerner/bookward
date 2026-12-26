@@ -582,7 +582,7 @@ def _scoring_quality_columns(con) -> str:
 
 _SCORE_BOOK_FIELDS = (
     "title", "author", "description", "genres", "isbn13", "isbn10", "normalized_key",
-    "release_date", "date_kind", "status", "source_id", "source_url",
+    "release_date", "date_kind", "status", "defer_return_status", "source_id", "source_url",
 )
 _SCORE_INPUT_FIELDS = _SCORE_BOOK_FIELDS + (
     "source_name", "source_weight", "source_enabled", "quality_openlibrary_work_id",
