@@ -3,6 +3,7 @@
 		modalFocus,
 		type FocusTarget as ModalFocusTarget,
 	} from '#lib/actions/modal-focus.js';
+	import { motionDuration } from '#lib/motion.js';
 
 	/**
 	 * Native `<dialog>` modal primitive promoted to the browser Top Layer via
@@ -39,6 +40,36 @@
 		return openDialogs.length === 0 || openDialogs[openDialogs.length - 1] === node;
 	}
 
+	const modalReleases = new WeakMap<Element, () => void>();
+
+	function modalMotion(y: number, duration: number) {
+		return {
+			duration: motionDuration(duration),
+			css: (t: number) =>
+				`opacity: ${t}; transform: translateY(${(1 - t) * y}px); --modal-progress: ${t}`,
+		};
+	}
+
+	export function modalIn(_node: Element) {
+		return modalMotion(16, 200);
+	}
+
+	/**
+	 * Releases the page and focus as closing begins, so only an inert picture of
+	 * the dialog fades out. Svelte reads `duration` synchronously on every close,
+	 * but reuses this object when a dialog reopens mid-fade, hence the getter.
+	 */
+	export function modalOut(node: Element) {
+		const motion = modalMotion(8, 150);
+		return {
+			css: motion.css,
+			get duration() {
+				modalReleases.get(node)?.();
+				return motion.duration;
+			},
+		};
+	}
+
 	export function attachModalDialog(
 		node: HTMLDialogElement,
 		initialOptions: ModalDialogActionOptions = {},
@@ -51,29 +82,8 @@
 					? document.activeElement
 					: null;
 		const usedShowModal = typeof node.showModal === 'function';
-
-		if (usedShowModal) {
-			if (node.open && typeof node.close === 'function') {
-				node.close();
-			}
-			node.showModal();
-		} else {
-			node.setAttribute('open', '');
-			node.setAttribute('aria-modal', 'true');
-			node.setAttribute('data-modal-fallback', '');
-		}
-
-		const focusTrap =
-			typeof document !== 'undefined' &&
-			typeof HTMLElement !== 'undefined' &&
-			typeof getComputedStyle === 'function'
-				? modalFocus(node, {
-						opener: previousFocus,
-						fallback: options.fallback,
-						restoreFocus: options.restoreFocus,
-					})
-				: null;
-		node.scrollTop = 0;
+		let focusTrap: ReturnType<typeof modalFocus> | null = null;
+		let entered = false;
 
 		const handleCancel = (event: Event) => {
 			event.preventDefault();
@@ -109,14 +119,87 @@
 			options.onClose?.();
 		};
 
-		node.addEventListener('cancel', handleCancel);
-		node.addEventListener('click', handleClick);
-		if (!usedShowModal) {
-			node.addEventListener('keydown', handleFallbackKeydown);
-			if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-				document.addEventListener('pointerdown', handleFallbackPointerDown);
+		const enter = () => {
+			if (entered) return;
+			entered = true;
+			if (node.hasAttribute?.('popover')) {
+				node.removeAttribute('popover');
+				node.style.cssText = '';
 			}
-		}
+			if (usedShowModal) {
+				if (node.open && typeof node.close === 'function') {
+					node.close();
+				}
+				node.showModal();
+			} else {
+				node.setAttribute('open', '');
+				node.setAttribute('aria-modal', 'true');
+				node.setAttribute('data-modal-fallback', '');
+			}
+
+			focusTrap =
+				typeof document !== 'undefined' &&
+				typeof HTMLElement !== 'undefined' &&
+				typeof getComputedStyle === 'function'
+					? modalFocus(node, {
+							opener: previousFocus,
+							fallback: options.fallback,
+							restoreFocus: options.restoreFocus,
+						})
+					: null;
+			node.scrollTop = 0;
+			node.addEventListener('cancel', handleCancel);
+			node.addEventListener('click', handleClick);
+			if (!usedShowModal) {
+				node.addEventListener('keydown', handleFallbackKeydown);
+				if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+					document.addEventListener('pointerdown', handleFallbackPointerDown);
+				}
+			}
+		};
+
+		const release = (fading: boolean) => {
+			if (!entered) return;
+			entered = false;
+			node.removeEventListener('cancel', handleCancel);
+			node.removeEventListener('click', handleClick);
+			if (!usedShowModal) {
+				node.removeEventListener('keydown', handleFallbackKeydown);
+				if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+					document.removeEventListener('pointerdown', handleFallbackPointerDown);
+				}
+			}
+			const { offsetWidth, offsetHeight, scrollTop } = node;
+			if (node.open && typeof node.close === 'function') {
+				node.close();
+			}
+			if (!usedShowModal) node.removeAttribute?.('open');
+			if (fading && usedShowModal && typeof node.showPopover === 'function') {
+				// A popover keeps the picture above the page without blocking it.
+				node.style.cssText = `box-sizing: border-box; width: ${offsetWidth}px; height: ${offsetHeight}px; max-width: none; max-height: none`;
+				node.setAttribute('popover', 'manual');
+				node.showPopover();
+				node.scrollTop = scrollTop;
+			}
+			focusTrap?.destroy();
+			if (!focusTrap) {
+				const currentActive = typeof document !== 'undefined' ? document.activeElement : null;
+				if (
+					options.restoreFocus !== false &&
+					isFocusTarget(previousFocus) &&
+					previousFocus.isConnected !== false &&
+					currentActive !== previousFocus
+				) {
+					previousFocus.focus({ preventScroll: true });
+				}
+			}
+			focusTrap = null;
+		};
+
+		// Reopening while the dialog is still fading out reuses the same element.
+		node.addEventListener('introstart', enter);
+		modalReleases.set(node, () => release(true));
+		enter();
 
 		return {
 			update(nextOptions: ModalDialogActionOptions = {}) {
@@ -131,29 +214,9 @@
 				});
 			},
 			destroy() {
-				node.removeEventListener('cancel', handleCancel);
-				node.removeEventListener('click', handleClick);
-				if (!usedShowModal) {
-					node.removeEventListener('keydown', handleFallbackKeydown);
-					if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-						document.removeEventListener('pointerdown', handleFallbackPointerDown);
-					}
-				}
-				if (node.open && typeof node.close === 'function') {
-					node.close();
-				}
-				focusTrap?.destroy();
-				if (!focusTrap) {
-					const currentActive = typeof document !== 'undefined' ? document.activeElement : null;
-					if (
-						options.restoreFocus !== false &&
-						isFocusTarget(previousFocus) &&
-						previousFocus.isConnected !== false &&
-						currentActive !== previousFocus
-					) {
-						previousFocus.focus({ preventScroll: true });
-					}
-				}
+				node.removeEventListener('introstart', enter);
+				modalReleases.delete(node);
+				release(false);
 			},
 		};
 	}
@@ -200,13 +263,15 @@
 
 {#if open}
 	<dialog
+		in:modalIn|global
+		out:modalOut|global
 		use:attachModalDialog={{ onClose, closeOnBackdrop, restoreFocus, opener, fallback }}
 		{id}
 		aria-label={ariaLabel}
 		aria-labelledby={ariaLabelledby}
 		aria-describedby={ariaDescribedby}
 		tabindex="-1"
-		class={`m-auto ${maxHeightClass} min-w-0 overflow-x-hidden ${overflowYClass} backdrop:bg-surface-950/75 backdrop:backdrop-blur-sm data-[modal-fallback]:fixed data-[modal-fallback]:inset-0 data-[modal-fallback]:z-[60] data-[modal-fallback]:shadow-[0_0_0_100vmax_rgba(9,9,11,0.75)] ${className}`.replace(/\s+/g, ' ').trim()}
+		class={`m-auto ${maxHeightClass} min-w-0 overflow-x-hidden ${overflowYClass} backdrop:bg-surface-950/75 backdrop:opacity-[var(--modal-progress,1)] backdrop:backdrop-blur-sm data-[modal-fallback]:fixed data-[modal-fallback]:inset-0 data-[modal-fallback]:z-[60] data-[modal-fallback]:shadow-[0_0_0_100vmax_rgba(9,9,11,0.75)] ${className}`.replace(/\s+/g, ' ').trim()}
 	>
 		{@render children()}
 	</dialog>
