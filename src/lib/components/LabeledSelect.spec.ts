@@ -171,19 +171,6 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 					'bind:value={() => excludeGenreSelectValue(view), (next) => addExcludedGenreForView(view, next)}',
 			},
 			{
-				label: 'Source',
-				boundState:
-					'bind:value={() => (effectiveDiscoverSourceId !== null ? String(effectiveDiscoverSourceId) : ""), (next) => selectDiscoverSource(next ? Number(next) : null)}',
-			},
-			{
-				label: 'Tag',
-				boundState: 'bind:value={() => savedIncludeTagSelectValue(), (next) => addSavedIncludedTag(next)}',
-			},
-			{
-				label: 'Exclude tag',
-				boundState: 'bind:value={() => savedExcludeTagSelectValue(), (next) => addSavedExcludedTag(next)}',
-			},
-			{
 				label: 'Length',
 				boundState: 'bind:value={() => lengthForView(view), (next) => setLengthForView(view, next)}',
 			},
@@ -207,17 +194,30 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 					'bind:value={() => viewHonorLevel, (next) => setHonorLevelForView(view, next)}',
 			},
 			{
-				label: 'Sort by',
-				boundState: 'bind:value={() => discoverSort, (next) => setDiscoverSort(next)}',
+				label: 'Source',
+				boundState:
+					'bind:value={() => (effectiveDiscoverSourceId !== null ? String(effectiveDiscoverSourceId) : ""), (next) => selectDiscoverSource(next ? Number(next) : null)}',
 			},
 			{
-				label: 'Format',
-				boundState: 'bind:value={() => savedBookFormat, (next) => setSavedBookFormat(next)}',
+				label: 'Sort by',
+				boundState: 'bind:value={() => discoverSort, (next) => setDiscoverSort(next)}',
 			},
 			{
 				label: 'Sort by',
 				boundState:
 					'bind:value={() => shortlistSort, (next) => setShortlistSort(next)}',
+			},
+			{
+				label: 'Tag',
+				boundState: 'bind:value={() => savedIncludeTagSelectValue(), (next) => addSavedIncludedTag(next)}',
+			},
+			{
+				label: 'Exclude tag',
+				boundState: 'bind:value={() => savedExcludeTagSelectValue(), (next) => addSavedExcludedTag(next)}',
+			},
+			{
+				label: 'Format',
+				boundState: 'bind:value={() => savedBookFormat, (next) => setSavedBookFormat(next)}',
 			},
 			{ label: 'Rating', boundState: 'readingHistoryRatingFilter' },
 			{ label: 'Source', boundState: 'readingHistorySourceFilter' },
@@ -683,6 +683,12 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 				window.__flush();
 
 				const initial = Array.from(document.querySelectorAll('article h2')).map((h) => h.textContent?.trim() ?? '');
+				document.querySelector('[data-shortlist-filter-menu]').click();
+				window.__flush();
+				for (const id of ['exclude_genre', 'series', 'author']) {
+					document.querySelector('[data-shortlist-filter-option="' + id + '"]').click();
+				}
+				window.__flush();
 				const selects = Array.from(document.querySelectorAll('main select'));
 				const sortSelect = selects.find((s) => s.querySelector('option[value="title"]'));
 				sortSelect.value = 'title';
@@ -700,16 +706,16 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 		expect(shortlistOrder.initial).toEqual(['Zebra Station', 'Ancillary Justice']);
 		expect(shortlistOrder.sortedByTitle).toEqual(['Ancillary Justice', 'Zebra Station']);
 
-		const shortlistExcludeAx = await session.getAxSummary(`#${shortlistOrder.selectIds[1]}`);
+		const shortlistExcludeAx = await session.getAxSummary(`#${shortlistOrder.selectIds[3]}`);
 		expect(shortlistExcludeAx.name).toBe('Exclude genre from shortlist');
 
-		const shortlistLengthAx = await session.getAxSummary(`#${shortlistOrder.selectIds[2]}`);
+		const shortlistLengthAx = await session.getAxSummary(`#${shortlistOrder.selectIds[1]}`);
 		expect(shortlistLengthAx.name).toBe('Length for shortlist');
 
-		const shortlistSeriesAx = await session.getAxSummary(`#${shortlistOrder.selectIds[3]}`);
+		const shortlistSeriesAx = await session.getAxSummary(`#${shortlistOrder.selectIds[4]}`);
 		expect(shortlistSeriesAx.name).toBe('Series for shortlist');
 
-		const shortlistAuthorAx = await session.getAxSummary(`#${shortlistOrder.selectIds[4]}`);
+		const shortlistAuthorAx = await session.getAxSummary(`#${shortlistOrder.selectIds[5]}`);
 		expect(shortlistAuthorAx.name).toBe('Author for shortlist');
 
 		const shortlistSortAx = await session.getAxSummary(`#${shortlistOrder.sortSelectId}`);
@@ -727,7 +733,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 			(() => {
 				const selects = Array.from(document.querySelectorAll('main select'));
 				const genreSelect = selects[0];
-				const excludeSelect = selects[1];
+				const excludeSelect = selects[3];
 
 				excludeSelect.value = 'group:Science Fiction';
 				excludeSelect.dispatchEvent(new Event('change', { bubbles: true }));

@@ -5046,6 +5046,14 @@ describe("+page.svelte URL state & Read history initial render", () => {
               btn?.click();
             };
 
+            // Show the optional ownership and format filters
+            document.querySelector('[data-shortlist-filter-menu]').click();
+            await waitFor(() => Boolean(document.querySelector('#shortlist-filter-menu')));
+            for (const id of ['availability', 'format']) {
+              document.querySelector('[data-shortlist-filter-option="' + id + '"]').click();
+            }
+            await waitFor(() => Boolean(document.querySelector('[data-shortlist-owned-only]')));
+
             // Toggle Owned only
             clickButtonText('Owned only');
             await waitFor(() => liveStatuses().includes('Showing 1 of 2 shortlist books.'));

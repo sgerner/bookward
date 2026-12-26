@@ -500,7 +500,7 @@ describe("Shortlist insights panel and staleness filter pills in Chromium", () =
     ).toBe(false);
     expect(
       await session.evaluate<string>(
-        'document.querySelector("[data-shortlist-owned-only]")?.getAttribute("aria-pressed") ?? ""',
+        'document.querySelector("[data-shortlist-insight-owned]")?.getAttribute("aria-pressed") ?? ""',
       ),
     ).toBe("false");
   });

@@ -371,7 +371,44 @@ describe("Shortlist missing-metadata filter chips and bulk country/language edit
     expect(ok, `Timed out waiting for: ${expr}`).toBe(true);
   }
 
+  it("adds an optional filter, and clears it when it is hidden", async () => {
+    const option = `document.querySelector('[data-shortlist-filter-option="origin"]')`;
+    const country = `document.querySelector('[data-shortlist-filters] [data-country-filter]')`;
+    const cards = `document.querySelectorAll('article[data-book-card]').length`;
+    await waitForExpr(`Boolean(document.querySelector("[data-shortlist-filter-menu]"))`);
+    await session.evaluate(`document.querySelector("[data-shortlist-filter-menu]").click()`);
+    await waitForExpr(`Boolean(${option}) && ${country} === null && ${cards} === 2`);
+    await session.evaluate(`${option}.click()`);
+    await waitForExpr(`Boolean(${country}) && ${option}.getAttribute("aria-pressed") === "true"`);
+
+    const setCountry = (value: string) =>
+      session.evaluate(`(() => {
+        const input = ${country};
+        input.value = ${JSON.stringify(value)};
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+    await setCountry("Nowhere");
+    await waitForExpr(`${cards} === 0`);
+    // Emptying the input keeps it on screen.
+    await setCountry("");
+    await waitForExpr(`${cards} === 2 && Boolean(${country})`);
+
+    await setCountry("Nowhere");
+    await waitForExpr(`${cards} === 0`);
+    await session.evaluate(`${option}.click()`);
+    await waitForExpr(`${cards} === 2 && ${country} === null`);
+    await session.evaluate(`document.querySelector("[data-shortlist-filter-menu]").click()`);
+    await waitForExpr(`document.querySelector("#shortlist-filter-menu") === null`);
+  });
+
   it("filters shortlisted books with missing-field chips and bulk-edits country with undo", async () => {
+    await waitForExpr(`Boolean(document.querySelector("[data-shortlist-filter-menu]"))`);
+    expect(
+      await session.evaluate(`Boolean(document.querySelector("[data-shortlist-metadata-audit]"))`),
+    ).toBe(false);
+    await session.evaluate(`document.querySelector("[data-shortlist-filter-menu]").click()`);
+    await waitForExpr(`Boolean(document.querySelector('[data-shortlist-filter-option="missing"]'))`);
+    await session.evaluate(`document.querySelector('[data-shortlist-filter-option="missing"]').click()`);
     await waitForExpr(`Boolean(document.querySelector("[data-shortlist-metadata-audit]"))`);
 
     const summary = await session.evaluate<string | undefined>(
@@ -379,10 +416,6 @@ describe("Shortlist missing-metadata filter chips and bulk country/language edit
     );
     expect(summary).toContain("1 of 2 books missing details");
 
-    // Expand metadata audit strip
-    await session.evaluate(`(() => {
-      document.querySelector("[data-shortlist-metadata-audit-toggle]")?.click();
-    })()`);
     await waitForExpr(`Boolean(document.querySelector('[data-shortlist-missing-pill="country"]'))`);
 
     // Click Missing country chip -> filters to book 402
