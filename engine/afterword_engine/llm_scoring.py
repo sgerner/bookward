@@ -214,7 +214,9 @@ def parse_predictions(
             continue
         seen.add(number)
         rating, save = entry.get("rating"), entry.get("save")
-        if type(rating) not in (int, float) or type(save) not in (int, float):
+        if isinstance(rating, bool) or isinstance(save, bool):
+            continue
+        if not isinstance(rating, (int, float)) or not isinstance(save, (int, float)):
             continue
         if 1 <= rating <= 5 and 0 <= save <= 100:
             predictions[candidate_id] = (float(rating), float(save))
