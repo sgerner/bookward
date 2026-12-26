@@ -1,14 +1,18 @@
 """Experimental bounded coverage of independently supported reader interests.
 
-This pure pass runs after v4; it is not enabled in serving. See the study and
-input requirements in docs/interest-coverage.md.
+This module contains subject-labeled and cached-vector variants that run after
+v4; neither is enabled in serving. See docs/interest-coverage.md for study and
+input requirements.
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Mapping, Sequence
+from hashlib import sha256
 import math
 from typing import Any
+
+import numpy as np
 
 from . import discovery_slate as slate
 from .identity import book_row_identity_match_keys
@@ -23,6 +27,19 @@ _GENERIC = frozenset({
     "science fiction", "historical fiction", "mystery", "thriller", "young adult", "adult fiction",
     "contemporary fiction", "general fiction", "classics", "adventure", "books", "history",
 })
+
+VECTOR_POLICY_VERSION = "vector-interest-coverage-experiment-v1"
+VECTOR_MAX_HISTORY = 240
+VECTOR_MAX_INTERESTS = 8
+VECTOR_MIN_SUPPORT = 2
+VECTOR_MAX_DISPLACEMENT = 3
+VECTOR_MAX_SCORE_SACRIFICE = 2.0
+VECTOR_READ_CLUSTER_SIMILARITY = 0.50
+VECTOR_READ_CLUSTER_MARGIN = 0.06
+VECTOR_CANDIDATE_SIMILARITY = 0.52
+VECTOR_CANDIDATE_MARGIN = 0.05
+VECTOR_NEGATIVE_MARGIN = 0.03
+VECTOR_CENTROID_OVERLAP = 0.84
 
 
 def _subjects(row: Mapping[str, Any]) -> set[str]:
@@ -218,5 +235,354 @@ def replay_interest_coverage(archived_move: Mapping[str, Any], v4_items: Sequenc
             or start - end > MAX_DISPLACEMENT
             or archived_move.get("prefix") != [_signature(item) for item in items[:start + 1]]):
         raise ValueError("Interest coverage replay does not match slate")
+    items[end], items[start] = items[start], items[end]
+    return items
+
+
+def _normalized_vector(value: Any) -> np.ndarray | None:
+    try:
+        vector = np.asarray(value, dtype=np.float32).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if not vector.size or not np.isfinite(vector).all():
+        return None
+    norm = float(np.linalg.norm(vector))
+    if not math.isfinite(norm) or norm <= 1e-8:
+        return None
+    return vector / norm
+
+
+def _vector_fingerprint(value: Any) -> str:
+    vector = _normalized_vector(value)
+    if vector is None:
+        return ""
+    return sha256(vector.astype("<f4", copy=False).tobytes()).hexdigest()
+
+
+def _independent_history_evidence(
+    history: Iterable[Mapping[str, Any]], history_vectors: Mapping[int, Any]
+) -> tuple[list[tuple[np.ndarray, frozenset[str], float]], list[np.ndarray]]:
+    rows = list(deque(history, maxlen=VECTOR_MAX_HISTORY))
+    seen_ids: set[int] = set()
+    exact_owner: dict[tuple[str, ...], int] = {}
+    prefix_owner: dict[tuple[str, ...], int] = {}
+    duplicate_indices: set[int] = set()
+    normalized_rows: list[tuple[int, Mapping[str, Any], float, frozenset[str], np.ndarray | None]] = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, Mapping) or row.get("exclude_from_recommendations") not in (None, False, 0):
+            continue
+        raw_id = row.get("id")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0 or raw_id in seen_ids:
+            continue
+        seen_ids.add(raw_id)
+        rating = _score({"score": row.get("rating")})
+        authors = frozenset(slate._author_keys(row))
+        if rating is None or not 1 <= rating <= 5 or not authors or not row.get("title"):
+            continue
+        keys = book_row_identity_match_keys(row)
+        prior = {
+            *[exact_owner[key] for key in keys.exact_keys if key in exact_owner],
+            *[prefix_owner[key] for key in keys.exact_keys if key in prefix_owner],
+            *[exact_owner[key] for key in keys.prefix_keys if key in exact_owner],
+        }
+        if prior:
+            duplicate_indices.add(index)
+            duplicate_indices.update(prior)
+        for key in keys.exact_keys:
+            exact_owner.setdefault(key, index)
+        for key in keys.prefix_keys:
+            prefix_owner.setdefault(key, index)
+        vector = _normalized_vector(history_vectors.get(raw_id))
+        normalized_rows.append((index, row, rating, authors, vector))
+
+    positive: list[tuple[np.ndarray, frozenset[str], float]] = []
+    seen_positive_authors: set[str] = set()
+    negative: list[np.ndarray] = []
+    ordered_rows = sorted(
+        normalized_rows,
+        key=lambda value: (-value[2], -value[0]),
+    )
+    for index, _row, rating, authors, vector in ordered_rows:
+        if index in duplicate_indices or vector is None:
+            continue
+        if rating >= 4:
+            if authors & seen_positive_authors:
+                continue
+            seen_positive_authors.update(authors)
+            positive.append((vector, authors, rating))
+        elif rating <= 2:
+            negative.append(vector)
+    return positive, negative
+
+
+def _infer_vector_interests(
+    positives: Sequence[tuple[np.ndarray, frozenset[str], float]],
+    *,
+    cluster_similarity: float,
+    cluster_margin: float,
+    centroid_overlap: float,
+) -> list[np.ndarray]:
+    clusters: list[dict[str, Any]] = []
+    for vector, _authors, rating in positives:
+        similarities = [float(cluster["center"] @ vector) for cluster in clusters]
+        best_index = max(range(len(similarities)), key=similarities.__getitem__) if similarities else -1
+        best = similarities[best_index] if best_index >= 0 else -1.0
+        runner_up = max(
+            (score for index, score in enumerate(similarities) if index != best_index),
+            default=-1.0,
+        )
+        if best >= cluster_similarity:
+            if best - runner_up < cluster_margin:
+                continue
+            cluster = clusters[best_index]
+            cluster["sum"] = cluster["sum"] + vector * max(1.0, rating - 3.0)
+            cluster["weight"] += max(1.0, rating - 3.0)
+            center = _normalized_vector(cluster["sum"])
+            if center is not None:
+                cluster["center"] = center
+            cluster["count"] += 1
+        elif len(clusters) < VECTOR_MAX_INTERESTS:
+            clusters.append({
+                "sum": vector * max(1.0, rating - 3.0),
+                "weight": max(1.0, rating - 3.0),
+                "center": vector,
+                "count": 1,
+            })
+
+    supported = [
+        cluster["center"]
+        for cluster in clusters
+        if cluster["count"] >= VECTOR_MIN_SUPPORT and cluster["center"] is not None
+    ]
+    ambiguous: set[int] = set()
+    for left in range(len(supported)):
+        for right in range(left + 1, len(supported)):
+            if float(supported[left] @ supported[right]) >= centroid_overlap:
+                ambiguous.update((left, right))
+    return [center for index, center in enumerate(supported) if index not in ambiguous]
+
+
+def _vector_interest_assignment(
+    vector: Any,
+    centers: Sequence[np.ndarray],
+    negatives: Sequence[np.ndarray],
+    *,
+    candidate_similarity: float,
+    candidate_margin: float,
+    negative_margin: float,
+) -> tuple[int, float] | None:
+    current = _normalized_vector(vector)
+    if current is None or not centers:
+        return None
+    similarities = [float(center @ current) if center.shape == current.shape else -1.0 for center in centers]
+    best_index = max(range(len(similarities)), key=similarities.__getitem__)
+    best = similarities[best_index]
+    runner_up = max((score for i, score in enumerate(similarities) if i != best_index), default=-1.0)
+    if best < candidate_similarity or best - runner_up < candidate_margin:
+        return None
+    if any(
+        negative.shape == current.shape and float(negative @ current) >= best - negative_margin
+        for negative in negatives
+    ):
+        return None
+    return best_index, best
+
+
+def _valid_original_positions(
+    ids: Sequence[int], original_positions: Mapping[int, int] | None
+) -> bool:
+    if original_positions is None:
+        return True
+    if (
+        set(ids) != set(original_positions)
+        or any(type(value) is not int for value in original_positions.values())
+        or set(original_positions.values()) != set(range(len(ids)))
+    ):
+        return False
+    return all(
+        abs(original_positions[candidate_id] - index) <= slate.MAX_DISPLACEMENT
+        for index, candidate_id in enumerate(ids)
+    )
+
+
+def _vector_signature(item: Mapping[str, Any], vectors: Mapping[int, Any]) -> list[Any]:
+    return [_signature(item), _vector_fingerprint(vectors.get(int(item["id"])))]
+
+
+def rerank_vector_interest_coverage(
+    base_items: Sequence[Mapping[str, Any]],
+    history: Iterable[Mapping[str, Any]],
+    history_vectors: Mapping[int, Any],
+    candidate_vectors: Mapping[int, Any],
+    *,
+    original_positions: Mapping[int, int] | None = None,
+    cluster_similarity: float = VECTOR_READ_CLUSTER_SIMILARITY,
+    cluster_margin: float = VECTOR_READ_CLUSTER_MARGIN,
+    candidate_similarity: float = VECTOR_CANDIDATE_SIMILARITY,
+    candidate_margin: float = VECTOR_CANDIDATE_MARGIN,
+    negative_margin: float = VECTOR_NEGATIVE_MARGIN,
+    centroid_overlap: float = VECTOR_CENTROID_OVERLAP,
+    max_score_sacrifice: float = VECTOR_MAX_SCORE_SACRIFICE,
+    max_displacement: int = VECTOR_MAX_DISPLACEMENT,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Try one score-bounded coverage swap using independently liked vector interests.
+
+    The input slate is the immutable v5 order. Missing vectors, weak or
+    ambiguous interests, conflicting low-rated evidence, and failed hard
+    variety or displacement checks all leave that order unchanged.
+    """
+    items = [dict(item) for item in base_items]
+    ids: list[int] = []
+    for item in items:
+        raw = item.get("id")
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+            return items, {"policy_version": VECTOR_POLICY_VERSION, "applied": False, "reason": "invalid_slate"}
+        ids.append(raw)
+    diagnostics: dict[str, Any] = {
+        "policy_version": VECTOR_POLICY_VERSION,
+        "applied": False,
+        "reason": "insufficient_evidence",
+    }
+    if len(ids) <= SLATE_SIZE or len(ids) != len(set(ids)):
+        return items, {**diagnostics, "reason": "invalid_slate"}
+    bounded_parameters = (
+        cluster_similarity,
+        cluster_margin,
+        candidate_similarity,
+        candidate_margin,
+        negative_margin,
+        centroid_overlap,
+        max_score_sacrifice,
+    )
+    if (
+        not _valid_original_positions(ids, original_positions)
+        or type(max_displacement) is not int
+        or not 1 <= max_displacement <= slate.MAX_DISPLACEMENT
+        or any(not math.isfinite(float(value)) for value in bounded_parameters)
+        or any(not 0 <= value <= 1 for value in bounded_parameters[:-1])
+        or max_score_sacrifice < 0
+    ):
+        return items, {**diagnostics, "reason": "invalid_guard"}
+
+    positives, negatives = _independent_history_evidence(history, history_vectors)
+    centers = _infer_vector_interests(
+        positives,
+        cluster_similarity=cluster_similarity,
+        cluster_margin=cluster_margin,
+        centroid_overlap=centroid_overlap,
+    )
+    diagnostics["supported_interests"] = len(centers)
+    if len(centers) < 2:
+        return items, diagnostics
+    assignments = [
+        _vector_interest_assignment(
+            candidate_vectors.get(candidate_id),
+            centers,
+            negatives,
+            candidate_similarity=candidate_similarity,
+            candidate_margin=candidate_margin,
+            negative_margin=negative_margin,
+        )
+        for candidate_id in ids
+    ]
+    top_assignments = assignments[:SLATE_SIZE]
+    counts = Counter(assignment[0] for assignment in top_assignments if assignment is not None)
+    diagnostics["covered_interests"] = len(counts)
+    if not counts:
+        return items, {**diagnostics, "reason": "unmatched_slate"}
+    before = _conflicts(items[:SLATE_SIZE], candidate_vectors)
+    safe_sacrifices = float(max_score_sacrifice)
+    possible: list[tuple[float, float, int, int, int, int]] = []
+    for position, outgoing in enumerate(items[:SLATE_SIZE]):
+        outgoing_assignment = top_assignments[position]
+        if outgoing_assignment is None or counts[outgoing_assignment[0]] < 2:
+            continue
+        old_score = _score(outgoing)
+        if old_score is None:
+            continue
+        first_index = max(SLATE_SIZE, position + 1)
+        last_index = min(len(items), position + max_displacement + 1)
+        for index in range(first_index, last_index):
+            incoming_assignment = assignments[index]
+            if incoming_assignment is None or counts[incoming_assignment[0]] != 0:
+                continue
+            incoming = items[index]
+            new_score = _score(incoming)
+            if new_score is None or new_score < old_score - safe_sacrifices:
+                continue
+            incoming_authors = slate._author_keys(incoming)
+            selected = [item for slot, item in enumerate(items[:SLATE_SIZE]) if slot != position]
+            if not incoming_authors or any(incoming_authors & slate._author_keys(item) for item in selected):
+                continue
+            incoming_keys = book_row_identity_match_keys(incoming)
+            if not incoming_keys or any(incoming_keys.matches(item) for item in selected):
+                continue
+            trial = list(items[:SLATE_SIZE])
+            trial[position] = incoming
+            after = _conflicts(trial, candidate_vectors)
+            if any(after_value > before_value for after_value, before_value in zip(after, before, strict=True)):
+                continue
+            if original_positions is not None and (
+                abs(original_positions[ids[index]] - position) > slate.MAX_DISPLACEMENT
+                or abs(original_positions[ids[position]] - index) > slate.MAX_DISPLACEMENT
+            ):
+                continue
+            possible.append((new_score, incoming_assignment[1], -position, index, position, ids[index]))
+    if not possible:
+        return items, {**diagnostics, "reason": "no_safe_move"}
+    _score_value, similarity, _position_order, index, position, incoming_id = max(possible)
+    move = {
+        "version": VECTOR_POLICY_VERSION,
+        "prefix": [_vector_signature(item, candidate_vectors) for item in items[:index + 1]],
+        "from": index,
+        "to": position,
+        "similarity": round(similarity, 5),
+        "original_positions": (
+            [original_positions[ids[position]], original_positions[incoming_id]]
+            if original_positions is not None
+            else None
+        ),
+    }
+    items[position], items[index] = items[index], items[position]
+    diagnostics.update({
+        "applied": True,
+        "reason": "recovered_vector_interest",
+        "before_covered": len(counts),
+        "after_covered": len(counts) + 1,
+        "move": move,
+    })
+    return items, diagnostics
+
+
+def replay_vector_interest_coverage(
+    archived_move: Mapping[str, Any],
+    base_items: Sequence[Mapping[str, Any]],
+    candidate_vectors: Mapping[int, Any],
+    *,
+    original_positions: Mapping[int, int] | None = None,
+) -> list[dict[str, Any]]:
+    """Replay a vector-interest swap only when base rows and cached vectors match."""
+    items = [dict(item) for item in base_items]
+    ids = _ids(items)
+    if not isinstance(archived_move, Mapping) or archived_move.get("version") != VECTOR_POLICY_VERSION or ids is None:
+        raise ValueError("Invalid vector interest coverage replay")
+    start, end = archived_move.get("from"), archived_move.get("to")
+    if (
+        type(start) is not int
+        or type(end) is not int
+        or not 0 <= end < SLATE_SIZE <= start < len(items)
+        or start - end > VECTOR_MAX_DISPLACEMENT
+    ):
+        raise ValueError("Vector interest coverage replay does not match slate")
+    expected_prefix = [_vector_signature(item, candidate_vectors) for item in items[:start + 1]]
+    if archived_move.get("prefix") != expected_prefix:
+        raise ValueError("Vector interest coverage replay does not match slate")
+    saved_positions = archived_move.get("original_positions")
+    if saved_positions is not None:
+        if original_positions is None:
+            raise ValueError("Vector interest coverage replay needs original positions")
+        current_positions = [original_positions.get(ids[end]), original_positions.get(ids[start])]
+        if current_positions != saved_positions:
+            raise ValueError("Vector interest coverage replay does not match original positions")
     items[end], items[start] = items[start], items[end]
     return items

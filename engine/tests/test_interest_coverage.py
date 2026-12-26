@@ -3,7 +3,12 @@
 import pytest
 import json
 
-from afterword_engine.interest_coverage import rerank_interest_coverage, replay_interest_coverage
+from afterword_engine.interest_coverage import (
+    rerank_interest_coverage,
+    rerank_vector_interest_coverage,
+    replay_interest_coverage,
+    replay_vector_interest_coverage,
+)
 
 
 VETTED = ["space exploration", "court intrigue"]
@@ -94,3 +99,145 @@ def test_original_displacement_fence_and_invalid_scores():
     assert result == items and detail["reason"] == "invalid_original_positions"
     items[-1]["score"] = float("nan")
     assert not rerank_interest_coverage(items, _history(), vetted_subjects=VETTED)[1]["applied"]
+
+
+def _vector_history():
+    return [
+        {"id": 101, "title": "Loved Space Story", "author": "Aster Writer", "rating": 5},
+        {"id": 102, "title": "Loved Space Journey", "author": "Beryl Writer", "rating": 4},
+        {"id": 103, "title": "Loved Court Story", "author": "Cedar Writer", "rating": 5},
+        {"id": 104, "title": "Loved Court Journey", "author": "Dune Writer", "rating": 4},
+    ]
+
+
+def _vector_slate():
+    return [
+        _book(i, "", score=90 - i / 10, author=f"Top Author {i}")
+        for i in range(1, 9)
+    ] + [_book(9, "", score=89, author="Incoming Author")]
+
+
+def _vector_inputs():
+    history_vectors = {101: [1, 0, 0, 0], 102: [0.98, 0.02, 0, 0],
+                       103: [0, 1, 0, 0], 104: [0.02, 0.98, 0, 0]}
+    candidate_vectors = {i: [1, 0, 0, 0] for i in range(1, 9)}
+    candidate_vectors[9] = [0, 1, 0, 0]
+    return history_vectors, candidate_vectors
+
+
+def test_vector_interest_swap_is_conservative_and_exactly_replayable():
+    items = _vector_slate()
+    history_vectors, candidate_vectors = _vector_inputs()
+    positions = {item["id"]: index for index, item in enumerate(items)}
+    result, diagnostics = rerank_vector_interest_coverage(
+        items,
+        _vector_history(),
+        history_vectors,
+        candidate_vectors,
+        original_positions=positions,
+    )
+
+    assert diagnostics["applied"] is True
+    assert diagnostics["before_covered"] == 1
+    assert diagnostics["after_covered"] == 2
+    assert result[0:5] == items[0:5]
+    assert replay_vector_interest_coverage(
+        json.loads(json.dumps(diagnostics["move"])),
+        items,
+        candidate_vectors,
+        original_positions=positions,
+    ) == result
+
+    changed_vectors = dict(candidate_vectors)
+    changed_vectors[9] = [1, 0, 0, 0]
+    with pytest.raises(ValueError):
+        replay_vector_interest_coverage(
+            diagnostics["move"], items, changed_vectors, original_positions=positions
+        )
+
+
+def test_vector_interest_weak_ambiguous_negative_and_repeated_author_abstain():
+    items = _vector_slate()
+    history = _vector_history()
+    history_vectors, candidate_vectors = _vector_inputs()
+
+    one_interest = history[:2]
+    result, detail = rerank_vector_interest_coverage(
+        items, one_interest, {key: history_vectors[key] for key in (101, 102)}, candidate_vectors
+    )
+    assert result == items and not detail["applied"]
+
+    ambiguous_vectors = dict(candidate_vectors)
+    ambiguous_vectors[9] = [1, 1, 0, 0]
+    result, detail = rerank_vector_interest_coverage(
+        items, history, history_vectors, ambiguous_vectors
+    )
+    assert result == items and not detail["applied"]
+
+    negative_history = [*history, {"id": 105, "title": "Disliked Court", "author": "Low Author", "rating": 1}]
+    negative_vectors = {**history_vectors, 105: [0, 1, 0, 0]}
+    result, detail = rerank_vector_interest_coverage(
+        items, negative_history, negative_vectors, candidate_vectors
+    )
+    assert result == items and not detail["applied"]
+
+    repeated_author = [dict(item) for item in items]
+    repeated_author[-1]["author"] = repeated_author[0]["author"]
+    result, detail = rerank_vector_interest_coverage(
+        repeated_author, history, history_vectors, candidate_vectors
+    )
+    assert result == repeated_author and not detail["applied"]
+
+
+def test_vector_interest_respects_score_and_original_displacement_caps():
+    items = _vector_slate()
+    history_vectors, candidate_vectors = _vector_inputs()
+    items[8]["score"] = items[7]["score"] - 2.01
+    result, detail = rerank_vector_interest_coverage(
+        items, _vector_history(), history_vectors, candidate_vectors
+    )
+    assert result == items and not detail["applied"]
+
+    items = _vector_slate()
+    positions = {item["id"]: index for index, item in enumerate(items)}
+    positions[9], positions[1] = positions[1], positions[9]
+    result, detail = rerank_vector_interest_coverage(
+        items,
+        _vector_history(),
+        history_vectors,
+        candidate_vectors,
+        original_positions=positions,
+    )
+    assert result == items and detail["reason"] == "invalid_guard"
+
+
+def test_vector_interest_uses_pre_slate_origin_for_combined_displacement_fence():
+    items = _vector_slate() + [
+        _book(i, "", score=80 - i / 10, author=f"Tail Author {i}")
+        for i in range(10, 17)
+    ]
+    history_vectors, candidate_vectors = _vector_inputs()
+    # Model a post-diversification slate where candidate 9 has already used
+    # six positions from its pre-slate rank. Moving it into the top-eight again
+    # must be rejected by the original-position fence.
+    pre_slate_positions = {int(item["id"]): index for index, item in enumerate(items)}
+    pre_slate_positions[9], pre_slate_positions[15] = (
+        pre_slate_positions[15],
+        pre_slate_positions[9],
+    )
+
+    without_origin_fence, no_fence_detail = rerank_vector_interest_coverage(
+        items, _vector_history(), history_vectors, candidate_vectors
+    )
+    fenced, fenced_detail = rerank_vector_interest_coverage(
+        items,
+        _vector_history(),
+        history_vectors,
+        candidate_vectors,
+        original_positions=pre_slate_positions,
+    )
+
+    assert no_fence_detail["applied"] is True
+    assert without_origin_fence[5]["id"] == 9
+    assert fenced == items
+    assert fenced_detail["reason"] == "no_safe_move"
