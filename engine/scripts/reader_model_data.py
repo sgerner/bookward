@@ -52,6 +52,7 @@ class Trial:
     history: list[Event]
     target: list[Event]
     pool: list[str]
+    extra_judgments: list[Event] | None = None
 
     def rows(self, catalog: Catalog, *, subjects: bool = True):
         rated, candidates = _rows(self.history, [(None, k, None) for k in self.pool], catalog, subjects)
@@ -64,10 +65,20 @@ class Trial:
         return rated, candidates
 
 
-def goodbooks_trials(directory: Path, phase: str, *, history: int = 25, limit: int = 0):
+def _add_judgments(trial: Trial, events: list[Event]) -> None:
+    """Join already-distinct later events to an already-built pool by exact key."""
+    target_keys = {key for _, key, _ in trial.target}
+    pool_keys = set(trial.pool)
+    trial.extra_judgments = [event for event in events if event[1] in pool_keys - target_keys]
+
+
+def goodbooks_trials(directory: Path, phase: str, *, history: int = 25, limit: int = 0,
+                     extended_judgments: bool = False):
     """Keep the v5 edition and population conventions when excluding past users."""
     if phase not in PHASES or history < 1 or limit < 0:
         raise ValueError("Invalid Goodbooks selection")
+    if extended_judgments and history != 25:
+        raise ValueError("Extended Goodbooks judgments require 25 prior ratings")
     histories, catalog = goodbooks(directory, phase)
     if phase == "test":
         if history != 25:
@@ -75,7 +86,18 @@ def goodbooks_trials(directory: Path, phase: str, *, history: int = 25, limit: i
         samples = list(islice(audit_cases(histories, catalog, len(histories), None, 3000), 3200, None))
     else:
         samples = list(cases(histories, catalog, history, len(histories)))
-    return _mixed_trials(samples, catalog, limit), catalog
+    trials = _mixed_trials(samples, catalog, limit)
+    if extended_judgments:
+        # The window retains the original event objects, including its first
+        # identifiable work. Match those objects back to their source history.
+        sources = {
+            id(first): events for events in histories
+            if (first := next((event for event in events if event[1] in catalog), None)) is not None
+        }
+        for trial in trials:
+            events = _distinct_works(sources[id(trial.history[0])], catalog)
+            _add_judgments(trial, events[len(trial.history) + len(trial.target):])
+    return trials, catalog
 
 
 def bookcrossing_trials(directory: Path, *, limit: int = 0):
@@ -164,7 +186,8 @@ def _catalog(path: Path, wanted: set[str]) -> Catalog:
     return catalog
 
 
-def _split_reviews(inventory, histories, catalog, *, phases=PHASES, limit: int = 0):
+def _split_reviews(inventory, histories, catalog, *, phases=PHASES, limit: int = 0,
+                   extended_judgments: bool = False):
     population = [k for k in inventory.elements() if k in catalog]
     rng = {phase: random.Random(2612) for phase in phases}
     trials: dict[str, list[Trial]] = {phase: [] for phase in phases}
@@ -179,7 +202,10 @@ def _split_reviews(inventory, histories, catalog, *, phases=PHASES, limit: int =
             continue
         target.sort(key=lambda e: reader_key(e[1]))
         pool = _mixed_pool(early, target, catalog, population, rng[phase], extra=32)
-        trials[phase].append(Trial(early[-10:], target, pool))
+        trial = Trial(early[-10:], target, pool)
+        if extended_judgments:
+            _add_judgments(trial, [e for e in distinct if e[0] >= CUTOFF])
+        trials[phase].append(trial)
     return trials
 
 
@@ -194,7 +220,8 @@ def _review_metadata(directory: Path, kindle: bool) -> Path:
     return directory / metadata
 
 
-def review_trials(directory: Path, *, kindle: bool, phases=PHASES, limit: int = 0):
+def review_trials(directory: Path, *, kindle: bool, phases=PHASES, limit: int = 0,
+                  extended_judgments: bool = False):
     """Use the same cutoff and pre-cutoff inventory for every reader in a category."""
     if not phases or set(phases) - set(PHASES) or limit < 0:
         raise ValueError("Invalid review selection")
@@ -205,13 +232,14 @@ def review_trials(directory: Path, *, kindle: bool, phases=PHASES, limit: int = 
     wanted = set(inventory)
     wanted.update(key for events in histories.values() for t, key, _ in events if t < CUTOFF)
     catalog = _catalog(metadata, wanted)
-    trials = _split_reviews(inventory, histories, catalog, phases=phases, limit=limit)
+    trials = _split_reviews(inventory, histories, catalog, phases=phases, limit=limit,
+                            extended_judgments=extended_judgments)
     needed = {k for group in trials.values() for trial in group for k in trial.pool}
     needed.update(k for group in trials.values() for trial in group for _, k, _ in trial.history)
     return trials, {k: catalog[k] for k in sorted(needed)}
 
 
-def _contemporary_blocks(histories, catalog, limit):
+def _contemporary_blocks(histories, catalog, limit, *, extended_judgments: bool = False):
     quarters = defaultdict(list)
     for identifier in sorted(histories, key=reader_key):
         events = _distinct_works(histories[identifier], catalog)
@@ -220,7 +248,9 @@ def _contemporary_blocks(histories, catalog, limit):
         if len(early) < 5 or target is None:
             continue
         date = datetime.fromtimestamp(target[0] / 1000, UTC)
-        quarters[date.year, (date.month - 1) // 3].append((early, [target]))
+        quarters[date.year, (date.month - 1) // 3].append(
+            (early, [target], events if extended_judgments else None)
+        )
     blocks = [
         group[i:i + LIGHT_BLOCK] for _, group in sorted(quarters.items())
         for i in range(0, len(group) - LIGHT_BLOCK + 1, LIGHT_BLOCK)
@@ -229,22 +259,26 @@ def _contemporary_blocks(histories, catalog, limit):
     rng.shuffle(blocks)
     trials = []
     for block in blocks:
-        population = [target[0][1] for _, target in block]
+        population = [target[0][1] for _, target, _ in block]
         try:
             group = [
                 Trial(early[-5:], target, _mixed_pool(early, target, catalog, population, rng, extra=39))
-                for early, target in block
+                for early, target, _ in block
             ]
         except InsufficientPool:
             # Do not split a block when it contains too few distinct books.
             continue
+        if extended_judgments:
+            for trial, (_, _, events) in zip(group, block, strict=True):
+                _add_judgments(trial, [e for e in events if e[0] >= CUTOFF])
         trials.extend(group)
         if limit and len(trials) >= limit:
             break
     return trials
 
 
-def light_trials(directory: Path, phase: str, *, kindle: bool, limit: int = 0):
+def light_trials(directory: Path, phase: str, *, kindle: bool, limit: int = 0,
+                 extended_judgments: bool = False):
     """Test five-book histories against the contemporary choices of other light readers."""
     if phase not in PHASES or limit < 0 or limit % LIGHT_BLOCK:
         raise ValueError("Light reader samples require whole blocks of 80")
@@ -265,7 +299,7 @@ def light_trials(directory: Path, phase: str, *, kindle: bool, limit: int = 0):
             histories[identifier] = sorted(events)
     del excluded
     catalog = _catalog(metadata, {k for events in histories.values() for _, k, _ in events})
-    trials = _contemporary_blocks(histories, catalog, limit)
+    trials = _contemporary_blocks(histories, catalog, limit, extended_judgments=extended_judgments)
     needed = {k for trial in trials for k in trial.pool}
     needed.update(k for trial in trials for _, k, _ in trial.history)
     return trials, {k: catalog[k] for k in sorted(needed)}

@@ -1,5 +1,6 @@
 """Public reader-study inputs preserve temporal and identity boundaries."""
 from collections import Counter
+from dataclasses import replace
 import gzip
 from pathlib import Path
 import sys
@@ -138,3 +139,54 @@ def test_cross_catalog_exclusion_and_kindle_reservation(monkeypatch, tmp_path):
     kindle_excluded = data._exclude(tmp_path, kindle=True)
     assert kindle_excluded == {b"books-long", b"books-zero-long", b"kindle-long"}
     assert b"books-short" not in kindle_excluded
+
+
+def test_extended_reviews_join_after_sampling_without_changing_trial(monkeypatch):
+    catalog = {str(i): _catalog_item(i) for i in range(50)}
+    # The ninth future review is low and occurs in the frozen pool. A later
+    # duplicate edition must not be substituted for its matching pool item.
+    catalog["45"] = dict(catalog["19"])
+    early = [(data.CUTOFF - 20 + i, str(i), 4) for i in range(10)]
+    later = [(data.CUTOFF + i, str(10 + i), 5 if i < 8 else 1) for i in range(10)]
+    later.append((data.CUTOFF + 11, "45", 1))
+    histories = {"reader": early + later}
+    inventory = Counter({str(i): 1 for i in range(50)})
+    monkeypatch.setattr(data, "amazon_phase", lambda _: "validation")
+    monkeypatch.setattr(data, "_mixed_pool", lambda h, t, c, p, r, extra: [e[1] for e in t] + ["18", "45"])
+    plain = data._split_reviews(inventory, histories, catalog, phases=("validation",))["validation"][0]
+    extended = data._split_reviews(
+        inventory, histories, catalog, phases=("validation",), extended_judgments=True,
+    )["validation"][0]
+    assert replace(extended, extra_judgments=None) == plain
+    assert extended.extra_judgments == [later[8]]
+
+
+def test_extended_goodbooks_fresh_window_uses_original_history(monkeypatch, tmp_path):
+    catalog = {str(i): _catalog_item(i) for i in range(51)}
+    events = [(None, str(i), 1 if i == 49 else 4) for i in range(51)]
+    sample = (events[:25], sorted(events[25:49], key=lambda event: data.reader_key(event[1])))
+    monkeypatch.setattr(data, "goodbooks", lambda directory, phase: ([events], catalog))
+    monkeypatch.setattr(data, "audit_cases", lambda *args: iter([sample] * 3201))
+    monkeypatch.setattr(data, "_mixed_pool", lambda h, t, c, p, r: [e[1] for e in t] + ["49"])
+    plain, _ = data.goodbooks_trials(tmp_path, "test")
+    extended, _ = data.goodbooks_trials(tmp_path, "test", extended_judgments=True)
+    assert replace(extended[0], extra_judgments=None) == plain[0]
+    assert extended[0].extra_judgments == [events[49]]
+
+
+def test_extended_contemporary_pools_and_blocks_are_unchanged():
+    size = data.LIGHT_BLOCK
+    catalog = {str(i): _catalog_item(i) for i in range(size + 6)}
+    early = [(data.CUTOFF - 10 + i, str(i), 4) for i in range(5)]
+    histories = {
+        str(i): [*early, (data.CUTOFF, str(i + 6), 4),
+                 (data.CUTOFF + 1, str((i + 1) % size + 6), 1)]
+        for i in range(size)
+    }
+    plain = data._contemporary_blocks(histories, catalog, size)
+    extended = data._contemporary_blocks(histories, catalog, size, extended_judgments=True)
+    assert len(plain) == len(extended) == size
+    assert [replace(trial, extra_judgments=None) for trial in extended] == plain
+    assert any(trial.extra_judgments for trial in extended)
+    assert all(all(event[1] in trial.pool and event[2] == 1 for event in trial.extra_judgments)
+               for trial in extended)

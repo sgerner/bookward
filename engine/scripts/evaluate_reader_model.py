@@ -168,9 +168,35 @@ def masked_reference(reference, percent):
     })
 
 
+def _extended_summary(records, bootstrap, arms, block_size):
+    """Paired intervals over whole blocks, including partially observed AUCs."""
+    result = summarize(records, 0, arms)
+    if not bootstrap:
+        return result
+    rng = np.random.default_rng(2612)
+    for metric, stats in result.items():
+        values = np.asarray([[row[name][metric] for name in arms] for row in records], dtype=float)
+        valid = np.isfinite(values).all(axis=1)
+        if not valid.any():
+            continue
+        for i, base in enumerate(arms[:-1]):
+            delta = np.where(valid, values[:, -1] - values[:, i], 0).reshape(-1, block_size).sum(axis=1)
+            counts = valid.reshape(-1, block_size).sum(axis=1)
+            draws = []
+            for start in range(0, bootstrap, 128):
+                indices = rng.integers(len(counts), size=(min(128, bootstrap - start), len(counts)))
+                denominator = counts[indices].sum(axis=1)
+                numer = delta[indices].sum(axis=1)
+                draws.extend((numer[denominator > 0] / denominator[denominator > 0]).tolist())
+            stats[f"vs_{base}"]["draws"] = len(draws)
+            if draws:
+                stats[f"vs_{base}"]["ci95"] = np.quantile(draws, (0.025, 0.975)).tolist()
+    return result
+
+
 def compare(
     trials, catalog, reads, queries, *, local, bootstrap=2000, subjects=True,
-    controls=False, cold=False, reference_percent=100, block_size=1,
+    controls=False, cold=False, reference_percent=100, block_size=1, extended_judgments=False,
 ):
     reference, model, metadata = load_book_reference(), load_reader_model(), load_open_catalog()
     if not trials or reference is None or model is None or metadata is None or metadata.library is None:
@@ -184,6 +210,8 @@ def compare(
     no_library = replace(metadata, library=None)
     no_inference = replace(metadata, library=replace(metadata.library, cue_keys=metadata.library.cue_keys[:0]))
     records, slices = [], defaultdict(list)
+    extended_records = []
+    additions = {"ratings": 0, "readers": 0, "high": 0, "low": 0}
     rng = random.Random(8181)
     counts = Counter()
     for trial in trials:
@@ -200,6 +228,20 @@ def compare(
         if any(k not in positions or not 0.5 <= v <= 5 or v * 2 % 1 for _, k, v in trial.target):
             raise ValueError("Each target must be a rated item in the candidate pool")
         ratings = {positions[k]: v for _, k, v in trial.target}
+        extra_ratings = {}
+        if extended_judgments:
+            if trial.extra_judgments is None:
+                raise ValueError("Extended judgments were not constructed for this trial")
+            for _, key, value in trial.extra_judgments:
+                if (key not in positions or positions[key] in ratings or positions[key] in extra_ratings
+                        or not 0.5 <= value <= 5 or value * 2 % 1):
+                    raise ValueError("Invalid extended judgment")
+                extra_ratings[positions[key]] = value
+            additions["ratings"] += len(extra_ratings)
+            additions["readers"] += bool(extra_ratings)
+            additions["high"] += sum(v >= 4 for v in extra_ratings.values())
+            additions["low"] += sum(v <= 2 for v in extra_ratings.values())
+        extended_ratings = ratings | extra_ratings
         counts["high_targets"] += sum(stars >= 4 for stars in ratings.values())
         counts["low_targets"] += sum(stars <= 2 for stars in ratings.values())
         seen = set().union(*(book_row_author_identity_keys_readonly(r) for r in rated))
@@ -248,11 +290,13 @@ def compare(
         counts["open_catalog_signals"] += sum(
             bool(row.get("reader_interest", {}).get("catalog")) for row in arms["v6"]
         )
-        record = {}
+        record, extended_record = {}, {}
         for name, scored in arms.items():
             ordered = sorted(scored, key=lambda r: -r["score"])
             slate, _ = diversify_discovery_slate(ordered, vectors)
             record[name] = _measures(slate, scored, ratings, new, outside)
+            if extended_judgments:
+                extended_record[name] = _measures(slate, scored, extended_ratings, new, outside)
             if controls and name == "v6":
                 positions_before_slate = {r["id"]: i for i, r in enumerate(ordered)}
                 variant, diag = rerank_interest_coverage(
@@ -262,13 +306,19 @@ def compare(
                 counts["multiple_interests"] += diag.get("supported_interests", 0) >= 2
                 counts["interest_swaps"] += int(diag["applied"])
                 record["coverage"] = _measures(variant, scored, ratings, new, outside)
+                if extended_judgments:
+                    extended_record["coverage"] = _measures(variant, scored, extended_ratings, new, outside)
                 variant, diag = rerank_vector_interest_coverage(
                     slate, rated, dict(enumerate(rv, 1)), vectors, original_positions=positions_before_slate,
                 )
                 counts["multiple_vector_interests"] += diag.get("supported_interests", 0) >= 2
                 counts["vector_interest_swaps"] += int(diag["applied"])
                 record["vector_coverage"] = _measures(variant, scored, ratings, new, outside)
+                if extended_judgments:
+                    extended_record["vector_coverage"] = _measures(variant, scored, extended_ratings, new, outside)
         records.append(record)
+        if extended_judgments:
+            extended_records.append(extended_record)
         matches = sum(k in reference.works for k in reader.history_identities)
         coverage = matches / len(rated) if not cold else 0
         slices["limited" if coverage <= 0.30 else "partial" if coverage < 0.90 else "high_coverage"].append(record)
@@ -287,6 +337,20 @@ def compare(
     if controls:
         report["interest_slate"] = summarize(records, bootstrap, ("v6", "coverage"), block_size=block_size)
         report["vector_interest_slate"] = summarize(records, bootstrap, ("v6", "vector_coverage"), block_size=block_size)
+    if extended_judgments:
+        extended = {
+            "added": additions,
+            "metrics": _extended_summary(extended_records, bootstrap, names, block_size),
+            "among_judged": judged_rates(extended_records, bootstrap, names, block_size=block_size),
+        }
+        if controls:
+            extended["interest_slate"] = _extended_summary(
+                extended_records, bootstrap, ("v6", "coverage"), block_size,
+            )
+            extended["vector_interest_slate"] = _extended_summary(
+                extended_records, bootstrap, ("v6", "vector_coverage"), block_size,
+            )
+        report["extended_judgments"] = extended
     return report
 
 
@@ -299,6 +363,8 @@ def main():
     parser.add_argument("--history", type=int)
     parser.add_argument("--bootstrap", type=int, default=2000)
     parser.add_argument("--controls", action="store_true")
+    parser.add_argument("--extended-judgments", action="store_true",
+                        help="Report additional later ratings joined to the frozen pools")
     coverage = parser.add_mutually_exclusive_group()
     coverage.add_argument("--cold", action="store_true", help="Withhold the collaborative reference from both arms")
     coverage.add_argument(
@@ -313,11 +379,17 @@ def main():
     args = parser.parse_args()
     if args.readers < 0 or args.bootstrap < 0:
         parser.error("Reader and bootstrap counts must be nonnegative")
+    if args.extended_judgments and (
+        args.dataset == "bookcrossing" or args.inventory in ("topics", "large")
+        or (args.dataset == "goodbooks" and args.history not in (None, 25))
+    ):
+        parser.error("Extended judgments require Goodbooks mixed or Amazon mixed/contemporary pools")
     if args.dataset == "goodbooks":
         if args.inventory == "contemporary":
             parser.error("Contemporary pools require Amazon Books or Kindle")
         trials, catalog = goodbooks_trials(
             args.directory, args.phase, history=25 if args.history is None else args.history, limit=args.readers,
+            extended_judgments=args.extended_judgments,
         )
         if args.inventory != "mixed":
             trials = alternate_inventory(trials, catalog, args.inventory)
@@ -328,12 +400,14 @@ def main():
     elif args.inventory == "contemporary":
         if args.history not in (None, 5) or args.readers % LIGHT_BLOCK:
             parser.error("Contemporary pools use five reviews and complete blocks of 80 readers")
-        trials, catalog = light_trials(args.directory, args.phase, kindle=args.dataset == "kindle", limit=args.readers)
+        trials, catalog = light_trials(args.directory, args.phase, kindle=args.dataset == "kindle", limit=args.readers,
+                                       extended_judgments=args.extended_judgments)
     else:
         if args.history not in (None, 10) or args.inventory != "mixed":
             parser.error("Fixed-inventory trials use ten prior reviews and a mixed pool")
         splits, catalog = review_trials(
             args.directory, kindle=args.dataset == "kindle", phases=(args.phase,), limit=args.readers,
+            extended_judgments=args.extended_judgments,
         )
         trials = splits[args.phase]
     model = LocalHashingEmbedder()
@@ -353,6 +427,7 @@ def main():
             bootstrap=args.bootstrap, subjects=not args.no_read_subjects, controls=args.controls, cold=args.cold,
             reference_percent=args.reference_percent,
             block_size=LIGHT_BLOCK if args.inventory == "contemporary" else 1,
+            extended_judgments=args.extended_judgments,
         )
     print(json.dumps({
         "dataset": args.dataset, "phase": args.phase, "embedding": name,

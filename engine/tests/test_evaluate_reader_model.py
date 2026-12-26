@@ -131,3 +131,50 @@ def test_comparison_reproducible_and_cold_suppresses_all_direct_work_evidence():
     assert cold["metrics"]["hits"]["interests_only"] == cold["metrics"]["hits"]["v6"]
     with pytest.raises(ValueError, match="cannot also mask"):
         report(cold=True, reference_percent=25)
+
+
+def test_extended_report_keeps_primary_and_counts_added_ratings():
+    trial, catalog, vectors = _data()
+    plain = evaluation.compare([trial], catalog, vectors, vectors, local=True, bootstrap=20)
+    trial.extra_judgments = [(None, "12", 1), (None, "13", 5)]
+    result = evaluation.compare(
+        [trial], catalog, vectors, vectors, local=True, bootstrap=20, extended_judgments=True,
+    )
+    extended = result.pop("extended_judgments")
+    assert result == plain
+    assert extended["added"] == {"ratings": 2, "readers": 1, "high": 1, "low": 1}
+    assert extended["metrics"]["auc"]["readers"] == 1
+    trial.extra_judgments = []
+    result = evaluation.compare(
+        [trial], catalog, vectors, vectors, local=True, bootstrap=0, extended_judgments=True,
+    )
+    assert result["extended_judgments"]["added"] == {"ratings": 0, "readers": 0, "high": 0, "low": 0}
+    trial.extra_judgments = [(None, "9", 1)]
+    with pytest.raises(ValueError, match="Invalid extended judgment"):
+        evaluation.compare([trial], catalog, vectors, vectors, local=True, extended_judgments=True)
+
+
+def test_extended_summary_resamples_blocks_with_partially_defined_auc():
+    records = [
+        {"v5": {"auc": 0.0}, "v6": {"auc": 1.0}},
+        {"v5": {"auc": None}, "v6": {"auc": None}},
+        {"v5": {"auc": 1.0}, "v6": {"auc": 0.0}},
+        {"v5": {"auc": None}, "v6": {"auc": None}},
+    ]
+    result = evaluation._extended_summary(records, 200, ("v5", "v6"), 2)["auc"]
+    assert result["readers"] == 2
+    assert result["vs_v5"]["delta"] == 0
+    assert result["vs_v5"]["ci95"] == [-1.0, 1.0]
+
+
+@pytest.mark.parametrize("arguments", [
+    ["bookcrossing", ".", "--extended-judgments"],
+    ["goodbooks", ".", "--inventory", "large", "--extended-judgments"],
+    ["goodbooks", ".", "--history", "5", "--extended-judgments"],
+    ["books", ".", "--inventory", "topics", "--extended-judgments"],
+])
+def test_extended_rejects_unsupported_combinations(monkeypatch, arguments):
+    monkeypatch.setattr(sys, "argv", ["evaluate_reader_model.py", *arguments])
+    with pytest.raises(SystemExit) as exc:
+        evaluation.main()
+    assert exc.value.code == 2
