@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  isCopyDeaccessioned,
   MAX_COPY_ISBN_LENGTH,
   MAX_COPY_NOTE_LENGTH,
   normalizeBookCopies,
@@ -103,5 +104,48 @@ describe("book-copies helpers", () => {
 
     const badStatus = parseBookCopyPayload({ inventory_status: "burned" });
     expect(badStatus.ok).toBe(false);
+  });
+
+  it("normalizes disposition and replacement value fields and sorts active copies before deaccessioned", () => {
+    const valid = parseBookCopyPayload({
+      replacement_value: "$75.00",
+      disposition_status: "sold",
+      deaccessioned_at: "2026-05-01",
+      disposal_proceeds: "$18.00",
+    });
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.value.replacement_value).toBe("$75.00");
+      expect(valid.value.disposition_status).toBe("sold");
+      expect(valid.value.deaccessioned_at).toBe("2026-05-01");
+      expect(valid.value.disposal_proceeds).toBe("$18.00");
+    }
+
+    expect(parseBookCopyPayload({ disposition_status: "lent" }).ok).toBe(false);
+    expect(parseBookCopyPayload({ deaccessioned_at: "2026-02-30" }).ok).toBe(
+      false,
+    );
+
+    const copies = normalizeBookCopies([
+      {
+        id: 1,
+        is_primary: false,
+        disposition_status: "sold",
+        deaccessioned_at: "2026-04-01",
+        disposal_proceeds: "$12.00",
+        replacement_value: "$40.00",
+      },
+      {
+        id: 2,
+        is_primary: true,
+        disposition_status: null,
+        replacement_value: "$55.00",
+      },
+    ]);
+    expect(copies.map((c) => c.id)).toEqual([2, 1]);
+    expect(isCopyDeaccessioned(copies[0])).toBe(false);
+    expect(isCopyDeaccessioned(copies[1])).toBe(true);
+    expect(copies[0]?.replacement_value).toBe("$55.00");
+    expect(copies[1]?.disposal_proceeds).toBe("$12.00");
   });
 });

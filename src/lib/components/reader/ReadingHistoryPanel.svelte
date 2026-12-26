@@ -3909,6 +3909,9 @@
         ...("purchase_price" in payload
           ? { purchase_price: payload.purchase_price ?? null }
           : {}),
+        ...("replacement_value" in payload
+          ? { replacement_value: payload.replacement_value ?? null }
+          : {}),
         ...("copy_condition" in payload
           ? { copy_condition: payload.copy_condition ?? null }
           : {}),
@@ -3917,6 +3920,15 @@
           : {}),
         ...("last_verified_at" in payload
           ? { last_verified_at: payload.last_verified_at ?? null }
+          : {}),
+        ...("disposition_status" in payload
+          ? { disposition_status: payload.disposition_status ?? null }
+          : {}),
+        ...("deaccessioned_at" in payload
+          ? { deaccessioned_at: payload.deaccessioned_at ?? null }
+          : {}),
+        ...("disposal_proceeds" in payload
+          ? { disposal_proceeds: payload.disposal_proceeds ?? null }
           : {}),
       });
       announceActionSuccess(successMessage);
@@ -9751,9 +9763,13 @@
                 acquisitionSource={item.acquisition_source ?? null}
                 acquiredAt={item.acquired_at ?? null}
                 purchasePrice={item.purchase_price ?? null}
+                replacementValue={item.replacement_value ?? null}
                 copyCondition={item.copy_condition ?? null}
                 inventoryStatus={item.inventory_status ?? null}
                 lastVerifiedAt={item.last_verified_at ?? null}
+                dispositionStatus={item.disposition_status ?? null}
+                deaccessionedAt={item.deaccessioned_at ?? null}
+                disposalProceeds={item.disposal_proceeds ?? null}
                 activeLoan={item.active_loan ?? null}
                 shelfDatalistId="reading-history-shelf-locations"
                 sourceDatalistId="reading-history-acquisition-sources"

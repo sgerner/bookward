@@ -14,12 +14,17 @@ import {
   normalizeAcquiredAt,
   normalizeAcquisitionSource,
   normalizeCopyCondition,
+  normalizeDeaccessionedAt,
+  normalizeDisposalProceeds,
+  normalizeDispositionStatus,
   normalizeInventoryStatus,
   normalizeLastVerifiedAt,
   normalizePurchasePrice,
   normalizeRecommendedBy,
+  normalizeReplacementValue,
   normalizeShelfLocation,
   type CopyCondition,
+  type DispositionStatus,
   type InventoryStatus,
 } from "#lib/shelf-acquisition.js";
 import {
@@ -93,9 +98,13 @@ export type Recommendation = {
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  replacement_value?: string | null;
   copy_condition?: CopyCondition | null;
   inventory_status?: InventoryStatus | null;
   last_verified_at?: string | null;
+  disposition_status?: DispositionStatus | null;
+  deaccessioned_at?: string | null;
+  disposal_proceeds?: string | null;
   recommended_by?: string | null;
   moods?: BookMood[];
   pace?: BookPace | null;
@@ -159,9 +168,13 @@ export type PageBook = {
   acquisition_source: string | null;
   acquired_at: string | null;
   purchase_price: string | null;
+  replacement_value?: string | null;
   copy_condition: CopyCondition | null;
   inventory_status: InventoryStatus | null;
   last_verified_at: string | null;
+  disposition_status?: DispositionStatus | null;
+  deaccessioned_at?: string | null;
+  disposal_proceeds?: string | null;
   recommended_by: string | null;
   moods: BookMood[];
   pace: BookPace | null;
@@ -628,9 +641,13 @@ export function toPageBook(book: Recommendation): PageBook {
     acquisition_source: normalizeAcquisitionSource(book.acquisition_source),
     acquired_at: normalizeAcquiredAt(book.acquired_at),
     purchase_price: normalizePurchasePrice(book.purchase_price),
+    replacement_value: normalizeReplacementValue(book.replacement_value),
     copy_condition: normalizeCopyCondition(book.copy_condition),
     inventory_status: normalizeInventoryStatus(book.inventory_status),
     last_verified_at: normalizeLastVerifiedAt(book.last_verified_at),
+    disposition_status: normalizeDispositionStatus(book.disposition_status),
+    deaccessioned_at: normalizeDeaccessionedAt(book.deaccessioned_at),
+    disposal_proceeds: normalizeDisposalProceeds(book.disposal_proceeds),
     recommended_by: normalizeRecommendedBy(book.recommended_by),
     moods: normalizeMoods(book.moods),
     pace: normalizePace(book.pace),

@@ -420,7 +420,15 @@ def test_csv_import_and_library_exports_round_trip_original_language_and_country
         # Verify library exports (CSV, JSON, Markdown)
         assert "Original Language" in LIBRARY_CSV_HEADERS
         assert "Country" in LIBRARY_CSV_HEADERS
-        assert LIBRARY_CSV_HEADERS[-3:] == ("Moods", "Pace", "Awards")
+        assert LIBRARY_CSV_HEADERS[-7:] == (
+            "Moods",
+            "Pace",
+            "Awards",
+            "Replacement Value",
+            "Disposition Status",
+            "Deaccessioned At",
+            "Disposal Proceeds",
+        )
 
         csv_text = export_library_csv()
         parsed = list(csv.DictReader(io.StringIO(csv_text)))

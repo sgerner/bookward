@@ -393,6 +393,126 @@ describe("book-spending", () => {
       expect(analytics.backlog.shortlistTotalCount).toBe(5);
       expect(analytics.backlog.ownedUnreadCount).toBe(0);
     });
+
+    it("computes active replacement value with purchase-price fallback, totals disposal proceeds, and excludes deaccessioned copies from backlog", () => {
+      const readItems: SpendingSourceItem[] = [
+        {
+          id: 1,
+          title: "Collector's Hardcover",
+          owned: true,
+          purchase_price: "$24.00",
+          copies: [
+            {
+              id: 10,
+              candidate_id: null,
+              read_id: 1,
+              is_primary: true,
+              book_format: "print",
+              isbn: null,
+              shelf_location: "Shelf A",
+              acquisition_source: "Indie",
+              acquired_at: "2024-01-01",
+              purchase_price: "$24.00",
+              replacement_value: "$85.00",
+              copy_condition: "fine",
+              inventory_status: "present",
+              last_verified_at: "2026-01-01",
+              disposition_status: null,
+              deaccessioned_at: null,
+              disposal_proceeds: null,
+              note: "Signed first",
+              created_at: "",
+              updated_at: "",
+            },
+            {
+              id: 11,
+              candidate_id: null,
+              read_id: 1,
+              is_primary: false,
+              book_format: "print",
+              isbn: null,
+              shelf_location: null,
+              acquisition_source: "Used",
+              acquired_at: "2022-01-01",
+              purchase_price: "$10.00",
+              replacement_value: "$30.00",
+              copy_condition: "good",
+              inventory_status: null,
+              last_verified_at: null,
+              disposition_status: "sold",
+              deaccessioned_at: "2026-03-01",
+              disposal_proceeds: "$15.00",
+              note: "Sold reader copy",
+              created_at: "",
+              updated_at: "",
+            },
+          ],
+        },
+        {
+          id: 2,
+          title: "Fallback Paperback",
+          owned: true,
+          purchase_price: "$18.50",
+        },
+      ];
+
+      const shortlistItems: SpendingSourceItem[] = [
+        {
+          id: 3,
+          title: "Active Unread",
+          owned: true,
+          purchase_price: "€15.00",
+        },
+        {
+          id: 4,
+          title: "Unhauled Shortlist Book",
+          owned: true,
+          purchase_price: "$22.00",
+          disposition_status: "donated",
+          deaccessioned_at: "2026-04-01",
+          disposal_proceeds: "€8.00",
+        },
+      ];
+
+      const analytics = computeBookSpendingAnalytics(readItems, {
+        shortlistItems,
+        shortlistLoaded: true,
+      });
+
+      // Active replacement value: $85 (explicit) + $18.50 (fallback) = $103.50 USD, €15.00 (fallback) EUR.
+      // Deaccessioned copies ($30 and $22) are excluded!
+      expect(analytics.replacementValue.activeCopyCount).toBe(3);
+      expect(analytics.replacementValue.explicitCount).toBe(1);
+      expect(analytics.replacementValue.fallbackCount).toBe(2);
+      expect(
+        analytics.replacementValue.totalsByCurrency.map((c) => [
+          c.currencyKey,
+          c.amount,
+        ]),
+      ).toEqual([
+        ["USD", 103.5],
+        ["EUR", 15],
+      ]);
+
+      // Disposal proceeds: $15.00 USD + €8.00 EUR across 2 deaccessioned copies.
+      expect(analytics.disposalProceeds.deaccessionedCount).toBe(2);
+      expect(analytics.disposalProceeds.proceedsCount).toBe(2);
+      expect(
+        analytics.disposalProceeds.totalsByCurrency.map((c) => [
+          c.currencyKey,
+          c.amount,
+        ]),
+      ).toEqual([
+        ["EUR", 8],
+        ["USD", 15],
+      ]);
+
+      // Owned-unread backlog excludes the deaccessioned shortlist book.
+      expect(analytics.backlog.ownedUnreadCount).toBe(1);
+      expect(
+        analytics.backlog.totalsByCurrency.map((c) => [c.currencyKey, c.amount]),
+      ).toEqual([["EUR", 15]]);
+    });
   });
 
   describe("computeYearScopedSpending", () => {

@@ -251,6 +251,102 @@
               </p>
             {/if}
           </div>
+
+          <div
+            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+            data-spending-card="replacement"
+          >
+            <p class="text-xs font-medium text-surface-700-300">
+              Active replacement value
+            </p>
+            {#if analytics.replacementValue.totalsByCurrency.length > 0}
+              <div class="mt-1.5 flex flex-wrap gap-1.5">
+                {#each analytics.replacementValue.totalsByCurrency as entry (entry.currencyKey)}
+                  <span
+                    data-replacement-currency={entry.currencyKey}
+                    class="rounded-full border border-surface-300-700/60 bg-surface-200-800/60 px-2.5 py-0.5 text-sm font-semibold text-surface-950-50 tabular-nums"
+                  >
+                    {entry.formatted}
+                  </span>
+                {/each}
+              </div>
+              <p
+                data-replacement-breakdown
+                class="mt-1.5 text-xs text-surface-700-300 tabular-nums"
+              >
+                {#if analytics.replacementValue.explicitCount > 0 && analytics.replacementValue.fallbackCount > 0}
+                  {analytics.replacementValue.explicitCount.toLocaleString("en-US")}
+                  explicit ·
+                  {analytics.replacementValue.fallbackCount.toLocaleString("en-US")}
+                  from purchase price
+                {:else if analytics.replacementValue.explicitCount > 0}
+                  {analytics.replacementValue.explicitCount.toLocaleString("en-US")}
+                  explicit
+                  {analytics.replacementValue.explicitCount === 1 ? "copy" : "copies"}
+                {:else}
+                  {analytics.replacementValue.fallbackCount.toLocaleString("en-US")}
+                  from purchase price
+                {/if}
+              </p>
+            {:else}
+              <p class="mt-1 text-xl font-semibold text-surface-950-50 tabular-nums">
+                —
+              </p>
+              <p class="mt-0.5 text-xs text-surface-700-300">
+                No active copies with replacement or purchase value
+              </p>
+            {/if}
+          </div>
+
+          <div
+            class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+            data-spending-card="disposal"
+          >
+            <p class="text-xs font-medium text-surface-700-300">
+              Disposal proceeds
+            </p>
+            {#if analytics.disposalProceeds.totalsByCurrency.length > 0}
+              <div class="mt-1.5 flex flex-wrap gap-1.5">
+                {#each analytics.disposalProceeds.totalsByCurrency as entry (entry.currencyKey)}
+                  <span
+                    data-disposal-currency={entry.currencyKey}
+                    class="rounded-full border border-surface-300-700/60 bg-surface-200-800/60 px-2.5 py-0.5 text-sm font-semibold text-surface-950-50 tabular-nums"
+                  >
+                    {entry.formatted}
+                  </span>
+                {/each}
+              </div>
+              <p
+                data-disposal-breakdown
+                class="mt-1.5 text-xs text-surface-700-300 tabular-nums"
+              >
+                {analytics.disposalProceeds.deaccessionedCount.toLocaleString("en-US")}
+                unhauled
+                {analytics.disposalProceeds.deaccessionedCount === 1 ? "copy" : "copies"}
+                ({analytics.disposalProceeds.proceedsCount.toLocaleString("en-US")}
+                with proceeds)
+              </p>
+            {:else if analytics.disposalProceeds.deaccessionedCount > 0}
+              <p class="mt-1 text-xl font-semibold text-surface-950-50 tabular-nums">
+                {analytics.disposalProceeds.deaccessionedCount.toLocaleString("en-US")}
+                <span class="text-xs font-normal text-surface-700-300">
+                  {analytics.disposalProceeds.deaccessionedCount === 1
+                    ? "unhauled copy"
+                    : "unhauled copies"}
+                </span>
+              </p>
+              <p class="mt-0.5 text-xs text-surface-700-300">
+                No resale proceeds recorded
+              </p>
+            {:else}
+              <p class="mt-1 text-xl font-semibold text-surface-950-50 tabular-nums">
+                —
+              </p>
+              <p class="mt-0.5 text-xs text-surface-700-300">
+                No unhauled copies recorded yet
+              </p>
+            {/if}
+          </div>
         </div>
 
         <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
