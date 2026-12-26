@@ -262,5 +262,32 @@ describe("cross-library /api/quotes proxy route", () => {
       method: "POST",
       body: JSON.stringify({ tag: "craft", quote_id: 5, action: "master" }),
     });
+
+    expect(
+      (
+        await resurfacePOST(
+          makeResurfacePostEvent(
+            JSON.stringify({ quote_id: 5, action: "later", review_count: -1 }),
+          ),
+        )
+      ).status,
+    ).toBe(400);
+    mockedEngine.mockResolvedValueOnce({
+      quote: null,
+      total: 1,
+      next_due_at: "2026-05-02 10:00:00.000000",
+    });
+    const countedRes = await resurfacePOST(
+      makeResurfacePostEvent(
+        JSON.stringify({ quote_id: 5, action: "later", review_count: 2 }),
+      ),
+    );
+    expect(await countedRes.json()).toMatchObject({
+      next_due_at: "2026-05-02 10:00:00.000000",
+    });
+    expect(mockedEngine).toHaveBeenLastCalledWith("/api/quotes/resurface", {
+      method: "POST",
+      body: JSON.stringify({ quote_id: 5, action: "later", review_count: 2 }),
+    });
   });
 });

@@ -191,6 +191,7 @@
     MAX_BOOK_QUOTE_TEXT_LENGTH,
     MAX_ENTITY_NOTE_LENGTH,
     formatQuoteLocationBadge,
+    formatQuoteReviewDate,
     formatQuoteTimestamp,
     parseBookQuoteLocation,
     parseBookQuoteNote,
@@ -1008,6 +1009,7 @@
   let resurfacedQuoteMasteredCount = $state(0);
   let resurfacedQuoteArchivedCount = $state(0);
   let resurfacedQuoteIsDue = $state(true);
+  let resurfacedQuoteNextDueAt = $state<string | null>(null);
   let previewUpcomingQuote = $state(false);
   let resurfacedQuoteState = $state<"idle" | "loading" | "ready" | "error">("idle");
   let resurfacedQuoteError = $state("");
@@ -1615,6 +1617,12 @@
     action: BookQuoteReviewAction,
     reviewedQuote?: BookQuoteSearchResult | null,
   ): string {
+    const state = reviewedQuote?.review_state;
+    const expected =
+      action === "master" ? "mastered" : action === "archive" ? "archived" : "active";
+    if (state && state !== expected) {
+      return `Quote was already ${state} and was not changed.`;
+    }
     if (action === "master") {
       return "Quote marked as mastered and removed from resurfacing.";
     }
@@ -1626,6 +1634,20 @@
       return `Quote scheduled for review in ${days} ${days === 1 ? "day" : "days"}.`;
     }
     return "Quote review schedule updated.";
+  }
+
+  // Quote buttons disable or unmount while a request runs, dropping focus to
+  // the page. Put it back, unless the reader has already moved elsewhere.
+  async function refocusQuoteControl(...selectors: string[]) {
+    await tick();
+    if (document.activeElement && document.activeElement !== document.body) return;
+    for (const selector of selectors) {
+      const target = document.querySelector<HTMLElement>(`${selector}:not(:disabled)`);
+      if (target) {
+        target.focus();
+        return;
+      }
+    }
   }
 
   async function loadResurfacedQuote(options?: {
@@ -1645,6 +1667,16 @@
       seq !== resurfacedQuoteRequestSeq ||
       generation !== readingHistoryGeneration ||
       requestCacheKey !== activeCacheKey;
+    const focusedControl = document.activeElement?.closest("[data-rediscover-quote-card]")
+      ? document.activeElement
+      : null;
+    const refocusSelectors = [
+      ...(focusedControl?.hasAttribute("data-rediscover-quote-next")
+        ? ["[data-rediscover-quote-next]"]
+        : []),
+      "[data-rediscover-quote-card]",
+      "[data-rediscover-quote-empty]",
+    ];
 
     resurfacedQuoteState = "loading";
     resurfacedQuoteError = "";
@@ -1674,6 +1706,10 @@
         if (action !== null && quoteId !== null) {
           postBody.quote_id = quoteId;
           postBody.action = action;
+          // Lets the engine ignore a rating from an out-of-date card.
+          if (resurfacedQuote?.id === quoteId) {
+            postBody.review_count = resurfacedQuote.review_count ?? 0;
+          }
         }
         response = await fetch("/api/quotes/resurface", {
           method: "POST",
@@ -1707,6 +1743,7 @@
         mastered_count?: number;
         archived_count?: number;
         is_due?: boolean;
+        next_due_at?: string;
         reviewed_quote?: BookQuoteSearchResult | null;
         message?: string;
         detail?: string;
@@ -1741,6 +1778,7 @@
         typeof payload.is_due === "boolean"
           ? payload.is_due
           : Boolean(resurfacedQuote && resurfacedQuoteDueCount > 0);
+      resurfacedQuoteNextDueAt = payload.next_due_at ?? null;
       if (action !== null) {
         previewUpcomingQuote = false;
         announceActionSuccess?.(
@@ -1763,6 +1801,7 @@
       );
       resurfacedQuoteState = "error";
     }
+    if (focusedControl) await refocusQuoteControl(...refocusSelectors);
   }
 
   function selectQuotesThemeTag(tag: string) {
@@ -1825,6 +1864,9 @@
         quotesSearchReviewState,
       );
       void loadResurfacedQuote({ markSurfaced: false, tag: quotesSearchTag });
+      void refocusQuoteControl(
+        `[data-quotes-review-state-chip="${quotesSearchReviewState}"]`,
+      );
     } catch (error) {
       if (
         generation !== readingHistoryGeneration ||
@@ -1838,6 +1880,8 @@
     } finally {
       if (restoringQuoteId === match.id) {
         restoringQuoteId = null;
+        // After a failure the button is still there and enabled again.
+        void refocusQuoteControl(`[data-restore-quote="${match.id}"]`);
       }
     }
   }
@@ -6621,6 +6665,7 @@
       resurfacedQuoteMasteredCount = 0;
       resurfacedQuoteArchivedCount = 0;
       resurfacedQuoteIsDue = true;
+      resurfacedQuoteNextDueAt = null;
       previewUpcomingQuote = false;
       resurfacedQuoteState = "idle";
       resurfacedQuoteError = "";
@@ -8649,7 +8694,8 @@
           <article
             data-rediscover-quote-card={resurfacedQuote.id}
             aria-labelledby="rediscover-quote-heading"
-            class="mb-4 rounded-container bg-surface-500/10 p-3.5"
+            tabindex="-1"
+            class="focus-ring mb-4 rounded-container bg-surface-500/10 p-3.5"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <h3
@@ -8671,7 +8717,9 @@
                 >
                   {isCaughtUp
                     ? "Caught up"
-                    : `${resurfacedQuoteDueCount} due`}
+                    : resurfacedQuoteIsDue
+                      ? `${resurfacedQuoteDueCount} due`
+                      : `Not due yet · ${resurfacedQuoteDueCount} due`}
                 </span>
               </h3>
               {#if showQuoteContent}
@@ -8722,7 +8770,7 @@
                 <p class="text-reflow">
                   You’re caught up{quotesSearchTag ? ` on #${quotesSearchTag} quotes` : ""}.
                   {#if resurfacedQuote.next_review_at}
-                    Next scheduled review: <span class="font-medium text-surface-900-100 tabular-nums">{formatQuoteTimestamp(resurfacedQuote.next_review_at)}</span>.
+                    Next scheduled review: <span class="font-medium text-surface-900-100 tabular-nums">{formatQuoteReviewDate(resurfacedQuoteNextDueAt ?? resurfacedQuote.next_review_at)}</span>.
                   {/if}
                 </p>
                 <button
@@ -8873,7 +8921,8 @@
           <article
             data-rediscover-quote-empty
             aria-labelledby="rediscover-quote-empty-heading"
-            class="mb-4 rounded-container bg-surface-500/10 p-3.5"
+            tabindex="-1"
+            class="focus-ring mb-4 rounded-container bg-surface-500/10 p-3.5"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <h3
@@ -9077,7 +9126,7 @@
                           </span>
                         {:else if match.next_review_at}
                           <span class="tabular-nums">
-                            Next review: {formatQuoteTimestamp(match.next_review_at)}
+                            Next review: {formatQuoteReviewDate(match.next_review_at)}
                           </span>
                         {/if}
                       </div>

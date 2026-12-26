@@ -871,22 +871,33 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
     );
   }, 60_000);
 
+  async function pressFocused(selector: string): Promise<void> {
+    await waitForExpr(`document.querySelector('${selector}')?.disabled === false`);
+    await session.evaluate(
+      `(() => { const button = document.querySelector('${selector}'); button.focus(); button.click(); })()`,
+    );
+  }
+
   it("supports spaced-repetition review actions, caught-up preview, all-retired empty state, and restore", async () => {
     // Filter to theme #grief (which has 1 active quote) so we can verify caught-up + empty + restore cleanly
     await session.evaluate(
       `document.querySelector('[data-quotes-theme-chip="grief"]').click()`,
     );
+    // Earlier tests leave the book details dialog open, which traps focus.
+    await session.evaluate(
+      `document.querySelector('[data-book-details-close]')?.click()`,
+    );
+    await waitForExpr(`!document.querySelector('[data-book-details-close]')`);
     await waitForExpr(
       `Boolean(document.querySelector('[data-rediscover-quote-status]')?.textContent?.includes("1 due"))`,
     );
 
     // Rate "Soon" -> due count drops to 0 and caught-up banner appears with preview toggle
-    await session.evaluate(
-      `document.querySelector('[data-rediscover-quote-action="soon"]').click()`,
-    );
+    await pressFocused('[data-rediscover-quote-action="soon"]');
     await waitForExpr(
       `Boolean(document.querySelector('[data-rediscover-quote-caught-up]')) && Boolean(document.querySelector('[data-rediscover-quote-status]')?.textContent?.includes("Caught up"))`,
     );
+    await waitForExpr(`document.activeElement?.matches('[data-rediscover-quote-card]')`);
 
     // Click "Preview next scheduled quote" -> reveals quote and Archive action
     await session.evaluate(
@@ -897,12 +908,11 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
     );
 
     // Click "Archive" -> removes from resurfacing and shows all-retired empty state
-    await session.evaluate(
-      `document.querySelector('[data-rediscover-quote-action="archive"]').click()`,
-    );
+    await pressFocused('[data-rediscover-quote-action="archive"]');
     await waitForExpr(
       `Boolean(document.querySelector('[data-rediscover-quote-empty]'))`,
     );
+    await waitForExpr(`document.activeElement?.matches('[data-rediscover-quote-empty]')`);
     const emptyText = await session.evaluate<string>(
       `document.querySelector('[data-rediscover-quote-empty]')?.textContent ?? ""`,
     );
@@ -917,11 +927,12 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
     );
 
     // Click "Restore to review" -> restores quote to active resurfacing with "1 due"
-    await session.evaluate(
-      `document.querySelector('[data-restore-quote]').click()`,
-    );
+    await pressFocused('[data-restore-quote]');
     await waitForExpr(
       `Boolean(document.querySelector('[data-rediscover-quote-card]')) && Boolean(document.querySelector('[data-rediscover-quote-status]')?.textContent?.includes("1 due"))`,
+    );
+    await waitForExpr(
+      `document.activeElement?.matches('[data-quotes-review-state-chip="archived"]')`,
     );
   }, 60_000);
 });

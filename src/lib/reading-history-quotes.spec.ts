@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   MAX_BOOK_QUOTE_NOTE_LENGTH,
   MAX_BOOK_QUOTE_TAG_LENGTH,
@@ -6,6 +6,7 @@ import {
   MAX_BOOK_QUOTE_TEXT_LENGTH,
   MAX_ENTITY_NOTE_LENGTH,
   formatQuoteLocationBadge,
+  formatQuoteReviewDate,
   formatQuoteTimestamp,
   normalizeBookQuoteTag,
   normalizeBookQuoteText,
@@ -158,5 +159,16 @@ describe("reading-history-quotes helpers", () => {
     }
     expect(parseBookQuoteReviewAction("skip").ok).toBe(false);
     expect(parseBookQuoteReviewAction(null).ok).toBe(false);
+  });
+});
+
+describe("formatQuoteReviewDate", () => {
+  it("shows the reader's local date for a UTC review timestamp", () => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    expect(formatQuoteReviewDate("2026-12-28 04:00:00.123456")).toBe("2026-12-27");
+    vi.stubEnv("TZ", "Asia/Tokyo");
+    expect(formatQuoteReviewDate("2026-12-27 20:00:00")).toBe("2026-12-28");
+    expect(formatQuoteReviewDate(null)).toBe("");
+    vi.unstubAllEnvs();
   });
 });

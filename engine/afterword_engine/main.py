@@ -13602,6 +13602,7 @@ class QuoteResurfaceAdvanceIn(BaseModel):
     tag: str | None = None
     quote_id: int | None = None
     action: str | None = None
+    review_count: int | None = None
 
 
 @app.get("/api/quotes/resurface")
@@ -13671,6 +13672,7 @@ def advance_resurfaced_book_quote(
                 con,
                 raw_quote_id,
                 validated_action,
+                expected_review_count=payload.review_count if payload else None,
             )
             if reviewed_quote is None:
                 raise HTTPException(404, "Quote entry not found")

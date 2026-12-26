@@ -19,6 +19,7 @@ type QuoteResurfaceResponse = {
   mastered_count?: number;
   archived_count?: number;
   is_due?: boolean;
+  next_due_at?: string;
   reviewed_quote?: BookQuoteSearchResult | null;
 };
 
@@ -49,6 +50,9 @@ function normalizeResurfaceResponse(
     archived_count: archivedCount,
     is_due: isDue,
   };
+  if (typeof result.next_due_at === "string") {
+    payload.next_due_at = result.next_due_at;
+  }
   if (result.reviewed_quote !== undefined) {
     payload.reviewed_quote = result.reviewed_quote;
   }
@@ -108,6 +112,7 @@ export const POST: RequestHandler = async ({ request, url }) => {
   let tag: string | null = null;
   let quoteId: number | null = null;
   let action: BookQuoteReviewAction | null = null;
+  let reviewCount: number | null = null;
   const queryTag = url.searchParams.get("tag");
   if (queryTag !== null && queryTag.trim() !== "") {
     const normalizedQueryTag = normalizeBookQuoteTag(queryTag);
@@ -182,6 +187,20 @@ export const POST: RequestHandler = async ({ request, url }) => {
       }
       quoteId = rawQuoteId;
     }
+    const rawReviewCount = record.review_count;
+    if (rawReviewCount !== undefined && rawReviewCount !== null) {
+      if (
+        typeof rawReviewCount !== "number" ||
+        !Number.isInteger(rawReviewCount) ||
+        rawReviewCount < 0
+      ) {
+        return Response.json(
+          { message: "review_count must be a non-negative integer." },
+          { status: 400 },
+        );
+      }
+      reviewCount = rawReviewCount;
+    }
     const rawAction = record.action;
     if (rawAction !== undefined && rawAction !== null && rawAction !== "") {
       const parsedAction = parseBookQuoteReviewAction(rawAction);
@@ -217,6 +236,9 @@ export const POST: RequestHandler = async ({ request, url }) => {
   }
   if (action !== null) {
     requestBody.action = action;
+  }
+  if (reviewCount !== null) {
+    requestBody.review_count = reviewCount;
   }
 
   try {

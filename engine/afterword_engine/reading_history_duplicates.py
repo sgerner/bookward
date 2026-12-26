@@ -784,6 +784,15 @@ def _merge_notes(primary: str, secondary: str) -> str:
     return f"{left}\n{right}"
 
 
+_QUOTE_REVIEW_COLUMNS = (
+    "review_state",
+    "review_interval_days",
+    "review_count",
+    "next_review_at",
+    "last_reviewed_at",
+)
+
+
 def _completion_dedupe_key(row: Mapping[str, Any]) -> tuple[str, float | None, str]:
     raw_read_at = str(row.get("read_at") or "").strip()
     raw_rating = row.get("rating")
@@ -1304,10 +1313,14 @@ def merge_reading_history_entries(
 
     # 2b. Re-parent book_quotes (skipping exact duplicates).
     if _table_exists(con, "book_quotes"):
+        quote_columns = ", ".join(
+            ("id", "quote_text", "location_type", "location_value", "note")
+            + _QUOTE_REVIEW_COLUMNS
+        )
         keeper_quotes = [
             dict(row)
             for row in con.execute(
-                "SELECT id, quote_text, location_type, location_value, note "
+                f"SELECT {quote_columns} "
                 "FROM book_quotes WHERE read_id=?",
                 (keeper_id,),
             ).fetchall()
@@ -1316,7 +1329,7 @@ def merge_reading_history_entries(
         absorbed_quotes = [
             dict(row)
             for row in con.execute(
-                f"SELECT id, quote_text, location_type, location_value, note "
+                f"SELECT {quote_columns} "
                 f"FROM book_quotes WHERE read_id IN ({abs_placeholders}) ORDER BY id ASC",
                 clean_absorbed,
             ).fetchall()
@@ -1335,6 +1348,21 @@ def merge_reading_history_entries(
                         (merged_note, int(existing_quote["id"])),
                     )
                     existing_quote["note"] = merged_note
+                # The copy reviewed most recently decides state and schedule.
+                if str(quote.get("last_reviewed_at") or "") > str(
+                    existing_quote.get("last_reviewed_at") or ""
+                ):
+                    assignments = ", ".join(f"{name}=?" for name in _QUOTE_REVIEW_COLUMNS)
+                    con.execute(
+                        f"UPDATE book_quotes SET {assignments} WHERE id=?",
+                        (
+                            *(quote[name] for name in _QUOTE_REVIEW_COLUMNS),
+                            int(existing_quote["id"]),
+                        ),
+                    )
+                    existing_quote.update(
+                        {name: quote[name] for name in _QUOTE_REVIEW_COLUMNS}
+                    )
                 con.execute("DELETE FROM book_quotes WHERE id=?", (int(quote["id"]),))
                 summary["quotes_deduplicated"] += 1
             else:
