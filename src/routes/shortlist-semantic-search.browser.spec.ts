@@ -330,6 +330,11 @@ describe("Shortlist semantic search forwards ownership/format filters, paginates
 
     // Trigger a pagination error on page 2 and verify inline error recovery without wiping page 1.
     failNextPage2 = true;
+    await session.evaluate(`document.querySelector('[data-shortlist-export-toggle]').click()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-shortlist-print-checklist-btn]'))`,
+      "print and export actions shown",
+    );
     // Only one page is loaded, so the checklist actions must be blocked.
     await waitForCondition(
       `document.querySelector('[data-shortlist-print-checklist-btn]').disabled && document.querySelector('[data-shortlist-copy-checklist-btn]').disabled && document.querySelector('[data-shortlist-checklist-partial]') !== null`,
@@ -420,6 +425,17 @@ describe("Shortlist semantic search forwards ownership/format filters, paginates
       "initial semantic search results rendered",
     );
 
+    await session.evaluate(`document.querySelector('[data-shortlist-filter-menu]').click()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-shortlist-filter-option="availability"]'))`,
+      "availability filter option",
+    );
+    await session.evaluate(`document.querySelector('[data-shortlist-filter-option="availability"]').click()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-shortlist-owned-only]'))`,
+      "availability filter shown",
+    );
+    await session.evaluate(`document.querySelector('[data-shortlist-filter-option="format"]').click()`);
     // Toggle Owned only -> should request owned_only=true and return only 15 owned books.
     await session.evaluate(`document.querySelector('[data-shortlist-owned-only]').click()`);
     await waitForCondition(
@@ -480,8 +496,18 @@ describe("Shortlist semantic search forwards ownership/format filters, paginates
 
     await session.evaluate(`window.__mountReader()`);
     await waitForCondition(
+      `Boolean(document.querySelector('[data-shortlist-filter-menu]'))`,
+      "shortlist filter row",
+    );
+    await session.evaluate(`document.querySelector('[data-shortlist-filter-menu]').click()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-shortlist-filter-option="awards"]'))`,
+      "awards filter option",
+    );
+    await session.evaluate(`document.querySelector('[data-shortlist-filter-option="awards"]').click()`);
+    await waitForCondition(
       `Boolean(document.querySelector('input[data-award-filter="saved"]'))`,
-      "shortlist award filter input",
+      "awards filter shown",
     );
     await session.evaluate(`(() => {
       const award = document.querySelector('input[data-award-filter="saved"]');
