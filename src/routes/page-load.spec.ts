@@ -1536,6 +1536,8 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       );
       settingsBtn.click();
       window.__flush();
+      document.getElementById('settings-tab-library').click();
+      window.__flush();
 
       for (let i = 0; i < 30 && !document.querySelector('[data-remove-read-trigger="recent-12"]'); i++) {
         await new Promise((r) => setTimeout(r, 15));
@@ -2845,6 +2847,48 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       alertVisible: true,
       fallbackFocusedRetryButton: true,
     });
+  });
+
+  it("shows one Settings tab at a time and keeps unsaved input when switching tabs", async () => {
+    const outcome = await session.evaluate<{
+      first: string[];
+      preferences: string[];
+      draft: string;
+    }>(`(async () => {
+      window.__remount('http://bookward.test/?view=settings');
+      for (let i = 0; i < 40 && !document.getElementById('settings-active-panel'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const open = (tab) => {
+        document.getElementById('settings-tab-' + tab).click();
+        window.__flush();
+      };
+      const visible = () =>
+        Array.from(document.querySelectorAll('#settings-active-panel h2'))
+          .filter((el) => el.getClientRects().length > 0)
+          .map((el) => el.id);
+      open('library');
+      const first = visible();
+      open('preferences');
+      const preferences = visible();
+      const input = document.getElementById('settings-mute-genre-input');
+      input.value = 'horror';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      open('backup');
+      open('preferences');
+      return { first, preferences, draft: document.getElementById('settings-mute-genre-input').value };
+    })()`);
+
+    expect(outcome.first).toContain("settings-library-export-heading");
+    expect(outcome.first).not.toContain("settings-backup-heading");
+    expect(outcome.preferences).toEqual([
+      "settings-followed-authors-heading",
+      "settings-muted-authors-heading",
+      "settings-muted-series-heading",
+      "settings-muted-genres-heading",
+      "settings-content-warnings-heading",
+    ]);
+    expect(outcome.draft).toBe("horror");
   });
 
   it("promotes edited starter demo reads across Reading History and Settings and tracks history-delete score jobs", async () => {

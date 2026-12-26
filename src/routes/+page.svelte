@@ -486,6 +486,7 @@
     ReadingChallenge,
   } from "#lib/reading-challenges.js";
   import type RemoveReadModalType from "#lib/components/reader/RemoveReadModal.svelte";
+  import { SETTINGS_SECTION_TABS, type SettingsSectionId, type SettingsTab } from "#lib/settings-tabs.js";
   import type SettingsViewType from "#lib/components/reader/SettingsView.svelte";
   import type SourcesViewType from "#lib/components/reader/SourcesView.svelte";
 
@@ -680,6 +681,7 @@
   let activeView = $state<View>(
     untrack(() => (data.restoreFenced ? "settings" : initialUrlState.view)),
   );
+  let settingsTab = $state<SettingsTab>("library");
   let backupRecoverySection = $state<HTMLElement | null>(null);
   let wasRestoreFenced = untrack(() => Boolean(data.restoreFenced));
   let catalogPollerControls: {
@@ -930,14 +932,7 @@
   let sourcesChunkError = $state("");
   let settingsChunkLoading = $state(false);
   let settingsChunkError = $state("");
-  let pendingSettingsSectionId = $state<
-    | "librarr-settings"
-    | "external-links-settings"
-    | "csv-import-settings"
-    | "personal-tags-settings"
-    | "followed-authors-settings"
-    | null
-  >(null);
+  let pendingSettingsSectionId = $state<SettingsSectionId | null>(null);
   let readingHistoryChunkLoading = $state(false);
   let readingHistoryChunkError = $state("");
 
@@ -1343,14 +1338,7 @@
   let profileMenuOpen = $state(false);
   let expandedRecommendationDetails = $state(new Set<number>());
   let openReadMenuId = $state<number | null>(null);
-  let pendingSettingsAnchorId = $state<
-    | "librarr-settings"
-    | "external-links-settings"
-    | "csv-import-settings"
-    | "personal-tags-settings"
-    | "followed-authors-settings"
-    | null
-  >(null);
+  let pendingSettingsAnchorId = $state<SettingsSectionId | null>(null);
   const DISCOVER_PAGE_SIZE = 8;
   const DECISION_PAGE_SIZE = 24;
   const FILTER_DEBOUNCE_MS = 180;
@@ -7839,6 +7827,8 @@
     if (typeof document === "undefined" || activeView !== "settings") return;
     const sectionId = pendingSettingsSectionId;
     if (sectionId) {
+      settingsTab = SETTINGS_SECTION_TABS[sectionId];
+      await tick();
       const section = document.getElementById(sectionId);
       if (section) {
         pendingSettingsSectionId = null;
@@ -7858,12 +7848,7 @@
   function requestSettingsView(
     options: {
       clearError?: boolean;
-      focusSectionId?:
-        | "librarr-settings"
-        | "external-links-settings"
-        | "csv-import-settings"
-        | "personal-tags-settings"
-        | "followed-authors-settings";
+      focusSectionId?: SettingsSectionId;
       retryFocusContext?: RetryFocusContext | null;
     } = {},
   ) {
@@ -8604,14 +8589,7 @@
     urlNavigation.goHome();
     ensureDiscoverRunLoaded();
   }
-  async function jumpToSettingsSection(
-    sectionId:
-      | "librarr-settings"
-      | "external-links-settings"
-      | "csv-import-settings"
-      | "personal-tags-settings"
-      | "followed-authors-settings",
-  ) {
+  async function jumpToSettingsSection(sectionId: SettingsSectionId) {
     go("settings");
     await requestSettingsView({
       clearError: true,
@@ -8731,8 +8709,8 @@
   async function goToFollowedAuthorsSettings() {
     await jumpToSettingsSection("followed-authors-settings");
   }
-  function goToEmbeddingSettings() {
-    go("settings");
+  async function goToEmbeddingSettings() {
+    await jumpToSettingsSection("embedding-settings");
   }
   function announceActionError(message: string) {
     notifications.announceError(message);
@@ -19585,6 +19563,7 @@
                 onCatalogAuditCompleted={handleCatalogAuditCompleted}
                 {restoreFenced}
                 {restoreFenceDetail}
+                bind:activeTab={settingsTab}
                 bind:backupRecoverySection
                 onRegisterCatalogPoller={(controls) => {
                   catalogPollerControls = controls;
