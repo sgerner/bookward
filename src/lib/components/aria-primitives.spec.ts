@@ -115,7 +115,9 @@ describe('ChipToggle primitive', () => {
 		);
 		expect(chipSource).toContain("focusClass = 'focus-ring'");
 		expect(chipSource).not.toContain(':focus-visible');
-		expect(chipSource).toContain('border: 2px solid var(--control-border-strong, currentColor)');
+		// Pressed chips keep a check mark, so state never relies on color alone.
+		expect(chipSource).toContain('<Check');
+		expect(chipSource).not.toContain('--control-border');
 		expect(chipSource).toContain('border: 2px solid Highlight');
 		expect(chipSource).toContain('background-color: Highlight');
 		expect(chipSource).toContain('color: HighlightText');
@@ -437,7 +439,7 @@ describe('Selector primitives accessible names, forced colors, and keyboard navi
 		`);
 		expect(chipPressedAfterSpace).toEqual({
 			pressed: 'true',
-			borderWidth: '2px',
+			borderWidth: '0px',
 			hasCheckSvg: true,
 		});
 		expect((await selectorSession.getAxSummary('#chip-wrap button')).name).toBe(
