@@ -4,11 +4,19 @@ import {
   matchesCopyConditionFilter,
   matchesInventoryStatusFilter,
   normalizeCopyCondition,
+  normalizeDeaccessionedAt,
+  normalizeDisposalProceeds,
+  normalizeDispositionStatus,
   normalizeInventoryStatus,
   normalizeLastVerifiedAt,
+  normalizeReplacementValue,
   parseCopyConditionPayload,
+  parseDeaccessionedAtPayload,
+  parseDisposalProceedsPayload,
+  parseDispositionStatusPayload,
   parseInventoryStatusPayload,
   parseLastVerifiedAtPayload,
+  parseReplacementValuePayload,
 } from "./shelf-acquisition.js";
 
 describe("shelf verification and copy condition helpers", () => {
@@ -89,6 +97,62 @@ describe("shelf verification and copy condition helpers", () => {
       total: 5,
       present: 2,
       unverified: 2,
+      missing: 1,
+    });
+  });
+
+  it("validates disposition and replacement fields and excludes deaccessioned copies from shelf audit", () => {
+    expect(parseDispositionStatusPayload("Sold")).toEqual({
+      ok: true,
+      value: "sold",
+    });
+    expect(parseDispositionStatusPayload("  GIFTED ")).toEqual({
+      ok: true,
+      value: "gifted",
+    });
+    expect(parseDispositionStatusPayload("").ok).toBe(true);
+    expect(parseDispositionStatusPayload("borrowed").ok).toBe(false);
+    expect(normalizeDispositionStatus("Donated")).toBe("donated");
+    expect(normalizeDispositionStatus("unknown")).toBeNull();
+
+    expect(parseDeaccessionedAtPayload("2026-05-01")).toEqual({
+      ok: true,
+      value: "2026-05-01",
+    });
+    expect(parseDeaccessionedAtPayload("2026-05")).toEqual({
+      ok: true,
+      value: "2026-05",
+    });
+    expect(parseDeaccessionedAtPayload("2026")).toEqual({
+      ok: true,
+      value: "2026",
+    });
+    expect(parseDeaccessionedAtPayload("2026-02-30").ok).toBe(false);
+    expect(normalizeDeaccessionedAt("2026-05")).toBe("2026-05");
+
+    expect(parseReplacementValuePayload(" $65.00 ")).toEqual({
+      ok: true,
+      value: "$65.00",
+    });
+    expect(normalizeReplacementValue(" €40 ")).toBe("€40");
+    expect(parseDisposalProceedsPayload(" $12.50 ")).toEqual({
+      ok: true,
+      value: "$12.50",
+    });
+    expect(normalizeDisposalProceeds(" $10 ")).toBe("$10");
+
+    // Deaccessioned items are excluded from shelf audit totals and missing counts.
+    expect(
+      computeShelfAuditSummary([
+        { inventory_status: "present", disposition_status: null },
+        { inventory_status: "missing", disposition_status: null },
+        { inventory_status: "missing", disposition_status: "sold" },
+        { inventory_status: null, disposition_status: "donated" },
+      ]),
+    ).toEqual({
+      total: 2,
+      present: 1,
+      unverified: 0,
       missing: 1,
     });
   });

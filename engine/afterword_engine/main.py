@@ -207,18 +207,26 @@ from .shelf_acquisition import (
     normalize_acquired_at,
     normalize_acquisition_source,
     normalize_copy_condition,
+    normalize_deaccessioned_at,
+    normalize_disposal_proceeds,
+    normalize_disposition_status,
     normalize_inventory_status,
     normalize_last_verified_at,
     normalize_purchase_price,
     normalize_recommended_by,
+    normalize_replacement_value,
     normalize_shelf_location,
     validate_acquired_at_input,
     validate_acquisition_source_input,
     validate_copy_condition_input,
+    validate_deaccessioned_at_input,
+    validate_disposal_proceeds_input,
+    validate_disposition_status_input,
     validate_inventory_status_input,
     validate_last_verified_at_input,
     validate_purchase_price_input,
     validate_recommended_by_input,
+    validate_replacement_value_input,
     validate_shelf_location_input,
 )
 from .database import (
@@ -5251,9 +5259,13 @@ class BookCopyIn(BaseModel):
     acquisition_source: str | None = None
     acquired_at: str | None = None
     purchase_price: str | None = None
+    replacement_value: str | None = None
     copy_condition: str | None = None
     inventory_status: str | None = None
     last_verified_at: str | None = None
+    disposition_status: str | None = None
+    deaccessioned_at: str | None = None
+    disposal_proceeds: str | None = None
     note: str | None = ""
 
     @field_validator("book_format", mode="before")
@@ -5304,6 +5316,14 @@ class BookCopyIn(BaseModel):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @field_validator("replacement_value", mode="before")
+    @classmethod
+    def validate_replacement_value(cls, value: Any) -> str | None:
+        try:
+            return validate_replacement_value_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @field_validator("copy_condition", mode="before")
     @classmethod
     def validate_copy_condition(cls, value: Any) -> str | None:
@@ -5325,6 +5345,30 @@ class BookCopyIn(BaseModel):
     def validate_last_verified_at(cls, value: Any) -> str | None:
         try:
             return validate_last_verified_at_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("disposition_status", mode="before")
+    @classmethod
+    def validate_disposition_status(cls, value: Any) -> str | None:
+        try:
+            return validate_disposition_status_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("deaccessioned_at", mode="before")
+    @classmethod
+    def validate_deaccessioned_at(cls, value: Any) -> str | None:
+        try:
+            return validate_deaccessioned_at_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("disposal_proceeds", mode="before")
+    @classmethod
+    def validate_disposal_proceeds(cls, value: Any) -> str | None:
+        try:
+            return validate_disposal_proceeds_input(value)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -7038,6 +7082,9 @@ def _format_recommendation_item(
     formatted["purchase_price"] = normalize_purchase_price(
         formatted.get("purchase_price")
     )
+    formatted["replacement_value"] = normalize_replacement_value(
+        formatted.get("replacement_value")
+    )
     formatted["recommended_by"] = normalize_recommended_by(
         formatted.get("recommended_by")
     )
@@ -7049,6 +7096,15 @@ def _format_recommendation_item(
     )
     formatted["last_verified_at"] = normalize_last_verified_at(
         formatted.get("last_verified_at")
+    )
+    formatted["disposition_status"] = normalize_disposition_status(
+        formatted.get("disposition_status")
+    )
+    formatted["deaccessioned_at"] = normalize_deaccessioned_at(
+        formatted.get("deaccessioned_at")
+    )
+    formatted["disposal_proceeds"] = normalize_disposal_proceeds(
+        formatted.get("disposal_proceeds")
     )
     formatted["dnf_reason"] = (
         normalize_dnf_reason(formatted.get("dnf_reason"))
@@ -10803,6 +10859,9 @@ def reading_history():
                     "purchase_price": normalize_purchase_price(
                         raw.get("purchase_price")
                     ),
+                    "replacement_value": normalize_replacement_value(
+                        raw.get("replacement_value")
+                    ),
                     "recommended_by": normalize_recommended_by(
                         raw.get("recommended_by")
                     ),
@@ -10814,6 +10873,15 @@ def reading_history():
                     ),
                     "last_verified_at": normalize_last_verified_at(
                         raw.get("last_verified_at")
+                    ),
+                    "disposition_status": normalize_disposition_status(
+                        raw.get("disposition_status")
+                    ),
+                    "deaccessioned_at": normalize_deaccessioned_at(
+                        raw.get("deaccessioned_at")
+                    ),
+                    "disposal_proceeds": normalize_disposal_proceeds(
+                        raw.get("disposal_proceeds")
                     ),
                     "active_loan": active_loans_by_read_id.get(read_id),
                     "awards": awards_by_read_id.get(read_id, []),
@@ -11668,9 +11736,13 @@ def _read_copy_sync_summary(row: Mapping[str, Any]) -> dict[str, Any]:
         "acquisition_source": normalize_acquisition_source(row.get("acquisition_source")),
         "acquired_at": normalize_acquired_at(row.get("acquired_at")),
         "purchase_price": normalize_purchase_price(row.get("purchase_price")),
+        "replacement_value": normalize_replacement_value(row.get("replacement_value")),
         "copy_condition": normalize_copy_condition(row.get("copy_condition")),
         "inventory_status": normalize_inventory_status(row.get("inventory_status")),
         "last_verified_at": normalize_last_verified_at(row.get("last_verified_at")),
+        "disposition_status": normalize_disposition_status(row.get("disposition_status")),
+        "deaccessioned_at": normalize_deaccessioned_at(row.get("deaccessioned_at")),
+        "disposal_proceeds": normalize_disposal_proceeds(row.get("disposal_proceeds")),
     }
 
 
@@ -11716,9 +11788,13 @@ def create_reading_history_copy(read_id: int, payload: BookCopyIn):
                 acquisition_source=payload.acquisition_source,
                 acquired_at=payload.acquired_at,
                 purchase_price=payload.purchase_price,
+                replacement_value=payload.replacement_value,
                 copy_condition=payload.copy_condition,
                 inventory_status=payload.inventory_status,
                 last_verified_at=payload.last_verified_at,
+                disposition_status=payload.disposition_status,
+                deaccessioned_at=payload.deaccessioned_at,
+                disposal_proceeds=payload.disposal_proceeds,
                 note=payload.note or "",
                 is_primary=payload.is_primary,
             )
@@ -11795,7 +11871,10 @@ def promote_reading_history_copy(read_id: int, copy_id: int):
         ).fetchone()
         if not existing:
             raise HTTPException(404, "Read entry not found")
-        promoted = promote_book_copy(con, copy_id, read_id=read_id)
+        try:
+            promoted = promote_book_copy(con, copy_id, read_id=read_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         if promoted is None:
             raise HTTPException(404, "Copy not found")
         copies = list_book_copies(con, read_id=read_id)
@@ -17882,6 +17961,9 @@ def recommendation_list(
         )
         item["acquired_at"] = normalize_acquired_at(item.get("acquired_at"))
         item["purchase_price"] = normalize_purchase_price(item.get("purchase_price"))
+        item["replacement_value"] = normalize_replacement_value(
+            item.get("replacement_value")
+        )
         item["recommended_by"] = normalize_recommended_by(item.get("recommended_by"))
         item["copy_condition"] = normalize_copy_condition(item.get("copy_condition"))
         item["inventory_status"] = normalize_inventory_status(
@@ -17889,6 +17971,15 @@ def recommendation_list(
         )
         item["last_verified_at"] = normalize_last_verified_at(
             item.get("last_verified_at")
+        )
+        item["disposition_status"] = normalize_disposition_status(
+            item.get("disposition_status")
+        )
+        item["deaccessioned_at"] = normalize_deaccessioned_at(
+            item.get("deaccessioned_at")
+        )
+        item["disposal_proceeds"] = normalize_disposal_proceeds(
+            item.get("disposal_proceeds")
         )
         item.setdefault("active_loan", None)
         item.setdefault("awards", [])
@@ -19882,9 +19973,13 @@ def _candidate_copy_sync_summary(row: Mapping[str, Any]) -> dict[str, Any]:
         "acquisition_source": normalize_acquisition_source(row.get("acquisition_source")),
         "acquired_at": normalize_acquired_at(row.get("acquired_at")),
         "purchase_price": normalize_purchase_price(row.get("purchase_price")),
+        "replacement_value": normalize_replacement_value(row.get("replacement_value")),
         "copy_condition": normalize_copy_condition(row.get("copy_condition")),
         "inventory_status": normalize_inventory_status(row.get("inventory_status")),
         "last_verified_at": normalize_last_verified_at(row.get("last_verified_at")),
+        "disposition_status": normalize_disposition_status(row.get("disposition_status")),
+        "deaccessioned_at": normalize_deaccessioned_at(row.get("deaccessioned_at")),
+        "disposal_proceeds": normalize_disposal_proceeds(row.get("disposal_proceeds")),
         "status": str(row.get("status") or ""),
     }
 
@@ -19933,9 +20028,13 @@ def create_candidate_copy(candidate_id: int, payload: BookCopyIn):
                 acquisition_source=payload.acquisition_source,
                 acquired_at=payload.acquired_at,
                 purchase_price=payload.purchase_price,
+                replacement_value=payload.replacement_value,
                 copy_condition=payload.copy_condition,
                 inventory_status=payload.inventory_status,
                 last_verified_at=payload.last_verified_at,
+                disposition_status=payload.disposition_status,
+                deaccessioned_at=payload.deaccessioned_at,
+                disposal_proceeds=payload.disposal_proceeds,
                 note=payload.note or "",
                 is_primary=payload.is_primary,
             )
@@ -20012,7 +20111,10 @@ def promote_candidate_copy(candidate_id: int, copy_id: int):
         ).fetchone()
         if not existing:
             raise HTTPException(404, "Candidate not found")
-        promoted = promote_book_copy(con, copy_id, candidate_id=candidate_id)
+        try:
+            promoted = promote_book_copy(con, copy_id, candidate_id=candidate_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         if promoted is None:
             raise HTTPException(404, "Copy not found")
         copies = list_book_copies(con, candidate_id=candidate_id)

@@ -338,4 +338,110 @@ describe("BookShelfAcquisitionControls Copies and Editions in Chromium", () => {
       },
     ]);
   });
+
+  it("supports recording an unhaul, setting replacement value, and retains Delete permanently", async () => {
+    await session.evaluate(`
+      (() => {
+        window.__recordedUpdates.length = 0;
+        if (!document.querySelector('[data-book-copies-panel="shortlist-42"]')) {
+          document.querySelector('[data-book-copies-toggle="shortlist-42"]').click();
+        }
+      })()
+    `);
+    await expect
+      .poll(() =>
+        session.evaluate(
+          `Boolean(document.querySelector('[data-book-copies-panel="shortlist-42"]'))`,
+        ),
+      )
+      .toBe(true);
+
+    // Delete button is explicitly labeled "Delete permanently"
+    const deleteLabel = await session.evaluate<string>(
+      `document.querySelector('[data-book-copy-delete="shortlist-42-1"]')?.textContent?.trim() ?? ''`,
+    );
+    expect(deleteLabel).toBe("Delete permanently");
+
+    // Edit copy 1 to set replacement_value
+    await session.evaluate(
+      `document.querySelector('[data-book-copy-edit="shortlist-42-1"]').click()`,
+    );
+    await expect
+      .poll(() =>
+        session.evaluate(
+          `Boolean(document.querySelector('[data-book-copy-replacement-input="shortlist-42"]'))`,
+        ),
+      )
+      .toBe(true);
+
+    await session.evaluate(`
+      (() => {
+        const rep = document.querySelector('[data-book-copy-replacement-input="shortlist-42"]');
+        rep.value = "$65.00";
+        rep.dispatchEvent(new Event("input", { bubbles: true }));
+        document.querySelector('[data-book-copy-save="shortlist-42"]').click();
+      })()
+    `);
+    await expect
+      .poll(() =>
+        session.evaluate(
+          `Boolean(document.querySelector('[data-book-copy-form="shortlist-42"]'))`,
+        ),
+      )
+      .toBe(false);
+
+    // Record unhaul on copy 1 -> sends disposition_status, deaccessioned_at, disposal_proceeds, note via onUpdateCopy
+    await session.evaluate(
+      `document.querySelector('[data-book-copy-unhaul="shortlist-42-1"]').click()`,
+    );
+    await expect
+      .poll(() =>
+        session.evaluate(
+          `Boolean(document.querySelector('[data-book-copy-unhaul-form="shortlist-42"]'))`,
+        ),
+      )
+      .toBe(true);
+
+    await session.evaluate(`
+      (() => {
+        const status = document.querySelector('[data-book-copy-unhaul-status="shortlist-42"]');
+        status.value = "sold";
+        status.dispatchEvent(new Event("change", { bubbles: true }));
+        const date = document.querySelector('[data-book-copy-unhaul-date="shortlist-42"]');
+        date.value = "2026-05-10";
+        date.dispatchEvent(new Event("input", { bubbles: true }));
+        const proceeds = document.querySelector('[data-book-copy-unhaul-proceeds="shortlist-42"]');
+        proceeds.value = "$14.00";
+        proceeds.dispatchEvent(new Event("input", { bubbles: true }));
+        const note = document.querySelector('[data-book-copy-unhaul-note="shortlist-42"]');
+        note.value = "Sold at used shop";
+        note.dispatchEvent(new Event("input", { bubbles: true }));
+        document.querySelector('[data-book-copy-unhaul-save="shortlist-42"]').click();
+      })()
+    `);
+
+    await expect
+      .poll(() =>
+        session.evaluate(
+          `Boolean(document.querySelector('[data-book-copy-unhaul-form="shortlist-42"]'))`,
+        ),
+      )
+      .toBe(false);
+
+    expect(await session.evaluate(`window.__recordedUpdates`)).toEqual([
+      {
+        copyId: 1,
+        input: { replacement_value: "$65.00" },
+      },
+      {
+        copyId: 1,
+        input: {
+          disposition_status: "sold",
+          deaccessioned_at: "2026-05-10",
+          disposal_proceeds: "$14.00",
+          note: "Sold at used shop",
+        },
+      },
+    ]);
+  });
 });

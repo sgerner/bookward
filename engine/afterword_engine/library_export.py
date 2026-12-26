@@ -48,10 +48,14 @@ from .shelf_acquisition import (
     normalize_acquired_at,
     normalize_acquisition_source,
     normalize_copy_condition,
+    normalize_deaccessioned_at,
+    normalize_disposal_proceeds,
+    normalize_disposition_status,
     normalize_inventory_status,
     normalize_last_verified_at,
     normalize_purchase_price,
     normalize_recommended_by,
+    normalize_replacement_value,
     normalize_shelf_location,
 )
 from .world_coverage import normalize_country, normalize_original_language
@@ -108,6 +112,10 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Moods",
     "Pace",
     "Awards",
+    "Replacement Value",
+    "Disposition Status",
+    "Deaccessioned At",
+    "Disposal Proceeds",
 )
 
 _FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
@@ -285,8 +293,8 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             "SELECT id, title, author, rating, read_at, isbn, review, review_dimensions, tags, "
             "content_warnings, page_count, audio_minutes, source, exclude_from_recommendations, created_at, "
             "owned, book_format, narrator, translator, original_language, country, "
-            "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, "
-            "copy_condition, inventory_status, last_verified_at, moods, pace "
+            "shelf_location, acquisition_source, acquired_at, purchase_price, replacement_value, recommended_by, "
+            "copy_condition, inventory_status, last_verified_at, disposition_status, deaccessioned_at, disposal_proceeds, moods, pace "
             "FROM reads "
             "ORDER BY "
             "CASE WHEN read_at IS NULL OR TRIM(read_at) = '' THEN 1 ELSE 0 END ASC, "
@@ -459,6 +467,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     ),
                     "acquired_at": normalize_acquired_at(item["acquired_at"]),
                     "purchase_price": normalize_purchase_price(item["purchase_price"]),
+                    "replacement_value": normalize_replacement_value(
+                        item["replacement_value"]
+                    ),
                     "recommended_by": normalize_recommended_by(item["recommended_by"]),
                     "copy_condition": normalize_copy_condition(item["copy_condition"]),
                     "inventory_status": normalize_inventory_status(
@@ -466,6 +477,15 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     ),
                     "last_verified_at": normalize_last_verified_at(
                         item["last_verified_at"]
+                    ),
+                    "disposition_status": normalize_disposition_status(
+                        item["disposition_status"]
+                    ),
+                    "deaccessioned_at": normalize_deaccessioned_at(
+                        item["deaccessioned_at"]
+                    ),
+                    "disposal_proceeds": normalize_disposal_proceeds(
+                        item["disposal_proceeds"]
                     ),
                     "created_at": str(item["created_at"] or ""),
                     "completions": completions,
@@ -485,8 +505,8 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             "SELECT id, title, author, status, note, content_warnings, tags, page_count, audio_minutes, release_date, "
             "source_url, shortlist_position, isbn10, isbn13, updated_at, "
             "owned, book_format, narrator, translator, original_language, country, "
-            "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, "
-            "copy_condition, inventory_status, last_verified_at, moods, pace "
+            "shelf_location, acquisition_source, acquired_at, purchase_price, replacement_value, recommended_by, "
+            "copy_condition, inventory_status, last_verified_at, disposition_status, deaccessioned_at, disposal_proceeds, moods, pace "
             "FROM candidates "
             "WHERE status IN ('saved', 'imported') "
             "ORDER BY "
@@ -545,10 +565,22 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 ),
                 "acquired_at": normalize_acquired_at(item["acquired_at"]),
                 "purchase_price": normalize_purchase_price(item["purchase_price"]),
+                "replacement_value": normalize_replacement_value(
+                    item["replacement_value"]
+                ),
                 "recommended_by": normalize_recommended_by(item["recommended_by"]),
                 "copy_condition": normalize_copy_condition(item["copy_condition"]),
                 "inventory_status": normalize_inventory_status(item["inventory_status"]),
                 "last_verified_at": normalize_last_verified_at(item["last_verified_at"]),
+                "disposition_status": normalize_disposition_status(
+                    item["disposition_status"]
+                ),
+                "deaccessioned_at": normalize_deaccessioned_at(
+                    item["deaccessioned_at"]
+                ),
+                "disposal_proceeds": normalize_disposal_proceeds(
+                    item["disposal_proceeds"]
+                ),
                 "updated_at": str(item["updated_at"] or ""),
                 "lists": candidate_list_memberships.get(int(item["id"]), []),
                 "active_loan": _format_export_active_loan(
@@ -568,8 +600,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             "SELECT c.id, c.title, c.author, c.status, c.note, c.content_warnings, c.tags, c.page_count, c.audio_minutes, "
             "c.isbn10, c.isbn13, c.owned, c.book_format, c.narrator, c.translator, "
             "c.original_language, c.country, "
-            "c.shelf_location, c.acquisition_source, c.acquired_at, c.purchase_price, c.recommended_by, "
+            "c.shelf_location, c.acquisition_source, c.acquired_at, c.purchase_price, c.replacement_value, c.recommended_by, "
             "c.copy_condition, c.inventory_status, c.last_verified_at, "
+            "c.disposition_status, c.deaccessioned_at, c.disposal_proceeds, "
             "c.moods, c.pace, "
             "c.dnf_reason, c.affects_taste, "
             "COALESCE("
@@ -638,6 +671,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     ),
                     "acquired_at": normalize_acquired_at(item["acquired_at"]),
                     "purchase_price": normalize_purchase_price(item["purchase_price"]),
+                    "replacement_value": normalize_replacement_value(
+                        item["replacement_value"]
+                    ),
                     "recommended_by": normalize_recommended_by(item["recommended_by"]),
                     "copy_condition": normalize_copy_condition(item["copy_condition"]),
                     "inventory_status": normalize_inventory_status(
@@ -645,6 +681,15 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     ),
                     "last_verified_at": normalize_last_verified_at(
                         item["last_verified_at"]
+                    ),
+                    "disposition_status": normalize_disposition_status(
+                        item["disposition_status"]
+                    ),
+                    "deaccessioned_at": normalize_deaccessioned_at(
+                        item["deaccessioned_at"]
+                    ),
+                    "disposal_proceeds": normalize_disposal_proceeds(
+                        item["disposal_proceeds"]
                     ),
                     "decision_at": str(item["decision_at"] or ""),
                     "lists": candidate_list_memberships.get(int(item["id"]), []),
@@ -916,6 +961,10 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(", ".join(item.get("moods") or ())),
                 neutralize_csv_cell(str(item.get("pace") or "")),
                 neutralize_csv_cell(format_awards_for_csv(item.get("awards"))),
+                neutralize_csv_cell(str(item.get("replacement_value") or "")),
+                neutralize_csv_cell(str(item.get("disposition_status") or "")),
+                neutralize_csv_cell(str(item.get("deaccessioned_at") or "")),
+                neutralize_csv_cell(str(item.get("disposal_proceeds") or "")),
             )
         )
 
@@ -964,6 +1013,10 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(", ".join(item.get("moods") or ())),
                 neutralize_csv_cell(str(item.get("pace") or "")),
                 neutralize_csv_cell(format_awards_for_csv(item.get("awards"))),
+                neutralize_csv_cell(str(item.get("replacement_value") or "")),
+                neutralize_csv_cell(str(item.get("disposition_status") or "")),
+                neutralize_csv_cell(str(item.get("deaccessioned_at") or "")),
+                neutralize_csv_cell(str(item.get("disposal_proceeds") or "")),
             )
         )
 
@@ -1017,6 +1070,10 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(", ".join(item.get("moods") or ())),
                 neutralize_csv_cell(str(item.get("pace") or "")),
                 neutralize_csv_cell(format_awards_for_csv(item.get("awards"))),
+                neutralize_csv_cell(str(item.get("replacement_value") or "")),
+                neutralize_csv_cell(str(item.get("disposition_status") or "")),
+                neutralize_csv_cell(str(item.get("deaccessioned_at") or "")),
+                neutralize_csv_cell(str(item.get("disposal_proceeds") or "")),
             )
         )
 
@@ -1229,9 +1286,13 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
         "acquisition_source",
         "acquired_at",
         "purchase_price",
+        "replacement_value",
         "copy_condition",
         "inventory_status",
         "last_verified_at",
+        "disposition_status",
+        "deaccessioned_at",
+        "disposal_proceeds",
     ):
         val = _clean_optional_str(item.get(optional_key))
         if val:

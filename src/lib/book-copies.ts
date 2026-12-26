@@ -7,18 +7,27 @@ import {
   normalizeAcquiredAt,
   normalizeAcquisitionSource,
   normalizeCopyCondition,
+  normalizeDeaccessionedAt,
+  normalizeDisposalProceeds,
+  normalizeDispositionStatus,
   normalizeInventoryStatus,
   normalizeLastVerifiedAt,
   normalizePurchasePrice,
+  normalizeReplacementValue,
   normalizeShelfLocation,
   parseAcquiredAtPayload,
   parseAcquisitionSourcePayload,
   parseCopyConditionPayload,
+  parseDeaccessionedAtPayload,
+  parseDisposalProceedsPayload,
+  parseDispositionStatusPayload,
   parseInventoryStatusPayload,
   parseLastVerifiedAtPayload,
   parsePurchasePricePayload,
+  parseReplacementValuePayload,
   parseShelfLocationPayload,
   type CopyCondition,
+  type DispositionStatus,
   type InventoryStatus,
 } from "./shelf-acquisition.js";
 
@@ -36,9 +45,13 @@ export type BookCopy = {
   acquisition_source: string | null;
   acquired_at: string | null;
   purchase_price: string | null;
+  replacement_value: string | null;
   copy_condition: CopyCondition | null;
   inventory_status: InventoryStatus | null;
   last_verified_at: string | null;
+  disposition_status: DispositionStatus | null;
+  deaccessioned_at: string | null;
+  disposal_proceeds: string | null;
   note: string;
   created_at: string;
   updated_at: string;
@@ -52,9 +65,13 @@ export type BookCopyInput = {
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  replacement_value?: string | null;
   copy_condition?: CopyCondition | null;
   inventory_status?: InventoryStatus | null;
   last_verified_at?: string | null;
+  disposition_status?: DispositionStatus | null;
+  deaccessioned_at?: string | null;
+  disposal_proceeds?: string | null;
   note?: string;
 };
 
@@ -66,11 +83,22 @@ export type BookCopySyncSummary = {
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  replacement_value?: string | null;
   copy_condition?: CopyCondition | null;
   inventory_status?: InventoryStatus | null;
   last_verified_at?: string | null;
+  disposition_status?: DispositionStatus | null;
+  deaccessioned_at?: string | null;
+  disposal_proceeds?: string | null;
   status?: string;
 };
+
+export function isCopyDeaccessioned(
+  copy: { disposition_status?: DispositionStatus | string | null } | null | undefined,
+): boolean {
+  if (!copy) return false;
+  return normalizeDispositionStatus(copy.disposition_status) !== null;
+}
 
 function cleanSingleLine(value: string): string {
   return value.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
@@ -180,6 +208,11 @@ export function parseBookCopyPayload(
     if (!parsed.ok) return parsed;
     output.purchase_price = parsed.value;
   }
+  if ("replacement_value" in record && record.replacement_value !== undefined) {
+    const parsed = parseReplacementValuePayload(record.replacement_value);
+    if (!parsed.ok) return parsed;
+    output.replacement_value = parsed.value;
+  }
   if ("copy_condition" in record && record.copy_condition !== undefined) {
     const parsed = parseCopyConditionPayload(record.copy_condition);
     if (!parsed.ok) return parsed;
@@ -194,6 +227,21 @@ export function parseBookCopyPayload(
     const parsed = parseLastVerifiedAtPayload(record.last_verified_at);
     if (!parsed.ok) return parsed;
     output.last_verified_at = parsed.value;
+  }
+  if ("disposition_status" in record && record.disposition_status !== undefined) {
+    const parsed = parseDispositionStatusPayload(record.disposition_status);
+    if (!parsed.ok) return parsed;
+    output.disposition_status = parsed.value;
+  }
+  if ("deaccessioned_at" in record && record.deaccessioned_at !== undefined) {
+    const parsed = parseDeaccessionedAtPayload(record.deaccessioned_at);
+    if (!parsed.ok) return parsed;
+    output.deaccessioned_at = parsed.value;
+  }
+  if ("disposal_proceeds" in record && record.disposal_proceeds !== undefined) {
+    const parsed = parseDisposalProceedsPayload(record.disposal_proceeds);
+    if (!parsed.ok) return parsed;
+    output.disposal_proceeds = parsed.value;
   }
   if ("note" in record && record.note !== undefined) {
     const parsed = parseCopyNotePayload(record.note);
@@ -227,9 +275,13 @@ export function normalizeBookCopy(value: unknown): BookCopy | null {
     acquisition_source: normalizeAcquisitionSource(record.acquisition_source),
     acquired_at: normalizeAcquiredAt(record.acquired_at),
     purchase_price: normalizePurchasePrice(record.purchase_price),
+    replacement_value: normalizeReplacementValue(record.replacement_value),
     copy_condition: normalizeCopyCondition(record.copy_condition),
     inventory_status: normalizeInventoryStatus(record.inventory_status),
     last_verified_at: normalizeLastVerifiedAt(record.last_verified_at),
+    disposition_status: normalizeDispositionStatus(record.disposition_status),
+    deaccessioned_at: normalizeDeaccessionedAt(record.deaccessioned_at),
+    disposal_proceeds: normalizeDisposalProceeds(record.disposal_proceeds),
     note: normalizeCopyNote(record.note),
     created_at: typeof record.created_at === "string" ? record.created_at : "",
     updated_at: typeof record.updated_at === "string" ? record.updated_at : "",
@@ -244,6 +296,9 @@ export function normalizeBookCopies(value: unknown): BookCopy[] {
     if (copy) normalized.push(copy);
   }
   normalized.sort((a, b) => {
+    const aDeaccessioned = isCopyDeaccessioned(a);
+    const bDeaccessioned = isCopyDeaccessioned(b);
+    if (aDeaccessioned !== bDeaccessioned) return aDeaccessioned ? 1 : -1;
     if (a.is_primary !== b.is_primary) return a.is_primary ? -1 : 1;
     return a.id - b.id;
   });

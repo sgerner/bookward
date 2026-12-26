@@ -6170,6 +6170,10 @@
       nextShelf.purchase_price = payload.purchase_price ?? null;
       touchedShelf = true;
     }
+    if ("replacement_value" in payload) {
+      nextShelf.replacement_value = payload.replacement_value ?? null;
+      touchedShelf = true;
+    }
     if ("copy_condition" in payload) {
       nextShelf.copy_condition = payload.copy_condition ?? null;
       touchedShelf = true;
@@ -6180,6 +6184,18 @@
     }
     if ("last_verified_at" in payload) {
       nextShelf.last_verified_at = payload.last_verified_at ?? null;
+      touchedShelf = true;
+    }
+    if ("disposition_status" in payload) {
+      nextShelf.disposition_status = payload.disposition_status ?? null;
+      touchedShelf = true;
+    }
+    if ("deaccessioned_at" in payload) {
+      nextShelf.deaccessioned_at = payload.deaccessioned_at ?? null;
+      touchedShelf = true;
+    }
+    if ("disposal_proceeds" in payload) {
+      nextShelf.disposal_proceeds = payload.disposal_proceeds ?? null;
       touchedShelf = true;
     }
     if (touchedShelf) {
@@ -18752,9 +18768,13 @@
                       acquisitionSource={book.acquisition_source}
                       acquiredAt={book.acquired_at}
                       purchasePrice={book.purchase_price}
+                      replacementValue={book.replacement_value}
                       copyCondition={book.copy_condition}
                       inventoryStatus={book.inventory_status}
                       lastVerifiedAt={book.last_verified_at}
+                      dispositionStatus={book.disposition_status}
+                      deaccessionedAt={book.deaccessioned_at}
+                      disposalProceeds={book.disposal_proceeds}
                       activeLoan={book.active_loan}
                       shelfDatalistId="shortlist-shelf-locations"
                       sourceDatalistId="shortlist-acquisition-sources"

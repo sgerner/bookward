@@ -2,7 +2,11 @@ import type { SubmitFunction } from "$app/forms";
 import type { BackupStatus } from "#lib/backup-status.js";
 import type { BookFormat } from "#lib/book-format.js";
 import type { BookLoan } from "#lib/book-loans.js";
-import type { CopyCondition, InventoryStatus } from "#lib/shelf-acquisition.js";
+import type {
+  CopyCondition,
+  DispositionStatus,
+  InventoryStatus,
+} from "#lib/shelf-acquisition.js";
 import type { BookAward } from "#lib/book-awards.js";
 import type { BookComponent } from "#lib/book-components.js";
 import type { BookCopy } from "#lib/book-copies.js";
@@ -501,9 +505,13 @@ export type ReadingHistoryItem = {
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  replacement_value?: string | null;
   copy_condition?: CopyCondition | null;
   inventory_status?: InventoryStatus | null;
   last_verified_at?: string | null;
+  disposition_status?: DispositionStatus | null;
+  deaccessioned_at?: string | null;
+  disposal_proceeds?: string | null;
   recommended_by?: string | null;
   moods?: BookMood[];
   pace?: BookPace | null;
