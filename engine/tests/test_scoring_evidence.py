@@ -146,6 +146,34 @@ def _served_candidate(con, candidate_id):
     )
 
 
+def test_semantic_title_interest_survives_score_archive_and_policy_comparison(database):
+    class SemanticEmbedder(_CachedEmbedder):
+        name = "ollama"
+
+    _create_production_shape(database)
+    with transaction() as con:
+        # Share a title term with the favorite, without sharing an author.
+        candidate_id = _candidate(con, "Favorite Poems", "Example Poet")
+        _store_vector(con, "candidate", candidate_id, _served_candidate(con, candidate_id), [0, 1, 0])
+        con.execute("UPDATE settings SET value='ollama' WHERE key='embedding_backend'")
+        con.execute("UPDATE embeddings SET backend='ollama'")
+    assert asyncio.run(score_all(embedder=SemanticEmbedder())) == 2
+    with connect() as con:
+        batch_id = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (candidate_id,)).fetchone()[0]
+        batch = load_scoring_batch(con, batch_id)
+    decision = batch["decision"]
+    policy = decision["policy"]
+    assert policy["semantic_interests"] is True
+    assert policy["exact_word_similarity"] is False
+    assert verify_scoring_batch_replay(batch)["matches_archived"]
+    replay = replay_scoring_batch(batch, compare_v4=True)
+    scores = {item["candidate_id"]: item["base_score"] for item in replay["candidate_outputs"]}
+    assert scores[candidate_id] > replay["v4_base_scores"][candidate_id]
+    # A recording without the flag must not silently use today's default.
+    before = {**decision, "policy": {k: v for k, v in policy.items() if k != "semantic_interests"}}
+    assert not verify_scoring_batch_replay(before)["matches_archived"]
+
+
 def test_scoring_job_archives_and_replays_actual_scored_inputs(database):
     rated_id, unrated_id, excluded_id, eligible_id = _create_production_shape(database)
     assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1

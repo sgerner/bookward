@@ -11,6 +11,7 @@ import asyncio
 from bisect import bisect_left
 from collections import Counter, defaultdict
 import csv
+from dataclasses import replace
 from datetime import UTC, datetime
 import gzip
 from hashlib import sha256
@@ -563,7 +564,10 @@ def _shuffle_ratings(rated, rng):
     return [{**book, "rating": rating} for book, rating in zip(rated, labels, strict=True)]
 
 
-def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=None, proxy=None, *, audit=False, semantic_interests=True):
+def mixed_ranking(
+    samples, catalog, model, use_subjects, bootstrap, seed_count=None, proxy=None, *,
+    audit=False, semantic_interests=True, compare_initial=False,
+):
     """Compare Discover or Find similar in a wider pool of unjudged alternatives."""
     reference = load_book_reference()
     if not samples or reference is None:
@@ -611,6 +615,11 @@ def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=N
         if not seed_count:
             vector_map = dict(enumerate(query_vectors, 1))
             comparisons = {"v4": old, "combined": current}
+            if compare_initial:
+                comparisons["initial"] = rank_candidates_with_profile(
+                    replace(profile, semantic_interests=False), candidates, query_vectors,
+                    publication_era=False, book_reference=reference,
+                )
             if audit:
                 # Keep the exact same books, dates, subjects, rating distribution,
                 # community evidence and alternatives. Break only the link between
@@ -662,6 +671,8 @@ def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=N
         arms = ("cosine", "unadjusted", "combined")
     elif audit:
         arms = ("v4", "shuffled", "combined")
+    elif compare_initial:
+        arms = ("v4", "initial", "combined")
     else:
         arms = ("v4", "combined")
     group = {
@@ -678,7 +689,10 @@ def mixed_ranking(samples, catalog, model, use_subjects, bootstrap, seed_count=N
     return group
 
 
-def evaluate(samples, catalog, model, use_subjects, bootstrap, proxy=None, *, semantic_interests=True):
+def evaluate(
+    samples, catalog, model, use_subjects, bootstrap, proxy=None, *,
+    semantic_interests=True, compare_initial=False,
+):
     if not samples:
         raise ValueError("No eligible readers at this cutoff")
     reference = load_book_reference()
@@ -694,7 +708,7 @@ def evaluate(samples, catalog, model, use_subjects, bootstrap, proxy=None, *, se
     coverage = Counter()
     proxy_matches = 0
     prior = ReaderProjection.from_history(reference, (), np.empty(0))
-    arms = ("v4", "local", "public", "combined")
+    arms = ("v4", "local", "public", "initial", "combined") if compare_initial else ("v4", "local", "public", "combined")
     for history, target in samples:
         rated, candidates = _rows(history, target, catalog, use_subjects)
         profile = prepare_read_profile(
@@ -716,6 +730,11 @@ def evaluate(samples, catalog, model, use_subjects, bootstrap, proxy=None, *, se
             )
             for name in ("v4", "local", "combined")
         }
+        if compare_initial:
+            results["initial"] = rank_candidates_with_profile(
+                replace(profile, semantic_interests=False), candidates, vectors,
+                publication_era=False, book_reference=reference,
+            )
         # How much does the private history add beyond public offsets alone?
         # The study has a verified title and primary author for every item.
         results["public"] = []
@@ -787,6 +806,8 @@ def main():
         args.no_read_subjects = True
     if args.no_semantic_interests and not (args.bge_cache or args.qwen):
         parser.error("--no-semantic-interests requires --bge-cache or --qwen")
+    if args.no_semantic_interests and args.confirmation:
+        parser.error("--confirmation already includes the initial embedding policy")
     if args.retrieval and (args.bge_cache or args.qwen):
         parser.error("--retrieval does not use an embedding model")
     if args.compare_ease and (args.dataset != "goodbooks" or not args.retrieval):
@@ -847,6 +868,7 @@ def main():
         result["embedding_digest"] = QWEN_DIGEST
     if args.confirmation:
         result["confirmation"] = True
+    compare_initial = args.confirmation and bool(args.qwen or args.bge_cache)
     with threadpool_limits(limits=1):
         ease = full_ease(args.directory) if args.compare_ease else None
         if args.confirmation and args.dataset == "goodbooks":
@@ -872,11 +894,13 @@ def main():
                 group = mixed_ranking(
                     samples, catalog, model, not args.no_read_subjects, args.bootstrap, args.similar, proxy,
                     audit=args.reader_audit, semantic_interests=not args.no_semantic_interests,
+                    compare_initial=compare_initial,
                 )
             else:
                 group = evaluate(
                     samples, catalog, model, not args.no_read_subjects, args.bootstrap, proxy,
                     semantic_interests=not args.no_semantic_interests,
+                    compare_initial=compare_initial,
                 )
             result["groups"][size] = group
             print(f"Scored {group['readers']} readers at history {size}", file=sys.stderr)

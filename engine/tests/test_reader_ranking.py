@@ -384,6 +384,35 @@ def test_end_to_end_replay_uses_equal_eligibility_and_a_balanced_target_pool():
         assert np.isfinite(data["v4"])
 
 
+@pytest.mark.parametrize("measure", [study.evaluate, study.mixed_ranking])
+def test_confirmation_pairs_the_initial_embedding_policy_on_the_same_books(measure):
+    class FixedModel:
+        def embed(self, texts, batch_size):
+            return np.tile([1, 0, 0], (len(texts), 1))
+
+    catalog, samples = {}, []
+    for topic in ("Botany", "Sailing", "Tennis", "Orchards", "Poetry", "Cinema"):
+        events = []
+        for i in range(29):
+            key = f"{topic}-{i}"
+            liked = i < 12
+            catalog[key] = {
+                "title": f"{topic if liked else 'Mystery'} {i}", "author": f"Author {key}",
+                "genres": [], "description": "",
+            }
+            events.append((None, key, 5 if liked else 1))
+        samples.append((events[:5], events[5:]))
+    model = FixedModel()
+    old = measure(samples, catalog, model, False, 0, semantic_interests=False)
+    new = measure(samples, catalog, model, False, 0, compare_initial=True)
+    for key, result in new["metrics"].items():
+        if result["readers"]:
+            assert result["initial"] == old["metrics"][key]["combined"]
+            assert result["v4"] == old["metrics"][key]["v4"]
+    auc = new["metrics"]["auc_4plus" if measure is study.evaluate else "auc_4plus_rated_only"]
+    assert auc["vs_initial"]["increased"] == len(samples)
+
+
 def test_proxy_excludes_the_first_held_out_day_future_votes_and_all_eligible_readers(tmp_path):
     catalog, history = _fixture()
     samples = list(study.cases([history], catalog, 5, 1))
