@@ -13141,6 +13141,32 @@ describe("page actions", () => {
       label: "Paused Speculative Feed",
     });
     expect(pausedSourceWithGenre.discover_source_slice).toBeNull();
+
+    // 5. Discover mood, pace, and mood_strictness URL params hydrate discover_filtered_slice
+    requestedPaths.length = 0;
+    const moodFiltered = (await load({
+      url: new URL(
+        "http://afterword.test/?mood=tense&mood=dark&pace=slow&mood_strictness=exact",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      discover_filtered_slice: Record<string, unknown> | null;
+      discover_source_slice: unknown;
+      discover_similar_slice: unknown;
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
+      "/api/recommendations?status=recommended&limit=24&offset=0&mood=dark&mood=tense&pace=slow&mood_strictness=exact",
+    ]);
+    expect(moodFiltered.discover_source_slice).toBeNull();
+    expect(moodFiltered.discover_similar_slice).toBeNull();
+    expect(moodFiltered.discover_filtered_slice).toMatchObject({
+      moods: ["dark", "tense"],
+      pace: "slow",
+      mood_strictness: "exact",
+      has_more: true,
+      recommendation_run_id: "run-unified-1",
+    });
   });
   it("saves and deletes filter presets via /api/settings/filter-presets and returns profile deltas", async () => {
     const engineCalls: Array<{ method: string; body: Record<string, unknown> }> = [];

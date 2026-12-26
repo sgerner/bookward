@@ -179,16 +179,25 @@
     type BookComponentInput,
   } from "#lib/book-components.js";
   import {
+    DEFAULT_MOOD_STRICTNESS,
     MOOD_OPTIONS,
+    MOOD_STRICTNESS_OPTIONS,
     PACE_OPTIONS,
+    formatMoodLabel,
+    formatPaceLabel,
     matchesMoodsAndPaceFilter,
+    moodStrictnessToSliderValue,
+    normalizeMoodStrictness,
     normalizeMoods,
     normalizePace,
     normalizePaceFilter,
+    scoreMoodPaceLength,
+    sliderValueToMoodStrictness,
     type BookMood,
     type BookMoodPaceMetadata,
     type BookPace,
     type BookPaceFilter,
+    type MoodStrictness,
   } from "#lib/mood-pace.js";
   import {
     COPY_CONDITION_LABELS,
@@ -1197,6 +1206,49 @@
         : "",
     ),
   );
+  let savedMoodStrictness = $state<MoodStrictness>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizeMoodStrictness(
+            initialUrlState.moodStrictness ?? initialUrlState.savedMoodStrictness,
+          )
+        : DEFAULT_MOOD_STRICTNESS,
+    ),
+  );
+  let discoverMoods = $state<BookMood[]>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizeMoods(initialUrlState.moods ?? initialUrlState.discoverMoods)
+        : [],
+    ),
+  );
+  let discoverPace = $state<BookPaceFilter>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizePaceFilter(
+            initialUrlState.pace ?? initialUrlState.discoverPace,
+          )
+        : "",
+    ),
+  );
+  let discoverMoodStrictness = $state<MoodStrictness>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizeMoodStrictness(
+            initialUrlState.moodStrictness ??
+              initialUrlState.discoverMoodStrictness,
+          )
+        : DEFAULT_MOOD_STRICTNESS,
+    ),
+  );
+  const discoverMoodsKey = $derived(discoverMoods.join(","));
+  const discoverEffectiveMoodStrictness = $derived<MoodStrictness | undefined>(
+    discoverMoods.length > 0 ||
+      discoverPace !== "" ||
+      discoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS
+      ? discoverMoodStrictness
+      : undefined,
+  );
   let savedShelfLocationFilter = $state("");
   let savedInventoryStatusFilter = $state<InventoryStatusFilter>("all");
   let savedCopyConditionFilter = $state("");
@@ -1427,6 +1479,29 @@
       : "score";
   const initialDiscoverSortKey =
     initialDiscoverSort !== "score" ? initialDiscoverSort : "";
+  const initialDiscoverMoods: BookMood[] =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? normalizeMoods(initialUrlState.moods ?? initialUrlState.discoverMoods)
+      : [];
+  const initialDiscoverPace: BookPaceFilter =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? normalizePaceFilter(
+          initialUrlState.pace ?? initialUrlState.discoverPace,
+        )
+      : "";
+  const initialDiscoverMoodStrictness: MoodStrictness =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? normalizeMoodStrictness(
+          initialUrlState.moodStrictness ??
+            initialUrlState.discoverMoodStrictness,
+        )
+      : DEFAULT_MOOD_STRICTNESS;
+  const initialDiscoverEffectiveMoodStrictness: MoodStrictness | undefined =
+    initialDiscoverMoods.length > 0 ||
+    initialDiscoverPace !== "" ||
+    initialDiscoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS
+      ? initialDiscoverMoodStrictness
+      : undefined;
   const initialHasDiscoverUrlFilter =
     initialDiscoverSearch !== "" ||
     initialDiscoverGenre !== "" ||
@@ -1439,6 +1514,9 @@
     initialDiscoverAuthorFamiliarityKey !== "" ||
     initialDiscoverReleaseStatusKey !== "" ||
     Boolean(initialUrlState.award || initialUrlState.honorLevel) ||
+    initialDiscoverMoods.length > 0 ||
+    initialDiscoverPace !== "" ||
+    initialDiscoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS ||
     initialDiscoverSortKey !== "";
   type DiscoverSliceFilterFields = {
     q?: string | null;
@@ -1460,6 +1538,9 @@
     translated_only?: boolean | null;
     original_language?: string | null;
     country?: string | null;
+    moods?: readonly BookMood[] | null;
+    pace?: BookPaceFilter | null;
+    mood_strictness?: MoodStrictness | null;
     sort?: DiscoverSort | null;
   };
   function buildDiscoverSliceFilterKey(slice: DiscoverSliceFilterFields): string {
@@ -1489,6 +1570,9 @@
       translatedOnly: slice.translated_only ?? false,
       originalLanguage: slice.original_language ?? "",
       country: slice.country ?? "",
+      moods: slice.moods ?? [],
+      pace: slice.pace ?? "",
+      moodStrictness: slice.mood_strictness ?? undefined,
       sortKey: sort !== "score" ? sort : "",
     });
   }
@@ -1512,6 +1596,9 @@
         translatedOnly: initialUrlState.translatedOnly ?? false,
         originalLanguage: initialUrlState.originalLanguage ?? "",
         country: initialUrlState.country ?? "",
+        moods: initialDiscoverMoods,
+        pace: initialDiscoverPace,
+        moodStrictness: initialDiscoverEffectiveMoodStrictness,
         sortKey: initialDiscoverSortKey,
       })
     : "";
@@ -1537,6 +1624,9 @@
       translatedOnly: initialUrlState.translatedOnly ?? false,
       originalLanguage: initialUrlState.originalLanguage ?? "",
       country: initialUrlState.country ?? "",
+      moods: initialDiscoverMoods,
+      pace: initialDiscoverPace,
+      moodStrictness: initialDiscoverEffectiveMoodStrictness,
       sortKey: initialDiscoverSortKey,
     });
     return buildDiscoverSliceFilterKey(slice) === expectedKey ? slice : null;
@@ -1707,6 +1797,11 @@
   );
   let previousDiscoverFilterSettingPeriod = untrack(() =>
     discoverSettingPeriod.trim(),
+  );
+  let previousDiscoverFilterMoodsKey = untrack(() => discoverMoodsKey);
+  let previousDiscoverFilterPace = untrack(() => discoverPace);
+  let previousDiscoverFilterMoodStrictness = untrack(
+    () => discoverMoodStrictness,
   );
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
@@ -2483,6 +2578,7 @@
       onHoldOnly?: boolean;
       moods?: readonly BookMood[];
       pace?: BookPaceFilter;
+      moodStrictness?: MoodStrictness;
     },
   ) {
     if (typeof window === "undefined") return;
@@ -2626,13 +2722,21 @@
         ? normalizeMoods(overrides.moods)
         : targetView === "saved"
           ? savedMoods
-          : [];
+          : discoverMoods;
     const nextPace =
       overrides && "pace" in overrides && overrides.pace !== undefined
         ? normalizePaceFilter(overrides.pace)
         : targetView === "saved"
           ? savedPace
-          : "";
+          : discoverPace;
+    const nextMoodStrictness =
+      overrides &&
+      "moodStrictness" in overrides &&
+      overrides.moodStrictness !== undefined
+        ? normalizeMoodStrictness(overrides.moodStrictness)
+        : targetView === "saved"
+          ? savedMoodStrictness
+          : discoverMoodStrictness;
     const currentLocation = new URL(window.location.href);
     const nextUrl = buildViewUrl(currentLocation, {
       view: targetView,
@@ -2663,8 +2767,9 @@
       bookFormat: targetView === "saved" ? nextBookFormat : "",
       onLoanOnly: targetView === "saved" ? nextOnLoanOnly : false,
       onHoldOnly: targetView === "saved" ? nextOnHoldOnly : false,
-      moods: targetView === "saved" ? nextMoods : [],
-      pace: targetView === "saved" ? nextPace : "",
+      moods: nextMoods,
+      pace: nextPace,
+      moodStrictness: nextMoodStrictness,
       translatedOnly:
         targetView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
       originalLanguage:
@@ -2951,6 +3056,31 @@
       : normalizeMoods([...savedMoods, mood]);
     savedMoods = nextMoods;
     syncViewFilterUrl("saved", { moods: nextMoods });
+  }
+  function setSavedMoodStrictness(value: MoodStrictness) {
+    const normalized = normalizeMoodStrictness(value);
+    savedMoodStrictness = normalized;
+    syncViewFilterUrl("saved", { moodStrictness: normalized });
+  }
+  function setDiscoverPace(value: BookPaceFilter) {
+    const normalized = normalizePaceFilter(value);
+    discoverPace = normalized;
+    syncViewFilterUrl("discover", { pace: normalized });
+  }
+  function toggleDiscoverPace(pace: BookPace) {
+    setDiscoverPace(discoverPace === pace ? "" : pace);
+  }
+  function toggleDiscoverMood(mood: BookMood) {
+    const nextMoods = discoverMoods.includes(mood)
+      ? discoverMoods.filter((entry) => entry !== mood)
+      : normalizeMoods([...discoverMoods, mood]);
+    discoverMoods = nextMoods;
+    syncViewFilterUrl("discover", { moods: nextMoods });
+  }
+  function setDiscoverMoodStrictness(value: MoodStrictness) {
+    const normalized = normalizeMoodStrictness(value);
+    discoverMoodStrictness = normalized;
+    syncViewFilterUrl("discover", { moodStrictness: normalized });
   }
   function updateReadingSpeedPreferences(patch: Partial<ReadingSpeedPreferences>) {
     readingSpeedPreferences = saveReadingSpeedPreferences(
@@ -4627,7 +4757,9 @@
           discoverOriginalLanguage.trim() !== "" ||
           discoverCountry.trim() !== "" ||
           discoverSettingPlace.trim() !== "" ||
-          discoverSettingPeriod.trim() !== "",
+          discoverSettingPeriod.trim() !== "" ||
+          discoverMoods.length > 0 ||
+          discoverPace !== "",
       ),
   );
   const activeDiscoverFilterKey = $derived(
@@ -4652,6 +4784,9 @@
       country: discoverCountry,
       settingPlace: discoverSettingPlace,
       settingPeriod: discoverSettingPeriod,
+      moods: discoverMoods,
+      pace: discoverPace,
+      moodStrictness: discoverEffectiveMoodStrictness,
       sortKey: discoverSort !== "score" ? discoverSort : "",
     }),
   );
@@ -4964,7 +5099,36 @@
       savedBooks.map((book) => book.recommended_by),
     ),
   );
+  function applyShortlistMoodPaceRanking(books: PageBook[]): PageBook[] {
+    if (savedMoods.length === 0 && savedPace === "") {
+      return books;
+    }
+    if (savedMoodStrictness === "exact") {
+      return books.filter((book) =>
+        matchesMoodsAndPaceFilter(book, savedMoods, savedPace),
+      );
+    }
+    const scored = books.map((book, index) => ({
+      book,
+      index,
+      soft: scoreMoodPaceLength(book, {
+        moods: savedMoods,
+        pace: savedPace,
+        length: savedLength,
+      }),
+    }));
+    const filtered =
+      savedMoodStrictness === "balanced"
+        ? scored.filter((entry) => entry.soft.passesBalanced)
+        : scored;
+    return filtered
+      .sort((a, b) => b.soft.score - a.soft.score || a.index - b.index)
+      .map((entry) => entry.book);
+  }
   const shortlistBooksBase = $derived.by(() => {
+    const useSoftMoodRanking =
+      (savedMoods.length > 0 || savedPace !== "") &&
+      savedMoodStrictness !== "exact";
     if (activeSavedSemanticKey !== "") {
       if (savedSemanticLoadedKey !== activeSavedSemanticKey) {
         return [];
@@ -5010,7 +5174,6 @@
         )
         .filter((book) =>
           matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
-          matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
           matchesShortlistAgeBucket(book.saved_at, savedAgeBucket) &&
           matchesTimeBudgetBucket(book, savedTimeBudget, readingSpeedPreferences) &&
           matchesWorldCoverageFilter(book, {
@@ -5022,57 +5185,60 @@
           matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
-        return reconciled;
+        return applyShortlistMoodPaceRanking(reconciled);
       }
-      return sortShortlistBooks(reconciled, shortlistSort);
+      return applyShortlistMoodPaceRanking(
+        sortShortlistBooks(reconciled, shortlistSort),
+      );
     }
-    return sortShortlistBooks(
-      savedBooks.filter(
-        (book) =>
-          matchesBookFilter(
-            book,
-            savedSearch,
-            savedGenre,
-            null,
-            savedExcludedGenres,
-            savedPublishedAfter,
-            savedPublishedBefore,
-            savedLength,
-            savedSeriesMode,
-            savedAuthorFamiliarity,
-            savedReleaseStatus,
-            savedSelectedTags,
-            savedOwnedOnly,
-            savedBookFormat,
-            savedOnLoanOnly,
-            savedTimeBudget,
-            readingSpeedPreferences,
-            savedOnHoldOnly,
-            savedAward,
-            savedHonorLevel,
-            savedExcludedTags,
-          ) &&
-          matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
-          matchesCopyConditionFilter(
-            book.copy_condition,
-            savedCopyConditionFilter,
-          ) &&
-          matchesMetadataFilter(
-            book.acquisition_source,
-            savedAcquisitionSourceFilter,
-          ) &&
-          matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
-          matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
-          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket) &&
-          matchesWorldCoverageFilter(book, {
-            translatedOnly: savedTranslatedOnly,
-            originalLanguage: savedOriginalLanguage,
-            country: savedCountry,
-          }) &&
-          matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
-          matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
+    return applyShortlistMoodPaceRanking(
+      sortShortlistBooks(
+        savedBooks.filter(
+          (book) =>
+            matchesBookFilter(
+              book,
+              savedSearch,
+              savedGenre,
+              null,
+              savedExcludedGenres,
+              savedPublishedAfter,
+              savedPublishedBefore,
+              useSoftMoodRanking ? "" : savedLength,
+              savedSeriesMode,
+              savedAuthorFamiliarity,
+              savedReleaseStatus,
+              savedSelectedTags,
+              savedOwnedOnly,
+              savedBookFormat,
+              savedOnLoanOnly,
+              savedTimeBudget,
+              readingSpeedPreferences,
+              savedOnHoldOnly,
+              savedAward,
+              savedHonorLevel,
+              savedExcludedTags,
+            ) &&
+            matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
+            matchesCopyConditionFilter(
+              book.copy_condition,
+              savedCopyConditionFilter,
+            ) &&
+            matchesMetadataFilter(
+              book.acquisition_source,
+              savedAcquisitionSourceFilter,
+            ) &&
+            matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
+            matchesShortlistAgeBucket(book.saved_at, savedAgeBucket) &&
+            matchesWorldCoverageFilter(book, {
+              translatedOnly: savedTranslatedOnly,
+              originalLanguage: savedOriginalLanguage,
+              country: savedCountry,
+            }) &&
+            matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
+            matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
+        ),
+        shortlistSort,
       ),
-      shortlistSort,
     );
   });
   const shortlistCompletenessSummary = $derived(
@@ -7025,6 +7191,9 @@
     discoverCountry = "";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
+    discoverMoods = [];
+    discoverPace = "";
+    discoverMoodStrictness = DEFAULT_MOOD_STRICTNESS;
     discoverSort = "score";
     discoverSourceId = null;
     similarToRead = null;
@@ -7152,6 +7321,7 @@
         savedOnHoldOnly ||
         savedMoods.length > 0 ||
         savedPace !== "" ||
+        savedMoodStrictness !== DEFAULT_MOOD_STRICTNESS ||
         savedLength !== "" ||
         savedTranslatedOnly ||
         savedOriginalLanguage !== "" ||
@@ -7177,6 +7347,7 @@
       savedOnHoldOnly = false;
       savedMoods = [];
       savedPace = "";
+      savedMoodStrictness = DEFAULT_MOOD_STRICTNESS;
       savedShelfLocationFilter = "";
       savedInventoryStatusFilter = "all";
       savedCopyConditionFilter = "";
@@ -7211,6 +7382,7 @@
           onHoldOnly: false,
           moods: [],
           pace: "",
+          moodStrictness: DEFAULT_MOOD_STRICTNESS,
         });
       }
       return;
@@ -7239,6 +7411,13 @@
     discoverCountry = "";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
+    const hadMoods = discoverMoods.length > 0;
+    const hadPace = discoverPace !== "";
+    const hadMoodStrictness =
+      discoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS;
+    discoverMoods = [];
+    discoverPace = "";
+    discoverMoodStrictness = DEFAULT_MOOD_STRICTNESS;
     const hadLength = discoverLength !== "";
     discoverLength = "";
     const hadExcluded = discoverExcludedGenres.length > 0;
@@ -7294,7 +7473,10 @@
       hadAward ||
       hadHonorLevel ||
       hadLength ||
-      hadWorld
+      hadWorld ||
+      hadMoods ||
+      hadPace ||
+      hadMoodStrictness
     ) {
       syncViewFilterUrl("discover", {
         searchQuery: "",
@@ -7308,6 +7490,9 @@
         seriesMode: "all",
         authorFamiliarity: "all",
         length: "",
+        moods: [],
+        pace: "",
+        moodStrictness: DEFAULT_MOOD_STRICTNESS,
       });
     }
   }
@@ -7659,8 +7844,10 @@
       bookFormat: activeView === "saved" ? savedBookFormat : "",
       onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
       onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
-      moods: activeView === "saved" ? savedMoods : [],
-      pace: activeView === "saved" ? savedPace : "",
+      moods: activeView === "saved" ? savedMoods : discoverMoods,
+      pace: activeView === "saved" ? savedPace : discoverPace,
+      moodStrictness:
+        activeView === "saved" ? savedMoodStrictness : discoverMoodStrictness,
       translatedOnly:
         activeView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
       originalLanguage:
@@ -8092,10 +8279,16 @@
         onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
         savedOnHoldOnly,
         onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
+        discoverMoods,
         savedMoods,
-        moods: activeView === "saved" ? savedMoods : [],
+        moods: activeView === "saved" ? savedMoods : discoverMoods,
+        discoverPace,
         savedPace,
-        pace: activeView === "saved" ? savedPace : "",
+        pace: activeView === "saved" ? savedPace : discoverPace,
+        discoverMoodStrictness,
+        savedMoodStrictness,
+        moodStrictness:
+          activeView === "saved" ? savedMoodStrictness : discoverMoodStrictness,
         discoverTranslatedOnly,
         savedTranslatedOnly,
         discoverOriginalLanguage,
@@ -8188,15 +8381,27 @@
       } else if (patch.onHoldOnly !== undefined) {
         savedOnHoldOnly = Boolean(patch.onHoldOnly);
       }
+      if (patch.discoverMoods !== undefined) {
+        discoverMoods = normalizeMoods(patch.discoverMoods);
+      }
       if (patch.savedMoods !== undefined) {
         savedMoods = normalizeMoods(patch.savedMoods);
-      } else if (patch.moods !== undefined) {
-        savedMoods = normalizeMoods(patch.moods);
+      }
+      if (patch.discoverPace !== undefined) {
+        discoverPace = normalizePaceFilter(patch.discoverPace);
       }
       if (patch.savedPace !== undefined) {
         savedPace = normalizePaceFilter(patch.savedPace);
-      } else if (patch.pace !== undefined) {
-        savedPace = normalizePaceFilter(patch.pace);
+      }
+      if (patch.discoverMoodStrictness !== undefined) {
+        discoverMoodStrictness = normalizeMoodStrictness(
+          patch.discoverMoodStrictness,
+        );
+      }
+      if (patch.savedMoodStrictness !== undefined) {
+        savedMoodStrictness = normalizeMoodStrictness(
+          patch.savedMoodStrictness,
+        );
       }
       if (patch.discoverTranslatedOnly !== undefined) {
         discoverTranslatedOnly = patch.discoverTranslatedOnly;
@@ -12197,6 +12402,9 @@
       country: discoverCountry,
       settingPlace: discoverSettingPlace,
       settingPeriod: discoverSettingPeriod,
+      moods: discoverMoods,
+      pace: discoverPace,
+      moodStrictness: discoverEffectiveMoodStrictness,
       sort: discoverSort,
       digestRequested,
       digestVisible,
@@ -12237,7 +12445,10 @@
           discoverExcludedGenres,
           discoverPublishedAfter,
           discoverPublishedBefore,
-          discoverLength,
+          discoverEffectiveMoodStrictness &&
+            discoverEffectiveMoodStrictness !== "exact"
+            ? ""
+            : discoverLength,
           discoverSeriesMode,
           discoverAuthorFamiliarity,
           discoverReleaseStatus,
@@ -12258,7 +12469,10 @@
         matchesSettingPeriodFilter(
           candidate.setting_periods,
           discoverSettingPeriod,
-        ),
+        ) &&
+        (discoverMoodStrictness === "exact"
+          ? matchesMoodsAndPaceFilter(candidate, discoverMoods, discoverPace)
+          : true),
       queriedDecisionApiStatus: activeDecisionApiStatus,
       hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
       queriedDecisionMatcher: (candidate) =>
@@ -12345,6 +12559,9 @@
     selectedCountry = "",
     selectedSettingPlace = "",
     selectedSettingPeriod = "",
+    selectedMoods: readonly BookMood[] = [],
+    selectedPace: BookPaceFilter = "",
+    selectedMoodStrictness?: MoodStrictness,
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -12370,6 +12587,9 @@
       selectedCountry,
       selectedSettingPlace,
       selectedSettingPeriod,
+      selectedMoods,
+      selectedPace,
+      selectedMoodStrictness,
     );
   }
 
@@ -13011,6 +13231,10 @@
             ? savedAuthorFamiliarity
             : discoverAuthorFamiliarity,
         length: activeView === "saved" ? savedLength : discoverLength,
+        moods: activeView === "saved" ? savedMoods : discoverMoods,
+        pace: activeView === "saved" ? savedPace : discoverPace,
+        moodStrictness:
+          activeView === "saved" ? savedMoodStrictness : discoverMoodStrictness,
         clearDigestPeriod: true,
       });
       void goto(nextUrl, { shallow: true });
@@ -14191,6 +14415,11 @@
     const selectedCountry = discoverCountry.trim();
     const selectedSettingPlace = discoverSettingPlace.trim();
     const selectedSettingPeriod = discoverSettingPeriod.trim();
+    const selectedMoods = [...discoverMoods];
+    const selectedMoodsKey = discoverMoodsKey;
+    const selectedPace = discoverPace;
+    const selectedMoodStrictness = discoverMoodStrictness;
+    const effectiveMoodStrictness = discoverEffectiveMoodStrictness;
     const selectedSort = discoverSort;
     const selectedAward = discoverAward;
     const selectedHonorLevel = discoverHonorLevel;
@@ -14229,6 +14458,9 @@
       previousDiscoverFilterCountry = selectedCountry;
       previousDiscoverFilterSettingPlace = selectedSettingPlace;
       previousDiscoverFilterSettingPeriod = selectedSettingPeriod;
+      previousDiscoverFilterMoodsKey = selectedMoodsKey;
+      previousDiscoverFilterPace = selectedPace;
+      previousDiscoverFilterMoodStrictness = selectedMoodStrictness;
       if (!inDiscover && untrack(() => discoverRunRetryMode) === "pagination") {
         discoverLoading = false;
         discoverLoadError = "";
@@ -14299,6 +14531,10 @@
       previousDiscoverFilterSettingPlace !== selectedSettingPlace;
     const settingPeriodChanged =
       previousDiscoverFilterSettingPeriod !== selectedSettingPeriod;
+    const moodsChanged = previousDiscoverFilterMoodsKey !== selectedMoodsKey;
+    const paceChanged = previousDiscoverFilterPace !== selectedPace;
+    const moodStrictnessChanged =
+      previousDiscoverFilterMoodStrictness !== selectedMoodStrictness;
     previousDiscoverFilterSourceId = selectedSourceId;
     previousDiscoverFilterSimilarKey = selectedSimilarKey;
     previousDiscoverFilterExcludeKey = selectedExcludeKey;
@@ -14312,6 +14548,9 @@
     previousDiscoverFilterCountry = selectedCountry;
     previousDiscoverFilterSettingPlace = selectedSettingPlace;
     previousDiscoverFilterSettingPeriod = selectedSettingPeriod;
+    previousDiscoverFilterMoodsKey = selectedMoodsKey;
+    previousDiscoverFilterPace = selectedPace;
+    previousDiscoverFilterMoodStrictness = selectedMoodStrictness;
     if (discoverSession.getInFlightFilterKey() === key) return;
     if (loadedKey === key) {
       filteredDiscoverPending = false;
@@ -14332,6 +14571,9 @@
       translatedOnlyChanged ||
       settingPlaceChanged ||
       settingPeriodChanged ||
+      moodsChanged ||
+      paceChanged ||
+      moodStrictnessChanged ||
       (loadedKey === "" &&
         !searchQuery &&
         !selectedGenre &&
@@ -14351,6 +14593,8 @@
           selectedCountry !== "" ||
           selectedSettingPlace !== "" ||
           selectedSettingPeriod !== "" ||
+          selectedMoodsKey !== "" ||
+          selectedPace !== "" ||
           selectedSort !== "score"))
         ? 0
         : yearChanged
@@ -14381,6 +14625,9 @@
         selectedCountry,
         selectedSettingPlace,
         selectedSettingPeriod,
+        selectedMoods,
+        selectedPace,
+        effectiveMoodStrictness,
       );
       return;
     }
@@ -14410,6 +14657,9 @@
         selectedCountry,
         selectedSettingPlace,
         selectedSettingPeriod,
+        selectedMoods,
+        selectedPace,
+        effectiveMoodStrictness,
       );
     }, delay);
     return () => {
@@ -14588,6 +14838,9 @@
           discoverSort,
           seriesMode: discoverSeriesMode,
           authorFamiliarity: discoverAuthorFamiliarity,
+          moods: discoverMoods,
+          pace: discoverPace,
+          moodStrictness: discoverMoodStrictness,
           clearDigestPeriod: !digestMode,
         });
         if (nextUrl.href !== currentLocation.href) {
@@ -14890,6 +15143,7 @@
             savedOnHoldOnly ||
             savedMoods.length > 0 ||
             savedPace !== "" ||
+            savedMoodStrictness !== DEFAULT_MOOD_STRICTNESS ||
             savedShelfLocationFilter.trim() ||
             savedInventoryStatusFilter !== "all" ||
             savedCopyConditionFilter !== "" ||
@@ -14922,7 +15176,10 @@
             discoverOriginalLanguage.trim() !== "" ||
             discoverCountry.trim() !== "" ||
             discoverSettingPlace.trim() !== "" ||
-            discoverSettingPeriod.trim() !== "")),
+            discoverSettingPeriod.trim() !== "" ||
+            discoverMoods.length > 0 ||
+            discoverPace !== "" ||
+            discoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS)),
     );
   }
 
@@ -16071,6 +16328,56 @@
                   {/each}
                 </datalist>
         {/snippet}
+        {#snippet moodStrictnessSlider(
+          id: string,
+          value: MoodStrictness,
+          onChange: (next: MoodStrictness) => void,
+          scope: "discover" | "shortlist",
+        )}
+          {@const activeOption =
+            MOOD_STRICTNESS_OPTIONS.find((opt) => opt.value === value) ??
+            MOOD_STRICTNESS_OPTIONS[0]}
+          <div
+            data-mood-strictness-control={scope}
+            class="flex flex-col gap-1 text-xs text-surface-700-300 sm:min-w-56"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <label for={id} class="font-medium text-surface-800-200">
+                Strictness: <span class="text-primary-700-300">{activeOption.label}</span>
+              </label>
+              <span class="text-[11px] text-surface-600-400">
+                {activeOption.description}
+              </span>
+            </div>
+            <input
+              {id}
+              type="range"
+              min="0"
+              max="2"
+              step="1"
+              data-mood-strictness-slider={scope}
+              value={moodStrictnessToSliderValue(value)}
+              aria-valuetext={`${activeOption.label} — ${activeOption.description}`}
+              class="w-full cursor-pointer accent-primary-500"
+              oninput={(event) =>
+                onChange(
+                  sliderValueToMoodStrictness(
+                    Number(event.currentTarget.value),
+                  ),
+                )}
+            />
+            <div
+              class="flex items-center justify-between text-[11px] text-surface-600-400"
+              aria-hidden="true"
+            >
+              {#each MOOD_STRICTNESS_OPTIONS as opt (opt.value)}
+                <span class={opt.value === value ? "font-semibold text-primary-700-300" : ""}>
+                  {opt.label}
+                </span>
+              {/each}
+            </div>
+          </div>
+        {/snippet}
         {#snippet searchControls()}
           <div class={`flex min-w-0 w-full flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end ${view === "discover" ? "" : "xl:max-w-2xl"}`}>
                 {@render searchBox()}
@@ -16109,6 +16416,82 @@
                   <option value="release_asc">Soonest release</option>
                   <option value="contrast">Outside your comfort zone</option>
                 </LabeledSelect>
+                {@const activeDiscoverMoodPaceCount =
+                  discoverMoods.length + (discoverPace !== "" ? 1 : 0)}
+                <details
+                  data-discover-mood-pace-disclosure
+                  class="w-full rounded-lg border border-surface-300-700/60 bg-surface-100-900/40 px-3 py-1.5"
+                >
+                  <summary
+                    data-discover-mood-pace-summary
+                    class="focus-ring flex min-h-8 cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-surface-800-200"
+                  >
+                    <span class="flex items-center gap-2">
+                      <span>Mood &amp; Pace</span>
+                      {#if activeDiscoverMoodPaceCount > 0}
+                        <span class="badge badge-sm preset-filled-primary-500 tabular-nums">
+                          {activeDiscoverMoodPaceCount} active
+                        </span>
+                      {/if}
+                    </span>
+                    <ChevronDown size={15} aria-hidden="true" class="shrink-0 opacity-75" />
+                  </summary>
+                  <div class="mt-3 flex flex-col gap-3">
+                    <div
+                      role="group"
+                      aria-label="Filter recommendations by pace"
+                      data-discover-pace-filters
+                      class="flex flex-wrap items-center gap-1.5"
+                    >
+                      <span class="text-xs font-medium text-surface-700-300">Pace:</span>
+                      {#each PACE_OPTIONS as opt (opt.value)}
+                        <button
+                          type="button"
+                          data-discover-pace-pill={opt.value}
+                          aria-pressed={discoverPace === opt.value}
+                          class={`btn btn-xs btn-reflow min-h-9 border ${
+                            discoverPace === opt.value
+                              ? "border-primary-500/70 preset-filled-primary-500"
+                              : "border-surface-400-600/40 preset-tonal-surface"
+                          }`}
+                          onclick={() => toggleDiscoverPace(opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      {/each}
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Filter recommendations by mood"
+                      data-discover-mood-filters
+                      class="flex flex-wrap items-center gap-1.5"
+                    >
+                      <span class="text-xs font-medium text-surface-700-300">Moods:</span>
+                      {#each MOOD_OPTIONS as opt (opt.value)}
+                        {@const active = discoverMoods.includes(opt.value)}
+                        <button
+                          type="button"
+                          data-discover-mood-pill={opt.value}
+                          aria-pressed={active}
+                          class={`btn btn-xs btn-reflow min-h-9 border ${
+                            active
+                              ? "border-primary-500/70 preset-filled-primary-500"
+                              : "border-surface-400-600/40 preset-tonal-surface"
+                          }`}
+                          onclick={() => toggleDiscoverMood(opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      {/each}
+                    </div>
+                    {@render moodStrictnessSlider(
+                      "discover-mood-strictness",
+                      discoverMoodStrictness,
+                      setDiscoverMoodStrictness,
+                      "discover",
+                    )}
+                  </div>
+                </details>
               {/if}
           </div>
         {/snippet}
@@ -16668,6 +17051,17 @@
                       </button>
                     {/each}
                   </div>
+              </FilterSlot>
+              <FilterSlot
+                show={shortlistFilterShown("pace") || shortlistFilterShown("moods")}
+                class="w-full"
+              >
+                {@render moodStrictnessSlider(
+                  "shortlist-mood-strictness",
+                  savedMoodStrictness,
+                  setSavedMoodStrictness,
+                  "shortlist",
+                )}
               </FilterSlot>
               <FilterSlot show={shortlistFilterShown("missing")} class="w-full">
                 <div data-shortlist-metadata-audit class="flex flex-col gap-2 text-xs text-surface-700-300">
@@ -17660,6 +18054,40 @@
                       {/each}
                     </div>
                   {/if}
+                  {@render bookMatchedMoodBadges()}
+              {/snippet}
+              {#snippet bookMatchedMoodBadges()}
+                {#if view === "discover" || view === "saved"}
+                  {@const activeMoods = view === "saved" ? savedMoods : discoverMoods}
+                  {@const activePace = view === "saved" ? savedPace : discoverPace}
+                  {@const bookMoods = normalizeMoods(book.moods)}
+                  {@const bookPace = normalizePace(book.pace)}
+                  {@const matchedMoods = activeMoods.filter((m) => bookMoods.includes(m))}
+                  {@const matchedPace = activePace !== "" && bookPace === activePace}
+                  {#if matchedMoods.length > 0 || matchedPace}
+                    <div
+                      class="mt-1.5 flex flex-wrap items-center gap-1"
+                      data-matched-mood-badges={book.id}
+                    >
+                      {#each matchedMoods as mood (mood)}
+                        <span
+                          data-matched-mood-badge={mood}
+                          class="badge badge-sm border border-primary-500/60 preset-filled-primary-500 text-xs font-medium"
+                        >
+                          {formatMoodLabel(mood)}
+                        </span>
+                      {/each}
+                      {#if matchedPace && bookPace}
+                        <span
+                          data-matched-pace-badge={bookPace}
+                          class="badge badge-sm border border-primary-500/60 preset-tonal-primary text-xs font-medium"
+                        >
+                          {formatPaceLabel(bookPace)} pace
+                        </span>
+                      {/if}
+                    </div>
+                  {/if}
+                {/if}
               {/snippet}
               {#snippet bookWarnings()}
                 {#if (view === "discover" || view === "saved")}
@@ -18063,6 +18491,7 @@
                 {#if synopsisText}
                   <p class="line-clamp-2 text-sm leading-6 text-surface-800-200">{synopsisText}</p>
                 {/if}
+                {@render bookMatchedMoodBadges()}
                 {#if view === "saved" && (book.tags ?? []).length > 0}
                   <ul class="flex flex-wrap gap-1.5" aria-label={`Tags for ${book.title}`} data-book-card-tags={book.id}>
                     {#each book.tags ?? [] as tag (tag)}
