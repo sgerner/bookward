@@ -3,6 +3,7 @@
 import asyncio
 import json
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import numpy as np
 import pytest
@@ -24,6 +25,7 @@ from afterword_engine.rating_picks import PICK_LIMIT, preview_matcher, select_bo
 from afterword_engine.read_profile import prepare_read_profile
 from afterword_engine.scoring import score_all
 from afterword_engine.scoring_evidence import load_scoring_batch, verify_scoring_batch_replay
+from afterword_engine.tenancy import profile_scope
 from auth_helpers import authenticated_headers
 
 PREVIEW = "/api/sources/ratings/preview"
@@ -49,6 +51,36 @@ def preview(client):
     response = client.post(PREVIEW)
     assert response.status_code == 200, response.text
     return response.json()["items"]
+
+
+def test_shared_reference_keeps_profile_preferences_and_selection_separate():
+    # Identical read IDs and books, with opposite ratings in the second profile.
+    reads = [("Dune", "Frank Herbert"), ("Emma", "Jane Austen")]
+    reader_a, reader_b = "a" * 32, "b" * 32
+    for profile, ratings in ((reader_a, (5, 1)), (reader_b, (1, 5))):
+        with profile_scope(profile):
+            initialize(seed_demo=False)
+            with transaction() as con:
+                con.executemany(
+                    "INSERT INTO reads(title,author,rating,source) VALUES(?,?,?,'test')",
+                    [(*book, stars) for book, stars in zip(reads, ratings, strict=True)],
+                )
+
+    with profile_scope(reader_a):
+        first = main.preview_rating_list()["items"]
+        assert first
+    with profile_scope(reader_b):
+        second = main.preview_rating_list()["items"]
+        assert second
+        unavailable = {b["key"] for b in first} - {b["key"] for b in second}
+        assert unavailable
+        before = _counts()
+        with pytest.raises(HTTPException) as exc:
+            main.import_rating_list(main.RatingListIn(keys=[min(unavailable)]))
+        assert exc.value.status_code == 409
+        assert _counts() == before
+    with profile_scope(reader_a):
+        assert main.preview_rating_list()["items"] == first
 
 
 def _counts():

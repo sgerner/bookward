@@ -81,6 +81,26 @@ def test_exact_sparse_counts_equal_full_cosines_with_novel_words_and_repetitions
     assert not WordHistory.from_reads([{}]).similarities(candidates).any()
 
 
+def test_extra_candidates_and_batch_boundaries_preserve_local_scores_and_explanations():
+    history = [
+        {"id": i, "title": f"Midnight Harbor {i}", "author": f"Writer {i}", "rating": 1 + i % 5}
+        for i in range(1, 26)
+    ]
+    queries = [
+        {"id": i, "title": f"Harbor Lights {i}", "author": f"Writer {i % 24 + 1}"}
+        for i in range(1, 131)
+    ]
+    vectors = LocalHashingEmbedder()._embed_numpy_sync([document(r) for r in history + queries])
+    profile = prepare_read_profile(history, vectors[:len(history)], exact_words=True)
+    embedded = vectors[len(history):]
+    full = rank_candidates_with_profile(profile, queries, embedded)
+    # Move books on both sides of the 64-row boundaries to a short final batch.
+    indices = [129, 64, 127, 0, 63, 128]
+    short = rank_candidates_with_profile(profile, [queries[i] for i in indices], [embedded[i] for i in indices])
+    assert len({row["score"] for row in short}) > 1
+    assert short == [full[i] for i in indices]
+
+
 def test_cached_lexical_history_matches_fresh_profiles_subsets_and_self_exclusion(monkeypatch):
     from afterword_engine import ranking
 
