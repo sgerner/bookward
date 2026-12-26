@@ -17,6 +17,7 @@ from .database import (
     candidate_without_user_links_sql,
     connect,
     fenced_async,
+    is_on_shortlist,
     rows,
     transaction,
     verify_connection_restore_fence,
@@ -655,6 +656,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         "LEFT JOIN sources s ON s.id=c.source_id "
         "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
         "WHERE c.status IN ('saved','imported') "
+        "OR (c.status='maybe_later' AND c.defer_return_status IN ('saved','imported')) "
         "OR (c.status IN ('new','recommended','maybe_later') "
         "    AND q.quality_status='accepted' "
         f"    AND (COALESCE(s.enabled, 0)=1 {cs_enabled_clause})) "
@@ -666,12 +668,14 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         item
         for item in candidates
         if item["status"] in {"new", "recommended", "maybe_later", "rejected", "dnf"}
+        and not is_on_shortlist(item["status"], item.get("defer_return_status"))
     ]
     eligible_sources = resolve_eligible_candidate_sources(source_gated_candidates)
     discover_eligible_ids = {
         int(item["id"])
         for item in candidates
         if item["status"] in {"new", "recommended", "maybe_later"}
+        and not is_on_shortlist(item["status"], item.get("defer_return_status"))
         and int(item["id"]) in eligible_sources
     }
     demote_ids = [
@@ -704,7 +708,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
     for idx, item in enumerate(candidates):
         if idx and idx % 64 == 0:
             time.sleep(_WORKER_YIELD_SECONDS)
-        is_saved_or_imported = item["status"] in {"saved", "imported"}
+        is_saved_or_imported = is_on_shortlist(item["status"], item.get("defer_return_status"))
         eligible_source = (
             None
             if is_saved_or_imported

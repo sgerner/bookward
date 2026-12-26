@@ -34,6 +34,7 @@ from .database import (
     IMPRESSION_PRESENTED_US_SQL,
     RestoreEpochError,
     fetch_earliest_read_at_map,
+    is_on_shortlist,
     read_restore_epoch,
     resolve_earliest_read_at,
     transaction,
@@ -1341,7 +1342,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
     candidates = [
         dict(item)
         for item in con.execute(
-            "SELECT c.id,c.title,c.author,c.source_url,c.status,c.score,c.isbn13,c.isbn10,"
+            "SELECT c.id,c.title,c.author,c.source_url,c.status,c.defer_return_status,c.score,c.isbn13,c.isbn10,"
             f"{quality_projection} "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -1501,7 +1502,10 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
                 1 if imp is not None else 0,
                 1 if book_identity(item["title"], item["author"]) == exact_identity else 0,
                 1 if bool(read_isbn_keys and (_isbn_match_keys(item) & read_isbn_keys)) else 0,
-                1 if str(item.get("status") or "") not in INACTIVE_CANDIDATE_STATUSES else 0,
+                int(
+                    str(item.get("status") or "") not in INACTIVE_CANDIDATE_STATUSES
+                    or is_on_shortlist(item.get("status"), item.get("defer_return_status"))
+                ),
                 float(item.get("score") or 0.0),
                 imp_sort,
                 -cand_id,
@@ -1887,7 +1891,7 @@ def select_best_candidate_for_read_in_connection(
         chunk = sorted_ids[start : start + 500]
         placeholders = ",".join("?" for _ in chunk)
         for item in con.execute(
-            "SELECT c.id,c.title,c.author,c.source_url,c.status,c.score,c.isbn13,c.isbn10,"
+            "SELECT c.id,c.title,c.author,c.source_url,c.status,c.defer_return_status,c.score,c.isbn13,c.isbn10,"
             f"{quality_projection} "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -1938,7 +1942,10 @@ def select_best_candidate_for_read_in_connection(
             and book_identity(item["title"], item["author"]) == exact_identity
             else 0,
             1 if bool(read_isbn_keys and (_isbn_match_keys(item) & read_isbn_keys)) else 0,
-            1 if str(item.get("status") or "") not in INACTIVE_CANDIDATE_STATUSES else 0,
+            int(
+                str(item.get("status") or "") not in INACTIVE_CANDIDATE_STATUSES
+                or is_on_shortlist(item.get("status"), item.get("defer_return_status"))
+            ),
             float(item.get("score") or 0.0),
             imp_sort,
             -cand_id,
