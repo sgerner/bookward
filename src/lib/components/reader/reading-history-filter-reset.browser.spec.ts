@@ -16,11 +16,61 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
           <script lang="ts">
             import ReadingHistoryPanel from "./ReadingHistoryPanel.svelte";
             import type { BookRelationshipRecord } from "#lib/book-relationships.js";
+            import type { SavedFilterPreset } from "#lib/filter-presets.js";
 
             const cacheKey = {};
             const sessionKey = {};
             let decisionsSearch = $state("");
+            let statusMessage = $state("");
             let clearSearchCalls = 0;
+
+            const savedFilterPresets: SavedFilterPreset[] = [
+              {
+                id: "zero-match-missing",
+                name: "Missing Pages",
+                view: "history",
+                filters: {
+                  q: "",
+                  genre: "",
+                  length: "",
+                  tag: "",
+                  owned_only: false,
+                  book_format: "",
+                  sort: "recent",
+                  missing_metadata: "page_count",
+                },
+              },
+              {
+                id: "zero-match-place",
+                name: "Atlantis Setting",
+                view: "history",
+                filters: {
+                  q: "",
+                  genre: "",
+                  length: "",
+                  tag: "",
+                  owned_only: false,
+                  book_format: "",
+                  sort: "recent",
+                  setting_place: "Atlantis",
+                },
+              },
+              {
+                id: "zero-match-period",
+                name: "Jurassic Era",
+                view: "history",
+                filters: {
+                  q: "",
+                  genre: "",
+                  length: "",
+                  tag: "",
+                  owned_only: false,
+                  book_format: "",
+                  sort: "recent",
+                  setting_period: "Jurassic",
+                },
+              },
+            ];
 
             const relationships: BookRelationshipRecord[] = [
               {
@@ -78,6 +128,7 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
                 decisionsSearch = value;
               },
               getSearch: () => decisionsSearch,
+              getStatusMessage: () => statusMessage,
               getClearSearchCalls: () => clearSearchCalls,
             };
           </script>
@@ -89,9 +140,14 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
               isOpen={true}
               serverHistory={[]}
               {decisionsSearch}
+              bind:statusMessage
+              {savedFilterPresets}
               browserTimeZone="UTC"
               profileHeaders={{}}
               bookRelationships={relationships}
+              onSetSearch={(value) => {
+                decisionsSearch = value;
+              }}
               onClearSearch={() => {
                 clearSearchCalls += 1;
                 decisionsSearch = "";
@@ -163,6 +219,9 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
               owned: true,
               inventory_status: "present",
               copy_condition: "fine",
+              tags: ["cozy"],
+              setting_places: ["London"],
+              setting_periods: ["Modern"],
               active_loan: {
                 id: 701,
                 direction: "hold",
@@ -182,6 +241,10 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
               owned: true,
               inventory_status: "present",
               copy_condition: "fine",
+              tags: ["space-opera"],
+              series_key: "teixcalaan",
+              setting_places: ["Teixcalaan"],
+              setting_periods: ["Far Future"],
               active_loan: {
                 id: 702,
                 direction: "borrowed",
@@ -241,6 +304,24 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
             }
             if (url === "/api/reading-history") {
               return jsonResponse({ items: structuredClone(items) });
+            }
+            if (url.startsWith("/api/reading-history/started-series")) {
+              return jsonResponse({
+                items: [
+                  {
+                    series_key: "unmatched-series",
+                    display_name: "Unmatched Chronicles",
+                    author: "Unknown Author",
+                    read_count: 1,
+                    latest_volume: 1,
+                    shortlist_count: 0,
+                    discover_count: 0,
+                    upcoming_count: 0,
+                    muted: false,
+                    note: "",
+                  },
+                ],
+              });
             }
             if (url.startsWith("/api/quotes/resurface")) {
               return jsonResponse({
@@ -475,5 +556,279 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
     expect(searchState.search).toBe("");
     expect(searchState.clearCalls).toBeGreaterThan(0);
     expect(searchState.drawerOpen).toBe(true);
+  });
+
+  async function expectFilteredEmptyStateAndReset() {
+    await waitForExpr(
+      `document.querySelectorAll('[data-read-card]').length === 0 && Boolean(document.querySelector('[data-clear-filters]'))`,
+    );
+
+    const emptyState = await session.evaluate<{
+      heading: string;
+      body: string;
+      buttonText: string;
+      statusMessage: string;
+    }>(`(() => {
+      const clearBtn = document.querySelector('[data-clear-filters]');
+      const card = clearBtn?.closest('.card');
+      return {
+        heading: card?.querySelector('h2')?.textContent?.trim() ?? '',
+        body: card?.querySelector('p')?.textContent?.trim() ?? '',
+        buttonText: clearBtn?.textContent?.trim() ?? '',
+        statusMessage: window.__filterResetHost.getStatusMessage(),
+      };
+    })()`);
+
+    expect(emptyState.heading).toBe("No read books match these filters");
+    expect(emptyState.body).toContain("series");
+    expect(emptyState.body).toContain("missing-metadata");
+    expect(emptyState.buttonText).toBe("Clear filters");
+    expect(emptyState.statusMessage).toContain(
+      "No read books match these filters",
+    );
+    expect(emptyState.statusMessage).not.toContain("No read books yet");
+
+    await session.evaluate(`(() => {
+      document.querySelector('[data-clear-filters]').click();
+    })()`);
+
+    await waitForExpr(
+      `document.querySelectorAll('[data-read-card]').length >= 30 && !document.querySelector('[data-clear-filters]')`,
+    );
+
+    const restoredStatus = await session.evaluate<string>(
+      `window.__filterResetHost.getStatusMessage()`,
+    );
+    expect(restoredStatus).toContain("of 35 books.");
+  }
+
+  it("shows filtered empty state, announces status, and clears missing-metadata, series, setting, tag, search, and saved-view filters", async () => {
+    await waitForExpr(`Boolean(document.querySelector('[data-read-card="1"]'))`);
+
+    // 1. Missing-metadata filter (all fixture items have page_count = 300)
+    await session.evaluate(`(() => {
+      document.querySelector('[data-reading-history-metadata-audit-toggle]').click();
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-reading-history-missing-pill="page_count"]'))`,
+    );
+    await session.evaluate(`(() => {
+      document.querySelector('[data-reading-history-missing-pill="page_count"]').click();
+    })()`);
+    await expectFilteredEmptyStateAndReset();
+
+    // 2. Series filter (selecting a started series with no matching loaded cards)
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-started-series-select="unmatched-series"]'))`,
+    );
+    await session.evaluate(`(() => {
+      document.querySelector('[data-started-series-select="unmatched-series"]').click();
+    })()`);
+    await expectFilteredEmptyStateAndReset();
+
+    // 3. Setting place & period pill filters (disjoint place + period yields 0 matches and resets both)
+    await session.evaluate(`(() => {
+      document.querySelector('[data-reading-history-setting-place-pill="London"]').click();
+      document.querySelector('[data-reading-history-setting-period-pill="Far Future"]').click();
+    })()`);
+    await expectFilteredEmptyStateAndReset();
+    const settingReset = await session.evaluate<{
+      placePressed: string | null;
+      periodPressed: string | null;
+    }>(`(() => ({
+      placePressed: document.querySelector('[data-reading-history-setting-place-pill="London"]')?.getAttribute('aria-pressed') ?? null,
+      periodPressed: document.querySelector('[data-reading-history-setting-period-pill="Far Future"]')?.getAttribute('aria-pressed') ?? null,
+    }))()`);
+    expect(settingReset.placePressed).toBe("false");
+    expect(settingReset.periodPressed).toBe("false");
+
+    // 4. Setting place alone via saved view preset (verifies active preset highlight also clears)
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="zero-match-place"]').click();
+    })()`);
+    await waitForExpr(
+      `document.querySelector('[data-saved-view-chip="zero-match-place"]')?.getAttribute('aria-pressed') === 'true'`,
+    );
+    await expectFilteredEmptyStateAndReset();
+    const placePresetPressed = await session.evaluate<string | null>(
+      `document.querySelector('[data-saved-view-chip="zero-match-place"]')?.getAttribute('aria-pressed') ?? null`,
+    );
+    expect(placePresetPressed).toBe("false");
+
+    // 5. Setting period alone via saved view preset
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="zero-match-period"]').click();
+    })()`);
+    await waitForExpr(
+      `document.querySelector('[data-saved-view-chip="zero-match-period"]')?.getAttribute('aria-pressed') === 'true'`,
+    );
+    await expectFilteredEmptyStateAndReset();
+    const periodPresetPressed = await session.evaluate<string | null>(
+      `document.querySelector('[data-saved-view-chip="zero-match-period"]')?.getAttribute('aria-pressed') ?? null`,
+    );
+    expect(periodPresetPressed).toBe("false");
+
+    // 6. Tag intersection filter ("cozy" + "space-opera" yields 0 matches)
+    await session.evaluate(`(() => {
+      const sel = document.getElementById('reading-history-tag-filter');
+      sel.value = 'cozy';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitForExpr(
+      `document.querySelectorAll('[data-read-card]').length === 1`,
+    );
+    await session.evaluate(`(() => {
+      const sel = document.getElementById('reading-history-tag-filter');
+      sel.value = 'space-opera';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await expectFilteredEmptyStateAndReset();
+
+    // 7. Search filter + verify readingHistorySort is preserved on Clear filters
+    await session.evaluate(`(() => {
+      const sortSelect = Array.from(document.querySelectorAll('select')).find((s) =>
+        Array.from(s.options).some((o) => o.value === 'title'),
+      );
+      sortSelect.value = 'title';
+      sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      window.__filterResetHost.setSearch("NoSuchBookAnywhere");
+    })()`);
+    await expectFilteredEmptyStateAndReset();
+
+    const afterSearchReset = await session.evaluate<{
+      search: string;
+      sortValue: string;
+    }>(`(() => {
+      const sortSelect = Array.from(document.querySelectorAll('select')).find((s) =>
+        Array.from(s.options).some((o) => o.value === 'title'),
+      );
+      return {
+        search: window.__filterResetHost.getSearch(),
+        sortValue: sortSelect?.value ?? '',
+      };
+    })()`);
+    expect(afterSearchReset.search).toBe("");
+    expect(afterSearchReset.sortValue).toBe("title");
+
+    // 8. Saved view preset with missing_metadata clears active highlight on Clear filters
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="zero-match-missing"]').click();
+    })()`);
+    await waitForExpr(
+      `document.querySelector('[data-saved-view-chip="zero-match-missing"]')?.getAttribute('aria-pressed') === 'true'`,
+    );
+    await expectFilteredEmptyStateAndReset();
+    const missingPresetPressed = await session.evaluate<string | null>(
+      `document.querySelector('[data-saved-view-chip="zero-match-missing"]')?.getAttribute('aria-pressed') ?? null`,
+    );
+    expect(missingPresetPressed).toBe("false");
+  });
+});
+
+describe("ReadingHistoryPanel empty library whitespace-only search edge case in Chromium", () => {
+  let session: CdpBrowserSession;
+
+  beforeAll(async () => {
+    const bundle = await compileSvelteClientBundle({
+      entryFile:
+        "src/lib/components/reader/__virtual_history_empty_whitespace_entry.ts",
+      files: {
+        "src/lib/components/reader/__virtual_HistoryEmptyWhitespaceHost.svelte": `
+          <script lang="ts">
+            import ReadingHistoryPanel from "./ReadingHistoryPanel.svelte";
+
+            const cacheKey = {};
+            const sessionKey = {};
+            let decisionsSearch = $state("   ");
+            let statusMessage = $state("");
+
+            (window as unknown as Record<string, unknown>).__whitespaceHost = {
+              setSearch: (value: string) => {
+                decisionsSearch = value;
+              },
+              getStatusMessage: () => statusMessage,
+            };
+          </script>
+
+          <main>
+            <ReadingHistoryPanel
+              {cacheKey}
+              {sessionKey}
+              isOpen={true}
+              serverHistory={[]}
+              {decisionsSearch}
+              bind:statusMessage
+              browserTimeZone="UTC"
+              profileHeaders={{}}
+              bookRelationships={[]}
+              onClearSearch={() => {
+                decisionsSearch = "";
+              }}
+              announceActionSuccess={() => {}}
+              announceActionError={() => {}}
+            />
+          </main>
+        `,
+        "src/lib/components/reader/__virtual_history_empty_whitespace_entry.ts": `
+          import { mount } from "svelte";
+          import Host from "./__virtual_HistoryEmptyWhitespaceHost.svelte";
+
+          const jsonResponse = (body: unknown, status = 200) =>
+            new Response(JSON.stringify(body), {
+              status,
+              headers: { "content-type": "application/json" },
+            });
+
+          window.fetch = async (input) => {
+            const url =
+              typeof input === "string"
+                ? input
+                : input instanceof URL
+                  ? input.toString()
+                  : input.url;
+            if (url === "/api/reading-history") {
+              return jsonResponse({ items: [] });
+            }
+            if (url.startsWith("/api/reading-history/started-series")) {
+              return jsonResponse({ series: [] });
+            }
+            return jsonResponse({ items: [] });
+          };
+
+          mount(Host, { target: document.getElementById("app")! });
+        `,
+      },
+    });
+    session = await CdpBrowserSession.launch();
+    await session.loadBundle(bundle);
+  }, 60_000);
+
+  afterAll(async () => {
+    await session?.close();
+  });
+
+  it("does not treat whitespace-only search as an active filter on an empty reading history", async () => {
+    const ready = await session.evaluate<boolean>(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        if (window.__whitespaceHost.getStatusMessage().includes('No read books yet')) return true;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return false;
+    })()`);
+    expect(ready).toBe(true);
+
+    const state = await session.evaluate<{
+      heading: string;
+      hasClearButton: boolean;
+      statusMessage: string;
+    }>(`(() => ({
+      heading: document.querySelector('section[aria-label="Read books"] .card h2')?.textContent?.trim() ?? '',
+      hasClearButton: Boolean(document.querySelector('[data-clear-filters]')),
+      statusMessage: window.__whitespaceHost.getStatusMessage(),
+    }))()`);
+
+    expect(state.heading).toBe("No read books yet");
+    expect(state.hasClearButton).toBe(false);
+    expect(state.statusMessage).toContain("No read books yet");
   });
 });

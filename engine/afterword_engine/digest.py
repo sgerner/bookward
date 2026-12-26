@@ -71,6 +71,7 @@ from .quality import (
     _projected_verified_identity_row,
     active_decision_identity_index,
     suppressed_shelf_identity_index,
+    with_read_candidate_isbns,
 )
 from .recommendation_filters import (
     _matches_recommendation_filter,
@@ -859,7 +860,7 @@ def _candidate_rows(
     projected_reads = read_identity_rows_with_current_verified_work_ids(
         read_rows, read_metadata
     )
-    read_index = ReadIdentityIndex.from_reads(projected_reads)
+    read_index = with_read_candidate_isbns(ReadIdentityIndex.from_reads(projected_reads))
     muted_series = muted_series_list()
     preset_series_mode = (
         _normalize_series_mode(str(preset_filters.get("series_mode") or ""))
