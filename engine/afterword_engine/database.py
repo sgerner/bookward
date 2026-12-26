@@ -212,6 +212,143 @@ CATALOG_RATING_MIGRATION_VERSION = 89
 COPY_DISPOSITION_REPLACEMENT_VALUE_MIGRATION_VERSION = 90
 COPY_CALL_NUMBERS_MIGRATION_VERSION = 91
 BOOK_QUOTES_SPACED_REPETITION_MIGRATION_VERSION = 92
+DEFERRAL_DATES_MIGRATION_VERSION = 93
+
+DEFER_REASONS = ("date", "release_date", "series_complete")
+DEFER_RETURN_STATUSES = ("recommended", "saved", "imported")
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
+
+def utc_today_iso() -> str:
+    """Return today's UTC calendar date as YYYY-MM-DD."""
+    return datetime.now(UTC).date().isoformat()
+
+
+def normalize_defer_until(value: object) -> str | None:
+    """Return a validated ISO calendar date YYYY-MM-DD, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    match = _ISO_DATE_RE.match(cleaned)
+    if not match:
+        return None
+    year, month, day = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    if year < 1900 or year > 2200:
+        return None
+    try:
+        return datetime(year, month, day, tzinfo=UTC).date().isoformat()
+    except ValueError:
+        return None
+
+
+def validate_defer_until(value: object) -> str | None:
+    """Validate an optional ISO deferral date YYYY-MM-DD, raising ValueError if malformed."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise ValueError("Deferral date must be an ISO date string (YYYY-MM-DD).")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    normalized = normalize_defer_until(cleaned)
+    if normalized is None:
+        raise ValueError("Deferral date must be a valid YYYY-MM-DD calendar date.")
+    return normalized
+
+
+def normalize_defer_reason(value: object) -> str | None:
+    """Return a canonical deferral reason or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if cleaned in DEFER_REASONS:
+        return cleaned
+    return None
+
+
+def validate_defer_reason(value: object) -> str | None:
+    """Validate an optional deferral reason, raising ValueError if invalid."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise ValueError(
+            f"Deferral reason must be one of: {', '.join(DEFER_REASONS)}."
+        )
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in DEFER_REASONS:
+        raise ValueError(
+            f"Deferral reason must be one of: {', '.join(DEFER_REASONS)}."
+        )
+    return cleaned
+
+
+def normalize_defer_return_status(value: object) -> str | None:
+    """Return a canonical deferral return status ('recommended', 'saved', 'imported') or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if cleaned in DEFER_RETURN_STATUSES:
+        return cleaned
+    return None
+
+
+def is_candidate_deferral_expired(
+    status: object,
+    defer_until: object,
+    *,
+    today: str | None = None,
+) -> bool:
+    """Return True when a candidate is a maybe_later deferral whose defer_until date has arrived."""
+    if str(status or "").strip() != "maybe_later":
+        return False
+    normalized_until = normalize_defer_until(defer_until)
+    if not normalized_until:
+        return False
+    cutoff = today or utc_today_iso()
+    return normalized_until <= cutoff
+
+
+def effective_candidate_status(
+    status: object,
+    defer_until: object,
+    defer_return_status: object,
+    *,
+    today: str | None = None,
+) -> str:
+    """Return the effective candidate status after lazy deferral expiry."""
+    raw_status = str(status or "").strip()
+    if is_candidate_deferral_expired(raw_status, defer_until, today=today):
+        return normalize_defer_return_status(defer_return_status) or "recommended"
+    return raw_status
+
+
+def has_candidate_defer_columns(connection=None) -> bool:
+    """Return True when candidates includes v93 deferral columns."""
+    try:
+        if connection is not None:
+            cols = {
+                str(col["name"])
+                for col in connection.execute("PRAGMA table_info(candidates)").fetchall()
+            }
+        else:
+            with connect() as con:
+                cols = {
+                    str(col["name"])
+                    for col in con.execute("PRAGMA table_info(candidates)").fetchall()
+                }
+        return {"defer_until", "defer_reason", "defer_return_status"}.issubset(cols)
+    except sqlite3.OperationalError:
+        return False
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3294,6 +3431,29 @@ MIGRATIONS = [
                 last_surfaced_at ASC,
                 id ASC
             );
+        """,
+    ),
+    (
+        DEFERRAL_DATES_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidates ADD COLUMN defer_until TEXT;
+        ALTER TABLE candidates ADD COLUMN defer_reason TEXT;
+        ALTER TABLE candidates ADD COLUMN defer_return_status TEXT;
+        ALTER TABLE feedback ADD COLUMN defer_until TEXT;
+        ALTER TABLE feedback ADD COLUMN defer_reason TEXT;
+        ALTER TABLE feedback ADD COLUMN defer_return_status TEXT;
+        ALTER TABLE feedback ADD COLUMN previous_defer_until TEXT;
+        ALTER TABLE feedback ADD COLUMN previous_defer_reason TEXT;
+        ALTER TABLE feedback ADD COLUMN previous_defer_return_status TEXT;
+        CREATE INDEX IF NOT EXISTS idx_candidates_defer_until
+            ON candidates(defer_until)
+            WHERE defer_until IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS held_series (
+            series_key TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            author_keys TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
         """,
     ),
 ]
@@ -7461,6 +7621,158 @@ def unmute_series(
         return _apply(con)
 
 
+def held_series_list(connection=None) -> list[dict[str, Any]]:
+    """Return the profile's wait-until-complete held series list."""
+    query = (
+        "SELECT series_key, display_name, author_keys, created_at "
+        "FROM held_series ORDER BY created_at ASC, series_key ASC"
+    )
+    try:
+        if connection is not None:
+            fetched = connection.execute(query).fetchall()
+        else:
+            with connect() as con:
+                fetched = con.execute(query).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    result: list[dict[str, Any]] = []
+    for item in fetched:
+        key = canonical_series_key(item["series_key"])
+        if not key:
+            continue
+        name = str(item["display_name"] or "").strip() or key
+        raw_authors = item["author_keys"]
+        parsed_authors: list[str] = []
+        if isinstance(raw_authors, str) and raw_authors.strip():
+            try:
+                loaded = json.loads(raw_authors)
+                if isinstance(loaded, list):
+                    parsed_authors = _normalize_muted_series_author_keys(
+                        author_keys=[str(v) for v in loaded if isinstance(v, str)]
+                    )
+            except (TypeError, json.JSONDecodeError):
+                parsed_authors = []
+        entry: dict[str, Any] = {
+            "key": key,
+            "name": name,
+        }
+        if parsed_authors:
+            entry["author_keys"] = parsed_authors
+        created_at = str(item["created_at"] or "").strip()
+        if created_at:
+            entry["created_at"] = created_at
+        result.append(entry)
+    return result
+
+
+def is_book_series_held(
+    item: Mapping[str, object],
+    held_series: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Return True when a book belongs to a wait-until-complete held series."""
+    if not held_series:
+        return False
+    return is_book_series_muted(item, held_series)
+
+
+def hold_series(
+    name: str,
+    *,
+    key: str | None = None,
+    author: str | None = None,
+    author_keys: Sequence[str] | None = None,
+    connection=None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+    """Place a series on a wait-until-complete hold atomically."""
+    entry = normalize_muted_series_entry(
+        name,
+        key=key,
+        author=author,
+        author_keys=author_keys,
+    )
+    if entry is None:
+        raise ValueError("Series name is required.")
+
+    def _apply(con) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+        existing_row = con.execute(
+            "SELECT series_key, display_name, author_keys, created_at "
+            "FROM held_series WHERE series_key=?",
+            (entry["key"],),
+        ).fetchone()
+        if existing_row is not None:
+            try:
+                loaded = json.loads(str(existing_row["author_keys"] or "[]"))
+                existing_authors = set(
+                    _normalize_muted_series_author_keys(
+                        author_keys=loaded if isinstance(loaded, list) else []
+                    )
+                )
+            except (TypeError, json.JSONDecodeError):
+                existing_authors = set()
+            new_authors = set(entry.get("author_keys") or ())
+            merged = sorted(existing_authors | new_authors)
+            if merged == sorted(existing_authors):
+                current = held_series_list(connection=con)
+                matched = next((item for item in current if item["key"] == entry["key"]), entry)
+                return matched, current, False
+            con.execute(
+                "UPDATE held_series SET author_keys=? WHERE series_key=?",
+                (json.dumps(merged, separators=(",", ":")), entry["key"]),
+            )
+            current = held_series_list(connection=con)
+            matched = next((item for item in current if item["key"] == entry["key"]), entry)
+            return matched, current, True
+        author_json = json.dumps(entry.get("author_keys") or [], separators=(",", ":"))
+        con.execute(
+            "INSERT INTO held_series(series_key, display_name, author_keys) VALUES(?,?,?)",
+            (entry["key"], entry["name"], author_json),
+        )
+        current = held_series_list(connection=con)
+        matched = next((item for item in current if item["key"] == entry["key"]), entry)
+        return matched, current, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def unhold_series(
+    key: str,
+    *,
+    connection=None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool]:
+    """Release a wait-until-complete series hold by key or series name."""
+    raw_key = str(key or "").strip()
+    if not raw_key:
+        raise ValueError("Held series key is required.")
+    target_keys = {raw_key.casefold()}
+    canonical = canonical_series_key(raw_key)
+    if canonical:
+        target_keys.add(canonical)
+
+    def _apply(con) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool]:
+        current = held_series_list(connection=con)
+        removed_entry: dict[str, Any] | None = None
+        for item in current:
+            if item["key"] in target_keys:
+                removed_entry = item
+                break
+        if removed_entry is None:
+            return None, current, False
+        con.execute(
+            "DELETE FROM held_series WHERE series_key=?",
+            (removed_entry["key"],),
+        )
+        updated = held_series_list(connection=con)
+        return removed_entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
 MUTED_GENRES_SETTING_KEY = "muted_genres"
 
 
@@ -9855,6 +10167,7 @@ _LEGACY_PERSONAL_TABLES = (
     "book_loans",
     "book_quotes",
     "entity_notes",
+    "held_series",
     "book_relationships",
     "book_awards",
     "book_copies",

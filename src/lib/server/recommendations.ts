@@ -32,6 +32,13 @@ import {
   normalizeDnfReason,
   type DnfReason,
 } from "#lib/dnf-reasons.js";
+import {
+  normalizeDeferReason,
+  normalizeDeferReturnStatus,
+  normalizeDeferUntil,
+  type DeferReason,
+  type DeferReturnStatus,
+} from "#lib/deferrals.js";
 import { normalizeBookLoan, type BookLoan } from "#lib/book-loans.js";
 import { normalizeBookAwards, type BookAward } from "#lib/book-awards.js";
 import {
@@ -126,6 +133,10 @@ export type Recommendation = {
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
   affects_taste?: boolean | null;
+  defer_until?: string | null;
+  defer_reason?: DeferReason | null;
+  defer_return_status?: DeferReturnStatus | null;
+  series_held?: boolean;
 };
 
 export type PageBook = {
@@ -202,6 +213,10 @@ export type PageBook = {
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
   affects_taste?: boolean | null;
+  defer_until?: string | null;
+  defer_reason?: DeferReason | null;
+  defer_return_status?: DeferReturnStatus | null;
+  series_held?: boolean;
 };
 
 const SERIES_TAG_PREFIX = /^series\s*:\s*/i;
@@ -690,6 +705,16 @@ export function toPageBook(book: Recommendation): PageBook {
     ...(book.affects_taste !== undefined
       ? { affects_taste: normalizeDnfAffectsTaste(book.affects_taste) }
       : {}),
+    ...(book.defer_until !== undefined
+      ? { defer_until: normalizeDeferUntil(book.defer_until) }
+      : {}),
+    ...(book.defer_reason !== undefined
+      ? { defer_reason: normalizeDeferReason(book.defer_reason) }
+      : {}),
+    ...(book.defer_return_status !== undefined
+      ? { defer_return_status: normalizeDeferReturnStatus(book.defer_return_status) }
+      : {}),
+    ...(book.series_held === true ? { series_held: true } : {}),
   };
 }
 

@@ -27,6 +27,11 @@ import {
 } from "./book-format.js";
 import { type DnfReason } from "./dnf-reasons.js";
 import {
+  isBookDeferred,
+  type DeferReason,
+  type DeferReturnStatus,
+} from "./deferrals.js";
+import {
   parseOnHoldFlagQuery,
   parseOnLoanFlagQuery,
 } from "./book-loans.js";
@@ -47,7 +52,7 @@ import {
 } from "./mood-pace.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
-export type DecisionFilter = "all" | "maybe_later" | "rejected" | "dnf" | "read";
+export type DecisionFilter = "all" | "waiting" | "maybe_later" | "rejected" | "dnf" | "read";
 export type SeriesMode = "all" | "standalone" | "started_series" | "series_starter";
 export type AuthorFamiliarity =
   | "all"
@@ -434,6 +439,7 @@ const VALID_VIEWS = new Set<View>([
 ]);
 const VALID_DECISION_FILTERS = new Set<DecisionFilter>([
   "all",
+  "waiting",
   "maybe_later",
   "rejected",
   "dnf",
@@ -2641,6 +2647,7 @@ export type RecommendationsStatus =
   | "decisions"
   | "rejected"
   | "maybe_later"
+  | "waiting"
   | "dnf";
 
 const SEED_RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
@@ -3659,6 +3666,9 @@ export type BookStatusDelta = {
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
   affects_taste?: boolean | null;
+  defer_until?: string | null;
+  defer_reason?: DeferReason | null;
+  defer_return_status?: DeferReturnStatus | null;
 };
 
 export type ReadHistoryDelta = {
@@ -3865,7 +3875,7 @@ export interface ApplyBookStatusDeltasOptions<T> {
   activeFilteredKey?: string;
   hasLoadedActiveFilter?: boolean;
   activeFilterMatcher?: (book: T) => boolean;
-  queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later" | "dnf";
+  queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later" | "waiting" | "dnf";
   hasLoadedQueriedDecisions?: boolean;
   queriedDecisionMatcher?: (book: T) => boolean;
 }
@@ -3901,6 +3911,9 @@ export function applyBookStatusDeltas<
   const shortlistPosById = new Map<number, number | null>();
   const dnfReasonById = new Map<number, DnfReason | null>();
   const affectsTasteById = new Map<number, boolean | null>();
+  const deferUntilById = new Map<number, string | null>();
+  const deferReasonById = new Map<number, DeferReason | null>();
+  const deferReturnStatusById = new Map<number, DeferReturnStatus | null>();
   for (const item of updates) {
     if (Number.isInteger(item.id) && item.id > 0 && item.status) {
       statusById.set(item.id, item.status);
@@ -3915,6 +3928,15 @@ export function applyBookStatusDeltas<
       }
       if (item.affects_taste !== undefined) {
         affectsTasteById.set(item.id, item.affects_taste);
+      }
+      if (item.defer_until !== undefined) {
+        deferUntilById.set(item.id, item.defer_until);
+      }
+      if (item.defer_reason !== undefined) {
+        deferReasonById.set(item.id, item.defer_reason);
+      }
+      if (item.defer_return_status !== undefined) {
+        deferReturnStatusById.set(item.id, item.defer_return_status);
       }
     }
   }
@@ -4014,7 +4036,54 @@ export function applyBookStatusDeltas<
       nextAffectsTaste !== undefined
         ? { affects_taste: nextAffectsTaste }
         : {};
-    const hasDnfMetaUpdate = hasDnfReasonUpdate || hasAffectsTasteUpdate;
+    const hasDeferUntilField = "defer_until" in book;
+    const currentDeferUntil = hasDeferUntilField
+      ? ((book as { defer_until?: string | null }).defer_until ?? null)
+      : undefined;
+    const nextDeferUntil = deferUntilById.has(book.id)
+      ? deferUntilById.get(book.id)
+      : nextStatus !== "maybe_later" && hasDeferUntilField && currentDeferUntil !== null
+        ? null
+        : undefined;
+    const hasDeferUntilUpdate =
+      nextDeferUntil !== undefined &&
+      (!hasDeferUntilField || currentDeferUntil !== nextDeferUntil);
+    const deferUntilPatch =
+      nextDeferUntil !== undefined ? { defer_until: nextDeferUntil } : {};
+    const hasDeferReasonField = "defer_reason" in book;
+    const currentDeferReason = hasDeferReasonField
+      ? ((book as { defer_reason?: DeferReason | null }).defer_reason ?? null)
+      : undefined;
+    const nextDeferReason = deferReasonById.has(book.id)
+      ? deferReasonById.get(book.id)
+      : nextStatus !== "maybe_later" && hasDeferReasonField && currentDeferReason !== null
+        ? null
+        : undefined;
+    const hasDeferReasonUpdate =
+      nextDeferReason !== undefined &&
+      (!hasDeferReasonField || currentDeferReason !== nextDeferReason);
+    const deferReasonPatch =
+      nextDeferReason !== undefined ? { defer_reason: nextDeferReason } : {};
+    const hasDeferReturnField = "defer_return_status" in book;
+    const currentDeferReturn = hasDeferReturnField
+      ? ((book as { defer_return_status?: DeferReturnStatus | null }).defer_return_status ?? null)
+      : undefined;
+    const nextDeferReturn = deferReturnStatusById.has(book.id)
+      ? deferReturnStatusById.get(book.id)
+      : nextStatus !== "maybe_later" && hasDeferReturnField && currentDeferReturn !== null
+        ? null
+        : undefined;
+    const hasDeferReturnUpdate =
+      nextDeferReturn !== undefined &&
+      (!hasDeferReturnField || currentDeferReturn !== nextDeferReturn);
+    const deferReturnPatch =
+      nextDeferReturn !== undefined ? { defer_return_status: nextDeferReturn } : {};
+    const hasDnfMetaUpdate =
+      hasDnfReasonUpdate ||
+      hasAffectsTasteUpdate ||
+      hasDeferUntilUpdate ||
+      hasDeferReasonUpdate ||
+      hasDeferReturnUpdate;
     if (nextStatus !== "recommended") {
       const preserveShortlistRun =
         (nextStatus === "saved" || nextStatus === "imported") &&
@@ -4040,6 +4109,9 @@ export function applyBookStatusDeltas<
         ...shortlistPosPatch,
         ...dnfReasonPatch,
         ...affectsTastePatch,
+        ...deferUntilPatch,
+        ...deferReasonPatch,
+        ...deferReturnPatch,
       } as T;
     }
 
@@ -4062,6 +4134,9 @@ export function applyBookStatusDeltas<
         ...shortlistPosPatch,
         ...dnfReasonPatch,
         ...affectsTastePatch,
+        ...deferUntilPatch,
+        ...deferReasonPatch,
+        ...deferReturnPatch,
       } as T;
     }
 
@@ -4079,6 +4154,9 @@ export function applyBookStatusDeltas<
             ...shortlistPosPatch,
             ...dnfReasonPatch,
             ...affectsTastePatch,
+            ...deferUntilPatch,
+            ...deferReasonPatch,
+            ...deferReturnPatch,
           } as T);
     }
 
@@ -4213,17 +4291,22 @@ export function applyBookStatusDeltas<
     }
   };
 
-  const queriedStatusPredicate =
-    options.queriedDecisionApiStatus === "rejected"
-      ? (status: string) => status === "rejected"
-      : options.queriedDecisionApiStatus === "maybe_later"
-        ? (status: string) => status === "maybe_later"
-        : options.queriedDecisionApiStatus === "dnf"
-          ? (status: string) => status === "dnf"
-          : isDecisionStatus;
-  const matchesQueriedDecision = (book: T) =>
-    queriedStatusPredicate(book.status) &&
-    (!options.queriedDecisionMatcher || options.queriedDecisionMatcher(book));
+  const matchesQueriedDecision = (book: T) => {
+    const statusOk =
+      options.queriedDecisionApiStatus === "waiting"
+        ? isBookDeferred(book as { defer_until?: string | null; series_held?: boolean | null })
+        : options.queriedDecisionApiStatus === "rejected"
+          ? book.status === "rejected"
+          : options.queriedDecisionApiStatus === "maybe_later"
+            ? book.status === "maybe_later"
+            : options.queriedDecisionApiStatus === "dnf"
+              ? book.status === "dnf"
+              : isDecisionStatus(book.status);
+    return (
+      statusOk &&
+      (!options.queriedDecisionMatcher || options.queriedDecisionMatcher(book))
+    );
+  };
 
   const unknownBookIds: number[] = [];
   for (const [id, nextStatus] of statusById.entries()) {
@@ -4321,16 +4404,9 @@ export function applyBookStatusDeltas<
       [nextFilteredDiscover],
       (status) => status === "recommended",
     ),
-    queriedDecisionOffset: countDistinctStatusBooks(
-      [
-        options.queriedDecisionMatcher
-          ? nextQueriedDecisions.filter((book) =>
-              options.queriedDecisionMatcher!(book),
-            )
-          : nextQueriedDecisions,
-      ],
-      queriedStatusPredicate,
-    ),
+    queriedDecisionOffset: new Set(
+      nextQueriedDecisions.filter(matchesQueriedDecision).map((book) => book.id),
+    ).size,
     unknownBookIds,
   };
 }

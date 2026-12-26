@@ -1,3 +1,4 @@
+import { isBookDeferred, utcTodayIso } from "./deferrals.js";
 import { parseSavedAtMs } from "./shortlist-picker.js";
 
 const DAY_MS = 86_400_000;
@@ -35,4 +36,24 @@ export function matchesShortlistAgeBucket(
 ): boolean {
   if (!bucket) return true;
   return classifyShortlistAgeBucket(savedAt, nowMs) === bucket;
+}
+
+export function countStaleShortlistBooks(
+  books: ReadonlyArray<{
+    saved_at?: string | null;
+    defer_until?: string | null;
+    series_held?: boolean | null;
+  }>,
+  nowMs: number = Date.now(),
+): number {
+  const todayIso = utcTodayIso(new Date(nowMs));
+  let staleCount = 0;
+  for (const book of books) {
+    if (isBookDeferred(book, todayIso)) continue;
+    const bucket = classifyShortlistAgeBucket(book.saved_at, nowMs);
+    if (bucket === "6_to_12m" || bucket === "over_1y") {
+      staleCount += 1;
+    }
+  }
+  return staleCount;
 }

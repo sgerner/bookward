@@ -273,6 +273,19 @@ from .database import (
     followed_author_keys,
     followed_authors_list,
     is_book_series_muted,
+    is_book_series_held,
+    effective_candidate_status,
+    has_candidate_defer_columns,
+    held_series_list,
+    hold_series,
+    is_candidate_deferral_expired,
+    normalize_defer_reason,
+    normalize_defer_return_status,
+    normalize_defer_until,
+    unhold_series,
+    utc_today_iso,
+    validate_defer_reason,
+    validate_defer_until,
     add_content_warning_term,
     content_warning_mode,
     content_warning_terms_list,
@@ -708,6 +721,7 @@ from .identity import (
     derive_series_label,
     derive_series_metadata,
     derive_series_metadata_from_label,
+    is_series_key_muted,
     match_candidates_by_read_id,
     read_metadata_identity_hash,
 )
@@ -4651,6 +4665,8 @@ class FeedbackIn(BaseModel):
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     dnf_reason: str | None = None
     affects_taste: bool | None = None
+    defer_until: str | None = None
+    defer_reason: Literal["date", "release_date", "series_complete"] | None = None
 
     @field_validator("run_id", mode="before")
     @classmethod
@@ -4666,6 +4682,27 @@ class FeedbackIn(BaseModel):
     @classmethod
     def validate_affects_taste_field(cls, value: Any) -> bool | None:
         return validate_affects_taste(value)
+
+    @field_validator("defer_until", mode="before")
+    @classmethod
+    def validate_defer_until_field(cls, value: Any) -> str | None:
+        return validate_defer_until(value)
+
+    @field_validator("defer_reason", mode="before")
+    @classmethod
+    def validate_defer_reason_field(cls, value: Any) -> str | None:
+        return validate_defer_reason(value)
+
+    @model_validator(mode="after")
+    def validate_deferral_fields(self) -> "FeedbackIn":
+        if self.defer_until is not None or self.defer_reason is not None:
+            if self.action != "maybe_later":
+                raise ValueError(
+                    "defer_until and defer_reason are only supported for maybe_later actions."
+                )
+            if self.defer_until is not None and self.defer_reason is None:
+                self.defer_reason = "date"
+        return self
 
 
 class UndoFeedbackIn(BaseModel):
@@ -9929,15 +9966,23 @@ def _decision_archive_query(
     source_id: int | None = None,
 ):
     """Build the ordered active-decision query shared by the archive readers."""
+    has_defer = has_candidate_defer_columns(connection)
+    today_iso = utc_today_iso()
     archive_terms = []
+    params: list[object] = []
     if "rejected" in statuses:
         archive_terms.append(active_rejected_candidate_sql("c", "f"))
     if "maybe_later" in statuses:
-        archive_terms.append("c.status='maybe_later'")
+        if has_defer:
+            archive_terms.append(
+                "(c.status='maybe_later' AND (c.defer_until IS NULL OR c.defer_until > ?))"
+            )
+            params.append(today_iso)
+        else:
+            archive_terms.append("c.status='maybe_later'")
     if "dnf" in statuses:
         archive_terms.append("c.status='dnf'")
     clauses = ["(" + " OR ".join(archive_terms) + ")"]
-    params: list[object] = []
     if candidate_ids is not None:
         if not candidate_ids:
             return "", []
@@ -10193,26 +10238,62 @@ def overview_payload(
             WHERE q.quality_status = 'accepted'
             """
         ).fetchone()["count"]
+        has_defer = has_candidate_defer_columns(connection)
+        today_iso = utc_today_iso()
         if not slice_only:
-            counts["recommended_candidates"] = connection.execute(
-                """
+            if has_defer:
+                counts["recommended_candidates"] = connection.execute(
+                    """
+                    SELECT COUNT(*) count
+                    FROM candidates c
+                    JOIN candidate_quality q ON q.candidate_id = c.id
+                    JOIN sources s ON s.id = c.source_id
+                    WHERE (
+                        c.status = 'recommended'
+                        OR (
+                            c.status = 'maybe_later'
+                            AND c.defer_until IS NOT NULL
+                            AND c.defer_until <= ?
+                            AND COALESCE(NULLIF(c.defer_return_status, ''), 'recommended') = 'recommended'
+                        )
+                    )
+                      AND q.quality_status = 'accepted'
+                      AND s.enabled = 1
+                    """,
+                    (today_iso,),
+                ).fetchone()["count"]
+            else:
+                counts["recommended_candidates"] = connection.execute(
+                    """
+                    SELECT COUNT(*) count
+                    FROM candidates c
+                    JOIN candidate_quality q ON q.candidate_id = c.id
+                    JOIN sources s ON s.id = c.source_id
+                    WHERE c.status = 'recommended'
+                      AND q.quality_status = 'accepted'
+                      AND s.enabled = 1
+                    """
+                ).fetchone()["count"]
+        if has_defer:
+            counts["decision_candidates"] = connection.execute(
+                f"""
                 SELECT COUNT(*) count
                 FROM candidates c
-                JOIN candidate_quality q ON q.candidate_id = c.id
-                JOIN sources s ON s.id = c.source_id
-                WHERE c.status = 'recommended'
-                  AND q.quality_status = 'accepted'
-                  AND s.enabled = 1
+                WHERE c.status IN ('saved', 'imported', 'dnf')
+                   OR (c.status = 'maybe_later' AND (c.defer_until IS NULL OR c.defer_until > ?))
+                   OR {active_rejected_candidate_sql('c', 'f')}
+                """,
+                (today_iso,),
+            ).fetchone()["count"]
+        else:
+            counts["decision_candidates"] = connection.execute(
+                f"""
+                SELECT COUNT(*) count
+                FROM candidates c
+                WHERE c.status IN ('saved', 'imported', 'maybe_later', 'dnf')
+                   OR {active_rejected_candidate_sql('c', 'f')}
                 """
             ).fetchone()["count"]
-        counts["decision_candidates"] = connection.execute(
-            f"""
-            SELECT COUNT(*) count
-            FROM candidates c
-            WHERE c.status IN ('saved', 'imported', 'maybe_later', 'dnf')
-               OR {active_rejected_candidate_sql('c', 'f')}
-            """
-        ).fetchone()["count"]
         preparation, jobs_payload = _overview_job_state(connection)
         private: dict[str, str] | None = None
         unreadable_secrets: list[str] = []
@@ -10352,7 +10433,35 @@ def overview_payload(
             assert hydrated is not None
             hydrated["saved"] = True
         elif view == "decisions":
-            if normalized_filter != "read":
+            if normalized_filter == "waiting":
+                identity_context = _recommendation_identity_context(connection)
+                counts["shortlist_candidates"] = len(
+                    identity_context[1].visible_shortlist_ids
+                )
+                waiting_items = recommendation_list(
+                    connection,
+                    status="waiting",
+                    limit=decision_limit + 1,
+                    offset=0,
+                    identity_context=identity_context,
+                    include_imported=True,
+                    include_content_warnings=not slice_only,
+                    private=private,
+                )
+                decisions_has_more = len(waiting_items) > decision_limit
+                decisions = waiting_items[:decision_limit]
+                decision_genres = sorted(
+                    {
+                        str(genre).strip()
+                        for item in decisions
+                        for genre in (item.get("genres") or ())
+                        if str(genre).strip()
+                    },
+                    key=str.casefold,
+                )
+                assert hydrated is not None
+                hydrated["decisions"] = True
+            elif normalized_filter != "read":
                 identity_context = _recommendation_identity_context(connection)
                 counts["shortlist_candidates"] = len(
                     identity_context[1].visible_shortlist_ids
@@ -10999,6 +11108,7 @@ def reading_history_started_series():
             return []
 
         muted_series = muted_series_list(connection=connection)
+        held_series = held_series_list(connection=connection)
         started_series = StartedSeriesIndex.from_reads(
             raw_reads, muted_series=muted_series
         )
@@ -11155,6 +11265,9 @@ def reading_history_started_series():
                     "note": series_note_entry["note"] if series_note_entry else "",
                     "note_updated_at": (
                         series_note_entry["updated_at"] if series_note_entry else None
+                    ),
+                    "is_held": is_series_key_muted(
+                        series_key, entry.author_keys, held_series
                     ),
                 }
             )
@@ -16008,17 +16121,40 @@ def _recommendation_identity_context(connection=None, *, read_index=None):
     projection = _candidate_quality_identity_projection(connection)
     shortlisted_index = _ShortlistIdentityIndex()
     visible_shortlist_ids: set[int] = set()
-    for item in fetch(
-        f"SELECT c.*,{projection} "
-        "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status IN ('saved','imported')"
-    ):
+    has_defer = has_candidate_defer_columns(connection)
+    today_iso = utc_today_iso()
+    held_series = held_series_list(connection=connection)
+    shortlist_rows = (
+        fetch(
+            f"SELECT c.*,{projection} "
+            "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "WHERE c.status IN ('saved','imported') "
+            "OR (c.status='maybe_later' AND c.defer_until IS NOT NULL "
+            "AND c.defer_until <= ? AND c.defer_return_status IN ('saved','imported'))",
+            (today_iso,),
+        )
+        if has_defer
+        else fetch(
+            f"SELECT c.*,{projection} "
+            "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "WHERE c.status IN ('saved','imported')"
+        )
+    )
+    if held_series and shortlist_rows:
+        _hydrate_recommendation_series_labels(
+            shortlist_rows,
+            connection=connection,
+            started_series=getattr(read_index, "started_series", None),
+        )
+    for item in shortlist_rows:
         projected = _projected_verified_identity_row(item)
         exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected)
         if read_index.matches(projected, candidate_keys=(exact_keys, prefix_keys)):
             continue
         shortlisted_index.add_keys(exact_keys, prefix_keys)
-        if item.get("id") is not None:
+        if item.get("id") is not None and not (
+            held_series and is_book_series_held(item, held_series)
+        ):
             visible_shortlist_ids.add(int(item["id"]))
     shortlisted_index.visible_shortlist_ids = frozenset(visible_shortlist_ids)
     return read_index, shortlisted_index
@@ -17177,9 +17313,14 @@ def _eligible_recommendation_rows(
     )
     decision_statuses = {"rejected", "maybe_later", "dnf"}
     shortlist_statuses = {"saved", "imported"}
+    is_waiting_view = statuses == ("waiting",)
     is_decision_archive = statuses is not None and set(statuses).issubset(decision_statuses)
     is_shortlist_only = statuses is not None and set(statuses).issubset(shortlist_statuses)
-    if is_decision_archive or is_shortlist_only:
+    has_defer = has_candidate_defer_columns(connection)
+    today_iso = utc_today_iso()
+    held_series = held_series_list(connection=connection)
+    params: list[object] = []
+    if is_decision_archive or is_shortlist_only or is_waiting_view:
         clauses = []
     else:
         cs_enabled_clause = (
@@ -17191,16 +17332,40 @@ def _eligible_recommendation_rows(
             if has_candidate_sources_table(connection)
             else ""
         )
-        clauses = [
-            "c.status NOT IN ('rejected','maybe_later','dnf','checked')" if keep_digest_duplicates
-            else "c.status NOT IN ('rejected','maybe_later','dnf','hidden','checked')",
-            "(c.status IN ('saved','imported') OR q.quality_status='accepted')",
-            "("
-            "c.status IN ('saved','imported') "
-            f"OR COALESCE(s.enabled, 0)=1 {cs_enabled_clause}"
-            ")",
-        ]
-    params: list[object] = []
+        if has_defer:
+            active_status_guard = (
+                "(c.status NOT IN ('rejected','maybe_later','dnf','checked') "
+                "OR (c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until <= ?))"
+                if keep_digest_duplicates
+                else "(c.status NOT IN ('rejected','maybe_later','dnf','hidden','checked') "
+                "OR (c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until <= ?))"
+            )
+            params.append(today_iso)
+            shortlist_or_accepted = (
+                "(c.status IN ('saved','imported') "
+                "OR (c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until <= ? "
+                "AND c.defer_return_status IN ('saved','imported')) "
+                "OR q.quality_status='accepted')"
+            )
+            params.append(today_iso)
+            shortlist_or_enabled = (
+                "(c.status IN ('saved','imported') "
+                "OR (c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until <= ? "
+                "AND c.defer_return_status IN ('saved','imported')) "
+                f"OR COALESCE(s.enabled, 0)=1 {cs_enabled_clause})"
+            )
+            params.append(today_iso)
+            clauses = [active_status_guard, shortlist_or_accepted, shortlist_or_enabled]
+        else:
+            clauses = [
+                "c.status NOT IN ('rejected','maybe_later','dnf','checked')" if keep_digest_duplicates
+                else "c.status NOT IN ('rejected','maybe_later','dnf','hidden','checked')",
+                "(c.status IN ('saved','imported') OR q.quality_status='accepted')",
+                "("
+                "c.status IN ('saved','imported') "
+                f"OR COALESCE(s.enabled, 0)=1 {cs_enabled_clause}"
+                ")",
+            ]
     if clean_candidate_ids is not None:
         id_placeholders = ",".join("?" for _ in clean_candidate_ids)
         clauses.append(f"c.id IN ({id_placeholders})")
@@ -17217,7 +17382,27 @@ def _eligible_recommendation_rows(
         else:
             clauses.append("c.source_id=?")
             params.append(int(source_id))
-    if keep_digest_duplicates:
+    if is_waiting_view:
+        waiting_terms: list[str] = []
+        if has_defer:
+            waiting_terms.append(
+                "(c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until > ?)"
+            )
+            params.append(today_iso)
+        if held_series:
+            if has_defer:
+                waiting_terms.append(
+                    "(c.status IN ('saved','imported') OR ("
+                    "c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until <= ? "
+                    "AND c.defer_return_status IN ('saved','imported')))"
+                )
+                params.append(today_iso)
+            else:
+                waiting_terms.append("c.status IN ('saved','imported')")
+        if not waiting_terms:
+            return []
+        clauses.append("(" + " OR ".join(waiting_terms) + ")")
+    elif keep_digest_duplicates:
         clauses.append(
             """(c.status='recommended' OR (
                 c.status='hidden' AND c.score > 0
@@ -17231,8 +17416,30 @@ def _eligible_recommendation_rows(
     elif statuses:
         if not is_decision_archive:
             placeholders = ",".join("?" for _ in statuses)
-            clauses.append(f"c.status IN ({placeholders})")
-            params.extend(statuses)
+            if has_defer:
+                expired_targets: list[str] = []
+                if "recommended" in statuses:
+                    expired_targets.append(
+                        "COALESCE(NULLIF(c.defer_return_status, ''), 'recommended')='recommended'"
+                    )
+                if "saved" in statuses:
+                    expired_targets.append("c.defer_return_status='saved'")
+                if "imported" in statuses:
+                    expired_targets.append("c.defer_return_status='imported'")
+                if expired_targets:
+                    clauses.append(
+                        f"(c.status IN ({placeholders}) OR ("
+                        "c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until <= ? "
+                        f"AND ({' OR '.join(expired_targets)})))"
+                    )
+                    params.extend(statuses)
+                    params.append(today_iso)
+                else:
+                    clauses.append(f"c.status IN ({placeholders})")
+                    params.extend(statuses)
+            else:
+                clauses.append(f"c.status IN ({placeholders})")
+                params.extend(statuses)
     projection = _candidate_quality_identity_projection(connection)
     saved_at_projection = (
         f"{_saved_at_projection_sql('c', include_librarr_imports=_has_librarr_imports_table(connection))} saved_at"
@@ -17271,13 +17478,31 @@ def _eligible_recommendation_rows(
         if connection is not None
         else rows(query, params)
     )
+    if has_defer:
+        for item in result:
+            if is_candidate_deferral_expired(
+                item.get("status"), item.get("defer_until"), today=today_iso
+            ):
+                item["status"] = (
+                    normalize_defer_return_status(item.get("defer_return_status"))
+                    or "recommended"
+                )
+                item["defer_until"] = None
+                item["defer_reason"] = None
+                item["defer_return_status"] = None
+            else:
+                item["defer_until"] = normalize_defer_until(item.get("defer_until"))
+                item["defer_reason"] = normalize_defer_reason(item.get("defer_reason"))
+                item["defer_return_status"] = normalize_defer_return_status(
+                    item.get("defer_return_status")
+                )
     if keep_digest_duplicates:
         for item in result:
             # Previously delivered duplicate editions remain actionable in Digest Review.
             item["status"] = "recommended"
     eligible_sources = (
         {}
-        if is_decision_archive or is_shortlist_only
+        if is_decision_archive or is_shortlist_only or is_waiting_view
         else resolve_eligible_candidate_sources(
             [
                 item
@@ -17288,7 +17513,7 @@ def _eligible_recommendation_rows(
             source_id=source_id,
         )
     )
-    if is_shortlist_only:
+    if is_shortlist_only or is_waiting_view:
         if identity_context is None:
             read_identity_index, _ = _load_recommendation_read_context(connection)
             shortlisted_index = WorkIdentityIndex()
@@ -17305,27 +17530,27 @@ def _eligible_recommendation_rows(
     visible_shortlist_ids = getattr(shortlisted_index, "visible_shortlist_ids", None)
     muted_keys = (
         frozenset()
-        if is_decision_archive or is_shortlist_only
+        if is_decision_archive or is_shortlist_only or is_waiting_view
         else muted_author_keys(connection=connection, private=private)
     )
     muted_series = (
         ()
-        if is_decision_archive or is_shortlist_only
+        if is_decision_archive or is_shortlist_only or is_waiting_view
         else muted_series_list(connection=connection, private=private)
     )
     muted_genres = (
         frozenset()
-        if is_decision_archive or is_shortlist_only
+        if is_decision_archive or is_shortlist_only or is_waiting_view
         else muted_genre_keys(connection=connection, private=private)
     )
     cw_terms = (
         ()
-        if is_decision_archive or not include_content_warnings
+        if is_decision_archive or is_waiting_view or not include_content_warnings
         else content_warning_terms_list(connection=connection, private=private)
     )
     cw_mode = (
         "flag"
-        if is_decision_archive or is_shortlist_only
+        if is_decision_archive or is_shortlist_only or is_waiting_view
         else content_warning_mode(connection=connection, private=private)
     )
     raw_started_series = (
@@ -17342,7 +17567,13 @@ def _eligible_recommendation_rows(
         eligibility_context["started_series"] = started_series
         eligibility_context["is_decision_archive"] = is_decision_archive
         eligibility_context["is_shortlist_only"] = is_shortlist_only
-    if muted_series and not is_decision_archive and not is_shortlist_only:
+    if held_series and (is_shortlist_only or is_waiting_view) and result:
+        _hydrate_recommendation_series_labels(
+            result,
+            connection=connection,
+            started_series=started_series,
+        )
+    if muted_series and not is_decision_archive and not is_shortlist_only and not is_waiting_view:
         mute_candidates = [
             item
             for item in result
@@ -17365,7 +17596,32 @@ def _eligible_recommendation_rows(
             item["saved_at"] = _normalize_saved_at_iso(item.get("saved_at"))
         else:
             item["saved_at"] = None
+        if is_waiting_view:
+            item_series_held = bool(held_series and is_book_series_held(item, held_series))
+            if item["status"] == "maybe_later" and item.get("defer_until"):
+                projected_item = _projected_verified_identity_row(item)
+                exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
+                if read_identity_index is not None and read_identity_index.matches(
+                    projected_item, candidate_keys=(exact_keys, prefix_keys)
+                ):
+                    continue
+                item["series_held"] = item_series_held
+                visible.append(item)
+            elif item["status"] in {"saved", "imported"} and item_series_held:
+                projected_item = _projected_verified_identity_row(item)
+                exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
+                if read_identity_index is not None and read_identity_index.matches(
+                    projected_item, candidate_keys=(exact_keys, prefix_keys)
+                ):
+                    continue
+                item["series_held"] = True
+                if not item.get("defer_reason"):
+                    item["defer_reason"] = "series_complete"
+                visible.append(item)
+            continue
         if item["status"] == "saved":
+            if held_series and is_book_series_held(item, held_series):
+                continue
             is_visible_shortlist = (
                 int(item["id"]) in visible_shortlist_ids
                 if visible_shortlist_ids is not None and item.get("id") is not None
@@ -17379,6 +17635,8 @@ def _eligible_recommendation_rows(
             continue
         if item["status"] == "imported":
             if include_imported:
+                if held_series and is_book_series_held(item, held_series):
+                    continue
                 is_visible_shortlist = (
                     int(item["id"]) in visible_shortlist_ids
                     if visible_shortlist_ids is not None and item.get("id") is not None
@@ -18092,6 +18350,8 @@ def recommendation_list(
         statuses = (
             ("rejected", "maybe_later", "dnf")
             if status == "decisions"
+            else ("waiting",)
+            if status == "waiting"
             else ("saved", "imported")
             if status == "saved" and effective_include_imported
             else None if not status or status == "all" else (status,)
@@ -18220,7 +18480,7 @@ def recommendation_list(
 @app.get("/api/recommendations")
 def recommendations(
     response: Response,
-    status: Annotated[Literal["recommended", "saved", "imported", "all", "decisions", "rejected", "maybe_later", "dnf"] | None, Query()] = None,
+    status: Annotated[Literal["recommended", "saved", "imported", "all", "decisions", "waiting", "rejected", "maybe_later", "dnf"] | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 100,
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
@@ -19282,6 +19542,7 @@ def _apply_feedback(
         candidate = con.execute(
             "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, "
             "c.shortlist_position, c.dnf_reason, c.affects_taste, "
+            "c.defer_until, c.defer_reason, c.defer_return_status, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(q.flags_json, '[]') AS flags_json "
@@ -19293,21 +19554,73 @@ def _apply_feedback(
         ).fetchone()
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
-        previous_status = str(candidate["status"])
+        raw_previous_status = str(candidate["status"])
+        raw_prev_defer_until = normalize_defer_until(candidate["defer_until"])
+        raw_prev_defer_reason = normalize_defer_reason(candidate["defer_reason"])
+        raw_prev_defer_return_status = normalize_defer_return_status(
+            candidate["defer_return_status"]
+        )
+        was_expired_deferral = is_candidate_deferral_expired(
+            raw_previous_status, raw_prev_defer_until
+        )
+        if was_expired_deferral:
+            previous_status = raw_prev_defer_return_status or "recommended"
+            previous_defer_until: str | None = None
+            previous_defer_reason: str | None = None
+            previous_defer_return_status: str | None = None
+        else:
+            previous_status = raw_previous_status
+            previous_defer_until = raw_prev_defer_until
+            previous_defer_reason = raw_prev_defer_reason
+            previous_defer_return_status = raw_prev_defer_return_status
         previous_shortlist_position = _normalize_shortlist_position(
             candidate["shortlist_position"]
         )
+        next_defer_until: str | None = None
+        next_defer_reason: str | None = None
+        next_defer_return_status: str | None = None
+        if payload.action == "maybe_later":
+            next_defer_until = payload.defer_until
+            next_defer_reason = payload.defer_reason if next_defer_until else None
+            if next_defer_until is not None:
+                if previous_status in {"saved", "imported"}:
+                    next_defer_return_status = previous_status
+                elif (
+                    previous_status == "maybe_later"
+                    and previous_defer_return_status in {"saved", "imported"}
+                ):
+                    next_defer_return_status = previous_defer_return_status
+                else:
+                    next_defer_return_status = "recommended"
         if payload.action == "restore":
-            status = _resolve_restore_target_status(
-                candidate,
-                previous_status=previous_status,
-                con=con,
-            )
-        if status == previous_status and payload.action != "restore":
-            return {
+            if (
+                previous_status == "maybe_later"
+                and previous_defer_return_status in {"saved", "imported"}
+            ):
+                status = previous_defer_return_status
+            else:
+                status = _resolve_restore_target_status(
+                    candidate,
+                    previous_status=previous_status,
+                    con=con,
+                )
+        if (
+            status == previous_status
+            and payload.action != "restore"
+            and not was_expired_deferral
+            and next_defer_until == previous_defer_until
+            and next_defer_reason == previous_defer_reason
+            and next_defer_return_status == previous_defer_return_status
+        ):
+            noop_result: dict[str, Any] = {
                 "id": candidate_id,
                 "status": status,
             }
+            if payload.action == "maybe_later":
+                noop_result["defer_until"] = next_defer_until
+                noop_result["defer_reason"] = next_defer_reason
+                noop_result["defer_return_status"] = next_defer_return_status
+            return noop_result
         resolved_dnf_reason = (
             payload.dnf_reason if payload.action == "dnf" else None
         )
@@ -19319,15 +19632,30 @@ def _apply_feedback(
         stored_affects_taste = (
             int(resolved_affects_taste) if resolved_affects_taste is not None else None
         )
-        leaving_shortlist = previous_status in {"saved", "imported"} and status not in {
-            "saved",
-            "imported",
-        }
+        is_shortlist_snooze = (
+            previous_status in {"saved", "imported"}
+            and payload.action == "maybe_later"
+            and next_defer_until is not None
+        )
+        leaving_shortlist = (
+            previous_status in {"saved", "imported"}
+            and status not in {"saved", "imported"}
+            and not is_shortlist_snooze
+        )
         compacted_positions: list[dict[str, int]] | None = None
         if leaving_shortlist:
             con.execute(
-                "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (status, resolved_dnf_reason, stored_affects_taste, candidate_id),
+                "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,"
+                "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (
+                    status,
+                    resolved_dnf_reason,
+                    stored_affects_taste,
+                    next_defer_until,
+                    next_defer_reason,
+                    next_defer_return_status,
+                    candidate_id,
+                ),
             )
             cleared_prompt_ids = clear_unshortlisted_candidate_prompts_returning_ids(
                 con, candidate_id
@@ -19339,13 +19667,29 @@ def _apply_feedback(
             recorded_previous_shortlist_position = previous_shortlist_position
         else:
             con.execute(
-                "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (status, resolved_dnf_reason, stored_affects_taste, candidate_id),
+                "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,"
+                "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (
+                    status,
+                    resolved_dnf_reason,
+                    stored_affects_taste,
+                    next_defer_until,
+                    next_defer_reason,
+                    next_defer_return_status,
+                    candidate_id,
+                ),
             )
-            recorded_previous_shortlist_position = None
+            recorded_previous_shortlist_position = (
+                previous_shortlist_position if is_shortlist_snooze else None
+            )
             recorded_cleared_prompt_ids = None
         feedback_id = con.execute(
-            "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids,dnf_reason,affects_taste) VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO feedback("
+            "candidate_id,action,previous_status,previous_shortlist_position,"
+            "cleared_challenge_prompt_ids,dnf_reason,affects_taste,"
+            "defer_until,defer_reason,defer_return_status,"
+            "previous_defer_until,previous_defer_reason,previous_defer_return_status"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 candidate_id,
                 payload.action,
@@ -19354,6 +19698,12 @@ def _apply_feedback(
                 recorded_cleared_prompt_ids,
                 resolved_dnf_reason,
                 stored_affects_taste,
+                next_defer_until,
+                next_defer_reason,
+                next_defer_return_status,
+                previous_defer_until,
+                previous_defer_reason,
+                previous_defer_return_status,
             ),
         ).lastrowid
         if payload.action in {"maybe_later", "restore"}:
@@ -19463,6 +19813,10 @@ def _apply_feedback(
         "id": candidate_id,
         "status": status,
     }
+    if payload.action == "maybe_later" or previous_defer_until is not None:
+        result["defer_until"] = next_defer_until
+        result["defer_reason"] = next_defer_reason
+        result["defer_return_status"] = next_defer_return_status
     if payload.action == "dnf":
         result["dnf_reason"] = resolved_dnf_reason
         result["affects_taste"] = resolved_affects_taste
@@ -20441,9 +20795,15 @@ def delete_candidate_copy(candidate_id: int, copy_id: int):
 
 
 def _compact_shortlist_positions_in_connection(con) -> list[dict[str, int]]:
+    ranked_where = (
+        "(status IN ('saved','imported') OR "
+        "(status='maybe_later' AND defer_return_status IN ('saved','imported') AND defer_until IS NOT NULL)) "
+        "AND shortlist_position IS NOT NULL"
+        if has_candidate_defer_columns(con)
+        else "status IN ('saved','imported') AND shortlist_position IS NOT NULL"
+    )
     ranked_rows = con.execute(
-        "SELECT id, shortlist_position FROM candidates "
-        "WHERE status IN ('saved','imported') AND shortlist_position IS NOT NULL "
+        f"SELECT id, shortlist_position FROM candidates WHERE {ranked_where} "
         "ORDER BY shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
     ).fetchall()
     positions: list[dict[str, int]] = []
@@ -20463,9 +20823,14 @@ def _set_shortlist_position_in_connection(
     candidate_id: int,
     target_position: int | None,
 ) -> tuple[int | None, list[dict[str, int]]]:
+    shortlist_where = (
+        "(status IN ('saved','imported') OR "
+        "(status='maybe_later' AND defer_return_status IN ('saved','imported') AND defer_until IS NOT NULL))"
+        if has_candidate_defer_columns(con)
+        else "status IN ('saved','imported')"
+    )
     shortlisted_rows = con.execute(
-        "SELECT id, shortlist_position FROM candidates "
-        "WHERE status IN ('saved','imported') "
+        f"SELECT id, shortlist_position FROM candidates WHERE {shortlist_where} "
         "ORDER BY CASE WHEN shortlist_position IS NULL THEN 1 ELSE 0 END, "
         "shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
     ).fetchall()
@@ -20524,16 +20889,27 @@ def update_candidate_shortlist_position(
     target_position = payload.shortlist_position
     with transaction() as con:
         existing = con.execute(
-            "SELECT id, status, shortlist_position FROM candidates WHERE id=?",
+            "SELECT id, status, shortlist_position, defer_until, defer_return_status FROM candidates WHERE id=?",
             (candidate_id,),
         ).fetchone()
         if not existing:
             raise HTTPException(404, "Candidate not found")
-        status = str(existing["status"] or "")
+        raw_status = str(existing["status"] or "")
+        status = effective_candidate_status(
+            raw_status,
+            existing["defer_until"],
+            existing["defer_return_status"],
+        )
         if status not in {"saved", "imported"}:
             raise HTTPException(
                 400,
                 "Only shortlisted books can be reordered.",
+            )
+        if raw_status == "maybe_later" and status in {"saved", "imported"}:
+            con.execute(
+                "UPDATE candidates SET status=?, defer_until=NULL, defer_reason=NULL, "
+                "defer_return_status=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (status, candidate_id),
             )
         final_position, positions = _set_shortlist_position_in_connection(
             con, candidate_id, target_position
@@ -20878,8 +21254,10 @@ def _undo_feedback_in_connection(
     _unhidden_ids_out: set[int] | None = None,
 ):
     decision = con.execute(
-        "SELECT id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids,undone_at FROM feedback "
-        "WHERE id=? AND candidate_id=?",
+        "SELECT id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids,undone_at,"
+        "defer_until,defer_reason,defer_return_status,"
+        "previous_defer_until,previous_defer_reason,previous_defer_return_status "
+        "FROM feedback WHERE id=? AND candidate_id=?",
         (decision_id, candidate_id),
     ).fetchone()
     if (
@@ -20902,6 +21280,7 @@ def _undo_feedback_in_connection(
         raise HTTPException(409, "Only the latest decision can be undone")
     current = con.execute(
         "SELECT c.status, c.shortlist_position, c.title, c.author, c.source_url, c.isbn13, c.isbn10, c.genres, "
+        "c.defer_until, c.defer_reason, c.defer_return_status, "
         "COALESCE(q.quality_status, 'pending') AS quality_status, "
         "COALESCE(q.flags_json, '[]') AS flags_json "
         "FROM candidates c "
@@ -20926,8 +21305,19 @@ def _undo_feedback_in_connection(
         "dnf": "dnf",
         "restore": "recommended",
     }[decision["action"]]
+    decision_prev_defer_until = normalize_defer_until(decision["previous_defer_until"])
+    decision_prev_defer_reason = normalize_defer_reason(decision["previous_defer_reason"])
+    decision_prev_defer_return_status = normalize_defer_return_status(
+        decision["previous_defer_return_status"]
+    )
+    decision_defer_return_status = normalize_defer_return_status(
+        decision["defer_return_status"]
+    )
     expected_statuses = (
-        {"recommended", "new"}
+        {"recommended", "new", "saved", "imported"}
+        if decision["action"] == "restore"
+        and decision_prev_defer_return_status in {"saved", "imported"}
+        else {"recommended", "new"}
         if decision["action"] == "restore"
         else {expected_status}
     )
@@ -20980,24 +21370,41 @@ def _undo_feedback_in_connection(
     stored_restored_affects_taste = (
         int(restored_affects_taste) if restored_affects_taste is not None else None
     )
-    leaving_shortlist = current_status in {"saved", "imported"} and previous_status not in {
-        "saved",
-        "imported",
-    }
-    returning_to_shortlist = current_status not in {
-        "saved",
-        "imported",
-    } and previous_status in {"saved", "imported"}
+    is_undoing_shortlist_snooze = (
+        decision["action"] == "maybe_later"
+        and decision_defer_return_status in {"saved", "imported"}
+        and previous_status in {"saved", "imported"}
+    )
+    is_undoing_shortlist_wake = (
+        decision["action"] == "restore"
+        and current_status in {"saved", "imported"}
+        and previous_status == "maybe_later"
+        and decision_prev_defer_return_status in {"saved", "imported"}
+    )
+    leaving_shortlist = (
+        current_status in {"saved", "imported"}
+        and previous_status not in {"saved", "imported"}
+        and not is_undoing_shortlist_wake
+    )
+    returning_to_shortlist = (
+        current_status not in {"saved", "imported"}
+        and previous_status in {"saved", "imported"}
+        and not is_undoing_shortlist_snooze
+    )
     restored_shortlist_position: int | None = current_shortlist_position
     compacted_positions: list[dict[str, int]] | None = None
     shortlist_position_changed = False
     if leaving_shortlist:
         con.execute(
-            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,"
+            "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (
                 previous_status,
                 restored_dnf_reason,
                 stored_restored_affects_taste,
+                decision_prev_defer_until,
+                decision_prev_defer_reason,
+                decision_prev_defer_return_status,
                 candidate_id,
             ),
         )
@@ -21007,8 +21414,15 @@ def _undo_feedback_in_connection(
         shortlist_position_changed = current_shortlist_position is not None
     elif returning_to_shortlist:
         con.execute(
-            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            (previous_status, candidate_id),
+            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,"
+            "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (
+                previous_status,
+                decision_prev_defer_until,
+                decision_prev_defer_reason,
+                decision_prev_defer_return_status,
+                candidate_id,
+            ),
         )
         cleared_prompt_ids = parse_cleared_challenge_prompt_ids(
             decision["cleared_challenge_prompt_ids"]
@@ -21027,11 +21441,15 @@ def _undo_feedback_in_connection(
             restored_shortlist_position = None
     else:
         con.execute(
-            "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,"
+            "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (
                 previous_status,
                 restored_dnf_reason,
                 stored_restored_affects_taste,
+                decision_prev_defer_until,
+                decision_prev_defer_reason,
+                decision_prev_defer_return_status,
                 candidate_id,
             ),
         )
@@ -21257,6 +21675,14 @@ def _undo_feedback_in_connection(
                 restored_dnf_reason = None
                 restored_affects_taste = None
     undo_result: dict[str, Any] = {"id": candidate_id, "status": final_status}
+    if (
+        decision["action"] == "maybe_later"
+        or decision_prev_defer_until is not None
+        or current["defer_until"] is not None
+    ):
+        undo_result["defer_until"] = decision_prev_defer_until
+        undo_result["defer_reason"] = decision_prev_defer_reason
+        undo_result["defer_return_status"] = decision_prev_defer_return_status
     if shortlist_position_changed:
         undo_result["shortlist_position"] = restored_shortlist_position
         undo_result["positions"] = compacted_positions or []
@@ -26316,6 +26742,7 @@ def safe_settings(
         "muted_authors": muted_authors_list(connection=connection, private=private),
         "followed_authors": followed_authors_list(connection=connection, private=private),
         "muted_series": muted_series_list(connection=connection, private=private),
+        "held_series": held_series_list(connection=connection),
         "muted_genres": muted_genres_list(connection=connection, private=private),
         "content_warning_terms": content_warning_terms_list(
             connection=connection, private=private
@@ -27210,6 +27637,38 @@ def remove_muted_series(payload: MutedSeriesUnmuteIn):
     return {"removed": removed, "unmuted": removed_entry, "muted_series": updated}
 
 
+class HeldSeriesIn(BaseModel):
+    series: str = Field(min_length=1, max_length=256)
+    author: str | None = Field(default=None, max_length=256)
+    author_keys: list[str] | None = None
+
+
+class HeldSeriesReleaseIn(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+
+
+@app.post("/api/settings/held-series")
+def add_held_series(payload: HeldSeriesIn):
+    try:
+        entry, updated, added = hold_series(
+            payload.series,
+            author=payload.author,
+            author_keys=payload.author_keys,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"held": entry, "added": added, "held_series": updated}
+
+
+@app.post("/api/settings/held-series/release")
+def release_held_series(payload: HeldSeriesReleaseIn):
+    try:
+        removed_entry, updated, removed = unhold_series(payload.key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"removed": removed, "released": removed_entry, "held_series": updated}
+
+
 class MutedGenreIn(BaseModel):
     genre: str = Field(min_length=1, max_length=256)
 
@@ -28056,7 +28515,7 @@ def api_digest_preview():
 @api_v1.get("/recommendations")
 def api_recommendations(
     response: Response,
-    status: Annotated[Literal["recommended", "saved", "imported", "all", "decisions", "rejected", "maybe_later", "dnf"] | None, Query()] = None,
+    status: Annotated[Literal["recommended", "saved", "imported", "all", "decisions", "waiting", "rejected", "maybe_later", "dnf"] | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 100,
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
