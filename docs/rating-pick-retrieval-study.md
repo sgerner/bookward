@@ -107,3 +107,21 @@ ISBNs for the check. Mean unique-author counts equaled mean list sizes in each
 arm. The development high-hit change was −0.00398 [−0.01286, +0.00582].
 The expanded result reinforces the decision to retain current retrieval; it
 cannot establish equivalence or predict live satisfaction.
+
+## Additional development check
+
+One exploratory follow-up shuffled the 3,265 development readers with seed
+2612 and reserved 1,632 for refitting calibration, 816 for selection and 817
+for a final internal check. It added a standardized adjustment to the existing
+retrieval score at scales 0.05, 0.10, 0.20 and 0.40. The four signals were
+combined prediction, response alone, selection alone and response relative to
+history. The filters stayed fixed and readers with insufficient evidence kept
+the original order.
+
+Selection alone at 0.10 looked promising on the 816 readers. It gained
+0.0172 high hits, reduced low hits by 0.0012 and gained 0.0147 new-author
+high hits. On the remaining 817 readers, high hits fell from 1.6634 to 1.6475,
+a change of −0.0159 [−0.0343, +0.0049]. Low hits changed by +0.0024
+[−0.0019, +0.0073] and new-author high hits by −0.0208 [−0.0398, −0.0030].
+Neither arm produced duplicates. This candidate stopped on development, so
+the earlier validation comparison remains the last one for this feature.

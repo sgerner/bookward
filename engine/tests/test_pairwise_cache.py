@@ -161,4 +161,3 @@ def test_cache_round_trip_preserves_randomized_forward_orientation() -> None:
         {"comparison_id": "8a70d390c1", "choice": "A", "reason": ""},
         {"comparison_id": "07ddac397c", "choice": "B", "reason": ""},
     ]
-

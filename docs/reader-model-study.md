@@ -88,4 +88,3 @@ because participants share alternatives. With one observed book per reader
 there is no within-reader AUC. This comparison conditions on eventual
 activity and other readers' future choices. It checks discrimination among
 contemporary books, not the ability to predict future inventory.
-

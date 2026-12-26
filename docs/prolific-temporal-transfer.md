@@ -76,8 +76,11 @@ The fixed-2020 pilot had only 2 eligible readers out of 211. The available-day
 stage retained **83**, **72** and **38** readers at 25, 100 and 250 prior works;
 104 same-boundary-day history events were censored. Its SHA-256 is
 `81aff56c75944501067e9315c7f2a385727f749c390faaa640e2941688efd1cb`.
-The scored version used reader model `3852e801c08132210b0e75e94ec6470b7052215771380b4f72b903f9b374ea5a`
-and strict open catalog `25596050190d23aca772225bae12c69a283145171f8374a58734cdf10b1c6457`.
+The scored version used reader model `3852e801c08132210b0e75e94ec6470b7052215771380b4f72b903f9b374ea5a`,
+Open Library `25596050190d23aca772225bae12c69a283145171f8374a58734cdf10b1c6457`
+and Seattle subjects `cc133776f0a7fec1792daf150539ae61e0a39457130044c6aea032061500130f`.
+An earlier exploratory run without the Seattle supplement gave high-hit
+changes of −0.036, −0.028 and 0.000 on these same three groups.
 
 Native-subject results below are paired v6 minus v5, with 2,000 whole-reader
 bootstrap draws. High and low are observed hits per eight slots, not rates.
@@ -85,25 +88,24 @@ AUC uses only judged targets; its reader counts are 76, 68 and 36 respectively.
 
 | Prior works | Readers | High-hit change [95% interval] | Low-hit change [95% interval] | New-author high change [95% interval] | Judged AUC change [95% interval] |
 | --- | ---: | --- | --- | --- | --- |
-| 25 | 83 | −0.036 [−0.217, +0.145] | −0.012 [−0.072, +0.048] | +0.072 [−0.084, +0.229] | +0.0014 [−0.0099, +0.0131] |
-| 100 | 72 | −0.028 [−0.181, +0.111] | −0.028 [−0.069, 0.000] | +0.167 [+0.014, +0.319] | −0.0058 [−0.0143, +0.0020] |
-| 250 | 38 | 0.000 [−0.159, +0.158] | +0.026 [0.000, +0.079] | +0.079 [−0.026, +0.184] | +0.0018 [−0.0056, +0.0096] |
+| 25 | 83 | −0.036 [−0.217, +0.157] | 0.000 [−0.048, +0.048] | +0.084 [−0.072, +0.229] | −0.0016 [−0.0134, +0.0115] |
+| 100 | 72 | +0.028 [−0.097, +0.153] | −0.056 [−0.111, −0.014] | +0.194 [+0.069, +0.319] | −0.0022 [−0.0119, +0.0081] |
+| 250 | 38 | −0.053 [−0.237, +0.132] | +0.026 [0.000, +0.079] | +0.053 [−0.053, +0.158] | +0.0028 [−0.0058, +0.0120] |
 
 Within the same 100-history readers, v6 using 100 versus recent 25 gained
-0.639 high hits [0.278, 0.986] and 0.069 new-author high hits [−0.222, 0.375].
-For the 250-history readers, 250 versus recent 25 gained 0.132 high hits
-[−0.474, 0.711] but lost 0.474 new-author high hits [−0.947, −0.026]. These
-are paired truncation comparisons, not effects of giving a reader more
-experience. Among the 83, 72 and 38 readers, respectively, 445/286, 423/268
+0.736 high hits [0.361, 1.083] and 0.125 new-author high hits [−0.167, 0.417].
+For the 250-history readers, 250 versus recent 25 gained 0.079 high hits
+[−0.526, 0.658] but lost 0.526 new-author high hits [−1.000, −0.105]. These
+paired comparisons measure the effect of truncating a fixed history.
+Among the 83, 72 and 38 readers, respectively, 445/286, 423/268
 and 282/176 candidate/target slots had authors found in older history but not
 the most recent 25. They remain **known** for all unfamiliar-author metrics.
 
-With raw history subjects removed, v6 minus v5 high-hit changes were 0.000
-[−0.072, 0.072], +0.042 [−0.028, 0.111], and 0.000 [−0.079, 0.079]
+With raw history subjects removed, v6 minus v5 high-hit changes were +0.169
+[+0.024, +0.325], +0.042 [−0.083, +0.181], and +0.079 [−0.053, +0.211]
 for the three groups. At 100 histories, native versus stripped v6 gained
-0.181 high hits [−0.139, 0.514] and 0.486 new-author high hits
-[0.181, 0.833]. Other slice and low-hit intervals are in the aggregate JSON.
+0.236 high hits [−0.042, 0.528] and 0.444 new-author high hits
+[0.139, 0.722]. Other slice and low-hit intervals are in the aggregate JSON.
 These small, selected groups and multiple exploratory comparisons do not
 establish general improvement. In particular, the unfamiliar-author changes
-show a potential long-history tradeoff worth independently checking, not a
-confirmed serving outcome.
+show a potential long-history tradeoff worth independently checking.
