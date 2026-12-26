@@ -33,7 +33,7 @@
 	const baseId = $derived(id ?? fallbackId);
 	const titleId = $derived(`${baseId}-title`);
 	const actionId = $derived(`${baseId}-action`);
-	const formattedScore = $derived(Number(score).toFixed(1));
+	const matchScore = $derived(Math.round(Number(score)));
 </script>
 
 <div
@@ -71,9 +71,9 @@
 		<span class="pointer-events-none absolute bottom-3 left-3 z-20 hidden sm:block">
 			<span
 				in:scale={{ duration: motionDuration(160) }}
-				class="badge pointer-events-none preset-filled-tertiary-500"
+				class="badge pointer-events-none preset-filled-tertiary-500 text-sm font-semibold tabular-nums shadow-lg"
 				title="Relative ranking score, not a probability or star rating"
-			>Rank {formattedScore}</span>
+			>Match {matchScore}</span>
 		</span>
 	{/if}
 </div>
