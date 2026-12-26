@@ -267,7 +267,7 @@
 >
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex min-w-0 flex-wrap items-center gap-2">
-      <ListChecks size={15} class="shrink-0 text-primary-600-400" aria-hidden="true" />
+      <ListChecks size={15} class="shrink-0 text-primary-700-300" aria-hidden="true" />
       <h3 class="text-sm font-semibold text-surface-950-50">Reading challenges</h3>
       {#if summaryCounts.activeCount > 0}
         <span
@@ -277,7 +277,7 @@
           {summaryCounts.completed} / {summaryCounts.total} prompts · {summaryCounts.activeCount} {summaryCounts.activeCount === 1 ? "challenge" : "challenges"}
         </span>
       {:else}
-        <span class="text-xs text-surface-600-400">
+        <span class="text-xs text-surface-700-300">
           Organize personal reading around themed prompts
         </span>
       {/if}
@@ -341,7 +341,7 @@
             newFreeCenter = true;
           })}
           data-create-challenge-form
-          class="space-y-3 rounded-xl border border-surface-300-700/50 bg-surface-100-900/50 p-3"
+          class="space-y-3 rounded-container bg-surface-500/10 p-3"
         >
           <ProfileField {profileId} view={activeView} />
           <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-4">
@@ -441,7 +441,7 @@
                     <span>Center free space</span>
                   </label>
                 {:else}
-                  <p class="min-h-9 py-2 text-[11px] text-surface-600-400">
+                  <p class="min-h-9 py-2 text-xs text-surface-700-300">
                     4×4 boards do not have a center square.
                   </p>
                 {/if}
@@ -504,7 +504,7 @@
           </label>
           {#if archivedChallenges.length > 0}
             <label
-              class="inline-flex min-h-9 cursor-pointer items-center gap-2 text-xs text-surface-600-400"
+              class="inline-flex min-h-9 cursor-pointer items-center gap-2 text-xs text-surface-700-300"
             >
               <input
                 type="checkbox"
@@ -519,7 +519,7 @@
       {/if}
 
       {#if visibleChallenges.length === 0}
-        <p class="text-xs text-surface-600-400">
+        <p class="text-xs text-surface-700-300">
           {challenges.length === 0
             ? "No reading challenges yet. Create one to plan shortlisted books against themed prompts."
             : "All challenges are archived. Toggle 'Show archived' to view them."}
@@ -547,7 +547,7 @@
                 : 0}
             <div
               data-reading-challenge-card={challenge.id}
-              class="space-y-2.5 rounded-xl border border-surface-300-700/50 bg-surface-50-950/60 p-3"
+              class="space-y-2.5 rounded-container bg-surface-500/10 p-3"
             >
               {#if editingChallengeId === challenge.id}
                 <form
@@ -618,7 +618,7 @@
                       </h4>
                       {#if isBingo && challenge.grid_size}
                         <span
-                          class="rounded bg-secondary-500/20 px-1.5 py-0.5 text-[11px] font-medium text-secondary-700-300"
+                          class="rounded bg-secondary-500/20 px-1.5 py-0.5 text-xs font-medium text-secondary-700-300"
                           data-bingo-layout-badge={challenge.id}
                         >
                           {challenge.grid_size}×{challenge.grid_size} Bingo
@@ -626,7 +626,7 @@
                       {/if}
                       {#if challenge.bingo?.blackout}
                         <span
-                          class="inline-flex items-center gap-1 rounded bg-success-500/20 px-1.5 py-0.5 text-[11px] font-semibold text-success-700-300"
+                          class="inline-flex items-center gap-1 rounded bg-success-500/20 px-1.5 py-0.5 text-xs font-semibold text-success-700-300"
                           data-bingo-blackout-badge={challenge.id}
                         >
                           <Trophy size={11} aria-hidden="true" />
@@ -634,7 +634,7 @@
                         </span>
                       {:else if challenge.bingo && challenge.bingo.total_bingos > 0}
                         <span
-                          class="inline-flex items-center gap-1 rounded bg-primary-500/20 px-1.5 py-0.5 text-[11px] font-semibold text-primary-700-300 tabular-nums"
+                          class="inline-flex items-center gap-1 rounded bg-primary-500/20 px-1.5 py-0.5 text-xs font-semibold text-primary-700-300 tabular-nums"
                           data-bingo-count-badge={challenge.id}
                         >
                           <Trophy size={11} aria-hidden="true" />
@@ -644,18 +644,18 @@
                         </span>
                       {/if}
                       {#if challenge.year}
-                        <span class="rounded bg-surface-200-800 px-1.5 py-0.5 text-[11px] font-medium text-surface-700-300">
+                        <span class="rounded bg-surface-200-800 px-1.5 py-0.5 text-xs font-medium text-surface-700-300">
                           {challenge.year}
                         </span>
                       {/if}
                       {#if challenge.archived}
-                        <span class="rounded bg-warning-500/20 px-1.5 py-0.5 text-[11px] font-medium text-warning-700-300">
+                        <span class="rounded bg-warning-500/20 px-1.5 py-0.5 text-xs font-medium text-warning-700-300">
                           Archived
                         </span>
                       {/if}
                     </div>
                     {#if challenge.description}
-                      <p class="text-xs text-surface-600-400">
+                      <p class="text-xs text-surface-700-300">
                         {challenge.description}
                       </p>
                     {/if}
@@ -752,7 +752,7 @@
                       {/if}
                     </span>
                     {#if challenge.planned_prompts > 0}
-                      <span class="text-[11px] text-surface-600-400 tabular-nums">
+                      <span class="text-xs text-surface-700-300 tabular-nums">
                         {challenge.planned_prompts} planned from Shortlist
                       </span>
                     {/if}
@@ -773,9 +773,9 @@
                   {#if isBingo && hasDuplicateBooks(challenge)}
                     <p
                       data-bingo-duplicate-warning={challenge.id}
-                      class="flex items-center gap-1.5 rounded-lg border border-warning-500/40 bg-warning-500/10 px-2.5 py-1.5 text-[11px] font-medium text-warning-800-200"
+                      class="flex items-center gap-1.5 rounded-container bg-warning-500/10 px-2.5 py-1.5 text-xs font-medium text-warning-800-200"
                     >
-                      <AlertTriangle size={13} class="shrink-0 text-warning-600-400" aria-hidden="true" />
+                      <AlertTriangle size={13} class="shrink-0 text-warning-700-300" aria-hidden="true" />
                       <span>
                         One or more books are assigned to multiple squares on this board. Highlighted squares remain saved so you stay in control.
                       </span>
@@ -802,7 +802,7 @@
                           data-in-bingo-line={inBingoLine ? "true" : "false"}
                           data-free-space={prompt.is_free_space ? "true" : "false"}
                           data-duplicate-book={prompt.is_duplicate_book ? "true" : "false"}
-                          class={`flex min-h-28 flex-col justify-between gap-1.5 rounded-lg border p-2 text-left transition-colors motion-reduce:transition-none ${
+                          class={`flex min-h-28 flex-col justify-between gap-1.5 rounded-container p-2 text-left transition-colors motion-reduce:transition-none ${
                             inBingoLine
                               ? "border-success-500 bg-success-500/15 ring-1 ring-success-500/60"
                               : prompt.completed
@@ -818,17 +818,17 @@
                                 {#if prompt.is_free_space}
                                   <span
                                     data-free-space-badge={prompt.id}
-                                    class="inline-flex items-center gap-0.5 rounded bg-success-500/20 px-1 py-0.5 text-[10px] font-semibold text-success-700-300"
+                                    class="inline-flex items-center gap-0.5 rounded bg-success-500/20 px-1 py-0.5 text-xs font-semibold text-success-700-300"
                                   >
                                     <Sparkles size={10} aria-hidden="true" />
                                     <span>Free</span>
                                   </span>
                                 {:else if prompt.completed}
-                                  <span class="inline-flex items-center rounded bg-success-500/20 px-1 py-0.5 text-[10px] font-medium text-success-700-300">
+                                  <span class="inline-flex items-center rounded bg-success-500/20 px-1 py-0.5 text-xs font-medium text-success-700-300">
                                     <Check size={10} aria-hidden="true" />
                                   </span>
                                 {:else if prompt.planned_book}
-                                  <span class="inline-flex items-center rounded bg-primary-500/20 px-1 py-0.5 text-[10px] font-medium text-primary-700-300">
+                                  <span class="inline-flex items-center rounded bg-primary-500/20 px-1 py-0.5 text-xs font-medium text-primary-700-300">
                                     Planned
                                   </span>
                                 {/if}
@@ -836,7 +836,7 @@
                                   <span
                                     data-duplicate-book-badge={prompt.id}
                                     title="This book is assigned to more than one square on this board"
-                                    class="inline-flex items-center gap-0.5 rounded bg-warning-500/20 px-1 py-0.5 text-[10px] font-semibold text-warning-800-200"
+                                    class="inline-flex items-center gap-0.5 rounded bg-warning-500/20 px-1 py-0.5 text-xs font-semibold text-warning-800-200"
                                   >
                                     <AlertTriangle size={10} aria-hidden="true" />
                                     <span>Dup</span>
@@ -844,7 +844,7 @@
                                 {/if}
                               </div>
                               {#if prompt.row !== null && prompt.col !== null}
-                                <span class="text-[10px] text-surface-500 tabular-nums">
+                                <span class="text-xs text-surface-500 tabular-nums">
                                   R{prompt.row + 1}·C{prompt.col + 1}
                                 </span>
                               {/if}
@@ -859,24 +859,24 @@
 
                             {#if prompt.completed_book}
                               <p
-                                class="line-clamp-2 text-[11px] leading-tight text-surface-700-300"
+                                class="line-clamp-2 text-xs leading-tight text-surface-700-300"
                                 title={`${prompt.completed_book.title}${prompt.completed_book.author ? ` by ${prompt.completed_book.author}` : ""}`}
                               >
                                 <strong>{prompt.completed_book.title}</strong>
                               </p>
                             {:else if prompt.planned_book}
                               <p
-                                class="line-clamp-2 text-[11px] leading-tight text-surface-600-400"
+                                class="line-clamp-2 text-xs leading-tight text-surface-700-300"
                                 title={`Planned: ${prompt.planned_book.title}`}
                               >
                                 Planned: {prompt.planned_book.title}
                               </p>
                             {:else if prompt.is_free_space}
-                              <p class="text-[11px] text-success-700-300">
+                              <p class="text-xs text-success-700-300">
                                 Auto-completed
                               </p>
                             {:else}
-                              <p class="text-[11px] text-surface-500">
+                              <p class="text-xs text-surface-500">
                                 Open square
                               </p>
                             {/if}
@@ -886,7 +886,7 @@
                             <button
                               type="button"
                               data-prompt-assign-toggle={prompt.id}
-                              class="btn btn-xs min-h-7 flex-1 px-1.5 text-[11px] preset-tonal-secondary"
+                              class="btn btn-xs min-h-7 flex-1 px-1.5 text-xs preset-tonal-secondary"
                               aria-expanded={assigningPromptId === prompt.id}
                               aria-label={prompt.completed_book || prompt.planned_book
                                 ? `Change book for ${prompt.title}`
@@ -918,7 +918,7 @@
                       use:enhance={createSubmitEnhance(`edit-prompt-${editingGridPrompt.id}`, () => {
                         editingPromptId = null;
                       })}
-                      class="flex flex-wrap items-center gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 p-2.5"
+                      class="flex flex-wrap items-center gap-2 rounded-container bg-surface-500/10 p-2.5"
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="challenge_id" value={challenge.id} />
@@ -969,7 +969,7 @@
                         assigningPromptId = null;
                       })}
                       data-prompt-assign-form={assigningGridPrompt.id}
-                      class="grid grid-cols-1 gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 p-2.5 sm:grid-cols-2"
+                      class="grid grid-cols-1 gap-2 rounded-container bg-surface-500/10 p-2.5 sm:grid-cols-2"
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="challenge_id" value={challenge.id} />
@@ -978,7 +978,7 @@
                         <p class="text-xs font-semibold text-surface-950-50">
                           Assign book to: {assigningGridPrompt.title}
                           {#if assigningGridPrompt.row !== null && assigningGridPrompt.col !== null}
-                            <span class="font-normal text-surface-600-400">
+                            <span class="font-normal text-surface-700-300">
                               (R{assigningGridPrompt.row + 1}·C{assigningGridPrompt.col + 1})
                             </span>
                           {/if}
@@ -987,7 +987,7 @@
                       <div class="flex flex-col gap-1">
                         <label
                           for={`prompt-shortlist-${assigningGridPrompt.id}`}
-                          class="text-[11px] font-medium text-surface-700-300"
+                          class="text-xs font-medium text-surface-700-300"
                         >
                           Planned book (Shortlist)
                         </label>
@@ -1008,7 +1008,7 @@
                       <div class="flex flex-col gap-1">
                         <label
                           for={`prompt-read-${assigningGridPrompt.id}`}
-                          class="text-[11px] font-medium text-surface-700-300"
+                          class="text-xs font-medium text-surface-700-300"
                         >
                           Completed book (Reading History)
                         </label>
@@ -1028,9 +1028,9 @@
                       </div>
                       {#if duplicateSelection}
                         <p
-                          class="flex items-center gap-1.5 text-[11px] font-medium text-warning-800-200 sm:col-span-2"
+                          class="flex items-center gap-1.5 text-xs font-medium text-warning-800-200 sm:col-span-2"
                         >
-                          <AlertTriangle size={12} class="shrink-0 text-warning-600-400" aria-hidden="true" />
+                          <AlertTriangle size={12} class="shrink-0 text-warning-700-300" aria-hidden="true" />
                           <span>This book is already assigned to another square on this board. You can still save it.</span>
                         </p>
                       {/if}
@@ -1055,7 +1055,7 @@
                   {/if}
                 </div>
               {:else if shownPrompts.length === 0}
-                <p class="text-xs text-surface-600-400">
+                <p class="text-xs text-surface-700-300">
                   {challenge.prompts.length === 0
                     ? "No prompts yet. Add your first prompt below."
                     : "All prompts in this challenge are completed."}
@@ -1069,7 +1069,7 @@
                       data-challenge-prompt-row={prompt.id}
                       data-prompt-status={prompt.status}
                       data-duplicate-book={prompt.is_duplicate_book ? "true" : "false"}
-                      class={`space-y-2 rounded-lg border p-2.5 ${
+                      class={`space-y-2 rounded-container p-2.5 ${
                         inBingoLine
                           ? "border-success-500/60 bg-success-500/10"
                           : "border-surface-300-700/40 bg-surface-100-900/50"
@@ -1117,17 +1117,17 @@
                           <div class="min-w-0 flex-1 space-y-1">
                             <div class="flex flex-wrap items-center gap-1.5">
                               {#if prompt.row !== null && prompt.col !== null}
-                                <span class="rounded bg-surface-200-800 px-1.5 py-0.5 text-[10px] font-medium text-surface-600-400 tabular-nums">
+                                <span class="rounded bg-surface-200-800 px-1.5 py-0.5 text-xs font-medium text-surface-700-300 tabular-nums">
                                   R{prompt.row + 1}·C{prompt.col + 1}
                                 </span>
                               {/if}
                               <span
-                                class={`inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                                class={`inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium ${
                                   prompt.completed
                                     ? "bg-success-500/20 text-success-700-300"
                                     : prompt.planned_book
                                       ? "bg-primary-500/20 text-primary-700-300"
-                                      : "bg-surface-200-800 text-surface-600-400"
+                                      : "bg-surface-200-800 text-surface-700-300"
                                 }`}
                               >
                                 {prompt.is_free_space
@@ -1141,7 +1141,7 @@
                               {#if prompt.is_duplicate_book}
                                 <span
                                   data-duplicate-book-badge={prompt.id}
-                                  class="inline-flex items-center gap-1 rounded bg-warning-500/20 px-1.5 py-0.5 text-[11px] font-medium text-warning-800-200"
+                                  class="inline-flex items-center gap-1 rounded bg-warning-500/20 px-1.5 py-0.5 text-xs font-medium text-warning-800-200"
                                 >
                                   <AlertTriangle size={11} aria-hidden="true" />
                                   <span>Duplicate book</span>
@@ -1154,7 +1154,7 @@
 
                             {#if prompt.completed_book}
                               <div class="flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
-                                <Check size={13} class="shrink-0 text-success-600-400" aria-hidden="true" />
+                                <Check size={13} class="shrink-0 text-success-700-300" aria-hidden="true" />
                                 <span>
                                   <strong>{prompt.completed_book.title}</strong>
                                   {#if prompt.completed_book.author} by {prompt.completed_book.author}{/if}
@@ -1184,7 +1184,7 @@
 
                             {#if prompt.planned_book}
                               <div class="flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
-                                <BookOpen size={13} class="shrink-0 text-primary-600-400" aria-hidden="true" />
+                                <BookOpen size={13} class="shrink-0 text-primary-700-300" aria-hidden="true" />
                                 <span>
                                   Planned: <strong>{prompt.planned_book.title}</strong>
                                   {#if prompt.planned_book.author} by {prompt.planned_book.author}{/if}
@@ -1318,7 +1318,7 @@
                           <div class="flex flex-col gap-1">
                             <label
                               for={`prompt-shortlist-${prompt.id}`}
-                              class="text-[11px] font-medium text-surface-700-300"
+                              class="text-xs font-medium text-surface-700-300"
                             >
                               Planned book (Shortlist)
                             </label>
@@ -1339,7 +1339,7 @@
                           <div class="flex flex-col gap-1">
                             <label
                               for={`prompt-read-${prompt.id}`}
-                              class="text-[11px] font-medium text-surface-700-300"
+                              class="text-xs font-medium text-surface-700-300"
                             >
                               Completed book (Reading History)
                             </label>

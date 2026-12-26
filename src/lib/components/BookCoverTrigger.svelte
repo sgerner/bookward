@@ -40,7 +40,7 @@
 	class={`${hasCover ? 'pointer-events-none absolute inset-0 z-0' : 'hidden'} h-full w-full overflow-hidden rounded-[inherit] sm:pointer-events-auto sm:relative sm:inset-auto sm:z-auto sm:block sm:h-auto sm:rounded-none sm:rounded-tl-[inherit] sm:preset-tonal-surface sm:before:pointer-events-none sm:before:absolute sm:before:inset-0 sm:before:z-10 sm:before:bg-gradient-to-t sm:before:from-primary-950/30 sm:before:via-transparent sm:before:to-secondary-500/10 sm:before:content-[''] ${className}`.trim()}
 >
 	<span
-		class="pointer-events-none absolute inset-0 hidden flex-col items-center justify-center gap-3 p-4 text-center text-surface-600-400 sm:flex"
+		class="pointer-events-none absolute inset-0 hidden flex-col items-center justify-center gap-3 p-4 text-center text-surface-700-300 sm:flex"
 		aria-hidden="true"
 	>
 		<BookOpen size={28} aria-hidden="true" />
@@ -71,7 +71,7 @@
 		<span class="pointer-events-none absolute bottom-3 left-3 z-20 hidden sm:block">
 			<span
 				in:scale={{ duration: motionDuration(160) }}
-				class="badge pointer-events-none preset-filled-primary-500"
+				class="badge pointer-events-none preset-filled-tertiary-500"
 				title="Relative ranking score, not a probability or star rating"
 			>Rank {formattedScore}</span>
 		</span>

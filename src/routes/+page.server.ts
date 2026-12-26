@@ -6087,10 +6087,10 @@ export const actions: Actions = {
       return withQueuedJobId(
         {
           message: rebuildJobId
-            ? "Embedding provider saved and checked. Embedding rebuild queued."
+            ? "Book matching settings saved and checked. Embedding rebuild queued."
             : checked
-              ? "Embedding provider saved and checked."
-              : "Embedding provider saved.",
+              ? "Book matching settings saved and checked."
+              : "Book matching settings saved.",
           delta: {
             profile: {
               embedding_backend:

@@ -882,7 +882,7 @@
       class="flex shrink-0 items-start justify-between gap-4 border-b border-surface-200-800 p-4 sm:p-6"
     >
       <div class="min-w-0">
-        <p class="text-sm font-medium text-primary-600-400">
+        <p class="text-sm font-medium text-primary-700-300">
           Librarr search
         </p>
         <h2
@@ -927,7 +927,7 @@
               class="input flex min-h-12 min-w-0 flex-1 cursor-text items-center gap-2 py-0!"
             >
               <span class="sr-only">Search Librarr by title or author</span>
-              <Search size={17} class="shrink-0 text-surface-600-400" aria-hidden="true" /><input
+              <Search size={17} class="shrink-0 text-surface-700-300" aria-hidden="true" /><input
                 {...field}
                 class="input-ghost min-h-12 min-w-0 flex-1 self-stretch"
                 minlength="2"
@@ -976,7 +976,7 @@
       />
       {#if visibleBookHandoffSummaries.length > 0}<div
           data-librarr-handoff-banner
-          class="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-secondary-500/30 preset-tonal-secondary p-3 text-sm"
+          class="mt-4 flex flex-wrap items-center gap-2 rounded-container preset-tonal-secondary p-3 text-sm"
         >
           <Check size={16} class="shrink-0 text-secondary-700-300" aria-hidden="true" />
           <div class="min-w-0 flex-1">
@@ -986,7 +986,7 @@
         </div>{/if}
       {#if book && librarrQueryDetached}<div
           data-librarr-detached-notice
-          class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-surface-200-800/80 preset-tonal-surface p-3 text-sm"
+          class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-container bg-surface-500/10 p-3 text-sm"
         >
           <span class="text-reflow min-w-0 flex-1 basis-[10rem] text-surface-700-300"
             >Searching outside <strong class="font-medium text-surface-950-50">{book.title}</strong>. Only adding this book will shortlist it.</span
@@ -1093,9 +1093,9 @@
         </div>
       {/if}
       {#if librarrResults.length}
-        {#if allHighConfidenceLibrarrResults.length > 1 && highConfidenceLibrarrResults.length > 0}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence {highConfidenceLibrarrResults.length === 1 ? "match" : "matches"}</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" aria-label="Add high-confidence matches to Librarr" onclick={() => void addHighConfidenceLibrarrResults()} aria-disabled={waitlistDisabled || librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
+        {#if allHighConfidenceLibrarrResults.length > 1 && highConfidenceLibrarrResults.length > 0}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 preset-tonal-primary p-3 text-sm rounded-container"><span><strong>{highConfidenceLibrarrResults.length} high-confidence {highConfidenceLibrarrResults.length === 1 ? "match" : "matches"}</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" aria-label="Add high-confidence matches to Librarr" onclick={() => void addHighConfidenceLibrarrResults()} aria-disabled={waitlistDisabled || librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
         {#if librarrWaitlistAllowed && book}<div
-            class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-surface-200-800/80 preset-tonal-surface p-3 text-sm"
+            class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-container bg-surface-500/10 p-3 text-sm"
           >
             <span class="text-reflow text-surface-700-300"
               >Don’t see the right {waitlistFormatLabel} edition?</span
@@ -1141,7 +1141,7 @@
               >
                 <BookOpen
                   size={22}
-                  class="text-surface-600-400"
+                  class="text-surface-700-300"
                   aria-hidden="true"
                 />
                 {#if cover}<img
@@ -1175,10 +1175,10 @@
                   {resultAuthor(result)}
                 </p>
                 <span
-                  class="mt-1 block text-xs capitalize text-surface-600-400"
+                  class="mt-1 block text-xs capitalize text-surface-700-300"
                   >{resultFormat(result)}</span
                 >
-                {#if resultScore(result) !== null}<span class="mt-1 block text-xs text-primary-600-400">Librarr match {resultScore(result)}/100</span>{/if}
+                {#if resultScore(result) !== null}<span class="mt-1 block text-xs text-primary-700-300">Librarr match {resultScore(result)}/100</span>{/if}
               </div>
               <button
                 type="button"

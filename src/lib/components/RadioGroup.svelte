@@ -60,7 +60,7 @@
 		selectOnMove = false,
 		clearable = false,
 		clearOnReselect,
-		activeClass = 'preset-filled-primary-500',
+		activeClass = 'preset-filled-secondary-500',
 		inactiveClass = 'preset-tonal-surface',
 		focusClass = 'focus-ring',
 		buttonClass = 'btn btn-sm btn-reflow min-h-10 min-w-0',

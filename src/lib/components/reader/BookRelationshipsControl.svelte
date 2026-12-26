@@ -294,7 +294,7 @@
       <span
         data-book-relationship-pill={rel.id}
         data-relationship-display-type={rel.display_type}
-        class="inline-flex max-w-full items-center gap-1 rounded-full border border-secondary-500/40 preset-tonal-secondary pl-2.5 pr-1 py-0.5 text-xs"
+        class="inline-flex max-w-full items-center gap-1 rounded-full preset-tonal-secondary pl-2.5 pr-1 py-0.5 text-xs"
       >
         {#if canOpen(rel.related_book)}
           <button
@@ -339,7 +339,7 @@
       aria-label={resolvedRelationships.length > 0
         ? `Manage ${resolvedRelationships.length} book links for ${target.title}`
         : `Add book link for ${target.title}`}
-      class="btn btn-xs btn-reflow min-h-9 gap-1 border border-surface-400-600/40 preset-tonal-surface"
+      class="btn btn-xs btn-reflow min-h-9 gap-1 preset-tonal-surface"
       onclick={toggleOpen}
     >
       <Link2 size={13} aria-hidden="true" />
@@ -352,7 +352,7 @@
   </div>
 
   {#if errorMessage && !open}
-    <p role="alert" class="text-xs font-medium text-error-600-400">
+    <p role="alert" class="text-xs font-medium text-error-700-300">
       {errorMessage}
     </p>
   {/if}
@@ -362,7 +362,7 @@
     <form
       aria-label={`Add book link for ${target.title}`}
       data-book-relationships-panel={`${target.kind}-${target.id}`}
-      class="mt-1 flex flex-col gap-2 rounded-xl border border-surface-400-600/40 preset-tonal-surface p-3 text-xs"
+      class="mt-1 flex flex-col gap-2 rounded-container bg-surface-500/10 p-3 text-xs"
       onkeydown={handlePanelKeydown}
       onsubmit={handleAddRelationship}
     >
@@ -386,7 +386,7 @@
 
       <div class="grid gap-2 sm:grid-cols-2">
         <label class="flex flex-col gap-1">
-          <span class="text-[11px] font-medium text-surface-700-300">
+          <span class="text-xs font-medium text-surface-700-300">
             Relationship type
           </span>
           <select
@@ -402,7 +402,7 @@
         </label>
 
         <label class="flex flex-col gap-1">
-          <span class="text-[11px] font-medium text-surface-700-300">
+          <span class="text-xs font-medium text-surface-700-300">
             Search library &amp; shortlist
           </span>
           <input
@@ -419,29 +419,29 @@
       <div
         role="group"
         aria-label={`Matching books to link with ${target.title}`}
-        class="flex max-h-36 flex-col gap-1 overflow-y-auto rounded-lg border border-surface-400-600/30 p-1.5"
+        class="flex max-h-36 flex-col gap-1 overflow-y-auto rounded-container p-1.5 bg-surface-500/10"
       >
         {#if booksState === "loading"}
-          <p role="status" class="px-2 py-1 text-[11px] text-surface-600-400">
+          <p role="status" class="px-2 py-1 text-xs text-surface-700-300">
             Loading books…
           </p>
         {:else if booksState === "failed"}
           <div class="flex flex-wrap items-center justify-between gap-2 px-2 py-1">
-            <p role="alert" class="text-[11px] font-medium text-error-600-400">
+            <p role="alert" class="text-xs font-medium text-error-700-300">
               Books could not be loaded.
             </p>
             <button
               type="button"
               data-book-relationships-retry={`${target.kind}-${target.id}`}
               aria-label={`Retry loading books to link with ${target.title}`}
-              class="btn btn-xs min-h-8 border border-surface-400-600/40 preset-tonal-surface"
+              class="btn btn-xs min-h-8 preset-tonal-surface"
               onclick={() => void handleRetryLoadLinkableBooks()}
             >
               Retry
             </button>
           </div>
         {:else if filteredBooks.length === 0}
-          <p class="px-2 py-1 text-[11px] text-surface-600-400">
+          <p class="px-2 py-1 text-xs text-surface-700-300">
             No matching books in your library or shortlist.
           </p>
         {:else}
@@ -466,10 +466,10 @@
               <span class="min-w-0 truncate">
                 <span class="truncate">{option.title}</span>
                 {#if option.author}
-                  <span class="text-surface-600-400"> · {option.author}</span>
+                  <span class="text-surface-700-300"> · {option.author}</span>
                 {/if}
               </span>
-              <span class="shrink-0 rounded-full border border-surface-400-600/40 px-1.5 py-0.5 text-[10px]">
+              <span class="shrink-0 rounded-full px-1.5 py-0.5 text-xs bg-surface-500/10">
                 {option.kind === "read" ? "Read" : "Shortlist"}
               </span>
             </button>
@@ -478,7 +478,7 @@
       </div>
 
       <label class="flex flex-col gap-1">
-        <span class="text-[11px] font-medium text-surface-700-300">
+        <span class="text-xs font-medium text-surface-700-300">
           Optional note (up to {MAX_BOOK_RELATIONSHIP_NOTE_LENGTH} characters)
         </span>
         <input
@@ -493,7 +493,7 @@
       </label>
 
       {#if errorMessage}
-        <p role="alert" class="text-xs font-medium text-error-600-400">
+        <p role="alert" class="text-xs font-medium text-error-700-300">
           {errorMessage}
         </p>
       {/if}

@@ -173,7 +173,7 @@
     <span
       data-book-award-badge={`${scope}-${itemId}-${award.id}`}
       data-award-honor-level={award.honor_level}
-      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-lg border border-warning-500/45 px-2.5 py-1 text-xs font-medium preset-tonal-warning text-warning-950-50"
+      class="inline-flex min-h-9 max-w-full items-center gap-1 rounded-container px-2.5 py-1 text-xs font-medium preset-tonal-warning text-warning-950-50"
     >
       <span class="truncate max-w-56">{formatAwardBadgeText(award)}</span>
     </span>
@@ -188,10 +188,10 @@
     aria-label={hasAwards
       ? `Manage awards for ${bookTitle}`
       : `Add award for ${bookTitle}`}
-    class={`btn btn-xs btn-reflow min-h-9 border ${
+    class={`btn btn-xs btn-reflow min-h-9 ${
       editorOpen
-        ? "border-primary-500/60 preset-tonal-primary"
-        : "border-surface-400-600/40 preset-tonal-surface"
+        ? "preset-tonal-primary"
+        : "preset-tonal-surface"
     }`}
     onclick={() => (editorOpen ? void closeEditor() : openEditorForNew())}
   >
@@ -205,19 +205,19 @@
     novalidate
     aria-label={`Book awards for ${bookTitle}`}
     data-book-award-form={`${scope}-${itemId}`}
-    class="mt-2 grid w-full gap-2.5 rounded-xl border border-surface-300-700/50 bg-surface-100-900/60 p-3 text-xs"
+    class="mt-2 grid w-full gap-2.5 rounded-container bg-surface-500/10 p-3 text-xs"
     onkeydown={handleFormKeydown}
     onsubmit={(event) => void handleSubmit(event)}
   >
     {#if hasAwards}
       <div class="grid gap-1.5">
-        <span class="text-[11px] font-semibold text-surface-700-300">
+        <span class="text-xs font-semibold text-surface-700-300">
           Saved awards
         </span>
         <ul class="grid gap-1.5" data-book-award-list={`${scope}-${itemId}`}>
           {#each normalizedAwards as award (award.id)}
             <li
-              class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-surface-300-700/50 bg-surface-50-950/60 px-2.5 py-1.5"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-container bg-surface-500/10 px-2.5 py-1.5"
             >
               <span class="min-w-0 flex-1 text-xs font-medium">
                 {formatAwardBadgeText(award)}
@@ -228,7 +228,7 @@
                   data-book-award-edit={`${scope}-${itemId}-${award.id}`}
                   aria-disabled={pending}
                   aria-label={`Edit ${award.award_name} award for ${bookTitle}`}
-                  class="btn btn-xs btn-reflow min-h-8 border border-surface-400-600/40 preset-tonal-surface"
+                  class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
                   onclick={() => openEditorForAward(award)}
                 >
                   Edit
@@ -238,7 +238,7 @@
                   data-book-award-delete={`${scope}-${itemId}-${award.id}`}
                   aria-disabled={pending}
                   aria-label={`Remove ${award.award_name} award for ${bookTitle}`}
-                  class="btn btn-xs btn-reflow min-h-8 border border-error-500/50 preset-tonal-error"
+                  class="btn btn-xs btn-reflow min-h-8 border-error-500/50 preset-tonal-error"
                   onclick={() => void handleDelete(award.id)}
                 >
                   Remove
@@ -254,7 +254,7 @@
       <div class="min-w-44 flex-[2]">
         <label
           for={`award-name-${scope}-${itemId}`}
-          class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+          class="mb-1 block text-xs font-semibold text-surface-700-300"
         >
           Award name
         </label>
@@ -273,7 +273,7 @@
       <div class="min-w-24 flex-1">
         <label
           for={`award-year-${scope}-${itemId}`}
-          class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+          class="mb-1 block text-xs font-semibold text-surface-700-300"
         >
           Year (optional)
         </label>
@@ -295,7 +295,7 @@
       <div class="min-w-32 flex-1">
         <label
           for={`award-honor-${scope}-${itemId}`}
-          class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+          class="mb-1 block text-xs font-semibold text-surface-700-300"
         >
           Honor level
         </label>
@@ -314,7 +314,7 @@
       <div class="min-w-44 flex-[2]">
         <label
           for={`award-category-${scope}-${itemId}`}
-          class="mb-1 block text-[11px] font-semibold text-surface-700-300"
+          class="mb-1 block text-xs font-semibold text-surface-700-300"
         >
           Category (optional)
         </label>
@@ -334,7 +334,7 @@
     {#if effectiveError}
       <p
         role="alert"
-        class="text-[11px] font-medium leading-4 text-error-600-400"
+        class="text-xs font-medium leading-4 text-error-700-300"
       >
         {effectiveError}
       </p>
@@ -346,7 +346,7 @@
           type="button"
           data-book-award-new={`${scope}-${itemId}`}
           aria-disabled={pending}
-          class="btn btn-xs btn-reflow min-h-9 border border-surface-400-600/40 preset-tonal-surface"
+          class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
           onclick={() => {
             if (!pending) resetDraft();
           }}
@@ -358,7 +358,7 @@
         type="button"
         data-book-award-cancel={`${scope}-${itemId}`}
         aria-disabled={pending}
-        class="btn btn-xs btn-reflow min-h-9 border border-surface-400-600/40 preset-tonal-surface"
+        class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
         onclick={() => void closeEditor()}
       >
         Cancel
@@ -368,7 +368,7 @@
         data-book-award-save={`${scope}-${itemId}`}
         aria-disabled={pending}
         aria-busy={pending}
-        class="btn btn-xs btn-reflow min-h-9 border border-primary-500/60 preset-filled-primary-500"
+        class="btn btn-xs btn-reflow min-h-9 preset-filled-primary-500"
       >
         {pending
           ? "Saving..."

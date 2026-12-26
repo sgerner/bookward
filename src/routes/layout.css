@@ -22,6 +22,8 @@
 @import './theme-calibration.css';
 
 @theme {
+	/* Smallest text in the app; Tailwind's 12px default is hard to read on the gradient. */
+	--text-xs: 0.8125rem;
 	--animate-spin: spin 1s linear 5;
 }
 
@@ -32,6 +34,10 @@
 	input[type='file'] {
 		min-width: 0;
 		max-width: 100%;
+	}
+
+	.badge-sm {
+		font-size: var(--text-xs);
 	}
 
 	/* Skeleton leaves selects unpadded; px-* utilities still override this. */
@@ -184,6 +190,19 @@ html:has([data-sticky-shell]) {
 		color-mix(in oklab, var(--color-surface-700) 75%, black),
 		color-mix(in oklab, var(--color-surface-100) 85%, white)
 	);
+	/* Page glow: each theme colour at full chroma, with lightness capped so text on it stays readable. */
+	--glow-primary: light-dark(
+		oklch(from var(--color-primary-500) max(l, 0.79) c h),
+		oklch(from var(--color-primary-500) min(l, 0.46) c h)
+	);
+	--glow-secondary: light-dark(
+		oklch(from var(--color-secondary-500) max(l, 0.79) c h),
+		oklch(from var(--color-secondary-500) min(l, 0.46) c h)
+	);
+	--glow-tertiary: light-dark(
+		oklch(from var(--color-tertiary-500) max(l, 0.79) c h),
+		oklch(from var(--color-tertiary-500) min(l, 0.46) c h)
+	);
 	/* Quieter edge for text fields and selects; surface-500 still clears 3:1 in every theme. */
 	--field-border: var(--color-surface-500);
 	--control-border-strong: light-dark(
@@ -287,6 +306,15 @@ html:has([data-sticky-shell]) {
 @utility checkbox-sm {
 	height: --spacing(4);
 	width: --spacing(4);
+}
+
+/* Quiet buttons are tinted glass, so the gradient shows through instead of black or white boxes. */
+:is(.btn, .badge).preset-tonal-surface:not([class*='hover:preset']:hover) {
+	background-color: color-mix(
+		in oklab,
+		color-mix(in oklab, var(--color-surface-50-950) 80%, var(--color-surface-500)) 70%,
+		transparent
+	);
 }
 
 /* Resting >= 3:1 boundaries on form fields (SC 1.4.11, G209). */

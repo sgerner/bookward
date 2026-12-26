@@ -15024,10 +15024,10 @@
     toastKey: `${undoBanner?.key ?? ""}:${transientNotice?.id ?? ""}`,
     viewKey: activeView,
   }}
-  class="relative isolate flex min-h-screen flex-col overflow-x-clip text-surface-900-100 before:pointer-events-none before:fixed before:inset-0 before:-z-10 before:content-[''] before:bg-[radial-gradient(circle_at_14%_2%,_color-mix(in_oklab,_var(--color-primary-500)_72%,_transparent)_0%,_transparent_36%),radial-gradient(circle_at_86%_8%,_color-mix(in_oklab,_var(--color-secondary-500)_60%,_transparent)_0%,_transparent_32%),radial-gradient(circle_at_52%_100%,_color-mix(in_oklab,_var(--color-tertiary-500)_64%,_transparent)_0%,_transparent_44%)] before:opacity-70 after:pointer-events-none after:fixed after:inset-0 after:-z-10 after:content-[''] after:bg-[linear-gradient(118deg,_transparent_0%,_color-mix(in_oklab,_var(--color-primary-500)_22%,_transparent)_42%,_transparent_68%),linear-gradient(180deg,_transparent_50%,_color-mix(in_oklab,_var(--color-secondary-500)_18%,_transparent)_100%)] after:opacity-90 dark:before:opacity-90 dark:after:opacity-100"
+  class="relative isolate flex min-h-screen flex-col overflow-x-clip text-surface-900-100 before:pointer-events-none before:fixed before:inset-0 before:-z-10 before:content-[''] before:bg-[radial-gradient(circle_at_14%_2%,_color-mix(in_oklab,_var(--glow-primary)_72%,_transparent)_0%,_transparent_36%),radial-gradient(circle_at_86%_8%,_color-mix(in_oklab,_var(--glow-secondary)_60%,_transparent)_0%,_transparent_32%),radial-gradient(circle_at_52%_100%,_color-mix(in_oklab,_var(--glow-tertiary)_64%,_transparent)_0%,_transparent_44%)] before:opacity-70 after:pointer-events-none after:fixed after:inset-0 after:-z-10 after:content-[''] after:bg-[linear-gradient(118deg,_transparent_0%,_color-mix(in_oklab,_var(--glow-primary)_22%,_transparent)_42%,_transparent_68%),linear-gradient(180deg,_transparent_50%,_color-mix(in_oklab,_var(--glow-secondary)_18%,_transparent)_100%)] after:opacity-90 dark:before:opacity-90 dark:after:opacity-100"
 >
   <header
-    class="sticky top-0 z-40 border-b border-primary-500/15 preset-filled-surface-50-950 shadow-lg shadow-primary-500/5 backdrop-blur-xl"
+    class="sticky top-0 z-40 bg-surface-50-950/70 text-surface-950-50 backdrop-blur-xl"
   >
     <div
       class="header-reflow relative mx-auto flex min-h-16 max-w-7xl flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2 sm:px-6 lg:gap-x-6 lg:px-8"
@@ -15049,7 +15049,7 @@
       >
         {#each navItems as item}{@const Icon = item.icon}<button
             type="button"
-            class={`btn btn-sm min-h-11 disabled:pointer-events-none disabled:opacity-45 ${activeView === item.id ? "preset-filled-primary-500" : "preset-tonal-surface text-surface-700-300"}`}
+            class={`btn btn-sm min-h-11 disabled:pointer-events-none disabled:opacity-45 ${activeView === item.id ? "preset-filled-secondary-500" : "text-surface-800-200 hover:bg-surface-500/20"}`}
             aria-current={activeView === item.id ? "page" : undefined}
             disabled={restoreFenced && item.id !== "settings"}
             onclick={() => go(item.id)}
@@ -15178,7 +15178,7 @@
                   </span>
                   <div class="min-w-0 flex-1">
                     <p
-                      class="mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] text-success-600-400"
+                      class="mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] text-success-700-300"
                     >
                       All set
                     </p>
@@ -15397,7 +15397,7 @@
                       </span>
                       <div class="min-w-0 flex-1">
                         <p
-                          class={`mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] ${formIsError ? "text-error-600-400" : formIsPending ? "text-secondary-600-400" : "text-success-600-400"}`}
+                          class={`mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] ${formIsError ? "text-error-700-300" : formIsPending ? "text-secondary-700-300" : "text-success-700-300"}`}
                         >
                           {transientNotice.heading}
                         </p>
@@ -15627,7 +15627,7 @@
         {#snippet searchBox()}
               <div class="input flex min-h-11 w-full min-w-0 items-center gap-1 px-0! py-0! sm:min-w-44 sm:flex-1">
                 <label class="flex min-h-11 min-w-0 flex-1 cursor-text items-center gap-2 self-stretch pl-3 pr-2">
-                  <Search size={17} class="shrink-0 text-surface-600-400" />
+                  <Search size={17} class="shrink-0 text-surface-700-300" />
                   <input
                     value={viewSearch}
                     oninput={(event) => setSearchForView(view, event.currentTarget.value)}
@@ -15644,7 +15644,7 @@
                     data-semantic-search-toggle
                     aria-pressed={isSemanticSearch}
                     aria-label={isSemanticSearch ? "Semantic mood search enabled; switch to literal text search" : "Switch to semantic mood search"}
-                    class={`focus-ring btn mr-1.5 min-h-8 shrink-0 gap-1.5 px-2.5 text-xs font-medium ${isSemanticSearch ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                    class={`focus-ring btn mr-1.5 min-h-8 shrink-0 gap-1.5 px-2.5 text-xs font-medium ${isSemanticSearch ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
                     onclick={() => toggleSearchModeForView(view)}
                   >
                     <Sparkles size={14} aria-hidden="true" />
@@ -15701,7 +15701,7 @@
                       class="input mt-1 min-h-11 w-full px-2.5 text-center preset-tonal-surface"
                     />
                   </label>
-                  <span class="flex min-h-11 items-center text-xs text-surface-600-400" aria-hidden="true">–</span>
+                  <span class="flex min-h-11 items-center text-xs text-surface-700-300" aria-hidden="true">–</span>
                   <label class="block min-w-0 flex-1 text-xs font-medium text-surface-700-300 sm:w-24 sm:flex-none">
                     <span>To year<span class="sr-only"> {view === "saved" ? "for shortlist" : "for books"}</span></span>
                     <input
@@ -15786,7 +15786,7 @@
                   <button
                     type="button"
                     data-upcoming-calendar-export
-                    class="btn btn-sm btn-reflow min-h-11 shrink-0 gap-1.5 border border-surface-400-600/40 preset-tonal-surface"
+                    class="btn btn-sm btn-reflow min-h-11 shrink-0 gap-1.5 preset-tonal-surface"
                     aria-disabled={upcomingCalendarExporting || undefined}
                     aria-busy={upcomingCalendarExporting}
                     onclick={() =>
@@ -15841,10 +15841,10 @@
                   type="button"
                   data-translated-only-filter
                   aria-pressed={viewTranslatedOnly}
-                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${
                     viewTranslatedOnly
-                      ? "border-primary-500/60 preset-tonal-primary"
-                      : "border-surface-400-600/40 preset-tonal-surface"
+                      ? "preset-tonal-primary"
+                      : "preset-tonal-surface"
                   }`}
                   onclick={() => {
                     if (view === "saved") {
@@ -15941,10 +15941,10 @@
                         type="button"
                         data-setting-place-pill={opt.value}
                         aria-pressed={active}
-                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                        class={`btn btn-xs btn-reflow min-h-9 ${
                           active
-                            ? "border-primary-500/70 preset-filled-primary-500"
-                            : "border-surface-400-600/40 preset-tonal-surface"
+                            ? "border-secondary-500/70 preset-filled-secondary-500"
+                            : "preset-tonal-surface"
                         }`}
                         onclick={() => toggleSettingPlaceForView(view, opt.value)}
                       >
@@ -15956,7 +15956,7 @@
                         type="button"
                         data-setting-place-pill={activeSettingPlace.trim()}
                         aria-pressed={true}
-                        class="btn btn-xs btn-reflow min-h-9 border border-primary-500/70 preset-filled-primary-500"
+                        class="btn btn-xs btn-reflow min-h-9 border-secondary-500/70 preset-filled-secondary-500"
                         onclick={() =>
                           toggleSettingPlaceForView(view, activeSettingPlace.trim())}
                       >
@@ -15983,10 +15983,10 @@
                         type="button"
                         data-setting-period-pill={opt.value}
                         aria-pressed={active}
-                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                        class={`btn btn-xs btn-reflow min-h-9 ${
                           active
-                            ? "border-primary-500/70 preset-filled-primary-500"
-                            : "border-surface-400-600/40 preset-tonal-surface"
+                            ? "border-secondary-500/70 preset-filled-secondary-500"
+                            : "preset-tonal-surface"
                         }`}
                         onclick={() => toggleSettingPeriodForView(view, opt.value)}
                       >
@@ -15998,7 +15998,7 @@
                         type="button"
                         data-setting-period-pill={activeSettingPeriod.trim()}
                         aria-pressed={true}
-                        class="btn btn-xs btn-reflow min-h-9 border border-primary-500/70 preset-filled-primary-500"
+                        class="btn btn-xs btn-reflow min-h-9 border-secondary-500/70 preset-filled-secondary-500"
                         onclick={() =>
                           toggleSettingPeriodForView(view, activeSettingPeriod.trim())}
                       >
@@ -16122,7 +16122,7 @@
               {@render savedViews()}
             </FilterSlot>
             <FilterSlot show={shortlistPanel === "export"} id="shortlist-panel-export">
-              <section aria-label="Print and export" class="flex flex-wrap items-center gap-2 rounded-2xl border border-surface-300-700/70 bg-surface-50-950/90 p-4">
+              <section aria-label="Print and export" class="flex flex-wrap items-center gap-2 rounded-container bg-surface-50-950/60 p-4">
                 <button
                   type="button"
                   data-shortlist-print-checklist-btn
@@ -16249,7 +16249,7 @@
                 {/if}
             </div>
             <FilterSlot show={shortlistFilterMenuOpen} id="shortlist-filter-menu">
-              <div class="flex flex-col gap-4 rounded-2xl border border-surface-200-800 p-4">
+              <div class="flex flex-col gap-4 rounded-container p-4 bg-surface-500/10">
                 {#each SHORTLIST_FILTER_GROUPS as group (group.label)}
                   <div role="group" aria-label={`Show ${group.label.toLowerCase()} filters`}>
                     <p class="mb-2 text-xs font-medium text-surface-700-300">{group.label}</p>
@@ -16409,10 +16409,10 @@
                   type="button"
                   data-shortlist-owned-only
                   aria-pressed={savedOwnedOnly}
-                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${
                     savedOwnedOnly
-                      ? "border-primary-500/60 preset-tonal-primary"
-                      : "border-surface-400-600/40 preset-tonal-surface"
+                      ? "preset-tonal-primary"
+                      : "preset-tonal-surface"
                   }`}
                   onclick={() => setSavedOwnedOnly(!savedOwnedOnly)}
                 >
@@ -16422,10 +16422,10 @@
                   type="button"
                   data-shortlist-on-loan-only
                   aria-pressed={savedOnLoanOnly}
-                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${
                     savedOnLoanOnly
                       ? "border-warning-500/60 preset-tonal-warning"
-                      : "border-surface-400-600/40 preset-tonal-surface"
+                      : "preset-tonal-surface"
                   }`}
                   onclick={() => setSavedOnLoanOnly(!savedOnLoanOnly)}
                 >
@@ -16435,10 +16435,10 @@
                   type="button"
                   data-shortlist-on-hold-only
                   aria-pressed={savedOnHoldOnly}
-                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${
                     savedOnHoldOnly
-                      ? "border-primary-500/60 preset-tonal-primary"
-                      : "border-surface-400-600/40 preset-tonal-surface"
+                      ? "preset-tonal-primary"
+                      : "preset-tonal-surface"
                   }`}
                   onclick={() => setSavedOnHoldOnly(!savedOnHoldOnly)}
                 >
@@ -16503,7 +16503,7 @@
                 {#if shortlistShelfAuditSummary}
                   <div
                     data-shortlist-shelf-audit-summary
-                    class="flex w-full flex-wrap items-center gap-2 rounded-lg border border-surface-300-700/50 bg-surface-100-900/60 px-3 py-1.5 text-xs text-surface-700-300"
+                    class="flex w-full flex-wrap items-center gap-2 rounded-container bg-surface-500/10 px-3 py-1.5 text-xs text-surface-700-300"
                   >
                     <span class="font-semibold text-surface-900-100">
                       Shelf audit ({savedShelfLocationFilter.trim()}):
@@ -16572,16 +16572,16 @@
                     data-shortlist-pace-filters
                     class="flex flex-wrap items-center gap-1.5"
                   >
-                    <span class="text-xs font-medium text-surface-700-300">Pace:</span>
+                    <span class="text-xs font-medium text-surface-800-200">Pace:</span>
                     {#each PACE_OPTIONS as opt (opt.value)}
                       <button
                         type="button"
                         data-shortlist-pace-pill={opt.value}
                         aria-pressed={savedPace === opt.value}
-                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                        class={`btn btn-xs btn-reflow min-h-9 ${
                           savedPace === opt.value
-                            ? "border-primary-500/70 preset-filled-primary-500"
-                            : "border-surface-400-600/40 preset-tonal-surface"
+                            ? "border-secondary-500/70 preset-filled-secondary-500"
+                            : "preset-tonal-surface"
                         }`}
                         onclick={() => toggleSavedPace(opt.value)}
                       >
@@ -16597,17 +16597,17 @@
                     data-shortlist-mood-filters
                     class="flex flex-wrap items-center gap-1.5"
                   >
-                    <span class="text-xs font-medium text-surface-700-300">Moods:</span>
+                    <span class="text-xs font-medium text-surface-800-200">Moods:</span>
                     {#each MOOD_OPTIONS as opt (opt.value)}
                       {@const active = savedMoods.includes(opt.value)}
                       <button
                         type="button"
                         data-shortlist-mood-pill={opt.value}
                         aria-pressed={active}
-                        class={`btn btn-xs btn-reflow min-h-9 border ${
+                        class={`btn btn-xs btn-reflow min-h-9 ${
                           active
-                            ? "border-primary-500/70 preset-filled-primary-500"
-                            : "border-surface-400-600/40 preset-tonal-surface"
+                            ? "border-secondary-500/70 preset-filled-secondary-500"
+                            : "preset-tonal-surface"
                         }`}
                         onclick={() => toggleSavedMood(opt.value)}
                       >
@@ -16639,10 +16639,10 @@
                           type="button"
                           data-shortlist-missing-pill="any"
                           aria-pressed={savedMissingMetadata === "any"}
-                          class={`btn btn-xs btn-reflow min-h-9 border tabular-nums ${
+                          class={`btn btn-xs btn-reflow min-h-9 tabular-nums ${
                             savedMissingMetadata === "any"
-                              ? "border-primary-500/70 preset-filled-primary-500"
-                              : "border-surface-400-600/40 preset-tonal-surface"
+                              ? "border-secondary-500/70 preset-filled-secondary-500"
+                              : "preset-tonal-surface"
                           }`}
                           onclick={() => {
                             savedMissingMetadata =
@@ -16658,10 +16658,10 @@
                             type="button"
                             data-shortlist-missing-pill={opt.field}
                             aria-pressed={active}
-                            class={`btn btn-xs btn-reflow min-h-9 border tabular-nums ${
+                            class={`btn btn-xs btn-reflow min-h-9 tabular-nums ${
                               active
-                                ? "border-primary-500/70 preset-filled-primary-500"
-                                : "border-surface-400-600/40 preset-tonal-surface"
+                                ? "border-secondary-500/70 preset-filled-secondary-500"
+                                : "preset-tonal-surface"
                             }`}
                             onclick={() => {
                               savedMissingMetadata = active ? "" : opt.field;
@@ -16743,7 +16743,7 @@
             style:opacity={discoverPanel.current}
           >
             <div class="min-h-0 min-w-0" class:overflow-hidden={discoverPanel.current < 1}>
-              <div class="mb-5 rounded-2xl border border-surface-200-800 p-4 sm:p-5">
+              <div class="mb-5 rounded-container p-4 sm:p-5 bg-surface-50-950/60">
                 {@render searchControls()}
               </div>
               {@render savedViews()}
@@ -16756,10 +16756,10 @@
           <section
             aria-label="Active tag filters"
             data-shortlist-active-tag-bar
-            class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-surface-200-800 preset-tonal-surface px-4 py-2 text-sm text-surface-700-300"
+            class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-container bg-surface-50-950/60 px-4 py-2 text-sm text-surface-800-200"
           >
             <div class="flex min-w-0 flex-wrap items-center gap-2">
-              <p class="shrink-0 text-xs font-medium text-surface-700-300">
+              <p class="shrink-0 text-xs font-medium text-surface-800-200">
                 Showing {shortlistBooks.length} {shortlistBooks.length === 1 ? "book" : "books"}
               </p>
               {#each savedSelectedTags as includedTag (includedTag)}
@@ -16790,7 +16790,7 @@
             <button
               type="button"
               data-clear-shortlist-tag
-              class="focus-ring inline-flex min-h-11 shrink-0 items-center px-2 text-xs font-medium text-primary-600-400 hover:underline"
+              class="focus-ring inline-flex min-h-11 shrink-0 items-center px-2 text-xs font-medium text-primary-700-300 hover:underline"
               onclick={clearSavedTagFilters}
             >{savedSelectedTags.length + savedExcludedTags.length > 1 ? "Clear tags" : "Clear tag"}</button>
           </section>
@@ -16816,7 +16816,7 @@
           <section
             aria-label="Excluded genres"
             data-excluded-genres-bar
-            class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-surface-200-800 preset-tonal-surface px-4 py-2"
+            class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-container bg-surface-500/10 px-4 py-2"
           >
             <div class="flex min-w-0 flex-wrap items-center gap-2">
               <span class="text-xs font-medium text-surface-700-300">Excluding:</span>
@@ -16961,7 +16961,7 @@
             <button
               type="button"
               data-clear-source-filter
-              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
               onclick={() => selectDiscoverSource(null)}
             >
               Clear source
@@ -17000,7 +17000,7 @@
             <button
               type="button"
               data-clear-similar-filter
-              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
               onclick={() => selectDiscoverSimilar(null)}
             >
               Clear similar filter
@@ -17026,7 +17026,7 @@
               <button
                 type="button"
                 data-semantic-settings-link
-                class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+                class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
                 onclick={goToEmbeddingSettings}
               >
                 Open Settings
@@ -17035,7 +17035,7 @@
             <button
               type="button"
               data-semantic-switch-literal
-              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
               onclick={() => setSearchModeForView(view, "literal")}
             >
               Switch to literal search
@@ -17057,7 +17057,7 @@
             <button
               type="button"
               data-manage-followed-authors
-              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
               onclick={goToFollowedAuthorsSettings}
             >
               Manage followed authors in Settings
@@ -17089,7 +17089,7 @@
                   type="button"
                   data-dnf-revisit-filter
                   aria-pressed={dnfRevisitLaterOnly}
-                  class={`btn btn-sm min-h-9 ${dnfRevisitLaterOnly ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                  class={`btn btn-sm min-h-9 ${dnfRevisitLaterOnly ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
                   onclick={() => (dnfRevisitLaterOnly = !dnfRevisitLaterOnly)}
                 >
                   Revisit later
@@ -17110,7 +17110,7 @@
           <section
             bind:this={digestReviewSectionEl}
             in:fade={{ duration: motionDuration(260) }}
-            class="mb-6 flex flex-col gap-4 border border-secondary-500/25 preset-tonal-secondary p-4 sm:flex-row sm:items-center sm:justify-between"
+            class="mb-6 flex flex-col gap-4 preset-tonal-secondary p-4 sm:flex-row sm:items-center sm:justify-between rounded-container"
             aria-label="Digest review"
           >
             <div class="flex items-start gap-3">
@@ -17139,7 +17139,7 @@
         {#if viewInitialLoading && viewVisibleBooks.length > 0}
           <p
             aria-hidden="true"
-            class="mb-3 flex items-center gap-2 text-xs font-medium text-surface-600-400"
+            class="mb-3 flex items-center gap-2 text-xs font-medium text-surface-700-300"
           >
             <RefreshCw size={13} class="animate-spin" />
             <span>{view === "decisions" ? "Updating past decisions…" : "Updating recommendations…"}</span>
@@ -17191,7 +17191,7 @@
             aria-label="Spotlight pick"
             data-shortlist-spotlight
             in:fade={{ duration: motionDuration(220) }}
-            class="mb-6 rounded-container border border-primary-500/25 preset-tonal-primary p-4 shadow-sm sm:p-5"
+            class="mb-6 rounded-container preset-tonal-primary p-4 shadow-sm sm:p-5"
           >
             <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
               <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-primary-700-300">
@@ -17208,7 +17208,7 @@
               </button>
             </div>
             <div class="flex flex-col items-start gap-4 sm:flex-row">
-              <div class="relative aspect-[2/3] w-24 shrink-0 overflow-hidden rounded-base border border-surface-300-700 bg-surface-200-800">
+              <div class="relative aspect-[2/3] w-24 shrink-0 overflow-hidden rounded-base bg-surface-500/10">
                 {#if spotlightBook.cover_url}
                   <img
                     class="h-full w-full object-cover"
@@ -17219,7 +17219,7 @@
                     onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
                   />
                 {:else}
-                  <div class="grid h-full w-full place-items-center text-surface-600-400">
+                  <div class="grid h-full w-full place-items-center text-surface-700-300">
                     <BookOpen size={24} aria-hidden="true" />
                   </div>
                 {/if}
@@ -17360,7 +17360,7 @@
                     data-release-month-heading={groupHeader.key}
                     class="text-lg font-semibold tracking-tight text-surface-950-50 sm:text-xl"
                   >{groupHeader.label}</h2>
-                  <span class="text-xs font-medium text-surface-600-400">
+                  <span class="text-xs font-medium text-surface-700-300">
                     {groupHeader.count} {groupHeader.count === 1 ? "book" : "books"}
                   </span>
                 </div>
@@ -17396,7 +17396,7 @@
                         />{/if}
                     </BookCoverTrigger>
               {#snippet bookStatus()}
-                  <span class="badge badge-sm preset-filled-primary-500 sm:hidden" title="Relative ranking score, not a probability or star rating">Rank {formattedRank}</span>
+                  <span class="badge badge-sm preset-filled-tertiary-500 sm:hidden" title="Relative ranking score, not a probability or star rating">Rank {formattedRank}</span>
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
                   {#if view === "decisions" && book.status === "dnf"}
                     {@const dnfReasonLabel = formatDnfReasonLabel(book.dnf_reason)}
@@ -17437,7 +17437,7 @@
                       onclick={() => leaveBookDetails(() => setSearchForView(view, seriesSearchTerm))}
                     >{book.series_label}</button>{/if}
                   {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => leaveBookDetails(() => setGenreForView(view, next ? canonicalGenreForView(view, genre) : ""))} />{/each}
-                  {#if savedWaitLabel && !(view === "saved" && shortlistSort === "custom")}<span data-saved-age class="text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
+                  {#if savedWaitLabel && !(view === "saved" && shortlistSort === "custom")}<span data-saved-age class="text-xs text-surface-700-300" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
                   {#if view === "discover" && !digestVisible && book.source_id != null && book.source_name && discoverSources.some((source) => source.id === book.source_id)}
                     {@const sourcePressed = effectiveDiscoverSourceId === book.source_id}
@@ -17445,7 +17445,7 @@
                       pressed={sourcePressed}
                       label={book.source_name}
                       ariaLabel={`${book.source_name} source filter`}
-                      activeClass="preset-filled-primary-500"
+                      activeClass="preset-filled-secondary-500"
                       inactiveClass="preset-tonal-primary"
                       onToggle={(next) => leaveBookDetails(() => selectDiscoverSource(next ? book.source_id : null))}
                     />
@@ -17484,12 +17484,12 @@
               {/snippet}
               {#snippet bookFacts()}
                   {#if book.narrator || book.translator}
-                    <div class="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-600-400" data-book-contributor-credits={book.id}>
+                    <div class="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-700-300" data-book-contributor-credits={book.id}>
                       {#if book.narrator}
                         <button
                           type="button"
                           data-narrator-search
-                          class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-sm text-left transition-colors hover:text-primary-600-400"
+                          class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-sm text-left transition-colors hover:text-primary-700-300"
                           aria-label={`Search books narrated by ${book.narrator}`}
                           onclick={() => leaveBookDetails(() => setSearchForView(view, book.narrator ?? ""))}
                         >Narrated by {book.narrator}</button>
@@ -17498,7 +17498,7 @@
                         <button
                           type="button"
                           data-translator-search
-                          class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-sm text-left transition-colors hover:text-primary-600-400"
+                          class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-sm text-left transition-colors hover:text-primary-700-300"
                           aria-label={`Search books translated by ${book.translator}`}
                           onclick={() => leaveBookDetails(() => setSearchForView(view, book.translator ?? ""))}
                         >Translated by {book.translator}</button>
@@ -17506,7 +17506,7 @@
                     </div>
                   {/if}
                   {#if book.original_language || book.country}
-                    <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-600-400" data-book-world-origin={book.id}>
+                    <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-700-300" data-book-world-origin={book.id}>
                       {#if book.original_language}<span>{book.original_language}</span>{/if}{#if book.original_language && book.country}<span aria-hidden="true"> · </span>{/if}{#if book.country}<span>{book.country}</span>{/if}
                     </div>
                   {/if}
@@ -17540,7 +17540,7 @@
                             title="Open Library narrative setting (read-only)"
                             class={`badge badge-sm border text-xs transition ${
                               placeActive
-                                ? "border-primary-500/70 preset-filled-primary-500"
+                                ? "border-secondary-500/70 preset-filled-secondary-500"
                                 : "border-secondary-500/30 preset-tonal-secondary hover:border-secondary-500/60"
                             }`}
                             onclick={() => leaveBookDetails(() => toggleSettingPlaceForView(view, place))}
@@ -17573,7 +17573,7 @@
                             title="Open Library historical period (read-only)"
                             class={`badge badge-sm border text-xs transition ${
                               periodActive
-                                ? "border-primary-500/70 preset-filled-primary-500"
+                                ? "border-secondary-500/70 preset-filled-secondary-500"
                                 : "border-tertiary-500/30 preset-tonal-tertiary hover:border-tertiary-500/60"
                             }`}
                             onclick={() => leaveBookDetails(() => toggleSettingPeriodForView(view, period))}
@@ -17600,7 +17600,7 @@
                   {#if matchedWarnings.length > 0 || savedContentWarnings}
                     <details
                       data-content-warning-badge={book.id}
-                      class="group/cw rounded-lg border border-warning-500/40 bg-warning-500/10 px-3 py-1.5 text-xs text-surface-900-100"
+                      class="group/cw rounded-container bg-warning-500/10 px-3 py-1.5 text-xs text-surface-900-100"
                     >
                       <summary
                         data-content-warning-toggle={book.id}
@@ -17623,7 +17623,7 @@
                             <p class="font-medium text-surface-700-300">Matched personal terms:</p>
                             <ul class="mt-1 flex flex-wrap gap-1.5" data-content-warning-matches={book.id}>
                               {#each matchedWarnings as term (term)}
-                                <li class="rounded-full border border-warning-500/40 bg-surface-50-950/70 px-2.5 py-0.5 text-xs font-medium text-surface-950-50">
+                                <li class="rounded-full bg-surface-500/10 px-2.5 py-0.5 text-xs font-medium text-surface-950-50">
                                   {term}
                                 </li>
                               {/each}
@@ -17655,7 +17655,7 @@
                     if (open !== isExpanded) toggleRecommendationDetails(book.id);
                   }}
                 >
-                  <summary class="flex min-h-10 cursor-pointer list-none items-center gap-2 font-medium text-primary-600-400">
+                  <summary class="flex min-h-10 cursor-pointer list-none items-center gap-2 font-medium text-primary-700-300">
                     <Sparkles size={15} /><span>{rationaleLabel}</span><ChevronDown size={15} class="ml-auto transition group-open/details:rotate-180" />
                   </summary>
                   <div>
@@ -17721,7 +17721,7 @@
                         labelClass="text-xs font-semibold text-surface-950-50"
                         error={noteError}
                         errorRole="alert"
-                        errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                        errorClass="text-xs font-medium leading-4 text-error-700-300"
                       >
                         {#snippet children(field)}
                           <textarea
@@ -17789,14 +17789,14 @@
                   {:else if savedNote}
                     <div
                       data-book-note-display={book.id}
-                      class="rounded-lg border border-surface-300-700/50 bg-surface-100-900/50 p-3"
+                      class="rounded-container bg-surface-500/10 p-3"
                     >
                       <div class="flex items-center justify-between gap-2">
-                        <span class="text-xs font-medium text-surface-600-400">Personal note</span>
+                        <span class="text-xs font-medium text-surface-700-300">Personal note</span>
                         <button
                           type="button"
                           data-edit-book-note={book.id}
-                          class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-600-400 hover:underline"
+                          class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-700-300 hover:underline"
                           aria-label={`Edit personal note for ${book.title}`}
                           onclick={() => void openBookNoteEditor(book)}
                         >Edit note</button>
@@ -17822,7 +17822,7 @@
                     method="POST"
                     action="?/decide"
                     data-dnf-reason-form={book.id}
-                    class="mt-2 space-y-2.5 rounded-lg border border-surface-300-700/70 bg-surface-100-900/70 p-3"
+                    class="mt-2 space-y-2.5 rounded-container bg-surface-500/10 p-3"
                     use:enhance={setPending(`dnf-${book.id}`, optimisticDecision)}
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
@@ -17837,7 +17837,7 @@
                           type="button"
                           data-dnf-reason-option={option.value}
                           aria-pressed={dnfDraftReason === option.value}
-                          class={`btn btn-sm min-h-9 px-2.5 text-xs ${dnfDraftReason === option.value ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                          class={`btn btn-sm min-h-9 px-2.5 text-xs ${dnfDraftReason === option.value ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
                           onclick={() => selectDnfDraftReason(option.value)}
                         >{option.label}</button>
                       {/each}
@@ -17998,7 +17998,7 @@
                 {#if view === "saved" && (book.tags ?? []).length > 0}
                   <ul class="flex flex-wrap gap-1.5" aria-label={`Tags for ${book.title}`} data-book-card-tags={book.id}>
                     {#each book.tags ?? [] as tag (tag)}
-                      <li class="rounded-lg border border-surface-300-700/70 px-2 py-0.5 text-xs text-surface-800-200">{tag}</li>
+                      <li class="rounded-container px-2 py-0.5 text-xs text-surface-800-200 bg-surface-500/10">{tag}</li>
                     {/each}
                   </ul>
                 {/if}
@@ -18100,7 +18100,7 @@
                               method="POST"
                               action="?/decide"
                               data-dnf-reason-form={book.id}
-                              class="mt-2 space-y-2.5 rounded-lg border border-surface-300-700/70 bg-surface-100-900/70 p-2.5"
+                              class="mt-2 space-y-2.5 rounded-container bg-surface-500/10 p-2.5"
                               use:enhance={setPending(`dnf-${book.id}`, (formData) => {
                                 close(true);
                                 return optimisticDecision(formData);
@@ -18119,7 +18119,7 @@
                                     type="button"
                                     data-dnf-reason-option={option.value}
                                     aria-pressed={dnfDraftReason === option.value}
-                                    class={`btn btn-sm min-h-8 px-2.5 text-xs ${dnfDraftReason === option.value ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                                    class={`btn btn-sm min-h-8 px-2.5 text-xs ${dnfDraftReason === option.value ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
                                     onclick={() => selectDnfDraftReason(option.value)}
                                   >{option.label}</button>
                                 {/each}
@@ -18334,7 +18334,7 @@
                     onClose={closeBookDetails}
                   >
                     <div class="flex flex-col gap-3">
-                      <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-surface-600-400 sm:text-sm">
+                      <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-surface-700-300 sm:text-sm">
                 {@render bookBadges()}
                       </div>
                 {@render bookFacts()}
@@ -18424,7 +18424,7 @@
                       <span
                         data-book-award-badge={`discover-${book.id}-${award.id}`}
                         data-award-honor-level={award.honor_level}
-                        class="inline-flex min-h-8 max-w-full items-center rounded-lg border border-warning-500/45 px-2.5 py-0.5 text-xs font-medium preset-tonal-warning text-warning-950-50"
+                        class="inline-flex min-h-8 max-w-full items-center rounded-container px-2.5 py-0.5 text-xs font-medium preset-tonal-warning text-warning-950-50"
                       >
                         <span class="truncate max-w-56">{formatAwardBadgeText(award)}</span>
                       </span>
@@ -18473,7 +18473,7 @@
                         labelClass="text-xs font-semibold text-surface-950-50"
                         error={cwError}
                         errorRole="alert"
-                        errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                        errorClass="text-xs font-medium leading-4 text-error-700-300"
                       >
                         {#snippet children(field)}
                           <textarea
@@ -18574,16 +18574,16 @@
                       {#each bookTags as tag (tag)}
                         <span
                           data-book-tag-chip={tag}
-                          class="inline-flex items-center gap-1 rounded-lg border border-surface-300-700/70 bg-surface-100-900/60 px-2 py-0.5 text-xs font-medium text-surface-900-100"
+                          class="inline-flex items-center gap-1 rounded-container bg-surface-500/10 px-2 py-0.5 text-xs font-medium text-surface-900-100"
                         >
-                          <Tag size={11} class="shrink-0 text-surface-600-400" aria-hidden="true" />
+                          <Tag size={11} class="shrink-0 text-surface-700-300" aria-hidden="true" />
                           <span>{tag}</span>
                           <button
                             type="button"
                             data-remove-book-tag={`${book.id}:${tag}`}
                             aria-label={`Remove ${tag} tag from ${book.title}`}
                             disabled={tagsPending}
-                            class="focus-ring -mr-0.5 inline-flex size-6 items-center justify-center rounded text-surface-600-400 transition-colors hover:text-surface-950-50 disabled:opacity-50"
+                            class="focus-ring -mr-0.5 inline-flex size-6 items-center justify-center rounded text-surface-700-300 transition-colors hover:text-surface-950-50 disabled:opacity-50"
                             onclick={() => void handleRemoveBookTag(book, tag)}
                           >
                             <X size={12} aria-hidden="true" />
@@ -18608,7 +18608,7 @@
                       <form
                         novalidate
                         data-book-tags-form={book.id}
-                        class="mt-2 rounded-lg border border-surface-300-700/60 bg-surface-100-900/50 p-2.5"
+                        class="mt-2 rounded-container bg-surface-500/10 p-2.5"
                         onsubmit={(event) => {
                           event.preventDefault();
                           void submitBookTagAdd(book);
@@ -18621,7 +18621,7 @@
                           class="grid gap-1"
                           error={tagError}
                           errorRole="alert"
-                          errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                          errorClass="text-xs font-medium leading-4 text-error-700-300"
                         >
                           {#snippet children(field)}
                             <input
@@ -18669,7 +18669,7 @@
                         </div>
                       </form>
                     {:else if tagError}
-                      <p role="alert" class="mt-1 text-[11px] font-medium leading-4 text-error-600-400">{tagError}</p>
+                      <p role="alert" class="mt-1 text-xs font-medium leading-4 text-error-700-300">{tagError}</p>
                     {/if}
                   </div>
                 {/if}
@@ -18705,10 +18705,10 @@
                       aria-label={bookOwned
                         ? `Owned · Mark ${book.title} as not owned`
                         : `Mark ${book.title} as owned`}
-                      class={`btn btn-xs btn-reflow min-h-9 border ${
+                      class={`btn btn-xs btn-reflow min-h-9 ${
                         bookOwned
-                          ? "border-primary-500/60 preset-tonal-primary"
-                          : "border-surface-400-600/40 preset-tonal-surface"
+                          ? "preset-tonal-primary"
+                          : "preset-tonal-surface"
                       }`}
                       onclick={() => void updateBookOwnedAndFormat(book, { owned: !bookOwned })}
                     >
@@ -18996,7 +18996,7 @@
                     </label>
                   </div>
                   {#if bookMetaError}
-                    <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{bookMetaError}</p>
+                    <p role="alert" class="text-xs font-medium leading-4 text-error-700-300">{bookMetaError}</p>
                   {/if}
                     </section>
                 {/if}
@@ -19006,22 +19006,22 @@
                   </article>
             </div>
           {:else}
-            {#if viewUnhydratedLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true">
+            {#if viewUnhydratedLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-sm text-surface-700-300" aria-busy="true">
                 <RefreshCw size={17} class="animate-spin" />{view === "decisions" ? "Loading past decisions…" : view === "saved" ? "Loading your shortlist…" : "Loading recommendations…"}
               </div>
-            {:else if viewHydrationError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
+            {:else if viewHydrationError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-center">
                 <InlineAlert message={viewHydrationError} />
                 <button type="button" data-slice-retry={viewHydrationTarget} class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => retrySliceHydration(viewHydrationTarget)}><RefreshCw size={14} /> Try again</button>
               </div>
-            {:else if viewInitialLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true">
+            {:else if viewInitialLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-sm text-surface-700-300" aria-busy="true">
                 <RefreshCw size={17} class="animate-spin" />{view === "decisions" ? "Loading past decisions…" : view === "saved" ? "Searching your shortlist…" : viewHasFilter ? "Searching recommendations…" : "Loading recommendations…"}
               </div>
             {:else if viewHasMoreBooks}
-              {#if !viewPaginationError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-2 preset-tonal-surface p-8 text-center">
+              {#if !viewPaginationError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-2 bg-surface-50-950/60 p-8 text-center">
                   <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "decisions" ? (decisionFilter === "maybe_later" ? "More deferred books available" : decisionFilter === "rejected" ? "More passed books available" : decisionFilter === "dnf" ? "More did not finish books available" : "More past decisions available") : view === "saved" ? "More matching shortlist books available" : viewHasFilter ? "More matching recommendations available" : "More recommendations available"}</h2>
                   <p class="max-w-md text-sm leading-6 text-surface-700-300">{view === "decisions" ? "You cleared this loaded page. Load the next page of decisions below to keep browsing." : view === "saved" ? "You cleared this loaded page. Load the next page of shortlist results below to keep browsing." : "You cleared this loaded page. Load the next page of recommendations below to keep browsing."}</p>
                 </div>{/if}
-            {:else if viewEmptyError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
+            {:else if viewEmptyError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-center">
                 <InlineAlert message={viewEmptyError} />
                 <button
                   type="button"
@@ -19044,7 +19044,7 @@
                   aria-busy={view === "discover" ? discoverSessionStarting || discoverLoading : view === "decisions" ? decisionsLoading : view === "saved" ? savedSemanticLoading || savedSemanticPending : false}
                 ><RefreshCw size={14} class={(view === "discover" && (discoverSessionStarting || discoverLoading)) || (view === "decisions" && decisionsLoading) || (view === "saved" && (savedSemanticLoading || savedSemanticPending)) ? "animate-spin" : ""} aria-hidden="true" /> Try again</button>
               </div>
-            {:else if !(view === "decisions" && decisionFilter === "dnf" && (importedDnfLoading || Boolean(importedDnfError) || filteredImportedDnfItems.length > 0))}<div in:scale={{ duration: motionDuration(260) }} class="card col-span-full flex min-h-72 flex-col items-center justify-center gap-4 border-dashed preset-tonal-surface p-8 text-center">
+            {:else if !(view === "decisions" && decisionFilter === "dnf" && (importedDnfLoading || Boolean(importedDnfError) || filteredImportedDnfItems.length > 0))}<div in:scale={{ duration: motionDuration(260) }} class="card col-span-full flex min-h-72 flex-col items-center justify-center gap-4 border-dashed bg-surface-50-950/60 p-8 text-center">
                 <span class="grid size-14 place-items-center rounded-full preset-tonal-primary">
                   {#if view === "discover" && !viewHasFilter && !digestRequested && !digestVisible && isPreparingDiscover}
                     <RefreshCw size={24} class="animate-spin" />
@@ -19071,7 +19071,7 @@
                       <button
                         type="button"
                         data-empty-followed-history
-                        class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface"
+                        class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
                         onclick={() => {
                           decisionFilter = "read";
                           go("decisions");
@@ -19082,7 +19082,7 @@
                       <button
                         type="button"
                         data-empty-followed-settings
-                        class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface"
+                        class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
                         onclick={goToFollowedAuthorsSettings}
                       >
                         Manage in Settings
@@ -19092,7 +19092,7 @@
                       <button
                         type="button"
                         data-show-all-sources
-                        class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface"
+                        class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
                         onclick={() => selectDiscoverSource(null)}
                       >
                         Show all sources
@@ -19199,7 +19199,7 @@
               aria-busy="true"
               data-imported-dnf-section
             >
-              <div class="card flex min-h-24 items-center justify-center gap-3 preset-tonal-surface p-6 text-sm text-surface-700-300">
+              <div class="card flex min-h-24 items-center justify-center gap-3 bg-surface-50-950/60 p-6 text-sm text-surface-700-300">
                 <RefreshCw size={16} class="animate-spin" aria-hidden="true" />
                 Loading imported did not finish books…
               </div>
@@ -19210,7 +19210,7 @@
               aria-label="Imported from trackers"
               data-imported-dnf-section
             >
-              <div class="card flex flex-col items-center justify-center gap-3 preset-tonal-surface p-6 text-center">
+              <div class="card flex flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-6 text-center">
                 <InlineAlert message={importedDnfError} />
                 <button
                   type="button"
@@ -19349,7 +19349,7 @@
           >
             {#if readingHistoryChunkError}
               <div
-                class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center"
+                class="card flex min-h-48 flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-center"
               >
                 <InlineAlert message={readingHistoryChunkError} />
                 <button
@@ -19363,7 +19363,7 @@
               </div>
             {:else}
               <div
-                class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
+                class="card flex min-h-48 items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-sm text-surface-700-300"
                 aria-busy="true"
               >
                 <RefreshCw size={17} class="animate-spin" />Loading your read books…
@@ -19491,7 +19491,7 @@
               </section>
               {#if sourcesChunkError}
                 <div
-                  class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center"
+                  class="card flex min-h-48 flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-center"
                 >
                   <InlineAlert message={sourcesChunkError} />
                   <button
@@ -19505,7 +19505,7 @@
                 </div>
               {:else}
                 <div
-                  class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
+                  class="card flex min-h-48 items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-sm text-surface-700-300"
                   aria-busy="true"
                 >
                   <RefreshCw size={17} class="animate-spin" />Loading sources…
@@ -19587,7 +19587,7 @@
               </section>
               {#if settingsChunkError}
                 <div
-                  class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center"
+                  class="card flex min-h-48 flex-col items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-center"
                 >
                   <InlineAlert message={settingsChunkError} />
                   <button
@@ -19601,7 +19601,7 @@
                 </div>
               {:else}
                 <div
-                  class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
+                  class="card flex min-h-48 items-center justify-center gap-3 bg-surface-50-950/60 p-8 text-sm text-surface-700-300"
                   aria-busy="true"
                 >
                   <RefreshCw size={17} class="animate-spin" />Loading settings…
@@ -19615,12 +19615,12 @@
   </main>
 
   <nav
-    class="sticky inset-x-0 bottom-0 z-40 mt-auto flex flex-wrap border-t preset-filled-surface-50-950 pb-[env(safe-area-inset-bottom)] md:hidden"
+    class="sticky inset-x-0 bottom-0 z-40 mt-auto flex flex-wrap bg-surface-50-950/70 text-surface-950-50 backdrop-blur-xl pb-[env(safe-area-inset-bottom)] md:hidden"
     aria-label="Mobile navigation"
   >
     {#each navItems as item}{@const Icon = item.icon}<button
         type="button"
-        class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-1 py-1.5 text-xs disabled:pointer-events-none disabled:opacity-45 sm:px-1.5 ${activeView === item.id ? "text-primary-600-400" : "text-surface-700-300"}`}
+        class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-1 py-1.5 text-xs disabled:pointer-events-none disabled:opacity-45 sm:px-1.5 ${activeView === item.id ? "font-semibold text-secondary-700-300" : "text-surface-800-200"}`}
         aria-current={activeView === item.id ? "page" : undefined}
         disabled={restoreFenced && item.id !== "settings"}
         onclick={() => go(item.id)}
@@ -19630,7 +19630,7 @@
         /><span class="flex items-center gap-0.5">{item.shortLabel}{#if item.id === "saved"}<span class="badge badge-sm px-1 preset-tonal-secondary">{shortlistTotalCount}</span>{/if}</span>{#if activeView === item.id}<span
             in:scale={{ duration: motionDuration(150) }}
             out:fade={{ duration: motionDuration(90) }}
-            class="absolute bottom-1 size-1 rounded-full preset-filled-primary-500"
+            class="absolute bottom-1 size-1 rounded-full preset-filled-secondary-500"
             aria-hidden="true"
           ></span>{/if}</button
       >{/each}

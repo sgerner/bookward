@@ -297,7 +297,7 @@
           onclick={() => handleDownload("bibtex", close)}
         >
           <span>Download BibTeX (.bib)</span>
-          <span class="font-mono text-xs text-surface-600-400">.bib</span>
+          <span class="font-mono text-xs text-surface-700-300">.bib</span>
         </button>
         <button
           type="button"
@@ -306,7 +306,7 @@
           onclick={() => handleDownload("ris", close)}
         >
           <span>Download RIS (.ris)</span>
-          <span class="font-mono text-xs text-surface-600-400">.ris</span>
+          <span class="font-mono text-xs text-surface-700-300">.ris</span>
         </button>
         {#if includeCopyBibliography}
           <button
@@ -319,13 +319,13 @@
             <Copy
               size={14}
               aria-hidden="true"
-              class="shrink-0 text-surface-600-400"
+              class="shrink-0 text-surface-700-300"
             />
           </button>
         {/if}
         <div
           data-export-references-note
-          class="mt-1 border-t border-surface-200-800 px-3 pt-2 pb-1 text-[11px] leading-4 text-surface-600-400"
+          class="mt-1 border-t border-surface-200-800 px-3 pt-2 pb-1 text-xs leading-4 text-surface-700-300"
         >
           {footerNote}
         </div>

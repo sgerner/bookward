@@ -256,7 +256,7 @@
 <section
   aria-label="Saved views"
   data-saved-views-bar
-  class="mb-6 rounded-2xl border border-surface-300-700/70 bg-surface-50-950/90 p-4"
+  class="mb-6 rounded-container bg-surface-50-950/60 p-4"
 >
   <div class="flex min-w-0 flex-wrap items-center justify-between gap-3">
     <div class="flex min-w-0 flex-wrap items-center gap-2">
@@ -289,7 +289,7 @@
               {#if matchCount !== null}
                 <span
                   data-saved-view-count={preset.id}
-                  class="rounded-full bg-surface-200-800/80 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-surface-800-200"
+                  class="rounded-full bg-surface-200-800/80 px-1.5 py-0.5 text-xs font-semibold tabular-nums text-surface-800-200"
                 >
                   {matchCount}
                 </span>
@@ -327,7 +327,7 @@
           </div>
         {/each}
       {:else if !formOpen}
-        <span class="text-xs text-surface-600-400">
+        <span class="text-xs text-surface-700-300">
           None yet — save your current filters for one-click access.
         </span>
       {/if}

@@ -618,7 +618,7 @@
 <section
   data-custom-lists-panel
   aria-label="Curated personal lists"
-  class="mb-6 rounded-2xl border border-surface-300-700/70 bg-surface-50-950/90 p-4 shadow-sm sm:p-5"
+  class="mb-6 rounded-container bg-surface-50-950/60 p-4 shadow-sm sm:p-5"
 >
   <StatusRegion
     message={announcement}
@@ -630,7 +630,7 @@
 
   <div class="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-surface-300-700/50 pb-3">
     <div class="flex items-center gap-2">
-      <ListOrdered size={18} class="text-primary-600-400" aria-hidden="true" />
+      <ListOrdered size={18} class="text-primary-700-300" aria-hidden="true" />
       <h2 class="text-base font-semibold text-surface-950-50 sm:text-lg">
         Personal Lists
       </h2>
@@ -669,7 +669,7 @@
     <p
       role="alert"
       data-custom-lists-error
-      class="mb-3 rounded-xl border border-error-500/40 bg-error-500/10 px-3 py-2 text-xs font-medium text-error-700-300"
+      class="mb-3 rounded-container bg-error-500/10 px-3 py-2 text-xs font-medium text-error-700-300"
     >
       {actionError}
     </p>
@@ -679,7 +679,7 @@
     <form
       novalidate
       data-custom-lists-create-form
-      class="mb-4 grid gap-3 rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 p-3.5"
+      class="mb-4 grid gap-3 rounded-container bg-surface-500/10 p-3.5"
       onsubmit={handleCreateList}
     >
       <div class="grid gap-3 sm:grid-cols-2">
@@ -747,7 +747,7 @@
   {/if}
 
   {#if lists.length === 0}
-    <p class="rounded-xl border border-dashed border-surface-300-700/70 p-4 text-sm text-surface-600-400">
+    <p class="rounded-xl border border-dashed border-surface-300-700/70 p-4 text-sm text-surface-700-300">
       Create your first curated list to combine shortlisted books and finished reads in a custom order with personal notes.
     </p>
   {:else}
@@ -762,10 +762,10 @@
           type="button"
           data-custom-list-tab={list.id}
           aria-pressed={active}
-          class={`btn btn-sm min-h-9 gap-1.5 border ${
+          class={`btn btn-sm min-h-9 gap-1.5 ${
             active
-              ? "border-primary-500/60 preset-filled-primary-500"
-              : "border-surface-300-700/60 preset-tonal-surface"
+              ? "border-secondary-500/60 preset-filled-secondary-500"
+              : "preset-tonal-surface"
           }`}
           onclick={() => {
             onSelectList(list.id);
@@ -776,7 +776,7 @@
           }}
         >
           <span>{list.name}</span>
-          <span class="rounded-full bg-surface-950/15 px-1.5 py-0.5 text-[11px] tabular-nums">
+          <span class="rounded-full bg-surface-950/15 px-1.5 py-0.5 text-xs tabular-nums">
             {list.item_count}
           </span>
         </button>
@@ -784,21 +784,21 @@
     </div>
 
     {#if detailLoading && !detail}
-      <p class="py-4 text-sm text-surface-600-400">Loading list…</p>
+      <p class="py-4 text-sm text-surface-700-300">Loading list…</p>
     {:else if detailError}
-      <p role="alert" class="rounded-xl border border-error-500/40 bg-error-500/10 px-3 py-2 text-xs font-medium text-error-700-300">
+      <p role="alert" class="rounded-container bg-error-500/10 px-3 py-2 text-xs font-medium text-error-700-300">
         {detailError}
       </p>
     {:else if detail}
       <div
         data-custom-list-detail={detail.id}
-        class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/40 p-4"
+        class="rounded-container bg-surface-500/10 p-4"
       >
         {#if editingList}
           <form
             novalidate
             data-custom-list-edit-form
-            class="mb-4 grid gap-3 rounded-xl border border-surface-300-700/60 bg-surface-50-950/70 p-3"
+            class="mb-4 grid gap-3 rounded-container bg-surface-500/10 p-3"
             onsubmit={handleSaveListMetadata}
           >
             <div class="grid gap-3 sm:grid-cols-2">
@@ -995,7 +995,7 @@
         {/if}
 
         {#if detail.items.length === 0}
-          <p class="text-sm text-surface-600-400">
+          <p class="text-sm text-surface-700-300">
             This list has no books yet. Use “Add to list” on any Shortlist or Reading History card.
           </p>
         {:else}
@@ -1009,7 +1009,7 @@
               {@const noteEditing = editingItemNoteId === item.id}
               <li
                 data-custom-list-item={item.id}
-                class="rounded-xl border border-surface-300-700/60 bg-surface-50-950/90 p-3"
+                class="rounded-container bg-surface-500/10 p-3"
               >
                 <div class="flex flex-wrap items-center justify-between gap-2 border-b border-surface-300-700/40 pb-2">
                   <div
@@ -1106,7 +1106,7 @@
 
                   <div class="flex items-center gap-1.5">
                     <span
-                      class={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                      class={`rounded-full px-2 py-0.5 text-xs font-medium ${
                         item.book_type === "read"
                           ? "preset-tonal-success"
                           : "preset-tonal-secondary"
@@ -1170,7 +1170,7 @@
                   <p class="text-sm font-semibold text-surface-950-50">
                     {item.title}
                   </p>
-                  <p class="text-xs text-surface-600-400">
+                  <p class="text-xs text-surface-700-300">
                     {item.author}
                     {#if item.rating !== null}
                       <span> · {item.rating}★</span>

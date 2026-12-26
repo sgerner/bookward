@@ -18,11 +18,11 @@ describe("StarRatingBadge", () => {
     const { body } = render(StarRatingBadge, {
       props: {
         rating: 1,
-        class: "shrink-0 text-xs font-semibold text-primary-600-400",
+        class: "shrink-0 text-xs font-semibold text-primary-700-300",
       },
     });
 
-    expect(body).toContain('class="shrink-0 text-xs font-semibold text-primary-600-400"');
+    expect(body).toContain('class="shrink-0 text-xs font-semibold text-primary-700-300"');
     expect(body).toContain('<span aria-hidden="true">1 ★</span>');
     expect(body).toContain('<span class="sr-only">Your rating: 1 star</span>');
     expect(body).not.toContain("aria-label");

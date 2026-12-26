@@ -78,7 +78,7 @@ describe('FormField', () => {
 		);
 		expect(html).toContain('aria-invalid="true"');
 		expect(html).toContain(
-			'<p id="restore-confirm-error" class="text-xs font-medium leading-5 text-error-600-400">Type RESTORE to confirm replacing the current database.</p>'
+			'<p id="restore-confirm-error" class="text-xs font-medium leading-5 text-error-700-300">Type RESTORE to confirm replacing the current database.</p>'
 		);
 	});
 
@@ -135,11 +135,11 @@ describe('FormField', () => {
 
 		expect(labels).toHaveLength(1);
 		expect(collectText(labels[0]!.fragment.nodes)).toBe('Completion date');
-		expect(html).toContain('<span class="text-xs text-surface-600-400">Optional</span>');
+		expect(html).toContain('<span class="text-xs text-surface-700-300">Optional</span>');
 		expect(html).toContain('aria-describedby="mark-read-date-error mark-read-date-hint"');
 		expect(html).toContain('aria-invalid="true"');
 		expect(html).toContain(
-			'<p id="mark-read-date-error" class="text-xs font-medium leading-5 text-error-600-400" role="alert">Completion date cannot be in the future.</p>'
+			'<p id="mark-read-date-error" class="text-xs font-medium leading-5 text-error-700-300" role="alert">Completion date cannot be in the future.</p>'
 		);
 	});
 

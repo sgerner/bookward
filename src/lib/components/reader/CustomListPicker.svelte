@@ -277,7 +277,7 @@
     aria-label={membershipListIds.length > 0
       ? `Add to list (${membershipListIds.length} active) for ${target.title}`
       : `Add ${target.title} to a list`}
-    class={`focus-ring inline-flex min-h-8 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+    class={`focus-ring inline-flex min-h-8 items-center gap-1.5 rounded-container px-2.5 py-1 text-xs font-medium transition-colors ${
       membershipListIds.length > 0
         ? "border-primary-500/50 preset-tonal-primary"
         : "border-surface-400-600/60 preset-tonal-surface hover:border-primary-500"
@@ -295,13 +295,13 @@
   {#if open}
     <div
       data-custom-list-picker-panel={`${target.kind}-${target.id}`}
-      class="mt-2 rounded-xl border border-surface-300-700/70 bg-surface-100-900/70 p-3 text-xs"
+      class="mt-2 rounded-container bg-surface-500/10 p-3 text-xs"
     >
       <div class="mb-2 flex items-center justify-between gap-2">
         <span class="font-semibold text-surface-900-100">Curated lists</span>
         <button
           type="button"
-          class="focus-ring inline-flex size-7 items-center justify-center rounded-md text-surface-600-400 hover:text-surface-950-50"
+          class="focus-ring inline-flex size-7 items-center justify-center rounded-md text-surface-700-300 hover:text-surface-950-50"
           aria-label={`Close list picker for ${target.title}`}
           onclick={toggleOpen}
         >
@@ -313,14 +313,14 @@
         <p
           role="alert"
           data-custom-list-picker-error
-          class="mb-2 rounded-lg border border-error-500/40 bg-error-500/10 px-2.5 py-1.5 text-xs font-medium text-error-700-300"
+          class="mb-2 rounded-container bg-error-500/10 px-2.5 py-1.5 text-xs font-medium text-error-700-300"
         >
           {errorMessage}
         </p>
       {/if}
 
       {#if lists.length === 0}
-        <p class="mb-2 text-surface-600-400">
+        <p class="mb-2 text-surface-700-300">
           No personal lists yet. Create one below to organize books across statuses.
         </p>
       {:else}
@@ -330,7 +330,7 @@
             {@const noteOpen = editingNoteListId === list.id}
             <li
               data-picker-list-row={list.id}
-              class="rounded-lg border border-surface-300-700/50 bg-surface-50-950/60 p-2"
+              class="rounded-container bg-surface-500/10 p-2"
             >
               <div class="flex flex-wrap items-center justify-between gap-1.5">
                 <div class="min-w-0 flex-1">
@@ -348,7 +348,7 @@
                     </span>
                   {/if}
                   {#if member}
-                    <span class="ml-1 text-[11px] text-primary-700-300">
+                    <span class="ml-1 text-xs text-primary-700-300">
                       #{member.position}
                     </span>
                   {/if}
@@ -400,7 +400,7 @@
               </div>
 
               {#if member && member.note && !noteOpen}
-                <p class="mt-1 text-[11px] italic text-surface-700-300">
+                <p class="mt-1 text-xs italic text-surface-700-300">
                   “{member.note}”
                 </p>
               {/if}
@@ -479,12 +479,12 @@
         <form
           novalidate
           data-picker-create-list-form
-          class="grid gap-2 rounded-lg border border-surface-300-700/60 bg-surface-50-950/70 p-2.5"
+          class="grid gap-2 rounded-container bg-surface-500/10 p-2.5"
           onsubmit={createListAndAdd}
         >
           <div>
             <label
-              class="mb-1 block text-[11px] font-medium text-surface-700-300"
+              class="mb-1 block text-xs font-medium text-surface-700-300"
               for={`new-list-name-${target.kind}-${target.id}`}
             >
               List name
@@ -503,7 +503,7 @@
           </div>
           <div>
             <label
-              class="mb-1 block text-[11px] font-medium text-surface-700-300"
+              class="mb-1 block text-xs font-medium text-surface-700-300"
               for={`new-list-desc-${target.kind}-${target.id}`}
             >
               Description (optional)
@@ -521,7 +521,7 @@
           </div>
           <div>
             <label
-              class="mb-1 block text-[11px] font-medium text-surface-700-300"
+              class="mb-1 block text-xs font-medium text-surface-700-300"
               for={`new-list-note-${target.kind}-${target.id}`}
             >
               Note for this book (optional)
