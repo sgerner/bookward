@@ -76,6 +76,7 @@ TO_READ_SHELF_PROVIDER_ORDER: tuple[tuple[str, str], ...] = (
     ("hardcover", "Hardcover"),
     ("fable", "Fable"),
     ("custom_csv", "Custom CSV"),
+    ("epub_metadata", "EPUB / OPF"),
 )
 TO_READ_SHELF_PROVIDER_LABELS: dict[str, str] = dict(TO_READ_SHELF_PROVIDER_ORDER)
 VALID_TO_READ_SHELF_PROVIDERS: frozenset[str] = frozenset(TO_READ_SHELF_PROVIDER_LABELS)
@@ -86,12 +87,14 @@ SHELF_SOURCE_TO_PROVIDER: dict[str, str] = {
     "storygraph_csv": "storygraph",
     "bookwyrm_csv": "bookwyrm",
     "calibre_csv": "calibre",
+    "calibre_db": "calibre",
     "openlibrary_csv": "openlibrary",
     "openreads_csv": "openreads",
     "librarything_tsv": "librarything",
     "hardcover_csv": "hardcover",
     "fable_csv": "fable",
     "custom_csv": "custom_csv",
+    "epub_metadata": "epub_metadata",
 }
 
 
