@@ -233,6 +233,16 @@ export function formatQuoteTimestamp(value: string | null | undefined): string {
   return raw;
 }
 
+/** Local calendar date for a review timestamp, which the engine stores in UTC. */
+export function formatQuoteReviewDate(value: string | null | undefined): string {
+  const raw = (value ?? "").trim();
+  if (!raw) return "";
+  const date = new Date(`${raw.replace(" ", "T").replace(/(\.\d{3})\d+$/, "$1")}Z`);
+  if (Number.isNaN(date.getTime())) return formatQuoteTimestamp(raw);
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
 export function normalizeBookQuoteTag(value: string): string {
   return value.replace(/\s+/g, " ").trim().toLowerCase();
 }

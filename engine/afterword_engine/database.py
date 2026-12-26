@@ -10736,10 +10736,12 @@ def select_resurfaced_quote_with_stats(
 ) -> dict[str, Any]:
     """Select the next due-first active quote and return queue statistics.
 
-    Excludes ``archived`` and ``mastered`` quotes, prioritizes ``active`` quotes
-    whose ``next_review_at`` is due (most overdue first) or unset (round-robin
-    by ``last_surfaced_at``), and falls back to the earliest upcoming ``active``
-    quote when none are currently due. Never mutates the database.
+    Excludes ``archived`` and ``mastered`` quotes. Due quotes not yet shown
+    since they fell due come first (most overdue first), then every other due
+    quote round-robin by ``last_surfaced_at``, so showing a quote always sends
+    it to the back. Upcoming quotes follow: those not shown since their last
+    review by ``next_review_at``, then the rest round-robin. Never mutates the
+    database.
     """
     empty_result: dict[str, Any] = {
         "quote": None,
@@ -10770,11 +10772,12 @@ def select_resurfaced_quote_with_stats(
         "COALESCE(SUM(CASE WHEN q.review_state = 'active' THEN 1 ELSE 0 END), 0) AS active_total, "
         "COALESCE(SUM(CASE WHEN q.review_state = 'active' AND (q.next_review_at IS NULL OR q.next_review_at <= ?) THEN 1 ELSE 0 END), 0) AS due_count, "
         "COALESCE(SUM(CASE WHEN q.review_state = 'mastered' THEN 1 ELSE 0 END), 0) AS mastered_count, "
-        "COALESCE(SUM(CASE WHEN q.review_state = 'archived' THEN 1 ELSE 0 END), 0) AS archived_count "
+        "COALESCE(SUM(CASE WHEN q.review_state = 'archived' THEN 1 ELSE 0 END), 0) AS archived_count, "
+        "MIN(CASE WHEN q.review_state = 'active' AND q.next_review_at > ? THEN q.next_review_at END) AS next_due_at "
         "FROM book_quotes q "
         "JOIN reads r ON r.id = q.read_id "
         f"{scope_where_sql}",
-        [now_ts, *scope_params],
+        [now_ts, now_ts, *scope_params],
     ).fetchone()
 
     active_total = int(counts_row["active_total"]) if counts_row else 0
@@ -10801,17 +10804,26 @@ def select_resurfaced_quote_with_stats(
         "FROM book_quotes q "
         "JOIN reads r ON r.id = q.read_id "
     )
+    due_sql = "(q.next_review_at IS NULL OR q.next_review_at <= ?)"
+    # True until the quote is shown after falling due, or after its last review.
+    unseen_due_sql = (
+        "(q.next_review_at <= ? "
+        "AND COALESCE(q.last_surfaced_at, '') < q.next_review_at)"
+    )
+    unseen_upcoming_sql = (
+        "(q.next_review_at > ? "
+        "AND COALESCE(q.last_surfaced_at, '') <= COALESCE(q.last_reviewed_at, ''))"
+    )
     order_clause = (
         "ORDER BY "
-        "CASE WHEN q.next_review_at IS NULL OR q.next_review_at <= ? THEN 0 ELSE 1 END ASC, "
-        "CASE WHEN q.next_review_at IS NOT NULL AND q.next_review_at <= ? THEN 0 ELSE 1 END ASC, "
-        "CASE WHEN q.next_review_at IS NOT NULL THEN q.next_review_at ELSE '' END ASC, "
-        "q.last_surfaced_at IS NOT NULL ASC, "
-        "q.last_surfaced_at ASC, "
-        "q.id ASC "
+        f"CASE WHEN {unseen_due_sql} THEN 0 WHEN {due_sql} THEN 1 "
+        f"WHEN {unseen_upcoming_sql} THEN 2 ELSE 3 END, "
+        f"CASE WHEN {unseen_due_sql} OR {unseen_upcoming_sql} "
+        "THEN q.next_review_at ELSE COALESCE(q.last_surfaced_at, '') END, "
+        "q.id "
         "LIMIT 1"
     )
-    order_params = [now_ts, now_ts]
+    order_params = [now_ts] * 5
 
     selected = None
     if exclude_id is not None and exclude_id > 0:
@@ -10848,6 +10860,11 @@ def select_resurfaced_quote_with_stats(
         "mastered_count": mastered_count,
         "archived_count": archived_count,
         "is_due": is_due,
+        **(
+            {"next_due_at": str(counts_row["next_due_at"])}
+            if counts_row["next_due_at"]
+            else {}
+        ),
     }
 
 
@@ -11082,8 +11099,13 @@ def apply_quote_review_action(
     con: sqlite3.Connection,
     quote_id: int,
     action: str,
+    *,
+    expected_review_count: int | None = None,
 ) -> dict[str, Any] | None:
     """Apply a spaced-repetition review action or retirement to a quote.
+
+    A stale card changes nothing: the quote is returned as stored when it is no
+    longer active, or when ``expected_review_count`` shows it was already rated.
 
     Returns the serialized updated quote (including ``book_title`` and
     ``book_author``), or ``None`` if ``quote_id`` does not exist.
@@ -11102,6 +11124,11 @@ def apply_quote_review_action(
     ).fetchone()
     if existing is None:
         return None
+    if existing["review_state"] != "active" or (
+        expected_review_count is not None
+        and expected_review_count != existing["review_count"]
+    ):
+        return serialize_book_quote(dict(existing))
 
     now_dt = _quote_resurface_now()
     if now_dt.tzinfo is None:
@@ -11109,7 +11136,6 @@ def apply_quote_review_action(
     else:
         now_dt = now_dt.astimezone(UTC)
     now_ts = now_dt.strftime("%Y-%m-%d %H:%M:%S.%f")
-    surfaced_at = _next_quote_surfaced_at(con)
 
     current_interval = max(0, int(existing["review_interval_days"] or 0))
     current_count = max(0, int(existing["review_count"] or 0))
@@ -11139,7 +11165,7 @@ def apply_quote_review_action(
     con.execute(
         "UPDATE book_quotes "
         "SET review_state = ?, review_interval_days = ?, review_count = ?, "
-        "next_review_at = ?, last_reviewed_at = ?, last_surfaced_at = ?, "
+        "next_review_at = ?, last_reviewed_at = ?, "
         "updated_at = CURRENT_TIMESTAMP "
         "WHERE id = ?",
         (
@@ -11148,7 +11174,6 @@ def apply_quote_review_action(
             next_count,
             next_review_at,
             now_ts,
-            surfaced_at,
             quote_id,
         ),
     )
@@ -11180,12 +11205,14 @@ def set_quote_review_state(
         return None
 
     if validated_state == "active":
+        # Restoring an already active quote must not wipe its schedule.
         con.execute(
             "UPDATE book_quotes "
             "SET review_state = 'active', review_interval_days = 0, "
-            "next_review_at = NULL, updated_at = CURRENT_TIMESTAMP "
-            "WHERE id = ?",
-            (quote_id,),
+            "next_review_at = NULL, last_reviewed_at = ?, "
+            "updated_at = CURRENT_TIMESTAMP "
+            "WHERE id = ? AND review_state != 'active'",
+            (_quote_resurface_now_ts(), quote_id),
         )
     else:
         now_ts = _quote_resurface_now_ts()

@@ -460,6 +460,11 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "note": quote["note"],
                     "created_at": quote["created_at"],
                     "updated_at": quote["updated_at"],
+                    "review_state": quote["review_state"],
+                    "review_interval_days": quote["review_interval_days"],
+                    "review_count": quote["review_count"],
+                    "next_review_at": quote["next_review_at"],
+                    "last_reviewed_at": quote["last_reviewed_at"],
                 }
                 for quote in raw_quotes
             ]
