@@ -18026,6 +18026,7 @@
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
                     </form>
                   {:else if book.status === "recommended"}
+                    {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-filled-secondary-500" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} title="Find in Librarr" aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Librarr</button>{/if}
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
@@ -18038,15 +18039,15 @@
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="maybe_later" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="later" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Maybe later on ${book.title}`} title="Maybe later — never expires; hides from Discover and digests until you act on it in History" aria-busy={isPending(`later-${book.id}`)}>{#if isPending(`later-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Clock size={16} />{/if}</button>
                     </form>
-                    {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} title="Find in Librarr" aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if}</button>{/if}
                     <button
                       type="button"
                       data-card-action="details"
-                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                      class={`btn btn-sm min-h-10 preset-tonal-surface ${librarrConnected ? "btn-icon min-w-10" : "btn-reflow"}`}
                       aria-label={`Details for ${book.title}`}
+                      title={librarrConnected ? "Details" : undefined}
                       aria-haspopup="dialog"
                       onclick={() => openBookDetails(book.id)}
-                    ><SlidersHorizontal size={15} aria-hidden="true" /> Details</button>
+                    ><SlidersHorizontal size={15} aria-hidden="true" />{#if !librarrConnected} Details{/if}</button>
                     <PopoverDialog
                       bind:open={() => openReadMenuId === book.id, (next) => {
                         if (next) openReadMenuId = book.id;
