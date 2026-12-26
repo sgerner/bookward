@@ -227,6 +227,8 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 				boundState: 'bind:value={() => savedBookFormat, (next) => setSavedBookFormat(next)}',
 			},
 			{ label: 'Rating', boundState: 'readingHistoryRatingFilter' },
+			{ label: 'Format', boundState: 'readingHistoryFormatFilter' },
+			{ label: 'Sort by', boundState: 'readingHistorySort' },
 			{ label: 'Source', boundState: 'readingHistorySourceFilter' },
 			{
 				label: 'Tag',
@@ -239,8 +241,6 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 					'bind:value={() => readingHistoryExcludeTagSelectValue(), (next) => addReadingHistoryExcludedTag(next)}',
 			},
 			{ label: 'Recommendations', boundState: 'readingHistoryExclusionFilter' },
-			{ label: 'Format', boundState: 'readingHistoryFormatFilter' },
-			{ label: 'Sort by', boundState: 'readingHistorySort' },
 		]);
 	});
 });
@@ -818,6 +818,8 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 				await new Promise((r) => setTimeout(r, 40));
 				window.__flush();
 
+				document.querySelector('[data-reading-history-more-filters]').click();
+				window.__flush();
 				const selects = Array.from(document.querySelectorAll('section[aria-label="Read books"] [role="group"] select'));
 				const readTitles = () =>
 					Array.from(document.querySelectorAll('section[aria-label="Read books"] h2')).map(
@@ -832,8 +834,8 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 
 				selects[0].value = 'all';
 				selects[0].dispatchEvent(new Event('change', { bubbles: true }));
-				selects[4].value = 'title';
-				selects[4].dispatchEvent(new Event('change', { bubbles: true }));
+				selects[2].value = 'title';
+				selects[2].dispatchEvent(new Event('change', { bubbles: true }));
 				window.__flush();
 				const sortedByTitle = readTitles();
 
@@ -853,16 +855,16 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 			'Rating for read books',
 		);
 		expect((await session.getAxSummary(`#${historyResult.selectIds[1]}`)).name).toBe(
-			'Source for read books',
-		);
-		expect((await session.getAxSummary(`#${historyResult.selectIds[2]}`)).name).toBe(
-			'Recommendations for read books',
-		);
-		expect((await session.getAxSummary(`#${historyResult.selectIds[3]}`)).name).toBe(
 			'Format for read books',
 		);
-		expect((await session.getAxSummary(`#${historyResult.selectIds[4]}`)).name).toBe(
+		expect((await session.getAxSummary(`#${historyResult.selectIds[2]}`)).name).toBe(
 			'Sort by for read books',
+		);
+		expect((await session.getAxSummary(`#${historyResult.selectIds[3]}`)).name).toBe(
+			'Source for read books',
+		);
+		expect((await session.getAxSummary(`#${historyResult.selectIds[4]}`)).name).toBe(
+			'Recommendations for read books',
 		);
 
 		// 4. Settings -> Weekly Digest: SwitchControl label/description AXTree & live click toggle

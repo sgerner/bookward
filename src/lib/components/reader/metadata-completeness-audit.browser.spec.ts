@@ -334,6 +334,8 @@ describe("ReadingHistoryPanel missing-metadata audit strip, goal/world gaps, and
   }
 
   it("filters via missing-field chips, jumps from goal & world coverage gaps, updates counts on inline & bulk edits, and resets via Clear library filters", async () => {
+    await waitForExpr(`Boolean(document.querySelector('[data-reading-history-tools-toggle]'))`);
+    await session.evaluate(`document.querySelector('[data-reading-history-tools-toggle]').click()`);
     await waitForExpr(`Boolean(document.querySelector("[data-reading-history-metadata-audit]"))`);
 
     // 1. Check initial summary counts and goal/world coverage gap buttons
