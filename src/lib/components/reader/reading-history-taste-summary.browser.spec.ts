@@ -417,6 +417,65 @@ describe('ReadingHistoryPanel taste summary and star-bucket filter in Chromium',
 		expect(afterInlineEdits.year2026Text).toContain('2');
 		expect(afterInlineEdits.undatedExists).toBe(false);
 	});
+
+	it('keeps Books filters, the Tools panel, tab panels and empty results consistent', async () => {
+		const result = await session.evaluate<Record<string, unknown>>(`(async () => {
+			const wait = () => new Promise((r) => setTimeout(r, 300));
+			const q = (s) => document.querySelector(s);
+			const click = async (s) => { q(s).click(); await wait(); };
+			const rating = q('#reading-history-rating-filter');
+			const setRating = async (value) => {
+				rating.value = value;
+				rating.dispatchEvent(new Event('change', { bubbles: true }));
+				await wait();
+			};
+
+			// The earlier test leaves a book's details open.
+			q('[data-book-details-close]')?.click();
+			await wait();
+
+			const tabPanels = [...document.querySelectorAll('[role="tablist"][aria-label="Reading history sections"] [role="tab"]')]
+				.map((tab) => document.getElementById(tab.getAttribute('aria-controls'))?.getAttribute('aria-labelledby') === tab.id);
+
+			await setRating('rated');
+			await click('#reading-history-tab-stats');
+			await click('[data-taste-year="2025"]');
+			await click('#reading-history-tab-books');
+			await click('[data-clear-stats-filters]');
+			const ratingKept = rating.value;
+
+			const tools = q('[data-reading-history-tools-toggle]');
+			await click('[data-reading-history-tools-toggle]');
+			await click('[data-reading-history-metadata-audit-toggle]');
+			await click('[data-reading-history-missing-pill="any"]');
+			await click('[data-reading-history-clear-missing-filter]');
+			const openAfterShowAll = !!q('#reading-history-tools');
+			await click('[data-reading-history-missing-pill="any"]');
+			await click('[data-reading-history-tools-toggle]');
+			await wait();
+			const closed = tools.getAttribute('aria-expanded') === 'false' && !q('#reading-history-tools');
+
+			await setRating('1');
+			return {
+				tabPanels,
+				ratingKept,
+				openAfterShowAll,
+				closed,
+				noMatches: !!q('[data-clear-filters]'),
+				booksChallenges: !!q('[data-history-books] #reading-challenges-toggle'),
+				challengeCopies: document.querySelectorAll('#reading-challenges-toggle').length,
+			};
+		})()`);
+		expect(result).toEqual({
+			tabPanels: [true, true],
+			ratingKept: 'rated',
+			openAfterShowAll: true,
+			closed: true,
+			noMatches: true,
+			booksChallenges: false,
+			challengeCopies: 1,
+		});
+	});
 });
 
 describe('ReadingHistoryPanel year-scoped taste stats, book length, and top genres in Chromium', () => {

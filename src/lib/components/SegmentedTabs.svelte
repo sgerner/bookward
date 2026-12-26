@@ -4,6 +4,8 @@
 		label: string;
 		count?: number;
 		disabled?: boolean;
+		/** For tab sets where each tab has its own panel. */
+		panelId?: string;
 	};
 </script>
 
@@ -137,7 +139,7 @@
 			type="button"
 			role="tab"
 			id={`${idPrefix}-${tab.value}`}
-			aria-controls={panelId}
+			aria-controls={tab.panelId ?? panelId}
 			aria-selected={selected}
 			disabled={tab.disabled}
 			tabindex={!tab.disabled && activeIndex === index ? 0 : -1}

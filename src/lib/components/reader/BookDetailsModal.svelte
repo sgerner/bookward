@@ -50,7 +50,7 @@
         onclick={onClose}
       ><X size={17} aria-hidden="true" /></button>
     </div>
-    <header class="relative isolate flex items-end gap-4 overflow-hidden px-4 pb-4 pt-5 sm:gap-6 sm:px-6 sm:pt-6">
+    <header class="relative isolate flex flex-wrap items-end gap-4 overflow-hidden px-4 pb-4 pt-5 sm:gap-6 sm:px-6 sm:pt-6">
       {#if coverUrl}
         <!-- The cover's own colors, softened enough to keep text readable. -->
         <div class="pointer-events-none absolute inset-0 -z-10" aria-hidden="true">
@@ -66,7 +66,7 @@
           onerror={hideImage}
         />
       {/if}
-      <div class="min-w-0 pr-12">
+      <div class="min-w-[min(100%,10rem)] flex-1 pr-[min(3rem,15%)] sm:pr-12">
         <h2 id={titleId} class="text-reflow text-xl font-semibold tracking-tight sm:text-3xl">{title}</h2>
         <p class="mt-1 text-reflow text-base text-surface-800-200">{author}</p>
         {#if matchScore !== null}

@@ -608,7 +608,25 @@ describe("ReadingHistoryPanel centralized filter reset on linked-book and quote 
   it("shows filtered empty state, announces status, and clears missing-metadata, series, setting, tag, search, and saved-view filters", async () => {
     await waitForExpr(`Boolean(document.querySelector('[data-read-card="1"]'))`);
 
+    // More filters and Saved views are closed until asked for.
+    await session.evaluate(`(() => {
+      for (const selector of ['[data-reading-history-more-filters]', '[data-reading-history-saved-views-toggle]']) {
+        const toggle = document.querySelector(selector);
+        if (toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
+      }
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-saved-view-chip="zero-match-place"]') && document.getElementById('reading-history-tag-filter'))`,
+    );
+
     // 1. Missing-metadata filter (all fixture items have page_count = 300)
+    await session.evaluate(`(() => {
+      const tools = document.querySelector('[data-reading-history-tools-toggle]');
+      if (tools.getAttribute('aria-expanded') !== 'true') tools.click();
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-reading-history-metadata-audit-toggle]'))`,
+    );
     await session.evaluate(`(() => {
       document.querySelector('[data-reading-history-metadata-audit-toggle]').click();
     })()`);
