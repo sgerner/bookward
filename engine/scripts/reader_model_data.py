@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import gzip
@@ -16,6 +16,7 @@ from evaluate_reader_ranking import (
     AMAZON_DIGESTS,
     AMAZON_UNFILTERED,
     AMAZON_UNFILTERED_SHA256,
+    InsufficientPool,
     _distinct_works,
     _mixed_pool,
     _rows,
@@ -41,6 +42,7 @@ REVIEW_DIGESTS = {
     KINDLE_METADATA: "743be77d95e16cc341e9b3a005325a89ec327e93ff86255b32232967d7f8a9ca",
 }
 PHASES = ("development", "validation", "test")
+LIGHT_BLOCK = 80
 Event = tuple[int | None, str, float]
 Catalog = dict[str, dict[str, Any]]
 
@@ -106,12 +108,14 @@ def _groups(path: Path):
             yield identifier, list(group)
 
 
-def _exclude(directory: Path, *, kindle: bool) -> set[bytes]:
+def _exclude(directory: Path, *, kindle: bool, light: bool = False) -> set[bytes]:
     previous = set()
     for filename in ("Books.csv.gz", AMAZON_UNFILTERED, KINDLE):
         # Anyone with enough Kindle events to enter the new study goes to
         # Kindle only, even if some reviews lack useful catalog data.
-        minimum = 18 if filename == KINDLE and not kindle else 49
+        minimum = 18 if light else 49
+        if filename == KINDLE and not kindle:
+            minimum = 6 if light else 18
         previous.update(key for key, group in _groups(directory / filename) if len(group) >= minimum)
     return previous
 
@@ -179,10 +183,7 @@ def _split_reviews(inventory, histories, catalog, *, phases=PHASES, limit: int =
     return trials
 
 
-def review_trials(directory: Path, *, kindle: bool, phases=PHASES, limit: int = 0):
-    """Use the same cutoff and pre-cutoff inventory for every reader in a category."""
-    if not phases or set(phases) - set(PHASES) or limit < 0:
-        raise ValueError("Invalid review selection")
+def _review_metadata(directory: Path, kindle: bool) -> Path:
     metadata = KINDLE_METADATA if kindle else "meta_Books.jsonl.gz"
     _verify_release(directory, {
         "Books.csv.gz": AMAZON_DIGESTS["Books.csv.gz"],
@@ -190,13 +191,81 @@ def review_trials(directory: Path, *, kindle: bool, phases=PHASES, limit: int = 
         KINDLE: REVIEW_DIGESTS[KINDLE],
         metadata: REVIEW_DIGESTS[metadata] if kindle else AMAZON_DIGESTS[metadata],
     })
+    return directory / metadata
+
+
+def review_trials(directory: Path, *, kindle: bool, phases=PHASES, limit: int = 0):
+    """Use the same cutoff and pre-cutoff inventory for every reader in a category."""
+    if not phases or set(phases) - set(PHASES) or limit < 0:
+        raise ValueError("Invalid review selection")
+    metadata = _review_metadata(directory, kindle)
     excluded = _exclude(directory, kindle=kindle)
     inventory, histories = _eligible_reviews(directory / (KINDLE if kindle else AMAZON_UNFILTERED), excluded)
     del excluded
     wanted = set(inventory)
     wanted.update(key for events in histories.values() for t, key, _ in events if t < CUTOFF)
-    catalog = _catalog(directory / metadata, wanted)
+    catalog = _catalog(metadata, wanted)
     trials = _split_reviews(inventory, histories, catalog, phases=phases, limit=limit)
     needed = {k for group in trials.values() for trial in group for k in trial.pool}
     needed.update(k for group in trials.values() for trial in group for _, k, _ in trial.history)
+    return trials, {k: catalog[k] for k in sorted(needed)}
+
+
+def _contemporary_blocks(histories, catalog, limit):
+    quarters = defaultdict(list)
+    for identifier in sorted(histories, key=reader_key):
+        events = _distinct_works(histories[identifier], catalog)
+        early = [event for event in events if event[0] < CUTOFF]
+        target = next((event for event in events if event[0] >= CUTOFF), None)
+        if len(early) < 5 or target is None:
+            continue
+        date = datetime.fromtimestamp(target[0] / 1000, UTC)
+        quarters[date.year, (date.month - 1) // 3].append((early, [target]))
+    blocks = [
+        group[i:i + LIGHT_BLOCK] for _, group in sorted(quarters.items())
+        for i in range(0, len(group) - LIGHT_BLOCK + 1, LIGHT_BLOCK)
+    ]
+    rng = random.Random(381)
+    rng.shuffle(blocks)
+    trials = []
+    for block in blocks:
+        population = [target[0][1] for _, target in block]
+        try:
+            group = [
+                Trial(early[-5:], target, _mixed_pool(early, target, catalog, population, rng, extra=39))
+                for early, target in block
+            ]
+        except InsufficientPool:
+            # Do not split a block when it contains too few distinct books.
+            continue
+        trials.extend(group)
+        if limit and len(trials) >= limit:
+            break
+    return trials
+
+
+def light_trials(directory: Path, phase: str, *, kindle: bool, limit: int = 0):
+    """Test five-book histories against the contemporary choices of other light readers."""
+    if phase not in PHASES or limit < 0 or limit % LIGHT_BLOCK:
+        raise ValueError("Light reader samples require whole blocks of 80")
+    metadata = _review_metadata(directory, kindle)
+    excluded = _exclude(directory, kindle=kindle, light=True)
+    histories = {}
+    for reader, records in _groups(directory / (KINDLE if kindle else AMAZON_UNFILTERED)):
+        if not 6 <= len(records) < 18 or reader in excluded:
+            continue
+        identifier = reader.decode("ascii")
+        if amazon_phase(identifier) != phase:
+            continue
+        events = []
+        for row in records:
+            _, key, rating, stamp = row.split(b",")
+            events.append((int(stamp), key.decode("ascii"), int(float(rating))))
+        if 5 <= sum(t < CUTOFF for t, _, _ in events) < len(events):
+            histories[identifier] = sorted(events)
+    del excluded
+    catalog = _catalog(metadata, {k for events in histories.values() for _, k, _ in events})
+    trials = _contemporary_blocks(histories, catalog, limit)
+    needed = {k for trial in trials for k in trial.pool}
+    needed.update(k for trial in trials for _, k, _ in trial.history)
     return trials, {k: catalog[k] for k in sorted(needed)}

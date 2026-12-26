@@ -29,7 +29,7 @@ from afterword_engine.subjects import preference_subjects
 from evaluate_historical_ratings import _auc
 from evaluate_reader_ranking import _mixed_pool, _shuffle_ratings, _vectors, summarize
 from goodbooks_data import TOPICS
-from reader_model_data import PHASES, Trial, bookcrossing_trials, goodbooks_trials, review_trials
+from reader_model_data import LIGHT_BLOCK, PHASES, Trial, bookcrossing_trials, goodbooks_trials, light_trials, review_trials
 
 
 def alternate_inventory(trials, catalog, inventory):
@@ -117,7 +117,7 @@ def _measures(slate, ranked, ratings, new, outside):
     }
 
 
-def judged_rates(records, bootstrap, arms):
+def judged_rates(records, bootstrap, arms, *, block_size=1):
     """Among all observed head ratings, how many were high or low?
 
     Include readers with zero observations in the paired reader bootstrap.
@@ -127,6 +127,8 @@ def judged_rates(records, bootstrap, arms):
     counts = np.array([
         [record[name][key] for name in arms for key in metrics] for record in records
     ], dtype=np.int64)
+    if block_size > 1:
+        counts = counts.reshape(-1, block_size, counts.shape[1]).sum(axis=1)
     totals = counts.sum(axis=0).reshape(len(arms), len(metrics))
     result = {"judged": {name: int(row[0]) for name, row in zip(arms, totals, strict=True)}}
     draws = np.empty((bootstrap, len(arms), len(metrics)), dtype=np.int64)
@@ -168,11 +170,13 @@ def masked_reference(reference, percent):
 
 def compare(
     trials, catalog, reads, queries, *, local, bootstrap=2000, subjects=True,
-    controls=False, cold=False, reference_percent=100,
+    controls=False, cold=False, reference_percent=100, block_size=1,
 ):
     reference, model, metadata = load_book_reference(), load_reader_model(), load_open_catalog()
     if not trials or reference is None or model is None or metadata is None:
         raise ValueError("Trials and all pinned public references are required")
+    if block_size < 1 or len(trials) % block_size:
+        raise ValueError("Expected complete reader blocks")
     if cold and reference_percent != 100:
         raise ValueError("A cold trial cannot also mask part of the reference")
     reference = masked_reference(reference, reference_percent)
@@ -194,6 +198,8 @@ def compare(
         if any(k not in positions or not 0.5 <= v <= 5 or v * 2 % 1 for _, k, v in trial.target):
             raise ValueError("Each target must be a rated item in the candidate pool")
         ratings = {positions[k]: v for _, k, v in trial.target}
+        counts["high_targets"] += sum(stars >= 4 for stars in ratings.values())
+        counts["low_targets"] += sum(stars <= 2 for stars in ratings.values())
         seen = set().union(*(book_row_author_identity_keys_readonly(r) for r in rated))
         new = {c["id"] for c in candidates if not book_row_author_identity_keys_readonly(c) & seen}
 
@@ -256,14 +262,15 @@ def compare(
     names = tuple(arms)
     report = {
         "readers": len(records),
+        "readers_per_resampling_unit": block_size,
         "coverage": dict(counts),
-        "metrics": summarize(records, bootstrap, names),
-        "among_judged": judged_rates(records, bootstrap, names),
+        "metrics": summarize(records, bootstrap, names, block_size=block_size),
+        "among_judged": judged_rates(records, bootstrap, names, block_size=block_size),
         "slices": {key: summarize(group, 0, ("v5", "v6")) for key, group in slices.items()},
     }
     if controls:
-        report["interest_slate"] = summarize(records, bootstrap, ("v6", "coverage"))
-        report["vector_interest_slate"] = summarize(records, bootstrap, ("v6", "vector_coverage"))
+        report["interest_slate"] = summarize(records, bootstrap, ("v6", "coverage"), block_size=block_size)
+        report["vector_interest_slate"] = summarize(records, bootstrap, ("v6", "vector_coverage"), block_size=block_size)
     return report
 
 
@@ -282,7 +289,7 @@ def main():
         "--reference-percent", type=int, choices=(25, 50, 75, 100), default=100,
         help="Diagnostic fraction of exact work lookups retained, keeping author averages",
     )
-    parser.add_argument("--inventory", choices=("mixed", "topics", "large"), default="mixed")
+    parser.add_argument("--inventory", choices=("mixed", "topics", "large", "contemporary"), default="mixed")
     parser.add_argument("--no-read-subjects", action="store_true")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--qwen", action="store_true", help="Use the pinned local Ollama embedding model")
@@ -291,6 +298,8 @@ def main():
     if args.readers < 0 or args.bootstrap < 0:
         parser.error("Reader and bootstrap counts must be nonnegative")
     if args.dataset == "goodbooks":
+        if args.inventory == "contemporary":
+            parser.error("Contemporary pools require Amazon Books or Kindle")
         trials, catalog = goodbooks_trials(
             args.directory, args.phase, history=25 if args.history is None else args.history, limit=args.readers,
         )
@@ -300,6 +309,10 @@ def main():
         if args.phase != "test" or args.history not in (None, 25) or args.inventory != "mixed":
             parser.error("Book-Crossing repeats the v5 test with 25 prior ratings and mixed pools")
         trials, catalog = bookcrossing_trials(args.directory, limit=args.readers)
+    elif args.inventory == "contemporary":
+        if args.history not in (None, 5) or args.readers % LIGHT_BLOCK:
+            parser.error("Contemporary pools use five reviews and complete blocks of 80 readers")
+        trials, catalog = light_trials(args.directory, args.phase, kindle=args.dataset == "kindle", limit=args.readers)
     else:
         if args.history not in (None, 10) or args.inventory != "mixed":
             parser.error("Fixed-inventory trials use ten prior reviews and a mixed pool")
@@ -323,6 +336,7 @@ def main():
             trials, catalog, reads, queries, local=isinstance(model, LocalHashingEmbedder),
             bootstrap=args.bootstrap, subjects=not args.no_read_subjects, controls=args.controls, cold=args.cold,
             reference_percent=args.reference_percent,
+            block_size=LIGHT_BLOCK if args.inventory == "contemporary" else 1,
         )
     print(json.dumps({
         "dataset": args.dataset, "phase": args.phase, "embedding": name,

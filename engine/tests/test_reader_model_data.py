@@ -15,6 +15,33 @@ def _catalog_item(i):
     return {"title": f"Title {i}", "author": f"Author {i}", "genres": [], "description": ""}
 
 
+def test_contemporary_blocks_share_only_same_quarter_choices_and_omit_incomplete_blocks():
+    size = data.LIGHT_BLOCK
+    labels = {str(i): _catalog_item(i) for i in range(size * 3 + 10)}
+    earlier = [(data.CUTOFF - 10 + i, str(i), 4) for i in range(6)]
+    histories = {}
+    for i in range(2 * size + 1):
+        group = i // size
+        stamp = data.CUTOFF + group * 100 * 86_400_000
+        histories[str(i)] = [*earlier, (stamp, "2", 1), (stamp + 1, str(10 + i), 4)]
+    trials = data._contemporary_blocks(histories, labels, 0)
+    assert len(trials) == 2 * size
+    assert trials[:size] == data._contemporary_blocks(dict(reversed(histories.items())), labels, size)
+    for start in (0, size):
+        block = trials[start:start + size]
+        inventory = {trial.target[0][1] for trial in block}
+        assert len(inventory) == size and len({trial.target[0][0] for trial in block}) == 1
+        for trial in block:
+            assert trial.history == earlier[-5:]
+            assert len(set(trial.pool)) == 40 and set(trial.pool) <= inventory
+            assert trial.target[0][1] in trial.pool
+    for events in histories.values():
+        events[-1] = (data.CUTOFF, "10", 4)
+    assert data._contemporary_blocks(histories, labels, 0) == []
+    with pytest.raises(ValueError, match="whole blocks"):
+        data.light_trials(Path("."), "validation", kindle=False, limit=81)
+
+
 def test_trial_rows_keeps_isbn_subject_control_and_order():
     catalog = {"a": {**_catalog_item(1), "isbn13": "9780306406157", "genres": ["Science"]},
                "b": {**_catalog_item(2), "isbn13": "9780140328721"}}

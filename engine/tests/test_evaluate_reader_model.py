@@ -66,6 +66,19 @@ def test_accept_bookcrossing_half_stars_and_reject_implicit_feedback():
         evaluation.compare([trial], catalog, vectors, vectors, local=True, bootstrap=0)
 
 
+def test_contemporary_intervals_resample_complete_blocks():
+    liked = {"hits": 1, "judged": 1, "low": 0}
+    missed = {"hits": 0, "judged": 1, "low": 1}
+    records = [{"v5": missed, "v6": liked}, {"v5": liked, "v6": missed}] * 8
+    arms = ("v5", "v6")
+    for summarize in (evaluation.summarize, evaluation.judged_rates):
+        grouped = summarize(records, 200, arms, block_size=2)
+        assert grouped["hits"]["vs_v5"]["ci95"] == [0, 0]
+        assert summarize(records, 200, arms)["hits"]["vs_v5"]["ci95"][1] > 0
+    with pytest.raises(ValueError, match="complete reader blocks"):
+        evaluation.summarize(records, 200, arms, block_size=3)
+
+
 def test_rejects_hidden_identity_overlap_and_bad_targets():
     trial, catalog, vectors = _data()
     catalog["9"]["isbn13"] = catalog["2"]["isbn13"] = "9780306406157"
