@@ -1103,6 +1103,7 @@ def rank_candidates_with_profile(
                     semantic=read_profile.semantic_interests,
                     stronger_dislike=negative_max > actual_positive_max,
                     exclude_store_labels=reader_interests or exclude_store_labels,
+                    repeat_author_scale=history_scale if reader_interests else 0.0,
                 )
                 score += preference_points
                 if use_interests and interests is not None:
