@@ -329,7 +329,7 @@
 	>
 		<div class="flex min-w-0 flex-1 items-start gap-3">
 			<span
-				class="grid size-10 shrink-0 place-items-center rounded-2xl border border-primary-500/25 bg-primary-500/10 text-primary-600-400"
+				class="grid size-10 shrink-0 place-items-center rounded-2xl border border-primary-500/25 bg-primary-500/10 text-primary-700-300"
 				aria-hidden="true"
 			>
 				<ScanBarcode size={18} />

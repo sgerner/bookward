@@ -903,6 +903,10 @@
   let readingHistoryMoodFilters = $state<BookMood[]>([]);
   let readingHistoryMissingFilter = $state<MissingMetadataFilter>("");
   let metadataAuditOpen = $state(false);
+  // A missing-details filter opens Tools, where it is shown; the reader can still close it.
+  $effect(() => {
+    if (readingHistoryMissingFilter !== "") toolsOpen = true;
+  });
   let readingHistorySettingPlaceFilter = $state("");
   let readingHistorySettingPeriodFilter = $state("");
   let pendingReadMetadataIds = $state<Set<number>>(new Set());
@@ -5088,6 +5092,15 @@
     immediate = false;
   }
 
+  // Leaves rating, mood and pace alone: those also have controls on the Books tab.
+  function clearStatsOnlyFilters() {
+    readingHistoryLengthFilter = "all";
+    readingHistoryGenreFilter = null;
+    readingHistoryAuthorFilter = null;
+    readingHistoryYearFilter = "all";
+    immediate = false;
+  }
+
   function toggleSeriesFilter(seriesKey: string) {
     readingHistorySeriesFilter =
       readingHistorySeriesFilter === seriesKey ? null : seriesKey;
@@ -6749,8 +6762,8 @@
   {#if readingHistoryState === "ready" && synchronizedReadingHistory.length > 0}
     <SegmentedTabs
       tabs={[
-        { value: "books", label: "Books" },
-        { value: "stats", label: "Stats" },
+        { value: "books", label: "Books", panelId: "reading-history-panel-books" },
+        { value: "stats", label: "Stats", panelId: "reading-history-panel-stats" },
       ]}
       bind:value={historyTab}
       variant="underline"
@@ -6760,7 +6773,13 @@
       idPrefix="reading-history-tab"
       class="mb-5 flex min-w-0 flex-wrap items-center gap-2"
     />
-    <div hidden={historyTab !== "stats"} data-history-stats>
+    <div
+      id="reading-history-panel-stats"
+      role="tabpanel"
+      aria-labelledby="reading-history-tab-stats"
+      hidden={historyTab !== "stats"}
+      data-history-stats
+    >
       <section
         aria-labelledby="reading-history-taste-heading"
         class="card mb-5 min-w-0 bg-surface-50-950/60 p-4 sm:p-5"
@@ -7764,6 +7783,16 @@
                     >
                       {active ? "Filtering reads" : "Filter reads"}
                     </button>
+                    {#if active}
+                      <button
+                        type="button"
+                        data-show-series-books={series.series_key}
+                        class="btn btn-xs btn-reflow min-h-10 preset-filled-primary-500"
+                        onclick={() => void showFilteredBooks()}
+                      >
+                        Show {filteredReadingHistory.length} {filteredReadingHistory.length === 1 ? "book" : "books"}
+                      </button>
+                    {/if}
                     <button
                       type="button"
                       data-started-series-note-toggle={series.series_key}
@@ -7964,7 +7993,13 @@
       {/if}
     </div>
   {/if}
-  <div hidden={historyTab === "stats" && synchronizedReadingHistory.length > 0} data-history-books>
+  <div
+    id="reading-history-panel-books"
+    role={readingHistoryState === "ready" && synchronizedReadingHistory.length > 0 ? "tabpanel" : undefined}
+    aria-labelledby={readingHistoryState === "ready" && synchronizedReadingHistory.length > 0 ? "reading-history-tab-books" : undefined}
+    hidden={historyTab === "stats" && synchronizedReadingHistory.length > 0}
+    data-history-books
+  >
   {#if readingHistoryState === "ready"}
     <div class="mb-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] items-end gap-3 sm:flex sm:flex-wrap" role="group" aria-label="Filter and sort read books">
       <LabeledSelect
@@ -8438,7 +8473,7 @@
         onApply={applyHistoryFilterPreset}
       />
     </FilterSlot>
-    <FilterSlot id="reading-history-tools" show={toolsOpen || readingHistoryMissingFilter !== ""}>
+    <FilterSlot id="reading-history-tools" show={toolsOpen}>
       <div class="mb-3 flex flex-col gap-3 rounded-container bg-surface-50-950/60 p-4">
         <div class="flex flex-wrap items-center gap-2">
           <button
@@ -8587,7 +8622,7 @@
           type="button"
           data-clear-stats-filters
           class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
-          onclick={clearTasteFilters}
+          onclick={clearStatsOnlyFilters}
         >
           <X size={14} aria-hidden="true" /> Clear filters from Stats
         </button>
@@ -11617,19 +11652,22 @@
       <div class="mt-5 flex justify-center"><button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => { immediate = true; visibleCount += 30; }}><ArrowRight size={14} /> Load more books</button></div>
     {/if}
   {:else}
-    <div class="card mb-5 min-w-0 bg-surface-50-950/60 p-4 sm:p-5">
-      <ReadingChallengesSection
-        challenges={readingChallenges}
-        shortlistBooks={challengeShortlistBooks}
-        readBooks={readingHistory}
-        defaultYear={activeGoalYear}
-        {profileId}
-        {activeView}
-        onChallengesUpdated={onReadingChallengesUpdated}
-        onSuccess={announceActionSuccess}
-        onError={announceActionError}
-      />
-    </div>
+    <!-- With books to show, challenges live on the Stats tab. -->
+    {#if synchronizedReadingHistory.length === 0}
+      <div class="card mb-5 min-w-0 bg-surface-50-950/60 p-4 sm:p-5">
+        <ReadingChallengesSection
+          challenges={readingChallenges}
+          shortlistBooks={challengeShortlistBooks}
+          readBooks={readingHistory}
+          defaultYear={activeGoalYear}
+          {profileId}
+          {activeView}
+          onChallengesUpdated={onReadingChallengesUpdated}
+          onSuccess={announceActionSuccess}
+          onError={announceActionError}
+        />
+      </div>
+    {/if}
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed bg-surface-50-950/60 p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>

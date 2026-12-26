@@ -273,6 +273,18 @@ describe("ReadingHistoryPanel started series section in Chromium", () => {
     ]);
     expect(filteredState.activeBarText).toContain("The Locked Tomb");
 
+    // The filtering row offers the way back to the matching books.
+    const shown = await session.evaluate<{ label: string; onBooks: boolean }>(`(async () => {
+      document.getElementById('reading-history-tab-stats').click();
+      await new Promise((r) => setTimeout(r, 30));
+      const button = document.querySelector('[data-show-series-books="the locked tomb"]');
+      const label = button.textContent.replace(/\\s+/g, ' ').trim();
+      button.click();
+      await new Promise((r) => setTimeout(r, 30));
+      return { label, onBooks: !document.querySelector('[data-history-books]').hidden };
+    })()`);
+    expect(shown).toEqual({ label: "Show 1 book", onBooks: true });
+
     const afterClear = await session.evaluate<{
       titleCount: number;
       openCalls: Array<{ view: string; seriesName: string }>;

@@ -264,7 +264,7 @@
                 {#each analytics.replacementValue.totalsByCurrency as entry (entry.currencyKey)}
                   <span
                     data-replacement-currency={entry.currencyKey}
-                    class="rounded-full bg-surface-500/15 px-2.5 py-0.5 text-sm font-semibold text-surface-950-50 tabular-nums"
+                    class="rounded-full bg-surface-500/10 px-2.5 py-0.5 text-sm font-semibold text-surface-950-50 tabular-nums"
                   >
                     {entry.formatted}
                   </span>
@@ -310,7 +310,7 @@
                 {#each analytics.disposalProceeds.totalsByCurrency as entry (entry.currencyKey)}
                   <span
                     data-disposal-currency={entry.currencyKey}
-                    class="rounded-full bg-surface-500/15 px-2.5 py-0.5 text-sm font-semibold text-surface-950-50 tabular-nums"
+                    class="rounded-full bg-surface-500/10 px-2.5 py-0.5 text-sm font-semibold text-surface-950-50 tabular-nums"
                   >
                     {entry.formatted}
                   </span>

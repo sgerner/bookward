@@ -4976,6 +4976,13 @@
             )
       : discoverBooks,
   );
+  // Similar-book and mood search order by similarity, so the first card may not be the best match.
+  const discoverRankedBySimilarity = $derived(
+    hasActiveDiscoverSimilar ||
+      (discoverSearchMode === "semantic" &&
+        discoverSearch.trim() !== "" &&
+        discoverSemanticSearch?.status !== "fallback"),
+  );
   const discoverViewVisibleBooks = $derived(
     digestVisible
       ? discoverViewBooks
@@ -17796,7 +17803,7 @@
             {@const rationaleLabel = book.status === "rejected" ? "Why Bookward showed this" : book.status === "maybe_later" || book.status === "dnf" ? "Why Bookward suggested this" : isContrastCard ? "Why this stretches your taste" : "Why this might be for you"}
             {@const synopsisText = (book.synopsis ?? "").trim()}
             {@const matchScore = Math.round(Number(book.score))}
-            {@const isTopPick = view === "discover" && index === 0 && !digestVisible && discoverSort === "score" && viewVisibleBooks.length > 1 && book.status === "recommended"}
+            {@const isTopPick = view === "discover" && index === 0 && !digestVisible && discoverSort === "score" && !discoverRankedBySimilarity && viewVisibleBooks.length > 1 && book.status === "recommended"}
             {@const topPickReasons = isTopPick ? ((book.explanation ?? []).length > 0 ? (book.explanation ?? []).slice(0, 3) : book.reason ? [book.reason] : []) : []}
             <div
               animate:flip={{ duration: motionDuration(360) }}
@@ -17829,7 +17836,7 @@
                       enabled: view === "discover" && book.status === "recommended",
                     }}
                     out:fade={{ duration: motionDuration(160) }}
-                    class={`relative isolate card group grid h-full min-w-0 grid-cols-1 bg-surface-50-950/60 shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden ${isTopPick ? "sm:grid-cols-[15rem_minmax(0,1fr)] lg:grid-cols-[19rem_minmax(0,1fr)]" : "sm:grid-cols-[10rem_minmax(0,1fr)]"} ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
+                    class={`relative isolate card group grid h-full min-w-0 grid-cols-1 bg-surface-50-950/60 shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden ${isTopPick ? "sm:grid-cols-[min(15rem,40%)_minmax(0,1fr)] lg:grid-cols-[min(19rem,40%)_minmax(0,1fr)]" : "sm:grid-cols-[10rem_minmax(0,1fr)]"} ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
                   >
                     {#if isTopPick && book.cover_url}
                       <!-- The cover's own colors, softened enough to keep text readable. -->
@@ -18393,7 +18400,7 @@
               {/snippet}
               <div class={`z-10 flex min-w-0 flex-col gap-2 p-3 sm:z-auto ${isTopPick ? "sm:gap-4 sm:p-6 lg:p-8" : "sm:gap-2.5 sm:p-4"}`}>
                 {#if isTopPick}
-                  <div class="flex items-end gap-3">
+                  <div class="flex flex-wrap items-end gap-3">
                     {#if book.cover_url}<img class="w-28 rounded-base object-cover shadow-xl sm:hidden" src={book.cover_url} alt="" width="112" height="168" onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)} />{/if}
                     <p class="text-sm font-semibold text-tertiary-700-300" data-top-pick>Your top match</p>
                   </div>
