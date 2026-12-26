@@ -453,9 +453,9 @@ def select_candidate_evidence(
         lambda evidence: evidence.kind == "rating" and evidence.rating is not None and evidence.rating >= 4.0,
         lambda evidence: evidence.kind == "rating" and evidence.rating is not None and evidence.rating <= 2.5,
     ):
-        evidence = next((item for item in ranked if predicate(item)), None)
-        if evidence is not None and evidence not in selected:
-            selected.append(evidence)
+        example = next((item for item in ranked if predicate(item)), None)
+        if example is not None and example not in selected:
+            selected.append(example)
     positive_present = any(
         (item.kind == "rating" and item.rating is not None and item.rating >= 4.0)
         or (item.kind == "decision" and item.saved is True)
@@ -473,7 +473,7 @@ def select_candidate_evidence(
                 break
             if saved and positive_present or not saved and negative_present:
                 continue
-            evidence = next(
+            example = next(
                 (
                     item
                     for item in ranked
@@ -481,8 +481,8 @@ def select_candidate_evidence(
                 ),
                 None,
             )
-            if evidence is not None and evidence not in selected:
-                selected.append(evidence)
+            if example is not None and example not in selected:
+                selected.append(example)
     for evidence in ranked:
         if evidence not in selected:
             selected.append(evidence)
