@@ -113,7 +113,8 @@ def refresh(client):
     return asyncio.run(llm_scoring.refresh_llm_scores(client))
 
 
-def test_predictions_are_saved_once_and_history_is_the_cached_prefix(library):
+def test_predictions_are_saved_once_and_history_is_the_cached_prefix(library, monkeypatch):
+    monkeypatch.setattr(settings, "llm_taste_enabled", False, raising=False)
     requests = []
     result = refresh(api(requests, [(1, 4.5), (2, 3.0), (3, 9.0), (7, 4.0)]))
 
@@ -124,6 +125,8 @@ def test_predictions_are_saved_once_and_history_is_the_cached_prefix(library):
     assert history["cache_control"] == {"type": "ephemeral"}
     assert "1 | Read 0 | Writer 0\n2 | Read 1 | Writer 1" in history["text"]
     assert "cache_control" not in books
+    assert requests[0]["system"] == llm_scoring.INSTRUCTIONS
+    assert {row["model"] for row in rows("SELECT model FROM predicted_ratings")} == {MODEL}
     assert "temperature" not in requests[0]
     assert spent() == pytest.approx(0.002 + 0.0025 + 0.0002 + 0.010)
 

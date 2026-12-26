@@ -92,6 +92,7 @@ class CandidateEvidence:
     lines: tuple[str, ...]
     uncertainty: float
     matched_topics: tuple[str, ...]
+    evidence: tuple[Evidence, ...] = ()
 
 
 def _clean(value: Any, limit: int) -> str:
@@ -489,7 +490,7 @@ def select_candidate_evidence(
         if len(selected) >= limit:
             break
     lines = tuple(_format_evidence(entry) for entry in selected[:limit])
-    return CandidateEvidence(lines, uncertainty, matched_topics)
+    return CandidateEvidence(lines, uncertainty, matched_topics, tuple(ranked))
 
 
 def context_for_books(
@@ -517,8 +518,140 @@ def context_for_books(
                 lines.append(line[: available - 2].rstrip() + "…")
                 spent = available
             break
-        output.append(CandidateEvidence(tuple(lines), context.uncertainty, context.matched_topics))
+        output.append(
+            CandidateEvidence(tuple(lines), context.uncertainty, context.matched_topics)
+        )
     return tuple(output)
+
+
+def shared_context_for_books(
+    profile: ReaderTasteProfile, books: Sequence[Mapping[str, Any]]
+) -> tuple[tuple[CandidateEvidence, ...], str]:
+    """Render relevant examples once and refer to them by ID for large batches."""
+    selected_contexts = tuple(select_candidate_evidence(profile, book) for book in books)
+    # Keep a compact contrast for each candidate, then cover any relevant rating
+    # and decision outcomes the first two examples did not include anywhere in
+    # the batch. Added examples stay attached to a candidate they match.
+    chosen = [list(context.evidence[:2]) for context in selected_contexts]
+    outcome_predicates = (
+        lambda entry: entry.kind == "rating" and entry.rating is not None and entry.rating >= 4.0,
+        lambda entry: entry.kind == "rating" and entry.rating is not None and entry.rating <= 2.5,
+        lambda entry: entry.kind == "decision" and entry.saved is True,
+        lambda entry: entry.kind == "decision" and entry.saved is False,
+    )
+    for predicate in outcome_predicates:
+        if any(predicate(entry) for entries in chosen for entry in entries):
+            continue
+        match = next(
+            (
+                (index, entry)
+                for index, context in enumerate(selected_contexts)
+                for entry in context.evidence
+                if predicate(entry)
+            ),
+            None,
+        )
+        if match is not None:
+            index, entry = match
+            if entry not in chosen[index]:
+                chosen[index].append(entry)
+
+    def render() -> tuple[tuple[CandidateEvidence, ...], str]:
+        evidence_order: list[Evidence] = []
+        evidence_ids: dict[Evidence, str] = {}
+        per_book: list[tuple[Evidence, ...]] = []
+        for entries in chosen:
+            refs = []
+            for entry in entries:
+                if entry not in evidence_ids:
+                    evidence_order.append(entry)
+                    evidence_ids[entry] = f"E{len(evidence_order)}"
+                refs.append(entry)
+            per_book.append(tuple(refs))
+
+        references = tuple(
+            CandidateEvidence(
+                (
+                    "Relevant reader evidence IDs: "
+                    + ",".join(evidence_ids[entry] for entry in entries),
+                )
+                if entries
+                else (),
+                context.uncertainty,
+                context.matched_topics,
+                entries,
+            )
+            for context, entries in zip(selected_contexts, per_book, strict=True)
+        )
+        prefixes: list[str] = []
+        titles: list[str] = []
+        for entry in evidence_order:
+            if entry.kind == "rating":
+                status = f"{entry.rating:g}★"
+            else:
+                status = "saved" if entry.saved else "rejected"
+            topic = _clean(entry.topics[0], 18) if entry.topics else ""
+            topic_suffix = f" [{topic}]" if topic else ""
+            prefixes.append(f"{evidence_ids[entry]} {status}{topic_suffix}: ")
+            titles.append(_clean(entry.title, MAX_EVIDENCE_TITLE_CHARS) or "untitled")
+
+        table_header = (
+            "SHARED READER EXAMPLES (rating or past decision | topic | title). "
+            "IDs apply only to candidates that list them.\n"
+        )
+        minimum_title_chars = 8
+        title_caps = [min(len(title), minimum_title_chars) for title in titles]
+
+        def compose() -> str:
+            table_rows = [
+                prefix + title[:cap]
+                for prefix, title, cap in zip(prefixes, titles, title_caps, strict=True)
+            ]
+            return table_header + "\n".join(table_rows) if table_rows else ""
+
+        rendered = compose()
+        # Preserve the per-book mapping and selected evidence. Spend remaining room
+        # across titles evenly so earlier candidates do not get longer examples.
+        reference_chars = sum(
+            len(line) + 1 for context in references for line in context.lines
+        )
+        remaining = MAX_CONTEXT_CHARS - len(rendered) - reference_chars
+        while remaining > 0:
+            changed = False
+            for index, title in enumerate(titles):
+                if title_caps[index] < len(title):
+                    title_caps[index] += 1
+                    remaining -= 1
+                    changed = True
+                    if remaining == 0:
+                        break
+            if not changed:
+                break
+        return references, compose()
+
+    contexts, rendered = render()
+    # A 100-book request has ample space for two compact examples per book. If a
+    # caller supplies an unusually large batch, remove second examples uniformly
+    # before dropping any book's primary relevant example.
+    while (
+        len(rendered)
+        + sum(len(line) + 1 for context in contexts for line in context.lines)
+        > MAX_CONTEXT_CHARS
+        and any(len(entries) > 1 for entries in chosen)
+    ):
+        for entries in chosen:
+            if len(entries) > 1:
+                entries.pop()
+        contexts, rendered = render()
+    if (
+        len(rendered)
+        + sum(len(line) + 1 for context in contexts for line in context.lines)
+        > MAX_CONTEXT_CHARS
+    ):
+        chosen = [[] for _ in chosen]
+        contexts = context_for_books(profile, books)
+        rendered = ""
+    return contexts, rendered
 
 
 def adaptive_output_tokens(contexts: Sequence[CandidateEvidence]) -> int:

@@ -30,6 +30,7 @@ from .llm_taste import (
     build_taste_profile,
     context_for_books,
     render_profile,
+    shared_context_for_books,
 )
 from .jobs import (
     current_job_stop_requested,
@@ -50,7 +51,7 @@ MODEL_PRICES = {
 BATCH_SIZE = 100
 MAX_BATCHES_PER_JOB = 20
 MAX_OUTPUT_TOKENS = 16_000
-TASTE_POLICY_VERSION = "taste-v1"
+TASTE_POLICY_VERSION = "taste-v2"
 MIN_RATED_READS = 20
 # Save predictions need this many saves and this many rejections to learn from.
 MIN_DECISIONS_PER_KIND = 10
@@ -184,15 +185,48 @@ def build_request(
     taste_profile: ReaderTasteProfile | None = None,
 ) -> dict[str, Any]:
     if taste_profile is not None:
-        contexts = context_for_books(taste_profile, books)
-        books_lines = []
-        for number, item in enumerate(books, 1):
-            line = f"{number} | {_suggestion(item)}"
-            context = contexts[number - 1]
-            if context.lines:
-                level = "uncertain" if context.uncertainty >= 0.5 else "supported"
-                line += f"\n  Relevant reader evidence ({level}): " + "; ".join(context.lines)
-            books_lines.append(line)
+        shared_evidence = None
+        if len(books) > 20:
+            contexts, shared_evidence = shared_context_for_books(taste_profile, books)
+        else:
+            contexts = context_for_books(taste_profile, books)
+        books_lines = [
+            f"{number} | {_suggestion(item)}" for number, item in enumerate(books, 1)
+        ]
+        books_text = (
+            "BOOKS TO PREDICT (number | title | author | listed year | genres | description)\n"
+            + "\n".join(books_lines)
+        )
+        if shared_evidence:
+            for number, context in enumerate(contexts, 1):
+                if context.lines:
+                    books_lines[number - 1] += "\n  " + "; ".join(context.lines)
+            books_text = (
+                "BOOKS TO PREDICT (number | title | author | listed year | genres | description)\n"
+                + "\n".join(books_lines)
+            )
+        else:
+            # Preserve the established prompt exactly for the 20-book evaluation.
+            for number, context in enumerate(contexts, 1):
+                if context.lines:
+                    level = "uncertain" if context.uncertainty >= 0.5 else "supported"
+                    books_lines[number - 1] += (
+                        f"\n  Relevant reader evidence ({level}): " + "; ".join(context.lines)
+                    )
+            books_text = (
+                "BOOKS TO PREDICT (number | title | author | listed year | genres | description)\n"
+                + "\n".join(books_lines)
+            )
+        content = [
+            {
+                "type": "text",
+                "text": render_profile(taste_profile),
+                "cache_control": {"type": "ephemeral"},
+            },
+            {"type": "text", "text": books_text},
+        ]
+        if shared_evidence:
+            content.append({"type": "text", "text": shared_evidence})
         return {
             "model": model,
             "max_tokens": adaptive_output_tokens(contexts),
@@ -200,20 +234,7 @@ def build_request(
             "messages": [
                 {
                     "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": render_profile(taste_profile),
-                            "cache_control": {"type": "ephemeral"},
-                        },
-                        {
-                            "type": "text",
-                            "text": (
-                                "BOOKS TO PREDICT (number | title | author | listed year | genres | description)\n"
-                                + "\n".join(books_lines)
-                            ),
-                        },
-                    ],
+                    "content": content,
                 }
             ],
             "output_config": {

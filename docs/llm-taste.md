@@ -14,17 +14,24 @@ separately. Raw personal notes and unrelated identity fields are not queried or
 sent. The prompt contains the compact topic evidence, a few locally selected
 reader examples for each candidate, and the candidate's existing title, author,
 year, genres and description. The same profile prefix is cacheable across the
-batches in one scoring job. Bookward shares a 12,000-character allowance for
-candidate evidence equally across the batch. It leaves a book's evidence
-empty when no relevant examples exist. Output reservations include room for
+batches in one scoring job. Batches of up to 20 candidates keep the inline
+evidence format and share its 12,000-character allowance evenly. Larger batches
+list each candidate's relevant evidence IDs beside that candidate and render
+the selected reader examples once in a shared table, within the same
+12,000-character evidence allowance. Repeated examples share one table row;
+no candidate receives unrelated evidence. If an unusually large batch cannot
+fit the references and table, Bookward uses compact inline evidence instead.
+It leaves a book's evidence empty when no relevant examples exist. Output
+reservations include room for
 [thinking tokens](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-sonnet-5-6),
-up to 16,000 tokens for a full batch. Actual usage replaces the reservation on
+with up to 16,000 tokens for a full batch. Actual usage replaces the reservation on
 a completed request. A timed-out request can still be billed, so its reservation
 is retained. An incomplete response is logged with token counts, excluding the
 reader's prompt and response.
 
-Taste predictions use a separate cache policy marker. Enabling or disabling the
-setting changes which predictions the next scoring pass uses. The first run
+Taste predictions use a separate, versioned cache policy marker. This prompt
+layout is `taste-v2`; enabling or disabling the setting changes which
+predictions the next scoring pass uses. The first run
 under a different model or prompt can **charge for the entire eligible pool**
 over successive batches. The existing small-run throttle and shared monthly
 limit still apply. A score can temporarily lose its LLM adjustment while that
