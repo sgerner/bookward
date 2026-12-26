@@ -134,6 +134,18 @@ def test_current_rank_uses_embedding_provenance_and_optional_references(monkeypa
     assert seen["reader_interests"] is False and context["policy_source"] == "snapshot_runtime"
 
 
+def test_missing_embedding_settings_use_unique_cache_target_and_disclose_assumption():
+    snapshot = fixture_snapshot()
+    snapshot["settings"] = []
+    assert audit._snapshot_embedding_target(snapshot) == ("local", "hashing-768", "unique_cache_target_assumed")
+    with audit._fixture_connection(snapshot, embedding_target=("local", "hashing-768")) as con:
+        base = audit.recommendation_list(con, status="recommended", limit=None)
+        cached, _ = audit._cache_items(base, [], con)
+    assert set(cached) == {10, 11}
+    snapshot["embeddings"].append({**snapshot["embeddings"][0], "backend": "ollama", "model": "other"})
+    assert audit._snapshot_embedding_target(snapshot) == ("local", "hashing-768", "current_default_assumed")
+
+
 def test_prediction_inputs_require_identity_policy_and_finite_components(monkeypatch):
     snapshot = fixture_snapshot()
     selected = snapshot["candidates"]
@@ -205,8 +217,8 @@ def test_judgment_audit_uses_snapshot_model_and_discloses_missing_stages(tmp_pat
     assert report["scoring_context"]["embedding_model"] == "hashing-768"
     assert report["scoring_context"]["llm_inputs"] == "unknown_or_not_captured"
     assert any("fatigue" in text for text in report["limitations"])
-    assert not (tmp_path / "pipeline-arm-pools-private.json").exists()
-    assert not (tmp_path / "pipeline-judgment-aggregate.json").exists()
+    assert (tmp_path / "pipeline-arm-pools-private.json").exists()
+    assert (tmp_path / "pipeline-judgment-aggregate.json").exists()
 
 
 def test_identity_and_quality_gates_survive_score_ablation():

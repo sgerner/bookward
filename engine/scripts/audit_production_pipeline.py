@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 import json
 import hashlib
 import math
+import os
 from pathlib import Path
 import random
 import re
@@ -76,7 +77,7 @@ def _json_text(value: Any, fallback: str) -> str:
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
 
-def _fixture_connection(snapshot: Mapping[str, Any]) -> sqlite3.Connection:
+def _fixture_connection(snapshot: Mapping[str, Any], *, embedding_target: tuple[str, str] | None = None) -> sqlite3.Connection:
     """Create a read-only helper fixture in RAM using the production query shape."""
     con = sqlite3.connect(":memory:")
     con.row_factory = sqlite3.Row
@@ -279,12 +280,34 @@ def _fixture_connection(snapshot: Mapping[str, Any]) -> sqlite3.Connection:
             for item in snapshot.get("settings", [])
         ],
     )
+    if embedding_target is not None:
+        con.executemany(
+            "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [("embedding_backend", embedding_target[0]), ("embedding_model", embedding_target[1])],
+        )
     return con
 
 
 def _as_datetime(value: Any) -> datetime:
     parsed = datetime.fromisoformat(str(value))
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
+
+
+def _snapshot_embedding_target(snapshot: Mapping[str, Any]) -> tuple[str, str, str]:
+    runtime = snapshot.get("runtime") or {}
+    configured = {str(row["key"]): str(row.get("value") or "") for row in snapshot.get("settings", [])}
+    backend = configured.get("embedding_backend") or runtime.get("embedding_backend_default")
+    model = configured.get("embedding_model") or runtime.get("embedding_model_default")
+    if backend and model:
+        return str(backend), str(model), "snapshot_settings"
+    pairs = {(row.get("backend"), row.get("model")) for row in snapshot.get("embeddings", [])
+             if row.get("backend") and row.get("model")
+             and (not backend or row.get("backend") == backend)
+             and (not model or row.get("model") == model)}
+    if len(pairs) == 1:
+        found = next(iter(pairs))
+        return str(found[0]), str(found[1]), "unique_cache_target_assumed"
+    return str(backend or "local"), str(model or "hashing-768"), "current_default_assumed"
 
 
 def _cache_items(
@@ -960,7 +983,8 @@ def _persisted_scope(
     runtime: Mapping[str, Any],
     legacy: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    with _fixture_connection(snapshot) as connection:
+    backend, model, _ = _snapshot_embedding_target(snapshot)
+    with _fixture_connection(snapshot, embedding_target=None if legacy else (backend, model)) as connection:
         base = recommendation_list(
             connection=connection,
             status="recommended" if scope == "recommended" else None,
@@ -1162,8 +1186,12 @@ def _run_snapshot(snapshot: Mapping[str, Any], *, legacy: bool = False) -> dict[
         str(item["key"]): str(item.get("value") or "")
         for item in snapshot.get("settings", [])
     }
-    backend = settings_by_key.get("embedding_backend", runtime.get("embedding_backend_default", ""))
-    model = settings_by_key.get("embedding_model", runtime.get("embedding_model_default", ""))
+    if legacy:
+        backend = settings_by_key.get("embedding_backend", runtime.get("embedding_backend_default", ""))
+        model = settings_by_key.get("embedding_model", runtime.get("embedding_model_default", ""))
+        target_source = "legacy_snapshot"
+    else:
+        backend, model, target_source = _snapshot_embedding_target(snapshot)
     persisted: dict[str, Any] = {}
     recomputed: dict[str, Any] = {}
     coverage: dict[str, Any] = {}
@@ -1175,7 +1203,7 @@ def _run_snapshot(snapshot: Mapping[str, Any], *, legacy: bool = False) -> dict[
             snapshot, scope=scope, reference=reference, runtime=runtime, legacy=legacy
         )
         persisted[scope] = current
-        with _fixture_connection(snapshot) as connection:
+        with _fixture_connection(snapshot, embedding_target=None if legacy else (backend, model)) as connection:
             events = load_interaction_events(connection)
             rated_reads = [
                 dict(item) for item in connection.execute(
@@ -1229,6 +1257,7 @@ def _run_snapshot(snapshot: Mapping[str, Any], *, legacy: bool = False) -> dict[
             "source_hash_expected_file_count": source_status["expected_count"],
             "source_hash_key_set_exact": source_status["key_set_exact"],
             "runtime": runtime,
+            "embedding_target_source": target_source,
             "population_counts": {
                 key: len(snapshot.get(key, []))
                 for key in (
@@ -1263,6 +1292,7 @@ def _run_snapshot(snapshot: Mapping[str, Any], *, legacy: bool = False) -> dict[
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path, help="private allowlisted pipeline JSON")
+    parser.add_argument("--output", type=Path, help="write aggregate JSON here; default stdout")
     parser.add_argument("--legacy-v1", action="store_true", help="reproduce the frozen historical audit method")
     args = parser.parse_args()
     snapshot = json.loads(args.snapshot.read_text())
@@ -1272,7 +1302,13 @@ def main() -> int:
     if args.legacy_v1 and not all(scope["parity"]["exact"] for scope in report["persisted_score_serving"]["scopes"].values()):
         raise ValueError("Current serving helper replay did not match the production reference")
     result = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    sys.stdout.write(result)
+    if args.output:
+        fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(result)
+    else:
+        sys.stdout.write(result)
     return 0
 
 
