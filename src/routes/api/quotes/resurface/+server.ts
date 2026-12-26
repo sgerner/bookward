@@ -1,16 +1,59 @@
 import type { RequestHandler } from "./$types";
 import { engine, engineStatus } from "#lib/server/engine.js";
-import type { BookQuoteSearchResult } from "#lib/components/reader/types.js";
+import type {
+  BookQuoteReviewAction,
+  BookQuoteSearchResult,
+} from "#lib/components/reader/types.js";
 import {
   MAX_BOOK_QUOTE_TAG_LENGTH,
   QUOTE_TAG_LENGTH_MESSAGE,
   normalizeBookQuoteTag,
+  parseBookQuoteReviewAction,
 } from "#lib/reading-history-quotes.js";
 
 type QuoteResurfaceResponse = {
   quote: BookQuoteSearchResult | null;
   total: number;
+  due_count?: number;
+  retired_count?: number;
+  mastered_count?: number;
+  archived_count?: number;
+  is_due?: boolean;
+  reviewed_quote?: BookQuoteSearchResult | null;
 };
+
+function normalizeResurfaceResponse(
+  result: QuoteResurfaceResponse,
+): Record<string, unknown> {
+  const quote = result.quote ?? null;
+  const total = typeof result.total === "number" ? result.total : quote ? 1 : 0;
+  const dueCount = typeof result.due_count === "number" ? result.due_count : total;
+  const masteredCount =
+    typeof result.mastered_count === "number" ? result.mastered_count : 0;
+  const archivedCount =
+    typeof result.archived_count === "number" ? result.archived_count : 0;
+  const retiredCount =
+    typeof result.retired_count === "number"
+      ? result.retired_count
+      : masteredCount + archivedCount;
+  const isDue =
+    typeof result.is_due === "boolean"
+      ? result.is_due
+      : Boolean(quote && dueCount > 0);
+  const payload: Record<string, unknown> = {
+    quote,
+    total,
+    due_count: dueCount,
+    retired_count: retiredCount,
+    mastered_count: masteredCount,
+    archived_count: archivedCount,
+    is_due: isDue,
+  };
+  if (result.reviewed_quote !== undefined) {
+    payload.reviewed_quote = result.reviewed_quote;
+  }
+  return payload;
+}
 
 const resurfaceErrorMessage = (error: unknown) =>
   error instanceof Error ? error.message : "Could not load a saved quote.";
@@ -51,10 +94,7 @@ export const GET: RequestHandler = async ({ url }) => {
 
   try {
     const result = await engine<QuoteResurfaceResponse>(path);
-    return Response.json({
-      quote: result.quote ?? null,
-      total: typeof result.total === "number" ? result.total : result.quote ? 1 : 0,
-    });
+    return Response.json(normalizeResurfaceResponse(result));
   } catch (error) {
     return Response.json(
       { message: resurfaceErrorMessage(error) },
@@ -66,6 +106,8 @@ export const GET: RequestHandler = async ({ url }) => {
 export const POST: RequestHandler = async ({ request, url }) => {
   let excludeId: number | null = null;
   let tag: string | null = null;
+  let quoteId: number | null = null;
+  let action: BookQuoteReviewAction | null = null;
   const queryTag = url.searchParams.get("tag");
   if (queryTag !== null && queryTag.trim() !== "") {
     const normalizedQueryTag = normalizeBookQuoteTag(queryTag);
@@ -126,6 +168,41 @@ export const POST: RequestHandler = async ({ request, url }) => {
       }
       tag = normalizedTag || null;
     }
+    const rawQuoteId = record.quote_id;
+    if (rawQuoteId !== undefined && rawQuoteId !== null) {
+      if (
+        typeof rawQuoteId !== "number" ||
+        !Number.isInteger(rawQuoteId) ||
+        rawQuoteId <= 0
+      ) {
+        return Response.json(
+          { message: "quote_id must be a positive integer." },
+          { status: 400 },
+        );
+      }
+      quoteId = rawQuoteId;
+    }
+    const rawAction = record.action;
+    if (rawAction !== undefined && rawAction !== null && rawAction !== "") {
+      const parsedAction = parseBookQuoteReviewAction(rawAction);
+      if (!parsedAction.ok) {
+        return Response.json({ message: parsedAction.message }, { status: 400 });
+      }
+      action = parsedAction.value;
+    }
+  }
+
+  if (action !== null && quoteId === null) {
+    return Response.json(
+      { message: "quote_id must be a positive integer when action is provided." },
+      { status: 400 },
+    );
+  }
+  if (quoteId !== null && action === null) {
+    return Response.json(
+      { message: "action is required when quote_id is provided." },
+      { status: 400 },
+    );
   }
 
   const requestBody: Record<string, unknown> = {};
@@ -135,16 +212,19 @@ export const POST: RequestHandler = async ({ request, url }) => {
   if (tag !== null) {
     requestBody.tag = tag;
   }
+  if (quoteId !== null) {
+    requestBody.quote_id = quoteId;
+  }
+  if (action !== null) {
+    requestBody.action = action;
+  }
 
   try {
     const result = await engine<QuoteResurfaceResponse>("/api/quotes/resurface", {
       method: "POST",
       body: JSON.stringify(requestBody),
     });
-    return Response.json({
-      quote: result.quote ?? null,
-      total: typeof result.total === "number" ? result.total : result.quote ? 1 : 0,
-    });
+    return Response.json(normalizeResurfaceResponse(result));
   } catch (error) {
     return Response.json(
       { message: resurfaceErrorMessage(error) },

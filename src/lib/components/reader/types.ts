@@ -402,6 +402,18 @@ export type ReadCompletion = {
 };
 
 export type BookQuoteLocationType = "page" | "chapter" | "percent";
+export type BookQuoteReviewState = "active" | "mastered" | "archived";
+export type BookQuoteReviewStateFilter =
+  | ""
+  | "all"
+  | BookQuoteReviewState
+  | "retired";
+export type BookQuoteReviewAction =
+  | "soon"
+  | "later"
+  | "someday"
+  | "master"
+  | "archive";
 
 export type BookQuote = {
   id: number;
@@ -414,6 +426,11 @@ export type BookQuote = {
   created_at: string;
   updated_at: string;
   last_surfaced_at?: string | null;
+  review_state?: BookQuoteReviewState;
+  review_interval_days?: number;
+  review_count?: number;
+  next_review_at?: string | null;
+  last_reviewed_at?: string | null;
 };
 
 export type QuoteThemeTagCount = {

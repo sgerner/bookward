@@ -5,6 +5,7 @@ import {
   MAX_BOOK_QUOTE_TAG_LENGTH,
   QUOTE_TAG_LENGTH_MESSAGE,
   normalizeBookQuoteTag,
+  parseBookQuoteReviewStateFilter,
 } from "#lib/reading-history-quotes.js";
 
 type QuoteSearchResponse = {
@@ -45,6 +46,20 @@ export const GET: RequestHandler = async ({ url }) => {
     }
     if (normalizedTag) {
       params.set("tag", normalizedTag);
+    }
+  }
+
+  const reviewStateParam = url.searchParams.get("review_state");
+  if (reviewStateParam !== null && reviewStateParam.trim() !== "") {
+    const parsedReviewState = parseBookQuoteReviewStateFilter(reviewStateParam);
+    if (!parsedReviewState.ok) {
+      return Response.json(
+        { message: parsedReviewState.message },
+        { status: 400 },
+      );
+    }
+    if (parsedReviewState.value) {
+      params.set("review_state", parsedReviewState.value);
     }
   }
 

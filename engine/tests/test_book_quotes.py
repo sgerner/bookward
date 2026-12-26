@@ -23,6 +23,8 @@ from afterword_engine.config import settings
 from afterword_engine.database import (
     BOOK_QUOTES_MIGRATION_VERSION,
     BOOK_QUOTES_RESURFACE_MIGRATION_VERSION,
+    BOOK_QUOTES_SPACED_REPETITION_MIGRATION_VERSION,
+    CATALOG_RATING_MIGRATION_VERSION,
     MIGRATIONS,
     MOOD_PACE_MIGRATION_VERSION,
     OWNED_FORMAT_MIGRATION_VERSION,
@@ -480,10 +482,18 @@ def test_resurface_quote_round_robin_exclude_id_and_empty_library(database) -> N
     headers = authenticated_headers()
 
     with TestClient(app) as client:
-        # Empty library returns quote=None and total=0
+        # Empty library returns quote=None and zero counts
         empty_res = client.get("/api/quotes/resurface", headers=headers)
         assert empty_res.status_code == 200
-        assert empty_res.json() == {"quote": None, "total": 0}
+        assert empty_res.json() == {
+            "quote": None,
+            "total": 0,
+            "due_count": 0,
+            "retired_count": 0,
+            "mastered_count": 0,
+            "archived_count": 0,
+            "is_due": False,
+        }
 
         # Invalid exclude_id returns 400
         bad_res = client.get("/api/quotes/resurface?exclude_id=0", headers=headers)
@@ -683,3 +693,310 @@ def test_resurface_quote_fixed_clock_two_full_cycles_and_read_only_get(
         assert visited_ids == expected_ids + expected_ids
         assert timestamps == sorted(timestamps)
         assert len(set(timestamps)) == 6
+
+
+def test_migration_90_adds_spaced_repetition_columns_and_preserves_existing_quotes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert CATALOG_RATING_MIGRATION_VERSION == 89
+    assert BOOK_QUOTES_SPACED_REPETITION_MIGRATION_VERSION == 90
+    assert BOOK_QUOTES_SPACED_REPETITION_MIGRATION_VERSION <= MIGRATIONS[-1][0]
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade89_to_90.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    full_migrations = list(MIGRATIONS)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [entry for entry in full_migrations if entry[0] <= CATALOG_RATING_MIGRATION_VERSION],
+    )
+    initialize(seed_demo=False)
+    read_id = _insert_read("Piranesi", "Susanna Clarke")
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO book_quotes (read_id, quote_text) VALUES (?, ?)",
+            (read_id, "The Beauty of the House is immeasurable."),
+        )
+    with connect() as con:
+        cols_before = {
+            r["name"] for r in con.execute("PRAGMA table_info(book_quotes)").fetchall()
+        }
+        assert "review_state" not in cols_before
+        assert "next_review_at" not in cols_before
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        cols = {
+            r["name"] for r in con.execute("PRAGMA table_info(book_quotes)").fetchall()
+        }
+        for expected_col in (
+            "review_state",
+            "review_interval_days",
+            "review_count",
+            "next_review_at",
+            "last_reviewed_at",
+        ):
+            assert expected_col in cols
+        index_row = con.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND name='idx_book_quotes_review_schedule'"
+        ).fetchone()
+        assert index_row is not None
+        quote, total = select_resurfaced_quote(con)
+        assert total == 1
+        assert quote is not None
+        assert quote["review_state"] == "active"
+        assert quote["review_interval_days"] == 0
+        assert quote["review_count"] == 0
+        assert quote["next_review_at"] is None
+        assert quote["last_reviewed_at"] is None
+
+
+def test_quote_spaced_repetition_intervals_due_ordering_tag_scoping_and_restore(
+    database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from afterword_engine.book_quotes import compute_next_quote_review_interval_days
+
+    # Deterministic pure-Python interval progression
+    assert compute_next_quote_review_interval_days(0, "soon") == 1
+    assert compute_next_quote_review_interval_days(14, "soon") == 1
+    assert compute_next_quote_review_interval_days(0, "later") == 3
+    assert compute_next_quote_review_interval_days(3, "later") == 6
+    assert compute_next_quote_review_interval_days(6, "later") == 12
+    assert compute_next_quote_review_interval_days(0, "someday") == 14
+    assert compute_next_quote_review_interval_days(14, "someday") == 42
+    assert compute_next_quote_review_interval_days(200, "someday") == 365
+
+    now_box = [datetime(2026, 5, 1, 10, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(db_module, "_quote_resurface_now", lambda: now_box[0])
+
+    headers = authenticated_headers()
+    read_id = _insert_read("A Wizard of Earthsea", "Ursula K. Le Guin")
+
+    with TestClient(app) as client:
+        q1 = client.post(
+            f"/api/reading-history/{read_id}/quotes",
+            headers=headers,
+            json={"quote_text": "Soon quote", "tags": ["craft"]},
+        ).json()["quote"]
+        q2 = client.post(
+            f"/api/reading-history/{read_id}/quotes",
+            headers=headers,
+            json={"quote_text": "Later quote", "tags": ["craft"]},
+        ).json()["quote"]
+        q3 = client.post(
+            f"/api/reading-history/{read_id}/quotes",
+            headers=headers,
+            json={"quote_text": "Someday quote", "tags": ["leadership"]},
+        ).json()["quote"]
+
+        # Validation errors on invalid action / missing quote_id
+        assert (
+            client.post(
+                "/api/quotes/resurface",
+                headers=headers,
+                json={"quote_id": q1["id"], "action": "invalid"},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/quotes/resurface",
+                headers=headers,
+                json={"action": "soon"},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/quotes/resurface",
+                headers=headers,
+                json={"quote_id": q1["id"]},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/quotes/resurface",
+                headers=headers,
+                json={"quote_id": 999999, "action": "soon"},
+            ).status_code
+            == 404
+        )
+
+        # Tag scoping reports tag-specific due_count
+        craft_preview = client.get("/api/quotes/resurface?tag=craft", headers=headers).json()
+        assert craft_preview["total"] == 2
+        assert craft_preview["due_count"] == 2
+        assert craft_preview["is_due"] is True
+        assert craft_preview["quote"]["id"] == q1["id"]
+
+        # "Show another" skip does not alter review_interval_days, review_count, or next_review_at
+        skip_res = client.post(
+            "/api/quotes/resurface",
+            headers=headers,
+            json={"exclude_id": q1["id"], "tag": "craft"},
+        ).json()
+        assert skip_res["quote"]["id"] == q2["id"]
+        assert skip_res["quote"]["review_count"] == 0
+        assert skip_res["quote"]["review_interval_days"] == 0
+        assert skip_res["quote"]["next_review_at"] is None
+        assert skip_res["due_count"] == 2
+
+        # Rate q1 "soon" (+1d), q2 "later" (+3d), q3 "someday" (+14d)
+        r1 = client.post(
+            "/api/quotes/resurface",
+            headers=headers,
+            json={"quote_id": q1["id"], "action": "soon", "tag": "craft"},
+        ).json()
+        assert r1["reviewed_quote"]["review_interval_days"] == 1
+        assert r1["reviewed_quote"]["review_count"] == 1
+        assert r1["reviewed_quote"]["last_reviewed_at"] == "2026-05-01 10:00:00.000000"
+        assert r1["reviewed_quote"]["next_review_at"] == "2026-05-02 10:00:00.000000"
+        assert r1["due_count"] == 1
+        assert r1["quote"]["id"] == q2["id"]
+
+        r2 = client.post(
+            "/api/quotes/resurface",
+            headers=headers,
+            json={"quote_id": q2["id"], "action": "later", "tag": "craft"},
+        ).json()
+        assert r2["reviewed_quote"]["review_interval_days"] == 3
+        assert r2["reviewed_quote"]["review_count"] == 1
+        assert r2["reviewed_quote"]["next_review_at"] == "2026-05-04 10:00:00.000000"
+        # Both craft quotes are now scheduled in the future -> caught up, falls back to earliest upcoming (q1)
+        assert r2["due_count"] == 0
+        assert r2["total"] == 2
+        assert r2["is_due"] is False
+        assert r2["quote"]["id"] == q1["id"]
+
+        r3 = client.post(
+            "/api/quotes/resurface",
+            headers=headers,
+            json={"quote_id": q3["id"], "action": "someday"},
+        ).json()
+        assert r3["reviewed_quote"]["review_interval_days"] == 14
+        assert r3["reviewed_quote"]["next_review_at"] == "2026-05-15 10:00:00.000000"
+        assert r3["due_count"] == 0
+        assert r3["is_due"] is False
+        assert r3["quote"]["id"] == q1["id"]
+
+        # Advance clock by 2 days: q1 (Soon, +1d) is due ahead of q2 (+3d) and q3 (+14d)
+        now_box[0] = datetime(2026, 5, 3, 10, 0, 0, tzinfo=UTC)
+        after_two_days = client.get("/api/quotes/resurface", headers=headers).json()
+        assert after_two_days["due_count"] == 1
+        assert after_two_days["is_due"] is True
+        assert after_two_days["quote"]["id"] == q1["id"]
+
+        # Master q1 and Archive q2 -> both excluded from resurfacing
+        mastered = client.post(
+            "/api/quotes/resurface",
+            headers=headers,
+            json={"quote_id": q1["id"], "action": "master"},
+        ).json()
+        assert mastered["reviewed_quote"]["review_state"] == "mastered"
+        assert mastered["reviewed_quote"]["next_review_at"] is None
+        assert mastered["mastered_count"] == 1
+        assert mastered["retired_count"] == 1
+        assert mastered["total"] == 2
+
+        archived = client.post(
+            "/api/quotes/resurface",
+            headers=headers,
+            json={"quote_id": q2["id"], "action": "archive"},
+        ).json()
+        assert archived["reviewed_quote"]["review_state"] == "archived"
+        assert archived["archived_count"] == 1
+        assert archived["retired_count"] == 2
+        assert archived["total"] == 1
+        assert archived["quote"]["id"] == q3["id"]
+
+        # Craft tag now has 0 active quotes and 2 retired quotes
+        craft_empty = client.get("/api/quotes/resurface?tag=craft", headers=headers).json()
+        assert craft_empty["quote"] is None
+        assert craft_empty["total"] == 0
+        assert craft_empty["due_count"] == 0
+        assert craft_empty["mastered_count"] == 1
+        assert craft_empty["archived_count"] == 1
+        assert craft_empty["retired_count"] == 2
+
+        # Filter saved quotes by review_state
+        assert client.get("/api/quotes?review_state=bogus", headers=headers).status_code == 400
+        mastered_list = client.get("/api/quotes?review_state=mastered", headers=headers).json()
+        assert [row["id"] for row in mastered_list["quotes"]] == [q1["id"]]
+        archived_list = client.get("/api/quotes?review_state=archived", headers=headers).json()
+        assert [row["id"] for row in archived_list["quotes"]] == [q2["id"]]
+        retired_list = client.get("/api/quotes?review_state=retired", headers=headers).json()
+        assert {row["id"] for row in retired_list["quotes"]} == {q1["id"], q2["id"]}
+
+        # Restore q2 back to active -> immediately due and resurfaced again
+        restored = client.put(
+            f"/api/reading-history/{read_id}/quotes/{q2['id']}",
+            headers=headers,
+            json={"review_state": "active"},
+        )
+        assert restored.status_code == 200
+        restored_quote = restored.json()["quote"]
+        assert restored_quote["review_state"] == "active"
+        assert restored_quote["review_interval_days"] == 0
+        assert restored_quote["next_review_at"] is None
+
+        craft_restored = client.get("/api/quotes/resurface?tag=craft", headers=headers).json()
+        assert craft_restored["total"] == 1
+        assert craft_restored["due_count"] == 1
+        assert craft_restored["is_due"] is True
+        assert craft_restored["quote"]["id"] == q2["id"]
+
+
+def test_weekly_digest_preview_skips_retired_quotes_and_picks_most_overdue(
+    database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from afterword_engine.digest import digest_preview
+
+    now_box = [datetime(2026, 5, 10, 9, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(db_module, "_quote_resurface_now", lambda: now_box[0])
+
+    read_id = _insert_read("Piranesi", "Susanna Clarke")
+    with transaction() as con:
+        c1 = con.execute(
+            "INSERT INTO book_quotes (read_id, quote_text, review_state, next_review_at) "
+            "VALUES (?, ?, 'archived', '2026-05-01 00:00:00.000000')",
+            (read_id, "Archived overdue quote"),
+        )
+        _ = c1.lastrowid
+        con.execute(
+            "INSERT INTO book_quotes (read_id, quote_text, review_state, next_review_at) "
+            "VALUES (?, ?, 'mastered', '2026-05-01 00:00:00.000000')",
+            (read_id, "Mastered overdue quote"),
+        )
+        c_less = con.execute(
+            "INSERT INTO book_quotes (read_id, quote_text, review_state, next_review_at) "
+            "VALUES (?, ?, 'active', '2026-05-08 00:00:00.000000')",
+            (read_id, "Active slightly overdue quote"),
+        )
+        less_overdue_id = int(c_less.lastrowid or 0)
+        c_most = con.execute(
+            "INSERT INTO book_quotes (read_id, quote_text, review_state, next_review_at) "
+            "VALUES (?, ?, 'active', '2026-05-03 00:00:00.000000')",
+            (read_id, "Active most overdue quote"),
+        )
+        most_overdue_id = int(c_most.lastrowid or 0)
+
+    preview = digest_preview({"digest_include_quote_resurface": "1"})
+    assert preview["resurfaced_quote"] is not None
+    assert preview["resurfaced_quote"]["id"] == most_overdue_id
+
+    # Retire the remaining active quotes -> digest preview returns None
+    with transaction() as con:
+        con.execute(
+            "UPDATE book_quotes SET review_state = 'mastered' WHERE id IN (?, ?)",
+            (most_overdue_id, less_overdue_id),
+        )
+    empty_preview = digest_preview({"digest_include_quote_resurface": "1"})
+    assert empty_preview["resurfaced_quote"] is None

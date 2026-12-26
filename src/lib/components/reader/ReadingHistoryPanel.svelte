@@ -417,6 +417,8 @@
   import type {
     BookQuote,
     BookQuoteLocationType,
+    BookQuoteReviewAction,
+    BookQuoteReviewStateFilter,
     BookQuoteSearchResult,
     QuoteThemeTagCount,
     OptimisticFactory,
@@ -968,11 +970,15 @@
   let quotesSearchResults = $state<BookQuoteSearchResult[]>([]);
   let quotesSearchTotal = $state(0);
   let quotesSearchError = $state("");
+  let quotesSearchReviewState = $state<
+    Exclude<BookQuoteReviewStateFilter, "all">
+  >("");
   let quotesSearchRequestSeq = 0;
   let quotesSearchAbortController: AbortController | null = null;
   let quoteThemeTags = $state<QuoteThemeTagCount[]>([]);
   let quoteThemeTagsRequestSeq = 0;
   let quoteThemeTagsAbortController: AbortController | null = null;
+  let restoringQuoteId = $state<number | null>(null);
 
   const MAX_QUOTE_IMPORT_BYTES = 10_000_000;
   let quotesImportOpen = $state(false);
@@ -990,6 +996,12 @@
 
   let resurfacedQuote = $state<BookQuoteSearchResult | null>(null);
   let resurfacedQuoteTotal = $state(0);
+  let resurfacedQuoteDueCount = $state(0);
+  let resurfacedQuoteRetiredCount = $state(0);
+  let resurfacedQuoteMasteredCount = $state(0);
+  let resurfacedQuoteArchivedCount = $state(0);
+  let resurfacedQuoteIsDue = $state(true);
+  let previewUpcomingQuote = $state(false);
   let resurfacedQuoteState = $state<"idle" | "loading" | "ready" | "error">("idle");
   let resurfacedQuoteError = $state("");
   let resurfacedQuoteRequestSeq = 0;
@@ -1529,6 +1541,7 @@
   async function runQuotesSearch(
     rawQuery: string,
     rawTag: string = quotesSearchTag,
+    rawReviewState: Exclude<BookQuoteReviewStateFilter, "all"> = quotesSearchReviewState,
   ) {
     const seq = ++quotesSearchRequestSeq;
     quotesSearchAbortController?.abort();
@@ -1552,6 +1565,9 @@
     const trimmedTag = rawTag.trim().toLowerCase();
     if (trimmedTag) {
       params.set("tag", trimmedTag);
+    }
+    if (rawReviewState) {
+      params.set("review_state", rawReviewState);
     }
     params.set("limit", "50");
 
@@ -1588,10 +1604,29 @@
     }
   }
 
+  function formatQuoteReviewActionAnnouncement(
+    action: BookQuoteReviewAction,
+    reviewedQuote?: BookQuoteSearchResult | null,
+  ): string {
+    if (action === "master") {
+      return "Quote marked as mastered and removed from resurfacing.";
+    }
+    if (action === "archive") {
+      return "Quote archived and removed from resurfacing.";
+    }
+    const days = reviewedQuote?.review_interval_days;
+    if (typeof days === "number" && days > 0) {
+      return `Quote scheduled for review in ${days} ${days === 1 ? "day" : "days"}.`;
+    }
+    return "Quote review schedule updated.";
+  }
+
   async function loadResurfacedQuote(options?: {
     excludeId?: number | null;
     markSurfaced?: boolean;
     tag?: string;
+    quoteId?: number | null;
+    action?: BookQuoteReviewAction;
   }) {
     const seq = ++resurfacedQuoteRequestSeq;
     resurfacedQuoteAbortController?.abort();
@@ -1609,7 +1644,10 @@
 
     const excludeId =
       options?.excludeId && options.excludeId > 0 ? options.excludeId : null;
-    const isAdvance = Boolean(options?.markSurfaced);
+    const action = options?.action ?? null;
+    const quoteId =
+      options?.quoteId && options.quoteId > 0 ? options.quoteId : null;
+    const isPost = Boolean(options?.markSurfaced) || action !== null;
     const activeTag = (
       options?.tag !== undefined ? options.tag : quotesSearchTag
     )
@@ -1618,13 +1656,17 @@
 
     try {
       let response: Response;
-      if (isAdvance) {
+      if (isPost) {
         const postBody: Record<string, unknown> = {};
         if (excludeId !== null) {
           postBody.exclude_id = excludeId;
         }
         if (activeTag) {
           postBody.tag = activeTag;
+        }
+        if (action !== null && quoteId !== null) {
+          postBody.quote_id = quoteId;
+          postBody.action = action;
         }
         response = await fetch("/api/quotes/resurface", {
           method: "POST",
@@ -1653,6 +1695,12 @@
       const payload = (await response.json().catch(() => ({}))) as {
         quote?: BookQuoteSearchResult | null;
         total?: number;
+        due_count?: number;
+        retired_count?: number;
+        mastered_count?: number;
+        archived_count?: number;
+        is_due?: boolean;
+        reviewed_quote?: BookQuoteSearchResult | null;
         message?: string;
         detail?: string;
       };
@@ -1670,6 +1718,35 @@
           : resurfacedQuote
             ? 1
             : 0;
+      resurfacedQuoteDueCount =
+        typeof payload.due_count === "number"
+          ? payload.due_count
+          : resurfacedQuoteTotal;
+      resurfacedQuoteMasteredCount =
+        typeof payload.mastered_count === "number" ? payload.mastered_count : 0;
+      resurfacedQuoteArchivedCount =
+        typeof payload.archived_count === "number" ? payload.archived_count : 0;
+      resurfacedQuoteRetiredCount =
+        typeof payload.retired_count === "number"
+          ? payload.retired_count
+          : resurfacedQuoteMasteredCount + resurfacedQuoteArchivedCount;
+      resurfacedQuoteIsDue =
+        typeof payload.is_due === "boolean"
+          ? payload.is_due
+          : Boolean(resurfacedQuote && resurfacedQuoteDueCount > 0);
+      if (action !== null) {
+        previewUpcomingQuote = false;
+        announceActionSuccess?.(
+          formatQuoteReviewActionAnnouncement(action, payload.reviewed_quote),
+        );
+        if (quotesSearchOpen) {
+          void runQuotesSearch(
+            quotesSearchQuery,
+            quotesSearchTag,
+            quotesSearchReviewState,
+          );
+        }
+      }
       resurfacedQuoteState = "ready";
     } catch (error) {
       if (controller.signal.aborted || isStale()) return;
@@ -1685,8 +1762,77 @@
     const normalized = tag.trim().toLowerCase();
     const nextTag = normalized && quotesSearchTag === normalized ? "" : normalized;
     quotesSearchTag = nextTag;
-    void runQuotesSearch(quotesSearchQuery, nextTag);
+    previewUpcomingQuote = false;
+    void runQuotesSearch(quotesSearchQuery, nextTag, quotesSearchReviewState);
     void loadResurfacedQuote({ markSurfaced: false, tag: nextTag });
+  }
+
+  function selectQuotesReviewState(
+    nextState: Exclude<BookQuoteReviewStateFilter, "all">,
+  ) {
+    quotesSearchReviewState = nextState;
+    void runQuotesSearch(quotesSearchQuery, quotesSearchTag, nextState);
+  }
+
+  async function restoreQuoteToActive(match: BookQuoteSearchResult) {
+    if (restoringQuoteId !== null) return;
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    restoringQuoteId = match.id;
+    try {
+      const response = await fetch(
+        `/api/reading-history/${match.read_id}/quotes/${match.id}`,
+        {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify({ review_state: "active" }),
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        quote?: BookQuote;
+        quotes?: BookQuote[];
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Quote could not be restored."),
+        );
+      }
+      if (
+        generation !== readingHistoryGeneration ||
+        requestCacheKey !== activeCacheKey
+      ) {
+        return;
+      }
+      if (Array.isArray(payload.quotes)) {
+        applyBookQuotesUpdate(requestCacheKey, match.read_id, payload.quotes, true);
+      }
+      announceActionSuccess?.("Quote restored to active review.");
+      void runQuotesSearch(
+        quotesSearchQuery,
+        quotesSearchTag,
+        quotesSearchReviewState,
+      );
+      void loadResurfacedQuote({ markSurfaced: false, tag: quotesSearchTag });
+    } catch (error) {
+      if (
+        generation !== readingHistoryGeneration ||
+        requestCacheKey !== activeCacheKey
+      ) {
+        return;
+      }
+      announceActionError?.(
+        clientFetchErrorMessage(error, "Quote could not be restored."),
+      );
+    } finally {
+      if (restoringQuoteId === match.id) {
+        restoringQuoteId = null;
+      }
+    }
   }
 
   async function toggleQuotesSearchPanel() {
@@ -1694,7 +1840,11 @@
     if (quotesSearchOpen) {
       void loadQuoteThemeTags();
       if (quotesSearchState === "idle") {
-        void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
+        void runQuotesSearch(
+          quotesSearchQuery,
+          quotesSearchTag,
+          quotesSearchReviewState,
+        );
       }
       if (resurfacedQuoteState === "idle") {
         void loadResurfacedQuote({ markSurfaced: false, tag: quotesSearchTag });
@@ -1722,7 +1872,9 @@
     const hadTag = Boolean(quotesSearchTag);
     quotesSearchQuery = "";
     quotesSearchTag = "";
-    void runQuotesSearch("", "");
+    quotesSearchReviewState = "";
+    previewUpcomingQuote = false;
+    void runQuotesSearch("", "", "");
     if (hadTag) {
       void loadResurfacedQuote({ markSurfaced: false, tag: "" });
     }
@@ -6371,10 +6523,12 @@
       quotesSearchAbortController = null;
       quotesSearchOpen = false;
       quotesSearchQuery = "";
+      quotesSearchReviewState = "";
       quotesSearchState = "idle";
       quotesSearchResults = [];
       quotesSearchTotal = 0;
       quotesSearchError = "";
+      restoringQuoteId = null;
       quotesImportAbortController?.abort();
       quotesImportAbortController = null;
       quotesImportOpen = false;
@@ -6389,6 +6543,12 @@
       resurfacedQuoteAbortController = null;
       resurfacedQuote = null;
       resurfacedQuoteTotal = 0;
+      resurfacedQuoteDueCount = 0;
+      resurfacedQuoteRetiredCount = 0;
+      resurfacedQuoteMasteredCount = 0;
+      resurfacedQuoteArchivedCount = 0;
+      resurfacedQuoteIsDue = true;
+      previewUpcomingQuote = false;
       resurfacedQuoteState = "idle";
       resurfacedQuoteError = "";
       pendingReadLoanIds = new Set();
@@ -8271,6 +8431,8 @@
             resurfacedQuote.location_type,
             resurfacedQuote.location_value,
           )}
+          {@const isCaughtUp = resurfacedQuoteDueCount === 0 && !resurfacedQuoteIsDue}
+          {@const showQuoteContent = !isCaughtUp || previewUpcomingQuote}
           <article
             data-rediscover-quote-card={resurfacedQuote.id}
             aria-labelledby="rediscover-quote-heading"
@@ -8290,85 +8452,299 @@
                     #{quotesSearchTag}
                   </span>
                 {/if}
-              </h3>
-              <div class="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  data-rediscover-quote-open={resurfacedQuote.read_id}
-                  class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
-                  onclick={() => {
-                    if (resurfacedQuote) {
-                      void jumpToQuoteBook(resurfacedQuote.read_id);
-                    }
-                  }}
+                <span
+                  data-rediscover-quote-status
+                  class={`badge badge-sm rounded-full normal-case tabular-nums ${isCaughtUp ? "preset-tonal-secondary" : "preset-filled-primary-500"}`}
                 >
-                  Open in book
-                </button>
+                  {isCaughtUp
+                    ? "Caught up"
+                    : `${resurfacedQuoteDueCount} due`}
+                </span>
+              </h3>
+              {#if showQuoteContent}
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-rediscover-quote-open={resurfacedQuote.read_id}
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                    onclick={() => {
+                      if (resurfacedQuote) {
+                        void jumpToQuoteBook(resurfacedQuote.read_id);
+                      }
+                    }}
+                  >
+                    Open in book
+                  </button>
+                  <button
+                    type="button"
+                    data-rediscover-quote-next
+                    disabled={resurfacedQuoteTotal <= 1 || resurfacedQuoteState === "loading"}
+                    aria-busy={resurfacedQuoteState === "loading"}
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-primary"
+                    onclick={() => {
+                      if (resurfacedQuote && resurfacedQuoteTotal > 1) {
+                        void loadResurfacedQuote({
+                          excludeId: resurfacedQuote.id,
+                          markSurfaced: true,
+                          tag: quotesSearchTag,
+                        });
+                      }
+                    }}
+                  >
+                    <RefreshCw
+                      size={12}
+                      aria-hidden="true"
+                      class={resurfacedQuoteState === "loading" ? "animate-spin" : ""}
+                    />
+                    Show another
+                  </button>
+                </div>
+              {/if}
+            </div>
+            {#if isCaughtUp}
+              <div
+                data-rediscover-quote-caught-up
+                class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-100-900/70 px-3 py-2 text-xs text-surface-700-300"
+              >
+                <p class="text-reflow">
+                  You’re caught up{quotesSearchTag ? ` on #${quotesSearchTag} quotes` : ""}.
+                  {#if resurfacedQuote.next_review_at}
+                    Next scheduled review: <span class="font-medium text-surface-900-100 tabular-nums">{formatQuoteTimestamp(resurfacedQuote.next_review_at)}</span>.
+                  {/if}
+                </p>
                 <button
                   type="button"
-                  data-rediscover-quote-next
-                  disabled={resurfacedQuoteTotal <= 1 || resurfacedQuoteState === "loading"}
-                  aria-busy={resurfacedQuoteState === "loading"}
+                  data-rediscover-quote-preview-upcoming
+                  aria-expanded={previewUpcomingQuote}
                   class="btn btn-xs btn-reflow min-h-8 preset-tonal-primary"
                   onclick={() => {
-                    if (resurfacedQuote && resurfacedQuoteTotal > 1) {
-                      void loadResurfacedQuote({
-                        excludeId: resurfacedQuote.id,
-                        markSurfaced: true,
-                        tag: quotesSearchTag,
-                      });
-                    }
+                    previewUpcomingQuote = !previewUpcomingQuote;
                   }}
                 >
-                  <RefreshCw
-                    size={12}
-                    aria-hidden="true"
-                    class={resurfacedQuoteState === "loading" ? "animate-spin" : ""}
-                  />
-                  Show another
+                  {previewUpcomingQuote ? "Hide preview" : "Preview next scheduled quote"}
                 </button>
               </div>
-            </div>
-            <blockquote class="text-reflow mt-2 border-l-2 border-primary-500/60 pl-2.5 text-sm leading-5 text-surface-950-50">
-              “{resurfacedQuote.quote_text}”
-            </blockquote>
-            {#if resurfacedQuote.note}
-              <p class="text-reflow mt-1.5 text-xs leading-4 text-surface-700-300">
-                {resurfacedQuote.note}
-              </p>
             {/if}
-            {#if Array.isArray(resurfacedQuote.tags) && resurfacedQuote.tags.length > 0}
-              <div class="mt-2 flex flex-wrap items-center gap-1" data-rediscover-quote-tags>
-                {#each resurfacedQuote.tags as tag (tag)}
-                  <span class="badge badge-sm rounded-full preset-tonal-primary text-[11px]">
-                    #{tag}
+            {#if showQuoteContent}
+              <blockquote class="text-reflow mt-2 border-l-2 border-primary-500/60 pl-2.5 text-sm leading-5 text-surface-950-50">
+                “{resurfacedQuote.quote_text}”
+              </blockquote>
+              {#if resurfacedQuote.note}
+                <p class="text-reflow mt-1.5 text-xs leading-4 text-surface-700-300">
+                  {resurfacedQuote.note}
+                </p>
+              {/if}
+              {#if Array.isArray(resurfacedQuote.tags) && resurfacedQuote.tags.length > 0}
+                <div class="mt-2 flex flex-wrap items-center gap-1" data-rediscover-quote-tags>
+                  {#each resurfacedQuote.tags as tag (tag)}
+                    <span class="badge badge-sm rounded-full preset-tonal-primary text-[11px]">
+                      #{tag}
+                    </span>
+                  {/each}
+                </div>
+              {/if}
+              <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400">
+                <span class="font-semibold text-surface-900-100">{resurfacedQuote.book_title}</span>
+                {#if resurfacedQuote.book_author}
+                  <span aria-hidden="true">·</span>
+                  <span>{resurfacedQuote.book_author}</span>
+                {/if}
+                {#if rediscoverLocBadge}
+                  <span class="badge badge-sm rounded-full preset-tonal-secondary tabular-nums">
+                    {rediscoverLocBadge}
                   </span>
-                {/each}
+                {/if}
+              </div>
+              <div
+                role="group"
+                aria-label="Schedule next quote review"
+                data-rediscover-quote-actions
+                class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-surface-300-700/50 pt-2.5"
+              >
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-rediscover-quote-action="soon"
+                    disabled={resurfacedQuoteState === "loading"}
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-primary"
+                    onclick={() => {
+                      if (resurfacedQuote) {
+                        void loadResurfacedQuote({
+                          quoteId: resurfacedQuote.id,
+                          action: "soon",
+                          tag: quotesSearchTag,
+                        });
+                      }
+                    }}
+                  >
+                    Soon
+                  </button>
+                  <button
+                    type="button"
+                    data-rediscover-quote-action="later"
+                    disabled={resurfacedQuoteState === "loading"}
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-primary"
+                    onclick={() => {
+                      if (resurfacedQuote) {
+                        void loadResurfacedQuote({
+                          quoteId: resurfacedQuote.id,
+                          action: "later",
+                          tag: quotesSearchTag,
+                        });
+                      }
+                    }}
+                  >
+                    Later
+                  </button>
+                  <button
+                    type="button"
+                    data-rediscover-quote-action="someday"
+                    disabled={resurfacedQuoteState === "loading"}
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-secondary"
+                    onclick={() => {
+                      if (resurfacedQuote) {
+                        void loadResurfacedQuote({
+                          quoteId: resurfacedQuote.id,
+                          action: "someday",
+                          tag: quotesSearchTag,
+                        });
+                      }
+                    }}
+                  >
+                    Someday
+                  </button>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-rediscover-quote-action="master"
+                    disabled={resurfacedQuoteState === "loading"}
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                    onclick={() => {
+                      if (resurfacedQuote) {
+                        void loadResurfacedQuote({
+                          quoteId: resurfacedQuote.id,
+                          action: "master",
+                          tag: quotesSearchTag,
+                        });
+                      }
+                    }}
+                  >
+                    Master
+                  </button>
+                  <button
+                    type="button"
+                    data-rediscover-quote-action="archive"
+                    disabled={resurfacedQuoteState === "loading"}
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                    onclick={() => {
+                      if (resurfacedQuote) {
+                        void loadResurfacedQuote({
+                          quoteId: resurfacedQuote.id,
+                          action: "archive",
+                          tag: quotesSearchTag,
+                        });
+                      }
+                    }}
+                  >
+                    Archive
+                  </button>
+                </div>
               </div>
             {/if}
-            <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400">
-              <span class="font-semibold text-surface-900-100">{resurfacedQuote.book_title}</span>
-              {#if resurfacedQuote.book_author}
-                <span aria-hidden="true">·</span>
-                <span>{resurfacedQuote.book_author}</span>
-              {/if}
-              {#if rediscoverLocBadge}
-                <span class="badge badge-sm rounded-full preset-tonal-secondary tabular-nums">
-                  {rediscoverLocBadge}
-                </span>
-              {/if}
-            </div>
             {#if resurfacedQuoteState === "error" && resurfacedQuoteError}
               <InlineAlert size="sm" message={resurfacedQuoteError} class="mt-2" />
             {/if}
           </article>
+        {:else if resurfacedQuoteState === "ready" && resurfacedQuoteTotal === 0 && resurfacedQuoteRetiredCount > 0}
+          <article
+            data-rediscover-quote-empty
+            aria-labelledby="rediscover-quote-empty-heading"
+            class="mb-4 rounded-xl border border-surface-300-700/60 bg-surface-50-950/70 p-3.5"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3
+                id="rediscover-quote-empty-heading"
+                class="flex flex-wrap items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-surface-700-300"
+              >
+                <span>Rediscover a quote</span>
+                {#if quotesSearchTag}
+                  <span
+                    data-rediscover-quote-theme
+                    class="badge badge-sm rounded-full normal-case preset-tonal-primary"
+                  >
+                    #{quotesSearchTag}
+                  </span>
+                {/if}
+                <span
+                  data-rediscover-quote-status
+                  class="badge badge-sm rounded-full normal-case preset-tonal-surface tabular-nums"
+                >
+                  0 active
+                </span>
+              </h3>
+              <div class="flex flex-wrap items-center gap-1.5">
+                {#if resurfacedQuoteMasteredCount > 0}
+                  <button
+                    type="button"
+                    data-rediscover-quote-view-mastered
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                    onclick={() => selectQuotesReviewState("mastered")}
+                  >
+                    View mastered ({resurfacedQuoteMasteredCount})
+                  </button>
+                {/if}
+                {#if resurfacedQuoteArchivedCount > 0}
+                  <button
+                    type="button"
+                    data-rediscover-quote-view-archived
+                    class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                    onclick={() => selectQuotesReviewState("archived")}
+                  >
+                    View archived ({resurfacedQuoteArchivedCount})
+                  </button>
+                {/if}
+              </div>
+            </div>
+            <p class="text-reflow mt-2 text-xs leading-4 text-surface-700-300">
+              All {resurfacedQuoteRetiredCount} saved {resurfacedQuoteRetiredCount === 1 ? "quote" : "quotes"}{quotesSearchTag ? ` tagged #${quotesSearchTag}` : ""} are mastered or archived. Filter below to restore any quote to active review.
+            </p>
+          </article>
         {/if}
+        <div
+          role="group"
+          aria-label="Filter quotes by review state"
+          data-quotes-review-state-filters
+          class="mb-3 flex flex-wrap items-center gap-1.5"
+        >
+          {#each [
+            { value: "" as const, label: "All quotes" },
+            { value: "active" as const, label: "Active" },
+            { value: "mastered" as const, label: "Mastered" },
+            { value: "archived" as const, label: "Archived" },
+          ] as option (option.value)}
+            {@const isSelected = quotesSearchReviewState === option.value}
+            <button
+              type="button"
+              data-quotes-review-state-chip={option.value}
+              aria-pressed={isSelected}
+              class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${isSelected ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
+              onclick={() => selectQuotesReviewState(option.value)}
+            >
+              {option.label}
+            </button>
+          {/each}
+        </div>
         <form
           aria-label="Search saved quotes"
           class="flex flex-wrap items-center gap-2"
           onsubmit={(event) => {
             event.preventDefault();
-            void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
+            void runQuotesSearch(
+              quotesSearchQuery,
+              quotesSearchTag,
+              quotesSearchReviewState,
+            );
           }}
         >
           <label for="reading-history-quotes-search" class="sr-only">
@@ -8389,7 +8765,11 @@
               value={quotesSearchQuery}
               oninput={(event) => {
                 quotesSearchQuery = (event.currentTarget as HTMLInputElement).value;
-                void runQuotesSearch(quotesSearchQuery, quotesSearchTag);
+                void runQuotesSearch(
+                  quotesSearchQuery,
+                  quotesSearchTag,
+                  quotesSearchReviewState,
+                );
               }}
               class="input min-h-10 w-full rounded-xl pl-9 pr-3 text-sm preset-tonal-surface"
             />
@@ -8402,7 +8782,7 @@
           >
             Search
           </button>
-          {#if quotesSearchQuery.trim() || quotesSearchTag}
+          {#if quotesSearchQuery.trim() || quotesSearchTag || quotesSearchReviewState}
             <button
               type="button"
               data-quotes-search-clear
@@ -8423,18 +8803,20 @@
             <InlineAlert size="sm" message={quotesSearchError} />
           {:else if quotesSearchState === "ready"}
             <p data-quotes-search-summary class="mb-2 text-xs text-surface-700-300 tabular-nums">
-              {quotesSearchTotal} {quotesSearchTotal === 1 ? "quote" : "quotes"}{quotesSearchTag ? ` tagged #${quotesSearchTag}` : ""}{quotesSearchQuery.trim() ? ` matching “${quotesSearchQuery.trim()}”` : !quotesSearchTag ? " saved across your library" : ""}
+              {quotesSearchTotal} {quotesSearchReviewState ? `${quotesSearchReviewState} ` : ""}{quotesSearchTotal === 1 ? "quote" : "quotes"}{quotesSearchTag ? ` tagged #${quotesSearchTag}` : ""}{quotesSearchQuery.trim() ? ` matching “${quotesSearchQuery.trim()}”` : !quotesSearchTag && !quotesSearchReviewState ? " saved across your library" : ""}
             </p>
             {#if quotesSearchResults.length === 0}
               <p data-quotes-search-empty class="text-xs text-surface-600-400">
-                {quotesSearchQuery.trim() || quotesSearchTag
-                  ? "No saved quotes match that search yet."
+                {quotesSearchQuery.trim() || quotesSearchTag || quotesSearchReviewState
+                  ? "No saved quotes match that filter yet."
                   : "No quotes saved yet. Open any book's Quotes drawer below to add one."}
               </p>
             {:else}
               <div class="divide-y divide-surface-300-700/50 rounded-xl border border-surface-300-700/60 bg-surface-50-950/70">
                 {#each quotesSearchResults as match (match.id)}
                   {@const locBadge = formatQuoteLocationBadge(match.location_type, match.location_value)}
+                  {@const matchReviewState = match.review_state ?? "active"}
+                  {@const isRetiredMatch = matchReviewState === "mastered" || matchReviewState === "archived"}
                   <div
                     data-quote-search-result={match.id}
                     class="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-start sm:justify-between"
@@ -8473,16 +8855,42 @@
                             {locBadge}
                           </span>
                         {/if}
+                        {#if isRetiredMatch}
+                          <span
+                            data-quote-review-state-badge={match.id}
+                            class="badge badge-sm rounded-full preset-tonal-surface capitalize"
+                          >
+                            {matchReviewState}
+                          </span>
+                        {:else if match.next_review_at}
+                          <span class="tabular-nums">
+                            Next review: {formatQuoteTimestamp(match.next_review_at)}
+                          </span>
+                        {/if}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      data-jump-to-quote-book={match.read_id}
-                      class="btn btn-xs btn-reflow min-h-8 shrink-0 preset-tonal-surface"
-                      onclick={() => void jumpToQuoteBook(match.read_id)}
-                    >
-                      Open in book
-                    </button>
+                    <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+                      {#if isRetiredMatch}
+                        <button
+                          type="button"
+                          data-restore-quote={match.id}
+                          disabled={restoringQuoteId === match.id}
+                          aria-busy={restoringQuoteId === match.id}
+                          class="btn btn-xs btn-reflow min-h-8 shrink-0 preset-tonal-primary"
+                          onclick={() => void restoreQuoteToActive(match)}
+                        >
+                          Restore to review
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        data-jump-to-quote-book={match.read_id}
+                        class="btn btn-xs btn-reflow min-h-8 shrink-0 preset-tonal-surface"
+                        onclick={() => void jumpToQuoteBook(match.read_id)}
+                      >
+                        Open in book
+                      </button>
+                    </div>
                   </div>
                 {/each}
               </div>
