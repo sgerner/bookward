@@ -1,4 +1,5 @@
 import {
+  BOOK_FORMAT_OPTIONS,
   normalizeBookFormat,
   type BookFormat,
 } from "./book-format.js";
@@ -29,10 +30,16 @@ import {
   type WrapUpDnfDecisionItem,
   type WrapUpSourceItem,
 } from "./reading-year-wrap-up.js";
-import {
-  SHORTLIST_FORMAT_BUCKET_DEFINITIONS,
-  type ShortlistFormatBucketKey,
-} from "./shortlist-insights.js";
+
+type FormatBucketKey = BookFormat | "unspecified";
+
+const FORMAT_BUCKET_DEFINITIONS: readonly {
+  key: FormatBucketKey;
+  label: string;
+}[] = [
+  ...BOOK_FORMAT_OPTIONS.map(({ value, label }) => ({ key: value, label })),
+  { key: "unspecified", label: "Unspecified" },
+];
 
 export type SegmentComparisonReadItem = WrapUpSourceItem & {
   tags?: readonly string[] | null;
@@ -74,7 +81,7 @@ export type NormalizedSegmentBook = {
   title: string;
   rating: number | null;
   pageCount: number | null;
-  format: ShortlistFormatBucketKey;
+  format: FormatBucketKey;
   lengthBucket: ReadingHistoryLengthBucketKey;
   genres: { key: string; name: string }[];
   moods: BookMood[];
@@ -252,7 +259,7 @@ export function normalizeReadSegmentBook(
   const id = normalizeId(item.id);
   const baseRating = parseValidRating(item.rating);
   const pageCount = parseValidPageCount(item.page_count);
-  const format: ShortlistFormatBucketKey =
+  const format: FormatBucketKey =
     normalizeBookFormat(item.book_format) ?? "unspecified";
   const lengthBucket = classifyBookLength(pageCount);
   const readYearsSet = new Set<string>();
@@ -299,7 +306,7 @@ export function normalizeShortlistSegmentBook(
 ): NormalizedSegmentBook {
   const id = normalizeId(item.id);
   const pageCount = parseValidPageCount(item.page_count);
-  const format: ShortlistFormatBucketKey =
+  const format: FormatBucketKey =
     normalizeBookFormat(item.book_format) ?? "unspecified";
   return {
     key: id !== null ? `candidate:${id}` : `shortlist-idx:${index}`,
@@ -326,7 +333,7 @@ export function normalizeDnfSegmentBook(
 ): NormalizedSegmentBook {
   const id = normalizeId(item.id);
   const pageCount = parseValidPageCount(item.page_count);
-  const format: ShortlistFormatBucketKey =
+  const format: FormatBucketKey =
     normalizeBookFormat(item.book_format) ?? "unspecified";
   return {
     key: id !== null ? `candidate:${id}` : `dnf-idx:${index}`,
@@ -803,8 +810,8 @@ export function computeSegmentStats(
       { key: def.key, label: def.label, count: 0, ratedCount: 0, ratingSum: 0 },
     ]),
   );
-  const formatAcc = new Map<ShortlistFormatBucketKey, BucketAccumulator>(
-    SHORTLIST_FORMAT_BUCKET_DEFINITIONS.map((def) => [
+  const formatAcc = new Map<FormatBucketKey, BucketAccumulator>(
+    FORMAT_BUCKET_DEFINITIONS.map((def) => [
       def.key,
       { key: def.key, label: def.label, count: 0, ratedCount: 0, ratingSum: 0 },
     ]),
@@ -886,7 +893,7 @@ export function computeSegmentStats(
     finalizeBucket(lengthAcc.get(def.key)!, bookCount),
   );
 
-  const formats = SHORTLIST_FORMAT_BUCKET_DEFINITIONS.map((def) =>
+  const formats = FORMAT_BUCKET_DEFINITIONS.map((def) =>
     finalizeBucket(formatAcc.get(def.key)!, bookCount),
   );
 

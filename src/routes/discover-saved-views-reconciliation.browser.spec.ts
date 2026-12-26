@@ -883,6 +883,8 @@ describe("Saved Discover views reconcile load errors, source fallbacks, and simi
         },
         "http://bookward.test/?view=saved&q=cozy+space&owned_only=1&book_format=ebook&search_mode=semantic",
       );
+      document.querySelector('[data-shortlist-saved-views-toggle]').click();
+      window.__flush();
     })()`);
 
     await waitForCondition(

@@ -70,10 +70,6 @@ export const SHORTLIST_TIME_BUDGET_DEFINITIONS: readonly ShortlistTimeBudgetDefi
     { key: "unknown", label: "Unknown" },
   ] as const;
 
-const TIME_BUDGET_LABELS = new Map<ShortlistTimeBudgetKey, string>(
-  SHORTLIST_TIME_BUDGET_DEFINITIONS.map((def) => [def.key, def.label]),
-);
-
 const UNDER_4H_LIMIT_MINUTES = 240;
 const FOUR_TO_8H_LIMIT_MINUTES = 480;
 const EIGHT_TO_15H_LIMIT_MINUTES = 900;
@@ -335,11 +331,4 @@ export function matchesTimeBudgetBucket(
   if (!bucket) return true;
   const estimate = estimateBookFinishTime(book, prefs);
   return classifyTimeBudgetBucket(estimate.effectiveMinutes) === bucket;
-}
-
-export function formatTimeBudgetBucketLabel(
-  bucket: ShortlistTimeBudgetFilter,
-): string {
-  if (!bucket) return "";
-  return TIME_BUDGET_LABELS.get(bucket) ?? "";
 }

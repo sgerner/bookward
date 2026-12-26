@@ -17,6 +17,13 @@ export const SHORTLIST_FILTER_GROUPS = [
     ],
   },
   {
+    label: "Time",
+    filters: [
+      { id: "waiting", label: "Time on shortlist" },
+      { id: "finish", label: "Time to finish" },
+    ],
+  },
+  {
     label: "Your copies",
     filters: [
       { id: "format", label: "Format" },

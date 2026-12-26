@@ -257,6 +257,7 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 		expect(themeModePairs).toHaveLength(48);
 		for (const token of [
 			'--control-border',
+			'--field-border',
 			'--focus-ring-inner',
 			'--focus-ring-swatch-inner',
 			'--focus-ring-outer',
@@ -320,6 +321,16 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 				const surface = resolveColorExpr(surfaceExpr, vars, mode);
 				expect(contrastRatio(border, surface)).toBeGreaterThanOrEqual(3);
 			}
+		},
+	);
+
+	it.each(themeModePairs)(
+		'achieves >= 3:1 field borders against the field fill in $theme ($mode)',
+		async ({ theme, mode }) => {
+			const vars = await loadThemeVars(theme, mode);
+			const border = resolveColorExpr('var(--field-border)', vars, mode);
+			const fill = resolveColorExpr('var(--color-surface-50-950)', vars, mode);
+			expect(contrastRatio(border, fill)).toBeGreaterThanOrEqual(3);
 		},
 	);
 
