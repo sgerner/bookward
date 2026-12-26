@@ -1891,6 +1891,11 @@ function normalizeCsvShelves(shelves?: SyncedShelves | null): Record<string, num
   };
 }
 
+function isRawEbook(file: File) {
+  return /\.(epub|opf)$/i.test(file.name.trim()) ||
+    ["application/epub+zip", "application/oebps-package+xml"].includes(file.type);
+}
+
 async function handleCsvPreview(request: Request) {
   let incoming: FormData;
   try {
@@ -1904,6 +1909,8 @@ async function handleCsvPreview(request: Request) {
   const file = incoming.get("file");
   if (!(file instanceof File) || file.size === 0)
     return fail(400, { message: "Choose a CSV or TSV library export." });
+  if (isRawEbook(file))
+    return fail(400, { message: "Use the local EPUB or OPF picker to extract metadata first." });
   if (file.size > GOODREADS_CSV_MAX_BYTES)
     return fail(413, { message: GOODREADS_CSV_LIMIT_MESSAGE });
   const body = new FormData();
@@ -2051,6 +2058,8 @@ async function handleCsvImport(request: Request) {
   const file = incoming.get("file");
   if (!(file instanceof File) || file.size === 0)
     return fail(400, { message: "Choose a CSV or TSV library export." });
+  if (isRawEbook(file))
+    return fail(400, { message: "Use the local EPUB or OPF picker to extract metadata first." });
   if (file.size > GOODREADS_CSV_MAX_BYTES)
     return fail(413, { message: GOODREADS_CSV_LIMIT_MESSAGE });
   const rawInvalidRatingMode = String(
