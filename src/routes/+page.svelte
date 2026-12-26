@@ -17392,7 +17392,7 @@
                       enabled: view === "discover" && book.status === "recommended",
                     }}
                     out:fade={{ duration: motionDuration(160) }}
-                    class={`relative isolate card group grid h-full min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
+                    class={`relative isolate card group grid h-full min-w-0 grid-cols-1 bg-surface-50-950/60 shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
                   >
                     <BookCoverTrigger
                       title={book.title}
@@ -17487,7 +17487,7 @@
                         type="button"
                         data-author-search
                         data-author-backlist-trigger
-                        class="group focus-ring inline-flex min-h-8 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-left text-base text-surface-700-300 transition-colors hover:text-primary-600-400"
+                        class="group focus-ring inline-flex min-h-8 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-left text-base text-surface-700-300 transition-colors hover:text-primary-700-300"
                         aria-label={`View backlist for ${book.author}`}
                         title={`View all books by ${book.author}`}
                         onclick={(event) => openAuthorBacklistModal(book.author, event.currentTarget)}
@@ -17994,7 +17994,7 @@
                     </button>
                   </div>
                   {#if savedWaitLabel}
-                    <span data-saved-age class="shrink-0 text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>
+                    <span data-saved-age class="shrink-0 text-xs text-surface-700-300" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>
                   {/if}
                 </div>
                 {#if shortlistPositionErrors[book.id]}
