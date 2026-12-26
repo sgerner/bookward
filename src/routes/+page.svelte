@@ -16236,11 +16236,11 @@
                   discoverMoods.length + (discoverPace !== "" ? 1 : 0)}
                 <details
                   data-discover-mood-pace-disclosure
-                  class="w-full rounded-lg border border-surface-300-700/60 bg-surface-100-900/40 px-3 py-2"
+                  class="w-full rounded-lg border border-surface-300-700/60 bg-surface-100-900/40 px-3 py-1.5"
                 >
                   <summary
                     data-discover-mood-pace-summary
-                    class="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-surface-800-200"
+                    class="focus-ring flex min-h-8 cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-surface-800-200"
                   >
                     <span class="flex items-center gap-2">
                       <span>Mood &amp; Pace</span>
