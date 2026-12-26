@@ -207,6 +207,7 @@ BOOK_COMPONENTS_MIGRATION_VERSION = 87
 PREDICTION_IDENTITY_MIGRATION_VERSION = 88
 CATALOG_RATING_MIGRATION_VERSION = 89
 LLM_PAIRWISE_CACHE_MIGRATION_VERSION = 90
+PREDICTION_POLICY_CACHE_MIGRATION_VERSION = 91
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3254,6 +3255,35 @@ MIGRATIONS = [
         );
         CREATE INDEX IF NOT EXISTS idx_llm_pairwise_cache_expiry
             ON llm_pairwise_cache(expires_at, created_at);
+        """,
+    ),
+    (
+        PREDICTION_POLICY_CACHE_MIGRATION_VERSION,
+        """
+        DROP TRIGGER IF EXISTS predicted_ratings_clear_on_identity_change;
+        CREATE TABLE predicted_ratings_policy_migration (
+            candidate_id INTEGER NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
+            predicted_rating REAL,
+            save_chance REAL,
+            model TEXT NOT NULL,
+            history_size INTEGER NOT NULL,
+            scored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (candidate_id, model)
+        );
+        INSERT INTO predicted_ratings_policy_migration
+            (candidate_id, predicted_rating, save_chance, model, history_size, scored_at)
+        SELECT candidate_id, predicted_rating, save_chance, model, history_size, scored_at
+        FROM predicted_ratings;
+        DROP TABLE predicted_ratings;
+        ALTER TABLE predicted_ratings_policy_migration RENAME TO predicted_ratings;
+        CREATE INDEX idx_predicted_ratings_model_scored_at ON predicted_ratings(model, scored_at);
+        CREATE TRIGGER predicted_ratings_clear_on_identity_change
+        AFTER UPDATE OF title,author ON candidates
+        WHEN trim(OLD.title) != trim(NEW.title) COLLATE NOCASE
+          OR trim(OLD.author) != trim(NEW.author) COLLATE NOCASE
+        BEGIN
+            DELETE FROM predicted_ratings WHERE candidate_id=OLD.id;
+        END;
         """,
     ),
 ]

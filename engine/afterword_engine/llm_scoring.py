@@ -391,9 +391,9 @@ def _pending_books(history_size: int, model: str) -> list[dict[str, Any]]:
     # are ineligible and not worth paying for.
     pending = rows(
         "SELECT c.id,c.title,c.author,c.release_date,c.genres,c.description FROM candidates c "
-        "LEFT JOIN predicted_ratings s ON s.candidate_id=c.id "
+        "LEFT JOIN predicted_ratings s ON s.candidate_id=c.id AND s.model=? "
         "WHERE c.status IN ('recommended','saved','maybe_later') "
-        "AND (s.candidate_id IS NULL OR s.model!=? OR ABS(s.history_size-?)>=? "
+        "AND (s.candidate_id IS NULL OR ABS(s.history_size-?)>=? "
         "OR (s.predicted_rating IS NULL AND s.scored_at <= datetime('now','-7 days'))) "
         "ORDER BY s.candidate_id IS NOT NULL, c.score DESC, c.id LIMIT ?",
         (model, history_size, REFRESH_AFTER_RATINGS, BATCH_SIZE * MAX_BATCHES_PER_JOB),
@@ -436,13 +436,12 @@ def _save_batch(
                 "(candidate_id,predicted_rating,save_chance,model,history_size) "
                 "SELECT id,?,?,?,? FROM candidates WHERE id=? "
                 "AND trim(title)=trim(?) COLLATE NOCASE AND trim(author)=trim(?) COLLATE NOCASE "
-                "ON CONFLICT(candidate_id) DO UPDATE SET "
-                "predicted_rating=COALESCE(excluded.predicted_rating,"
-                "CASE WHEN model=excluded.model THEN predicted_rating END),"
+                "ON CONFLICT(candidate_id,model) DO UPDATE SET "
+                "predicted_rating=COALESCE(excluded.predicted_rating,predicted_rating),"
                 # A new rating with no decision history is rating-only.
                 # Preserve the earlier pair only for an unanswered book.
                 "save_chance=CASE WHEN excluded.predicted_rating IS NOT NULL THEN excluded.save_chance "
-                "WHEN model=excluded.model THEN save_chance END,model=excluded.model,"
+                "ELSE save_chance END,"
                 "history_size=excluded.history_size,scored_at=CURRENT_TIMESTAMP",
                 (rating, chance, model, history_size, book["id"], book["title"], book["author"]),
             )

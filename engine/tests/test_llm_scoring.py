@@ -1245,3 +1245,135 @@ def test_rank_candidates_legacy_fallback_and_near_zero_deltas():
 
     for title in ("Above Average Unlikely", "Below Average Likely"):
         assert not any("to save" in item.casefold() for item in ranked[title])
+
+
+def test_policy_cache_reuses_predictions_across_taste_and_model_switches(library, monkeypatch):
+    requests = []
+    assert refresh(api(requests, [(1, 5.0), (2, 3.0), (3, 2.0)]))["scored"] == 3
+    legacy = {r["candidate_id"]: r["predicted_rating"] for r in rows(
+        "SELECT candidate_id,predicted_rating FROM predicted_ratings WHERE model=?", (MODEL,))}
+    monkeypatch.setattr(settings, "llm_taste_enabled", True, raising=False)
+    assert refresh(api(requests, [(1, 2.0), (2, 4.0), (3, 5.0)]))["scored"] == 3
+    taste_policy = f"{MODEL}:{llm_scoring.TASTE_POLICY_VERSION}"
+    assert len(rows("SELECT * FROM predicted_ratings")) == 6
+    assert {r["candidate_id"]: r["predicted_rating"] for r in rows(
+        "SELECT candidate_id,predicted_rating FROM predicted_ratings WHERE model=?", (MODEL,))} == legacy
+    monkeypatch.setattr(settings, "llm_taste_enabled", False, raising=False)
+    assert refresh(api(requests, []))["skipped"] == "nothing_to_score"
+    candidates = [{"id": library["Alpha"]}]
+    llm_scoring.attach_llm_scores(candidates)
+    assert candidates[0]["llm_predicted_rating"] == legacy[library["Alpha"]]
+    assert candidates[0]["prediction_policy"] == MODEL
+    monkeypatch.setattr(settings, "llm_taste_enabled", True, raising=False)
+    assert refresh(api(requests, []))["skipped"] == "nothing_to_score"
+    candidates = [{"id": library["Alpha"]}]
+    llm_scoring.attach_llm_scores(candidates)
+    assert candidates[0]["prediction_policy"] == taste_policy
+    assert candidates[0]["llm_predicted_rating"] != legacy[library["Alpha"]]
+    monkeypatch.setattr(settings, "llm_scoring_model", "claude-opus-5-6")
+    assert refresh(api(requests, [(1, 3.0), (2, 3.0), (3, 3.0)]))["scored"] == 3
+    monkeypatch.setattr(settings, "llm_scoring_model", MODEL)
+    assert refresh(api(requests, []))["skipped"] == "nothing_to_score"
+    assert len(requests) == 3
+    assert len(rows("SELECT * FROM predicted_ratings")) == 9
+
+
+def test_policy_cache_migration_preserves_rows_identity_trigger_and_cascade(library):
+    from afterword_engine.database import PREDICTION_POLICY_CACHE_MIGRATION_VERSION
+
+    with transaction() as con:
+        con.execute("DROP TRIGGER predicted_ratings_clear_on_identity_change")
+        con.execute("DROP TABLE predicted_ratings")
+        con.execute("CREATE TABLE predicted_ratings (candidate_id INTEGER PRIMARY KEY REFERENCES candidates(id) ON DELETE CASCADE, predicted_rating REAL, save_chance REAL, model TEXT NOT NULL, history_size INTEGER NOT NULL, scored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+        con.execute("CREATE TRIGGER predicted_ratings_clear_on_identity_change AFTER UPDATE OF title,author ON candidates WHEN trim(OLD.title) != trim(NEW.title) COLLATE NOCASE OR trim(OLD.author) != trim(NEW.author) COLLATE NOCASE BEGIN DELETE FROM predicted_ratings WHERE candidate_id=OLD.id; END")
+        con.executemany("INSERT INTO predicted_ratings VALUES(?,?,?,?,?,?)", [
+            (library["Alpha"], 4.25, 63.0, MODEL, 37, "2024-02-03 04:05:06"),
+            (library["Beta"], None, None, MODEL, -1000, "2020-01-02 03:04:05"),
+        ])
+        con.execute("INSERT INTO llm_pairwise_cache(cache_key,restore_epoch,created_at,expires_at,payload_json) VALUES(?,0,0,1,'{}')", ("a" * 64,))
+        con.execute("DELETE FROM schema_migrations WHERE version=?", (PREDICTION_POLICY_CACHE_MIGRATION_VERSION,))
+    initialize()
+    assert [tuple(r.values()) for r in rows("SELECT candidate_id,predicted_rating,save_chance,model,history_size,scored_at FROM predicted_ratings ORDER BY candidate_id")] == [
+        (library["Alpha"], 4.25, 63.0, MODEL, 37, "2024-02-03 04:05:06"),
+        (library["Beta"], None, None, MODEL, -1000, "2020-01-02 03:04:05"),
+    ]
+    with transaction() as con:
+        assert not con.execute("PRAGMA foreign_key_check").fetchall()
+        assert con.execute("SELECT payload_json FROM llm_pairwise_cache WHERE cache_key=?", ("a" * 64,)).fetchone()[0] == "{}"
+        con.execute("INSERT INTO predicted_ratings(candidate_id,predicted_rating,model,history_size) VALUES(?,?,?,?)", (library["Alpha"], 3, MODEL + ":taste-v1", 37))
+        con.execute("UPDATE candidates SET title=' ALPHA ', author='alpha author' WHERE id=?", (library["Alpha"],))
+    assert len(rows("SELECT 1 FROM predicted_ratings WHERE candidate_id=?", (library["Alpha"],))) == 2
+    with transaction() as con:
+        con.execute("UPDATE candidates SET author='Different Author' WHERE id=?", (library["Alpha"],))
+        con.execute("DELETE FROM candidates WHERE id=?", (library["Beta"],))
+    assert rows("SELECT * FROM predicted_ratings") == []
+    initialize()  # Migration remains idempotent.
+
+
+def test_policy_cache_refreshes_only_stale_active_policy(library, monkeypatch):
+    monkeypatch.setattr(llm_scoring, "MIN_PENDING_BOOKS", 1)
+    taste = MODEL + ":taste-v1"
+    with transaction() as con:
+        con.executemany("INSERT INTO predicted_ratings(candidate_id,predicted_rating,model,history_size) VALUES(?,?,?,?)", [
+            (library["Alpha"], 5, MODEL, 25), (library["Alpha"], 2, taste, 25),
+            (library["Beta"], 4, MODEL, 25), (library["Beta"], 1, taste, -1000),
+            (library["Gamma"], 3, MODEL, 25),
+        ])
+    assert llm_scoring._pending_books(25, MODEL) == []
+    assert {book["id"] for book in llm_scoring._pending_books(25, taste)} == {library["Beta"], library["Gamma"]}
+    assert {book["id"] for book in llm_scoring._pending_books(75, MODEL)} == set(library.values())
+
+
+def test_policy_cache_reset_and_backup_restore_preserve_all_policies(library, monkeypatch, tmp_path):
+    from afterword_engine import backups
+    from afterword_engine.database import reset_profile_history
+
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    entries = [(library["Alpha"], 5.0, 70.0, MODEL, 25),
+               (library["Alpha"], 2.0, 20.0, MODEL + ":taste-v1", 25)]
+    with transaction() as con:
+        con.executemany("INSERT INTO predicted_ratings(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,?)", entries)
+    snapshot = backups.create_backup()
+    assert reset_profile_history("legacy")["reset"]
+    assert rows("SELECT * FROM predicted_ratings") == []
+    backups.restore_backup(snapshot["id"])
+    restored = rows("SELECT candidate_id,predicted_rating,save_chance,model,history_size FROM predicted_ratings ORDER BY model")
+    assert [tuple(row.values()) for row in restored] == entries
+    # Identity correction after restore still removes every archived policy.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET title='Changed after restore' WHERE id=?", (library["Alpha"],))
+    assert rows("SELECT * FROM predicted_ratings WHERE candidate_id=?", (library["Alpha"],)) == []
+
+
+def test_policy_refresh_cannot_overwrite_other_policy_or_its_save_chance(library):
+    cid = library["Alpha"]
+    taste = MODEL + ":taste-v1"
+    with transaction() as con:
+        con.executemany("INSERT INTO predicted_ratings(candidate_id,predicted_rating,save_chance,model,history_size) VALUES(?,?,?,?,?)", [
+            (cid, 5, 80, MODEL, 25), (cid, 2, 10, taste, 25),
+        ])
+    book = {"id": cid, "title": "Alpha", "author": "Alpha Author"}
+    llm_scoring._save_batch([book], {cid: (3.0, None)}, MODEL, 30)
+    saved = rows("SELECT model,predicted_rating,save_chance,history_size FROM predicted_ratings WHERE candidate_id=? ORDER BY model", (cid,))
+    assert [tuple(row.values()) for row in saved] == [(MODEL, 3.0, None, 30), (taste, 2.0, 10.0, 25)]
+    llm_scoring._save_batch([book], {}, taste, 31)
+    saved = rows("SELECT model,predicted_rating,save_chance,history_size FROM predicted_ratings WHERE candidate_id=? ORDER BY model", (cid,))
+    assert [tuple(row.values()) for row in saved] == [(MODEL, 3.0, None, 30), (taste, 2.0, 10.0, 31)]
+
+
+def test_scoring_freshness_tracks_active_prediction_policy(library, monkeypatch):
+    from afterword_engine import source_fetch_state
+
+    with transaction() as con:
+        source_fetch_state.mark_scores_fresh(con)
+    assert source_fetch_state.scores_are_fresh()
+    monkeypatch.setattr(settings, "llm_taste_enabled", True, raising=False)
+    assert not source_fetch_state.scores_are_fresh()
+    with transaction() as con:
+        source_fetch_state.mark_scores_fresh(con)
+    assert source_fetch_state.scores_are_fresh()
+    monkeypatch.setattr(settings, "llm_scoring_model", "claude-opus-5-6")
+    assert not source_fetch_state.scores_are_fresh()
+    monkeypatch.setattr(settings, "llm_scoring_model", MODEL)
+    monkeypatch.setattr(settings, "llm_taste_enabled", False, raising=False)
+    assert not source_fetch_state.scores_are_fresh()
