@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  OPEN_BOOK_DETAILS,
   CdpBrowserSession,
   compileSvelteClientBundle,
 } from "../lib/components/svelte-dom-test-harness";
@@ -366,10 +367,13 @@ describe("Single-item decide and undo force-refresh reading challenges in +page.
         () => Boolean(document.querySelector('[data-book-card="201"] [data-card-action="restore"]')),
         "shortlist card 201 remove button",
       );
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(201);
       await waitFor(
         () => (document.querySelector('[data-book-card="201"]')?.textContent ?? "").includes("Prompt (1)"),
         "initial challenge badge on card 201",
       );
+      document.querySelector('[data-book-details-close]').click();
       return 1;
     })()`);
 
@@ -413,6 +417,8 @@ describe("Single-item decide and undo force-refresh reading challenges in +page.
         (b) => b.textContent?.trim() === "Undo",
       );
       undoBtn.click();
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(201);
       await waitFor(
         () =>
           (document.querySelector('[data-book-card="201"]')?.textContent ?? "").includes(
@@ -447,10 +453,13 @@ describe("Single-item decide and undo force-refresh reading challenges in +page.
         }
         throw new Error("Timed out waiting for " + label);
       };
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(201);
       await waitFor(
         () => (document.querySelector('[data-book-card="201"]')?.textContent ?? "").includes("Prompt (1)"),
         "initial Prompt (1) badge",
       );
+      document.querySelector('[data-book-details-close]').click();
       document.querySelector('[data-book-card="201"] [data-card-action="restore"]').click();
       await waitFor(
         () =>
@@ -476,6 +485,8 @@ describe("Single-item decide and undo force-refresh reading challenges in +page.
         (b) => b.textContent?.trim() === "Undo",
       );
       undoBtn.click();
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(201);
       await waitFor(
         () =>
           !Array.from(document.querySelectorAll("button")).some(

@@ -8,6 +8,7 @@ import { render } from "svelte/server";
 import { build, type Plugin, type Rollup } from "vite";
 import { LIVE_STATUS_DEBOUNCE_MS, liveStatus } from "../live-status";
 import {
+  OPEN_BOOK_DETAILS,
   CdpBrowserSession,
   createTestBuildPlugins,
   resolveChromeBinary,
@@ -1354,7 +1355,9 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
         (btn) => (btn.textContent || '').includes('Shortlist'),
       );
       shortlistNav.click();
-      await waitFor(() => Boolean(document.querySelector('[data-book-card="201"] [data-card-action="import"]')));
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="201"]')));
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(201);
       const import201 = document.querySelector('[data-book-card="201"] [data-card-action="import"]');
       import201.focus();
       import201.click();
@@ -1586,8 +1589,12 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
       const card101 = document.querySelector('[data-book-card="101"]');
       const card201 = document.querySelector('[data-book-card="201"]');
       const shortlistHas101 = Boolean(card101);
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(101);
       const importedCardHasWaitlistButton = Boolean(card101?.querySelector('[data-card-action="import"]'));
+      await openDetails(201);
       const savedCardHasWaitlistButton = Boolean(card201?.querySelector('[data-card-action="import"]'));
+      document.querySelector('[data-book-details-close]').click();
 
       const shortlistFind101 = card101.querySelector('[data-card-action="librarr"]');
       shortlistFind101.focus();

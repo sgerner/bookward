@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  OPEN_BOOK_DETAILS,
   CdpBrowserSession,
   compileSvelteClientBundle,
 } from "../lib/components/svelte-dom-test-harness";
@@ -319,6 +320,8 @@ describe("personal tags keyboard focus, URL reload, and stale filter sync in Chr
       const initialSearch = window.location.search;
 
       // 2. Open tag editor -> Escape -> focus returns to Add tag button (not document.body)
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(201);
       const addBtn = document.querySelector('[data-add-book-tag="201"]');
       addBtn.focus();
       addBtn.click();

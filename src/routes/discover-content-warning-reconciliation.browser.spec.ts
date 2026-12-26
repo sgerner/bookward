@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  OPEN_BOOK_DETAILS,
   CdpBrowserSession,
   compileSvelteClientBundle,
 } from "../lib/components/svelte-dom-test-harness";
@@ -962,6 +963,7 @@ describe("Discover content warning reconciliation, offset accuracy, refill, and 
       })}, "http://bookward.test/?view=saved")`,
     );
 
+    await session.evaluate(`(async () => { ${OPEN_BOOK_DETAILS} await openDetails(501); })()`);
     await waitForCondition(
       `Boolean(document.querySelector('button[data-edit-book-content-warnings="501"]'))`,
       "Edit content note button visible on Shortlist card",
