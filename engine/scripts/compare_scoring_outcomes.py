@@ -12,8 +12,11 @@ from collections import Counter, defaultdict
 from contextlib import closing
 import json
 from pathlib import Path
+import random
 import sqlite3
 import sys
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -28,6 +31,29 @@ FACETS = {
     "rating_4plus": evaluation.RATING_KINDS,
     "save_vs_pass": frozenset({"save", "reject", "explicit_feedback"}),
 }
+
+
+def _paired_run_interval(rows):
+    """Resample whole recommendation runs and compare on the same books in each draw."""
+    clusters = defaultdict(list)
+    for row in rows:
+        clusters[row["run_id"]].append(row)
+    groups = list(clusters.values())
+    draws = evaluation.DEFAULT_BOOTSTRAP_ITERATIONS
+    rng = random.Random(2612)
+    deltas = []
+    for _ in range(draws):
+        sample = [row for group in rng.choices(groups, k=len(groups)) for row in group]
+        old = evaluation.ips_auc(sample, score_key="v4")
+        new = evaluation.ips_auc(sample, score_key="v5")
+        if old is not None and new is not None:
+            deltas.append(new - old)
+    # Many books can come from a single unusual run. Withhold the interval
+    # if more than 5% of the draws have no comparable pair of outcomes.
+    interval = None
+    if deltas and len(deltas) >= 0.95 * draws:
+        interval = np.quantile(deltas, [0.025, 0.975]).tolist()
+    return {"draws": draws, "valid": len(deltas), "delta_ci95": interval}
 
 
 def _summary(rows, excluded):
@@ -47,6 +73,7 @@ def _summary(rows, excluded):
         new = evaluation.ips_auc(rows, score_key="v5")
         if old is not None and new is not None:
             result["ips_auc"] = {"v4": old, "v5": new, "delta": new - old}
+            result["run_bootstrap"] = _paired_run_interval(rows)
     return result
 
 

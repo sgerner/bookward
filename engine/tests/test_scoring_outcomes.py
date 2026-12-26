@@ -51,17 +51,42 @@ def test_outcomes_are_paired_per_work_with_distinct_ratings_and_intent(monkeypat
 
     monkeypatch.setattr(audit, "load_decision_evidence", load)
     monkeypatch.setattr(audit, "_batch_scores", score)
+    monkeypatch.setattr(audit.evaluation, "DEFAULT_BOOTSTRAP_ITERATIONS", 50)
     small = audit.compare(None, rows[:-1])
     assert "ips_auc" not in small["rating_4plus"]
+    assert "run_bootstrap" not in small["rating_4plus"]
     assert small["save_vs_pass"]["below_minimum"] == ["labeled_impressions"]
     calls.clear()
     result = audit.compare(None, rows + rows[:10])
     assert calls == ["private-batch"]
     assert result["rating_4plus"]["ips_auc"] == {"v4": 0.5, "v5": 0, "delta": -0.5}
     assert result["save_vs_pass"]["ips_auc"] == {"v4": 0.5, "v5": 1, "delta": 0.5}
+    assert result["rating_4plus"]["run_bootstrap"]["delta_ci95"] == [-0.5, -0.5]
+    assert result["save_vs_pass"]["run_bootstrap"]["delta_ci95"] == [0.5, 0.5]
     assert result["save_vs_pass"]["excluded"] == {"repeat": 10}
     assert result["rating_4plus"]["negative_impressions"] == 100
     assert "private-" not in json.dumps(result)
+
+
+def test_intervals_use_paired_whole_runs_and_withhold_unstable_comparisons(monkeypatch):
+    monkeypatch.setattr(audit.evaluation, "DEFAULT_BOOTSTRAP_ITERATIONS", 200)
+    rows = [
+        {
+            "run_id": i // 10, "label": i % 2, "confidence": 1, "propensity": 0.5,
+            "v4": (i % 7) / 7, "v5": (i % 7) / 7,
+        }
+        for i in range(200)
+    ]
+    result = audit._summary(rows, {})
+    assert result["run_bootstrap"] == {"draws": 200, "valid": 200, "delta_ci95": [0, 0]}
+    # Twenty positives meet the count floor, but all are in just two runs.
+    for i, row in enumerate(rows):
+        row["label"] = int(i < 20)
+    concentrated = audit._summary(rows, {})
+    assert concentrated["below_minimum"] == []
+    assert 0 < concentrated["run_bootstrap"]["valid"] < 190
+    assert concentrated["run_bootstrap"]["delta_ci95"] is None
+    assert concentrated == audit._summary(rows, {})
 
 
 @pytest.mark.parametrize("problem", [
