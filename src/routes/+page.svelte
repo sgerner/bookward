@@ -17340,12 +17340,16 @@
             {@const contrastChips = isContrastCard ? extractContrastChips(book.explanation) : []}
             {@const rationaleLabel = book.status === "rejected" ? "Why Bookward showed this" : book.status === "maybe_later" || book.status === "dnf" ? "Why Bookward suggested this" : isContrastCard ? "Why this stretches your taste" : "Why this might be for you"}
             {@const synopsisText = (book.synopsis ?? "").trim()}
-            {@const formattedRank = Number(book.score).toFixed(1)}
+            {@const matchScore = Math.round(Number(book.score))}
+            {@const isTopPick = view === "discover" && index === 0 && !digestVisible && discoverSort === "score" && viewVisibleBooks.length > 1 && book.status === "recommended"}
+            {@const topPickReasons = isTopPick ? ((book.explanation ?? []).length > 0 ? (book.explanation ?? []).slice(0, 3) : book.reason ? [book.reason] : []) : []}
             <div
               animate:flip={{ duration: motionDuration(360) }}
               class={showReleaseMonthGroups
                 ? "contents"
-                : "min-w-0"}
+                : isTopPick
+                  ? "min-w-0 lg:col-span-full"
+                  : "min-w-0"}
             >
               {#if groupHeader}
                 <div
@@ -17370,14 +17374,21 @@
                       enabled: view === "discover" && book.status === "recommended",
                     }}
                     out:fade={{ duration: motionDuration(160) }}
-                    class={`relative isolate card group grid h-full min-w-0 grid-cols-1 bg-surface-50-950/60 shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
+                    class={`relative isolate card group grid h-full min-w-0 grid-cols-1 bg-surface-50-950/60 shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden ${isTopPick ? "sm:grid-cols-[15rem_minmax(0,1fr)] lg:grid-cols-[19rem_minmax(0,1fr)]" : "sm:grid-cols-[10rem_minmax(0,1fr)]"} ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
                   >
+                    {#if isTopPick && book.cover_url}
+                      <!-- The cover's own colors, softened enough to keep text readable. -->
+                      <div class="pointer-events-none absolute inset-0 -z-10 hidden overflow-hidden rounded-[inherit] sm:block" aria-hidden="true">
+                        <img class="h-full w-full scale-125 object-cover blur-3xl saturate-150" src={book.cover_url} alt="" width="160" height="240" onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)} />
+                        <div class="absolute inset-0 bg-surface-50-950/80"></div>
+                      </div>
+                    {/if}
                     <BookCoverTrigger
                       title={book.title}
                       score={book.score}
                       hasCover={Boolean(book.cover_url)}
                       expanded={detailsBookId === book.id}
-                      class="sm:min-h-60 sm:self-stretch"
+                      class={isTopPick ? "sm:min-h-[22.5rem] sm:self-stretch lg:min-h-[28.5rem]" : "sm:min-h-60 sm:self-stretch"}
                       onclick={() => openBookDetails(book.id)}
                     >
                       {#if book.cover_url}<img
@@ -17393,7 +17404,6 @@
                         />{/if}
                     </BookCoverTrigger>
               {#snippet bookStatus()}
-                  <span class="badge badge-sm preset-filled-tertiary-500 sm:hidden" title="Relative ranking score, not a probability or star rating">Rank {formattedRank}</span>
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
                   {#if view === "decisions" && book.status === "dnf"}
                     {@const dnfReasonLabel = formatDnfReasonLabel(book.dnf_reason)}
@@ -17652,7 +17662,7 @@
                     if (open !== isExpanded) toggleRecommendationDetails(book.id);
                   }}
                 >
-                  <summary class="flex min-h-10 cursor-pointer list-none items-center gap-2 font-medium text-primary-700-300">
+                  <summary class="flex min-h-10 cursor-pointer list-none items-center gap-2 font-medium text-tertiary-700-300">
                     <Sparkles size={15} /><span>{rationaleLabel}</span><ChevronDown size={15} class="ml-auto transition group-open/details:rotate-180" />
                   </summary>
                   <div>
@@ -17882,7 +17892,13 @@
                     </label>
                   {/if}
               {/snippet}
-              <div class="z-10 flex min-w-0 flex-col gap-2 p-3 sm:z-auto sm:gap-2.5 sm:p-4">
+              <div class={`z-10 flex min-w-0 flex-col gap-2 p-3 sm:z-auto ${isTopPick ? "sm:gap-4 sm:p-6 lg:p-8" : "sm:gap-2.5 sm:p-4"}`}>
+                {#if isTopPick}
+                  <div class="flex items-end gap-3">
+                    {#if book.cover_url}<img class="w-28 rounded-base object-cover shadow-xl sm:hidden" src={book.cover_url} alt="" width="112" height="168" onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)} />{/if}
+                    <p class="text-sm font-semibold text-tertiary-700-300" data-top-pick>Your top match</p>
+                  </div>
+                {/if}
               {#if view === "saved" && shortlistSort === "custom"}
                 {@const globalShortlistPos = globalShortlistPositionById.get(book.id) ?? index + 1}
                 {@const totalShortlistPositions = allShortlistCustomOrder.length}
@@ -17981,16 +17997,25 @@
               {/if}
                 <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-surface-700-300">
                 {@render bookSelect()}
+                  <span class="badge preset-filled-tertiary-500 text-sm font-semibold tabular-nums sm:hidden" title="Relative ranking score, not a probability or star rating">Match {matchScore}</span>
                 {@render bookStatus()}
                   {#if savedWaitLabel && shortlistSort !== "custom"}<span data-saved-age title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                 </div>
                 <div class="min-w-0">
-                  <h2 class="text-reflow line-clamp-2 text-xl font-semibold tracking-tight text-surface-950-50">{book.title}</h2>
+                  <h2 class={`text-reflow font-semibold tracking-tight text-surface-950-50 ${isTopPick ? "line-clamp-3 text-2xl sm:text-3xl lg:text-4xl" : "line-clamp-2 text-xl"}`}>{book.title}</h2>
                 {@render bookAuthor()}
                 </div>
                 {@render bookWarnings()}
                 {#if synopsisText}
-                  <p class="line-clamp-2 text-sm leading-6 text-surface-800-200">{synopsisText}</p>
+                  <p class={`text-surface-800-200 ${isTopPick ? "line-clamp-4 max-w-prose text-base leading-7" : "line-clamp-2 text-sm leading-6"}`}>{synopsisText}</p>
+                {/if}
+                {#if topPickReasons.length > 0}
+                  <div class="max-w-prose" data-top-pick-reasons>
+                    <h3 class="flex items-center gap-2 text-sm font-semibold text-tertiary-700-300"><Sparkles size={15} aria-hidden="true" /> {rationaleLabel}</h3>
+                    <ul class="mt-1.5 list-disc space-y-1 pl-5 text-sm leading-6 text-surface-800-200 marker:text-tertiary-500">
+                      {#each topPickReasons as reasonItem, reasonIndex (`${reasonIndex}-${reasonItem}`)}<li>{reasonItem}</li>{/each}
+                    </ul>
+                  </div>
                 {/if}
                 {#if view === "saved" && (book.tags ?? []).length > 0}
                   <ul class="flex flex-wrap gap-1.5" aria-label={`Tags for ${book.title}`} data-book-card-tags={book.id}>
@@ -18325,6 +18350,8 @@
                     bookId={book.id}
                     title={book.title}
                     author={book.author}
+                    coverUrl={book.cover_url}
+                    matchScore={matchScore}
                     opener={detailsOpener}
                     notice={transientNotice ? { id: transientNotice.id, message: transientNotice.message, isError: formIsError } : null}
                     onClose={closeBookDetails}
@@ -18393,12 +18420,6 @@
                       profileId={data.user?.profile_id}
                       {activeView}
                       onChallengesUpdated={handleReadingChallengesUpdated}
-                      onSuccess={announceActionSuccess}
-                      onError={announceActionError}
-                    />
-                    <CopyCitationControl
-                      book={book}
-                      controlId={`shortlist-${book.id}`}
                       onSuccess={announceActionSuccess}
                       onError={announceActionError}
                     />
@@ -18689,8 +18710,13 @@
                   />
                 </div>
                     </section>
-                    <section class="border-t border-surface-300-700/50 pt-4">
-                      <h3 class="mb-3 text-sm font-semibold text-surface-950-50">Your copy and book info</h3>
+                    <details class="group/tools border-t border-surface-300-700/50 pt-2" data-details-group>
+                      <summary class="focus-ring flex min-h-11 cursor-pointer list-none items-center gap-3 rounded-base">
+                        <h3 class="text-sm font-semibold text-surface-950-50">Your copy</h3>
+                        <span class="truncate text-xs text-surface-700-300">Ownership, format, loans and shelf</span>
+                        <ChevronDown size={16} class="ml-auto shrink-0 transition group-open/tools:rotate-180" aria-hidden="true" />
+                      </summary>
+                      <div class="pb-2 pt-2">
                   <div class="flex flex-wrap items-center gap-2 pt-1" data-book-owned-format-controls={book.id}>
                     <button
                       type="button"
@@ -18768,6 +18794,20 @@
                       onPromoteCopy={(copyId) => promoteBookCopy(book, copyId)}
                       onDeleteCopy={(copyId) => deleteBookCopy(book, copyId)}
                     />
+                  </div>
+                <div class="mt-3">
+                {@render bookCoverPicker()}
+                </div>
+                      </div>
+                    </details>
+                    <details class="group/tools border-t border-surface-300-700/50 pt-2" data-details-group>
+                      <summary class="focus-ring flex min-h-11 cursor-pointer list-none items-center gap-3 rounded-base">
+                        <h3 class="text-sm font-semibold text-surface-950-50">About this book</h3>
+                        <span class="truncate text-xs text-surface-700-300">Mood, awards, credits, origin and citation</span>
+                        <ChevronDown size={16} class="ml-auto shrink-0 transition group-open/tools:rotate-180" aria-hidden="true" />
+                      </summary>
+                      <div class="pb-2 pt-2">
+                  <div class="mb-4 flex flex-wrap items-center gap-2">
                     <BookMoodPaceControls
                       itemId={book.id}
                       scope="shortlist"
@@ -18804,13 +18844,13 @@
                       onDelete={(componentId) =>
                         deleteBookComponent(book, componentId)}
                     />
+                    <CopyCitationControl
+                      book={book}
+                      controlId={`shortlist-${book.id}`}
+                      onSuccess={announceActionSuccess}
+                      onError={announceActionError}
+                    />
                   </div>
-                <div class="mt-3">
-                {@render bookCoverPicker()}
-                </div>
-                    </section>
-                    <section class="border-t border-surface-300-700/50 pt-4">
-                      <h3 class="mb-3 text-sm font-semibold text-surface-950-50">Credits and origin</h3>
                   <div
                     class="grid grid-cols-1 gap-3 sm:grid-cols-2"
                     data-book-contributor-controls={book.id}
@@ -18994,7 +19034,8 @@
                   {#if bookMetaError}
                     <p role="alert" class="text-xs font-medium leading-4 text-error-700-300">{bookMetaError}</p>
                   {/if}
-                    </section>
+                      </div>
+                    </details>
                 {/if}
                   </BookDetailsModal>
                 {/if}

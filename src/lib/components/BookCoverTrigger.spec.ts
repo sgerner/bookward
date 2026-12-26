@@ -39,7 +39,7 @@ function collectNodes(node: unknown, predicate: (entry: AstNode) => boolean): As
 }
 
 describe('BookCoverTrigger component and +page.svelte wiring', () => {
-	it('names the cover button with the book title first and view details second while rendering Rank outside the button', () => {
+	it('names the cover button with the book title first and view details second while rendering Match outside the button', () => {
 		const { body } = render(BookCoverTrigger, {
 			props: {
 				id: 'cover-42',
@@ -65,7 +65,7 @@ describe('BookCoverTrigger component and +page.svelte wiring', () => {
 		);
 
 		const buttonCloseIndex = body.indexOf('</button>');
-		const rankIndex = body.indexOf('Rank 94');
+		const rankIndex = body.indexOf('Match 94');
 		expect(buttonCloseIndex).toBeGreaterThan(0);
 		expect(rankIndex).toBeGreaterThan(buttonCloseIndex);
 		expect(body).toContain('pointer-events-none');
@@ -204,12 +204,12 @@ describe('BookCoverTrigger real Svelte 5 client DOM interactions', () => {
 		await session?.close();
 	});
 
-	it('computes "{title} view details" without "Rank", toggles aria-expanded on click, and passes pointer clicks through the Rank badge', async () => {
+	it('computes "{title} view details" without "Match", toggles aria-expanded on click, and passes pointer clicks through the Match badge', async () => {
 		const triggerSelector = 'button[aria-labelledby="cover-42-title cover-42-action"]';
 		const initialAx = await session.getAxSummary(triggerSelector);
 		expect(initialAx.role).toBe('button');
 		expect(initialAx.name).toBe('The Left Hand of Darkness view details');
-		expect(initialAx.name).not.toContain('Rank');
+		expect(initialAx.name).not.toContain('Match');
 		expect(initialAx.expanded).toBe(false);
 
 		const afterDirectClick = await session.evaluate<{
@@ -234,7 +234,7 @@ describe('BookCoverTrigger real Svelte 5 client DOM interactions', () => {
 		const expandedAx = await session.getAxSummary(triggerSelector);
 		expect(expandedAx.expanded).toBe(true);
 
-		// Click directly over the center of the sibling Rank badge and verify pointer-events-none lets the button receive it
+		// Click directly over the center of the sibling Match badge and verify pointer-events-none lets the button receive it
 		const badgeCenter = await session.evaluate<{ x: number; y: number }>(`
 			(() => {
 				const badge = document.querySelector('.badge');

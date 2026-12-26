@@ -103,7 +103,7 @@ describe("cover proportions, intrinsic image sizes, and modal viewports", () => 
     }
   });
 
-  it("mounts a single cover per card that fills the column of an equal-height card", () => {
+  it("mounts one cover that fills the column of an equal-height card", () => {
     const source = readTemplate("../routes/+page.svelte");
     const ast = parse(source, { modern: true }).fragment;
 
@@ -140,11 +140,12 @@ describe("cover proportions, intrinsic image sizes, and modal viewports", () => 
       cardArticles[0],
       (node) => node.type === "RegularElement" && node.name === "img",
     );
-    expect(cardImages).toHaveLength(1);
-    expect(hasAttribute(cardImages[0], "onerror")).toBe(true);
+    // The top pick adds a blurred backdrop and a phone-sized cover.
+    expect(cardImages).toHaveLength(3);
+    for (const image of cardImages) expect(hasAttribute(image, "onerror")).toBe(true);
 
     const cardSnippet = source.slice(cardArticles[0].start, cardArticles[0].end);
-    expect(cardSnippet).toContain('class="sm:min-h-60 sm:self-stretch"');
+    expect(cardSnippet).toContain('"sm:min-h-60 sm:self-stretch"');
     expect(cardSnippet).toContain("blur-[2px]");
     expect(cardSnippet).toContain("sm:blur-none");
   });

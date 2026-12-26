@@ -269,7 +269,7 @@
   }
 </script>
 
-<div data-custom-list-picker={`${target.kind}-${target.id}`} class="mt-2">
+<div data-custom-list-picker={`${target.kind}-${target.id}`} >
   <button
     type="button"
     data-add-to-list-trigger={`${target.kind}-${target.id}`}
@@ -277,10 +277,10 @@
     aria-label={membershipListIds.length > 0
       ? `Add to list (${membershipListIds.length} active) for ${target.title}`
       : `Add ${target.title} to a list`}
-    class={`focus-ring inline-flex min-h-8 items-center gap-1.5 rounded-container px-2.5 py-1 text-xs font-medium transition-colors ${
+    class={`btn btn-xs btn-reflow min-h-9 ${
       membershipListIds.length > 0
-        ? "border-primary-500/50 preset-tonal-primary"
-        : "border-surface-400-600/60 preset-tonal-surface hover:border-primary-500"
+        ? "preset-tonal-primary"
+        : "preset-tonal-surface"
     }`}
     onclick={toggleOpen}
   >
