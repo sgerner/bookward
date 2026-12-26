@@ -314,6 +314,47 @@ export function isLibrarrQueryDetachedFromBook(
   return !allowedQueries.has(normalizedQuery);
 }
 
+/** Words that can follow the title in a release name, as in "Author.-.Title.2018MP3-64". */
+const RELEASE_DETAIL =
+  /^(?:(?:19|20)\d{2}(?:mp3|m4b|epub)?|\d{2,3}k(?:bps|bs)?|mp3|m4b|m4a|aac|flac|epub|mobi|azw3|pdf|retail|unabridged|audiobook|ebook|read|narrated)$/;
+
+/**
+ * Matches release names that lead with the author or run title and details together.
+ * The title must end at a known boundary, so "Frank Herbert - Dune Messiah" is not "Dune".
+ */
+function doesReleaseNameMatchBook(
+  rawTitle: string,
+  book: LibrarrAttributedBook,
+): { matches: boolean; namesAuthor: boolean } {
+  const [beforeColon, ...afterColon] = stripWrappingParentheticals(rawTitle).split(':');
+  const release = normalizeIdentityText(beforeColon);
+  const author = normalizeIdentityText(book.author ?? '');
+  const authorWords = author.split(' ');
+  const surname = authorWords.at(-1) ?? '';
+  const authorNames = NON_AUTHOR_NORMALIZED.has(author)
+    ? []
+    : [author, `${surname} ${authorWords.slice(0, -1).join(' ')}`.trim()];
+  const titles = [normalizeIdentityText(book.title), extractBaseBookTitle(book.title)];
+
+  const leadingAuthor = authorNames.find((name) => release.startsWith(`${name} `));
+  const remainder = leadingAuthor ? release.slice(leadingAuthor.length + 1) : release;
+  const withoutYear = remainder.replace(/^(?:19|20)\d{2} /, '');
+
+  for (const candidate of [remainder, withoutYear]) {
+    for (const title of titles) {
+      if (!title) continue;
+      if (candidate === title) return { matches: true, namesAuthor: Boolean(leadingAuthor) };
+      if (!candidate.startsWith(`${title} `) || afterColon.length > 0) continue;
+      const rest = candidate.slice(title.length + 1);
+      const trailingAuthor = authorNames.some((name) => `${rest} `.startsWith(`${name} `));
+      if (trailingAuthor || RELEASE_DETAIL.test(rest.split(' ')[0])) {
+        return { matches: true, namesAuthor: Boolean(leadingAuthor) || trailingAuthor };
+      }
+    }
+  }
+  return { matches: false, namesAuthor: false };
+}
+
 export function doesLibrarrResultShareBookWork(
   result: LibrarrResult,
   book: LibrarrAttributedBook | null | undefined,
@@ -332,7 +373,9 @@ export function doesLibrarrResultShareBookWork(
   const titleMatches =
     resultFullTitle === bookFullTitle ||
     (bookBaseTitle.length >= 2 && resultBaseTitle === bookBaseTitle);
-  if (!titleMatches) return false;
+  const release = doesReleaseNameMatchBook(rawResultTitle, book);
+  if (!titleMatches && !release.matches) return false;
+  if (release.namesAuthor) return true;
 
   const rawResultAuthor = extractResultString(result, ['author', 'authors', 'artist']);
   const bookAuthors = extractAuthorTokens(book.author);

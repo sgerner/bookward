@@ -261,4 +261,45 @@ describe('Librarr modal state helpers', () => {
     expect('candidate_id' in detachedPayload).toBe(false);
     expect('run_id' in detachedPayload).toBe(false);
   });
+
+  it.each([
+    ['Barbara.Kingsolver.-.Unsheltered.2018MP3-64', 'Unsheltered', 'Barbara Kingsolver'],
+    ['Claire North - As We Fall Through Time', 'As We Fall Through Time', 'Claire North'],
+    ['Claire North - 2026 - As We Fall Through Time', 'As We Fall Through Time', 'Claire North'],
+    ['Patchett, Ann - Run (Unabridged) [MP3]', 'Run', 'Ann Patchett'],
+    ['Unsheltered.Barbara.Kingsolver.2018.EPUB', 'Unsheltered', 'Barbara Kingsolver'],
+    ['Patrick Radden Keefe - Say Nothing: A True Story', 'SAY NOTHING', 'Patrick Radden Keefe'],
+    ['George Orwell - 1984 64kbps', '1984', 'George Orwell'],
+    ['Blacktail - Scott Hawkins [ABB]', 'Blacktail', 'Scott Hawkins'],
+  ])('ties the release name %s to its book', (release, title, author) => {
+    expect(isLibrarrResultDetachedFromBook({ title: release }, { title, author })).toBe(false);
+    expect(
+      isLibrarrResultDetachedFromBook({ title: release, author: 'Unknown' }, { title, author }),
+    ).toBe(false);
+  });
+
+  it.each([
+    'Frank Herbert - Dune Messiah',
+    'Frank.Herbert.-.Dune.Messiah.2008.MP3',
+    'Frank Herbert - Dune - Dune Messiah',
+    'Frank Herbert - Children of Dune',
+    'Frank.Herbert.-.Dune.Study.Guide.2010',
+    'Frank Herbert',
+  ])('keeps the release name %s apart from Dune', (release) => {
+    expect(
+      isLibrarrResultDetachedFromBook(
+        { title: release },
+        { title: 'Dune', author: 'Frank Herbert' },
+      ),
+    ).toBe(true);
+  });
+
+  it('keeps a release of the same title by another author apart', () => {
+    expect(
+      isLibrarrResultDetachedFromBook(
+        { title: 'Run.2018.MP3', author: 'Blake Crouch' },
+        { title: 'Run', author: 'Ann Patchett' },
+      ),
+    ).toBe(true);
+  });
 });
