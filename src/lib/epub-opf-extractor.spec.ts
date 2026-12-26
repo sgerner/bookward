@@ -34,13 +34,34 @@ function parseTestXml(xml: string): XmlDocumentLike {
     };
   }
 
+  const entityMap: Record<string, string> = {
+    "&quot;": '"',
+    "&apos;": "'",
+    "&lt;": "<",
+    "&gt;": ">",
+    "&amp;": "&",
+  };
   const decodeEntities = (raw: string): string =>
-    raw
-      .replace(/&quot;/g, '"')
-      .replace(/&apos;/g, "'")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&amp;/g, "&");
+    raw.replace(
+      /&(quot|apos|lt|gt|amp);/g,
+      (entity) => entityMap[entity] ?? entity,
+    );
+
+  const extractPlainText = (raw: string): string => {
+    let out = "";
+    let inTag = false;
+    for (let i = 0; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (ch === "<") {
+        inTag = true;
+      } else if (ch === ">") {
+        inTag = false;
+      } else if (!inTag) {
+        out += ch;
+      }
+    }
+    return out;
+  };
 
   const tagRe =
     /<([A-Za-z_][\w:.-]*)((?:\s+[^\s=/>]+="[^"]*"|\s+[^\s=/>]+='[^']*')*)\s*(\/)?>/g;
@@ -66,7 +87,7 @@ function parseTestXml(xml: string): XmlDocumentLike {
       const closeIdx = xml.indexOf(closeTag, tagRe.lastIndex);
       if (closeIdx >= 0) {
         const inner = xml.slice(tagRe.lastIndex, closeIdx);
-        textContent = decodeEntities(inner.replace(/<[^>]+>/g, ""));
+        textContent = decodeEntities(extractPlainText(inner));
       }
     }
 
