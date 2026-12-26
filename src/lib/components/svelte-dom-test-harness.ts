@@ -1995,3 +1995,16 @@ export class CdpBrowserSession {
 		await this.closeProcess();
 	}
 }
+
+/** Browser-side helper: opens (or switches to) the Details dialog of a shortlist card. */
+export const OPEN_BOOK_DETAILS = `
+	const openDetails = async (id) => {
+		document.querySelector('[data-book-details-close]')?.click();
+		for (let i = 0; i < 100; i++) {
+			if (document.querySelector('[data-book-details="' + id + '"]')) return;
+			document.querySelector('[data-book-card="' + id + '"] [data-card-action="details"]')?.click();
+			await new Promise((r) => setTimeout(r, 20));
+		}
+		throw new Error('Details dialog did not open for book ' + id);
+	};
+`;

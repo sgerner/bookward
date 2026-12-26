@@ -2478,6 +2478,10 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
               settledHeadingTop: number;
               settledToastBottom: number;
             }>(`(async () => {
+              document.querySelector('[data-card-action="details"]').click();
+              for (let i = 0; i < 100 && !document.querySelector('[data-book-details]'); i++) {
+                await new Promise((r) => setTimeout(r, 20));
+              }
               const setupBtn = Array.from(document.querySelectorAll('#main-content button')).find(
                 (b) => (b.textContent || '').includes('Set up Librarr'),
               );

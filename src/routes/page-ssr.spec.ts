@@ -1149,7 +1149,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
         form: null,
       },
     }).body;
-    expect(disconnectedShortlist).toContain("Set up Librarr");
+    expect(disconnectedShortlist).toContain("Details for ");
     expect(disconnectedShortlist).not.toContain("Find in Librarr");
     expect(disconnectedShortlist).toContain("Imported Book");
   });

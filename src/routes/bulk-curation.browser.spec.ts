@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  OPEN_BOOK_DETAILS,
   CdpBrowserSession,
   compileSvelteClientBundle,
 } from "../lib/components/svelte-dom-test-harness";
@@ -658,13 +659,13 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
       await new Promise((r) => setTimeout(r, 80));
 
       const requestCountAfterAdd = h.getRequests().length;
-      const tagsAfterAdd = Array.from(document.querySelectorAll('[data-book-tag-chip="summer"]')).map((el) => el.textContent?.trim() ?? '');
+      const tagsAfterAdd = Array.from(document.querySelectorAll('[data-book-card-tags] li')).map((el) => el.textContent?.trim() ?? '').filter((tag) => tag === 'summer');
       const undoBtn = document.querySelector('[data-shortlist-bulk-undo-btn]');
       const undoBannerVisible = Boolean(undoBtn);
       undoBtn?.click();
       await new Promise((r) => setTimeout(r, 80));
 
-      const tagsAfterUndo = Array.from(document.querySelectorAll('[data-book-tag-chip="summer"]')).map((el) => el.textContent?.trim() ?? '');
+      const tagsAfterUndo = Array.from(document.querySelectorAll('[data-book-card-tags] li')).map((el) => el.textContent?.trim() ?? '').filter((tag) => tag === 'summer');
 
       document.querySelector('[data-shortlist-select-done]').click();
       await new Promise((r) => setTimeout(r, 40));
@@ -1039,10 +1040,13 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
       await new Promise((r) => setTimeout(r, 80));
 
       const fetchesBeforeRemove = h.getChallengeFetchCount();
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(302);
       const assignButtonBeforeRemove = Boolean(
         document.querySelector('button[aria-label="Assign Solaris to a challenge prompt"]'),
       );
 
+      document.querySelector('[data-book-details-close]').click();
       document.querySelector('[data-shortlist-select-toggle]').click();
       await new Promise((r) => setTimeout(r, 40));
       document.querySelector('[data-shortlist-select-checkbox="301"]').click();
@@ -1056,6 +1060,7 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
       h.simulateUnloadedChallengesRefresh();
       await new Promise((r) => setTimeout(r, 60));
 
+      await openDetails(302);
       const solarisAssignBtn = document.querySelector(
         'button[aria-label="Assign Solaris to a challenge prompt"]',
       );

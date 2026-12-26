@@ -5,7 +5,7 @@ import { parse } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import LabeledSelect from './LabeledSelect.svelte';
-import { CdpBrowserSession, compileSvelteClientBundle } from './svelte-dom-test-harness';
+import { OPEN_BOOK_DETAILS, CdpBrowserSession, compileSvelteClientBundle } from './svelte-dom-test-harness';
 
 type SsrOptionRenderer = {
 	option: (
@@ -730,7 +730,8 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 			rawSelection: string[];
 			afterClear: string;
 		}>(`
-			(() => {
+			(async () => {
+				${OPEN_BOOK_DETAILS}
 				const selects = Array.from(document.querySelectorAll('main select'));
 				const genreSelect = selects[0];
 				const excludeSelect = selects[3];
@@ -758,8 +759,10 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 
 				// A card chip sets a raw subject, which the curated list does not offer:
 				// it must still show as selected and be clearable.
+				await openDetails(document.querySelector('[data-book-card]').dataset.bookCard);
 				document.querySelector('article button[aria-label="Fantasy filter"], article button[aria-label="Science Fiction filter"]').click();
 				window.__flush();
+				document.querySelector('[data-book-details-close]')?.click();
 				const rawSelection = [genreSelect.value, genreSelect.selectedOptions[0].textContent.trim()];
 				genreSelect.value = '';
 				genreSelect.dispatchEvent(new Event('change', { bubbles: true }));

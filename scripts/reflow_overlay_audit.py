@@ -586,6 +586,7 @@ def main(argv: list[str] | None = None) -> None:
                     mpage.wait_for_timeout(120)
                     saved_scroll_reset = mpage.evaluate("document.getElementById('main-content').scrollTop === 0")
 
+                    mpage.locator('#main-content [data-card-action="details"]').first.click()
                     mpage.locator('#main-content button:has-text("Set up Librarr")').first.click()
                     mpage.wait_for_function(
                         """() => {
