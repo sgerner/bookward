@@ -140,6 +140,65 @@ def test_predictions_are_saved_once_and_history_is_the_cached_prefix(library):
     assert "2 | " not in requests[1]["messages"][0]["content"][1]["text"]
 
 
+def test_taste_mode_uses_bounded_context_and_separate_cache_policy(library, monkeypatch):
+    monkeypatch.setattr(settings, "llm_taste_enabled", True, raising=False)
+    monkeypatch.setattr(llm_scoring, "BATCH_SIZE", 1)
+    requests = []
+
+    result = refresh(api(requests, [(1, 4.5)]))
+
+    assert result["scored"] == 3
+    assert len(requests) == 3
+    assert requests[0]["model"] == MODEL  # The provider setting remains the configured model.
+    assert requests[0]["max_tokens"] < llm_scoring.MAX_OUTPUT_TOKENS
+    profile, books = requests[0]["messages"][0]["content"]
+    assert profile["cache_control"] == {"type": "ephemeral"}
+    assert "LOCAL READER TASTE PROFILE" in profile["text"]
+    assert "PERSONAL_NOTES" not in profile["text"]
+    assert "Read 20" not in profile["text"] + books["text"]
+    assert "BOOKS TO PREDICT" in books["text"]
+    assert all(
+        request["messages"][0]["content"][0] == profile
+        for request in requests
+    )
+    assert {
+        row["model"] for row in rows("SELECT model FROM predicted_ratings")
+    } == {f"{MODEL}:{llm_scoring.TASTE_POLICY_VERSION}"}
+
+    # Returning to the legacy policy cannot serve taste-policy predictions.
+    monkeypatch.setattr(settings, "llm_taste_enabled", False, raising=False)
+    candidates = [{"id": library["Alpha"]}]
+    llm_scoring.attach_llm_scores(candidates)
+    assert "llm_adjustment" not in candidates[0]
+    assert {book["title"] for book in llm_scoring._load_work(MODEL)[2]} == {
+        "Alpha",
+        "Beta",
+        "Gamma",
+    }
+
+    monkeypatch.setattr(settings, "llm_taste_enabled", True, raising=False)
+    assert llm_scoring._load_work(MODEL)[2] == []
+
+
+def test_taste_mode_reserves_its_dynamic_maximum_before_any_request(library, monkeypatch):
+    monkeypatch.setattr(settings, "llm_taste_enabled", True, raising=False)
+    monkeypatch.setattr(settings, "llm_scoring_monthly_budget_usd", 0.00001)
+    requests = []
+
+    result = refresh(api(requests, [(1, 4.0)]))
+
+    assert result["skipped"] == "monthly_budget_reached"
+    assert requests == []
+    assert spent() == 0.0
+
+
+def test_maximum_cost_uses_the_adaptive_output_ceiling():
+    low = {"model": MODEL, "max_tokens": 300, "system": "compact"}
+    high = {"model": MODEL, "max_tokens": llm_scoring.MAX_OUTPUT_TOKENS, "system": "compact"}
+
+    assert llm_scoring._maximum_cost(low) < llm_scoring._maximum_cost(high)
+
+
 def test_a_few_new_books_wait_but_a_large_group_does_not(library, monkeypatch):
     refresh(api([], [(1, 4.5), (2, 3.0), (3, 2.0)]))
     with transaction() as con:
