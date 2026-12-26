@@ -31,8 +31,9 @@ input. A later description or genre edit can make inputs stale while the archive
 batch still reproduces the historical score.
 
 The base scoring policy `rank-candidates-rating-preferences-v5` records verified
-read subjects in `catalog_subjects`, the `exact_word_similarity` switch and the
-candidate's verified `catalog_rating` projection when available. A matched
+read subjects in `catalog_subjects`, the `exact_word_similarity` and
+`semantic_interests` switches and the candidate's verified `catalog_rating`
+projection when available. Missing switches default to off during replay. A matched
 candidate also carries the `book_reference` match type and point adjustment.
 The policy records `book_reference_sha256` when a reference contributed.
 Replay uses those saved adjustments and recomputes personal features from the

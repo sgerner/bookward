@@ -53,7 +53,7 @@ pass](discovery-slate-diversity.md) are separate stages.
 | Text | For `hashing-768`, use cosine on exact words and word pairs with the same tokenizer. Normalize before dropping unseen terms. Scale the neighborhood contribution by 0.4 around a 54-point baseline. Other models keep their embedding comparisons. Search, feedback and variety can still use cached vectors. |
 | Rated neighbors | Retain the up-to-40-neighbor kernel with cosine to the eighth power, effective sample size shrinkage `ESS / (ESS + 5)` and an eight-year recency term. Both adjustments ramp up through 100 rated works. |
 | Personal patterns | Compare author and same-author series ratings with the reader's mean, with two neutral observations for each. Add four points for the next numbered volume after a liked installment. Repeated subjects need two observations and shrink with eight neutral observations. Verified read subjects are separate from the embedding text. |
-| Sparse local matches | Without an exact reference work, the local model also uses the direction of author, topic and distinctive title-word ratings. This helps readers who have only liked books. Topic and title influence decay with history size. The combined [personal adjustment](../engine/afterword_engine/rating_preferences.py) is bounded to ±18 points before metadata shrinkage. |
+| Books outside the reference | Without an exact work match, use likes and dislikes for authors, topics and distinctive title words even if all ratings are similar. Topic and title influence decay with history size. Embedding providers other than the local hashing model use half the positive author bonus and skip extra positive signals from these three cues when a disliked book is closer than every liked book. The combined [personal adjustment](../engine/afterword_engine/rating_preferences.py) is bounded to ±18 points before metadata shrinkage. |
 | Community reference | Match a normalized title and primary author, or use a weaker author estimate. Estimate likely rating and, for an exact work, affinity and audience fit. Work adjustments stay within ±22 points, author estimates within ±6. Positive points shrink as the share of the history with exact matches falls. Negative evidence retains its weight. |
 | Other catalog averages | Only without a work estimate, use one accepted primary record with matching identity, provider ID, full match confidence and at least five votes. Shrink the deviation from 4.0 for Open Library and Google Books, or 4.4 for Apple Books, by `count / (count + 25)`. Cap the adjustment at −6 to +3. These centers are tuning choices. Existing catalog responses supply the data. |
 
@@ -61,7 +61,9 @@ A card summarizes the strongest supporting evidence and caveats. See
 [decision evidence](recommendation-decision-evidence.md) for replay and the
 differences between scoring and serving. A later identity correction also
 clears stale optional model predictions. A response in flight must still match
-the book when saved.
+the book when saved. Bookward discards duplicate prediction numbers. A new
+rating estimate made without enough save and pass history replaces any earlier
+save probability for that book.
 
 ### The bundled reference
 
