@@ -33,6 +33,11 @@
 		min-width: 0;
 		max-width: 100%;
 	}
+
+	/* Skeleton leaves selects unpadded; px-* utilities still override this. */
+	.select {
+		padding-inline: --spacing(2);
+	}
 }
 
 /* Clear the sticky top header (65px), active toasts, and mobile bottom nav (65px + safe-area) on keyboard focus (WCAG 2.2 C43, SCR34). */
@@ -179,6 +184,8 @@ html:has([data-sticky-shell]) {
 		color-mix(in oklab, var(--color-surface-700) 75%, black),
 		color-mix(in oklab, var(--color-surface-100) 85%, white)
 	);
+	/* Quieter edge for text fields and selects; surface-500 still clears 3:1 in every theme. */
+	--field-border: var(--color-surface-500);
 	--control-border-strong: light-dark(
 		color-mix(in oklab, var(--color-surface-800) 70%, black),
 		color-mix(in oklab, var(--color-surface-50) 88%, white)
@@ -286,8 +293,8 @@ html:has([data-sticky-shell]) {
 .input:not([type='range']):not([type='color']),
 .select,
 .textarea {
-	border: 1px solid var(--control-border);
-	--tw-ring-color: var(--control-border);
+	border: 1px solid var(--field-border);
+	--tw-ring-color: var(--field-border);
 	--tw-ring-shadow: 0 0 #0000;
 }
 

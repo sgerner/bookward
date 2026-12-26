@@ -346,7 +346,10 @@
 			0 0 0 4px var(--focus-ring-outer);
 	}
 
-	.star-rating-select,
+	.star-rating-select {
+		border: 1px solid var(--field-border);
+	}
+
 	.star-rating-clear {
 		border: 1px solid var(--control-border);
 	}
