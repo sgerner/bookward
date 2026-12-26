@@ -11,8 +11,8 @@ you. The score is an ordering signal on a 0–100 scale.
 
 - **Rate books you know.** Both favorites and disappointments help. Several
   ratings across authors usually give a better starting point than a single
-  favorite. Excluded reads stay out of the taste profile and remain known
-  books for duplicate checks.
+  favorite. Bookward omits excluded reads from the current rating profile
+  and still checks them for duplicates.
 - **Meet new authors.** In Discover, set **Author → New authors** to
   keep your whole rating history while limiting results to unfamiliar
   writers. This can help if well-liked authors dominate the list.
@@ -34,11 +34,12 @@ you. The score is an ordering signal on a 0–100 scale.
 Community ratings are enabled by default. Set `COMMUNITY_RATINGS_ENABLED=false`
 in Compose or `AFTERWORD_COMMUNITY_RATINGS_ENABLED=false` for a standalone engine
 to disable the bundled reference, catalog rating adjustments and the preview.
-Restart and rescore, or let the next scheduled sync refresh the scores. Previous
-imports remain ordinary lists. The local text and personal preference changes
-still apply. No new external service, API key or background model download is
-required. Existing optional embedding and language model settings still govern
-what those providers receive.
+After an upgrade or a change to this setting, restart the engine. Choose
+**Sources → Refresh all** to refresh feeds and scores now, or wait for the
+next scheduled sync. Previous imports remain ordinary lists. The local text
+and personal preference changes still apply. No new external service, API
+key or background model download is required. Existing optional embedding
+and language model settings still govern what those providers receive.
 
 ## What changes a score
 
@@ -67,6 +68,11 @@ clears stale optional model predictions. A response in flight must still match
 the book when saved. Bookward discards duplicate prediction numbers. A new
 rating estimate made without enough save and pass history replaces any earlier
 save probability for that book.
+
+If you enable paid predictions, their influence can outweigh the local
+signals. Editing or excluding a read changes the local profile when scores
+refresh. Cached predictions can still reflect earlier preferences until
+the next provider refresh. The public tests below run without paid predictions.
 
 ### The bundled reference
 
@@ -353,6 +359,35 @@ ratings to 12 or fewer. For that smaller group the difference in high-rated
 hits versus shuffling was uncertain. Readers with 13 to 22 high ratings
 saw the largest difference, +0.245 [+0.107, +0.388].
 
+#### Wider candidate pool
+
+As a stress test, we kept the 2,000 readers and their 24 reviewed books.
+We drew 976 unjudged alternatives from the same 2021 inventory for each
+reader. The scorer and eight available slots stayed fixed. This test
+reuses the Kindle sample. It measures sensitivity to pool size.
+
+| Measure | Readers | v4 | Shuffled | Combined | Change vs v4 [95% CI] | Change vs shuffled [95% CI] |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4–5★ hits | 2000 | 1.246 | 1.802 | 1.942 | +0.697 [+0.642, +0.756] | +0.140 [+0.095, +0.186] |
+| 1–2★ hits | 2000 | 0.016 | 0.034 | 0.024 | +0.007 [+0.001, +0.015] | -0.010 [-0.019, -0.001] |
+| New author 4–5★ | 2000 | 0.373 | 0.478 | 0.474 | +0.101 [+0.068, +0.139] | -0.004 [-0.029, +0.020] |
+| Any 4–5★ hit | 2000 | 0.610 | 0.734 | 0.761 | +0.151 [+0.132, +0.172] | +0.028 [+0.012, +0.043] |
+
+With the wider pool, 1,523 of 2,000 readers received at least one known
+favorite, up from 1,220 with v4 and 1,467 with shuffled ratings. The
+number of high-rated hits rose for 968 readers versus v4 and fell for
+210. Across all 16,000 slots, 47 books had known low ratings, up from
+32 with v4 and down from 67 with shuffled ratings. A book with no review
+in the target window could still be a good or bad fit.
+
+The difference in favorites versus shuffling was positive in both
+author groups. For the 100 readers with 12 or fewer likes, it was
+uncertain (−0.020, interval −0.220 to +0.180). This check also found
+no clear benefit over shuffling for favorites by unfamiliar authors.
+Keeping ratings attached to the right books improved overall recovery.
+The shuffled results show that the books readers chose and their overall
+rating patterns already supplied much of the information.
+
 ### How much older history helps
 
 On Amazon, extending the history from the latest 25 to the latest 250 ratings
@@ -386,6 +421,32 @@ the full history beat v4 on high-rated hits. The most recent 25 ratings
 alone recovered slightly more high-rated books and more low-rated books
 than the full history. All arms filled eight slots in this simulation.
 A real pool may have fewer eligible titles.
+
+The same 268 and 54 readers also supplied a check for each embedding
+model. Both policies use the full history and the same model in each row.
+As above, 216 and 41 readers respectively had both high and lower ratings
+for the AUC comparison.
+
+| Model | History | 4–5★ hits v4 → full | Change [95% CI] | 1–2★ hits v4 → full | 4–5★ hits by new authors | AUC v4 → full | Change in AUC [95% CI] |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| BGE-small | 250 | 3.250 → 4.019 | +0.769 [+0.601, +0.940] | 0.142 → 0.127 | 1.358 → 1.209 | 0.5591 → 0.5995 | +0.0404 [+0.0227, +0.0581] |
+| BGE-small | 500 | 3.833 → 4.667 | +0.833 [+0.481, +1.204] | 0.056 → 0.056 | 1.352 → 1.037 | 0.6218 → 0.6379 | +0.0161 [-0.0235, +0.0525] |
+| Qwen 4B | 250 | 4.142 → 4.362 | +0.220 [+0.071, +0.373] | 0.127 → 0.123 | 1.575 → 1.291 | 0.5941 → 0.6126 | +0.0185 [+0.0037, +0.0333] |
+| Qwen 4B | 500 | 4.704 → 4.926 | +0.222 [-0.074, +0.519] | 0.093 → 0.056 | 1.296 → 1.093 | 0.6461 → 0.6523 | +0.0062 [-0.0332, +0.0439] |
+
+With 250 prior ratings, both models recovered more favorites overall
+and fewer by unfamiliar authors. Compared with v4, high-rated hits by
+unfamiliar authors fell by 0.149 for BGE-small (interval −0.269 to
+−0.030) and 0.284 for Qwen (−0.403 to −0.164). Both declines also
+appeared when comparing the full history with the most recent 25 ratings.
+
+For readers seeking new authors, the filter at history 250 raised the
+average from 1.209 unfiltered to 2.030 with BGE-small and from 1.291
+to 2.276 with Qwen. Among filtered lists, BGE-small improved on v4 but
+recovered fewer favorites than with the latest 25 ratings alone. For
+Qwen both filtered differences were uncertain. With 500 prior ratings,
+the sample is too small to draw a firm conclusion about either model’s
+AUC change or Qwen’s total hit change versus v4.
 
 ### Find similar from one favorite
 
@@ -443,7 +504,7 @@ Values in the report are rounded to six decimals.
   classes in the relevant subset. NDCG@8 discounts lower positions and gives
   a rating of `r` a gain of `2^r − 1`. Reported top-eight shares use the
   same production variety pass on every arm. Raw order is also recorded.
-- **Discovery** adds 96 unjudged works sampled at their observed frequency
+- **Discovery** normally adds 96 unjudged works sampled at their observed frequency
   from the cohort's target pool, excluding history and duplicate works.
   Candidate tie order is independent of labels. Count known high and low
   ratings in the first eight. Unobserved items contribute no hits in either
@@ -467,6 +528,30 @@ Values in the report are rounded to six decimals.
   account for shared books, candidate sampling, model selection or multiple
   comparisons. Cohorts overlap across history sizes. Avoid adding reader
   counts across tests.
+
+**Stability check.** For the 1,200 Amazon confirmation readers, we
+compared the same 28,800 reviewed books scored alone and alongside the
+96 unjudged alternatives per reader. We matched books before the variety
+pass using their catalog keys. All local v5 scores and explanations
+agreed. With v4, 63 scores changed, moving mean AUC by less than 0.0001.
+The differences persisted when we appended the extra rows without
+reordering the original 24. Small differences in the old vector dot
+products can break ties between neighbors with different ratings.
+
+**Serving check.** To check the path from the evaluator to Discover, we
+loaded 24 public histories from each of Goodbooks and unfiltered Amazon
+Books into separate offline profiles. We used the first 24 eligible readers
+from the main Goodbooks and Amazon confirmation groups respectively, each
+with 25 prior ratings. We drew the unjudged alternatives from the first
+1,200 eligible histories of each group. Each profile received 120 eligible
+candidates from a single source with weight one, full catalog confidence
+and no subject enrichment on the reads. We used local hashing for both
+datasets and repeated Amazon with cached BGE and Qwen vectors. For each version we
+compared the database scores with the direct ranker on identical inputs,
+replayed each batch, checked the first eight for known books and checked
+the New authors filter. All 23,040 stored scores across both versions
+matched. This checks implementation consistency on a subset of the
+evaluation data. It adds no independent evidence of reader satisfaction.
 
 ### Data, splits and limits
 
@@ -538,7 +623,8 @@ still appear more than once.
 Only titles with at least one review in 2021 enter the Kindle candidate
 pool. Use the latest 25 distinct rated works before the cutoff as history.
 Hold out the first 24 distinct subsequent reviews of works in the pool.
-Sample 96 other eligible titles in proportion to their 2021 review counts.
+Sample 96 other eligible titles (976 for the 1,000-book check) in
+proportion to their 2021 review counts.
 Exclude all known earlier works, including those outside the 25-rating
 window, and duplicate editions. This restricts the study to active backlist
 books and frequent reviewers. It avoids selecting alternatives according
@@ -665,8 +751,14 @@ for data in goodbooks amazon; do
 done
 reader_study amazon "$AMAZON" --since-year 2018 --readers 1000 --history 250 500 \
   --discovery --long-history > "$OUT/amazon-long.json"
+reader_study amazon "$AMAZON" --since-year 2018 --readers 1000 --history 250 500 \
+  --discovery --long-history --bge-cache "$BGE_CACHE" > "$OUT/amazon-long-bge.json"
+reader_study amazon "$AMAZON" --since-year 2018 --readers 1000 --history 250 500 \
+  --discovery --long-history --qwen > "$OUT/amazon-long-qwen.json"
 reader_study kindle "$AMAZON" --readers 2000 --history 25 > "$OUT/kindle-ranking.json"
 reader_study kindle "$AMAZON" --readers 2000 --history 25 --reader-audit > "$OUT/kindle-audit.json"
+reader_study kindle "$AMAZON" --readers 2000 --history 25 \
+  --reader-audit --pool-size 1000 > "$OUT/kindle-wide.json"
 reader_study bookcrossing "$BOOKCROSSING" --readers 2000 --history 25 \
   > "$OUT/bookcrossing-ranking.json"
 reader_study bookcrossing "$BOOKCROSSING" --readers 2000 --history 25 \
