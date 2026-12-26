@@ -17,6 +17,7 @@ export const SETTINGS_SECTION_TABS = {
   "csv-import-settings": "library",
   "personal-tags-settings": "library",
   "followed-authors-settings": "preferences",
+  "muted-genres-settings": "preferences",
 } as const satisfies Record<string, SettingsTab>;
 
 export type SettingsSectionId = keyof typeof SETTINGS_SECTION_TABS;

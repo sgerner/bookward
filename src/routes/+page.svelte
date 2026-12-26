@@ -8709,6 +8709,9 @@
   async function goToFollowedAuthorsSettings() {
     await jumpToSettingsSection("followed-authors-settings");
   }
+  async function goToMutedGenresSettings() {
+    await jumpToSettingsSection("muted-genres-settings");
+  }
   async function goToEmbeddingSettings() {
     await jumpToSettingsSection("embedding-settings");
   }
@@ -16900,7 +16903,7 @@
               <button
                 type="button"
                 class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
-                onclick={() => go("settings")}
+                onclick={goToMutedGenresSettings}
               >
                 Manage in Settings
               </button>
@@ -17488,7 +17491,7 @@
                           data-narrator-search
                           class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-sm text-left transition-colors hover:text-primary-700-300"
                           aria-label={`Search books narrated by ${book.narrator}`}
-                          onclick={() => setSearchForView(view, book.narrator ?? "")}
+                          onclick={() => leaveBookDetails(() => setSearchForView(view, book.narrator ?? ""))}
                         >Narrated by {book.narrator}</button>
                       {/if}
                       {#if book.translator}
@@ -17497,7 +17500,7 @@
                           data-translator-search
                           class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-sm text-left transition-colors hover:text-primary-700-300"
                           aria-label={`Search books translated by ${book.translator}`}
-                          onclick={() => setSearchForView(view, book.translator ?? "")}
+                          onclick={() => leaveBookDetails(() => setSearchForView(view, book.translator ?? ""))}
                         >Translated by {book.translator}</button>
                       {/if}
                     </div>
@@ -17540,7 +17543,7 @@
                                 ? "border-secondary-500/70 preset-filled-secondary-500"
                                 : "border-secondary-500/30 preset-tonal-secondary hover:border-secondary-500/60"
                             }`}
-                            onclick={() => toggleSettingPlaceForView(view, place)}
+                            onclick={() => leaveBookDetails(() => toggleSettingPlaceForView(view, place))}
                           >
                             {place}
                           </button>
@@ -17573,7 +17576,7 @@
                                 ? "border-secondary-500/70 preset-filled-secondary-500"
                                 : "border-tertiary-500/30 preset-tonal-tertiary hover:border-tertiary-500/60"
                             }`}
-                            onclick={() => toggleSettingPeriodForView(view, period)}
+                            onclick={() => leaveBookDetails(() => toggleSettingPeriodForView(view, period))}
                           >
                             {period}
                           </button>

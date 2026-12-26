@@ -1657,3 +1657,46 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         drawing_v38_prefix_dup,
         waste_lands_rec,
     ]
+
+
+def test_read_candidate_isbn_suppresses_title_typo_without_read_isbn(database):
+    author = "David Sedaris"
+    isbn = "9780316264839"
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,source) VALUES(?,?,'goodreads_rss')",
+            ("The Land and Its People", author),
+        )
+        read_id = _insert_candidate(
+            con, title="THE LAND AND ITS PEOPLE", author=author, status="read", isbn13=isbn
+        )
+        duplicate = _insert_candidate(
+            con, title="The Land and Its Peoples", author=author, isbn13=isbn
+        )
+        other = _insert_candidate(con, title="Happy-Go-Lucky", author=author)
+
+    def visible():
+        return {item["id"] for item in recommendation_list(status="recommended", limit=None)}
+
+    assert visible() == {other}
+    assert {
+        item["id"]
+        for item in _candidate_rows({"minimum_score": 0, "maximum_books": 20, "only_new": False})
+    } == {other}
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidate_quality SET flags_json=? WHERE candidate_id=?",
+            (json.dumps(["identifier_mismatch"]), read_id),
+        )
+    assert visible() == {other, duplicate}
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidate_quality SET flags_json='[]',isbn_verified=0 WHERE candidate_id=?",
+            (read_id,),
+        )
+    assert visible() == {other, duplicate}
+    with transaction() as con:
+        con.execute("UPDATE candidate_quality SET isbn_verified=1 WHERE candidate_id=?", (read_id,))
+        con.execute("DELETE FROM reads")
+    assert visible() == {other, duplicate}
