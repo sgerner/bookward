@@ -62,11 +62,48 @@ reduced them by 0.024 (95% interval −0.052 to +0.002). On validation:
 | 4–5★ hits, new author | 1.242 | 1.254 | +0.012 [−0.008, +0.032] |
 | Repeated recognized series | 0.000 | 0.002 | +0.002 [0.000, +0.006] |
 
-All lists had 20 works and 20 distinct canonical authors, with no detected
-duplicate works. Calibrated projections were available for 497 development and
+All lists had 20 works and 20 distinct canonical authors, with no duplicate
+works detected from the returned identity fields. The expanded run also restores
+reference ISBNs for the duplicate check. Calibrated projections were available for 497 development and
 500 validation readers. Validation high-hit and new-author intervals include
 zero, and low hits increased slightly. These results do not justify adding the
 challenger to the preview; no serving or cache policy changed. The selected
 blend was chosen after looking at the same development set, so its development
 interval is descriptive. The validation comparison is separate but remains a
 retrospective public-data check, not a fresh confirmation or causal estimate.
+
+The repeated-series case in the first 500 validation readers contained two
+works with different authors and a shared recognized series; neither had a
+detected later volume, and one had no recognized volume number. The current
+preview excludes known later volumes and repeat authors but does not impose a
+cross-author series quota. This is an allowed repeated-series case, rather
+than a demonstrated violation of its existing later-volume rule.
+
+## Expanded locked-arm check
+
+After the initial 500-reader comparison, we locked `blend_010` and repeated the
+comparison on every available development and validation trial:
+
+```bash
+UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_rating_picks.py \
+  "$GOODBOOKS" --readers 0 --bootstrap 2000 --locked-arm blend_010 > "$OUT/rating-picks-full.json"
+```
+
+The expanded samples include the original 500 readers in each phase, so this is
+an exploratory robustness check rather than an independent confirmation. The
+run contained 3,265 development and 3,281 validation readers. Calibrated
+projections were available for 3,252 and 3,271 respectively.
+
+| Validation, post-filtered top 20 | Current | Locked blend | Change [95% paired interval] |
+| --- | ---: | ---: | ---: |
+| Observed 4–5★ hits | 1.69765 | 1.69765 | 0.00000 [−0.00975, +0.00914] |
+| Observed 1–2★ hits | 0.07254 | 0.07406 | +0.00152 [−0.00061, +0.00366] |
+| 4–5★ hits, new author | 1.24413 | 1.24383 | −0.00030 [−0.00915, +0.00823] |
+| New-author picks | 16.00731 | 16.00884 | +0.00152 [−0.00975, +0.01311] |
+| Repeated recognized series | 0.00152 | 0.00244 | +0.00091 [0.00000, +0.00213] |
+
+No duplicate works were detected in either arm after restoring the reference
+ISBNs for the check. Mean unique-author counts equaled mean list sizes in each
+arm. The development high-hit change was −0.00398 [−0.01286, +0.00582].
+The expanded result reinforces the decision to retain current retrieval; it
+cannot establish equivalence or predict live satisfaction.

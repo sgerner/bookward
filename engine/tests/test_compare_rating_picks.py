@@ -42,6 +42,12 @@ def test_actual_picks_metrics_exclude_unjudged_from_likes_and_dislikes():
     assert metrics["list_size"] == metrics["unique_authors"] == 3
     assert metrics["duplicate_works"] == 0
     assert experiment.pick_metrics([books[0], books[0]], outcomes, set())["duplicate_works"] == 1
+    reference = SimpleNamespace(
+        works={book_identity(item["title"], item["author"]): i for i, item in enumerate(books)},
+        books=[SimpleNamespace(isbn13="9780306406157"), SimpleNamespace(isbn13="9780306406157"),
+               SimpleNamespace(isbn13="")],
+    )
+    assert experiment.pick_metrics(books, outcomes, set(), reference)["duplicate_works"] == 1
 
 
 def test_development_selection_obeys_guardrails_and_is_deterministic():
@@ -60,7 +66,7 @@ def test_paired_statistics_and_validation_only_frozen_arm():
     rows = []
     for i in range(4):
         current = {"high": i, "low": 0, "new_author_high": 0, "list_size": 20,
-                   "unique_authors": 20, "duplicate_works": 0, "duplicate_series": 0}
+                   "unique_authors": 20, "duplicate_works": 0, "duplicate_series": 0, "new_author_picks": 10, "new_author_low": 0}
         challenger = {**current, "high": i + 1}
         rows.append({"current": current, "blend_025": challenger})
     summary = experiment.summarize(rows, ("blend_025",), 50)
@@ -81,10 +87,27 @@ def test_validation_uses_only_the_frozen_development_challenger(monkeypatch):
     def trial_result(trial, catalog, reference, model, *, arms):
         arm_calls.append((trial, arms))
         zero = {"high": 0, "low": 0, "new_author_high": 0, "list_size": 20,
-                "unique_authors": 20, "duplicate_works": 0, "duplicate_series": 0}
+                "unique_authors": 20, "duplicate_works": 0, "duplicate_series": 0, "new_author_picks": 10, "new_author_low": 0}
         return {name: dict(zero) for name in ("current", *arms)}, True
     monkeypatch.setattr(experiment, "trial_result", trial_result)
     report = experiment.compare(Path("unused"), 1, 0)
     assert phases == ["development", "validation"]
     assert arm_calls[0][1] == experiment.ARMS
     assert arm_calls[1][1] == (report["development_selected"],)
+    arm_calls.clear()
+    report = experiment.compare(Path("unused"), 1, 0, locked_arm="blend_010")
+    assert report["selection_mode"] == "locked"
+    assert [call[1] for call in arm_calls] == [("blend_010",), ("blend_010",)]
+
+
+def test_production_selector_keeps_known_books_and_later_volumes_out():
+    from afterword_engine.rating_picks import preview_matcher, select_books
+    def book(title, author, volume=None):
+        return SimpleNamespace(title=title, author=author, identity=book_identity(title, author),
+                               volume=volume, subjects=(), isbn13="")
+    reference = SimpleNamespace(books=[book("Known work", "A. Reader"),
+                                       book("Continuation (Example Book 2)", "B. Author", "2"),
+                                       book("An Eligible Work", "C. Author")])
+    known = preview_matcher([{"title": "Known work", "author": "A. Reader"}])
+    picks = select_books(reference, np.array([10., 9., 8.]), eligible=lambda item: not known(item), limit=20)
+    assert [item["title"] for item in picks] == ["An Eligible Work"]
