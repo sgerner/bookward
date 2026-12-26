@@ -787,6 +787,10 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
           await new Promise((r) => setTimeout(r, 30));
           const savedScrollReset = main.scrollTop === 0;
 
+          document.querySelector('[data-card-action="details"]').click();
+          for (let i = 0; i < 100 && !document.querySelector('[data-book-details]'); i++) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
           const setupLibrarrBtn = Array.from(main.querySelectorAll('button')).find((b) =>
             (b.textContent || '').includes('Set up Librarr'),
           );
@@ -1068,6 +1072,10 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
             allPlanButtonsHit: boolean;
           }>(`(async () => {
             const article = document.querySelector('#main-content article');
+            article.querySelector('[data-card-action="details"]').click();
+            for (let i = 0; i < 100 && !document.querySelector('[data-book-details]'); i++) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
             const trigger = article.querySelector('button[aria-label^="Assign "][aria-controls]');
             trigger.scrollIntoView({ block: 'center' });
             await new Promise((r) => requestAnimationFrame(r));

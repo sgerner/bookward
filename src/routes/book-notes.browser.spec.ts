@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  OPEN_BOOK_DETAILS,
   CdpBrowserSession,
   compileSvelteClientBundle,
 } from "../lib/components/svelte-dom-test-harness";
@@ -373,16 +374,19 @@ describe("inline personal note editor and local note search on Shortlist and His
       hasAddButtonFor203: boolean;
       hasFormInitially: boolean;
     }>(`(async () => {
+      ${OPEN_BOOK_DETAILS}
       await window.__bookNotesHarness.goToView('saved');
       await new Promise((r) => setTimeout(r, 40));
-      const display = document.querySelector('[data-book-note-display="201"]');
-      return {
-        savedNoteText: display?.querySelector('p')?.textContent?.trim() ?? '',
-        hasEditButton: Boolean(document.querySelector('[data-edit-book-note="201"]')),
-        hasAddButtonFor202: Boolean(document.querySelector('[data-add-book-note="202"]')),
-        hasAddButtonFor203: Boolean(document.querySelector('[data-add-book-note="203"]')),
-        hasFormInitially: Boolean(document.querySelector('[data-book-note-form]')),
-      };
+      await openDetails(201);
+      const savedNoteText = document.querySelector('[data-book-note-display="201"] p')?.textContent?.trim() ?? '';
+      const hasEditButton = Boolean(document.querySelector('[data-edit-book-note="201"]'));
+      const hasFormInitially = Boolean(document.querySelector('[data-book-note-form]'));
+      await openDetails(202);
+      const hasAddButtonFor202 = Boolean(document.querySelector('[data-add-book-note="202"]'));
+      await openDetails(203);
+      const hasAddButtonFor203 = Boolean(document.querySelector('[data-add-book-note="203"]'));
+      document.querySelector('[data-book-details-close]').click();
+      return { savedNoteText, hasEditButton, hasAddButtonFor202, hasAddButtonFor203, hasFormInitially };
     })()`);
 
     expect(initialState.savedNoteText).toBe("Winter cabin trip shortlist");
@@ -414,6 +418,8 @@ describe("inline personal note editor and local note search on Shortlist and His
       alertText: string;
       stillOpen: boolean;
     }>(`(async () => {
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(202);
       const addBtn = document.querySelector('[data-add-book-note="202"]');
       addBtn.click();
       await new Promise((r) => setTimeout(r, 30));
@@ -454,6 +460,8 @@ describe("inline personal note editor and local note search on Shortlist and His
       hasAddButton: boolean;
       hasDisplay: boolean;
     }>(`(async () => {
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(201);
       document.querySelector('[data-edit-book-note="201"]').click();
       await new Promise((r) => setTimeout(r, 30));
       document.querySelector('[data-clear-book-note="201"]').click();
@@ -518,6 +526,7 @@ describe("inline personal note editor and local note search on Shortlist and His
       nonStealingActiveAriaLabel: string | null;
       nonStealingSavedNote: string;
     }>(`(async () => {
+      ${OPEN_BOOK_DETAILS}
       window.__bookNotesHarness.switchProfile('profile-focus-1', [
         { id: 201, title: 'The Left Hand of Darkness', author: 'Ursula K. Le Guin', status: 'saved', score: 94, note: 'Winter cabin trip shortlist' },
         { id: 202, title: 'A Psalm for the Wild-Built', author: 'Becky Chambers', status: 'saved', score: 91, note: '' },
@@ -532,6 +541,7 @@ describe("inline personal note editor and local note search on Shortlist and His
           .join(' | ');
 
       // 1. Escape exit on a card with an existing note -> focus returns to [data-edit-book-note="201"]
+      await openDetails(201);
       document.querySelector('[data-edit-book-note="201"]').click();
       await new Promise((r) => setTimeout(r, 30));
       const textarea201 = document.getElementById('book-note-201');
@@ -540,6 +550,7 @@ describe("inline personal note editor and local note search on Shortlist and His
       const escapeActiveAttr = document.activeElement?.getAttribute('data-edit-book-note') ?? null;
 
       // 2. Cancel exit on a card without a saved note -> focus returns to [data-add-book-note="202"]
+      await openDetails(202);
       document.querySelector('[data-add-book-note="202"]').click();
       await new Promise((r) => setTimeout(r, 30));
       const cancelBtn202 = document.querySelector('[data-cancel-book-note="202"]');
@@ -594,7 +605,7 @@ describe("inline personal note editor and local note search on Shortlist and His
       window.__bookNotesHarness.setHoldNextNoteSave(true);
       document.querySelector('[data-save-book-note="202"]').click();
       await new Promise((r) => setTimeout(r, 30));
-      const searchInput = document.querySelector('input[aria-label="Search shortlist"]');
+      const searchInput = document.querySelector('[data-book-details-close]');
       searchInput.focus();
       window.__bookNotesHarness.resolveNextDeferredNoteSave({ ok: true });
       await new Promise((r) => setTimeout(r, 60));
@@ -627,7 +638,7 @@ describe("inline personal note editor and local note search on Shortlist and His
     expect(result.saveSuccessStatusText).toContain("Saved personal note for A Psalm for the Wild-Built.");
     expect(result.clearSuccessActiveAttr).toBe("202");
     expect(result.clearSuccessStatusText).toContain("Cleared personal note for A Psalm for the Wild-Built.");
-    expect(result.nonStealingActiveAriaLabel).toBe("Search shortlist");
+    expect(result.nonStealingActiveAriaLabel).toBe("Close details for A Psalm for the Wild-Built");
     expect(result.nonStealingSavedNote).toBe("Async save without stealing focus");
   });
 
@@ -645,6 +656,7 @@ describe("inline personal note editor and local note search on Shortlist and His
       backupStatusAfterStaleSuccess: string;
       backupActiveAriaLabel: string | null;
     }>(`(async () => {
+      ${OPEN_BOOK_DETAILS}
       const readLiveRegions = (role) =>
         Array.from(document.querySelectorAll('#main-content [role="' + role + '"]'))
           .map((el) => el.textContent?.trim() ?? '')
@@ -659,6 +671,7 @@ describe("inline personal note editor and local note search on Shortlist and His
       await window.__bookNotesHarness.goToView('saved');
       await new Promise((r) => setTimeout(r, 40));
 
+      await openDetails(202);
       document.querySelector('[data-add-book-note="202"]').click();
       await new Promise((r) => setTimeout(r, 30));
       const textarea1 = document.getElementById('book-note-202');
@@ -670,6 +683,7 @@ describe("inline personal note editor and local note search on Shortlist and His
       await new Promise((r) => setTimeout(r, 30));
 
       // Also start a second deferred save on card 201 that will fail after profile switch
+      await openDetails(201);
       document.querySelector('[data-edit-book-note="201"]').click();
       await new Promise((r) => setTimeout(r, 30));
       const textarea201 = document.getElementById('book-note-201');
@@ -696,14 +710,16 @@ describe("inline personal note editor and local note search on Shortlist and His
       window.__bookNotesHarness.resolveNextDeferredNoteSave({ ok: false, errorMessage: 'Stale profile 1 error' });
       await new Promise((r) => setTimeout(r, 60));
 
-      const profile2NoteAfterStaleSuccess = document.querySelector('[data-book-note-display="202"] p')?.textContent?.trim() ?? '';
-      const profile2HasAddAfterStaleSuccess = Boolean(document.querySelector('[data-add-book-note="202"]'));
       const profile2StatusAfterStaleSuccess = readLiveRegions('status');
       const profile2AlertAfterStaleError = readLiveRegions('alert');
       const profile2FormOpenAfterStaleError = Boolean(document.querySelector('[data-book-note-form]'));
       const profile2ActiveAriaLabel = document.activeElement?.getAttribute('aria-label') ?? null;
+      await openDetails(202);
+      const profile2NoteAfterStaleSuccess = document.querySelector('[data-book-note-display="202"] p')?.textContent?.trim() ?? '';
+      const profile2HasAddAfterStaleSuccess = Boolean(document.querySelector('[data-add-book-note="202"]'));
 
       // Now verify backup restore invalidates an in-flight save on the SAME profile
+      await openDetails(202);
       document.querySelector('[data-add-book-note="202"]').click();
       await new Promise((r) => setTimeout(r, 30));
       const textareaRestore = document.getElementById('book-note-202');
@@ -732,10 +748,11 @@ describe("inline personal note editor and local note search on Shortlist and His
       window.__bookNotesHarness.resolveNextDeferredNoteSave({ ok: true, note: 'Pre-restore in-flight note' });
       await new Promise((r) => setTimeout(r, 60));
 
-      const backupNoteAfterStaleSuccess = document.querySelector('[data-book-note-display="202"] p')?.textContent?.trim() ?? '';
-      const backupHasAddAfterStaleSuccess = Boolean(document.querySelector('[data-add-book-note="202"]'));
       const backupStatusAfterStaleSuccess = readLiveRegions('status');
       const backupActiveAriaLabel = document.activeElement?.getAttribute('aria-label') ?? null;
+      await openDetails(202);
+      const backupNoteAfterStaleSuccess = document.querySelector('[data-book-note-display="202"] p')?.textContent?.trim() ?? '';
+      const backupHasAddAfterStaleSuccess = Boolean(document.querySelector('[data-add-book-note="202"]'));
 
       return {
         formClosedOnSwitch,

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  OPEN_BOOK_DETAILS,
   CdpBrowserSession,
   compileSvelteClientBundle,
 } from "../lib/components/svelte-dom-test-harness";
@@ -464,12 +465,16 @@ describe("Shortlist semantic search forwards ownership/format filters, paginates
     expect(ownedAudioReq).toContain("book_format=audiobook");
 
     // Optimistic card edit: toggle Owned off on the first visible card -> leaves the list immediately (5 -> 4).
-    await session.evaluate(`(() => {
+    await session.evaluate(`(async () => {
+      ${OPEN_BOOK_DETAILS}
       const firstCard = document.querySelector('article[data-book-card]');
+      await openDetails(firstCard.dataset.bookCard);
       const ownedBtn = [...firstCard.querySelectorAll('button')].find((b) =>
         (b.getAttribute('aria-label') || '').includes('Mark ') && (b.getAttribute('aria-label') || '').includes('as not owned')
       );
       ownedBtn.click();
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelector('[data-book-details-close]').click();
     })()`);
     await waitForCondition(
       `document.querySelectorAll('article[data-book-card]').length === 4`,
@@ -477,15 +482,25 @@ describe("Shortlist semantic search forwards ownership/format filters, paginates
     );
 
     // Optimistic card edit: change Format on the next visible card from audiobook to print -> leaves the list immediately (4 -> 3).
-    await session.evaluate(`(() => {
+    await session.evaluate(`(async () => {
+      ${OPEN_BOOK_DETAILS}
       const firstCard = document.querySelector('article[data-book-card]');
+      await openDetails(firstCard.dataset.bookCard);
       const formatSelect = firstCard.querySelector('[data-book-format-select]');
       formatSelect.value = 'print';
       formatSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 40));
+      if (!document.querySelector('[data-book-details]')) throw new Error('Details closed mid-edit');
+      document.querySelector('[data-book-details-close]').click();
     })()`);
     await waitForCondition(
       `document.querySelectorAll('article[data-book-card]').length === 3`,
       "card removed immediately after optimistic format change",
+    );
+    // The edited card is gone, so focus moves to the card that took its place.
+    await waitForCondition(
+      `document.activeElement?.getAttribute('data-card-action') === 'details'`,
+      "focus handed to a remaining card",
     );
   }, 30_000);
 

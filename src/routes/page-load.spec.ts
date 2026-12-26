@@ -973,6 +973,10 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       shortlistBtn.click();
       window.__flush();
 
+      document.querySelector('[data-card-action="details"]').click();
+      for (let i = 0; i < 100 && !document.querySelector('[data-book-details]'); i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
       const setupBtn = Array.from(document.querySelectorAll('button')).find(
         (b) => b.textContent?.includes('Set up Librarr'),
       );
@@ -2463,6 +2467,10 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       });
       window.__armChunkFailure('SettingsView', { count: 5, delayMs: 15 });
 
+      document.querySelector('[data-card-action="details"]').click();
+      for (let i = 0; i < 100 && !document.querySelector('[data-book-details]'); i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
       const setupBtn = document.querySelector('button[data-card-action="librarr-setup"]');
       setupBtn.focus();
       setupBtn.click();
