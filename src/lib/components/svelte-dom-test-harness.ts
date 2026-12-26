@@ -1079,12 +1079,14 @@ const SVELTEKIT_SHIMS_BY_ID: Record<string, string> = {
 			const handleSubmit = async (event) => {
 				event.preventDefault();
 				let cancelled = false;
+				const submitter = event.submitter ?? null;
 				const action = new URL(
-					formElement.getAttribute('action') || window.location.href,
+					submitter?.getAttribute?.('formaction') ||
+						formElement.getAttribute('action') ||
+						window.location.href,
 					window.location.href,
 				);
 				const formData = new FormData(formElement);
-				const submitter = event.submitter ?? null;
 				const callback =
 					typeof submit === 'function'
 						? await submit({

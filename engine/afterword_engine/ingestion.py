@@ -11,6 +11,7 @@ import json
 import math
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 import unicodedata
@@ -2283,12 +2284,28 @@ SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
             "read",
         }
     ),
+    "calibre_db": frozenset(
+        {
+            "tags",
+            "#status",
+            "#read_status",
+            "read_status",
+            "read status",
+            "status",
+            "#shelf",
+            "shelf",
+            "exclusive shelf",
+            "#read",
+            "read",
+        }
+    ),
     "librarything_tsv": frozenset(
         {"collections", "collection", "tags", "to read", "currently reading", "wishlist"}
     ),
     "hardcover_csv": frozenset({"status", "read status", "shelf"}),
     "fable_csv": frozenset({"bookshelves"}),
     "custom_csv": frozenset(CUSTOM_CSV_STATUS_HEADERS),
+    "epub_metadata": frozenset({"status", "tags"}),
 }
 _COMPLETED_STATUS_VALUES = frozenset(
     {
@@ -3525,7 +3542,7 @@ def _parse_row_rating(rating_raw: str, *, source: str, row_number: int, title: s
         return None
     if isinstance(normalized_raw, str) and _DECIMAL_COMMA_RATING_RE.fullmatch(normalized_raw):
         normalized_raw = normalized_raw.replace(",", ".", 1)
-    if source == "calibre_csv":
+    if source in {"calibre_csv", "calibre_db"}:
         if isinstance(rating_raw, str) and _CALIBRE_STAR_GLYPH_RE.fullmatch(rating_raw):
             stars = rating_raw.count("★") + (0.5 if "½" in rating_raw else 0.0)
             if not 0 <= stars <= 5:
@@ -3601,6 +3618,351 @@ def _decode_tabular_bytes(content: bytes) -> str:
 MAX_CSV_PREVIEW_ITEMS = 25
 MAX_CSV_DIAGNOSTICS = 50
 VALID_INVALID_RATING_MODES = frozenset({"fail", "import_unrated", "skip_row"})
+_SQLITE_MAGIC_PREFIX = b"SQLite format 3\x00"
+_EPUB_METADATA_JSON_FORMAT = "bookward_epub_metadata_v1"
+_CALIBRE_CUSTOM_COL_LABEL_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _format_calibre_custom_value(value: Any, datatype: str) -> str:
+    if value is None:
+        return ""
+    if datatype == "bool":
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, (int, float)):
+            return "true" if value != 0 else "false"
+        return str(value).strip()
+    if datatype == "datetime":
+        text = str(value).strip()
+        if text.startswith("0101-01-01"):
+            return ""
+        return text
+    return str(value).strip()
+
+
+def _load_calibre_db_rows(content: bytes) -> tuple[list[str], list[list[str]]]:
+    """Read a Calibre metadata.db SQLite file strictly read-only and project rows for Calibre mapping."""
+    with tempfile.TemporaryDirectory(prefix="bookward-calibre-db-") as tmpdir:
+        db_path = Path(tmpdir) / "metadata.db"
+        db_path.write_bytes(content)
+        con: sqlite3.Connection | None = None
+        try:
+            con = sqlite3.connect(
+                f"file:{db_path.as_posix()}?mode=ro&immutable=1",
+                uri=True,
+            )
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA query_only = ON")
+            tables = {
+                str(db_row[0])
+                for db_row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "books" not in tables:
+                raise ValueError(
+                    "Uploaded SQLite file is not a valid Calibre metadata.db database (missing required 'books' table)."
+                )
+            book_cols = {
+                str(db_row[1])
+                for db_row in con.execute("PRAGMA table_info(books)").fetchall()
+            }
+            if "id" not in book_cols or "title" not in book_cols:
+                raise ValueError(
+                    "Uploaded SQLite file is not a valid Calibre metadata.db database (missing required book columns)."
+                )
+
+            select_book_cols = ["id", "title"]
+            for optional_col in ("author_sort", "timestamp", "pubdate", "isbn", "uuid"):
+                if optional_col in book_cols:
+                    select_book_cols.append(optional_col)
+            book_rows = con.execute(
+                f"SELECT {', '.join(select_book_cols)} FROM books ORDER BY id ASC LIMIT 20001"
+            ).fetchall()
+            if len(book_rows) > 20_000:
+                raise ValueError("Calibre database exceeds the 20,000-book limit")
+
+            authors_by_book: dict[int, list[str]] = {}
+            if {"authors", "books_authors_link"} <= tables:
+                for db_row in con.execute(
+                    "SELECT l.book, a.name "
+                    "FROM books_authors_link l "
+                    "JOIN authors a ON a.id = l.author "
+                    "ORDER BY l.book ASC, l.id ASC"
+                ).fetchall():
+                    name = str(db_row[1] or "").strip()
+                    if name:
+                        authors_by_book.setdefault(int(db_row[0]), []).append(name)
+
+            ratings_by_book: dict[int, str] = {}
+            if {"ratings", "books_ratings_link"} <= tables:
+                for db_row in con.execute(
+                    "SELECT l.book, r.rating "
+                    "FROM books_ratings_link l "
+                    "JOIN ratings r ON r.id = l.rating"
+                ).fetchall():
+                    if db_row[1] is not None:
+                        ratings_by_book[int(db_row[0])] = str(db_row[1])
+
+            tags_by_book: dict[int, list[str]] = {}
+            if {"tags", "books_tags_link"} <= tables:
+                for db_row in con.execute(
+                    "SELECT l.book, t.name "
+                    "FROM books_tags_link l "
+                    "JOIN tags t ON t.id = l.tag "
+                    "ORDER BY l.book ASC, l.id ASC"
+                ).fetchall():
+                    tag_name = str(db_row[1] or "").strip()
+                    if tag_name:
+                        tags_by_book.setdefault(int(db_row[0]), []).append(tag_name)
+
+            identifiers_by_book: dict[int, list[str]] = {}
+            if "identifiers" in tables:
+                for db_row in con.execute(
+                    "SELECT book, type, val FROM identifiers ORDER BY book ASC, id ASC"
+                ).fetchall():
+                    id_type = str(db_row[1] or "").strip().lower()
+                    id_val = str(db_row[2] or "").strip()
+                    if id_type and id_val:
+                        identifiers_by_book.setdefault(int(db_row[0]), []).append(
+                            f"{id_type}:{id_val}"
+                        )
+
+            custom_headers: list[str] = []
+            custom_values: dict[str, dict[int, str]] = {}
+            if "custom_columns" in tables:
+                cc_rows = con.execute(
+                    "SELECT id, label, datatype, is_multiple, normalized FROM custom_columns ORDER BY id ASC"
+                ).fetchall()
+                for cc in cc_rows:
+                    col_id = cc["id"]
+                    label = str(cc["label"] or "").strip().lower()
+                    datatype = str(cc["datatype"] or "").strip().lower()
+                    normalized_flag = bool(cc["normalized"])
+                    if (
+                        not isinstance(col_id, int)
+                        or col_id <= 0
+                        or not label
+                        or not _CALIBRE_CUSTOM_COL_LABEL_RE.fullmatch(label)
+                    ):
+                        continue
+                    header_name = f"#{label}"
+                    val_table = f"custom_column_{col_id}"
+                    link_table = f"books_custom_column_{col_id}_link"
+                    if val_table not in tables:
+                        continue
+                    col_map: dict[int, list[str]] = {}
+                    if normalized_flag and link_table in tables:
+                        query = (
+                            f"SELECT l.book, v.value "
+                            f"FROM {link_table} l "
+                            f"JOIN {val_table} v ON v.id = l.value "
+                            f"ORDER BY l.book ASC, l.id ASC"
+                        )
+                    else:
+                        query = f"SELECT book, value FROM {val_table}"
+                    try:
+                        for vrow in con.execute(query).fetchall():
+                            formatted = _format_calibre_custom_value(vrow[1], datatype)
+                            if formatted:
+                                col_map.setdefault(int(vrow[0]), []).append(formatted)
+                    except sqlite3.DatabaseError:
+                        continue
+                    custom_headers.append(header_name)
+                    custom_values[header_name] = {
+                        book_id: ", ".join(vals) for book_id, vals in col_map.items()
+                    }
+
+            base_headers = [
+                "title",
+                "authors",
+                "author_sort",
+                "isbn",
+                "identifiers",
+                "rating",
+                "tags",
+                "timestamp",
+                "pubdate",
+            ]
+            headers = [*base_headers, *custom_headers]
+            rows: list[list[str]] = []
+            for book in book_rows:
+                book_id = int(book["id"])
+                title_val = str(book["title"] or "").strip()
+                authors_val = " & ".join(authors_by_book.get(book_id, ()))
+                author_sort_val = (
+                    str(book["author_sort"] or "").strip()
+                    if "author_sort" in book_cols
+                    else ""
+                )
+                isbn_val = (
+                    str(book["isbn"] or "").strip() if "isbn" in book_cols else ""
+                )
+                identifiers_val = ",".join(identifiers_by_book.get(book_id, ()))
+                rating_val = ratings_by_book.get(book_id, "")
+                tags_val = ", ".join(tags_by_book.get(book_id, ()))
+                timestamp_val = (
+                    str(book["timestamp"] or "").strip()
+                    if "timestamp" in book_cols
+                    else ""
+                )
+                pubdate_val = (
+                    str(book["pubdate"] or "").strip()
+                    if "pubdate" in book_cols
+                    else ""
+                )
+                row_cells = [
+                    title_val,
+                    authors_val,
+                    author_sort_val,
+                    isbn_val,
+                    identifiers_val,
+                    rating_val,
+                    tags_val,
+                    timestamp_val,
+                    pubdate_val,
+                ]
+                for header_name in custom_headers:
+                    row_cells.append(custom_values[header_name].get(book_id, ""))
+                rows.append(row_cells)
+            return headers, rows
+        except sqlite3.DatabaseError as exc:
+            raise ValueError(
+                "Uploaded file is not a valid SQLite Calibre metadata.db database."
+            ) from exc
+        finally:
+            if con is not None:
+                con.close()
+
+
+def _extract_epub_metadata_creators(item: dict[str, Any]) -> list[str]:
+    """Extract an ordered, deduplicated list of intact OPF creator names."""
+    candidates: list[str] = []
+    raw_creators = item.get("creators")
+    if isinstance(raw_creators, list):
+        for entry in raw_creators:
+            name = str(entry or "").strip()
+            if name:
+                candidates.append(name)
+    primary = str(item.get("author") or "").strip()
+    if primary:
+        candidates.append(primary)
+    raw_addl = item.get("additional_authors")
+    if isinstance(raw_addl, list):
+        for entry in raw_addl:
+            name = str(entry or "").strip()
+            if name:
+                candidates.append(name)
+    elif isinstance(raw_addl, str):
+        addl_name = raw_addl.strip()
+        if addl_name:
+            candidates.append(addl_name)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for name in candidates:
+        key = name.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(name)
+    return deduped
+
+
+def _format_structured_additional_authors(extra_creators: Sequence[str]) -> str:
+    cleaned = [name.strip() for name in extra_creators if name and name.strip()]
+    if not cleaned:
+        return ""
+    separator = "; " if any("," in name for name in cleaned) else ", "
+    return separator.join(cleaned)[:500]
+
+
+def _try_load_epub_metadata_json(
+    content: bytes,
+) -> tuple[list[str], list[list[object]], list[dict[str, Any]]] | None:
+    """Detect and parse browser-extracted EPUB/OPF metadata JSON payloads."""
+    stripped = content.lstrip()
+    if not stripped.startswith(b"{"):
+        return None
+    try:
+        payload = json.loads(stripped.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("format") != _EPUB_METADATA_JSON_FORMAT:
+        return None
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list):
+        raise ValueError("EPUB metadata payload is malformed (missing items list)")
+    if len(raw_items) > 20_000:
+        raise ValueError("EPUB metadata batch exceeds the 20,000-book limit")
+    raw_skipped = payload.get("skipped")
+    pre_skipped: list[dict[str, Any]] = []
+    if isinstance(raw_skipped, list):
+        for idx, entry in enumerate(raw_skipped, start=1):
+            if not isinstance(entry, dict):
+                continue
+            filename = str(entry.get("filename") or f"file-{idx}").strip()[:200]
+            reason = str(entry.get("reason") or "Skipped unreadable ebook file").strip()[:240]
+            pre_skipped.append(
+                {
+                    "row_number": idx,
+                    "title": filename,
+                    "reason": reason,
+                    "raw_value": filename,
+                }
+            )
+    headers = [
+        "title",
+        "author",
+        "additional_authors",
+        "creators",
+        "isbn",
+        "rating",
+        "read_at",
+        "added_at",
+        "status",
+        "tags",
+        "original_language",
+        "book_format",
+    ]
+    rows: list[list[object]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        creators = _extract_epub_metadata_creators(item)
+        author = creators[0] if creators else ""
+        addl = _format_structured_additional_authors(creators[1:])
+        isbn = str(item.get("isbn") or "").strip()
+        raw_rating = item.get("rating")
+        rating_str = "" if raw_rating is None else str(raw_rating).strip()
+        read_at = str(item.get("read_at") or "").strip()
+        added_at = str(item.get("added_at") or "").strip()
+        status = str(item.get("status") or "").strip()
+        raw_tags = item.get("tags")
+        tags_str = (
+            ", ".join(str(t).strip() for t in raw_tags if str(t).strip())
+            if isinstance(raw_tags, list)
+            else str(raw_tags or "").strip()
+        )
+        orig_lang = str(item.get("original_language") or "").strip()
+        book_fmt = str(item.get("book_format") or "ebook").strip()
+        rows.append(
+            [
+                title,
+                author,
+                addl,
+                creators,
+                isbn,
+                rating_str,
+                read_at,
+                added_at,
+                status,
+                tags_str,
+                orig_lang,
+                book_fmt,
+            ]
+        )
+    return headers, rows, pre_skipped
 
 
 def _normalize_invalid_rating_mode(mode: str | None) -> str:
@@ -3641,11 +4003,23 @@ def _parse_csv_import(
     mode = _normalize_invalid_rating_mode(invalid_rating_mode)
     if len(content) > 10_000_000:
         raise ValueError("CSV is larger than 10 MB")
-    text = _decode_tabular_bytes(content)
-    try:
-        normalized_headers, source, row_iter = _open_tabular_rows(text)
-    except csv.Error as exc:
-        raise ValueError("CSV is malformed") from exc
+    pre_skipped: list[dict[str, Any]] = []
+    if content.startswith(_SQLITE_MAGIC_PREFIX):
+        normalized_headers, db_rows = _load_calibre_db_rows(content)
+        source = "calibre_db"
+        row_iter: Iterable[Sequence[object]] = db_rows
+    else:
+        epub_loaded = _try_load_epub_metadata_json(content)
+        if epub_loaded is not None:
+            normalized_headers, epub_rows, pre_skipped = epub_loaded
+            source = "epub_metadata"
+            row_iter = epub_rows
+        else:
+            text = _decode_tabular_bytes(content)
+            try:
+                normalized_headers, source, row_iter = _open_tabular_rows(text)
+            except csv.Error as exc:
+                raise ValueError("CSV is malformed") from exc
     header_set = {header for header in normalized_headers if header}
     has_shelf_column = bool(header_set & SHELF_CAPABLE_HEADERS_BY_SOURCE[source])
     is_bookward_export_csv = (
@@ -3660,11 +4034,11 @@ def _parse_csv_import(
     parsed_reads: dict[tuple[str, ...], dict] = {}
     work_key_by_ol_id: dict[str, tuple[str, ...]] = {}
     raw_read_keys: list[tuple[str, str]] = []
-    total_rows = 0
+    total_rows = len(pre_skipped)
     duplicates_merged = 0
-    skipped = 0
+    skipped = len(pre_skipped)
     invalid_ratings = 0
-    skip_reasons: list[dict[str, Any]] = []
+    skip_reasons: list[dict[str, Any]] = pre_skipped[:MAX_CSV_DIAGNOSTICS]
     invalid_rating_rows: list[dict[str, Any]] = []
     duplicate_rows: list[dict[str, Any]] = []
     importable_invalid_work_keys: set[tuple[str, ...]] = set()
@@ -3674,12 +4048,25 @@ def _parse_csv_import(
                 raise ValueError("CSV exceeds the 20,000-book limit")
             if row_number % 25 == 0:
                 _import_worker_batch_yield()
-            if not any(str(cell or "").strip() for cell in raw_cells):
+            if not any(
+                (bool(cell) if isinstance(cell, (list, tuple)) else bool(str(cell or "").strip()))
+                for cell in raw_cells
+            ):
                 continue
             total_rows += 1
             row_map: dict[str, str] = {}
+            structured_creators: list[str] = []
             for header, cell in zip(normalized_headers, raw_cells):
                 if not header:
+                    continue
+                if (
+                    source == "epub_metadata"
+                    and header == "creators"
+                    and isinstance(cell, (list, tuple))
+                ):
+                    structured_creators = [
+                        str(entry).strip() for entry in cell if str(entry or "").strip()
+                    ]
                     continue
                 val = str(cell or "").strip()
                 if header not in row_map or (val and not row_map[header]):
@@ -3798,7 +4185,7 @@ def _parse_csv_import(
                 else:
                     shelf = _classify_exclusive_shelf(shelf_raw)
                 raw_tag_values = (row_map.get("shelves"), row_map.get("shelf_name"))
-            elif source == "calibre_csv":
+            elif source in {"calibre_csv", "calibre_db"}:
                 author, additional_authors = _calibre_authors(
                     row_map.get("authors", ""),
                     _first_present(row_map, "author_sort", "author sort"),
@@ -3894,6 +4281,30 @@ def _parse_csv_import(
                         shelf = "skip"
                     else:
                         shelf = tag_shelf
+                raw_tag_values = (tags_raw,)
+            elif source == "epub_metadata":
+                creators = list(structured_creators)
+                if not creators:
+                    fallback_author = row_map.get("author", "").strip()
+                    if fallback_author:
+                        creators = [fallback_author]
+                author = creators[0][:300] if creators else ""
+                additional_authors = _format_structured_additional_authors(creators[1:])
+                isbn = _extract_canonical_isbn(row_map.get("isbn"))
+                rating_raw = row_map.get("rating", "")
+                read_at = _read_date_value(row_map.get("read_at"))
+                added_at = _read_date_value(row_map.get("added_at"))
+                status_raw = row_map.get("status", "")
+                tags_raw = row_map.get("tags", "")
+                raw_shelf_value = status_raw or tags_raw
+                if _split_tokens(status_raw):
+                    shelf = _classify_exclusive_shelf(status_raw)
+                else:
+                    tag_shelf = _classify_tags_only(tags_raw)
+                    if tag_shelf in GOODREADS_SHELF_NAMES or tag_shelf == "skip":
+                        shelf = tag_shelf
+                    else:
+                        shelf = "read"
                 raw_tag_values = (tags_raw,)
             elif source == "openlibrary_csv":
                 author, additional_authors = _split_author_contributors(
