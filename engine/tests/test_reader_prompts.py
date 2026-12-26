@@ -5,6 +5,7 @@ import sys
 from types import SimpleNamespace
 
 import httpx
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -142,6 +143,19 @@ def test_chat_is_local_schema_constrained_think_off_and_temperature_stable():
     assert captured["format"] == {"type": "object"}
 
 
+def test_truncated_response_counts_usage_and_never_supplies_predictions():
+    def respond(_request):
+        return httpx.Response(200, json={
+            "message": {"content": '{"ratings":[]}'}, "done_reason": "length",
+            "prompt_eval_count": 45, "eval_count": 32,
+        })
+
+    with _mock_client(respond) as client:
+        result = evaluation.LocalOllama(client).chat([], schema={}, max_tokens=32, seed=0)
+    assert result.failure == "truncated"
+    assert not result.content and result.completion_tokens == 32
+
+
 def test_prompt_arms_use_same_candidate_pool_and_shuffled_control_only_changes_ratings():
     history = _history()
     books = _books(3)
@@ -188,18 +202,19 @@ def test_prediction_parser_and_v5_fallback_keep_invalid_outputs_out_of_metrics()
         ),
         books,
     )
-    order = evaluation.order_with_v5_fallback(books, parsed, [3, 2, 1])
+    ratings = {k: pair[0] for k, pair in parsed.items()}
+    order = evaluation.order_with_v5_fallback(books, ratings, [3, 2, 1])
 
-    assert parsed == {1: 4.5, 3: 3.0}
+    assert parsed == {1: (4.5, 51), 3: (3.0, 80)}
     assert diagnostic == {"invalid_prediction": 1}
-    assert [item["id"] for item in order] == [1, 3, 2]
+    assert [item["id"] for item in order] == [1, 2, 3]
     metrics = evaluation.ranking_metrics(
         order,
         {1: 5, 2: 1, 3: 4},
-        predictions=parsed,
+        predictions=ratings,
     )
     assert metrics["heldout_4plus_in_first8"] == 2
-    assert metrics["auc_4plus_judged_only"] == 1.0
+    assert metrics["auc_4plus_judged_only"] == 0.5
     assert metrics["prediction_coverage_pool"] == 2 / 3
 
 
@@ -301,10 +316,49 @@ def test_call_stats_detect_output_limit_reached():
     assert stats["output_limit_count"] == 1
 
 
+def test_partial_usage_is_unknown_and_latency_uses_all_requests():
+    stats = evaluation._call_stats([
+        {"elapsed_ms": 2, "prompt_tokens": None, "completion_tokens": 80},
+        {"elapsed_ms": 20, "prompt_tokens": 100, "completion_tokens": None},
+    ])
+    summary = evaluation._aggregate(
+        [{"phase": "validation", "arms": {}, "call_stats": {"test": stats}}], "validation",
+    )["call_totals"]["test"]
+    assert summary["token_usage_known_calls"] == 0
+    assert summary["prompt_tokens"] is summary["completion_tokens"] is None
+    assert summary["mean_latency_ms"] == 11
+    assert summary["p95_latency_ms"] == 20
+
+
+def test_context_bound_fails_closed_before_sending():
+    with httpx.Client(transport=httpx.MockTransport(lambda _: pytest.fail("oversize"))) as client:
+        result = evaluation.LocalOllama(client=client).chat(
+            [{"role": "user", "content": "é" * 4000}], schema={}, max_tokens=512, seed=0,
+        )
+    assert result.failure == "context_bound"
+
+
+def test_paired_differences_exclude_unknown_judgements_only_for_that_metric():
+    rows = [
+        {
+            "full_history": {"heldout_4plus_in_first8": 2, "auc_4plus_judged_only": 0.5},
+            "taste_v1": {"heldout_4plus_in_first8": 3, "auc_4plus_judged_only": auc},
+        }
+        for auc in (None, 0.75)
+    ]
+    stats = evaluation._paired_differences(rows)["taste_v1_vs_full_history"]
+    assert stats["heldout_4plus_in_first8"]["vs_full_history"]["ci95"] == [1, 1]
+    assert stats["heldout_4plus_in_first8"]["readers"] == 2
+    assert stats["auc_4plus_judged_only"]["readers"] == 1
+    assert stats["prediction_mae_judged"]["readers"] == 0
+
+
 def test_random_and_adjacent_pair_prompts_reverse_a_b_without_scores():
     candidates = _books(12)
     reads = _history()
-    random_pairs = evaluation.select_random_pairs(candidates, seed=718, max_pairs=4)
+    random_pairs = llm_reranker.shuffle_pairwise_comparisons(
+        evaluation.select_random_pairs(candidates, seed=718, max_pairs=4), seed=719,
+    )
     messages = llm_reranker.build_pairwise_rerank_prompt(
         reads,
         candidates,
@@ -349,10 +403,11 @@ def test_random_and_adjacent_pair_prompts_reverse_a_b_without_scores():
         json.dumps({"comparisons": decisions}), random_pairs
     )
     assert not diagnostics
-    assert (
-        evaluation._paired_winner(random_pairs[0], parsed)
-        == random_pairs[0]["second_id"]
-    )
+    for pair in random_pairs:
+        winner = pair["second_id"] if pair["forward_first_is_a"] else pair["first_id"]
+        assert evaluation._paired_winner(pair, parsed) == winner
+        assert evaluation._paired_winner({**pair, "forward_first_is_a": True}, parsed) == pair["second_id"]
+        assert evaluation._paired_winner({**pair, "forward_first_is_a": False}, parsed) == pair["first_id"]
 
 
 def test_metric_uses_judged_only_auc_and_does_not_count_unjudged_as_low():
@@ -390,6 +445,20 @@ def test_checkpoint_is_private_and_contains_no_prompt_or_identity_fields(tmp_pat
     assert os.stat(checkpoint).st_mode & 0o077 == 0
     assert "title" not in content.casefold()
     assert "reader_id" not in content.casefold()
+
+
+def test_checkpoint_rejects_public_directory_and_symlink_at_start(tmp_path):
+    private = tmp_path / "checks"
+    private.mkdir()
+    private.chmod(0o755)
+    checkpoint = private / "metrics.jsonl"
+    with pytest.raises(ValueError, match="private"):
+        evaluation.read_checkpoint(checkpoint, "current-policy")
+    private.chmod(0o700)
+    checkpoint.symlink_to(tmp_path / "different")
+    with pytest.raises(ValueError, match="regular file"):
+        evaluation.append_checkpoint(checkpoint, {})
+    assert not checkpoint.exists()
 
 
 def test_checkpoint_rejects_incompatible_fingerprint(tmp_path):

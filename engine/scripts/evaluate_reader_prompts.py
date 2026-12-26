@@ -36,6 +36,7 @@ from afterword_engine.ranking import rank_candidates_with_profile
 from afterword_engine import llm_reranker, llm_scoring, llm_taste
 from goodbooks_data import FILE_DIGESTS
 from reader_model_data import Trial, goodbooks_trials
+from evaluate_reader_ranking import summarize
 
 
 OLLAMA_URL = "http://127.0.0.1:11434"
@@ -45,7 +46,7 @@ PREDICTION_PROMPT_MODEL = "claude-sonnet-5-6"
 MAX_BATCH_SIZE = llm_scoring.BATCH_SIZE
 MIN_CONTEXT_SIZE = 8192
 MAX_CONTEXT_SIZE = 16384
-DEFAULT_BATCH_SIZE = 16
+DEFAULT_BATCH_SIZE = 20
 MAX_ITEM_OUTPUT_TOKENS = 96
 OUTPUT_TOKEN_MARGIN = 256
 DEFAULT_SEED = 2612
@@ -140,6 +141,10 @@ class LocalOllama:
     ) -> ChatResult:
         if not 1 <= int(max_tokens) <= 16_000:
             raise ValueError("max_tokens is outside the evaluation bound")
+        # Refuse possible left truncation. One token per input byte is a
+        # conservative bound for the pinned model, plus chat template room.
+        if _input_bytes(messages) + max_tokens + 256 > self.context_size:
+            return ChatResult("", None, None, 0.0, None, failure="context_bound")
         payload = {
             "model": OLLAMA_MODEL,
             "messages": [dict(message) for message in messages],
@@ -189,17 +194,16 @@ class LocalOllama:
             return ChatResult(
                 "", None, None, elapsed_ms, None, failure="missing_message_content"
             )
+        reason = str(body["done_reason"]) if body.get("done_reason") is not None else None
+        truncated = reason in {"length", "max_tokens", "max_output_tokens", "incomplete"}
         return ChatResult(
-            content=content,
+            content="" if truncated else content,
             prompt_tokens=_optional_int(body.get("prompt_eval_count")),
             completion_tokens=_optional_int(body.get("eval_count")),
             elapsed_ms=elapsed_ms,
             model_elapsed_ms=_duration_ms(body.get("total_duration")),
-            done_reason=(
-                str(body["done_reason"])
-                if body.get("done_reason") is not None
-                else None
-            ),
+            done_reason=reason,
+            failure="truncated" if truncated else "",
         )
 
 
@@ -248,7 +252,7 @@ def deterministic_shuffled_history(
 
 def parse_prediction_response(
     content: str, books: Sequence[Mapping[str, Any]]
-) -> tuple[dict[int, float], dict[str, int]]:
+) -> tuple[dict[int, tuple[float, float]], dict[str, int]]:
     diagnostics: Counter[str] = Counter()
     try:
         payload = json.loads(content)
@@ -257,7 +261,7 @@ def parse_prediction_response(
     entries = payload.get("ratings") if isinstance(payload, dict) else None
     if not isinstance(entries, list):
         return {}, {"missing_ratings_array": 1}
-    found: dict[int, float] = {}
+    found: dict[int, tuple[float, float]] = {}
     seen: set[int] = set()
     ambiguous: set[int] = set()
     for entry in entries:
@@ -284,7 +288,7 @@ def parse_prediction_response(
         ):
             diagnostics["invalid_prediction"] += 1
             continue
-        found[int(books[number - 1]["id"])] = float(rating)
+        found[int(books[number - 1]["id"])] = float(rating), float(save)
     for number in ambiguous:
         found.pop(int(books[number - 1]["id"]), None)
         diagnostics["duplicate_number"] += 1
@@ -333,7 +337,7 @@ def parse_pairwise_response(
         decisions[comparison_id] = {
             "comparison_id": comparison_id,
             "choice": choice.upper(),
-            "reason": str(entry.get("reason") or "")[:140],
+            "reason": " ".join(str(entry.get("reason") or "").split()[:llm_reranker.PAIRWISE_MAX_REASON_WORDS]),
         }
     for comparison_id in duplicate:
         decisions.pop(comparison_id, None)
@@ -358,6 +362,8 @@ def pairwise_output_schema(comparisons: Sequence[Mapping[str, Any]]) -> dict[str
         "properties": {
             "comparisons": {
                 "type": "array",
+                "minItems": len(ids),
+                "maxItems": len(ids),
                 "items": {
                     "type": "object",
                     "properties": {
@@ -415,18 +421,11 @@ def order_with_v5_fallback(
     predictions: Mapping[int, float],
     v5_order: Sequence[int],
 ) -> list[dict[str, Any]]:
-    v5_position = {
-        candidate_id: position for position, candidate_id in enumerate(v5_order)
-    }
-    items = [dict(item) for item in candidates]
-    return sorted(
-        items,
-        key=lambda item: (
-            0 if int(item["id"]) in predictions else 1,
-            -predictions[int(item["id"])] if int(item["id"]) in predictions else 0.0,
-            v5_position.get(int(item["id"]), len(v5_position)),
-        ),
-    )
+    # Never reward an arm for a missing or malformed batch. Only rerank
+    # the slots with valid predictions, breaking ties in the original order.
+    by_id = {int(item["id"]): dict(item) for item in candidates}
+    ordered = iter(sorted((i for i in v5_order if i in predictions), key=lambda i: -predictions[i]))
+    return [by_id[next(ordered) if i in predictions else i] for i in v5_order]
 
 
 def _auc(labels: Sequence[bool], scores: Sequence[float]) -> float | None:
@@ -555,6 +554,8 @@ def _paired_winner(
         return None
     first = int(pair["first_id"])
     second = int(pair["second_id"])
+    if pair.get("forward_first_is_a", True) is False:
+        first, second = second, first
     forward_winner = first if a == "A" else second
     reverse_winner = second if b == "A" else first
     return forward_winner if forward_winner == reverse_winner else None
@@ -581,13 +582,26 @@ def _pair_metrics(
             correct += int(
                 winner == (first if outcomes[first] > outcomes[second] else second)
             )
+    choices = Counter(d["choice"] for d in decisions)
     return {
         "pair_count": len(pairs),
+        "a_count": choices["A"],
+        "b_count": choices["B"],
+        "uncertain_count": choices["UNCERTAIN"],
+        "missing_count": 2 * len(pairs) - len(decisions),
         "orientation_consistent_count": consistent,
         "judged_unequal_pair_count": eligible,
         "higher_rating_correct_count": correct,
         "higher_rating_preference_accuracy": correct / eligible if eligible else None,
     }
+
+
+def _input_bytes(messages: Sequence[Mapping[str, str]]) -> int:
+    return sum(len(msg["content"].encode("utf-8")) for msg in messages)
+
+
+def _percentile95(values: Sequence[float]) -> float | None:
+    return sorted(values)[math.ceil(0.95 * len(values)) - 1] if values else None
 
 
 def _call_stats(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -604,8 +618,11 @@ def _call_stats(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     ]
     failures = Counter(str(item["failure"]) for item in records if item.get("failure"))
     output_limit_count = sum(
-        item.get("done_reason") == "length"
-        or (
+        item.get("done_reason") in {"length", "max_tokens", "max_output_tokens", "incomplete"}
+        for item in records
+    )
+    near_limit_count = sum(
+        (
             isinstance(item.get("completion_tokens"), int)
             and isinstance(item.get("max_tokens"), int)
             and item["completion_tokens"] >= item["max_tokens"] * 0.95
@@ -617,15 +634,17 @@ def _call_stats(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "successful_calls": len(records) - sum(failures.values()),
         "failure_counts": dict(failures),
         "output_limit_count": output_limit_count,
-        "prompt_tokens": sum(prompt_tokens),
-        "completion_tokens": sum(completion_tokens),
-        "token_usage_known_calls": min(len(prompt_tokens), len(completion_tokens)),
+        "near_limit_count": near_limit_count,
+        "input_bytes": sum(item.get("input_bytes", 0) for item in records),
+        "prompt_tokens": sum(prompt_tokens) if len(prompt_tokens) == len(records) else None,
+        "completion_tokens": sum(completion_tokens) if len(completion_tokens) == len(records) else None,
+        "token_usage_known_calls": sum(
+            item.get("prompt_tokens") is not None and item.get("completion_tokens") is not None
+            for item in records
+        ),
+        "latencies_ms": latencies,
         "mean_latency_ms": statistics.mean(latencies) if latencies else None,
-        "p95_latency_ms": sorted(latencies)[
-            min(len(latencies) - 1, math.ceil(0.95 * len(latencies)) - 1)
-        ]
-        if latencies
-        else None,
+        "p95_latency_ms": _percentile95(latencies),
         "mean_model_duration_ms": statistics.mean(
             [
                 float(item["model_elapsed_ms"])
@@ -640,9 +659,10 @@ def _call_stats(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
 
 def _chat_record(
-    result: ChatResult, *, max_tokens: int | None = None
+    result: ChatResult, messages: Sequence[Mapping[str, str]], *, max_tokens: int
 ) -> dict[str, Any]:
     return {
+        "input_bytes": _input_bytes(messages),
         "prompt_tokens": result.prompt_tokens,
         "completion_tokens": result.completion_tokens,
         "elapsed_ms": round(result.elapsed_ms, 2),
@@ -665,10 +685,10 @@ def run_prediction_arm(
     seed: int,
     batch_size: int,
     taste_profile: llm_taste.ReaderTasteProfile | None = None,
-) -> tuple[dict[int, float], dict[str, Any], Counter[str]]:
+) -> tuple[dict[int, tuple[float, float]], dict[str, Any], Counter[str]]:
     if arm not in {"full_history", "taste_v1", "shuffled_ratings"}:
         raise ValueError("Unknown prediction arm")
-    predictions: dict[int, float] = {}
+    predictions: dict[int, tuple[float, float]] = {}
     telemetry: list[dict[str, Any]] = []
     parse_failures: Counter[str] = Counter()
     batch_count = math.ceil(len(books) / batch_size)
@@ -684,23 +704,28 @@ def run_prediction_arm(
             profile,
         )
         max_tokens = prediction_output_budget(int(request["max_tokens"]), len(batch))
+        # The local chat endpoint can emit natural language even when
+        # given a schema. Supply the same explicit contract to every arm.
+        messages = flatten_prediction_request(request)
+        messages[0]["content"] += (
+            ' Return only compact valid JSON. Use one top-level object with key "ratings",'
+            f' an array of exactly {len(batch)} objects in input order. Each object has only'
+            ' three fields: n (integer book number), rating (number from 1 to 5 to two decimal'
+            ' places), save (integer percent). No reasoning, markdown, or other text.'
+        )
+        messages[1]["content"] += "\n\nReturn only the ratings JSON, starting with { and ending with }."
         result = ollama.chat(
-            flatten_prediction_request(request),
+            messages,
             schema=prediction_output_schema(len(batch)),
             max_tokens=max_tokens,
             seed=seed,
         )
-        telemetry.append(_chat_record(result, max_tokens=max_tokens))
+        telemetry.append(_chat_record(result, messages, max_tokens=max_tokens))
         if result.failure:
             parse_failures[f"provider_{result.failure}"] += 1
             if result.http_status is not None:
                 parse_failures[f"http_{result.http_status}"] += 1
             continue
-        if result.done_reason == "length" or (
-            result.completion_tokens is not None
-            and result.completion_tokens >= max_tokens * 0.95
-        ):
-            parse_failures["output_limit_reached"] += 1
         parsed, diagnostics = parse_prediction_response(result.content, batch)
         predictions.update(parsed)
         parse_failures.update(diagnostics)
@@ -745,9 +770,14 @@ def _prepare_candidates(
 def historical_relevance_metrics(
     profile: llm_taste.ReaderTasteProfile,
     candidates: Sequence[Mapping[str, Any]],
+    *, batch_size: int = MAX_BATCH_SIZE,
 ) -> dict[str, float]:
     """Measure how much candidate-specific history reaches the taste prompt."""
-    contexts = llm_taste.context_for_books(profile, candidates)
+    contexts = [
+        context
+        for start in range(0, len(candidates), batch_size)
+        for context in llm_taste.context_for_books(profile, candidates[start : start + batch_size])
+    ]
     count = len(candidates)
     if not count:
         return {
@@ -793,15 +823,14 @@ def evaluate_trial(
     arm_diagnostics: dict[str, dict[str, int]] = {}
 
     profile = llm_taste.build_taste_profile(reads, [])
-    historical_relevance = historical_relevance_metrics(profile, candidates)
+    historical_relevance = historical_relevance_metrics(profile, candidates, batch_size=batch_size)
     arm_histories = {
         "full_history": reads,
         "taste_v1": reads,
         "shuffled_ratings": deterministic_shuffled_history(reads, seed),
     }
-    prediction_maps: dict[str, dict[int, float]] = {}
     for arm, history in arm_histories.items():
-        parsed, stats, diagnostics = run_prediction_arm(
+        values, stats, diagnostics = run_prediction_arm(
             ollama,
             arm=arm,
             history=history,
@@ -810,7 +839,7 @@ def evaluate_trial(
             batch_size=batch_size,
             taste_profile=profile if arm == "taste_v1" else None,
         )
-        prediction_maps[arm] = parsed
+        parsed = {cid: value[0] for cid, value in values.items()}
         arm_stats[arm] = stats
         arm_diagnostics[arm] = dict(diagnostics)
         order = order_with_v5_fallback(candidates, parsed, v5_order)
@@ -820,6 +849,18 @@ def evaluate_trial(
             int(item["id"]) not in parsed for item in order[:8]
         )
         arm_metrics[arm] = metrics
+        # Use the production centering, clipping, and score composition on
+        # this common inventory. Unknown predictions carry zero adjustment.
+        for use_save in (False, True):
+            items = [dict(item) for item in candidates]
+            llm_scoring.apply_predictions(
+                items, {cid: (rating, save if use_save else None, "recommended")
+                        for cid, (rating, save) in values.items()}, arm,
+            )
+            combined = v5_local_ranking(reads, items)
+            ordered = sorted(combined, key=lambda row: -row["score"])
+            name = f"{arm}_plus_v5" if use_save else f"{arm}_rating_plus_v5"
+            arm_metrics[name] = ranking_metrics(ordered, outcomes)
 
     ordered_base = [dict(v5_by_id[candidate_id]) for candidate_id in v5_order]
     selected_pairs = llm_reranker.select_pairwise_comparisons(
@@ -828,7 +869,8 @@ def evaluate_trial(
         max_pairs=4,
         max_score_gap=llm_reranker.PAIRWISE_MAX_SCORE_GAP,
     )
-    random.Random(seed + PAIR_SEED_OFFSET + profile_number).shuffle(selected_pairs)
+    pair_seed = seed + PAIR_SEED_OFFSET + profile_number
+    selected_pairs = llm_reranker.shuffle_pairwise_comparisons(selected_pairs, seed=pair_seed)
     pairwise_metrics: dict[str, Any] = {
         "selected_pair_count": len(selected_pairs),
         "orientation_consistent_count": 0,
@@ -843,7 +885,7 @@ def evaluate_trial(
             max_history_items=15,
             comparisons=selected_pairs,
         )
-        pairwise_max_tokens = 2048
+        pairwise_max_tokens = llm_reranker.PAIRWISE_MAX_OUTPUT_TOKENS
         pair_result = ollama.chat(
             pair_messages,
             schema=pairwise_output_schema(selected_pairs),
@@ -851,7 +893,7 @@ def evaluate_trial(
             seed=seed,
         )
         arm_stats["selective_adjacent_pairwise"] = _call_stats(
-            [_chat_record(pair_result, max_tokens=pairwise_max_tokens)]
+            [_chat_record(pair_result, pair_messages, max_tokens=pairwise_max_tokens)]
         )
         decisions, pair_diagnostics = (
             parse_pairwise_response(pair_result.content, selected_pairs)
@@ -886,9 +928,10 @@ def evaluate_trial(
 
     random_pairs = select_random_pairs(
         ordered_base,
-        seed=seed + PAIR_SEED_OFFSET + profile_number,
+        seed=pair_seed,
         max_pairs=4,
     )
+    random_pairs = llm_reranker.shuffle_pairwise_comparisons(random_pairs, seed=pair_seed + 1)
     random_metrics: dict[str, Any] = {"random_pair_count": len(random_pairs)}
     if random_pairs:
         _progress(f"arm=random_pair_diagnostic comparisons={len(random_pairs)}")
@@ -899,7 +942,7 @@ def evaluate_trial(
             max_history_items=15,
             comparisons=random_pairs,
         )
-        random_max_tokens = 2048
+        random_max_tokens = llm_reranker.PAIRWISE_MAX_OUTPUT_TOKENS
         random_result = ollama.chat(
             random_messages,
             schema=pairwise_output_schema(random_pairs),
@@ -907,7 +950,7 @@ def evaluate_trial(
             seed=seed,
         )
         arm_stats["random_pair_diagnostic"] = _call_stats(
-            [_chat_record(random_result, max_tokens=random_max_tokens)]
+            [_chat_record(random_result, random_messages, max_tokens=random_max_tokens)]
         )
         random_decisions, random_diagnostics = (
             parse_pairwise_response(random_result.content, random_pairs)
@@ -942,10 +985,19 @@ def _checkpoint_record_key(
     return fingerprint, phase, profile_number
 
 
+def _ensure_private(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.parent.stat().st_mode & 0o077:
+        raise ValueError("Checkpoint parent directory must be private (mode 0700)")
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("Checkpoint must be a regular file")
+
+
 def read_checkpoint(
     path: Path, fingerprint: str
 ) -> dict[tuple[str, str, int], dict[str, Any]]:
     records: dict[tuple[str, str, int], dict[str, Any]] = {}
+    _ensure_private(path)
     if not path.exists():
         return records
     with path.open(encoding="utf-8") as handle:
@@ -981,15 +1033,14 @@ def read_checkpoint(
 
 
 def append_checkpoint(path: Path, record: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if path.parent.stat().st_mode & 0o077:
-        raise ValueError("Checkpoint parent directory must be private (mode 0700)")
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+    _ensure_private(path)
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags, 0o600)
     try:
         os.fchmod(descriptor, 0o600)
         payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
-        os.write(descriptor, payload.encode("utf-8"))
+        with os.fdopen(descriptor, "a", encoding="utf-8", closefd=False) as handle:
+            handle.write(payload)
     finally:
         os.close(descriptor)
 
@@ -1011,7 +1062,7 @@ def _fingerprint(
         "prediction_schema_policy": 1,
         "model": OLLAMA_MODEL,
         "model_digest": digest,
-        "script_policy": 3,
+        "script_policy": 6,
     }
     return sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
@@ -1055,6 +1106,7 @@ def _aggregate(records: Sequence[Mapping[str, Any]], phase: str) -> dict[str, An
             for item in selected
             if name in item.get("call_stats", {})
         ]
+        latencies = [ms for call in calls for ms in call["latencies_ms"]]
         call_totals[name] = {
             "calls": sum(int(call.get("calls") or 0) for call in calls),
             "successful_calls": sum(
@@ -1069,20 +1121,14 @@ def _aggregate(records: Sequence[Mapping[str, Any]], phase: str) -> dict[str, An
             "output_limit_count": sum(
                 int(call.get("output_limit_count") or 0) for call in calls
             ),
-            "prompt_tokens": sum(int(call.get("prompt_tokens") or 0) for call in calls),
-            "completion_tokens": sum(
-                int(call.get("completion_tokens") or 0) for call in calls
-            ),
+            "near_limit_count": sum(int(call.get("near_limit_count") or 0) for call in calls),
+            **{
+                key: sum(call[key] for call in calls) if all(call.get(key) is not None for call in calls) else None
+                for key in ("input_bytes", "prompt_tokens", "completion_tokens", "token_usage_known_calls")
+            },
             "external_cost_usd": 0.0,
-            "mean_latency_ms": statistics.mean(
-                float(call["mean_latency_ms"])
-                for call in calls
-                if isinstance(call.get("mean_latency_ms"), (int, float))
-            )
-            if any(
-                isinstance(call.get("mean_latency_ms"), (int, float)) for call in calls
-            )
-            else None,
+            "mean_latency_ms": statistics.mean(latencies) if latencies else None,
+            "p95_latency_ms": _percentile95(latencies),
         }
     failures: dict[str, Any] = {}
     for name in sorted(
@@ -1131,10 +1177,15 @@ def _aggregate(records: Sequence[Mapping[str, Any]], phase: str) -> dict[str, An
         "phase": phase,
         "profiles_completed": len(selected),
         "arms": arm_metrics,
+        "paired_differences": _paired_differences([item["arms"] for item in selected]),
         "call_totals": call_totals,
         "failure_diagnostics": failures,
         "random_pair_diagnostics": {
             "random_pair_count": random_pair_count,
+            **{
+                key: sum(int(item.get(key, 0)) for item in random_rows)
+                for key in ("a_count", "b_count", "uncertain_count", "missing_count")
+            },
             "orientation_consistent_count": consistent_count,
             "judged_unequal_pair_count": judged_pair_count,
             "higher_rating_correct_count": correct_pair_count,
@@ -1144,6 +1195,32 @@ def _aggregate(records: Sequence[Mapping[str, Any]], phase: str) -> dict[str, An
         },
         "historical_relevance": historical_relevance,
     }
+
+
+def _paired_differences(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Resample whole readers, keeping a common denominator within each contrast."""
+    comparisons = [
+        ("full_history", "taste_v1"),
+        ("full_history_rating_plus_v5", "taste_v1_rating_plus_v5"),
+        ("shuffled_ratings", "full_history"),
+        ("v5_local", "full_history_rating_plus_v5"),
+        ("v5_local", "taste_v1_rating_plus_v5"),
+        ("v5_local", "selective_adjacent_pairwise"),
+    ]
+    metrics = (
+        "heldout_4plus_in_first8", "heldout_1_2_in_first8", "judged_in_first8",
+        "auc_4plus_judged_only", "prediction_mae_judged",
+    )
+    result = {}
+    for baseline, challenger in comparisons:
+        arms = (baseline, challenger)
+        both = [
+            {name: {k: row[name].get(k) for k in metrics} for name in arms}
+            for row in rows if all(name in row for name in arms)
+        ]
+        if both:
+            result[f"{challenger}_vs_{baseline}"] = summarize(both, 2000, arms)
+    return result
 
 
 def run_evaluation(
@@ -1241,7 +1318,7 @@ def main() -> int:
         "--context-size",
         type=int,
         choices=(MIN_CONTEXT_SIZE, MAX_CONTEXT_SIZE),
-        default=MIN_CONTEXT_SIZE,
+        default=MAX_CONTEXT_SIZE,
     )
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--timeout-seconds", type=float, default=180.0)
