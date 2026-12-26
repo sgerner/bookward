@@ -777,6 +777,8 @@
     readingHistoryOnLoanOnly = false;
     readingHistoryOnHoldOnly = false;
     readingHistoryMissingFilter = "";
+    readingHistorySettingPlaceFilter = "";
+    readingHistorySettingPeriodFilter = "";
     onClearSearch?.();
   }
 
@@ -4751,6 +4753,30 @@
       Boolean(readingHistoryPaceFilter),
   );
 
+  const hasActiveReadingHistoryFilter = $derived(
+    Boolean(
+      decisionsSearch.trim() ||
+        hasActiveTasteFilters ||
+        readingHistorySeriesFilter !== null ||
+        readingHistoryMissingFilter !== "" ||
+        readingHistorySettingPlaceFilter.trim() ||
+        readingHistorySettingPeriodFilter.trim() ||
+        activeReadingHistorySourceFilter !== "all" ||
+        readingHistoryExclusionFilter !== "all" ||
+        activeReadingHistoryIncludedTags.length > 0 ||
+        activeReadingHistoryExcludedTags.length > 0 ||
+        readingHistoryOwnedOnly ||
+        readingHistoryOnLoanOnly ||
+        readingHistoryOnHoldOnly ||
+        readingHistoryFormatFilter ||
+        readingHistoryShelfFilter.trim() ||
+        readingHistoryInventoryFilter !== "all" ||
+        readingHistoryConditionFilter ||
+        readingHistoryAcquisitionSourceFilter.trim() ||
+        readingHistoryRecommendedByFilter.trim(),
+    ),
+  );
+
   function toggleStarBandFilter(band: ReadingHistoryStarBandKey) {
     readingHistoryRatingFilter =
       readingHistoryRatingFilter === band ? "all" : band;
@@ -5780,25 +5806,7 @@
       state: readingHistoryState,
       visibleCount: visibleReadingHistory.length,
       matchedCount: filteredReadingHistory.length,
-      hasActiveFilter: Boolean(
-        decisionsSearch.trim() ||
-          hasActiveTasteFilters ||
-          readingHistoryExclusionFilter !== "all" ||
-          readingHistoryOwnedOnly ||
-          Boolean(readingHistoryFormatFilter) ||
-          Boolean(readingHistoryShelfFilter.trim()) ||
-          readingHistoryInventoryFilter !== "all" ||
-          Boolean(readingHistoryConditionFilter) ||
-          Boolean(readingHistoryAcquisitionSourceFilter.trim()) ||
-          Boolean(readingHistoryRecommendedByFilter.trim()) ||
-          readingHistoryOnLoanOnly ||
-          readingHistoryOnHoldOnly ||
-          Boolean(readingHistoryPaceFilter) ||
-          readingHistoryMoodFilters.length > 0 ||
-          activeReadingHistorySourceFilter !== "all" ||
-          activeReadingHistoryIncludedTags.length > 0 ||
-          activeReadingHistoryExcludedTags.length > 0,
-      ),
+      hasActiveFilter: hasActiveReadingHistoryFilter,
     }),
   );
 
@@ -10954,15 +10962,16 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryIncludedTags.length > 0 || activeReadingHistoryExcludedTags.length > 0 ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || Boolean(readingHistoryFormatFilter) || Boolean(readingHistoryShelfFilter.trim()) || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || Boolean(readingHistoryAcquisitionSourceFilter.trim()) || Boolean(readingHistoryRecommendedByFilter.trim()) || Boolean(readingHistoryPaceFilter) || readingHistoryMoodFilters.length > 0 || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryIncludedTags.length > 0 || activeReadingHistoryExcludedTags.length > 0 ? "Change the search, taste, rating, source, recommendations, owned, loan, hold, format, shelf, verification, condition, acquisition, recommender, mood, pace, setting, era, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
-        {#if hasActiveTasteFilters}
+        <h2 class="font-semibold text-surface-950-50">{hasActiveReadingHistoryFilter ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{hasActiveReadingHistoryFilter ? "Change the search, taste, rating, series, source, recommendations, owned, loan, hold, format, shelf, verification, condition, acquisition, recommender, mood, pace, setting, era, missing-metadata, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        {#if hasActiveReadingHistoryFilter}
           <button
             type="button"
-            class="btn btn-sm btn-reflow mt-3 min-h-10 preset-tonal-secondary"
-            onclick={clearTasteFilters}
+            data-clear-filters
+            class="btn btn-sm btn-reflow mt-3 min-h-10 preset-filled-primary-500"
+            onclick={resetAllReadingHistoryFilters}
           >
-            Clear taste filters
+            Clear filters
           </button>
         {/if}
       </div>
