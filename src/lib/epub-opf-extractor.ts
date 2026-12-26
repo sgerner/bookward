@@ -58,7 +58,7 @@ const ZIP_LOCAL_HEADER_SIGNATURE = 0x04034b50;
 
 const MAX_ZIP_TAIL_BYTES = 65_557; // 22-byte EOCD + max 65,535-byte archive comment
 const MAX_CENTRAL_DIR_BYTES = 16 * 1024 * 1024;
-const MAX_METADATA_ENTRY_BYTES = 5 * 1024 * 1024;
+export const MAX_METADATA_ENTRY_BYTES = 5 * 1024 * 1024;
 const MAX_OPF_FILE_BYTES = 5 * 1024 * 1024;
 
 const NON_AUTHOR_OPF_ROLES = new Set([
@@ -325,7 +325,18 @@ export async function readZipEntryText(
   if ((entry.flags & 0x01) !== 0) {
     throw new Error("Encrypted EPUB archive is not supported");
   }
-  if (entry.uncompressedSize > MAX_METADATA_ENTRY_BYTES) {
+  if (
+    !Number.isSafeInteger(entry.uncompressedSize) ||
+    !Number.isSafeInteger(entry.compressedSize) ||
+    entry.uncompressedSize < 0 ||
+    entry.compressedSize < 0
+  ) {
+    throw new Error("Corrupt ZIP/EPUB entry size");
+  }
+  if (
+    entry.uncompressedSize > MAX_METADATA_ENTRY_BYTES ||
+    entry.compressedSize > MAX_METADATA_ENTRY_BYTES
+  ) {
     throw new Error("EPUB metadata entry exceeds safe size limit");
   }
   if (entry.localHeaderOffset + 30 > blob.size) {

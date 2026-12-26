@@ -4926,13 +4926,14 @@ def _widen_goodreads_shelf_items_multi_tracker_migration(con: sqlite3.Connection
     )
 
     has_source = "source" in existing_names
-    inner_cols = ["shelf"]
+    inner_cols = ["id", "shelf"]
     if has_source:
         inner_cols.append("source")
     inner_cols.extend(
         ["title", "author", "isbn", "openlibrary_work_id", "added_at", "updated_at", *extra_quoted]
     )
     outer_select_cols = [
+        "id",
         "shelf",
         (
             f"CASE WHEN source IN {allowed_sources_sql} THEN source ELSE 'legacy' END"
@@ -4948,6 +4949,7 @@ def _widen_goodreads_shelf_items_multi_tracker_migration(con: sqlite3.Connection
         *extra_quoted,
     ]
     target_cols = [
+        "id",
         "shelf",
         "source",
         "title",

@@ -381,3 +381,44 @@ def test_migration_90_widens_goodreads_shelf_items_for_calibre_db_and_epub_metad
             ("epub_metadata", "EPUB Shelf Book"),
             ("goodreads_csv", "Preserved Book"),
         ]
+
+
+def test_migration_90_preserves_sparse_shelf_item_ids_across_repeated_startups(
+    monkeypatch,
+):
+    full_migrations = list(MIGRATIONS)
+    pre_90_migrations = [
+        entry
+        for entry in full_migrations
+        if entry[0] < CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_VERSION
+    ]
+    monkeypatch.setattr(db_module, "MIGRATIONS", pre_90_migrations)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        con.execute(
+            "INSERT INTO goodreads_shelf_items (id, shelf, source, title, author) "
+            "VALUES (44, 'to-read', 'custom_csv', 'Sparse Custom Book', 'Author One')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items (id, shelf, source, title, author) "
+            "VALUES (107, 'currently-reading', 'goodreads_csv', 'Sparse Goodreads Book', 'Author Two')"
+        )
+        con.commit()
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    # Run two full startups to verify sparse IDs survive both migration and subsequent startup.
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        rows = con.execute(
+            "SELECT id, shelf, source, title, author FROM goodreads_shelf_items ORDER BY id ASC"
+        ).fetchall()
+        assert [
+            (r["id"], r["shelf"], r["source"], r["title"], r["author"]) for r in rows
+        ] == [
+            (44, "to-read", "custom_csv", "Sparse Custom Book", "Author One"),
+            (107, "currently-reading", "goodreads_csv", "Sparse Goodreads Book", "Author Two"),
+        ]
+

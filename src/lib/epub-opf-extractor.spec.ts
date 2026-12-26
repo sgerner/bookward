@@ -2,6 +2,7 @@ import { deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import {
   EPUB_METADATA_PAYLOAD_FORMAT,
+  MAX_METADATA_ENTRY_BYTES,
   buildEpubMetadataUploadFile,
   extractEpubOpfBatch,
   extractMetadataFromEpubBlob,
@@ -354,5 +355,45 @@ describe("epub-opf-extractor", () => {
     const hello = entries.get("hello.txt");
     expect(hello).toBeDefined();
     expect(await readZipEntryText(blob, hello!)).toBe("world");
+  });
+
+  it("bounds compressedSize before reading entry payload into an ArrayBuffer for stored and deflated entries", async () => {
+    const oversizedCompressed = MAX_METADATA_ENTRY_BYTES + 1;
+    let sliceCalls = 0;
+    const fakeBlob = {
+      size: oversizedCompressed + 1024,
+      slice() {
+        sliceCalls += 1;
+        throw new Error(
+          "blob.slice should not be called for oversized compressedSize",
+        );
+      },
+    } as unknown as Blob;
+
+    for (const compressionMethod of [0, 8]) {
+      await expect(
+        readZipEntryText(fakeBlob, {
+          name: "OEBPS/content.opf",
+          flags: 0,
+          compressionMethod,
+          compressedSize: oversizedCompressed,
+          uncompressedSize: 128,
+          localHeaderOffset: 0,
+        }),
+      ).rejects.toThrow("EPUB metadata entry exceeds safe size limit");
+    }
+    expect(sliceCalls).toBe(0);
+
+    await expect(
+      readZipEntryText(fakeBlob, {
+        name: "OEBPS/content.opf",
+        flags: 0,
+        compressionMethod: 8,
+        compressedSize: -1,
+        uncompressedSize: 128,
+        localHeaderOffset: 0,
+      }),
+    ).rejects.toThrow("Corrupt ZIP/EPUB entry size");
+    expect(sliceCalls).toBe(0);
   });
 });
