@@ -51,6 +51,11 @@ AMAZON_DIGESTS = {
     "Books.csv.gz": "28c5104d0c2f7a7e842da3431606e21a245d8fb317e3434cd20b5c5a7b521615",
     "meta_Books.jsonl.gz": "d41f2348d3e0f3099d2a7ee45b304970282199f92a7ccdfe8ba4b1f753009a10",
 }
+BOOKCROSSING_DIGESTS = {
+    "Books.csv": "8a406befc83452ab2dded8050dec47bccb6aa8110edb2512b62d8402f1a3d8dd",
+    "Ratings.csv": "fbb819408aa8d42e7675200b26d48d66660b6e712bbd82585e5b564053d29de9",
+}
+
 
 def goodbooks(directory, phase):
     topics = edition_topics(directory)
@@ -74,14 +79,47 @@ def amazon_phase(identifier: str) -> str:
     return "development" if bucket < 51 else "validation" if bucket < 102 else "test"
 
 
-def amazon(directory, phase):
-    for name, digest in AMAZON_DIGESTS.items():
+def _verify_release(directory, digests):
+    for name, digest in digests.items():
         with (directory / name).open("rb") as handle:
             value = sha256()
             for block in iter(lambda: handle.read(1024 * 1024), b""):
                 value.update(block)
         if value.hexdigest() != digest:
-            raise ValueError(f"Unexpected Amazon Reviews 2023 release for {name}")
+            raise ValueError(f"Unexpected public dataset release for {name}")
+
+
+def bookcrossing(directory, phase):
+    """External test only. Zero marks implicit feedback. There are no review dates."""
+    if phase != "test":
+        raise ValueError("Book-Crossing is reserved for testing")
+    _verify_release(directory, BOOKCROSSING_DIGESTS)
+    histories = defaultdict(list)
+    with (directory / "Ratings.csv").open(encoding="utf-8", newline="") as handle:
+        rows = csv.reader(handle)
+        next(rows)
+        for identifier, key, rating in rows:
+            if 1 <= int(rating) <= 10:
+                histories[identifier].append((None, key, int(rating) / 2))
+    # Shuffle each reader's history independently of the scores, ISBN
+    # order in the file, and tie-breaking order in the candidate pool.
+    selected = []
+    for reader in sorted(histories, key=reader_key):
+        if len(histories[reader]) >= 49:
+            selected.append(sorted(histories[reader], key=lambda e: reader_key(f"bx:{reader}:{e[1]}")))
+    wanted = {key for history in selected for _, key, _ in history}
+    catalog = {}
+    with (directory / "Books.csv").open(encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            key = row["ISBN"]
+            title, author = row["Book-Title"].strip(), row["Book-Author"].strip()
+            if key in wanted and title and author:
+                catalog[key] = {"title": title, "author": author, "genres": [], "description": ""}
+    return selected, catalog
+
+
+def amazon(directory, phase):
+    _verify_release(directory, AMAZON_DIGESTS)
     histories = {}
     with gzip.open(directory / "Books.csv.gz", "rt", encoding="utf-8", newline="") as handle:
         rows = csv.reader(handle)
@@ -300,7 +338,7 @@ def ordering_metrics(labels, ranked, vectors, unfamiliar, unsupported):
     ideal = np.sort(gain)[::-1][:TOP] @ weights
     metrics = {
         "auc_4plus": _auc(labels >= 4, scores),
-        "auc_avoid_1_2": _auc(labels >= 3, scores),
+        "auc_avoid_1_2": _auc(labels > 2, scores),
         "auc_5": _auc(labels == 5, scores),
         "auc_4plus_new_author": _auc(labels[unfamiliar] >= 4, scores[unfamiliar]),
         "auc_4plus_no_reference": _auc(labels[unsupported] >= 4, scores[unsupported]),
@@ -692,7 +730,8 @@ def evaluate(samples, catalog, model, use_subjects, bootstrap, proxy=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dataset", choices=["goodbooks", "amazon"])
+    loaders = {"goodbooks": goodbooks, "amazon": amazon, "bookcrossing": bookcrossing}
+    parser.add_argument("dataset", choices=loaders)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--phase", choices=["development", "validation", "test"], default="development")
     parser.add_argument("--history", type=int, nargs="+", default=[5, 25, 100])
@@ -713,6 +752,10 @@ def main():
     args = parser.parse_args()
     if args.readers < 1 or args.bootstrap < 0 or min(args.history) < 1:
         parser.error("Invalid reader, history or bootstrap count")
+    if args.dataset == "bookcrossing":
+        if args.phase != "test":
+            parser.error("Book-Crossing requires --phase test")
+        args.no_read_subjects = True
     if args.retrieval and (args.bge_cache or args.qwen):
         parser.error("--retrieval does not use an embedding model")
     if args.compare_ease and (args.dataset != "goodbooks" or not args.retrieval):
@@ -722,7 +765,7 @@ def main():
         or (args.dataset == "amazon" and args.since_year != 2018)
     ):
         parser.error("--reader-audit requires --phase test --history 25, no proxy and --since-year 2018 on Amazon")
-    if args.catalog_proxy and (args.dataset != "amazon" or args.similar is not None):
+    if args.catalog_proxy and (args.dataset != "amazon" or args.similar is not None or args.retrieval):
         parser.error("--catalog-proxy requires Amazon ranking or discovery")
     if args.similar is not None and (args.bge_cache or args.qwen or not 1 <= args.similar <= min(args.history)):
         parser.error("--similar requires local word matching and 1 to --history seeds")
@@ -746,7 +789,7 @@ def main():
             model_name="BAAI/bge-small-en-v1.5", cache_dir=str(args.bge_cache),
             local_files_only=True, threads=2,
         )
-    histories, catalog = (goodbooks if args.dataset == "goodbooks" else amazon)(args.directory, args.phase)
+    histories, catalog = loaders[args.dataset](args.directory, args.phase)
     result = {
         "dataset": args.dataset, "phase": args.phase, "since_year": args.since_year,
         "embedding": None if args.retrieval else embedding,
@@ -761,7 +804,7 @@ def main():
         result["embedding_digest"] = QWEN_DIGEST
     with threadpool_limits(limits=1):
         ease = full_ease(args.directory) if args.compare_ease else None
-        if args.reader_audit:
+        if args.reader_audit and args.dataset != "bookcrossing":
             previous_limit = 3000 if args.dataset == "goodbooks" else 2500
             groups = {25: list(audit_cases(histories, catalog, args.readers, since, previous_limit))}
         else:

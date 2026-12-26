@@ -2,6 +2,7 @@
 
 import csv
 import gzip
+from hashlib import sha256
 from pathlib import Path
 import random
 import sys
@@ -35,6 +36,39 @@ def test_reader_splits_are_disjoint_and_reproducible(monkeypatch):
     ):
         monkeypatch.setattr(goodbooks_data, "reader_key", lambda _, i=bucket: bytes([i]))
         assert goodbooks_data.partition("reader") == name
+
+
+def test_bookcrossing_uses_explicit_ratings_and_no_other_user_data(monkeypatch, tmp_path):
+    books = tmp_path / "Books.csv"
+    ratings = tmp_path / "Ratings.csv"
+    books.write_text("ISBN,Book-Title,Book-Author\n" + "".join(
+        f"{i},Title {i},Writer {i}\n" for i in range(51)
+    ))
+
+    def load(stars):
+        ratings.write_text("User-ID,ISBN,Book-Rating\n" + "".join(
+            f"{reader},{i},{rating}\n" for reader in ("a", "b")
+            for i, rating in enumerate(stars)
+        ))
+        for path in (books, ratings):
+            monkeypatch.setitem(study.BOOKCROSSING_DIGESTS, path.name, sha256(path.read_bytes()).hexdigest())
+        return study.bookcrossing(tmp_path, "test")
+
+    histories, catalog = load([*range(1, 11)] * 5 + [0])
+    assert len(histories) == 2 and all(len(h) == 50 for h in histories)
+    assert all(stamp is None and stars == (int(key) % 10 + 1) / 2 for stamp, key, stars in histories[0])
+    assert "50" not in catalog
+    assert catalog["0"] == {"title": "Title 0", "author": "Writer 0", "description": "", "genres": []}
+    order = [[k for _, k, _ in h] for h in histories]
+    assert order[0] != order[1]
+    relabeled, _ = load([1] * 50 + [0])
+    assert [[k for _, k, _ in h] for h in relabeled] == order
+    assert load([1] * 48 + [0] * 3)[0] == []
+    with pytest.raises(ValueError, match="reserved"):
+        study.bookcrossing(tmp_path, "development")
+    ratings.write_text("different release")
+    with pytest.raises(ValueError, match="Ratings.csv"):
+        study.bookcrossing(tmp_path, "test")
 
 
 def test_goodbooks_tags_preserve_multiword_subjects_and_deduplicate_aliases(monkeypatch, tmp_path):
