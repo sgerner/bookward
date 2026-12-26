@@ -1,0 +1,60 @@
+# Optional LLM taste profile
+
+LLM taste context is off by default. It applies only when the existing Claude
+scoring path is configured with `ANTHROPIC_API_KEY` and `LLM_SCORING_MODEL`.
+Enable it explicitly with `LLM_TASTE_ENABLED=true` in Compose, or
+`AFTERWORD_LLM_TASTE_ENABLED=true` for a standalone engine. The provider model
+and existing monthly spending limit stay the same.
+
+When enabled, Bookward rebuilds a compact profile locally from eligible ratings,
+current save/reject decisions and verified catalog subjects. It uses shrinkage
+toward the reader's average, separates distinct topics, and records same-topic
+high/low rating examples and counterexamples. The derived profile is not stored
+separately. Raw personal notes and unrelated identity fields are not queried or
+sent. The prompt contains the compact topic evidence, a few locally selected
+reader examples for each candidate, and the candidate's existing title, author,
+year, genres and description. The same profile prefix is cacheable across the
+batches in one scoring job. Batches of up to 20 candidates keep the inline
+evidence format and share its 12,000-character allowance evenly. Larger batches
+list each candidate's relevant evidence IDs beside that candidate and render
+the selected reader examples once in a shared table within the same
+12,000-character evidence allowance. An asterisk marks a matching author.
+When both a favorite and a dislike are relevant, the table prioritizes
+that contrast for each book. If space is tight it drops optional topic
+labels before shortening titles further. Repeated examples share one row.
+If an unusually large batch cannot
+fit the references and table, Bookward uses compact inline evidence instead.
+It leaves a book's evidence empty when no relevant examples exist. Output
+reservations include room for
+[thinking tokens](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-sonnet-5-6),
+with up to 16,000 tokens for a full batch. Actual usage replaces the reservation on
+a completed request. A timed-out request can still be billed, so its reservation
+is retained. An incomplete response is logged with token counts, excluding the
+reader's prompt and response.
+
+Taste predictions use a separate, versioned cache policy marker. This prompt
+layout is `taste-v2`; enabling or disabling the setting changes which
+predictions the next scoring pass uses. The first run
+under a different model or prompt can **charge for the entire eligible pool**
+over successive batches. The existing small-run throttle and shared monthly
+limit still apply. A score can temporarily lose its LLM adjustment while that
+policy's prediction is pending. Switching back reuses still-current predictions
+from the original policy. Removing a book or correcting its identity clears
+all of its predictions. Clearing reading history clears the cache.
+
+Run the normal scoring job after a configuration change if you want
+materialized scores refreshed immediately. A successful scheduled sync also
+detects the change. The engine does not call the scoring provider while serving
+a recommendation request.
+
+The offline prompt and cache checks use mocked provider responses:
+
+```bash
+UV_PYTHON=3.12 uv run --project engine --locked pytest -q \
+  engine/tests/test_llm_taste.py engine/tests/test_llm_scoring.py
+```
+
+These tests cover prompt bounds, rating contrasts, counterexamples, policy
+separation and spending reservations. The [local prompt evaluation](reader-prompt-evaluation.md)
+uses public histories and a different model. Its results cannot establish a
+quality gain for a hosted provider.

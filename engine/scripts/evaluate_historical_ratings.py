@@ -23,7 +23,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from afterword_engine.book_reference import REFERENCE_SHA256, configured_book_reference
 from afterword_engine.identity import ReadIdentityIndex
 from afterword_engine.lexical import uses_local_words, uses_semantic_model
+from afterword_engine.open_catalog import CATALOG_SHA256, SUBJECTS_SHA256, configured_open_catalog
 from afterword_engine.ranking import rank_candidates
+from afterword_engine.reader_model import MODEL_SHA256, configured_reader_model
 from evaluate_ranking import (
     HISTORY_MODES,
     baseline,
@@ -37,6 +39,19 @@ from evaluate_ranking import (
 # Hold out that entire day too. A current catalog snapshot cannot establish
 # which read subjects were verified when each historical decision was made.
 REFERENCE_RELEASE_DAY = date(2017, 9, 19)
+# The combined index needs the later Open Library identity and ambiguity
+# checks, even for the pre-2020 Seattle topics. Use the verified build day.
+CATALOG_BUILD_DAY = date(2026, 12, 26)
+POLICIES = ("v5", "v6")
+COVERAGE_METRICS = (
+    "book_reference_work_match",
+    "reader_model_adjustment",
+    "catalog_available",
+    "open_catalog_work_match",
+    "reader_interest_adjustment",
+    "reader_interest_catalog_evidence",
+    "library_subject_evidence",
+)
 
 
 def whole_day_cuts(records, min_history=100):
@@ -64,8 +79,11 @@ def whole_day_cuts(records, min_history=100):
 def replay(
     records, min_history=100, *, history_mode="expanding", cuts=None,
     exact_words=False, semantic_interests=False, book_reference=None,
+    policy="v6", reader_model=None, open_catalog=None, coverage=None, retrospective_catalog=False,
 ):
     """A target day's reads and cross-split duplicate editions never enter its history."""
+    if policy not in POLICIES:
+        raise ValueError(f"Unsupported policy {policy!r}; expected one of {POLICIES}")
     if history_mode not in HISTORY_MODES:
         raise ValueError(f"Unsupported history_mode {history_mode!r}; expected one of {HISTORY_MODES}")
     if min_history < 1:
@@ -74,6 +92,11 @@ def replay(
     items = [row[1] for row in records]
     vectors = np.stack([row[2] for row in records])
     n = len(records)
+    if coverage is not None:
+        for name in COVERAGE_METRICS:
+            values = coverage.setdefault(name, np.zeros(n, dtype=bool))
+            if len(values) != n:
+                raise ValueError(f"coverage[{name!r}] must have one value per record")
     if history_mode == "frozen-prefix" and cuts is None:
         _, cuts = whole_day_cuts(records, min_history=min_history)
     current = np.full(n, np.nan)
@@ -103,13 +126,58 @@ def replay(
                 for item in items[start:stop]
             ]
             reference = book_reference if dates[start] > REFERENCE_RELEASE_DAY else None
+            model = (
+                reader_model
+                if policy == "v6" and reference is not None and dates[start] > REFERENCE_RELEASE_DAY
+                else None
+            )
+            catalog = (
+                open_catalog if policy == "v6" and (retrospective_catalog or dates[start] > CATALOG_BUILD_DAY)
+                else None
+            )
+            rank_options = {
+                "exact_words": exact_words,
+                "semantic_interests": semantic_interests,
+                "book_reference": reference,
+            }
+            if policy == "v6":
+                rank_options.update(
+                    reader_model=model,
+                    open_catalog=catalog,
+                    reader_interests=True,
+                )
             history_vectors, query_vectors = vectors[:history_end], vectors[start:stop]
             query_index = ReadIdentityIndex.from_reads(query)
+
+            def record_coverage(target_indices, scored_rows):
+                if coverage is None:
+                    return
+                by_id = {row["id"]: row for row in scored_rows}
+                for target_index in target_indices:
+                    item = items[target_index]
+                    scored = by_id[item["id"]]
+                    coverage["catalog_available"][target_index] = catalog is not None
+                    reference_signal = scored.get("book_reference")
+                    if reference_signal and reference_signal.get("match") == "work":
+                        coverage["book_reference_work_match"][target_index] = True
+                    if reference_signal and "v5_points" in reference_signal:
+                        coverage["reader_model_adjustment"][target_index] = True
+                    interest_signal = scored.get("reader_interest")
+                    if interest_signal is not None:
+                        coverage["reader_interest_adjustment"][target_index] = True
+                        if interest_signal.get("catalog"):
+                            coverage["reader_interest_catalog_evidence"][target_index] = True
+                        if interest_signal.get("library"):
+                            coverage["library_subject_evidence"][target_index] = True
+                    if catalog is not None and catalog.match(item) is not None:
+                        coverage["open_catalog_work_match"][target_index] = True
+
             if not any(query_index.matches(item) for item in history):
                 ranked = rank_candidates(
                     history, history_vectors, query, query_vectors,
-                    exact_words=exact_words, semantic_interests=semantic_interests, book_reference=reference,
+                    **rank_options,
                 )
+                record_coverage(range(start, stop), ranked)
                 by_id = {row["id"]: float(row["score"]) for row in ranked}
                 current[start:stop] = [by_id[item["id"]] for item in query]
                 earlier[start:stop] = baseline(history, history_vectors, query, query_vectors)
@@ -125,8 +193,9 @@ def replay(
                         q_vec = query_vectors[offset : offset + 1]
                         ranked = rank_candidates(
                             sub_history, sub_vectors, [q_item], q_vec,
-                            exact_words=exact_words, semantic_interests=semantic_interests, book_reference=reference,
+                            **rank_options,
                         )
+                        record_coverage([start + offset], ranked)
                         current[start + offset] = float(ranked[0]["score"])
                         earlier[start + offset] = float(
                             baseline(sub_history, sub_vectors, [q_item], q_vec)[0]
@@ -253,21 +322,46 @@ def raw_ranking_metrics(ratings, scores):
     }
 
 
-def evaluate(records, *, history_mode="expanding", min_history=100, exact_words=False, semantic_interests=False, book_reference=None):
+def _coverage_summary(indices, usable, coverage):
+    scored = np.asarray(indices, dtype=np.int64)
+    scored = scored[usable[scored]]
+    total = int(len(scored))
+    return {
+        "scored_targets": total,
+        **{
+            name: {
+                "count": int(coverage[name][scored].sum()),
+                "fraction": float(coverage[name][scored].mean()) if total else None,
+            }
+            for name in COVERAGE_METRICS
+        },
+    }
+
+
+def evaluate(
+    records, *, history_mode="expanding", min_history=100, exact_words=False,
+    semantic_interests=False, book_reference=None, policy="v6", reader_model=None,
+    open_catalog=None, retrospective_catalog=False,
+):
+    if policy not in POLICIES:
+        raise ValueError(f"Unsupported policy {policy!r}; expected one of {POLICIES}")
     if history_mode not in HISTORY_MODES:
         raise ValueError(f"Unsupported history_mode {history_mode!r}; expected one of {HISTORY_MODES}")
     if min_history < 1:
         raise ValueError("min_history must be at least 1")
     _, (train_stop, validation_stop) = whole_day_cuts(records, min_history=min_history)
+    coverage = {name: np.zeros(len(records), dtype=bool) for name in COVERAGE_METRICS}
     ratings, current, earlier, prior_mean, prior_median = replay(
         records,
         min_history=min_history,
         history_mode=history_mode,
         cuts=(train_stop, validation_stop),
         exact_words=exact_words, semantic_interests=semantic_interests,
-        book_reference=book_reference,
+        book_reference=book_reference, policy=policy, reader_model=reader_model,
+        open_catalog=open_catalog, coverage=coverage, retrospective_catalog=retrospective_catalog,
     )
     usable = np.isfinite(current)
+    catalog_targets = int((coverage["catalog_available"] & usable).sum())
     train = np.flatnonzero(usable & (np.arange(len(records)) < train_stop))
     validation = np.arange(train_stop, validation_stop)
     test = np.arange(validation_stop, len(records))
@@ -307,16 +401,42 @@ def evaluate(records, *, history_mode="expanding", min_history=100, exact_words=
         "optional frozen-prefix split history (non-default sensitivity)"
     )
     return {
+        "policy": policy,
         "history_mode": history_mode,
         "protocol": protocol,
         "exact_word_similarity": exact_words,
         "semantic_interests": semantic_interests,
         "reference_sha256": REFERENCE_SHA256 if book_reference is not None else None,
         "reference_after_day": REFERENCE_RELEASE_DAY.isoformat() if book_reference is not None else None,
+        "reader_model_sha256": MODEL_SHA256
+        if policy == "v6" and book_reference is not None and reader_model is not None else None,
+        "open_catalog_sha256": CATALOG_SHA256 if catalog_targets else None,
+        "library_subjects_sha256": SUBJECTS_SHA256
+        if catalog_targets and getattr(open_catalog, "library", None) is not None else None,
+        "local_features": {
+            "reader_model": policy == "v6" and book_reference is not None and reader_model is not None,
+            "open_catalog": catalog_targets > 0,
+            "catalog_available_targets": catalog_targets,
+            "catalog_after_day": CATALOG_BUILD_DAY.isoformat()
+            if policy == "v6" and open_catalog is not None and not retrospective_catalog else None,
+            "retrospective_catalog": policy == "v6" and open_catalog is not None and retrospective_catalog,
+            "reader_interests": policy == "v6" and (exact_words or semantic_interests),
+            "reader_model_after_day": REFERENCE_RELEASE_DAY.isoformat()
+            if policy == "v6" and book_reference is not None and reader_model is not None else None,
+        },
+        "coverage": {
+            "all_scored": _coverage_summary(np.arange(len(records)), usable, coverage),
+            "train": _coverage_summary(np.arange(train_stop), usable, coverage),
+            "validation": _coverage_summary(np.arange(train_stop, validation_stop), usable, coverage),
+            "test": _coverage_summary(np.arange(validation_stop, len(records)), usable, coverage),
+        },
         "score_definitions": {
             "current": (
-                "Current rank_candidates applied to historical read records, without present-day catalog "
-                "enrichment, source weights, paid predictions, or later save and pass decisions."
+                f"The selected local {policy} rank_candidates policy applied to historical read records. "
+                "v5 uses the base ranker and, when enabled, the public work reference. v6 adds a calibrated "
+                "reader model after the reference release and an additional reader-interest adjustment, "
+                "optionally enriched by the bundled public catalogs. Neither policy uses provider "
+                "predictions, source weights, or later save and pass decisions."
             ),
             "earlier": "Original pre-neighborhood scorer from evaluate_ranking.baseline.",
         },
@@ -352,13 +472,26 @@ def evaluate(records, *, history_mode="expanding", min_history=100, exact_words=
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Uses only cached read embeddings and bundled local ranking resources; it never calls an embedding or scoring provider.",
+    )
     parser.add_argument("corpus", type=Path)
     parser.add_argument("--backend")
     parser.add_argument("--model")
     parser.add_argument(
+        "--policy",
+        choices=POLICIES,
+        default="v6",
+        help="Historical ranker policy: v6 local features (default) or reproducible v5 base policy",
+    )
+    parser.add_argument(
         "--without-community-ratings", action="store_true",
-        help="Omit the bundled public reference even when enabled in the engine",
+        help="Omit the public rating reference, learned model and public catalog metadata",
+    )
+    parser.add_argument(
+        "--retrospective-catalog", action="store_true",
+        help="Transfer today's public catalog evidence to older decisions, including dates before its creation",
     )
     parser.add_argument(
         "--history-mode",
@@ -378,11 +511,25 @@ def main():
     records, pair, excluded = prepare(
         load_corpus(args.corpus), args.backend, args.model, min_history=args.min_history
     )
-    result = evaluate(
-        records, history_mode=args.history_mode, min_history=args.min_history,
-        exact_words=uses_local_words(*pair), semantic_interests=uses_semantic_model(*pair),
-        book_reference=None if args.without_community_ratings else configured_book_reference(),
-    )
+    book_reference = None if args.without_community_ratings else configured_book_reference()
+    reader_model = None
+    open_catalog = None
+    if args.policy == "v6" and not args.without_community_ratings:
+        reader_model = configured_reader_model()
+        open_catalog = configured_open_catalog()
+    evaluation_options = {
+        "history_mode": args.history_mode,
+        "min_history": args.min_history,
+        "exact_words": uses_local_words(*pair),
+        "semantic_interests": uses_semantic_model(*pair),
+        "book_reference": book_reference,
+        "policy": args.policy,
+    }
+    if args.policy == "v6":
+        evaluation_options.update(
+            reader_model=reader_model, open_catalog=open_catalog, retrospective_catalog=args.retrospective_catalog,
+        )
+    result = evaluate(records, **evaluation_options)
     result.update({"backend": pair[0], "model": pair[1], "works": len(records), "excluded": excluded})
     print(json.dumps(result, indent=2))
 

@@ -102,6 +102,8 @@ class RatingPreferences:
         use_interests: bool = False,
         semantic: bool = False,
         stronger_dislike: bool = False,
+        exclude_store_labels: bool = False,
+        repeat_author_scale: float = 0.0,
     ) -> tuple[float, str]:
         """Pool signed deviations, removing the target from every sufficient statistic."""
         size = len(ratings) - len(excluded)
@@ -122,6 +124,12 @@ class RatingPreferences:
             signs = {_interest(ratings[i]) for i in author_indices}
             if 1 in signs and -1 not in signs and not caution:
                 author_points += 3 if semantic else 6
+                # A repeated choice can matter even when the reader gives
+                # nearly every book the same rating. Require consistent likes
+                # at least as strong on average as this reader's usual rating.
+                if repeat_author_scale and len(author_indices) >= 2 and signs == {1} and author >= -1e-9:
+                    repeats = min(3.0, math.log2(1 + len(author_indices)))
+                    author_points += (1 if semantic else 2) * repeat_author_scale * repeats
             elif signs == {-1}:
                 author_points -= 4
         series_points = 0.0
@@ -148,6 +156,9 @@ class RatingPreferences:
         if self.totals:
             labels = candidate.get("genres") or candidate.get("catalog_subjects")
             keys = preference_subjects(labels)
+            if exclude_store_labels:
+                for store in ("kindle store", "kindle ebooks", "kindle unlimited"):
+                    keys.pop(store, None)
             topic_count = len(keys)
             for key, label in keys.items():
                 count, total, support = self.totals.get(key, (0, 0.0, 0))

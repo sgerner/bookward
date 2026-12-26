@@ -158,3 +158,134 @@ def test_only_verified_later_outcomes_can_trigger_a_replay(monkeypatch):
     for facet in audit.FACETS:
         assert report[facet]["excluded"] == {"unverified_timing": 2}
         assert report[facet]["labeled_impressions"] == 0
+
+
+def test_prediction_ablations_replay_verified_components_without_mutating_archive(monkeypatch):
+    decision = {"policy": {"version": audit.V5_SCORING_POLICY_VERSION}, "candidate_inputs": [
+        {"id": 1, "llm_predicted_rating": 4.2, "llm_save_chance": 75,
+         "llm_rating_adjustment": 30, "llm_save_adjustment": 25, "llm_adjustment": 45},
+        {"id": 2, "llm_predicted_rating": 4, "llm_adjustment": 12},
+    ]}
+    batch = {"capture_status": "complete", "decision": decision, "candidate_links": [
+        {"candidate_id": 1, "identity_hash": "one"}, {"candidate_id": 2, "identity_hash": "two"},
+    ]}
+    monkeypatch.setattr(audit, "load_scoring_batch", lambda *_: batch)
+    seen = []
+
+    def replay(record, **kwargs):
+        if "decision" in record:
+            return {"verification": {"matches_archived": True}, "v4_base_scores": {1: 40, 2: 40},
+                    "candidate_outputs": [{"candidate_id": 1, "base_score": 95}, {"candidate_id": 2, "base_score": 62}]}
+        seen.append([item["llm_adjustment"] for item in record["candidate_inputs"]])
+        return {"candidate_outputs": [{"candidate_id": item["id"], "base_score": round(min(100, 50 + item["llm_adjustment"]), 1)} for item in record["candidate_inputs"]]}
+
+    monkeypatch.setattr(audit, "replay_scoring_batch", replay)
+    scores, _ = audit._batch_scores(None, "batch")
+    assert seen == [[0, 0], [0, 0], [29.99, 0], [30.01, 0], [24.99, 0], [25.01, 0]]
+    assert scores[(1, "one")]["rating_available"] and scores[(1, "one")]["save_available"]
+    assert not scores[(2, "two")]["rating_available"]
+    assert scores[(1, "one")]["rating_only"] == 80
+    assert decision["candidate_inputs"][0]["llm_adjustment"] == 45
+
+
+def test_completion_is_not_a_pass_and_missing_outcomes_are_not_negative(monkeypatch):
+    rows = [_row(i) for i in range(1, 5)]
+    rows[0]["observed_outcomes"] = [{"label_kind": "completed_unrated", "label": .75, "attributed_at": "2026-01-02"}]
+    rows[1]["observed_outcomes"] = [{"label_kind": "dnf", "label": 0, "attributed_at": "2026-01-02"}]
+    rows[2]["observed_outcomes"] = [{"label_kind": "reject", "label": 0, "attributed_at": "2026-01-02"}]
+    rows[3]["observed_outcomes"] = []
+    monkeypatch.setattr(audit, "load_decision_evidence", lambda con, run, **kw: _run(int(run.split("-")[-1])))
+    monkeypatch.setattr(audit, "_batch_scores", lambda *_: ({(i, f"private-key-{i}"): (30, 40) for i in range(1, 5)}, "missing"))
+    observations, _ = audit.extract_observations(None, rows)
+    assert [r["label"] for r in observations["completion_vs_dnf"]] == [1, 0]
+    assert len(observations["save_vs_pass"]) == 1
+    assert not observations["rating_4plus"]
+
+
+def test_prediction_comparisons_use_paired_coverage_and_guard_small_samples(monkeypatch):
+    monkeypatch.setattr(audit.evaluation, "DEFAULT_BOOTSTRAP_ITERATIONS", 20)
+    rows = [{"run_id": i, "label": i % 2, "confidence": 1, "propensity": 1,
+             "rating_available": True, "save_available": i < 100,
+             "neither": 50, "rating_only": i % 2, "save_only": 50, "v5": i % 2,
+             "predicted_rating": 4, "save_chance": 50} for i in range(200)]
+    summary = audit._facet_summary(rows, {}, "rating_4plus")
+    assert summary["prediction_ablation"]["rating"]["ips_auc"]["delta"] == .5
+    assert summary["prediction_ablation"]["joint"]["labeled_impressions"] == 100
+    assert "ips_auc" not in summary["prediction_ablation"]["joint"]
+    assert summary["prediction_diagnostics"]["mean_prediction"] == 4
+    assert "brier" not in summary["prediction_diagnostics"]
+
+
+def test_scoring_capture_must_precede_the_exposure(monkeypatch):
+    row = _row(1)
+    monkeypatch.setattr(audit, "load_decision_evidence", lambda *_args, **_kw: _run(1))
+    pair = {"v4": 40, "v5": 50, "scoring_captured_at": "2026-01-02"}
+    monkeypatch.setattr(audit, "_batch_scores", lambda *_: ({(1, "private-key-1"): pair}, "missing"))
+    result = audit.compare(None, [row])
+    assert result["rating_4plus"]["excluded"] == {"unverified_scoring_time": 1}
+    pair["scoring_captured_at"] = "2025-12-31"
+    result = audit.compare(None, [row])
+    assert result["rating_4plus"]["labeled_impressions"] == 1
+
+
+def test_save_probability_calibration_is_weighted(monkeypatch):
+    rows = [{"run_id": i, "label": i % 2, "confidence": 1, "propensity": 1,
+             "save_available": True, "save_chance": 80 if i % 2 else 20} for i in range(200)]
+    result = audit._prediction_diagnostics(rows, "save_vs_pass")
+    assert result["effective_sample_size"] == 200
+    assert result["mean_prediction"] == 50
+    assert result["observed_positive_rate"] == .5
+    assert result["brier"] == pytest.approx(.04)
+
+
+def test_report_reads_a_private_copy_and_cleans_it(tmp_path, monkeypatch):
+    import sqlite3
+
+    source = tmp_path / "backup.sqlite"
+    with sqlite3.connect(source) as con:
+        con.execute("CREATE TABLE example (value INTEGER)")
+    original = source.read_bytes()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(audit.tempfile, "tempdir", str(scratch))
+    result = audit.report(source)
+    assert result["discovery_impressions"] == 0
+    assert source.read_bytes() == original
+    assert list(scratch.iterdir()) == []
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["backup.sqlite", "scratch"]
+
+
+def test_actual_scoring_archive_can_be_replayed_for_ablations(tmp_path):
+    import asyncio
+    from afterword_engine.config import settings
+    from afterword_engine.database import connect, initialize
+    from afterword_engine.scoring import score_all
+    from test_scoring_evidence import _CachedEmbedder, _create_production_shape
+
+    settings.db = str(tmp_path / "archive.sqlite")
+    initialize()
+    _, _, _, candidate = _create_production_shape(settings.db)
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with connect() as con:
+        batch = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (candidate,)).fetchone()[0]
+        scores, _ = audit._batch_scores(con, batch)
+    result = next(iter(scores.values()))
+    assert result["neither"] == result["v5"]
+    assert not result["rating_available"] and not result["save_available"]
+
+
+def test_unlabeled_coverage_and_nonempty_wal_are_not_silently_ignored(tmp_path, monkeypatch):
+    rows = [_row(1), _row(2)]
+    rows[1]["observed_outcomes"] = []
+    monkeypatch.setattr(audit, "load_decision_evidence", lambda con, run, **kw: _run(int(run.split("-")[-1])))
+    monkeypatch.setattr(audit, "_batch_scores", lambda *_: ({(1, "private-key-1"): (30, 40)}, "missing"))
+    result = audit.compare(None, rows)
+    assert result["outcome_coverage"]["rating_4plus"] == {"with_outcome": 1, "without_outcome": 1}
+    snapshot = tmp_path / "snapshot.sqlite"
+    snapshot.write_bytes(b"snapshot")
+    wal = tmp_path / "snapshot.sqlite-wal"
+    wal.write_bytes(b"uncheckpointed")
+    with pytest.raises(ValueError, match="standalone"):
+        audit.report(snapshot)
+    assert snapshot.read_bytes() == b"snapshot"
+    assert wal.read_bytes() == b"uncheckpointed"

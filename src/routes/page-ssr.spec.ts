@@ -129,6 +129,30 @@ describe("+page.svelte URL state & Read history initial render", () => {
     await session.close();
   }, 90_000);
 
+  it("shows pairwise restrictions and visible incompatibility only when deployed", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const raw = createPageData();
+    const renderSettings = async (settings: Record<string, unknown>) => {
+      const data = await load({
+        url: mockPage.url,
+        data: { ...raw, profile: { ...raw.profile, llm_rerank: { ...raw.profile.llm_rerank, ...settings } } } as never,
+      } as never);
+      return render(Page, { props: { data: data as never, form: null } }).body;
+    };
+    const standard = await renderSettings({ pairwise_enabled: false });
+    expect(standard).toContain("connect a cloud provider");
+    expect(standard).not.toContain("Pairwise reranking makes short comparisons");
+    const incompatible = await renderSettings({ pairwise_enabled: true, mode: "cloud" });
+    expect(incompatible).toContain("Pairwise reranking makes short comparisons");
+    expect(incompatible).toContain("These settings are incompatible with pairwise reranking");
+    expect(incompatible).toContain("Choose Ollama mode");
+    expect(incompatible).not.toContain("connect a cloud provider");
+    const local = await renderSettings({ pairwise_enabled: true, mode: "ollama", model: "qwen:7b", api_url: "http://ollama:11434" });
+    expect(local).toContain("local endpoint allowed by the server");
+    expect(local).not.toContain("These settings are incompatible");
+  });
+
   it("renders a status-filtered Past decisions SSR slice before client pagination starts", async () => {
     mockPage.url = new URL("http://bookward.test/?view=decisions&filter=maybe_later");
     mockPage.shallow = null;

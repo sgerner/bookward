@@ -174,6 +174,48 @@ def test_semantic_title_interest_survives_score_archive_and_policy_comparison(da
     assert not verify_scoring_batch_replay(before)["matches_archived"]
 
 
+def test_book_edits_during_embedding_cannot_inherit_scores_vectors_or_hidden_status(database):
+    _, _, _, keep_id = _create_production_shape(database)
+    with transaction() as con:
+        edit_id = _candidate(con, "Before Edit", "A. Author")
+        quality_id = _candidate(con, "Catalog Correction", "J. Johnson")
+        removed_id = _candidate(con, "Since Removed", "D. Author")
+        hidden_id = _candidate(con, "Reading Now", "Current Author")
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,title,author) "
+            "VALUES('currently-reading','Reading Now','Current Author')"
+        )
+
+    class ChangingEmbedder(_CachedEmbedder):
+        async def embed(self, texts):
+            # A refresh can update several rows in the same timestamp tick.
+            with transaction() as con:
+                con.execute("UPDATE candidates SET description='New synopsis' WHERE id=?", (edit_id,))
+                con.execute("UPDATE candidates SET note='Keep me' WHERE id=?", (keep_id,))
+                con.execute("UPDATE candidate_quality SET quality_score=1 WHERE candidate_id=?", (quality_id,))
+                con.execute("DELETE FROM candidates WHERE id IN (?, ?)", (removed_id, hidden_id))
+                con.execute(
+                    "INSERT INTO candidates(id,title,author,normalized_key) VALUES(?,?,?,?)",
+                    (hidden_id, "A Replacement", "Another Author", "replacement"),
+                )
+            return [[0.55, 0.45, 0.35] for _ in texts]
+
+    assert asyncio.run(score_all(embedder=ChangingEmbedder())) == 1
+    with connect() as con:
+        for cid in (edit_id, quality_id, hidden_id):
+            row = con.execute("SELECT status,score,score_batch_id FROM candidates WHERE id=?", (cid,)).fetchone()
+            assert tuple(row) == ("new", 0, None)
+        cached = {
+            row[0] for row in con.execute("SELECT entity_id FROM embeddings WHERE entity_type='candidate'")
+        }
+        assert cached == {keep_id, quality_id}
+        row = con.execute("SELECT status,note,score_batch_id FROM candidates WHERE id=?", (keep_id,)).fetchone()
+        assert row["status"] == "recommended" and row["note"] == "Keep me"
+        batch = load_scoring_batch(con, row["score_batch_id"])
+        assert [item["id"] for item in batch["decision"]["candidate_inputs"]] == [keep_id]
+        assert verify_scoring_batch_replay(batch)["matches_archived"]
+
+
 def test_scoring_job_archives_and_replays_actual_scored_inputs(database):
     rated_id, unrated_id, excluded_id, eligible_id = _create_production_shape(database)
     assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
@@ -992,12 +1034,17 @@ def test_scoring_batch_archives_goodreads_shelves_and_replays_zero_drift(databas
         assert {
             "impression_fatigue.py",
             "llm_reranker.py",
+            "llm_taste.py",
+            "pairwise_cache.py",
+            "reader_model.py",
+            "reader_interests.py",
+            "open_catalog.py",
             "read_profile.py",
             "read_dates.py",
             "run_metadata.py",
             "evidence_archive.py",
         }.issubset(decision["policy"]["source_hashes"])
-        assert len(decision["policy"]["source_hashes"]) == 31
+        assert len(decision["policy"]["source_hashes"]) == 36
 
         outputs_by_id = {
             int(item["candidate_id"]): item for item in decision["candidate_outputs"]
@@ -2175,7 +2222,7 @@ def test_scoring_batch_replay_preserves_legacy_scoring_and_duplicate_read_semant
         ).fetchone()[0]
         current_loaded = load_scoring_batch(con, current_batch_id)
 
-    assert SCORING_POLICY_VERSION == "rank-candidates-rating-preferences-v5"
+    assert SCORING_POLICY_VERSION == "rank-candidates-reader-model-v6"
     assert current_loaded["decision"]["policy"]["version"] == SCORING_POLICY_VERSION
     current_out = current_loaded["decision"]["candidate_outputs"][0]
     assert "You rated a book by this author highly" in current_out["explanation"]
@@ -4453,7 +4500,8 @@ def test_private_outcome_report_uses_archived_scores_only(database, monkeypatch)
         con.execute("UPDATE candidates SET score=0,score_batch_id=NULL WHERE id=?", (cid,))
         con.execute("UPDATE reads SET rating=1")
     before = hashlib.sha256(path.read_bytes()).digest()
-    report = audit.report(path)
+    report = audit.report(path, policy="v6")
+    assert audit.report(path, policy="v5")["save_vs_pass"]["excluded"] == {"other_policy": 1}
     assert hashlib.sha256(path.read_bytes()).digest() == before
     assert report["save_vs_pass"]["positive_impressions"] == 1, report
     assert report["save_vs_pass"]["excluded"] == {}
@@ -4463,5 +4511,5 @@ def test_private_outcome_report_uses_archived_scores_only(database, monkeypatch)
     assert run not in encoded and served["title"] not in encoded and served["author"] not in encoded
     with transaction() as con:
         purge_recommendation_evidence(con, run_ids=[run])
-    purged = audit.report(path)
+    purged = audit.report(path, policy="v6")
     assert purged["save_vs_pass"]["labeled_impressions"] == 0
