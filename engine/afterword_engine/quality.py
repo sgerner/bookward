@@ -41,6 +41,7 @@ from .catalog_guards import (
     catalog_language_codes,  # noqa: F401 - re-exported for callers/tests
     catalog_title_allowed,
 )
+from .catalog_ratings import parse_catalog_rating, rating_snapshot
 from .config import settings
 from .covers import (
     GOOGLE_BOOKS_SEARCH,
@@ -613,6 +614,8 @@ def _provider_match(
     genres: list[str] | None = None,
     series_tags: list[str] | None = None,
     page_count: int | None = None,
+    rating_average: object = None,
+    rating_count: object = None,
     source_payload: object = None,
     identifier_evidence: str = "not_applicable",
     identifier_verified: bool = False,
@@ -708,6 +711,11 @@ def _provider_match(
         "genres": normalized_genres,
         "series_tags": normalized_series_tags,
         "page_count": parse_page_count(page_count),
+        **(
+            {"rating_average": rating_average, "rating_count": rating_count}
+            if settings.community_ratings_enabled and parse_catalog_rating(rating_average, rating_count)
+            else {}
+        ),
         "genres_provider": provider if (normalized_genres or normalized_series_tags) else "",
         "genres_provider_id": provider_id if (normalized_genres or normalized_series_tags) else "",
         "cover_provider": provider if cover_url else "",
@@ -862,7 +870,11 @@ async def _open_library_match(
         ("isbn" if isbn else "title"): isbn or query_title[:500],
         **({} if isbn else {"author": author[:300]}),
         "limit": CATALOG_LIMIT,
-        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13,edition_key,language,number_of_pages_median",
+        "fields": (
+            "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,"
+            "description,subject,isbn,isbn13,edition_key,language,number_of_pages_median"
+            + (",ratings_average,ratings_count" if settings.community_ratings_enabled else "")
+        ),
     }
     fetched = await _fetch_catalog_json(
         client,
@@ -976,6 +988,8 @@ async def _open_library_match(
             genres=genres,
             series_tags=series_tags,
             page_count=page_count,
+            rating_average=doc.get("ratings_average"),
+            rating_count=doc.get("ratings_count"),
             source_payload=source_payload,
             identifier_evidence=doc_evidence,
             identifier_verified=doc_verified,
@@ -1156,6 +1170,8 @@ async def _google_books_match(
             cover_url=image,
             genres=genres,
             page_count=page_count,
+            rating_average=info.get("averageRating"),
+            rating_count=info.get("ratingsCount"),
             source_payload=source_payload,
             identifier_evidence=doc_evidence,
             identifier_verified=doc_verified,
@@ -1286,6 +1302,8 @@ async def _apple_books_match(
             release_date_source_field="releaseDate" if release_date else "",
             cover_url=cover,
             genres=genres,
+            rating_average=item.get("averageUserRating") if media == "ebook" and item.get("trackId") else None,
+            rating_count=item.get("userRatingCount"),
             source_payload=source_payload,
         )
         match["openlibrary_work_id"] = ""
@@ -3213,7 +3231,7 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
     prior_quality = con.execute(
         "SELECT quality_status,quality_score,flags_json,provider,provider_id,work_id,"
         "isbn13,isbn10,title_match,author_match,audit_version,audited_at,metadata_provider,"
-        "metadata_provider_id FROM candidate_quality WHERE candidate_id=?",
+        "metadata_provider_id,catalog_rating FROM candidate_quality WHERE candidate_id=?",
         (candidate_id,),
     ).fetchone()
     prior_status = str(
@@ -3539,8 +3557,13 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
     if store_genres and len(merged_genres) < len(normalized_existing_genres):
         cleared_fields.append("genres")
 
+    catalog_rating = (
+        None if _is_unknown_or_missing_author(next_author)
+        else rating_snapshot(candidate.get("title", ""), next_author, result)
+    )
     return {
         "branch": "accepted",
+        "catalog_rating": catalog_rating,
         "effective_status": "accepted",
         "flags": flags,
         "transient_outage": transient_outage,
@@ -3575,6 +3598,7 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
             or store_genres
             or store_author
             or store_page_count
+            or catalog_rating != (prior_quality["catalog_rating"] if prior_quality else None)
         ),
         "cleared_fields": cleared_fields,
     }
@@ -3699,6 +3723,7 @@ def _store_result(
             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
             ON CONFLICT(candidate_id) DO UPDATE SET
                 quality_status=excluded.quality_status,
+                catalog_rating=NULL,
                 quality_score=excluded.quality_score,
                 flags_json=excluded.flags_json,
                 provider=excluded.provider,
@@ -3839,10 +3864,11 @@ def _store_result(
             candidate_id,quality_status,quality_score,flags_json,provider,provider_id,
             work_id,openlibrary_work_id,isbn13,isbn10,isbn_verified,title_match,author_match,
             audit_version,metadata_provider,metadata_provider_id,metadata_retry_status,
-            metadata_checked_at,metadata_version,audited_at,updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+            metadata_checked_at,metadata_version,catalog_rating,audited_at,updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
         ON CONFLICT(candidate_id) DO UPDATE SET
             quality_status=excluded.quality_status,
+            catalog_rating=excluded.catalog_rating,
             quality_score=excluded.quality_score,
             flags_json=excluded.flags_json,
             provider=excluded.provider,
@@ -3913,6 +3939,7 @@ def _store_result(
             accepted_retry_status,
             initial_checked_at,
             initial_metadata_version,
+            plan["catalog_rating"],
             audited_at,
             is_transient_outage,
             is_transient_outage,

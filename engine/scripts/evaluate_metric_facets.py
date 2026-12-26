@@ -30,23 +30,9 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 sys.path.insert(0, str(ENGINE))
 
-from afterword_engine.ranking import (
-    _KERNEL_ESS_PRIOR,
-    _KERNEL_FULL_HISTORY,
-    _KERNEL_NEIGHBORS,
-    _KERNEL_POWER,
-    _KERNEL_SCORE_PER_STAR,
-    _RECENCY_SCORE_PER_STAR,
-    _RECENCY_TIMESCALE_YEARS,
-    _metadata_confidence,
-    _read_day,
-    _top_weighted,
-)
+from evaluate_ordinal_interests import history_components_from_similarities
 from afterword_engine.covers import METADATA_GENRE_LIMIT
-from afterword_engine.identity import (
-    book_row_author_identity_keys_readonly,
-    read_metadata_identity_hash,
-)
+from afterword_engine.identity import read_metadata_identity_hash
 from afterword_engine.subjects import normalize_subjects
 from evaluate_next_five import development_folds as frozen_development_folds
 from evaluate_ranking import load_corpus, prepare, tail_metrics_at_k
@@ -506,75 +492,10 @@ def score_from_similarities(
     ratings = np.asarray([float(row.get("rating") or 0) for row in history], dtype=np.float64)
     if np.any((ratings <= 0) | (ratings > 5)):
         raise ValueError("history must contain rated works only")
-    positive = ratings >= 3.5
-    negative = ratings <= 2.5
-    positive_values = sims[positive]
-    negative_values = sims[negative]
-    negative_max = float(negative_values.max()) if len(negative_values) else 0.0
-    positive_top = float(_top_weighted(positive_values.reshape(1, -1), default=0.25)[0])
-
-    candidate_authors = book_row_author_identity_keys_readonly(candidate)
-    if candidate_authors:
-        author_ratings = [
-            float(ratings[index])
-            for index, row in enumerate(history)
-            if candidate_authors & book_row_author_identity_keys_readonly(row)
-        ]
-    else:
-        author_ratings = []
-    global_mean = float(ratings.mean()) if len(ratings) else 3.0
-    author_mean = sum(author_ratings) / len(author_ratings) if author_ratings else 0.0
-    author_delta = (
-        (len(author_ratings) * author_mean + 5.0 * global_mean) / (len(author_ratings) + 5.0)
-        - global_mean
-        if author_ratings else 0.0
+    _, scores = history_components_from_similarities(
+        history, [candidate], sims[None, :], history_day_ordinals=history_day_ordinals
     )
-
-    local_rating = 3.0
-    kernel_rating = recent_rating = global_mean
-    effective_sample_size = 0.0
-    if len(sims) and np.any(sims > 0):
-        neighbors = np.argsort(-sims, kind="stable")[:min(_KERNEL_NEIGHBORS, len(sims))]
-        weights = (np.maximum(sims[neighbors].astype(np.float64), 0.0) + 1e-8) ** _KERNEL_POWER
-        kernel_rating = float(np.dot(weights, ratings[neighbors]) / weights.sum())
-        effective_sample_size = float(weights.sum() ** 2 / np.dot(weights, weights))
-        if history_day_ordinals is None:
-            days = np.asarray([
-                _read_day(row.get("read_at")).toordinal() if _read_day(row.get("read_at")) else np.nan
-                for row in history
-            ], dtype=np.float64)
-        else:
-            days = np.asarray(history_day_ordinals, dtype=np.float64)
-            if days.shape != (len(history),):
-                raise ValueError("history day ordinals must align to history rows")
-        days = days[neighbors]
-        known = np.isfinite(days)
-        if known.any():
-            ages = np.maximum(0.0, (days[known].max() - days) / 365.25)
-            ages[~known] = np.median(ages[known])
-            recent_weights = weights * np.exp(-ages / _RECENCY_TIMESCALE_YEARS)
-            recent_rating = float(np.dot(recent_weights, ratings[neighbors]) / recent_weights.sum())
-        else:
-            recent_rating = kernel_rating
-        local = neighbors[:min(5, len(neighbors))]
-        local_weights = np.maximum(sims[local], 0.0) + 1e-4
-        local_rating = float(np.dot(local_weights, ratings[local]) / local_weights.sum())
-
-    score = (
-        42.0 + 48.0 * positive_top - 24.0 * negative_max
-        + 3.5 * (local_rating - 3.0) + 3.5 * author_delta
-    )
-    kernel_strength = _KERNEL_SCORE_PER_STAR * min(1.0, len(history) / _KERNEL_FULL_HISTORY)
-    score += (
-        kernel_strength * (kernel_rating - global_mean)
-        * effective_sample_size / (effective_sample_size + _KERNEL_ESS_PRIOR)
-    )
-    recency_strength = _RECENCY_SCORE_PER_STAR * min(1.0, len(history) / _KERNEL_FULL_HISTORY)
-    score += recency_strength * (recent_rating - kernel_rating)
-    score += (float(candidate.get("source_weight") or 1.0) - 1.0) * 5.0
-    confidence = _metadata_confidence(candidate)
-    score = 50.0 + confidence * (score - 50.0)
-    return round(max(0.0, min(100.0, score)), 1)
+    return round(float(scores[0]), 1)
 
 
 def score_records_from_similarity(

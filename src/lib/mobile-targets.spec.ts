@@ -198,7 +198,7 @@ describe("mobile target sizes and modal bounds", () => {
     }
   });
 
-  it("sizes visible checkboxes to 24x24px inside touch-friendly labels and external Settings links to >=24px", () => {
+  it("sizes visible checkboxes to 24x24px inside touch-friendly labels and external reader links to >=24px", () => {
     const { source, fragment } = readReaderSurface();
 
     const checkboxes = collectElements(fragment, "input").filter(
@@ -207,7 +207,8 @@ describe("mobile target sizes and modal bounds", () => {
     const visibleCheckboxes = checkboxes.filter(
       ({ element }) => !getRawAttrSlice(source, element, "class").includes("sr-only"),
     );
-    expect(visibleCheckboxes.length).toBe(16);
+    expect(visibleCheckboxes.length).toBe(17);
+    expect(visibleCheckboxes.some(({ element }) => getStaticAttr(element, "name") === "ratingBook")).toBe(true);
 
     for (const { element, ancestors } of visibleCheckboxes) {
       const cls = getRawAttrSlice(source, element, "class");
@@ -221,7 +222,7 @@ describe("mobile target sizes and modal bounds", () => {
       if (getStaticAttr(element, "name")) {
         expect(
           /\bmin-h-(10|11|12)\b/.test(labelClass),
-          `Settings checkbox label must be at least 40px tall: ${labelClass}`,
+          `Named checkbox label must be at least 40px tall: ${labelClass}`,
         ).toBe(true);
       } else if (
         getStaticAttr(element, "data-shortlist-checklist-exclude-owned") ||
@@ -248,12 +249,12 @@ describe("mobile target sizes and modal bounds", () => {
       }
     }
 
-    const externalSettingsLinks = collectElements(fragment, "a").filter(({ element }) => {
+    const externalReaderLinks = collectElements(fragment, "a").filter(({ element }) => {
       const href = getStaticAttr(element, "href");
       return href.startsWith("https://");
     });
-    expect(externalSettingsLinks.length).toBe(2);
-    for (const { element } of externalSettingsLinks) {
+    expect(externalReaderLinks.length).toBe(4);
+    for (const { element } of externalReaderLinks) {
       const cls = getRawAttrSlice(source, element, "class");
       expect(cls).toContain("inline-flex");
       expect(cls).toContain("min-h-6");

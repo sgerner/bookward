@@ -35,6 +35,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from . import google_books_access, source_fetch_state
+from .book_reference import configured_book_reference
+from .lexical import document, uses_local_words
+from .similar_books import adjust_for_fit, local_similarities
+from .rating_picks import PICK_LIMIT, rating_picks
 from .config import settings
 from .atom_feed import (
     ATOM_MEDIA_TYPE,
@@ -380,6 +384,7 @@ from .embeddings import (
     SEMANTIC_SEARCH_MIN_SIMILARITY,
     SentenceTransformerEmbedder,
     canonical_embedding_endpoint_key,
+    content_hash,
     discover_embedding_models,
     embedding_allowed_hosts,
     embedding_target_fence_from_settings,
@@ -420,6 +425,7 @@ from .ingestion import (
     validate_goodreads_rss_url,
     append_pasted_source,
     ingest_pasted_source,
+    attach_verified_read_subjects,
     load_verified_read_metadata_rows_in_connection,
     normalize_source_filters,
     parse_pasted_book_list_detailed,
@@ -1665,7 +1671,8 @@ def _finish_read_work_identities_job(result: dict[str, Any]) -> None:
         enqueue_job("read_metadata", dedupe=True)
 
 
-def _rated_publication_years() -> dict[int, tuple[Any, Any]]:
+def _rated_ranking_metadata() -> dict[int, tuple[Any, Any, tuple[str, ...]]]:
+    """Compare all verified read features that can change materialized scores."""
     from .publication_year_metadata import attach_publication_years
 
     rated = rows(
@@ -1673,23 +1680,26 @@ def _rated_publication_years() -> dict[int, tuple[Any, Any]]:
         "AND COALESCE(exclude_from_recommendations, 0) = 0 ORDER BY id"
     )
     with connect() as con:
+        # Even one like or dislike can change local topic matching.
+        attach_verified_read_subjects(con, rated)
         attach_publication_years(con, rated, [])
     return {
         item["id"]: (
             item.get("first_publication_year"),
             item.get("publication_work_id"),
+            tuple(item.get("catalog_subjects", ())),
         )
         for item in rated
     }
 
 
 def _finish_read_metadata_job(
-    before_years: dict[int, tuple[Any, Any]],
+    before_metadata: dict[int, tuple[Any, Any, tuple[str, ...]]],
     has_remaining: bool,
 ) -> str | None:
     if has_remaining:
         enqueue_followup_job("read_metadata")
-    if _rated_publication_years() != before_years:
+    if _rated_ranking_metadata() != before_metadata:
         return enqueue_job("score", dedupe=True)
     return None
 
@@ -2187,11 +2197,11 @@ async def handle_job(kind: str):
             await asyncio.to_thread(_finish_read_work_identities_job, result)
         return result
     if kind == "read_metadata":
-        before_years = await asyncio.to_thread(_rated_publication_years)
+        before_metadata = await asyncio.to_thread(_rated_ranking_metadata)
         result = await refresh_read_metadata()
         score_job_id = await asyncio.to_thread(
             _finish_read_metadata_job,
-            before_years,
+            before_metadata,
             bool(result["remaining"]),
         )
         return {**result, "score_job_id": score_job_id}
@@ -14843,6 +14853,7 @@ def _rated_read_state_digest(rated_reads: Sequence[dict[str, Any]]) -> str:
                     item.get("read_metadata_work_id"),
                     item.get("read_metadata_identity_provider"),
                     item.get("read_metadata_identity_provider_id"),
+                    item.get("catalog_subjects"),
                     item.get("genres"),
                     item.get("description"),
                 ),
@@ -15063,6 +15074,7 @@ def _load_reading_history_rater_inputs(
             "AND COALESCE(exclude_from_recommendations, 0) = 0 ORDER BY id"
         ).fetchall()
     ]
+    attach_verified_read_subjects(connection, raw_rated_reads)
     verified_metadata_rows = load_verified_read_metadata_rows_in_connection(connection)
     rated_reads = read_identity_rows_with_current_verified_work_ids(
         raw_rated_reads, verified_metadata_rows
@@ -15429,6 +15441,7 @@ def _rank_and_format_reading_history_scores(
         virtual_candidates,
         candidate_vectors,
         exclude_candidate_identity=True,
+        book_reference=configured_book_reference(),
     )
     ranked_by_id = {int(item["id"]): item for item in ranked}
     return [
@@ -16007,27 +16020,38 @@ def _candidate_eligibility_patches(*, connection=None) -> list[dict[str, Any]]:
         return _load(read_con)
 
 
-def _load_similarity_anchor_row(
-    con,
-    *,
-    entity_type: Literal["read", "candidate"],
-    entity_id: int,
-) -> dict[str, Any] | None:
+def _load_similarity_seeds(
+    con, entity_type: str, ids: list[int], backend: str, model: str,
+) -> dict[int, tuple[dict[str, Any], np.ndarray | None]]:
+    """Keep all identities for exclusion, but use only current vectors for the query."""
+    if not ids:
+        return {}
     if entity_type == "read":
-        fetched = con.execute(
-            "SELECT * FROM reads WHERE id = ?",
-            (entity_id,),
-        ).fetchone()
-        return dict(fetched) if fetched is not None else None
-    projection = _candidate_quality_identity_projection(con)
-    fetched = con.execute(
-        f"SELECT c.*, {projection} "
-        "FROM candidates c "
-        "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
-        "WHERE c.id = ?",
-        (entity_id,),
-    ).fetchone()
-    return dict(fetched) if fetched is not None else None
+        fields, source = "b.*", "reads b"
+    else:
+        fields = f"b.*, {_candidate_quality_identity_projection(con)}"
+        source = "candidates b LEFT JOIN candidate_quality q ON q.candidate_id=b.id"
+    result = {}
+    for start in range(0, len(ids), 500):
+        batch = ids[start:start + 500]
+        placeholders = ",".join("?" for _ in batch)
+        rows_for_seeds = con.execute(
+            f"SELECT {fields},e.content_hash,e.vector,e.dimensions FROM {source} "
+            "LEFT JOIN embeddings e ON e.entity_type=? AND e.entity_id=b.id "
+            f"AND e.backend=? AND e.model=? WHERE b.id IN ({placeholders})",
+            (entity_type, backend, model, *batch),
+        )
+        for seed_row in rows_for_seeds:
+            book = dict(seed_row)
+            vector = None
+            if book.pop("content_hash") == content_hash(document(book)):
+                vector = _cached_vector_values(book, as_numpy=True)
+            book.pop("vector")
+            book.pop("dimensions")
+            if entity_type == "candidate":
+                book = _projected_verified_identity_row(book)
+            result[int(book["id"])] = (book, vector)
+    return result
 
 
 def _validate_similarity_anchor_params(
@@ -16114,25 +16138,16 @@ def _apply_similarity_filter_in_connection(
                     seen_candidate_ids.add(cid)
                     list_candidate_ids.append(cid)
 
-        seed_vectors_by_key: dict[tuple[str, int], np.ndarray] = {}
-        for entity_kind, ids in (
-            ("read", list_read_ids),
-            ("candidate", list_candidate_ids),
-        ):
-            for start in range(0, len(ids), 500):
-                batch_ids = ids[start : start + 500]
-                placeholders = ",".join("?" for _ in batch_ids)
-                fetched_rows = con.execute(
-                    "SELECT entity_id, vector, dimensions FROM embeddings "
-                    f"WHERE entity_type=? AND backend=? AND model=? AND entity_id IN ({placeholders})",
-                    (entity_kind, backend_name, model_name, *batch_ids),
-                ).fetchall()
-                for emb_row in fetched_rows:
-                    vec = _cached_vector_values(dict(emb_row), as_numpy=True)
-                    if vec is not None and len(vec) > 0:
-                        seed_vectors_by_key[(entity_kind, int(emb_row["entity_id"]))] = vec
+        seed_rows = {}
+        for entity_kind, ids in (("read", list_read_ids), ("candidate", list_candidate_ids)):
+            loaded = _load_similarity_seeds(con, entity_kind, ids, backend_name, model_name)
+            for seed_id, (seed, vector) in loaded.items():
+                anchor_identity_index.add_keys(*book_row_exact_and_prefix_match_keys(seed))
+                seed_rows[entity_kind, seed_id] = (seed, vector)
+        excluded_candidate_ids.update(list_candidate_ids)
 
         raw_seed_vectors: list[np.ndarray] = []
+        raw_seed_rows: list[dict[str, Any]] = []
         expected_dims: int | None = None
         for entry in list_items:
             key: tuple[str, int] | None = None
@@ -16140,9 +16155,9 @@ def _apply_similarity_filter_in_connection(
                 key = ("read", int(entry["read_id"]))
             elif entry.get("candidate_id") is not None:
                 key = ("candidate", int(entry["candidate_id"]))
-            if key is None:
+            if key is None or key not in seed_rows:
                 continue
-            vec = seed_vectors_by_key.get(key)
+            seed, vec = seed_rows[key]
             if vec is None:
                 continue
             if expected_dims is None:
@@ -16150,6 +16165,7 @@ def _apply_similarity_filter_in_connection(
             elif int(len(vec)) != expected_dims:
                 continue
             raw_seed_vectors.append(vec)
+            raw_seed_rows.append(seed)
 
         if not raw_seed_vectors or expected_dims is None:
             return [], {
@@ -16179,6 +16195,7 @@ def _apply_similarity_filter_in_connection(
             }
         non_zero_mask = np.any(seed_matrix, axis=1)
         valid_seed_matrix = seed_matrix[non_zero_mask]
+        seeds = [seed for seed, valid in zip(raw_seed_rows, non_zero_mask, strict=True) if valid]
         seed_count = int(valid_seed_matrix.shape[0])
         if seed_count == 0:
             return [], {
@@ -16229,37 +16246,6 @@ def _apply_similarity_filter_in_connection(
             "total_seed_count": total_seed_count,
         }
 
-        excluded_candidate_ids.update(list_candidate_ids)
-        for start in range(0, len(list_read_ids), 500):
-            batch_ids = list_read_ids[start : start + 500]
-            placeholders = ",".join("?" for _ in batch_ids)
-            read_rows = con.execute(
-                f"SELECT * FROM reads WHERE id IN ({placeholders})",
-                tuple(batch_ids),
-            ).fetchall()
-            for read_row in read_rows:
-                exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(
-                    dict(read_row)
-                )
-                anchor_identity_index.add_keys(exact_keys, prefix_keys)
-        if list_candidate_ids:
-            projection = _candidate_quality_identity_projection(con)
-            for start in range(0, len(list_candidate_ids), 500):
-                batch_ids = list_candidate_ids[start : start + 500]
-                placeholders = ",".join("?" for _ in batch_ids)
-                cand_rows = con.execute(
-                    f"SELECT c.*, {projection} "
-                    "FROM candidates c "
-                    "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
-                    f"WHERE c.id IN ({placeholders})",
-                    tuple(batch_ids),
-                ).fetchall()
-                for cand_row in cand_rows:
-                    projected = _projected_verified_identity_row(dict(cand_row))
-                    exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(
-                        projected
-                    )
-                    anchor_identity_index.add_keys(exact_keys, prefix_keys)
     else:
         entity_type: Literal["read", "candidate"] = (
             "read" if similar_to_read is not None else "candidate"
@@ -16267,11 +16253,9 @@ def _apply_similarity_filter_in_connection(
         entity_id = int(
             similar_to_read if similar_to_read is not None else similar_to_candidate or 0
         )
-        anchor_row = _load_similarity_anchor_row(
-            con,
-            entity_type=entity_type,
-            entity_id=entity_id,
-        )
+        anchor_row, anchor_vec = _load_similarity_seeds(
+            con, entity_type, [entity_id], backend_name, model_name,
+        ).get(entity_id, (None, None))
         if anchor_row is None:
             return [], {
                 "entity_type": entity_type,
@@ -16282,16 +16266,7 @@ def _apply_similarity_filter_in_connection(
             }
         anchor_title = str(anchor_row.get("title") or "").strip()
         anchor_author = str(anchor_row.get("author") or "").strip()
-        anchor_emb_row = con.execute(
-            "SELECT vector, dimensions FROM embeddings "
-            "WHERE entity_type=? AND entity_id=? AND backend=? AND model=?",
-            (entity_type, entity_id, backend_name, model_name),
-        ).fetchone()
-        anchor_vec = (
-            _cached_vector_values(dict(anchor_emb_row), as_numpy=True)
-            if anchor_emb_row is not None
-            else None
-        )
+        seeds = [anchor_row]
         if anchor_vec is None or len(anchor_vec) == 0:
             return [], {
                 "entity_type": entity_type,
@@ -16301,7 +16276,7 @@ def _apply_similarity_filter_in_connection(
                 "cache_status": "uncached",
             }
         try:
-            anchor_matrix = normalized_vector_matrix([anchor_vec])
+            anchor_matrix = normalized_vector_matrix([anchor_vec.tolist()])
         except ValueError:
             return [], {
                 "entity_type": entity_type,
@@ -16330,15 +16305,7 @@ def _apply_similarity_filter_in_connection(
         if entity_type == "candidate":
             excluded_candidate_ids.add(entity_id)
 
-        projected_anchor = (
-            _projected_verified_identity_row(anchor_row)
-            if entity_type == "candidate"
-            else anchor_row
-        )
-        anchor_exact_keys, anchor_prefix_keys = book_row_exact_and_prefix_match_keys(
-            projected_anchor
-        )
-        anchor_identity_index.add_keys(anchor_exact_keys, anchor_prefix_keys)
+        anchor_identity_index.add_keys(*book_row_exact_and_prefix_match_keys(anchor_row))
 
     eligible_items: list[dict[str, Any]] = []
     for item in items:
@@ -16361,20 +16328,24 @@ def _apply_similarity_filter_in_connection(
     if not eligible_items:
         return [], anchor_meta
 
-    eligible_ids = [int(item["id"]) for item in eligible_items]
+    eligible_by_id = {int(item["id"]): item for item in eligible_items}
+    eligible_ids = list(eligible_by_id)
     candidate_vectors_by_id: dict[int, Any] = {}
     for start in range(0, len(eligible_ids), 500):
         batch_ids = eligible_ids[start : start + 500]
         placeholders = ",".join("?" for _ in batch_ids)
         fetched_rows = con.execute(
-            "SELECT entity_id, vector, dimensions FROM embeddings "
+            "SELECT entity_id, vector, dimensions, content_hash FROM embeddings "
             f"WHERE entity_type='candidate' AND backend=? AND model=? AND entity_id IN ({placeholders})",
             (backend_name, model_name, *batch_ids),
         ).fetchall()
         for emb_row in fetched_rows:
+            row_id = int(emb_row["entity_id"])
+            if emb_row["content_hash"] != content_hash(document(eligible_by_id[row_id])):
+                continue
             vec = _cached_vector_values(dict(emb_row), as_numpy=True)
             if vec is not None and len(vec) == anchor_dims:
-                candidate_vectors_by_id[int(emb_row["entity_id"])] = vec
+                candidate_vectors_by_id[row_id] = vec
 
     scored_items: list[dict[str, Any]] = []
     scored_vectors: list[Any] = []
@@ -16387,8 +16358,13 @@ def _apply_similarity_filter_in_connection(
     if not scored_items:
         return [], anchor_meta
 
-    candidate_matrix = normalized_vector_matrix(scored_vectors, dimensions=anchor_dims)
-    similarities = candidate_matrix @ anchor_unit
+    if uses_local_words(backend_name, model_name):
+        attach_verified_read_subjects(con, [seed for seed in seeds if "rating" in seed])
+        similarities = local_similarities(seeds, scored_items, configured_book_reference())
+        similarities = adjust_for_fit(similarities, scored_items)
+    else:
+        candidate_matrix = normalized_vector_matrix(scored_vectors, dimensions=anchor_dims)
+        similarities = candidate_matrix @ anchor_unit
     order = sorted(
         range(len(scored_items)),
         key=lambda idx: (
@@ -22941,10 +22917,27 @@ def preview_pasted_source(payload: PastedSourcePreviewIn):
     }
 
 
+def _import_book_list(con: sqlite3.Connection, name: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Create the list, its candidates and the quality job in one transaction."""
+    cursor = con.execute(
+        "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle,filters) VALUES(?,?,?,?,?,?,?)",
+        (name, f"pasted://{uuid.uuid4().hex}", "pasted", 1, 1.0, "one_time",
+         json.dumps(SourceFilters().model_dump())),
+    )
+    source_id = cursor.lastrowid
+    created = con.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
+    imported = ingest_pasted_source(dict(created), items, connection=con)
+    job_id = enqueue_followup_job("candidate_quality", connection=con)
+    updated = con.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
+    return {
+        "id": source_id, "imported": imported, "job_id": job_id,
+        "source": _serialize_source(updated),
+    }
+
+
 @app.post("/api/sources/paste")
 def add_pasted_source(payload: PastedSourceIn):
     label = " ".join(payload.name.split()).strip() or "Pasted list"
-    source_url = f"pasted://{uuid.uuid4().hex}"
     parsed = parse_pasted_book_list_detailed(payload.text, source_url="", max_skip_reasons=20)
     items = parsed["items"]
     if not items:
@@ -22953,27 +22946,53 @@ def add_pasted_source(payload: PastedSourceIn):
             "No books found in the pasted text. Try one book per line (for example: Title by Author).",
         )
     with transaction() as con:
-        cursor = con.execute(
-            "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle,filters) VALUES(?,?,?,?,?,?,?)",
-            (label, source_url, "pasted", 1, 1.0, "one_time", json.dumps(SourceFilters().model_dump())),
-        )
-        source_id = cursor.lastrowid
-        created = con.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
-    if created is None:
-        raise HTTPException(500, "Could not create pasted list source.")
-    source_dict = dict(created)
-    imported = ingest_pasted_source(source_dict, items)
-    job_id = enqueue_followup_job("candidate_quality")
-    updated = row("SELECT * FROM sources WHERE id=?", (source_id,))
+        result = _import_book_list(con, label, items)
     return {
-        "id": source_id,
-        "imported": imported,
+        **result,
         "skipped": parsed["skipped"],
         "skip_reasons": parsed["skip_reasons"],
         "total_lines": parsed["total_lines"],
-        "job_id": job_id,
-        "source": _serialize_source(updated) if updated else _serialize_source(created),
     }
+
+
+class RatingListIn(BaseModel):
+    name: str = Field(default="", max_length=100)
+    keys: list[Annotated[str, Field(pattern=r"^[a-f0-9]{20}$")]] = Field(
+        min_length=1, max_length=PICK_LIMIT
+    )
+
+
+def _preview_rating_picks(con: sqlite3.Connection) -> list[dict[str, Any]]:
+    if not settings.community_ratings_enabled:
+        raise HTTPException(409, "Community ratings are disabled for this installation.")
+    reference = configured_book_reference()
+    if reference is None:
+        raise HTTPException(503, "The local book reference is unavailable.")
+    _, reads = _load_recommendation_read_context(con)
+    return rating_picks(con, reference, reads, limit=min(PICK_LIMIT, settings.source_max_items))
+
+
+@app.post("/api/sources/ratings/preview")
+def preview_rating_list():
+    with connect() as con:
+        return {"items": _preview_rating_picks(con)}
+
+
+@app.post("/api/sources/ratings")
+def import_rating_list(payload: RatingListIn):
+    label = " ".join(payload.name.split()).strip() or "From my ratings"
+    with transaction() as con:
+        # Never import browser-supplied metadata or a stale suggestion. The
+        # selected titles must still be eligible for the active profile.
+        selected = set(payload.keys)
+        items = [
+            {"title": r["title"], "author": r["author"], "genres": r["genres"],
+             "description": "", "source_url": ""}
+            for r in _preview_rating_picks(con) if r["key"] in selected
+        ]
+        if len(items) != len(payload.keys):
+            raise HTTPException(409, "Your suggestions changed. Refresh the list and select books again.")
+        return _import_book_list(con, label, items)
 
 
 @app.post("/api/sources/{source_id}/append")
@@ -25771,6 +25790,7 @@ def safe_settings(
     result = {
         "embedding_backend": embedding_backend,
         "embedding_model": embedding_model,
+        "community_ratings_enabled": settings.community_ratings_enabled,
         "embedding_url": private.get("embedding_url", settings.embedding_url),
         "embedding_api_key_set": bool(private.get("embedding_api_key")),
         "librarr_url": private.get("librarr_url", ""),

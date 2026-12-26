@@ -99,6 +99,7 @@ def test_read_metadata_queues_rescore_only_when_verified_year_inputs_change(monk
     monkeypatch.setattr(main, "private_settings", lambda: {})
     monkeypatch.setattr(main, "rows", lambda *_: [{"id": 1, "rating": 4}])
     monkeypatch.setattr(main, "connect", lambda: nullcontext(None))
+    monkeypatch.setattr(main, "attach_verified_read_subjects", lambda *_: None)
     monkeypatch.setattr(main, "enqueue_job", lambda kind, **kwargs: queued.append(kind) or "new-job")
 
     def attach(db, reads, candidates):

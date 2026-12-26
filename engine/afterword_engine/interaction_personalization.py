@@ -11,7 +11,6 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
-import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
@@ -33,8 +32,6 @@ from .event_reversals import (
 )
 from .identity import (
     _clean_author_display,
-    _LATIN_FOLD_DICT,
-    _PRE_NFKC_LATIN_MAP,
     _folded_author_match_key,
     book_event_work_match_keys_readonly,
     book_identity,
@@ -45,8 +42,8 @@ from .identity import (
 from .ranking import _single_thread_blas, insert_ranked_explanation
 from .scoring import document
 from .subjects import (
-    NOISE_SUBJECTS,
-    normalize_subjects,
+    preference_subjects,
+    subject_feature_key as _feature_key,
     resolve_subject_label,
     subject_display_map,
 )
@@ -81,51 +78,6 @@ _SEMANTIC_MIN_OBSERVATIONS = 10
 _SEMANTIC_BATCH_SIZE = 512
 _MAX_SEMANTIC_ADJUSTMENT = 4.0
 _MAX_MATURE_SEMANTIC_ADJUSTMENT = 5.0
-_NONINFORMATIVE_SUBJECTS = NOISE_SUBJECTS | {
-    "abridged",
-    "audio",
-    "audio book",
-    "audio books",
-    "audiobook",
-    "audiobooks",
-    "book",
-    "books",
-    "e book",
-    "e books",
-    "ebook",
-    "ebooks",
-    "fiction",
-    "fiction general",
-    "fiction literature",
-    "general",
-    "general fiction",
-    "general non fiction",
-    "general nonfiction",
-    "hardcover",
-    "juvenile fiction",
-    "juvenile non fiction",
-    "juvenile nonfiction",
-    "large print",
-    "large print books",
-    "large type",
-    "large type books",
-    "literary",
-    "literary collections",
-    "literature",
-    "mass market",
-    "non fiction",
-    "non fiction general",
-    "nonfiction",
-    "nonfiction general",
-    "novel",
-    "novels",
-    "paperback",
-    "trade paperback",
-    "unabridged",
-    "young adult fiction",
-    "young adult non fiction",
-    "young adult nonfiction",
-}
 
 
 _MAX_SQLITE_INT64 = (1 << 63) - 1
@@ -596,27 +548,6 @@ def _author_key(value: object) -> str:
     return identity.split("\x1f", 1)[-1].strip()
 
 
-def _feature_key(value: object, *, legacy_marks: bool = False) -> str:
-    text = str(value or "")
-    if legacy_marks:
-        normalized = unicodedata.normalize("NFKD", text).casefold()
-        chars = [char if char.isalnum() else " " for char in normalized]
-        return " ".join("".join(chars).split())
-    if text.isascii():
-        chars = [char if char.isalnum() else " " for char in text.lower()]
-        return " ".join("".join(chars).split())
-    normalized = unicodedata.normalize(
-        "NFKD", text.translate(_PRE_NFKC_LATIN_MAP)
-    ).casefold()
-    without_marks = "".join(
-        _LATIN_FOLD_DICT.get(ord(char), char)
-        for char in normalized
-        if unicodedata.category(char) != "Mn"
-    )
-    chars = [char if char.isalnum() else " " for char in without_marks]
-    return " ".join("".join(chars).split())
-
-
 def _book_features(
     item: dict[str, Any],
     *,
@@ -637,22 +568,10 @@ def _book_features(
             keys.add(f"author:{normalized_author}")
 
     use_legacy_marks = legacy_author_keys or legacy_v3_features
-    for subject in normalize_subjects(item.get("genres"), limit=12):
-        normalized_subject = (
-            _feature_key(subject, legacy_marks=True)
-            if use_legacy_marks
-            else _feature_key(subject)
-        )
-        if (
-            not normalized_subject
-            or normalized_subject in _NONINFORMATIVE_SUBJECTS
-            or len(normalized_subject) < 3
-        ):
-            continue
-        key = f"subject:{normalized_subject}"
-        keys.add(key)
-        if len([value for value in keys if value.startswith("subject:")]) >= _MAX_SUBJECTS_PER_CANDIDATE:
-            break
+    for key in preference_subjects(
+        item.get("genres"), limit=_MAX_SUBJECTS_PER_CANDIDATE, legacy_marks=use_legacy_marks
+    ):
+        keys.add(f"subject:{key}")
 
     raw_year = (
         item.get("first_publication_year") or item.get("release_date")

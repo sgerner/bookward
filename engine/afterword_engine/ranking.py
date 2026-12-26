@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .book_reference import BookReference, ReaderProjection
+from .catalog_ratings import rating_adjustment
 from .identity import (
     _author_identity_keys_readonly,
     _clean_author_display,
@@ -68,6 +70,7 @@ _KERNEL_FULL_HISTORY = 100
 _KERNEL_ESS_PRIOR = 5.0
 _RECENCY_TIMESCALE_YEARS = 8
 _RECENCY_SCORE_PER_STAR = 20
+_LOCAL_WORD_WEIGHT = 0.4
 _POSITIVE_EXPLANATION_MIN_SIMILARITY = 0.25
 _NEGATIVE_EXPLANATION_MIN_SIMILARITY = 0.25
 _NEGATIVE_EXPLANATION_MEDIAN_MARGIN = 0.12
@@ -381,17 +384,22 @@ def _select_top_neighbors(row_all: np.ndarray, k: int, *, unmasked: bool) -> np.
     return selected[order]
 
 
-def _metadata_confidence(candidate: Mapping[str, Any]) -> float:
-    """Estimate how much catalog evidence supports the candidate text."""
-
+def _catalog_identity_confidence(candidate: Mapping[str, Any]) -> float | None:
     identity = candidate.get("catalog_confidence", candidate.get("quality_score"))
     if identity is None:
+        return None
+    try:
+        return min(1.0, max(0.0, float(identity)))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _metadata_confidence(candidate: Mapping[str, Any]) -> float:
+    """Estimate how much catalog evidence supports the candidate text."""
+    identity_confidence = _catalog_identity_confidence(candidate)
+    if identity_confidence is None:
         # Keep the pure ranker useful for callers without the catalog ledger.
         return 1.0
-    try:
-        identity_confidence = min(1.0, max(0.0, float(identity)))
-    except (TypeError, ValueError):
-        identity_confidence = 0.0
     description = " ".join(str(candidate.get("description") or "").split())
     description_confidence = min(1.0, len(description) / 400.0)
     subject_confidence = min(
@@ -512,6 +520,7 @@ def _fit_publication_era_for_profile(
     *,
     exclude_candidate_identity: bool = False,
     publication_era: bool = True,
+    rating_preferences: bool = True,
 ):
     # History diagnostics deliberately omit this fitted feature: fitting its
     # gates with the target's own rating would leak the leave-one-out label.
@@ -584,6 +593,7 @@ def _fit_publication_era_for_profile(
                     query_vectors,
                     exclude_candidate_identity=True,
                     publication_era=False,
+                    rating_preferences=rating_preferences,
                 )
             ]
         return [
@@ -595,6 +605,9 @@ def _fit_publication_era_for_profile(
                 query_vectors,
                 exclude_candidate_identity=True,
                 publication_era=False,
+                rating_preferences=rating_preferences,
+                exact_words=read_profile.words is not None,
+                semantic_interests=read_profile.semantic_interests,
                 legacy_author_keys=read_profile.legacy_author_keys,
                 legacy_read_identity=read_profile.legacy_read_identity,
             )
@@ -613,6 +626,7 @@ def calibrate_publication_era_with_profile(
     *,
     exclude_candidate_identity: bool = False,
     publication_era: bool = True,
+    rating_preferences: bool = True,
 ):
     """Fit the optional publication-era signal against a precomputed ``ReadProfile``."""
     if not isinstance(read_profile, ReadProfile):
@@ -622,6 +636,7 @@ def calibrate_publication_era_with_profile(
         candidates,
         exclude_candidate_identity=exclude_candidate_identity,
         publication_era=publication_era,
+        rating_preferences=rating_preferences,
     )
 
 
@@ -632,6 +647,9 @@ def rank_candidates_with_profile(
     *,
     exclude_candidate_identity: bool = False,
     publication_era: bool = True,
+    rating_preferences: bool = True,
+    book_reference: BookReference | None = None,
+    replay_reference_signals: bool = False,
     skip_missing_vectors: bool = False,
     era_fit: Any = _UNSET,
 ) -> list[dict[str, Any]]:
@@ -660,6 +678,7 @@ def rank_candidates_with_profile(
             resolved_candidates,
             exclude_candidate_identity=exclude_candidate_identity,
             publication_era=publication_era,
+            rating_preferences=rating_preferences,
         )
     n_total = read_profile.size
     rating_values = read_profile.rating_values
@@ -681,6 +700,15 @@ def rank_candidates_with_profile(
     positive_titles = read_profile.positive_titles
     negative_titles = read_profile.negative_titles
     use_legacy_authors = read_profile.legacy_author_keys
+    # The v4 comparison always uses the cached vectors, including when a
+    # caller shares a v5 profile between both scoring policies.
+    words = read_profile.words if rating_preferences else None
+    projection = None
+    if rating_preferences and book_reference is not None and n_total:
+        with _single_thread_blas():
+            projection = ReaderProjection.from_history(
+                book_reference, read_profile.history_identities, rating_values
+            )
 
     results: list[dict[str, Any]] = []
     for start in range(0, len(resolved_candidates), _BATCH_SIZE):
@@ -689,22 +717,27 @@ def rank_candidates_with_profile(
         batch = resolved_candidates[start : start + _BATCH_SIZE]
         batch_len = len(batch)
         vectors = candidate_matrix[start : start + batch_len]
-        with _single_thread_blas():
-            positive_sim = (
-                vectors @ pos_matrix.T
-                if pos_count
-                else np.empty((batch_len, 0), dtype=np.float32)
-            )
-            negative_sim = (
-                vectors @ neg_matrix.T
-                if neg_count
-                else np.empty((batch_len, 0), dtype=np.float32)
-            )
-            all_sim = (
-                vectors @ all_matrix.T
-                if n_total
-                else np.empty((batch_len, 0), dtype=np.float32)
-            )
+        if words is not None:
+            all_sim = words.similarities(batch)
+            positive_sim = all_sim[:, read_profile.positive_history_indices]
+            negative_sim = all_sim[:, read_profile.negative_history_indices]
+        else:
+            with _single_thread_blas():
+                positive_sim = (
+                    vectors @ pos_matrix.T
+                    if pos_count
+                    else np.empty((batch_len, 0), dtype=np.float32)
+                )
+                negative_sim = (
+                    vectors @ neg_matrix.T
+                    if neg_count
+                    else np.empty((batch_len, 0), dtype=np.float32)
+                )
+                all_sim = (
+                    vectors @ all_matrix.T
+                    if n_total
+                    else np.empty((batch_len, 0), dtype=np.float32)
+                )
         if pos_count:
             batch_pos_argmax = np.argmax(positive_sim, axis=1)
             batch_pos_max = positive_sim[np.arange(batch_len), batch_pos_argmax]
@@ -873,67 +906,24 @@ def rank_candidates_with_profile(
                     finally:
                         row_neg[excluded_neg_cols] = saved_neg_multi
 
-            if use_legacy_authors:
-                author_indices = author_history_indices.get(legacy_author_key)
-                if author_indices:
-                    if excluded_index_set is not None:
-                        author_ratings = [
-                            float(rating_values[index])
-                            for index in author_indices
-                            if index not in excluded_index_set
-                        ]
-                    else:
-                        author_ratings = [
-                            float(rating_values[index])
-                            for index in author_indices
-                            if index != excluded_index
-                        ]
-                else:
-                    author_ratings = []
+            author_keys = (
+                (legacy_author_key,) if use_legacy_authors
+                else book_row_author_identity_keys_readonly(candidate)
+            )
+            if len(author_keys) == 1:
+                author_indices = author_history_indices.get(next(iter(author_keys)), ())
             else:
-                candidate_authors = book_row_author_identity_keys_readonly(candidate)
-                if not candidate_authors:
-                    author_ratings = []
-                elif len(candidate_authors) == 1:
-                    only_author = next(iter(candidate_authors))
-                    author_indices = author_history_indices.get(only_author)
-                    if author_indices:
-                        if excluded_index_set is not None:
-                            author_ratings = [
-                                float(rating_values[index])
-                                for index in author_indices
-                                if index not in excluded_index_set
-                            ]
-                        else:
-                            author_ratings = [
-                                float(rating_values[index])
-                                for index in author_indices
-                                if index != excluded_index
-                            ]
-                    else:
-                        author_ratings = []
-                else:
-                    if excluded_index_set is not None:
-                        matched_indices = sorted(
-                            {
-                                index
-                                for author_key in candidate_authors
-                                for index in author_history_indices.get(author_key, ())
-                                if index not in excluded_index_set
-                            }
-                        )
-                    else:
-                        matched_indices = sorted(
-                            {
-                                index
-                                for author_key in candidate_authors
-                                for index in author_history_indices.get(author_key, ())
-                                if index != excluded_index
-                            }
-                        )
-                    author_ratings = [
-                        float(rating_values[index]) for index in matched_indices
-                    ]
+                # Count a co-written book once even when both contributors match.
+                author_indices = tuple(sorted({
+                    index
+                    for key in author_keys
+                    for index in author_history_indices.get(key, ())
+                }))
+            if excluded_indices and author_indices:
+                author_indices = tuple(
+                    i for i in author_indices if i not in excluded_indices
+                )
+            author_ratings = [float(rating_values[i]) for i in author_indices]
             if author_ratings:
                 author_mean = sum(author_ratings) / len(author_ratings)
             else:
@@ -1038,12 +1028,58 @@ def rank_candidates_with_profile(
             score += kernel_strength * (kernel_rating - global_mean) * kernel_confidence
             recency_strength = _RECENCY_SCORE_PER_STAR * history_scale
             score += recency_strength * (recent_rating - kernel_rating)
+            if words is not None and n_eff:
+                # No shared words give no evidence either way. Preserve the
+                # empty-history baseline (42 + 48 * 0.25) as the first liked
+                # book replaces the vector fallback with sparse word matches.
+                # Shrink only the evidence supplied by the neighborhood.
+                intercept = 42 if has_positives else 54
+                score = 54 + _LOCAL_WORD_WEIGHT * (score - intercept)
+            # Archive the derived adjustment. Replay uses that value even
+            # when the public reference is unavailable or has changed.
+            reference_signal = None
+            if rating_preferences and n_eff:
+                if projection is not None:
+                    reference_signal = projection.signal(candidate, excluded_indices)
+                elif replay_reference_signals:
+                    reference_signal = candidate.get("book_reference")
+            has_work = reference_signal is not None and reference_signal["match"] == "work"
+            use_interests = not has_work and (words is not None or read_profile.semantic_interests)
+            preference_points = 0.0
+            preference_reason = ""
+            if rating_preferences and n_eff and read_profile.preferences is not None:
+                preference_points, preference_reason = read_profile.preferences.adjustment(
+                    candidate, rating_values, global_mean, author_indices, excluded_indices,
+                    use_interests=use_interests,
+                    semantic=read_profile.semantic_interests,
+                    stronger_dislike=negative_max > actual_positive_max,
+                )
+                score += preference_points
             score += (float(candidate.get("source_weight") or 1) - 1) * 5
             metadata_confidence = _metadata_confidence(candidate)
             # Sparse catalog records produce weak text vectors. Shrink their
             # ranking signal toward a neutral score instead of letting a
             # title-only match dominate the top of discovery.
             score = 50 + metadata_confidence * (score - 50)
+            reference_points = 0.0
+            if reference_signal is not None:
+                # For an exact title and author match, a short synopsis does
+                # not weaken the identity evidence behind public ratings.
+                confidence = metadata_confidence
+                if has_work:
+                    confidence = max(confidence, _catalog_identity_confidence(candidate) or 0.0)
+                reference_points = float(reference_signal["points"]) * confidence
+                score += reference_points
+            # Do not count a second population average for a work that
+            # already has its own community estimate.
+            catalog_points, catalog_reason = 0.0, ""
+            catalog_rating = candidate.get("catalog_rating")
+            if (
+                rating_preferences and n_eff and isinstance(catalog_rating, Mapping)
+                and not has_work
+            ):
+                catalog_points, catalog_reason = rating_adjustment(catalog_rating)
+                score += catalog_points
             era_adjustment = (
                 era_fit.adjustment(candidate.get("first_publication_year"))
                 if era_fit is not None
@@ -1068,13 +1104,34 @@ def rank_candidates_with_profile(
             elif (
                 author_ratings
                 and all(rating <= NEGATIVE_RATING_MAX for rating in author_ratings)
-                and author_delta < 0
+                and (author_delta < 0 or (use_interests and preference_points < 0))
             ):
                 caveat_reasons.append(
                     "Reduced: you rated a book by this author poorly"
                     if len(author_ratings) == 1
                     else "Reduced: you rated books by this author poorly"
                 )
+
+            if preference_reason and abs(metadata_confidence * preference_points) >= 0.5:
+                if preference_points > 0:
+                    positive_reasons.append(preference_reason)
+                else:
+                    caveat_reasons.append(preference_reason)
+
+            if reference_signal is not None and abs(reference_points) >= 1:
+                evidence = (
+                    "this book" if reference_signal["match"] == "work"
+                    else "other books by this author"
+                )
+                if reference_points > 0:
+                    positive_reasons.append(f"Community ratings for {evidence} suggest a closer match")
+                else:
+                    caveat_reasons.append(f"Reduced: community ratings for {evidence} suggest a weaker match")
+
+            if catalog_points >= 1:
+                positive_reasons.append(catalog_reason)
+            elif catalog_points <= -1:
+                caveat_reasons.append(f"Reduced: {catalog_reason}")
 
             if has_positives and actual_positive_max > _POSITIVE_EXPLANATION_MIN_SIMILARITY:
                 positive_reasons.append(
@@ -1204,6 +1261,7 @@ def rank_candidates_with_profile(
                     **candidate,
                     "score": round(score, 1),
                     "metadata_confidence": metadata_confidence,
+                    **({"book_reference": reference_signal} if reference_signal is not None else {}),
                     **(
                         {
                             "publication_era": {
@@ -1228,7 +1286,11 @@ def rank_candidates(
     *,
     exclude_candidate_identity: bool = False,
     publication_era: bool = True,
+    rating_preferences: bool = True,
+    book_reference: BookReference | None = None,
     read_profile: ReadProfile | None = None,
+    exact_words: bool | None = None,
+    semantic_interests: bool | None = None,
     skip_missing_vectors: bool = False,
     read_keys: Sequence[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None = None,
     legacy_author_keys: bool = False,
@@ -1262,6 +1324,8 @@ def rank_candidates(
             reads,
             read_vectors,
             retain_full_rows=needs_era_rows,
+            exact_words=exact_words if rating_preferences else False,
+            semantic_interests=semantic_interests if rating_preferences else False,
             skip_missing_vectors=skip_missing_vectors,
             read_keys=read_keys,
             legacy_author_keys=legacy_author_keys,
@@ -1296,6 +1360,8 @@ def rank_candidates(
                     reads,
                     read_vectors,
                     retain_full_rows=True,
+                    exact_words=profile.words is not None,
+                    semantic_interests=profile.semantic_interests,
                     skip_missing_vectors=skip_missing_vectors,
                     read_keys=read_keys,
                     legacy_author_keys=profile.legacy_author_keys,
@@ -1310,6 +1376,8 @@ def rank_candidates(
         candidate_vectors,
         exclude_candidate_identity=exclude_candidate_identity,
         publication_era=publication_era,
+        rating_preferences=rating_preferences,
+        book_reference=book_reference,
         skip_missing_vectors=skip_missing_vectors,
         era_fit=era_fit,
     )

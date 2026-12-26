@@ -240,6 +240,41 @@ def test_idle_sync_rescores_after_a_day(feed, scored) -> None:
     assert source_fetch_state.scores_are_fresh()
 
 
+def test_idle_sync_checks_score_policy_and_reference_switch(feed, scored, monkeypatch) -> None:
+    from afterword_engine import scoring_evidence
+
+    monkeypatch.setattr(settings, "community_ratings_enabled", True)
+    scheduled_sync()
+    scheduled_sync()
+    assert len(scored) == 1
+    with transaction() as con:
+        # Pre-upgrade installations have a timestamp only.
+        con.execute("DELETE FROM settings WHERE key='scores_refreshed_policy'")
+    scheduled_sync()
+    assert len(scored) == 2
+    monkeypatch.setattr(settings, "community_ratings_enabled", False)
+    assert not source_fetch_state.scores_are_fresh()
+    scheduled_sync()
+    scheduled_sync()
+    assert len(scored) == 3
+    monkeypatch.setattr(scoring_evidence, "SCORING_POLICY_VERSION", "changed")
+    scheduled_sync()
+    scheduled_sync()
+    assert len(scored) == 4
+    assert source_fetch_state.scores_are_fresh()
+
+
+def test_catalog_only_scores_are_invalidated_when_community_ratings_are_disabled(feed, scored, monkeypatch):
+    monkeypatch.setattr("afterword_engine.book_reference.configured_book_reference", lambda: None)
+    monkeypatch.setattr(settings, "community_ratings_enabled", True)
+    scheduled_sync()
+    assert source_fetch_state.scores_are_fresh()
+    monkeypatch.setattr(settings, "community_ratings_enabled", False)
+    assert not source_fetch_state.scores_are_fresh()
+    scheduled_sync()
+    assert len(scored) == 2
+
+
 def test_failed_scoring_is_retried_by_the_next_sync(feed, scored, monkeypatch) -> None:
     async def fail(*args, **kwargs):
         raise RuntimeError("scoring failed")

@@ -29,6 +29,7 @@ from afterword_engine.identity import (
     book_author_identity_key,
     book_row_author_identity_keys_readonly,
 )
+from afterword_engine.rating_preferences import RatingPreferences
 from afterword_engine.ranking import (
     _KERNEL_ESS_PRIOR,
     _KERNEL_FULL_HISTORY,
@@ -75,12 +76,28 @@ def history_components(history, history_vectors, query, query_vectors):
     if hvec.size and qvec.shape[1] != hvec.shape[1]:
         raise ValueError('embedding dimensions do not match')
     sims = qvec @ hvec.T if len(history) else np.empty((len(query), 0), dtype=np.float32)
+    return history_components_from_similarities(history, query, sims)
+
+
+def history_components_from_similarities(history, query, similarities, *, history_day_ordinals=None):
+    """Shared, unrounded serving formula for offline cosine experiments."""
+    sims = np.asarray(similarities, dtype=np.float32)
+    if sims.shape != (len(query), len(history)) or not np.isfinite(sims).all():
+        raise ValueError("cosine matrix does not align with history and query rows")
     ratings = np.asarray([float(item.get('rating') or 0) for item in history], dtype=np.float64)
-    days = np.asarray([_read_day(item.get('read_at')).toordinal() if _read_day(item.get('read_at')) else np.nan
-                       for item in history], dtype=np.float64)
+    if history_day_ordinals is None:
+        days = np.asarray([
+            day.toordinal() if (day := _read_day(item.get("read_at"))) else np.nan
+            for item in history
+        ], dtype=np.float64)
+    else:
+        days = np.asarray(history_day_ordinals, dtype=np.float64)
+        if days.shape != (len(history),):
+            raise ValueError("history day ordinals must align to history rows")
     positive = ratings >= 3.5
     negative = (ratings > 0) & (ratings <= 2.5)
     global_mean = float(ratings.mean()) if len(ratings) else 3.0
+    preferences = RatingPreferences.from_reads(history, ratings)
     author_history_indices = defaultdict(list)
     for index, item in enumerate(history):
         for author_key in book_row_author_identity_keys_readonly(item):
@@ -116,20 +133,13 @@ def history_components(history, history_vectors, query, query_vectors):
             local_rating = 3.0
             effective_sample_size = 0.0
         candidate_authors = book_row_author_identity_keys_readonly(candidate)
-        if not candidate_authors:
-            values = []
-        elif len(candidate_authors) == 1:
-            only_author = next(iter(candidate_authors))
-            values = [float(ratings[index]) for index in author_history_indices.get(only_author, ())]
-        else:
-            matched_indices = sorted(
-                {
-                    index
-                    for author_key in candidate_authors
-                    for index in author_history_indices.get(author_key, ())
-                }
-            )
-            values = [float(ratings[index]) for index in matched_indices]
+        matched_indices = sorted({
+            index for key in candidate_authors for index in author_history_indices.get(key, ())
+        })
+        values = [float(ratings[index]) for index in matched_indices]
+        preference_points, _ = preferences.adjustment(
+            candidate, ratings, global_mean, matched_indices, ()
+        )
         author_mean = sum(values) / len(values) if values else global_mean
         author_delta = ((len(values) * author_mean + 5 * global_mean) / (len(values) + 5) - global_mean) if values else 0.0
         count = len(history)
@@ -142,7 +152,7 @@ def history_components(history, history_vectors, query, query_vectors):
                      + 3.5 * (local_rating - 3.0) + 3.5 * author_delta
                      + kernel_strength * (kernel - global_mean)
                      * effective_sample_size / (effective_sample_size + _KERNEL_ESS_PRIOR)
-                     + recency_strength * (recent - kernel)
+                     + recency_strength * (recent - kernel) + preference_points
                      + (float(candidate.get('source_weight') or 1.0) - 1.0) * 5.0)
         confidence = _metadata_confidence(candidate)
         baseline_scores[row] = np.clip(50.0 + confidence * (raw_score - 50.0), 0.0, 100.0)

@@ -389,6 +389,12 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
     await session.evaluate(`document.getElementById("import-mode-tab-paste").focus()`);
     await session.pressKey("ArrowRight");
     await session.evaluate(`window.__flush()`);
+    expect((await session.getAxSummary("#import-mode-tab-ratings")).selected).toBe(true);
+    expect(await session.evaluate<string>(`document.activeElement?.id ?? ""`)).toBe(
+      "import-mode-tab-ratings",
+    );
+    await session.pressKey("ArrowRight");
+    await session.evaluate(`window.__flush()`);
     expect((await session.getAxSummary("#import-mode-tab-check")).selected).toBe(true);
 
     // 5. Verify ToggleButtonGroup in +page.svelte ("Filter history") and MarkReadModal ("When did you read this book?")

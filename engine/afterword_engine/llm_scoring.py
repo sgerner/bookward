@@ -193,22 +193,34 @@ def parse_predictions(
     text = "".join(block.text for block in response.content if block.type == "text")
     try:
         entries = json.loads(text)["ratings"]
-        predictions = {
-            int(books[entry["n"] - 1]["id"]): (
-                float(entry["rating"]),
-                float(entry["save"]),
-            )
-            for entry in entries
-            if 1 <= entry["n"] <= len(books)
-        }
+        if not isinstance(entries, list):
+            raise ValueError
     except (ValueError, KeyError, TypeError):
         LOGGER.warning("LLM scoring batch returned malformed predictions")
         return {}
-    return {
-        candidate_id: (rating, save)
-        for candidate_id, (rating, save) in predictions.items()
-        if 1 <= rating <= 5 and 0 <= save <= 100
-    }
+    # The schema alone cannot enforce unique book numbers. Ignore ambiguous
+    # positions without losing the usable predictions for the rest of a batch.
+    predictions: dict[int, tuple[float, float | None]] = {}
+    seen: set[int] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        number = entry.get("n")
+        if type(number) is not int or not 1 <= number <= len(books):
+            continue
+        candidate_id = int(books[number - 1]["id"])
+        if number in seen:
+            predictions.pop(candidate_id, None)
+            continue
+        seen.add(number)
+        rating, save = entry.get("rating"), entry.get("save")
+        if isinstance(rating, bool) or isinstance(save, bool):
+            continue
+        if not isinstance(rating, (int, float)) or not isinstance(save, (int, float)):
+            continue
+        if 1 <= rating <= 5 and 0 <= save <= 100:
+            predictions[candidate_id] = (float(rating), float(save))
+    return predictions
 
 
 def usage_cost(model: str, usage: Any) -> float:
@@ -321,34 +333,37 @@ def _save_batch(
     predictions: dict[int, tuple[float, float | None]],
     model: str,
     history_size: int,
-) -> str | None:
+) -> tuple[int, str | None]:
     """Save the batch and queue a re-rank; a book without a prediction keeps NULL.
 
     Recording the attempt stops a book Claude skips from being paid for again
     after every score job.
     """
     with fenced_write_transaction() as con:
-        con.executemany(
-            "INSERT INTO predicted_ratings"
-            "(candidate_id,predicted_rating,save_chance,model,history_size) "
-            "SELECT id,?,?,?,? FROM candidates WHERE id=? "
-            "ON CONFLICT(candidate_id) DO UPDATE SET "
-            "predicted_rating=COALESCE(excluded.predicted_rating,"
-            "CASE WHEN model=excluded.model THEN predicted_rating END),"
-            "save_chance=COALESCE(excluded.save_chance,"
-            "CASE WHEN model=excluded.model THEN save_chance END),model=excluded.model,"
-            "history_size=excluded.history_size,scored_at=CURRENT_TIMESTAMP",
-            [
-                (
-                    *predictions.get(int(book["id"]), (None, None)),
-                    model,
-                    history_size,
-                    book["id"],
-                )
-                for book in books
-            ],
-        )
-        return enqueue_job("score", dedupe=True, connection=con) if predictions else None
+        scored = 0
+        for book in books:
+            # A correction or a delete and reimport can race the provider.
+            # Match the same fields as predicted_ratings_clear_on_identity_change.
+            rating, chance = predictions.get(int(book["id"]), (None, None))
+            saved = con.execute(
+                "INSERT INTO predicted_ratings"
+                "(candidate_id,predicted_rating,save_chance,model,history_size) "
+                "SELECT id,?,?,?,? FROM candidates WHERE id=? "
+                "AND trim(title)=trim(?) COLLATE NOCASE AND trim(author)=trim(?) COLLATE NOCASE "
+                "ON CONFLICT(candidate_id) DO UPDATE SET "
+                "predicted_rating=COALESCE(excluded.predicted_rating,"
+                "CASE WHEN model=excluded.model THEN predicted_rating END),"
+                # A new rating with no decision history is rating-only.
+                # Preserve the earlier pair only for an unanswered book.
+                "save_chance=CASE WHEN excluded.predicted_rating IS NOT NULL THEN excluded.save_chance "
+                "WHEN model=excluded.model THEN save_chance END,model=excluded.model,"
+                "history_size=excluded.history_size,scored_at=CURRENT_TIMESTAMP",
+                (rating, chance, model, history_size, book["id"], book["title"], book["author"]),
+            )
+            if saved.rowcount and rating is not None:
+                scored += 1
+        job = enqueue_job("score", dedupe=True, connection=con) if scored else None
+        return scored, job
 
 
 def _load_work(
@@ -443,14 +458,14 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
             if not decisions:
                 # Without decisions to learn from, only the rating is meaningful.
                 predictions = {key: (value[0], None) for key, value in predictions.items()}
-            score_job_id = await run_fenced_write_stage(
+            scored, score_job_id = await run_fenced_write_stage(
                 _save_batch,
                 books,
                 predictions,
                 model,
                 _history_size(history, decisions),
             )
-            result["scored"] += len(predictions)
+            result["scored"] += scored
             if score_job_id:
                 result["score_job_id"] = score_job_id
     return result

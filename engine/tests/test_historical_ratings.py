@@ -24,7 +24,7 @@ def test_replay_excludes_same_day_targets_from_history(monkeypatch):
         for i, (date, rating) in enumerate(zip(dates, [2, 5, 1]))
     ]
 
-    def scorer(history, vectors, query, query_vectors):
+    def scorer(history, vectors, query, query_vectors, **options):
         assert [item["id"] for item in history] == [0]
         assert [item["id"] for item in query] == [1, 2]
         return [{**item, "score": 50.0 + item["id"]} for item in query]
@@ -42,6 +42,29 @@ def test_replay_excludes_same_day_targets_from_history(monkeypatch):
     np.testing.assert_array_equal(earlier[1:], [40.0, 41.0])
     np.testing.assert_array_equal(prior_mean[1:], [2.0, 2.0])
     np.testing.assert_array_equal(prior_median[1:], [2.0, 2.0])
+
+
+def test_historical_scoring_uses_exact_words_but_no_reference_before_its_release(monkeypatch):
+    dates = ["2017-09-17", "2017-09-18", "2017-09-19", "2017-09-20"]
+    records = [
+        (read_time(day), {
+            "id": i, "title": f"Novel {i}", "author": f"Writer {i}", "rating": 4, "read_at": day,
+        }, np.array([1.0, 0.0]))
+        for i, day in enumerate(dates)
+    ]
+    observed = []
+    reference = object()
+
+    def score(history, vectors, query, query_vectors, *, book_reference, exact_words, semantic_interests):
+        assert exact_words and not semantic_interests
+        assert all("rating" in row and "read_at" in row for row in history)
+        assert all("rating" not in row and "read_at" not in row for row in query)
+        observed.append(book_reference)
+        return [{**row, "score": 50} for row in query]
+
+    monkeypatch.setattr(historical, "rank_candidates", score)
+    historical.replay(records, min_history=1, book_reference=reference, exact_words=True)
+    assert observed == [None, None, reference]
 
 
 def test_star_metrics_preserve_five_point_error():
@@ -62,7 +85,7 @@ def test_raw_ranking_metrics_are_independent_of_negative_star_calibration(monkey
     monkeypatch.setattr(
         historical,
         "replay",
-        lambda _records: (
+        lambda _records, **options: (
             ratings,
             raw_scores,
             raw_scores,

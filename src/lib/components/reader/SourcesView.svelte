@@ -55,12 +55,13 @@
     PageBook,
     PageProfile,
     PageSource,
+    RatingPick,
     ReaderPageData,
     SetPendingFn,
   } from "./types.js";
 
   type SourcesPanel = "import" | "permanent" | "one_time" | "pasted";
-  type ImportMode = "paste" | "check" | "url" | "opml";
+  type ImportMode = "paste" | "ratings" | "check" | "url" | "opml";
 
   let {
     data,
@@ -138,6 +139,9 @@
       formStateProp?.sourceZeroMatchConfirm ||
       formStateProp?.bookSearch ||
       formStateProp?.bookCheck ||
+      formStateProp?.ratingPicks ||
+      formStateProp?.ratingListImport ||
+      formStateProp?.ratingPicksError ||
       initialBookCheck ||
       formStateProp?.pastedSourceImport ||
       (formStateProp?.pastedSourcePreview &&
@@ -155,16 +159,23 @@
         ? "opml"
         : formStateProp?.sourceZeroMatchConfirm
           ? "url"
-          : formStateProp?.bookSearch ||
-              formStateProp?.bookCheck ||
-              initialBookCheck
-            ? "check"
-            : "paste",
+          : formStateProp?.ratingPicks || formStateProp?.ratingListImport || formStateProp?.ratingPicksError
+            ? "ratings"
+            : formStateProp?.bookSearch || formStateProp?.bookCheck || initialBookCheck
+              ? "check"
+              : "paste",
     ),
   );
   let pasteName = $state("");
   let pasteText = $state("");
   let pasteTextareaEl = $state<HTMLTextAreaElement | null>(null);
+  let ratingPicks = $state<RatingPick[] | null>(untrack(() => formStateProp?.ratingPicks ?? null));
+  let selectedRatingBooks = $state<string[]>([]);
+  let ratingListName = $state("");
+  let ratingListNameEl = $state<HTMLInputElement | null>(null);
+  const ratingPicksBusy = $derived(
+    isPending("ratings-preview") || isPending("paste-source") || isPending("paste-source-preview"),
+  );
   let bookSearchQuery = $state(
     untrack(() => formStateProp?.bookSearch?.query ?? initialBookCheck?.query ?? ""),
   );
@@ -861,10 +872,16 @@
 
   const importModes: Array<{ value: ImportMode; label: string }> = [
     { value: "paste", label: "Paste list" },
+    { value: "ratings", label: "From ratings" },
     { value: "check", label: "Check a book" },
     { value: "url", label: "Web URL" },
     { value: "opml", label: "OPML" },
   ];
+  const visibleImportModes = $derived(
+    profile.community_ratings_enabled === false && importMode !== "ratings"
+      ? importModes.filter((mode) => mode.value !== "ratings")
+      : importModes,
+  );
 
   $effect(() => {
     const targetId =
@@ -902,6 +919,20 @@
     } else if (formState?.opmlImport) {
       activePanel = "import";
       importMode = "opml";
+    } else if (formState?.ratingPicks || formState?.ratingListImport || formState?.ratingPicksError) {
+      activePanel = "import";
+      importMode = "ratings";
+      if (formState.ratingPicks) {
+        const picks = formState.ratingPicks;
+        ratingPicks = picks;
+        selectedRatingBooks = untrack(() =>
+          selectedRatingBooks.filter((key) => picks.some((book) => book.key === key)),
+        );
+      } else if (formState.ratingListImport) {
+        ratingPicks = null;
+        selectedRatingBooks = [];
+        ratingListName = "";
+      }
     } else if (formState?.bookSearch) {
       activePanel = "import";
       importMode = "check";
@@ -1820,7 +1851,7 @@
           ? `${formatPastedAppendSummary(formState.pastedSourceAppend)}.`
           : formState?.opmlImport
             ? `${formatOpmlSummary(formState.opmlImport, ", ")}.`
-            : formState?.bulkSourceToggle
+            : formState?.bulkSourceToggle || formState?.ratingPicks || formState?.ratingListImport
               ? (formState.message ?? "")
               : ""}
   immediate
@@ -1919,7 +1950,7 @@
           class={`mx-auto transition-[max-width] duration-200 ${importMode === "check" && (bookSearchResults.length > 0 || activeBookCheck) ? "max-w-5xl" : "max-w-2xl"}`}
         >
 <SegmentedTabs
-            tabs={importModes}
+            tabs={visibleImportModes}
             bind:value={importMode}
             ariaLabel="Import method"
             idPrefix="import-mode-tab"
@@ -2103,6 +2134,164 @@
                       </button>
                     </div>
                   </form>
+                  </section>
+                {:else if importMode === "ratings" && profile.community_ratings_enabled === false}
+                  <InlineAlert message="Community ratings are disabled for this installation." />
+                {:else if importMode === "ratings"}
+                  <section aria-labelledby="sources-ratings-heading" class="space-y-4 text-sm">
+                    <div class="space-y-1.5">
+                      <h2 id="sources-ratings-heading" class="text-base font-semibold">
+                        Find books like your favorites
+                      </h2>
+                      <p class="text-reflow text-surface-700-300">
+                        Find older titles using books you rated at least 3½ stars.
+                        This preview runs on your server.
+                      </p>
+                    </div>
+                    <form method="POST" action="?/previewRatingPicks" use:enhance={setPending("ratings-preview")}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <button
+                        type="submit"
+                        class="btn btn-reflow min-h-11 {ratingPicks?.length ? 'preset-tonal-secondary' : 'preset-filled-primary-500'}"
+                        disabled={ratingPicksBusy}
+                        aria-busy={isPending("ratings-preview")}
+                      >
+                        {#if ratingPicks}
+                          <RefreshCw size={16} />
+                          Refresh suggestions
+                        {:else}
+                          <Sparkles size={16} />
+                          Preview suggestions
+                        {/if}
+                      </button>
+                    </form>
+                    {#if formState?.ratingPicksError}
+                      <InlineAlert message={formState.message} />
+                    {:else if formState?.ratingListImport}
+                      <div class="flex flex-wrap items-center justify-between gap-2 border-l-2 border-success-500 p-3 preset-tonal-success">
+                        <span class="text-reflow">{formState.message}</span>
+                        <button
+                          type="button"
+                          class="min-h-10 underline underline-offset-2"
+                          onclick={() => (activePanel = "pasted")}
+                        >View pasted lists</button>
+                      </div>
+                    {/if}
+                    {#if ratingPicks?.length}
+                      {@const selectionSummary = `${selectedRatingBooks.length} of ${ratingPicks.length} selected`}
+                      <StatusRegion message={selectionSummary} paused={activeView !== "sources"} />
+                      <form
+                        class="space-y-4"
+                        method="POST"
+                        action="?/pasteSource"
+                        aria-label="Import suggestions"
+                        use:enhance={setPending("paste-source")}
+                      >
+                        <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                        <input type="hidden" name="fromRatings" value="1" />
+                        <fieldset class="min-w-0" disabled={ratingPicksBusy} aria-describedby="rating-warning-coverage">
+                          <legend class="sr-only">Choose books to import</legend>
+                          <p class="text-reflow text-xs text-surface-600-400" id="rating-warning-coverage">
+                            Content warnings here can only check titles and available tags.
+                          </p>
+                          <div class="flex flex-wrap items-center gap-x-3">
+                            <span class="font-medium tabular-nums">{selectionSummary}</span>
+                            <button
+                              type="button"
+                              class="ms-auto min-h-11 underline underline-offset-2"
+                              onclick={() => (selectedRatingBooks = selectedRatingBooks.length
+                                ? []
+                                : (ratingPicks ?? []).map((book) => book.key))}
+                            >{selectedRatingBooks.length ? "Clear selection" : "Select all"}</button>
+                            <button
+                              type="button"
+                              class="min-h-11 font-medium text-primary-600-400 underline underline-offset-2"
+                              aria-controls="rating-list-name"
+                              onclick={() => ratingListNameEl?.focus()}
+                            >Go to import</button>
+                          </div>
+                          <ul class="divide-y divide-surface-200-800 border-y border-surface-200-800">
+                            {#each ratingPicks as book (book.key)}
+                              <li>
+                                <label class="flex min-h-11 cursor-pointer items-start gap-3 py-3">
+                                  <input
+                                    type="checkbox"
+                                    class="checkbox focus-ring size-6 shrink-0"
+                                    name="ratingBook"
+                                    value={book.key}
+                                    bind:group={selectedRatingBooks}
+                                  />
+                                  <span class="text-reflow min-w-0 space-y-0.5">
+                                    <span class="block font-semibold">{book.title}</span>
+                                    <span class="block">{book.author}</span>
+                                    {#if book.genres.length}
+                                      <span class="block text-xs text-surface-600-400">{book.genres.slice(0, 3).join(" · ")}</span>
+                                    {/if}
+                                    {#if book.reason}
+                                      <span class="block text-surface-700-300">{book.reason}</span>
+                                    {/if}
+                                    {#if book.matched_content_warnings.length}
+                                      <span class="block font-medium text-warning-700-300">
+                                        Flagged for {book.matched_content_warnings.join(", ")}
+                                      </span>
+                                    {/if}
+                                  </span>
+                                </label>
+                              </li>
+                            {/each}
+                          </ul>
+                        </fieldset>
+                        <label class="block font-medium">
+                          List name
+                          <input
+                            id="rating-list-name"
+                            class="input mt-1.5 w-full min-w-0 max-w-full"
+                            name="name"
+                            maxlength={100}
+                            placeholder="From my ratings"
+                            bind:this={ratingListNameEl}
+                            bind:value={ratingListName}
+                            disabled={ratingPicksBusy}
+                          />
+                        </label>
+                        <p class="text-reflow text-xs text-surface-600-400" id="ratings-import-guidance">
+                          Selected books go to Pasted lists. Bookward may contact catalog providers
+                          to check them before they appear in Discover.
+                        </p>
+                        <button
+                          type="submit"
+                          class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
+                          aria-describedby="ratings-import-guidance"
+                          disabled={ratingPicksBusy || selectedRatingBooks.length === 0}
+                          aria-busy={isPending("paste-source")}
+                        >
+                          <BookCheck size={16} />
+                          {#if selectedRatingBooks.length}
+                            Import {selectedRatingBooks.length} {selectedRatingBooks.length === 1 ? "book" : "books"}
+                          {:else}
+                            Import selected books
+                          {/if}
+                        </button>
+                      </form>
+                    {:else if ratingPicks}
+                      <p class="text-reflow">No new matches. Try rating more books you enjoyed.</p>
+                    {/if}
+                    <p class="text-reflow text-xs text-surface-600-400">
+                      Based on
+                      <a
+                        class="inline-flex min-h-6 items-center font-medium text-primary-600-400 underline underline-offset-2"
+                        href="https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >Goodbooks-10k</a>
+                      by Zygmunt Zając, adapted under
+                      <a
+                        class="inline-flex min-h-6 items-center font-medium text-primary-600-400 underline underline-offset-2"
+                        href="https://creativecommons.org/licenses/by-sa/4.0/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >CC BY-SA 4.0</a>.
+                    </p>
                   </section>
                 {:else if importMode === "check"}
                   <section aria-labelledby="sources-check-book-heading" class="space-y-5">
