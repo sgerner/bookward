@@ -1,4 +1,9 @@
-import type { BookQuoteLocationType } from "#lib/components/reader/types.js";
+import type {
+  BookQuoteLocationType,
+  BookQuoteReviewAction,
+  BookQuoteReviewState,
+  BookQuoteReviewStateFilter,
+} from "#lib/components/reader/types.js";
 
 export const MAX_BOOK_QUOTE_TEXT_LENGTH = 5_000;
 export const MAX_BOOK_QUOTE_NOTE_LENGTH = 2_000;
@@ -12,6 +17,27 @@ export const BOOK_QUOTE_LOCATION_TYPES: readonly BookQuoteLocationType[] = [
   "chapter",
   "percent",
 ];
+
+export const BOOK_QUOTE_REVIEW_STATES: readonly BookQuoteReviewState[] = [
+  "active",
+  "mastered",
+  "archived",
+];
+
+export const BOOK_QUOTE_REVIEW_ACTIONS: readonly BookQuoteReviewAction[] = [
+  "soon",
+  "later",
+  "someday",
+  "master",
+  "archive",
+];
+
+export const QUOTE_REVIEW_STATE_MESSAGE =
+  "Review state must be one of: active, mastered, or archived.";
+export const QUOTE_REVIEW_STATE_FILTER_MESSAGE =
+  "review_state must be one of: all, active, mastered, archived, or retired.";
+export const QUOTE_REVIEW_ACTION_MESSAGE =
+  "Review action must be one of: soon, later, someday, master, or archive.";
 
 export const BOOK_QUOTE_LOCATION_OPTIONS: readonly {
   value: BookQuoteLocationType;
@@ -280,4 +306,62 @@ export function parseEntityNote(
     return { ok: false, message: ENTITY_NOTE_LENGTH_MESSAGE };
   }
   return { ok: true, value: normalized };
+}
+
+export function parseBookQuoteReviewState(
+  value: unknown,
+): { ok: true; value: BookQuoteReviewState } | { ok: false; message: string } {
+  if (typeof value !== "string") {
+    return { ok: false, message: QUOTE_REVIEW_STATE_MESSAGE };
+  }
+  const cleaned = value.trim().toLowerCase();
+  if (cleaned === "active" || cleaned === "mastered" || cleaned === "archived") {
+    return { ok: true, value: cleaned };
+  }
+  return { ok: false, message: QUOTE_REVIEW_STATE_MESSAGE };
+}
+
+export function parseBookQuoteReviewStateFilter(
+  value: unknown,
+):
+  | { ok: true; value: Exclude<BookQuoteReviewStateFilter, "all"> }
+  | { ok: false; message: string } {
+  if (value === null || value === undefined) {
+    return { ok: true, value: "" };
+  }
+  if (typeof value !== "string") {
+    return { ok: false, message: QUOTE_REVIEW_STATE_FILTER_MESSAGE };
+  }
+  const cleaned = value.trim().toLowerCase();
+  if (!cleaned || cleaned === "all") {
+    return { ok: true, value: "" };
+  }
+  if (
+    cleaned === "active" ||
+    cleaned === "mastered" ||
+    cleaned === "archived" ||
+    cleaned === "retired"
+  ) {
+    return { ok: true, value: cleaned };
+  }
+  return { ok: false, message: QUOTE_REVIEW_STATE_FILTER_MESSAGE };
+}
+
+export function parseBookQuoteReviewAction(
+  value: unknown,
+): { ok: true; value: BookQuoteReviewAction } | { ok: false; message: string } {
+  if (typeof value !== "string") {
+    return { ok: false, message: QUOTE_REVIEW_ACTION_MESSAGE };
+  }
+  const cleaned = value.trim().toLowerCase();
+  if (
+    cleaned === "soon" ||
+    cleaned === "later" ||
+    cleaned === "someday" ||
+    cleaned === "master" ||
+    cleaned === "archive"
+  ) {
+    return { ok: true, value: cleaned };
+  }
+  return { ok: false, message: QUOTE_REVIEW_ACTION_MESSAGE };
 }

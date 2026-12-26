@@ -11,6 +11,7 @@ import json
 import math
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 import unicodedata
@@ -66,6 +67,15 @@ from .book_format import (
 )
 from .book_link_transfers import transfer_book_links_in_connection
 from .book_loans import BookLoanTransferConflictError
+from .call_numbers import (
+    extract_openlibrary_ddc,
+    extract_openlibrary_lcc,
+    normalize_ddc,
+    normalize_lcc,
+    parse_csv_call_number,
+    parse_csv_ddc,
+    parse_csv_lcc,
+)
 from .custom_lists import CustomListNoteMergeConflictError
 from .shelf_acquisition import (
     merge_verification,
@@ -122,6 +132,7 @@ from .covers import (
     resolve_book_metadata,
     resolve_openlibrary_work_metadata,
     safe_cover_url,
+    user_safe_cover_url,
 )
 from . import source_fetch_state
 from .database import (
@@ -2273,12 +2284,28 @@ SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
             "read",
         }
     ),
+    "calibre_db": frozenset(
+        {
+            "tags",
+            "#status",
+            "#read_status",
+            "read_status",
+            "read status",
+            "status",
+            "#shelf",
+            "shelf",
+            "exclusive shelf",
+            "#read",
+            "read",
+        }
+    ),
     "librarything_tsv": frozenset(
         {"collections", "collection", "tags", "to read", "currently reading", "wishlist"}
     ),
     "hardcover_csv": frozenset({"status", "read status", "shelf"}),
     "fable_csv": frozenset({"bookshelves"}),
     "custom_csv": frozenset(CUSTOM_CSV_STATUS_HEADERS),
+    "epub_metadata": frozenset({"status", "tags"}),
 }
 _COMPLETED_STATUS_VALUES = frozenset(
     {
@@ -3515,7 +3542,7 @@ def _parse_row_rating(rating_raw: str, *, source: str, row_number: int, title: s
         return None
     if isinstance(normalized_raw, str) and _DECIMAL_COMMA_RATING_RE.fullmatch(normalized_raw):
         normalized_raw = normalized_raw.replace(",", ".", 1)
-    if source == "calibre_csv":
+    if source in {"calibre_csv", "calibre_db"}:
         if isinstance(rating_raw, str) and _CALIBRE_STAR_GLYPH_RE.fullmatch(rating_raw):
             stars = rating_raw.count("★") + (0.5 if "½" in rating_raw else 0.0)
             if not 0 <= stars <= 5:
@@ -3591,6 +3618,351 @@ def _decode_tabular_bytes(content: bytes) -> str:
 MAX_CSV_PREVIEW_ITEMS = 25
 MAX_CSV_DIAGNOSTICS = 50
 VALID_INVALID_RATING_MODES = frozenset({"fail", "import_unrated", "skip_row"})
+_SQLITE_MAGIC_PREFIX = b"SQLite format 3\x00"
+_EPUB_METADATA_JSON_FORMAT = "bookward_epub_metadata_v1"
+_CALIBRE_CUSTOM_COL_LABEL_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _format_calibre_custom_value(value: Any, datatype: str) -> str:
+    if value is None:
+        return ""
+    if datatype == "bool":
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, (int, float)):
+            return "true" if value != 0 else "false"
+        return str(value).strip()
+    if datatype == "datetime":
+        text = str(value).strip()
+        if text.startswith("0101-01-01"):
+            return ""
+        return text
+    return str(value).strip()
+
+
+def _load_calibre_db_rows(content: bytes) -> tuple[list[str], list[list[str]]]:
+    """Read a Calibre metadata.db SQLite file strictly read-only and project rows for Calibre mapping."""
+    with tempfile.TemporaryDirectory(prefix="bookward-calibre-db-") as tmpdir:
+        db_path = Path(tmpdir) / "metadata.db"
+        db_path.write_bytes(content)
+        con: sqlite3.Connection | None = None
+        try:
+            con = sqlite3.connect(
+                f"file:{db_path.as_posix()}?mode=ro&immutable=1",
+                uri=True,
+            )
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA query_only = ON")
+            tables = {
+                str(db_row[0])
+                for db_row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "books" not in tables:
+                raise ValueError(
+                    "Uploaded SQLite file is not a valid Calibre metadata.db database (missing required 'books' table)."
+                )
+            book_cols = {
+                str(db_row[1])
+                for db_row in con.execute("PRAGMA table_info(books)").fetchall()
+            }
+            if "id" not in book_cols or "title" not in book_cols:
+                raise ValueError(
+                    "Uploaded SQLite file is not a valid Calibre metadata.db database (missing required book columns)."
+                )
+
+            select_book_cols = ["id", "title"]
+            for optional_col in ("author_sort", "timestamp", "pubdate", "isbn", "uuid"):
+                if optional_col in book_cols:
+                    select_book_cols.append(optional_col)
+            book_rows = con.execute(
+                f"SELECT {', '.join(select_book_cols)} FROM books ORDER BY id ASC LIMIT 20001"
+            ).fetchall()
+            if len(book_rows) > 20_000:
+                raise ValueError("Calibre database exceeds the 20,000-book limit")
+
+            authors_by_book: dict[int, list[str]] = {}
+            if {"authors", "books_authors_link"} <= tables:
+                for db_row in con.execute(
+                    "SELECT l.book, a.name "
+                    "FROM books_authors_link l "
+                    "JOIN authors a ON a.id = l.author "
+                    "ORDER BY l.book ASC, l.id ASC"
+                ).fetchall():
+                    name = str(db_row[1] or "").strip()
+                    if name:
+                        authors_by_book.setdefault(int(db_row[0]), []).append(name)
+
+            ratings_by_book: dict[int, str] = {}
+            if {"ratings", "books_ratings_link"} <= tables:
+                for db_row in con.execute(
+                    "SELECT l.book, r.rating "
+                    "FROM books_ratings_link l "
+                    "JOIN ratings r ON r.id = l.rating"
+                ).fetchall():
+                    if db_row[1] is not None:
+                        ratings_by_book[int(db_row[0])] = str(db_row[1])
+
+            tags_by_book: dict[int, list[str]] = {}
+            if {"tags", "books_tags_link"} <= tables:
+                for db_row in con.execute(
+                    "SELECT l.book, t.name "
+                    "FROM books_tags_link l "
+                    "JOIN tags t ON t.id = l.tag "
+                    "ORDER BY l.book ASC, l.id ASC"
+                ).fetchall():
+                    tag_name = str(db_row[1] or "").strip()
+                    if tag_name:
+                        tags_by_book.setdefault(int(db_row[0]), []).append(tag_name)
+
+            identifiers_by_book: dict[int, list[str]] = {}
+            if "identifiers" in tables:
+                for db_row in con.execute(
+                    "SELECT book, type, val FROM identifiers ORDER BY book ASC, id ASC"
+                ).fetchall():
+                    id_type = str(db_row[1] or "").strip().lower()
+                    id_val = str(db_row[2] or "").strip()
+                    if id_type and id_val:
+                        identifiers_by_book.setdefault(int(db_row[0]), []).append(
+                            f"{id_type}:{id_val}"
+                        )
+
+            custom_headers: list[str] = []
+            custom_values: dict[str, dict[int, str]] = {}
+            if "custom_columns" in tables:
+                cc_rows = con.execute(
+                    "SELECT id, label, datatype, is_multiple, normalized FROM custom_columns ORDER BY id ASC"
+                ).fetchall()
+                for cc in cc_rows:
+                    col_id = cc["id"]
+                    label = str(cc["label"] or "").strip().lower()
+                    datatype = str(cc["datatype"] or "").strip().lower()
+                    normalized_flag = bool(cc["normalized"])
+                    if (
+                        not isinstance(col_id, int)
+                        or col_id <= 0
+                        or not label
+                        or not _CALIBRE_CUSTOM_COL_LABEL_RE.fullmatch(label)
+                    ):
+                        continue
+                    header_name = f"#{label}"
+                    val_table = f"custom_column_{col_id}"
+                    link_table = f"books_custom_column_{col_id}_link"
+                    if val_table not in tables:
+                        continue
+                    col_map: dict[int, list[str]] = {}
+                    if normalized_flag and link_table in tables:
+                        query = (
+                            f"SELECT l.book, v.value "
+                            f"FROM {link_table} l "
+                            f"JOIN {val_table} v ON v.id = l.value "
+                            f"ORDER BY l.book ASC, l.id ASC"
+                        )
+                    else:
+                        query = f"SELECT book, value FROM {val_table}"
+                    try:
+                        for vrow in con.execute(query).fetchall():
+                            formatted = _format_calibre_custom_value(vrow[1], datatype)
+                            if formatted:
+                                col_map.setdefault(int(vrow[0]), []).append(formatted)
+                    except sqlite3.DatabaseError:
+                        continue
+                    custom_headers.append(header_name)
+                    custom_values[header_name] = {
+                        book_id: ", ".join(vals) for book_id, vals in col_map.items()
+                    }
+
+            base_headers = [
+                "title",
+                "authors",
+                "author_sort",
+                "isbn",
+                "identifiers",
+                "rating",
+                "tags",
+                "timestamp",
+                "pubdate",
+            ]
+            headers = [*base_headers, *custom_headers]
+            rows: list[list[str]] = []
+            for book in book_rows:
+                book_id = int(book["id"])
+                title_val = str(book["title"] or "").strip()
+                authors_val = " & ".join(authors_by_book.get(book_id, ()))
+                author_sort_val = (
+                    str(book["author_sort"] or "").strip()
+                    if "author_sort" in book_cols
+                    else ""
+                )
+                isbn_val = (
+                    str(book["isbn"] or "").strip() if "isbn" in book_cols else ""
+                )
+                identifiers_val = ",".join(identifiers_by_book.get(book_id, ()))
+                rating_val = ratings_by_book.get(book_id, "")
+                tags_val = ", ".join(tags_by_book.get(book_id, ()))
+                timestamp_val = (
+                    str(book["timestamp"] or "").strip()
+                    if "timestamp" in book_cols
+                    else ""
+                )
+                pubdate_val = (
+                    str(book["pubdate"] or "").strip()
+                    if "pubdate" in book_cols
+                    else ""
+                )
+                row_cells = [
+                    title_val,
+                    authors_val,
+                    author_sort_val,
+                    isbn_val,
+                    identifiers_val,
+                    rating_val,
+                    tags_val,
+                    timestamp_val,
+                    pubdate_val,
+                ]
+                for header_name in custom_headers:
+                    row_cells.append(custom_values[header_name].get(book_id, ""))
+                rows.append(row_cells)
+            return headers, rows
+        except sqlite3.DatabaseError as exc:
+            raise ValueError(
+                "Uploaded file is not a valid SQLite Calibre metadata.db database."
+            ) from exc
+        finally:
+            if con is not None:
+                con.close()
+
+
+def _extract_epub_metadata_creators(item: dict[str, Any]) -> list[str]:
+    """Extract an ordered, deduplicated list of intact OPF creator names."""
+    candidates: list[str] = []
+    raw_creators = item.get("creators")
+    if isinstance(raw_creators, list):
+        for entry in raw_creators:
+            name = str(entry or "").strip()
+            if name:
+                candidates.append(name)
+    primary = str(item.get("author") or "").strip()
+    if primary:
+        candidates.append(primary)
+    raw_addl = item.get("additional_authors")
+    if isinstance(raw_addl, list):
+        for entry in raw_addl:
+            name = str(entry or "").strip()
+            if name:
+                candidates.append(name)
+    elif isinstance(raw_addl, str):
+        addl_name = raw_addl.strip()
+        if addl_name:
+            candidates.append(addl_name)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for name in candidates:
+        key = name.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(name)
+    return deduped
+
+
+def _format_structured_additional_authors(extra_creators: Sequence[str]) -> str:
+    cleaned = [name.strip() for name in extra_creators if name and name.strip()]
+    if not cleaned:
+        return ""
+    separator = "; " if any("," in name for name in cleaned) else ", "
+    return separator.join(cleaned)[:500]
+
+
+def _try_load_epub_metadata_json(
+    content: bytes,
+) -> tuple[list[str], list[list[object]], list[dict[str, Any]]] | None:
+    """Detect and parse browser-extracted EPUB/OPF metadata JSON payloads."""
+    stripped = content.lstrip()
+    if not stripped.startswith(b"{"):
+        return None
+    try:
+        payload = json.loads(stripped.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("format") != _EPUB_METADATA_JSON_FORMAT:
+        return None
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list):
+        raise ValueError("EPUB metadata payload is malformed (missing items list)")
+    if len(raw_items) > 20_000:
+        raise ValueError("EPUB metadata batch exceeds the 20,000-book limit")
+    raw_skipped = payload.get("skipped")
+    pre_skipped: list[dict[str, Any]] = []
+    if isinstance(raw_skipped, list):
+        for idx, entry in enumerate(raw_skipped, start=1):
+            if not isinstance(entry, dict):
+                continue
+            filename = str(entry.get("filename") or f"file-{idx}").strip()[:200]
+            reason = str(entry.get("reason") or "Skipped unreadable ebook file").strip()[:240]
+            pre_skipped.append(
+                {
+                    "row_number": idx,
+                    "title": filename,
+                    "reason": reason,
+                    "raw_value": filename,
+                }
+            )
+    headers = [
+        "title",
+        "author",
+        "additional_authors",
+        "creators",
+        "isbn",
+        "rating",
+        "read_at",
+        "added_at",
+        "status",
+        "tags",
+        "original_language",
+        "book_format",
+    ]
+    rows: list[list[object]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        creators = _extract_epub_metadata_creators(item)
+        author = creators[0] if creators else ""
+        addl = _format_structured_additional_authors(creators[1:])
+        isbn = str(item.get("isbn") or "").strip()
+        raw_rating = item.get("rating")
+        rating_str = "" if raw_rating is None else str(raw_rating).strip()
+        read_at = str(item.get("read_at") or "").strip()
+        added_at = str(item.get("added_at") or "").strip()
+        status = str(item.get("status") or "").strip()
+        raw_tags = item.get("tags")
+        tags_str = (
+            ", ".join(str(t).strip() for t in raw_tags if str(t).strip())
+            if isinstance(raw_tags, list)
+            else str(raw_tags or "").strip()
+        )
+        orig_lang = str(item.get("original_language") or "").strip()
+        book_fmt = str(item.get("book_format") or "ebook").strip()
+        rows.append(
+            [
+                title,
+                author,
+                addl,
+                creators,
+                isbn,
+                rating_str,
+                read_at,
+                added_at,
+                status,
+                tags_str,
+                orig_lang,
+                book_fmt,
+            ]
+        )
+    return headers, rows, pre_skipped
 
 
 def _normalize_invalid_rating_mode(mode: str | None) -> str:
@@ -3631,11 +4003,23 @@ def _parse_csv_import(
     mode = _normalize_invalid_rating_mode(invalid_rating_mode)
     if len(content) > 10_000_000:
         raise ValueError("CSV is larger than 10 MB")
-    text = _decode_tabular_bytes(content)
-    try:
-        normalized_headers, source, row_iter = _open_tabular_rows(text)
-    except csv.Error as exc:
-        raise ValueError("CSV is malformed") from exc
+    pre_skipped: list[dict[str, Any]] = []
+    if content.startswith(_SQLITE_MAGIC_PREFIX):
+        normalized_headers, db_rows = _load_calibre_db_rows(content)
+        source = "calibre_db"
+        row_iter: Iterable[Sequence[object]] = db_rows
+    else:
+        epub_loaded = _try_load_epub_metadata_json(content)
+        if epub_loaded is not None:
+            normalized_headers, epub_rows, pre_skipped = epub_loaded
+            source = "epub_metadata"
+            row_iter = epub_rows
+        else:
+            text = _decode_tabular_bytes(content)
+            try:
+                normalized_headers, source, row_iter = _open_tabular_rows(text)
+            except csv.Error as exc:
+                raise ValueError("CSV is malformed") from exc
     header_set = {header for header in normalized_headers if header}
     has_shelf_column = bool(header_set & SHELF_CAPABLE_HEADERS_BY_SOURCE[source])
     is_bookward_export_csv = (
@@ -3650,11 +4034,11 @@ def _parse_csv_import(
     parsed_reads: dict[tuple[str, ...], dict] = {}
     work_key_by_ol_id: dict[str, tuple[str, ...]] = {}
     raw_read_keys: list[tuple[str, str]] = []
-    total_rows = 0
+    total_rows = len(pre_skipped)
     duplicates_merged = 0
-    skipped = 0
+    skipped = len(pre_skipped)
     invalid_ratings = 0
-    skip_reasons: list[dict[str, Any]] = []
+    skip_reasons: list[dict[str, Any]] = pre_skipped[:MAX_CSV_DIAGNOSTICS]
     invalid_rating_rows: list[dict[str, Any]] = []
     duplicate_rows: list[dict[str, Any]] = []
     importable_invalid_work_keys: set[tuple[str, ...]] = set()
@@ -3664,12 +4048,25 @@ def _parse_csv_import(
                 raise ValueError("CSV exceeds the 20,000-book limit")
             if row_number % 25 == 0:
                 _import_worker_batch_yield()
-            if not any(str(cell or "").strip() for cell in raw_cells):
+            if not any(
+                (bool(cell) if isinstance(cell, (list, tuple)) else bool(str(cell or "").strip()))
+                for cell in raw_cells
+            ):
                 continue
             total_rows += 1
             row_map: dict[str, str] = {}
+            structured_creators: list[str] = []
             for header, cell in zip(normalized_headers, raw_cells):
                 if not header:
+                    continue
+                if (
+                    source == "epub_metadata"
+                    and header == "creators"
+                    and isinstance(cell, (list, tuple))
+                ):
+                    structured_creators = [
+                        str(entry).strip() for entry in cell if str(entry or "").strip()
+                    ]
                     continue
                 val = str(cell or "").strip()
                 if header not in row_map or (val and not row_map[header]):
@@ -3788,7 +4185,7 @@ def _parse_csv_import(
                 else:
                     shelf = _classify_exclusive_shelf(shelf_raw)
                 raw_tag_values = (row_map.get("shelves"), row_map.get("shelf_name"))
-            elif source == "calibre_csv":
+            elif source in {"calibre_csv", "calibre_db"}:
                 author, additional_authors = _calibre_authors(
                     row_map.get("authors", ""),
                     _first_present(row_map, "author_sort", "author sort"),
@@ -3884,6 +4281,30 @@ def _parse_csv_import(
                         shelf = "skip"
                     else:
                         shelf = tag_shelf
+                raw_tag_values = (tags_raw,)
+            elif source == "epub_metadata":
+                creators = list(structured_creators)
+                if not creators:
+                    fallback_author = row_map.get("author", "").strip()
+                    if fallback_author:
+                        creators = [fallback_author]
+                author = creators[0][:300] if creators else ""
+                additional_authors = _format_structured_additional_authors(creators[1:])
+                isbn = _extract_canonical_isbn(row_map.get("isbn"))
+                rating_raw = row_map.get("rating", "")
+                read_at = _read_date_value(row_map.get("read_at"))
+                added_at = _read_date_value(row_map.get("added_at"))
+                status_raw = row_map.get("status", "")
+                tags_raw = row_map.get("tags", "")
+                raw_shelf_value = status_raw or tags_raw
+                if _split_tokens(status_raw):
+                    shelf = _classify_exclusive_shelf(status_raw)
+                else:
+                    tag_shelf = _classify_tags_only(tags_raw)
+                    if tag_shelf in GOODREADS_SHELF_NAMES or tag_shelf == "skip":
+                        shelf = tag_shelf
+                    else:
+                        shelf = "read"
                 raw_tag_values = (tags_raw,)
             elif source == "openlibrary_csv":
                 author, additional_authors = _split_author_contributors(
@@ -4241,6 +4662,9 @@ def _parse_csv_import(
             moods = parse_csv_moods(row_map)
             pace = parse_csv_pace(row_map)
             shelf_location = parse_csv_shelf_location(row_map)
+            ddc = parse_csv_ddc(row_map)
+            lcc = parse_csv_lcc(row_map)
+            call_number = parse_csv_call_number(row_map)
             acquisition_source = parse_csv_acquisition_source(row_map)
             acquired_at = parse_csv_acquired_at(row_map)
             purchase_price = parse_csv_purchase_price(row_map)
@@ -4249,13 +4673,23 @@ def _parse_csv_import(
             inventory_status = parse_csv_inventory_status(row_map)
             last_verified_at = parse_csv_last_verified_at(row_map)
             csv_copies: list[dict[str, Any]] = []
-            if len(book_formats) > 1 or owned_copy_count > 1:
-                owned = 1
+            if (
+                len(book_formats) > 1
+                or owned_copy_count > 1
+                or ddc is not None
+                or lcc is not None
+                or call_number is not None
+            ):
+                if len(book_formats) > 1 or owned_copy_count > 1:
+                    owned = 1
                 primary_copy = {
                     "is_primary": True,
                     "book_format": book_format,
                     "isbn": isbn,
                     "shelf_location": shelf_location,
+                    "ddc": ddc,
+                    "lcc": lcc,
+                    "call_number": call_number,
                     "acquisition_source": acquisition_source,
                     "acquired_at": acquired_at,
                     "purchase_price": purchase_price,
@@ -4272,6 +4706,9 @@ def _parse_csv_import(
                             "book_format": extra_format,
                             "isbn": None,
                             "shelf_location": shelf_location,
+                            "ddc": ddc,
+                            "lcc": lcc,
+                            "call_number": call_number,
                             "acquisition_source": acquisition_source,
                             "acquired_at": acquired_at,
                             "purchase_price": None,
@@ -4289,6 +4726,9 @@ def _parse_csv_import(
                             "book_format": book_format,
                             "isbn": None,
                             "shelf_location": shelf_location,
+                            "ddc": ddc,
+                            "lcc": lcc,
+                            "call_number": call_number,
                             "acquisition_source": acquisition_source,
                             "acquired_at": acquired_at,
                             "purchase_price": None,
@@ -5064,7 +5504,10 @@ def read_work_identities_refresh_remaining() -> int:
     return total_targets
 
 
-def _persist_read_work_identity_updates(updates: list[tuple[str, str, int]]) -> None:
+def _persist_read_work_identity_updates(
+    updates: list[tuple[str, str, int]],
+    classification_updates: list[tuple[int, str | None, str | None]] | None = None,
+) -> None:
     matched_updates = [
         (work_id, attempted_at, read_id)
         for work_id, attempted_at, read_id in updates
@@ -5087,6 +5530,26 @@ def _persist_read_work_identity_updates(updates: list[tuple[str, str, int]]) -> 
                 "UPDATE reads SET openlibrary_lookup_attempted_at=? WHERE id=?",
                 unmatched_updates,
             )
+        for read_id, edition_ddc, edition_lcc in classification_updates or ():
+            clean_ddc = normalize_ddc(edition_ddc)
+            clean_lcc = normalize_lcc(edition_lcc)
+            if clean_ddc is None and clean_lcc is None:
+                continue
+            read_row = con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+            if read_row is None:
+                continue
+            identity_hash = read_metadata_identity_hash(dict(read_row))
+            work_id_val = str(read_row["openlibrary_work_id"] or "")
+            con.execute(
+                """INSERT INTO read_metadata(
+                    read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash,ddc,lcc
+                )
+                VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(read_id) DO UPDATE SET
+                    ddc=COALESCE(read_metadata.ddc, excluded.ddc),
+                    lcc=COALESCE(read_metadata.lcc, excluded.lcc)""",
+                (read_id, work_id_val, "openlibrary" if work_id_val else "", work_id_val, identity_hash, clean_ddc, clean_lcc),
+            )
 
 
 async def refresh_read_work_identities(
@@ -5107,6 +5570,7 @@ async def refresh_read_work_identities(
         return {"checked": 0, "matched": 0, "lookup_failures": 0, "remaining": 0}
 
     updates = []
+    classification_updates: list[tuple[int, str | None, str | None]] = []
     matched = 0
     lookup_failures = 0
     author_cache: dict[str, str] = {}
@@ -5114,11 +5578,20 @@ async def refresh_read_work_identities(
         for _priority, read in batch:
             isbn13, _isbn10 = isbn_parts(read.get("isbn"))
             work_id = ""
+            edition_ddc: str | None = None
+            edition_lcc: str | None = None
             try:
                 response = await _request_openlibrary_edition(client, isbn13)
                 if response.status_code != 404:
                     response.raise_for_status()
                     edition_payload = response.json()
+                    if isinstance(edition_payload, dict):
+                        edition_ddc = extract_openlibrary_ddc(
+                            edition_payload.get("dewey_decimal_class")
+                        )
+                        edition_lcc = extract_openlibrary_lcc(
+                            edition_payload.get("lc_classifications")
+                        )
                     candidate_work_id = _openlibrary_work_from_edition(
                         edition_payload, isbn13
                     )
@@ -5200,9 +5673,15 @@ async def refresh_read_work_identities(
                     int(read["id"]),
                 )
             )
+            if work_id and (edition_ddc is not None or edition_lcc is not None):
+                classification_updates.append(
+                    (int(read["id"]), edition_ddc, edition_lcc)
+                )
             matched += bool(work_id)
 
-    await asyncio.to_thread(_persist_read_work_identity_updates, updates)
+    await asyncio.to_thread(
+        _persist_read_work_identity_updates, updates, classification_updates
+    )
     return {
         "checked": len(batch),
         "matched": int(matched),
@@ -5345,7 +5824,7 @@ def transition_matching_shortlist_candidates_to_read(
     shortlisted = [
         dict(row)
         for row in con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,"
+            f"SELECT c.id,c.title,c.author,c.cover_url,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.content_warnings,"
             f"c.narrator,c.translator,c.original_language,c.country,c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,c.recommended_by,"
             f"c.copy_condition,c.inventory_status,c.last_verified_at,c.moods,c.pace,c.audio_minutes,{quality_projection} "
             "FROM candidates c "
@@ -5378,6 +5857,7 @@ def transition_matching_shortlist_candidates_to_read(
     moods_by_read_id: dict[int, list[str]] = {}
     pace_by_read_id: dict[int, str] = {}
     audio_minutes_by_read_id: dict[int, int] = {}
+    custom_cover_url_by_read_id: dict[int, str] = {}
     for candidate in shortlisted:
         matched_rows = read_index.matching_rows(candidate)
         if not matched_rows:
@@ -5434,6 +5914,11 @@ def transition_matching_shortlist_candidates_to_read(
         candidate_moods = parse_stored_moods(candidate.get("moods"))
         candidate_pace = normalize_pace(candidate.get("pace"))
         candidate_audio_minutes = normalize_audio_minutes(candidate.get("audio_minutes"))
+        candidate_custom_cover_url = (
+            user_safe_cover_url(candidate.get("cover_url")) or None
+            if candidate_has_user_cover(con, candidate_id)
+            else None
+        )
         if (
             not candidate_tags
             and not candidate_owned
@@ -5454,6 +5939,7 @@ def transition_matching_shortlist_candidates_to_read(
             and not candidate_moods
             and candidate_pace is None
             and candidate_audio_minutes is None
+            and candidate_custom_cover_url is None
         ):
             continue
         for read_id in target_read_ids:
@@ -5527,6 +6013,11 @@ def transition_matching_shortlist_candidates_to_read(
                 and read_id not in audio_minutes_by_read_id
             ):
                 audio_minutes_by_read_id[read_id] = candidate_audio_minutes
+            if (
+                candidate_custom_cover_url is not None
+                and read_id not in custom_cover_url_by_read_id
+            ):
+                custom_cover_url_by_read_id[read_id] = candidate_custom_cover_url
     for start in range(0, len(matched_ids), 400):
         chunk = matched_ids[start : start + 400]
         placeholders = ",".join("?" for _ in chunk)
@@ -5571,6 +6062,7 @@ def transition_matching_shortlist_candidates_to_read(
                 *moods_by_read_id.keys(),
                 *pace_by_read_id.keys(),
                 *audio_minutes_by_read_id.keys(),
+                *custom_cover_url_by_read_id.keys(),
             )
         )
     )
@@ -5592,9 +6084,12 @@ def transition_matching_shortlist_candidates_to_read(
                 str | None,
                 str | None,
                 str | None,
+                str | None,
+                str | None,
                 list[str],
                 str | None,
                 int | None,
+                str | None,
             ],
         ] = {}
         for start in range(0, len(metadata_read_ids), 400):
@@ -5603,7 +6098,7 @@ def transition_matching_shortlist_candidates_to_read(
             for read_row in con.execute(
                 f"SELECT id,tags,owned,book_format,content_warnings,narrator,translator,original_language,country,"
                 f"shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,"
-                f"copy_condition,inventory_status,last_verified_at,moods,pace,audio_minutes "
+                f"copy_condition,inventory_status,last_verified_at,moods,pace,audio_minutes,custom_cover_url "
                 f"FROM reads WHERE id IN ({placeholders})",
                 chunk,
             ).fetchall():
@@ -5627,6 +6122,7 @@ def transition_matching_shortlist_candidates_to_read(
                     parse_stored_moods(read_row["moods"]),
                     normalize_pace(read_row["pace"]),
                     normalize_audio_minutes(read_row["audio_minutes"]),
+                    user_safe_cover_url(read_row["custom_cover_url"]) or None,
                 )
         for read_id in metadata_read_ids:
             if read_id not in existing_meta_by_read_id:
@@ -5651,6 +6147,7 @@ def transition_matching_shortlist_candidates_to_read(
                 existing_moods,
                 existing_pace,
                 existing_audio_minutes,
+                existing_custom_cover_url,
             ) = existing_meta_by_read_id[read_id]
             incoming_tags = tags_by_read_id.get(read_id, [])
             merged_tags = normalize_personal_tags([*existing_tags, *incoming_tags])
@@ -5697,6 +6194,9 @@ def transition_matching_shortlist_candidates_to_read(
             merged_audio_minutes = (
                 existing_audio_minutes or audio_minutes_by_read_id.get(read_id)
             )
+            merged_custom_cover_url = (
+                existing_custom_cover_url or custom_cover_url_by_read_id.get(read_id)
+            )
             if (
                 merged_tags != existing_tags
                 or merged_owned != existing_owned
@@ -5717,13 +6217,14 @@ def transition_matching_shortlist_candidates_to_read(
                 or merged_moods != existing_moods
                 or merged_pace != existing_pace
                 or merged_audio_minutes != existing_audio_minutes
+                or merged_custom_cover_url != existing_custom_cover_url
             ):
                 con.execute(
                     "UPDATE reads SET tags=?, owned=?, book_format=?, content_warnings=?, "
                     "narrator=?, translator=?, original_language=?, country=?, "
                     "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, "
                     "recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, "
-                    "moods=?, pace=?, audio_minutes=? WHERE id=?",
+                    "moods=?, pace=?, audio_minutes=?, custom_cover_url=? WHERE id=?",
                     (
                         json.dumps(merged_tags, ensure_ascii=False),
                         merged_owned,
@@ -5744,6 +6245,7 @@ def transition_matching_shortlist_candidates_to_read(
                         serialize_moods_for_storage(merged_moods),
                         merged_pace,
                         merged_audio_minutes,
+                        merged_custom_cover_url,
                         read_id,
                     ),
                 )
@@ -6281,6 +6783,9 @@ class ExistingReadReconciler:
                                 book_format=copy_item.get("book_format"),
                                 isbn=copy_item.get("isbn"),
                                 shelf_location=copy_item.get("shelf_location"),
+                                ddc=copy_item.get("ddc"),
+                                lcc=copy_item.get("lcc"),
+                                call_number=copy_item.get("call_number"),
                                 acquisition_source=copy_item.get("acquisition_source"),
                                 acquired_at=copy_item.get("acquired_at"),
                                 purchase_price=copy_item.get("purchase_price"),
@@ -6667,6 +7172,9 @@ class ExistingReadReconciler:
                                 book_format=copy_item.get("book_format"),
                                 isbn=copy_item.get("isbn"),
                                 shelf_location=copy_item.get("shelf_location"),
+                                ddc=copy_item.get("ddc"),
+                                lcc=copy_item.get("lcc"),
+                                call_number=copy_item.get("call_number"),
                                 acquisition_source=copy_item.get("acquisition_source"),
                                 acquired_at=copy_item.get("acquired_at"),
                                 purchase_price=copy_item.get("purchase_price"),
@@ -6694,6 +7202,9 @@ class ExistingReadReconciler:
                                 book_format=copy_item.get("book_format"),
                                 isbn=copy_item.get("isbn"),
                                 shelf_location=copy_item.get("shelf_location"),
+                                ddc=copy_item.get("ddc"),
+                                lcc=copy_item.get("lcc"),
+                                call_number=copy_item.get("call_number"),
                                 acquisition_source=copy_item.get("acquisition_source"),
                                 acquired_at=copy_item.get("acquired_at"),
                                 purchase_price=copy_item.get("purchase_price"),
@@ -7474,6 +7985,8 @@ def _persist_read_metadata_attempt(
     release_date: str,
     date_kind: str,
     checked_timestamp: str,
+    ddc: str | None = None,
+    lcc: str | None = None,
 ) -> int:
     with transaction() as con:
         current = con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
@@ -7535,6 +8048,10 @@ def _persist_read_metadata_attempt(
         new_cover = cover_url if cover_url and (not previous_cover or is_weak_cover_url(previous_cover)) else previous_cover
         new_release = previous_release or release_date
         new_date_kind = existing["date_kind"] if existing and previous_release else date_kind
+        previous_ddc = normalize_ddc(existing["ddc"]) if existing and "ddc" in existing.keys() else None
+        previous_lcc = normalize_lcc(existing["lcc"]) if existing and "lcc" in existing.keys() else None
+        new_ddc = normalize_ddc(ddc) or previous_ddc
+        new_lcc = normalize_lcc(lcc) or previous_lcc
         fields_added = {
             "description": bool(description and (not previous_description or description_upgrade)),
             "genres": merged_genres != previous_genres,
@@ -7581,8 +8098,9 @@ def _persist_read_metadata_attempt(
                 read_id,verified_work_id,identity_provider,identity_provider_id,
                 identity_evidence,metadata_provenance,identity_hash,
                 description,description_kind,genres,setting_places,setting_periods,
+                ddc,lcc,
                 cover_url,release_date,date_kind,metadata_checked_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(read_id) DO UPDATE SET
                 verified_work_id=excluded.verified_work_id,
                 identity_provider=excluded.identity_provider,
@@ -7594,6 +8112,8 @@ def _persist_read_metadata_attempt(
                 genres=excluded.genres,
                 setting_places=excluded.setting_places,
                 setting_periods=excluded.setting_periods,
+                ddc=excluded.ddc,
+                lcc=excluded.lcc,
                 cover_url=excluded.cover_url,
                 release_date=excluded.release_date,date_kind=excluded.date_kind,
                 metadata_checked_at=excluded.metadata_checked_at""",
@@ -7605,6 +8125,7 @@ def _persist_read_metadata_attempt(
                 json.dumps(merged_genres, ensure_ascii=False, separators=(",", ":")),
                 json.dumps(merged_setting_places, ensure_ascii=False, separators=(",", ":")),
                 json.dumps(merged_setting_periods, ensure_ascii=False, separators=(",", ":")),
+                new_ddc, new_lcc,
                 new_cover, new_release, new_date_kind, checked_timestamp,
             ),
         )
@@ -7864,6 +8385,8 @@ async def refresh_read_metadata(
             cover_url = safe_cover_url(metadata.get("cover_url", ""))
             release_date = str(metadata.get("release_date") or "")
             date_kind = str(metadata.get("date_kind") or "")
+            meta_ddc = normalize_ddc(metadata.get("ddc"))
+            meta_lcc = normalize_lcc(metadata.get("lcc"))
 
             updated += await asyncio.to_thread(
                 _persist_read_metadata_attempt,
@@ -7885,6 +8408,8 @@ async def refresh_read_metadata(
                 release_date,
                 date_kind,
                 checked_at(),
+                meta_ddc,
+                meta_lcc,
             )
 
     remaining = await asyncio.to_thread(read_metadata_refresh_remaining)
@@ -12404,6 +12929,10 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
                 resolved_page_count = parse_page_count(metadata.get("page_count"))
                 if parse_page_count(enriched.get("page_count")) is None and resolved_page_count is not None:
                     enriched["page_count"] = resolved_page_count
+                if normalize_ddc(enriched.get("ddc")) is None and normalize_ddc(metadata.get("ddc")) is not None:
+                    enriched["ddc"] = normalize_ddc(metadata.get("ddc"))
+                if normalize_lcc(enriched.get("lcc")) is None and normalize_lcc(metadata.get("lcc")) is not None:
+                    enriched["lcc"] = normalize_lcc(metadata.get("lcc"))
                 enriched["_metadata_provider"] = metadata.get("provider", "")
                 enriched["_metadata_provider_id"] = metadata.get("provider_id", "")
                 enriched["_metadata_work_id"] = metadata.get("work_id", "")
@@ -13573,6 +14102,8 @@ def _persist_missing_candidate_metadata(
                     metadata_retry_status=?,
                     setting_places=?,
                     setting_periods=?,
+                    ddc=COALESCE(?, ddc),
+                    lcc=COALESCE(?, lcc),
                     metadata_provider=CASE WHEN ?=1 AND ?!='' THEN ? ELSE metadata_provider END,
                     metadata_provider_id=CASE WHEN ?=1 AND ?!='' THEN ? ELSE metadata_provider_id END,
                     updated_at=CURRENT_TIMESTAMP
@@ -13583,6 +14114,8 @@ def _persist_missing_candidate_metadata(
                     metadata_retry_status,
                     setting_places_json,
                     setting_periods_json,
+                    normalize_ddc(item.get("ddc")),
+                    normalize_lcc(item.get("lcc")),
                     int(description_changed),
                     metadata_provider,
                     metadata_provider,
@@ -14096,7 +14629,9 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             scan_setting_periods = normalize_setting_facets(
                 item.get("setting_periods", []), limit=METADATA_SETTING_PERIOD_LIMIT
             )
-            if scan_setting_places or scan_setting_periods:
+            scan_ddc = normalize_ddc(item.get("ddc"))
+            scan_lcc = normalize_lcc(item.get("lcc"))
+            if scan_setting_places or scan_setting_periods or scan_ddc or scan_lcc:
                 existing_quality = con.execute(
                     "SELECT setting_places, setting_periods FROM candidate_quality WHERE candidate_id=?",
                     (candidate["id"],),
@@ -14121,11 +14656,15 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                     """UPDATE candidate_quality SET
                         setting_places=?,
                         setting_periods=?,
+                        ddc=COALESCE(?, ddc),
+                        lcc=COALESCE(?, lcc),
                         updated_at=CURRENT_TIMESTAMP
                     WHERE candidate_id=?""",
                     (
                         json.dumps(merged_scan_places, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(merged_scan_periods, ensure_ascii=False, separators=(",", ":")),
+                        scan_ddc,
+                        scan_lcc,
                         candidate["id"],
                     ),
                 )

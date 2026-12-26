@@ -19,6 +19,7 @@ import {
 import {
   computeYearScopedSpending,
   type YearScopedSpendingSummary,
+  type SpendingSourceItem,
 } from "./book-spending.js";
 import {
   formatDnfReasonLabel,
@@ -49,6 +50,11 @@ import {
   computeWorldCoverageSummary,
   type WorldCoverageSummary,
 } from "./world-coverage.js";
+import {
+  computeDeweyBreakdown,
+  type ClassificationSourceItem,
+  type DeweyBreakdownSummary,
+} from "./call-numbers.js";
 
 export type CompletionDatePrecision = "day" | "month" | "year";
 
@@ -66,17 +72,19 @@ export type WrapUpCompletionLike = {
   rating?: number | null;
 };
 
-export type WrapUpSourceItem = Omit<TasteSummarySourceItem, "completions"> & {
-  id?: number;
-  title: string;
-  completions?: readonly WrapUpCompletionLike[];
-  book_format?: BookFormat | string | null;
-  owned?: boolean | null;
-  cover_url?: string | null;
-  acquisition_source?: string | null;
-  acquired_at?: string | null;
-  purchase_price?: string | null;
-};
+export type WrapUpSourceItem = Omit<TasteSummarySourceItem, "completions"> &
+  Pick<SpendingSourceItem, "copies"> &
+  ClassificationSourceItem & {
+    id?: number;
+    title: string;
+    completions?: readonly WrapUpCompletionLike[];
+    book_format?: BookFormat | string | null;
+    owned?: boolean | null;
+    cover_url?: string | null;
+    acquisition_source?: string | null;
+    acquired_at?: string | null;
+    purchase_price?: string | null;
+  };
 
 export type WrapUpDnfDecisionItem = {
   id?: number;
@@ -177,6 +185,7 @@ export type ReadingYearWrapUp = {
   paces: PaceSummary[];
   spending: YearScopedSpendingSummary;
   worldCoverage: WorldCoverageSummary;
+  deweyBreakdown: DeweyBreakdownSummary;
 };
 
 export type WrapUpDimensionShift = {
@@ -876,6 +885,7 @@ export function computeReadingYearWrapUp(
     finishedItemsInYear: finishedSourceItems,
   });
   const worldCoverage = computeWorldCoverageSummary(finishedSourceItems);
+  const deweyBreakdown = computeDeweyBreakdown(finishedSourceItems);
 
   return {
     year,
@@ -911,6 +921,7 @@ export function computeReadingYearWrapUp(
     paces,
     spending,
     worldCoverage,
+    deweyBreakdown,
   };
 }
 

@@ -27,6 +27,11 @@ import {
 } from "./book-format.js";
 import { type DnfReason } from "./dnf-reasons.js";
 import {
+  isBookDeferred,
+  type DeferReason,
+  type DeferReturnStatus,
+} from "./deferrals.js";
+import {
   parseOnHoldFlagQuery,
   parseOnLoanFlagQuery,
 } from "./book-loans.js";
@@ -36,14 +41,21 @@ import {
   type HonorLevelFilter,
 } from "./book-awards.js";
 import {
+  compareByEffectiveClassification,
+  type ClassificationSourceItem,
+} from "./call-numbers.js";
+import {
+  DEFAULT_MOOD_STRICTNESS,
+  normalizeMoodStrictness,
   normalizeMoods,
   normalizePaceFilter,
   type BookMood,
   type BookPaceFilter,
+  type MoodStrictness,
 } from "./mood-pace.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
-export type DecisionFilter = "all" | "maybe_later" | "rejected" | "dnf" | "read";
+export type DecisionFilter = "all" | "waiting" | "maybe_later" | "rejected" | "dnf" | "read";
 export type SeriesMode = "all" | "standalone" | "started_series" | "series_starter";
 export type AuthorFamiliarity =
   | "all"
@@ -95,7 +107,10 @@ export type ReadingHistorySort =
   | "rating_high"
   | "rating_low"
   | "title"
-  | "author";
+  | "author"
+  | "ddc"
+  | "lcc"
+  | "call_number";
 
 export type SimilarAnchor = {
   entity_type: "read" | "candidate" | "list";
@@ -205,9 +220,14 @@ export type UrlViewState = {
   bookFormat?: BookFormatFilter;
   savedBookFormat?: BookFormatFilter;
   moods?: BookMood[];
+  discoverMoods?: BookMood[];
   savedMoods?: BookMood[];
   pace?: BookPaceFilter;
+  discoverPace?: BookPaceFilter;
   savedPace?: BookPaceFilter;
+  moodStrictness?: MoodStrictness;
+  discoverMoodStrictness?: MoodStrictness;
+  savedMoodStrictness?: MoodStrictness;
   translatedOnly?: boolean;
   discoverTranslatedOnly?: boolean;
   savedTranslatedOnly?: boolean;
@@ -427,6 +447,7 @@ const VALID_VIEWS = new Set<View>([
 ]);
 const VALID_DECISION_FILTERS = new Set<DecisionFilter>([
   "all",
+  "waiting",
   "maybe_later",
   "rejected",
   "dnf",
@@ -857,6 +878,9 @@ export function buildDiscoverFilterKey(params: {
   country?: string | null;
   settingPlace?: string | null;
   settingPeriod?: string | null;
+  moods?: readonly string[] | null;
+  pace?: BookPaceFilter | string | null;
+  moodStrictness?: MoodStrictness | string | null;
 }): string {
   const search = (params.search ?? "").trim().toLowerCase();
   const searchMode = readSearchMode(params.searchMode);
@@ -896,7 +920,16 @@ export function buildDiscoverFilterKey(params: {
     settingPlaceKey || settingPeriodKey
       ? `\u0000sp:${settingPlaceKey}\u0000st:${settingPeriodKey}`
       : "";
-  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${awardKey}\u0000${honorLevelKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}${worldSuffix}${settingSuffix}`;
+  const moodsKey = normalizeMoods(params.moods ?? []).join(",");
+  const paceKey = normalizePaceFilter(params.pace);
+  const strictnessKey = params.moodStrictness
+    ? normalizeMoodStrictness(params.moodStrictness)
+    : "";
+  const moodSuffix =
+    moodsKey || paceKey || strictnessKey
+      ? `\u0000m:${moodsKey}\u0000p:${paceKey}\u0000ms:${strictnessKey}`
+      : "";
+  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${awardKey}\u0000${honorLevelKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}${worldSuffix}${settingSuffix}${moodSuffix}`;
   const loanSuffix = `${params.onLoanOnly ? "\u0000loan" : ""}${params.onHoldOnly ? "\u0000hold" : ""}`;
   return search && searchMode === "semantic"
     ? `${baseKey}${loanSuffix}\u0000semantic`
@@ -1059,25 +1092,25 @@ export function readUrlViewState(
     view === "saved"
       ? parseOnHoldFlagQuery(url.searchParams.get("on_hold_only"))
       : false;
-  const rawMoodValues =
-    view === "saved"
-      ? typeof url.searchParams.getAll === "function"
-        ? url.searchParams.getAll("mood")
-        : (() => {
-            const single = url.searchParams.get("mood");
-            return single ? [single] : [];
-          })()
-      : [];
-  const moods: BookMood[] =
-    view === "saved"
-      ? normalizeMoods(
-          rawMoodValues.flatMap((entry) => entry.split(",")),
-        )
-      : [];
-  const pace: BookPaceFilter =
-    view === "saved"
-      ? normalizePaceFilter(url.searchParams.get("pace"))
-      : "";
+  const rawMoodValues = supportsViewFilters
+    ? typeof url.searchParams.getAll === "function"
+      ? url.searchParams.getAll("mood")
+      : (() => {
+          const single = url.searchParams.get("mood");
+          return single ? [single] : [];
+        })()
+    : [];
+  const moods: BookMood[] = supportsViewFilters
+    ? normalizeMoods(
+        rawMoodValues.flatMap((entry) => entry.split(",")),
+      )
+    : [];
+  const pace: BookPaceFilter = supportsViewFilters
+    ? normalizePaceFilter(url.searchParams.get("pace"))
+    : "";
+  const moodStrictness: MoodStrictness = supportsViewFilters
+    ? normalizeMoodStrictness(url.searchParams.get("mood_strictness"))
+    : DEFAULT_MOOD_STRICTNESS;
   const translatedOnly =
     supportsViewFilters &&
     url.searchParams.get("translated_only") === "true";
@@ -1127,6 +1160,7 @@ export function readUrlViewState(
     ...(onHoldOnly ? { onHoldOnly } : {}),
     ...(moods.length > 0 ? { moods } : {}),
     ...(pace ? { pace } : {}),
+    ...(moodStrictness !== DEFAULT_MOOD_STRICTNESS ? { moodStrictness } : {}),
     ...(translatedOnly ? { translatedOnly } : {}),
     ...(originalLanguage ? { originalLanguage } : {}),
     ...(country ? { country } : {}),
@@ -1168,6 +1202,7 @@ export function buildViewUrl(
     onHoldOnly?: boolean;
     moods?: readonly BookMood[];
     pace?: BookPaceFilter;
+    moodStrictness?: MoodStrictness;
     translatedOnly?: boolean;
     originalLanguage?: string;
     country?: string;
@@ -1286,6 +1321,7 @@ export function buildViewUrl(
   url.searchParams.delete("on_hold_only");
   url.searchParams.delete("mood");
   url.searchParams.delete("pace");
+  url.searchParams.delete("mood_strictness");
   url.searchParams.delete("check_isbn");
   url.searchParams.delete("check_q");
   if ((next.view === "discover" && !digestMode) || next.view === "saved") {
@@ -1386,13 +1422,19 @@ export function buildViewUrl(
       if (next.onHoldOnly) {
         url.searchParams.set("on_hold_only", "1");
       }
-      for (const mood of normalizeMoods(next.moods)) {
-        url.searchParams.append("mood", mood);
-      }
-      const normalizedPace = normalizePaceFilter(next.pace);
-      if (normalizedPace) {
-        url.searchParams.set("pace", normalizedPace);
-      }
+    }
+    for (const mood of normalizeMoods(next.moods)) {
+      url.searchParams.append("mood", mood);
+    }
+    const normalizedPace = normalizePaceFilter(next.pace);
+    if (normalizedPace) {
+      url.searchParams.set("pace", normalizedPace);
+    }
+    const normalizedMoodStrictness = normalizeMoodStrictness(
+      next.moodStrictness,
+    );
+    if (normalizedMoodStrictness !== DEFAULT_MOOD_STRICTNESS) {
+      url.searchParams.set("mood_strictness", normalizedMoodStrictness);
     }
   }
   for (const name of [
@@ -1509,6 +1551,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
   onHoldOnly?: boolean;
   moods?: readonly BookMood[];
   pace?: BookPaceFilter;
+  moodStrictness?: MoodStrictness;
   translatedOnly?: boolean;
   originalLanguage?: string;
   country?: string;
@@ -1546,6 +1589,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
     onHoldOnly: params.onHoldOnly,
     moods: params.moods,
     pace: params.pace,
+    moodStrictness: params.moodStrictness,
     translatedOnly: params.translatedOnly,
     originalLanguage: params.originalLanguage,
     country: params.country,
@@ -1949,7 +1993,44 @@ export function createUrlNavigationController(
             onHoldOnly: nextOnHoldOnly,
           });
         }
-        const nextMoods = normalizeMoods(nextUrlState.moods);
+      }
+      const nextMoods = normalizeMoods(nextUrlState.moods);
+      const nextPace = normalizePaceFilter(nextUrlState.pace);
+      const nextMoodStrictness = normalizeMoodStrictness(
+        nextUrlState.moodStrictness,
+      );
+      if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
+        const previousMoods = normalizeMoods(
+          previous.discoverMoods ?? previous.moods,
+        );
+        const moodsChanged =
+          previousMoods.length !== nextMoods.length ||
+          previousMoods.some((mood, index) => mood !== nextMoods[index]);
+        if (moodsChanged) {
+          options.setState({
+            discoverMoods: nextMoods,
+            moods: nextMoods,
+          });
+        }
+        const previousPace = normalizePaceFilter(
+          previous.discoverPace ?? previous.pace,
+        );
+        if (previousPace !== nextPace) {
+          options.setState({
+            discoverPace: nextPace,
+            pace: nextPace,
+          });
+        }
+        const previousMoodStrictness = normalizeMoodStrictness(
+          previous.discoverMoodStrictness ?? previous.moodStrictness,
+        );
+        if (previousMoodStrictness !== nextMoodStrictness) {
+          options.setState({
+            discoverMoodStrictness: nextMoodStrictness,
+            moodStrictness: nextMoodStrictness,
+          });
+        }
+      } else if (nextUrlState.view === "saved") {
         const previousMoods = normalizeMoods(
           previous.savedMoods ?? previous.moods,
         );
@@ -1962,7 +2043,6 @@ export function createUrlNavigationController(
             moods: nextMoods,
           });
         }
-        const nextPace = normalizePaceFilter(nextUrlState.pace);
         const previousPace = normalizePaceFilter(
           previous.savedPace ?? previous.pace,
         );
@@ -1970,6 +2050,15 @@ export function createUrlNavigationController(
           options.setState({
             savedPace: nextPace,
             pace: nextPace,
+          });
+        }
+        const previousMoodStrictness = normalizeMoodStrictness(
+          previous.savedMoodStrictness ?? previous.moodStrictness,
+        );
+        if (previousMoodStrictness !== nextMoodStrictness) {
+          options.setState({
+            savedMoodStrictness: nextMoodStrictness,
+            moodStrictness: nextMoodStrictness,
           });
         }
       }
@@ -2048,6 +2137,20 @@ export function createUrlNavigationController(
         !viewChanged && !exitingDigest
           ? normalizeBookLength(current.discoverLength ?? current.length)
           : "";
+      const preservedMoods: BookMood[] =
+        !viewChanged && !exitingDigest
+          ? normalizeMoods(current.discoverMoods ?? current.moods)
+          : [];
+      const preservedPace: BookPaceFilter =
+        !viewChanged && !exitingDigest
+          ? normalizePaceFilter(current.discoverPace ?? current.pace)
+          : "";
+      const preservedMoodStrictness: MoodStrictness =
+        !viewChanged && !exitingDigest
+          ? normalizeMoodStrictness(
+              current.discoverMoodStrictness ?? current.moodStrictness,
+            )
+          : DEFAULT_MOOD_STRICTNESS;
       options.onViewEvaluated?.("discover", {
         viewChanged,
         source: "navigate",
@@ -2092,6 +2195,9 @@ export function createUrlNavigationController(
           seriesMode: preservedSeriesMode,
           authorFamiliarity: preservedAuthorFamiliarity,
           length: preservedLength,
+          moods: preservedMoods,
+          pace: preservedPace,
+          moodStrictness: preservedMoodStrictness,
           translatedOnly: keepWorld && Boolean(current.discoverTranslatedOnly),
           originalLanguage: keepWorld ? current.discoverOriginalLanguage : "",
           country: keepWorld ? current.discoverCountry : "",
@@ -2183,6 +2289,20 @@ export function createUrlNavigationController(
         !viewChanged && !exitingDigest
           ? normalizeBookLength(current.discoverLength ?? current.length)
           : "";
+      const preservedMoods: BookMood[] =
+        !viewChanged && !exitingDigest
+          ? normalizeMoods(current.discoverMoods ?? current.moods)
+          : [];
+      const preservedPace: BookPaceFilter =
+        !viewChanged && !exitingDigest
+          ? normalizePaceFilter(current.discoverPace ?? current.pace)
+          : "";
+      const preservedMoodStrictness: MoodStrictness =
+        !viewChanged && !exitingDigest
+          ? normalizeMoodStrictness(
+              current.discoverMoodStrictness ?? current.moodStrictness,
+            )
+          : DEFAULT_MOOD_STRICTNESS;
       options.onViewEvaluated?.("discover", {
         viewChanged,
         source: "navigate",
@@ -2227,6 +2347,9 @@ export function createUrlNavigationController(
           seriesMode: preservedSeriesMode,
           authorFamiliarity: preservedAuthorFamiliarity,
           length: preservedLength,
+          moods: preservedMoods,
+          pace: preservedPace,
+          moodStrictness: preservedMoodStrictness,
           translatedOnly: keepWorld && Boolean(current.discoverTranslatedOnly),
           originalLanguage: keepWorld ? current.discoverOriginalLanguage : "",
           country: keepWorld ? current.discoverCountry : "",
@@ -2418,9 +2541,24 @@ export function createUrlNavigationController(
             view === "saved" ? Boolean(current.savedOnLoanOnly) : false,
           onHoldOnly:
             view === "saved" ? Boolean(current.savedOnHoldOnly) : false,
-          moods: view === "saved" ? normalizeMoods(current.savedMoods) : [],
+          moods:
+            view === "discover" && !keepDigestMode
+              ? normalizeMoods(current.discoverMoods)
+              : view === "saved"
+                ? normalizeMoods(current.savedMoods)
+                : [],
           pace:
-            view === "saved" ? normalizePaceFilter(current.savedPace) : "",
+            view === "discover" && !keepDigestMode
+              ? normalizePaceFilter(current.discoverPace)
+              : view === "saved"
+                ? normalizePaceFilter(current.savedPace)
+                : "",
+          moodStrictness:
+            view === "discover" && !keepDigestMode
+              ? normalizeMoodStrictness(current.discoverMoodStrictness)
+              : view === "saved"
+                ? normalizeMoodStrictness(current.savedMoodStrictness)
+                : DEFAULT_MOOD_STRICTNESS,
           translatedOnly: Boolean(
             view === "saved"
               ? current.savedTranslatedOnly
@@ -2511,6 +2649,16 @@ export function createUrlNavigationController(
           : {}),
         ...(current.discoverLength !== undefined ? { discoverLength: "" } : {}),
         ...(current.length !== undefined ? { length: "" } : {}),
+        ...(current.discoverMoods !== undefined ? { discoverMoods: [] } : {}),
+        ...(current.moods !== undefined ? { moods: [] } : {}),
+        ...(current.discoverPace !== undefined ? { discoverPace: "" } : {}),
+        ...(current.pace !== undefined ? { pace: "" } : {}),
+        ...(current.discoverMoodStrictness !== undefined
+          ? { discoverMoodStrictness: DEFAULT_MOOD_STRICTNESS }
+          : {}),
+        ...(current.moodStrictness !== undefined
+          ? { moodStrictness: DEFAULT_MOOD_STRICTNESS }
+          : {}),
         ...(current.discoverTranslatedOnly !== undefined
           ? { discoverTranslatedOnly: false }
           : {}),
@@ -2634,6 +2782,7 @@ export type RecommendationsStatus =
   | "decisions"
   | "rejected"
   | "maybe_later"
+  | "waiting"
   | "dnf";
 
 const SEED_RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
@@ -2666,6 +2815,9 @@ export type PagedRecommendationsQuery = {
   country?: string | null;
   settingPlace?: string | null;
   settingPeriod?: string | null;
+  moods?: readonly BookMood[];
+  pace?: BookPaceFilter;
+  moodStrictness?: MoodStrictness;
   onLoanOnly?: boolean;
   onHoldOnly?: boolean;
   sort?: DiscoverSort;
@@ -2814,6 +2966,16 @@ export function buildRecommendationsSearchParams(
   const settingPeriod = query.settingPeriod?.trim();
   if (settingPeriod) {
     params.set("setting_period", settingPeriod);
+  }
+  for (const moodSlug of normalizeMoods(query.moods ?? [])) {
+    params.append("mood", moodSlug);
+  }
+  const pace = normalizePaceFilter(query.pace);
+  if (pace) {
+    params.set("pace", pace);
+  }
+  if (query.moodStrictness) {
+    params.set("mood_strictness", normalizeMoodStrictness(query.moodStrictness));
   }
   const sort = normalizeDiscoverSort(query.sort);
   if (sort !== "score") {
@@ -3550,7 +3712,7 @@ export function createReadingHistoryScoreController<
 }
 
 export function sortReadingHistory<
-  T extends {
+  T extends ClassificationSourceItem & {
     id: number;
     title: string;
     author?: string;
@@ -3635,6 +3797,12 @@ export function sortReadingHistory<
         left.title.localeCompare(right.title)
       );
     }
+    if (sort === "ddc" || sort === "lcc" || sort === "call_number") {
+      return (
+        compareByEffectiveClassification(left, right, sort) ||
+        left.title.localeCompare(right.title)
+      );
+    }
     return compareDatedChronology(left, right, false);
   });
 }
@@ -3646,6 +3814,9 @@ export type BookStatusDelta = {
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
   affects_taste?: boolean | null;
+  defer_until?: string | null;
+  defer_reason?: DeferReason | null;
+  defer_return_status?: DeferReturnStatus | null;
 };
 
 export type ReadHistoryDelta = {
@@ -3852,7 +4023,7 @@ export interface ApplyBookStatusDeltasOptions<T> {
   activeFilteredKey?: string;
   hasLoadedActiveFilter?: boolean;
   activeFilterMatcher?: (book: T) => boolean;
-  queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later" | "dnf";
+  queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later" | "waiting" | "dnf";
   hasLoadedQueriedDecisions?: boolean;
   queriedDecisionMatcher?: (book: T) => boolean;
 }
@@ -3888,6 +4059,9 @@ export function applyBookStatusDeltas<
   const shortlistPosById = new Map<number, number | null>();
   const dnfReasonById = new Map<number, DnfReason | null>();
   const affectsTasteById = new Map<number, boolean | null>();
+  const deferUntilById = new Map<number, string | null>();
+  const deferReasonById = new Map<number, DeferReason | null>();
+  const deferReturnStatusById = new Map<number, DeferReturnStatus | null>();
   for (const item of updates) {
     if (Number.isInteger(item.id) && item.id > 0 && item.status) {
       statusById.set(item.id, item.status);
@@ -3902,6 +4076,15 @@ export function applyBookStatusDeltas<
       }
       if (item.affects_taste !== undefined) {
         affectsTasteById.set(item.id, item.affects_taste);
+      }
+      if (item.defer_until !== undefined) {
+        deferUntilById.set(item.id, item.defer_until);
+      }
+      if (item.defer_reason !== undefined) {
+        deferReasonById.set(item.id, item.defer_reason);
+      }
+      if (item.defer_return_status !== undefined) {
+        deferReturnStatusById.set(item.id, item.defer_return_status);
       }
     }
   }
@@ -4001,7 +4184,54 @@ export function applyBookStatusDeltas<
       nextAffectsTaste !== undefined
         ? { affects_taste: nextAffectsTaste }
         : {};
-    const hasDnfMetaUpdate = hasDnfReasonUpdate || hasAffectsTasteUpdate;
+    const hasDeferUntilField = "defer_until" in book;
+    const currentDeferUntil = hasDeferUntilField
+      ? ((book as { defer_until?: string | null }).defer_until ?? null)
+      : undefined;
+    const nextDeferUntil = deferUntilById.has(book.id)
+      ? deferUntilById.get(book.id)
+      : nextStatus !== "maybe_later" && hasDeferUntilField && currentDeferUntil !== null
+        ? null
+        : undefined;
+    const hasDeferUntilUpdate =
+      nextDeferUntil !== undefined &&
+      (!hasDeferUntilField || currentDeferUntil !== nextDeferUntil);
+    const deferUntilPatch =
+      nextDeferUntil !== undefined ? { defer_until: nextDeferUntil } : {};
+    const hasDeferReasonField = "defer_reason" in book;
+    const currentDeferReason = hasDeferReasonField
+      ? ((book as { defer_reason?: DeferReason | null }).defer_reason ?? null)
+      : undefined;
+    const nextDeferReason = deferReasonById.has(book.id)
+      ? deferReasonById.get(book.id)
+      : nextStatus !== "maybe_later" && hasDeferReasonField && currentDeferReason !== null
+        ? null
+        : undefined;
+    const hasDeferReasonUpdate =
+      nextDeferReason !== undefined &&
+      (!hasDeferReasonField || currentDeferReason !== nextDeferReason);
+    const deferReasonPatch =
+      nextDeferReason !== undefined ? { defer_reason: nextDeferReason } : {};
+    const hasDeferReturnField = "defer_return_status" in book;
+    const currentDeferReturn = hasDeferReturnField
+      ? ((book as { defer_return_status?: DeferReturnStatus | null }).defer_return_status ?? null)
+      : undefined;
+    const nextDeferReturn = deferReturnStatusById.has(book.id)
+      ? deferReturnStatusById.get(book.id)
+      : nextStatus !== "maybe_later" && hasDeferReturnField && currentDeferReturn !== null
+        ? null
+        : undefined;
+    const hasDeferReturnUpdate =
+      nextDeferReturn !== undefined &&
+      (!hasDeferReturnField || currentDeferReturn !== nextDeferReturn);
+    const deferReturnPatch =
+      nextDeferReturn !== undefined ? { defer_return_status: nextDeferReturn } : {};
+    const hasDnfMetaUpdate =
+      hasDnfReasonUpdate ||
+      hasAffectsTasteUpdate ||
+      hasDeferUntilUpdate ||
+      hasDeferReasonUpdate ||
+      hasDeferReturnUpdate;
     if (nextStatus !== "recommended") {
       const preserveShortlistRun =
         (nextStatus === "saved" || nextStatus === "imported") &&
@@ -4027,6 +4257,9 @@ export function applyBookStatusDeltas<
         ...shortlistPosPatch,
         ...dnfReasonPatch,
         ...affectsTastePatch,
+        ...deferUntilPatch,
+        ...deferReasonPatch,
+        ...deferReturnPatch,
       } as T;
     }
 
@@ -4049,6 +4282,9 @@ export function applyBookStatusDeltas<
         ...shortlistPosPatch,
         ...dnfReasonPatch,
         ...affectsTastePatch,
+        ...deferUntilPatch,
+        ...deferReasonPatch,
+        ...deferReturnPatch,
       } as T;
     }
 
@@ -4066,6 +4302,9 @@ export function applyBookStatusDeltas<
             ...shortlistPosPatch,
             ...dnfReasonPatch,
             ...affectsTastePatch,
+            ...deferUntilPatch,
+            ...deferReasonPatch,
+            ...deferReturnPatch,
           } as T);
     }
 
@@ -4200,17 +4439,22 @@ export function applyBookStatusDeltas<
     }
   };
 
-  const queriedStatusPredicate =
-    options.queriedDecisionApiStatus === "rejected"
-      ? (status: string) => status === "rejected"
-      : options.queriedDecisionApiStatus === "maybe_later"
-        ? (status: string) => status === "maybe_later"
-        : options.queriedDecisionApiStatus === "dnf"
-          ? (status: string) => status === "dnf"
-          : isDecisionStatus;
-  const matchesQueriedDecision = (book: T) =>
-    queriedStatusPredicate(book.status) &&
-    (!options.queriedDecisionMatcher || options.queriedDecisionMatcher(book));
+  const matchesQueriedDecision = (book: T) => {
+    const statusOk =
+      options.queriedDecisionApiStatus === "waiting"
+        ? isBookDeferred(book as { defer_until?: string | null; series_held?: boolean | null })
+        : options.queriedDecisionApiStatus === "rejected"
+          ? book.status === "rejected"
+          : options.queriedDecisionApiStatus === "maybe_later"
+            ? book.status === "maybe_later"
+            : options.queriedDecisionApiStatus === "dnf"
+              ? book.status === "dnf"
+              : isDecisionStatus(book.status);
+    return (
+      statusOk &&
+      (!options.queriedDecisionMatcher || options.queriedDecisionMatcher(book))
+    );
+  };
 
   const unknownBookIds: number[] = [];
   for (const [id, nextStatus] of statusById.entries()) {
@@ -4308,16 +4552,9 @@ export function applyBookStatusDeltas<
       [nextFilteredDiscover],
       (status) => status === "recommended",
     ),
-    queriedDecisionOffset: countDistinctStatusBooks(
-      [
-        options.queriedDecisionMatcher
-          ? nextQueriedDecisions.filter((book) =>
-              options.queriedDecisionMatcher!(book),
-            )
-          : nextQueriedDecisions,
-      ],
-      queriedStatusPredicate,
-    ),
+    queriedDecisionOffset: new Set(
+      nextQueriedDecisions.filter(matchesQueriedDecision).map((book) => book.id),
+    ).size,
     unknownBookIds,
   };
 }

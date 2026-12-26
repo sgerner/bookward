@@ -64,6 +64,14 @@ from .opds_feed import (
     serialize_opensearch_description,
 )
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
+from .call_numbers import (
+    normalize_ddc,
+    normalize_lcc,
+    resolve_effective_classification,
+    validate_call_number_input,
+    validate_ddc_input,
+    validate_lcc_input,
+)
 from .contrast import load_contrast_read_rows, rank_contrast_recommendations
 from .dnf_reasons import (
     default_dnf_affects_taste,
@@ -191,10 +199,13 @@ from .reading_history_duplicates import (
     scan_reading_history_duplicates,
 )
 from .mood_pace import (
+    DEFAULT_MOOD_STRICTNESS,
     merge_moods,
     normalize_pace,
     parse_stored_moods,
+    rank_items_by_mood_pace_length,
     serialize_moods_for_storage,
+    validate_mood_strictness_input,
     validate_moods_input,
     validate_pace_input,
 )
@@ -207,18 +218,26 @@ from .shelf_acquisition import (
     normalize_acquired_at,
     normalize_acquisition_source,
     normalize_copy_condition,
+    normalize_deaccessioned_at,
+    normalize_disposal_proceeds,
+    normalize_disposition_status,
     normalize_inventory_status,
     normalize_last_verified_at,
     normalize_purchase_price,
     normalize_recommended_by,
+    normalize_replacement_value,
     normalize_shelf_location,
     validate_acquired_at_input,
     validate_acquisition_source_input,
     validate_copy_condition_input,
+    validate_deaccessioned_at_input,
+    validate_disposal_proceeds_input,
+    validate_disposition_status_input,
     validate_inventory_status_input,
     validate_last_verified_at_input,
     validate_purchase_price_input,
     validate_recommended_by_input,
+    validate_replacement_value_input,
     validate_shelf_location_input,
 )
 from .database import (
@@ -245,6 +264,7 @@ from .database import (
     profile_restore_generation,
     purge_demo_reads,
     recompute_candidate_sources,
+    candidate_has_user_cover,
     reset_profile_history,
     row,
     rows,
@@ -256,6 +276,19 @@ from .database import (
     followed_author_keys,
     followed_authors_list,
     is_book_series_muted,
+    is_book_series_held,
+    effective_candidate_status,
+    has_candidate_defer_columns,
+    held_series_list,
+    hold_series,
+    is_candidate_deferral_expired,
+    normalize_defer_reason,
+    normalize_defer_return_status,
+    normalize_defer_until,
+    unhold_series,
+    utc_today_iso,
+    validate_defer_reason,
+    validate_defer_until,
     add_content_warning_term,
     content_warning_mode,
     content_warning_terms_list,
@@ -274,6 +307,9 @@ from .database import (
     earliest_completion_read_at_map,
     unfollow_author,
     muted_series_list,
+    BOOK_QUOTE_Q_SELECT_COLUMNS,
+    BOOK_QUOTE_SELECT_COLUMNS,
+    apply_quote_review_action,
     external_link_templates_list,
     fetch_book_quote_tags,
     fetch_book_quotes_map,
@@ -292,7 +328,8 @@ from .database import (
     reading_goals_map,
     rename_personal_tag,
     saved_filter_presets_list,
-    select_resurfaced_quote,
+    select_resurfaced_quote_with_stats,
+    set_quote_review_state,
     validate_reading_goal_year,
     summarize_personal_tags,
     serialize_book_quote,
@@ -319,6 +356,9 @@ from .book_quotes import (
     validate_entity_type,
     validate_quote_location,
     validate_quote_note,
+    validate_quote_review_action,
+    validate_quote_review_state,
+    validate_quote_review_state_filter,
     validate_quote_tags,
     validate_quote_text,
 )
@@ -684,6 +724,7 @@ from .identity import (
     derive_series_label,
     derive_series_metadata,
     derive_series_metadata_from_label,
+    is_series_key_muted,
     match_candidates_by_read_id,
     read_metadata_identity_hash,
 )
@@ -4627,6 +4668,8 @@ class FeedbackIn(BaseModel):
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     dnf_reason: str | None = None
     affects_taste: bool | None = None
+    defer_until: str | None = None
+    defer_reason: Literal["date", "release_date", "series_complete"] | None = None
 
     @field_validator("run_id", mode="before")
     @classmethod
@@ -4642,6 +4685,27 @@ class FeedbackIn(BaseModel):
     @classmethod
     def validate_affects_taste_field(cls, value: Any) -> bool | None:
         return validate_affects_taste(value)
+
+    @field_validator("defer_until", mode="before")
+    @classmethod
+    def validate_defer_until_field(cls, value: Any) -> str | None:
+        return validate_defer_until(value)
+
+    @field_validator("defer_reason", mode="before")
+    @classmethod
+    def validate_defer_reason_field(cls, value: Any) -> str | None:
+        return validate_defer_reason(value)
+
+    @model_validator(mode="after")
+    def validate_deferral_fields(self) -> "FeedbackIn":
+        if self.defer_until is not None or self.defer_reason is not None:
+            if self.action != "maybe_later":
+                raise ValueError(
+                    "defer_until and defer_reason are only supported for maybe_later actions."
+                )
+            if self.defer_until is not None and self.defer_reason is None:
+                self.defer_reason = "date"
+        return self
 
 
 class UndoFeedbackIn(BaseModel):
@@ -5247,12 +5311,19 @@ class BookCopyIn(BaseModel):
     book_format: str | None = None
     isbn: str | None = None
     shelf_location: str | None = None
+    ddc: str | None = None
+    lcc: str | None = None
+    call_number: str | None = None
     acquisition_source: str | None = None
     acquired_at: str | None = None
     purchase_price: str | None = None
+    replacement_value: str | None = None
     copy_condition: str | None = None
     inventory_status: str | None = None
     last_verified_at: str | None = None
+    disposition_status: str | None = None
+    deaccessioned_at: str | None = None
+    disposal_proceeds: str | None = None
     note: str | None = ""
 
     @field_validator("book_format", mode="before")
@@ -5276,6 +5347,30 @@ class BookCopyIn(BaseModel):
     def validate_shelf_location(cls, value: Any) -> str | None:
         try:
             return validate_shelf_location_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("ddc", mode="before")
+    @classmethod
+    def validate_ddc(cls, value: Any) -> str | None:
+        try:
+            return validate_ddc_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("lcc", mode="before")
+    @classmethod
+    def validate_lcc(cls, value: Any) -> str | None:
+        try:
+            return validate_lcc_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("call_number", mode="before")
+    @classmethod
+    def validate_call_number(cls, value: Any) -> str | None:
+        try:
+            return validate_call_number_input(value)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -5303,6 +5398,14 @@ class BookCopyIn(BaseModel):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @field_validator("replacement_value", mode="before")
+    @classmethod
+    def validate_replacement_value(cls, value: Any) -> str | None:
+        try:
+            return validate_replacement_value_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @field_validator("copy_condition", mode="before")
     @classmethod
     def validate_copy_condition(cls, value: Any) -> str | None:
@@ -5324,6 +5427,30 @@ class BookCopyIn(BaseModel):
     def validate_last_verified_at(cls, value: Any) -> str | None:
         try:
             return validate_last_verified_at_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("disposition_status", mode="before")
+    @classmethod
+    def validate_disposition_status(cls, value: Any) -> str | None:
+        try:
+            return validate_disposition_status_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("deaccessioned_at", mode="before")
+    @classmethod
+    def validate_deaccessioned_at(cls, value: Any) -> str | None:
+        try:
+            return validate_deaccessioned_at_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("disposal_proceeds", mode="before")
+    @classmethod
+    def validate_disposal_proceeds(cls, value: Any) -> str | None:
+        try:
+            return validate_disposal_proceeds_input(value)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -5988,6 +6115,7 @@ class BookQuoteUpdateIn(BaseModel):
     location_value: Any = None
     note: Any = None
     tags: Any = None
+    review_state: Any = None
 
 
 class EntityNoteUpsertIn(BaseModel):
@@ -6894,6 +7022,46 @@ def _validate_length_query(length: str | None) -> str | None:
     return normalized
 
 
+def _validate_mood_query(mood: Sequence[str] | None) -> list[str]:
+    if not mood:
+        return []
+    try:
+        return validate_moods_input(list(mood))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _validate_pace_query(pace: str | None) -> str | None:
+    if pace is None:
+        return None
+    try:
+        return validate_pace_input(pace)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _validate_mood_strictness_query(mood_strictness: str | None) -> str | None:
+    if mood_strictness is None:
+        return None
+    try:
+        return validate_mood_strictness_input(mood_strictness)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _resolve_effective_mood_strictness(
+    mood_strictness: str | None,
+    *,
+    moods: Sequence[str],
+    pace: str | None,
+) -> str:
+    if mood_strictness is not None:
+        return mood_strictness
+    if moods or pace is not None:
+        return DEFAULT_MOOD_STRICTNESS
+    return "exact"
+
+
 _VALID_RELEASE_STATUSES = frozenset({"all", "published", "upcoming"})
 
 
@@ -7037,6 +7205,9 @@ def _format_recommendation_item(
     formatted["purchase_price"] = normalize_purchase_price(
         formatted.get("purchase_price")
     )
+    formatted["replacement_value"] = normalize_replacement_value(
+        formatted.get("replacement_value")
+    )
     formatted["recommended_by"] = normalize_recommended_by(
         formatted.get("recommended_by")
     )
@@ -7048,6 +7219,15 @@ def _format_recommendation_item(
     )
     formatted["last_verified_at"] = normalize_last_verified_at(
         formatted.get("last_verified_at")
+    )
+    formatted["disposition_status"] = normalize_disposition_status(
+        formatted.get("disposition_status")
+    )
+    formatted["deaccessioned_at"] = normalize_deaccessioned_at(
+        formatted.get("deaccessioned_at")
+    )
+    formatted["disposal_proceeds"] = normalize_disposal_proceeds(
+        formatted.get("disposal_proceeds")
     )
     formatted["dnf_reason"] = (
         normalize_dnf_reason(formatted.get("dnf_reason"))
@@ -7839,6 +8019,9 @@ def _prepare_tracked_recommendations(
     on_hold_only: bool = False,
     award: str | None = None,
     honor_level: str | None = None,
+    moods: Sequence[str] | None = None,
+    pace: str | None = None,
+    mood_strictness: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -7926,6 +8109,14 @@ def _prepare_tracked_recommendations(
     clean_on_hold_only = bool(on_hold_only)
     clean_award = _validate_award_query(award)
     clean_honor_level = _validate_honor_level_query(honor_level)
+    clean_moods = _validate_mood_query(moods)
+    clean_pace = _validate_pace_query(pace)
+    clean_mood_strictness = _validate_mood_strictness_query(mood_strictness)
+    effective_mood_strictness = _resolve_effective_mood_strictness(
+        clean_mood_strictness,
+        moods=clean_moods,
+        pace=clean_pace,
+    )
     is_filtered = bool(
         (search and search.strip())
         or (genre and genre.strip())
@@ -7951,6 +8142,8 @@ def _prepare_tracked_recommendations(
         or clean_on_hold_only
         or clean_award is not None
         or clean_honor_level is not None
+        or clean_moods
+        or clean_pace is not None
         or clean_sort != "score"
     )
     base_pool = personalized_pool = None
@@ -8369,6 +8562,9 @@ def _prepare_tracked_recommendations(
             on_hold_only=clean_on_hold_only,
             award=clean_award,
             honor_level=clean_honor_level,
+            moods=clean_moods,
+            pace=clean_pace,
+            mood_strictness=clean_mood_strictness,
             sort=clean_sort,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -8434,6 +8630,9 @@ def _prepare_tracked_recommendations(
         "on_hold_only": clean_on_hold_only,
         "award": clean_award,
         "honor_level": clean_honor_level,
+        "moods": clean_moods,
+        "pace": clean_pace,
+        "mood_strictness": effective_mood_strictness,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
         "page_summary": page_summary,
@@ -8530,6 +8729,15 @@ def _complete_tracked_recommendations(
     on_hold_only = bool(prepared.get("on_hold_only"))
     award = prepared.get("award")
     honor_level = prepared.get("honor_level")
+    moods = prepared.get("moods") or ()
+    pace = prepared.get("pace")
+    mood_strictness = str(prepared.get("mood_strictness") or "exact")
+    soft_mood_ranking_active = mood_strictness != "exact" and bool(
+        moods or pace is not None or length is not None
+    )
+    hard_length_filter = None if soft_mood_ranking_active else length
+    hard_moods_filter = moods if mood_strictness == "exact" else None
+    hard_pace_filter = pace if mood_strictness == "exact" else None
     is_filtered = prepared["is_filtered"]
     identity_context = prepared.get("identity_context")
     pool_summary = prepared["pool_summary"]
@@ -8631,7 +8839,7 @@ def _complete_tracked_recommendations(
                 published_after is not None
                 or published_before is not None
                 or release_status is not None
-                or length
+                or hard_length_filter
                 or owned_only
                 or book_format is not None
                 or narrator is not None
@@ -8645,6 +8853,8 @@ def _complete_tracked_recommendations(
                 or on_hold_only
                 or award is not None
                 or honor_level is not None
+                or hard_moods_filter
+                or hard_pace_filter is not None
             ):
                 fallback_recommended = [
                     item
@@ -8654,7 +8864,7 @@ def _complete_tracked_recommendations(
                         published_after=published_after,
                         published_before=published_before,
                         release_status=release_status,
-                        length=length,
+                        length=hard_length_filter,
                         owned_only=owned_only,
                         book_format=book_format,
                         narrator=narrator,
@@ -8668,6 +8878,8 @@ def _complete_tracked_recommendations(
                         on_hold_only=on_hold_only,
                         award=award,
                         honor_level=honor_level,
+                        moods=hard_moods_filter,
+                        pace=hard_pace_filter,
                     )
                 ]
                 fallback_other = [
@@ -8678,7 +8890,7 @@ def _complete_tracked_recommendations(
                         published_after=published_after,
                         published_before=published_before,
                         release_status=release_status,
-                        length=length,
+                        length=hard_length_filter,
                         owned_only=owned_only,
                         book_format=book_format,
                         narrator=narrator,
@@ -8692,6 +8904,8 @@ def _complete_tracked_recommendations(
                         on_hold_only=on_hold_only,
                         award=award,
                         honor_level=honor_level,
+                        moods=hard_moods_filter,
+                        pace=hard_pace_filter,
                     )
                 ]
             if series_mode or (search and search.strip()):
@@ -8748,19 +8962,61 @@ def _complete_tracked_recommendations(
                     if _matches_recommendation_filter(item, search=search)
                 ]
         if sort == "release_asc":
+            if soft_mood_ranking_active:
+                fallback_recommended = rank_items_by_mood_pace_length(
+                    fallback_recommended,
+                    selected_moods=moods,
+                    selected_pace=pace,
+                    selected_length=length,
+                    strictness=mood_strictness,
+                    preserve_order=True,
+                )
+                fallback_other = rank_items_by_mood_pace_length(
+                    fallback_other,
+                    selected_moods=moods,
+                    selected_pace=pace,
+                    selected_length=length,
+                    strictness=mood_strictness,
+                    preserve_order=True,
+                )
             fallback_recommended.sort(key=release_date_sort_key)
             fallback_other.sort(key=release_date_sort_key)
         elif sort == "contrast" and fallback_recommended:
-            _hydrate_recommendation_series_labels(
+            if soft_mood_ranking_active:
+                fallback_recommended = rank_items_by_mood_pace_length(
+                    fallback_recommended,
+                    selected_moods=moods,
+                    selected_pace=pace,
+                    selected_length=length,
+                    strictness=mood_strictness,
+                    preserve_order=True,
+                )
+            if fallback_recommended:
+                _hydrate_recommendation_series_labels(
+                    fallback_recommended,
+                    connection=fb_connection,
+                    started_series=started_series,
+                )
+                contrast_reads = _load_contrast_read_rows(fb_connection)
+                fallback_recommended = rank_contrast_recommendations(
+                    fallback_recommended,
+                    contrast_reads,
+                    cached_vectors=None,
+                )
+        elif soft_mood_ranking_active:
+            fallback_recommended = rank_items_by_mood_pace_length(
                 fallback_recommended,
-                connection=fb_connection,
-                started_series=started_series,
+                selected_moods=moods,
+                selected_pace=pace,
+                selected_length=length,
+                strictness=mood_strictness,
             )
-            contrast_reads = _load_contrast_read_rows(fb_connection)
-            fallback_recommended = rank_contrast_recommendations(
-                fallback_recommended,
-                contrast_reads,
-                cached_vectors=None,
+            fallback_other = rank_items_by_mood_pace_length(
+                fallback_other,
+                selected_moods=moods,
+                selected_pace=pace,
+                selected_length=length,
+                strictness=mood_strictness,
             )
         elif (
             settings.exploration_enabled
@@ -8973,7 +9229,7 @@ def _complete_tracked_recommendations(
                     published_after is not None
                     or published_before is not None
                     or release_status is not None
-                    or length
+                    or hard_length_filter
                     or owned_only
                     or book_format is not None
                     or narrator is not None
@@ -8987,6 +9243,8 @@ def _complete_tracked_recommendations(
                     or on_hold_only
                     or award is not None
                     or honor_level is not None
+                    or hard_moods_filter
+                    or hard_pace_filter is not None
                 ):
                     recommended = [
                         item
@@ -8996,7 +9254,7 @@ def _complete_tracked_recommendations(
                             published_after=published_after,
                             published_before=published_before,
                             release_status=release_status,
-                            length=length,
+                            length=hard_length_filter,
                             owned_only=owned_only,
                             book_format=book_format,
                             narrator=narrator,
@@ -9010,6 +9268,8 @@ def _complete_tracked_recommendations(
                             on_hold_only=on_hold_only,
                             award=award,
                             honor_level=honor_level,
+                            moods=hard_moods_filter,
+                            pace=hard_pace_filter,
                         )
                     ]
                     non_recommended = [
@@ -9020,7 +9280,7 @@ def _complete_tracked_recommendations(
                             published_after=published_after,
                             published_before=published_before,
                             release_status=release_status,
-                            length=length,
+                            length=hard_length_filter,
                             owned_only=owned_only,
                             book_format=book_format,
                             narrator=narrator,
@@ -9034,6 +9294,8 @@ def _complete_tracked_recommendations(
                             on_hold_only=on_hold_only,
                             award=award,
                             honor_level=honor_level,
+                            moods=hard_moods_filter,
+                            pace=hard_pace_filter,
                         )
                     ]
                 if series_mode or (search and search.strip()):
@@ -9094,12 +9356,38 @@ def _complete_tracked_recommendations(
                     "digest_review" if recommended else "no_recommended_candidates"
                 )
             elif sort == "release_asc":
+                if soft_mood_ranking_active:
+                    recommended = rank_items_by_mood_pace_length(
+                        recommended,
+                        selected_moods=moods,
+                        selected_pace=pace,
+                        selected_length=length,
+                        strictness=mood_strictness,
+                        preserve_order=True,
+                    )
+                    non_recommended = rank_items_by_mood_pace_length(
+                        non_recommended,
+                        selected_moods=moods,
+                        selected_pace=pace,
+                        selected_length=length,
+                        strictness=mood_strictness,
+                        preserve_order=True,
+                    )
                 recommended.sort(key=release_date_sort_key)
                 non_recommended.sort(key=release_date_sort_key)
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "explicit_sort" if recommended else "no_recommended_candidates"
                 )
             elif sort == "contrast":
+                if soft_mood_ranking_active and recommended:
+                    recommended = rank_items_by_mood_pace_length(
+                        recommended,
+                        selected_moods=moods,
+                        selected_pace=pace,
+                        selected_length=length,
+                        strictness=mood_strictness,
+                        preserve_order=True,
+                    )
                 if recommended:
                     _hydrate_recommendation_series_labels(
                         recommended,
@@ -9114,6 +9402,24 @@ def _complete_tracked_recommendations(
                     )
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "contrast_sort" if recommended else "no_recommended_candidates"
+                )
+            elif soft_mood_ranking_active:
+                recommended = rank_items_by_mood_pace_length(
+                    recommended,
+                    selected_moods=moods,
+                    selected_pace=pace,
+                    selected_length=length,
+                    strictness=mood_strictness,
+                )
+                non_recommended = rank_items_by_mood_pace_length(
+                    non_recommended,
+                    selected_moods=moods,
+                    selected_pace=pace,
+                    selected_length=length,
+                    strictness=mood_strictness,
+                )
+                discovery_metadata = empty_discovery_slate_diagnostics(
+                    "mood_pace_sort" if recommended else "no_recommended_candidates"
                 )
             elif recommended:
                 if recommended_limit is not None and status is None and offset == 0:
@@ -9556,6 +9862,9 @@ def tracked_recommendations_page(
     on_hold_only: bool = False,
     award: str | None = None,
     honor_level: str | None = None,
+    moods: Sequence[str] | None = None,
+    pace: str | None = None,
+    mood_strictness: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -9605,6 +9914,9 @@ def tracked_recommendations_page(
         on_hold_only=on_hold_only,
         award=award,
         honor_level=honor_level,
+        moods=moods,
+        pace=pace,
+        mood_strictness=mood_strictness,
         sort=sort,
         connection=connection,
         recommended_limit=recommended_limit,
@@ -9659,6 +9971,9 @@ def tracked_recommendations(
     on_hold_only: bool = False,
     award: str | None = None,
     honor_level: str | None = None,
+    moods: Sequence[str] | None = None,
+    pace: str | None = None,
+    mood_strictness: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -9711,6 +10026,9 @@ def tracked_recommendations(
             on_hold_only=on_hold_only,
             award=award,
             honor_level=honor_level,
+            moods=moods,
+            pace=pace,
+            mood_strictness=mood_strictness,
             sort=sort,
             connection=connection,
             recommended_limit=recommended_limit,
@@ -9769,6 +10087,9 @@ def tracked_recommendations(
             on_hold_only=on_hold_only,
             award=award,
             honor_level=honor_level,
+            moods=moods,
+            pace=pace,
+            mood_strictness=mood_strictness,
             sort=sort,
             connection=read_con,
             recommended_limit=recommended_limit,
@@ -9829,15 +10150,23 @@ def _decision_archive_query(
     source_id: int | None = None,
 ):
     """Build the ordered active-decision query shared by the archive readers."""
+    has_defer = has_candidate_defer_columns(connection)
+    today_iso = utc_today_iso()
     archive_terms = []
+    params: list[object] = []
     if "rejected" in statuses:
         archive_terms.append(active_rejected_candidate_sql("c", "f"))
     if "maybe_later" in statuses:
-        archive_terms.append("c.status='maybe_later'")
+        if has_defer:
+            archive_terms.append(
+                "(c.status='maybe_later' AND (c.defer_until IS NULL OR c.defer_until > ?))"
+            )
+            params.append(today_iso)
+        else:
+            archive_terms.append("c.status='maybe_later'")
     if "dnf" in statuses:
         archive_terms.append("c.status='dnf'")
     clauses = ["(" + " OR ".join(archive_terms) + ")"]
-    params: list[object] = []
     if candidate_ids is not None:
         if not candidate_ids:
             return "", []
@@ -10093,26 +10422,62 @@ def overview_payload(
             WHERE q.quality_status = 'accepted'
             """
         ).fetchone()["count"]
+        has_defer = has_candidate_defer_columns(connection)
+        today_iso = utc_today_iso()
         if not slice_only:
-            counts["recommended_candidates"] = connection.execute(
-                """
+            if has_defer:
+                counts["recommended_candidates"] = connection.execute(
+                    """
+                    SELECT COUNT(*) count
+                    FROM candidates c
+                    JOIN candidate_quality q ON q.candidate_id = c.id
+                    JOIN sources s ON s.id = c.source_id
+                    WHERE (
+                        c.status = 'recommended'
+                        OR (
+                            c.status = 'maybe_later'
+                            AND c.defer_until IS NOT NULL
+                            AND c.defer_until <= ?
+                            AND COALESCE(NULLIF(c.defer_return_status, ''), 'recommended') = 'recommended'
+                        )
+                    )
+                      AND q.quality_status = 'accepted'
+                      AND s.enabled = 1
+                    """,
+                    (today_iso,),
+                ).fetchone()["count"]
+            else:
+                counts["recommended_candidates"] = connection.execute(
+                    """
+                    SELECT COUNT(*) count
+                    FROM candidates c
+                    JOIN candidate_quality q ON q.candidate_id = c.id
+                    JOIN sources s ON s.id = c.source_id
+                    WHERE c.status = 'recommended'
+                      AND q.quality_status = 'accepted'
+                      AND s.enabled = 1
+                    """
+                ).fetchone()["count"]
+        if has_defer:
+            counts["decision_candidates"] = connection.execute(
+                f"""
                 SELECT COUNT(*) count
                 FROM candidates c
-                JOIN candidate_quality q ON q.candidate_id = c.id
-                JOIN sources s ON s.id = c.source_id
-                WHERE c.status = 'recommended'
-                  AND q.quality_status = 'accepted'
-                  AND s.enabled = 1
+                WHERE c.status IN ('saved', 'imported', 'dnf')
+                   OR (c.status = 'maybe_later' AND (c.defer_until IS NULL OR c.defer_until > ?))
+                   OR {active_rejected_candidate_sql('c', 'f')}
+                """,
+                (today_iso,),
+            ).fetchone()["count"]
+        else:
+            counts["decision_candidates"] = connection.execute(
+                f"""
+                SELECT COUNT(*) count
+                FROM candidates c
+                WHERE c.status IN ('saved', 'imported', 'maybe_later', 'dnf')
+                   OR {active_rejected_candidate_sql('c', 'f')}
                 """
             ).fetchone()["count"]
-        counts["decision_candidates"] = connection.execute(
-            f"""
-            SELECT COUNT(*) count
-            FROM candidates c
-            WHERE c.status IN ('saved', 'imported', 'maybe_later', 'dnf')
-               OR {active_rejected_candidate_sql('c', 'f')}
-            """
-        ).fetchone()["count"]
         preparation, jobs_payload = _overview_job_state(connection)
         private: dict[str, str] | None = None
         unreadable_secrets: list[str] = []
@@ -10252,7 +10617,35 @@ def overview_payload(
             assert hydrated is not None
             hydrated["saved"] = True
         elif view == "decisions":
-            if normalized_filter != "read":
+            if normalized_filter == "waiting":
+                identity_context = _recommendation_identity_context(connection)
+                counts["shortlist_candidates"] = len(
+                    identity_context[1].visible_shortlist_ids
+                )
+                waiting_items = recommendation_list(
+                    connection,
+                    status="waiting",
+                    limit=decision_limit + 1,
+                    offset=0,
+                    identity_context=identity_context,
+                    include_imported=True,
+                    include_content_warnings=not slice_only,
+                    private=private,
+                )
+                decisions_has_more = len(waiting_items) > decision_limit
+                decisions = waiting_items[:decision_limit]
+                decision_genres = sorted(
+                    {
+                        str(genre).strip()
+                        for item in decisions
+                        for genre in (item.get("genres") or ())
+                        if str(genre).strip()
+                    },
+                    key=str.casefold,
+                )
+                assert hydrated is not None
+                hydrated["decisions"] = True
+            elif normalized_filter != "read":
                 identity_context = _recommendation_identity_context(connection)
                 counts["shortlist_candidates"] = len(
                     identity_context[1].visible_shortlist_ids
@@ -10467,12 +10860,14 @@ _SHELF_SOURCE_LABELS: dict[str, str] = {
     "storygraph_csv": "The StoryGraph",
     "bookwyrm_csv": "BookWyrm",
     "calibre_csv": "Calibre",
+    "calibre_db": "Calibre",
     "openlibrary_csv": "Open Library",
     "openreads_csv": "OpenReads",
     "librarything_tsv": "LibraryThing",
     "hardcover_csv": "Hardcover",
     "fable_csv": "Fable",
     "custom_csv": "Custom CSV",
+    "epub_metadata": "EPUB / OPF",
     "legacy": "Goodreads",
 }
 
@@ -10563,6 +10958,14 @@ def reading_history():
         custom_cover_select_plain = (
             "custom_cover_url," if "custom_cover_url" in reads_columns else "NULL AS custom_cover_url,"
         )
+        rm_columns = {
+            str(col["name"])
+            for col in connection.execute("PRAGMA table_info(read_metadata)").fetchall()
+        }
+        rm_classification_select = (
+            ("m.ddc AS rm_ddc," if "ddc" in rm_columns else "NULL AS rm_ddc,")
+            + ("m.lcc AS rm_lcc," if "lcc" in rm_columns else "NULL AS rm_lcc,")
+        )
         try:
             raw_reads = [
                 dict(item)
@@ -10583,6 +10986,7 @@ def reading_history():
                     "m.description AS rm_description,m.genres AS rm_genres,"
                     "COALESCE(m.setting_places,'[]') AS rm_setting_places,"
                     "COALESCE(m.setting_periods,'[]') AS rm_setting_periods,"
+                    f"{rm_classification_select}"
                     "m.cover_url AS rm_cover_url "
                     "FROM reads r "
                     "LEFT JOIN read_metadata m ON m.read_id=r.id "
@@ -10762,6 +11166,18 @@ def reading_history():
                 )
                 or None
             )
+            read_copies = copies_by_read_id.get(read_id, [])
+            work_ddc = normalize_ddc(
+                verified_meta.get("ddc") if verified_meta is not None else raw.get("rm_ddc")
+            )
+            work_lcc = normalize_lcc(
+                verified_meta.get("lcc") if verified_meta is not None else raw.get("rm_lcc")
+            )
+            effective_classification = resolve_effective_classification(
+                read_copies,
+                work_ddc=work_ddc,
+                work_lcc=work_lcc,
+            )
             items.append(
                 {
                     "id": raw["id"],
@@ -10795,12 +11211,20 @@ def reading_history():
                     "shelf_location": normalize_shelf_location(
                         raw.get("shelf_location")
                     ),
+                    "work_ddc": work_ddc,
+                    "work_lcc": work_lcc,
+                    "ddc": effective_classification["ddc"],
+                    "lcc": effective_classification["lcc"],
+                    "call_number": effective_classification["call_number"],
                     "acquisition_source": normalize_acquisition_source(
                         raw.get("acquisition_source")
                     ),
                     "acquired_at": normalize_acquired_at(raw.get("acquired_at")),
                     "purchase_price": normalize_purchase_price(
                         raw.get("purchase_price")
+                    ),
+                    "replacement_value": normalize_replacement_value(
+                        raw.get("replacement_value")
                     ),
                     "recommended_by": normalize_recommended_by(
                         raw.get("recommended_by")
@@ -10814,11 +11238,20 @@ def reading_history():
                     "last_verified_at": normalize_last_verified_at(
                         raw.get("last_verified_at")
                     ),
+                    "disposition_status": normalize_disposition_status(
+                        raw.get("disposition_status")
+                    ),
+                    "deaccessioned_at": normalize_deaccessioned_at(
+                        raw.get("deaccessioned_at")
+                    ),
+                    "disposal_proceeds": normalize_disposal_proceeds(
+                        raw.get("disposal_proceeds")
+                    ),
                     "active_loan": active_loans_by_read_id.get(read_id),
                     "awards": awards_by_read_id.get(read_id, []),
-                    "copies": copies_by_read_id.get(read_id, []),
+                    "copies": read_copies,
                     "components": components_by_read_id.get(read_id, []),
-                    "copy_count": len(copies_by_read_id.get(read_id, [])),
+                    "copy_count": len(read_copies),
                     "content_warnings": _normalize_content_warnings_note(
                         raw.get("content_warnings")
                     ),
@@ -10861,6 +11294,7 @@ def reading_history_started_series():
             return []
 
         muted_series = muted_series_list(connection=connection)
+        held_series = held_series_list(connection=connection)
         started_series = StartedSeriesIndex.from_reads(
             raw_reads, muted_series=muted_series
         )
@@ -11017,6 +11451,9 @@ def reading_history_started_series():
                     "note": series_note_entry["note"] if series_note_entry else "",
                     "note_updated_at": (
                         series_note_entry["updated_at"] if series_note_entry else None
+                    ),
+                    "is_held": is_series_key_muted(
+                        series_key, entry.author_keys, held_series
                     ),
                 }
             )
@@ -11658,18 +12095,59 @@ def delete_reading_history_component(read_id: int, component_id: int):
     }
 
 
-def _read_copy_sync_summary(row: Mapping[str, Any]) -> dict[str, Any]:
+def _fetch_read_work_classification(con, read_id: int) -> tuple[str | None, str | None]:
+    try:
+        cols = {
+            str(item["name"])
+            for item in con.execute("PRAGMA table_info(read_metadata)").fetchall()
+        }
+    except sqlite3.OperationalError:
+        return None, None
+    if "ddc" not in cols and "lcc" not in cols:
+        return None, None
+    ddc_expr = "ddc" if "ddc" in cols else "NULL AS ddc"
+    lcc_expr = "lcc" if "lcc" in cols else "NULL AS lcc"
+    meta_row = con.execute(
+        f"SELECT {ddc_expr}, {lcc_expr} FROM read_metadata WHERE read_id=?",
+        (read_id,),
+    ).fetchone()
+    if meta_row is None:
+        return None, None
+    return normalize_ddc(meta_row["ddc"]), normalize_lcc(meta_row["lcc"])
+
+
+def _read_copy_sync_summary(
+    row: Mapping[str, Any],
+    *,
+    copies: Sequence[Mapping[str, Any]] = (),
+    work_ddc: str | None = None,
+    work_lcc: str | None = None,
+) -> dict[str, Any]:
+    effective = resolve_effective_classification(
+        copies,
+        work_ddc=work_ddc,
+        work_lcc=work_lcc,
+    )
     return {
         "owned": bool(row.get("owned")),
         "book_format": normalize_book_format(row.get("book_format")),
         "isbn": str(row.get("isbn") or "").strip() or None,
         "shelf_location": normalize_shelf_location(row.get("shelf_location")),
+        "work_ddc": normalize_ddc(work_ddc),
+        "work_lcc": normalize_lcc(work_lcc),
+        "ddc": effective["ddc"],
+        "lcc": effective["lcc"],
+        "call_number": effective["call_number"],
         "acquisition_source": normalize_acquisition_source(row.get("acquisition_source")),
         "acquired_at": normalize_acquired_at(row.get("acquired_at")),
         "purchase_price": normalize_purchase_price(row.get("purchase_price")),
+        "replacement_value": normalize_replacement_value(row.get("replacement_value")),
         "copy_condition": normalize_copy_condition(row.get("copy_condition")),
         "inventory_status": normalize_inventory_status(row.get("inventory_status")),
         "last_verified_at": normalize_last_verified_at(row.get("last_verified_at")),
+        "disposition_status": normalize_disposition_status(row.get("disposition_status")),
+        "deaccessioned_at": normalize_deaccessioned_at(row.get("deaccessioned_at")),
+        "disposal_proceeds": normalize_disposal_proceeds(row.get("disposal_proceeds")),
     }
 
 
@@ -11686,10 +12164,21 @@ def list_reading_history_copies(read_id: int):
         if not existing:
             raise HTTPException(404, "Read entry not found")
         copies = list_book_copies(con, read_id=read_id)
+        work_ddc, work_lcc = _fetch_read_work_classification(con, read_id)
+    effective = resolve_effective_classification(
+        copies,
+        work_ddc=work_ddc,
+        work_lcc=work_lcc,
+    )
     return {
         "id": read_id,
         "copies": copies,
         "copy_count": len(copies),
+        "work_ddc": work_ddc,
+        "work_lcc": work_lcc,
+        "ddc": effective["ddc"],
+        "lcc": effective["lcc"],
+        "call_number": effective["call_number"],
     }
 
 
@@ -11712,18 +12201,26 @@ def create_reading_history_copy(read_id: int, payload: BookCopyIn):
                 book_format=payload.book_format,
                 isbn=payload.isbn,
                 shelf_location=payload.shelf_location,
+                ddc=payload.ddc,
+                lcc=payload.lcc,
+                call_number=payload.call_number,
                 acquisition_source=payload.acquisition_source,
                 acquired_at=payload.acquired_at,
                 purchase_price=payload.purchase_price,
+                replacement_value=payload.replacement_value,
                 copy_condition=payload.copy_condition,
                 inventory_status=payload.inventory_status,
                 last_verified_at=payload.last_verified_at,
+                disposition_status=payload.disposition_status,
+                deaccessioned_at=payload.deaccessioned_at,
+                disposal_proceeds=payload.disposal_proceeds,
                 note=payload.note or "",
                 is_primary=payload.is_primary,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         copies = list_book_copies(con, read_id=read_id)
+        work_ddc, work_lcc = _fetch_read_work_classification(con, read_id)
         refreshed = dict(
             con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
         )
@@ -11732,7 +12229,9 @@ def create_reading_history_copy(read_id: int, payload: BookCopyIn):
         "copy": copy,
         "copies": copies,
         "copy_count": len(copies),
-        **_read_copy_sync_summary(refreshed),
+        **_read_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
@@ -11767,6 +12266,7 @@ def update_reading_history_copy(read_id: int, copy_id: int, payload: BookCopyIn)
         if updated is None:
             raise HTTPException(404, "Copy not found")
         copies = list_book_copies(con, read_id=read_id)
+        work_ddc, work_lcc = _fetch_read_work_classification(con, read_id)
         refreshed = dict(
             con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
         )
@@ -11775,7 +12275,9 @@ def update_reading_history_copy(read_id: int, copy_id: int, payload: BookCopyIn)
         "copy": updated,
         "copies": copies,
         "copy_count": len(copies),
-        **_read_copy_sync_summary(refreshed),
+        **_read_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
@@ -11794,10 +12296,14 @@ def promote_reading_history_copy(read_id: int, copy_id: int):
         ).fetchone()
         if not existing:
             raise HTTPException(404, "Read entry not found")
-        promoted = promote_book_copy(con, copy_id, read_id=read_id)
+        try:
+            promoted = promote_book_copy(con, copy_id, read_id=read_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         if promoted is None:
             raise HTTPException(404, "Copy not found")
         copies = list_book_copies(con, read_id=read_id)
+        work_ddc, work_lcc = _fetch_read_work_classification(con, read_id)
         refreshed = dict(
             con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
         )
@@ -11806,7 +12312,9 @@ def promote_reading_history_copy(read_id: int, copy_id: int):
         "copy": promoted,
         "copies": copies,
         "copy_count": len(copies),
-        **_read_copy_sync_summary(refreshed),
+        **_read_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
@@ -11829,6 +12337,7 @@ def delete_reading_history_copy(read_id: int, copy_id: int):
         if not deleted:
             raise HTTPException(404, "Copy not found")
         copies = list_book_copies(con, read_id=read_id)
+        work_ddc, work_lcc = _fetch_read_work_classification(con, read_id)
         refreshed = dict(
             con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
         )
@@ -11837,7 +12346,9 @@ def delete_reading_history_copy(read_id: int, copy_id: int):
         "deleted_id": copy_id,
         "copies": copies,
         "copy_count": len(copies),
-        **_read_copy_sync_summary(refreshed),
+        **_read_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
@@ -12821,8 +13332,7 @@ def create_reading_history_quote(read_id: int, payload: BookQuoteCreateIn):
         quote_id = int(cursor.lastrowid or 0)
         created_row = dict(
             con.execute(
-                "SELECT id, read_id, quote_text, location_type, location_value, "
-                "note, tags, created_at, updated_at, last_surfaced_at "
+                f"SELECT {BOOK_QUOTE_SELECT_COLUMNS} "
                 "FROM book_quotes WHERE id=?",
                 (quote_id,),
             ).fetchone()
@@ -12851,16 +13361,18 @@ def update_reading_history_quote(
     location_value_updated = "location_value" in fields_set
     note_updated = "note" in fields_set
     tags_updated = "tags" in fields_set
+    review_state_updated = "review_state" in fields_set
     if not (
         quote_text_updated
         or location_type_updated
         or location_value_updated
         or note_updated
         or tags_updated
+        or review_state_updated
     ):
         raise HTTPException(
             400,
-            "Provide quote_text, location_type, location_value, note, or tags to update.",
+            "Provide quote_text, location_type, location_value, note, tags, or review_state to update.",
         )
 
     with transaction() as con:
@@ -12871,8 +13383,7 @@ def update_reading_history_quote(
         if not existing_read:
             raise HTTPException(404, "Read entry not found")
         existing_quote = con.execute(
-            "SELECT id, read_id, quote_text, location_type, location_value, "
-            "note, tags, created_at, updated_at "
+            f"SELECT {BOOK_QUOTE_SELECT_COLUMNS} "
             "FROM book_quotes WHERE id=? AND read_id=?",
             (quote_id, read_id),
         ).fetchone()
@@ -12920,28 +13431,41 @@ def update_reading_history_quote(
             else:
                 next_loc_type = existing_quote["location_type"]
                 next_loc_value = existing_quote["location_value"]
+            next_review_state = (
+                validate_quote_review_state(payload.review_state)
+                if review_state_updated
+                else None
+            )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
-        con.execute(
-            "UPDATE book_quotes "
-            "SET quote_text=?, location_type=?, location_value=?, note=?, tags=?, "
-            "updated_at=CURRENT_TIMESTAMP "
-            "WHERE id=? AND read_id=?",
-            (
-                next_quote_text,
-                next_loc_type,
-                next_loc_value,
-                next_note,
-                next_tags_json,
-                quote_id,
-                read_id,
-            ),
-        )
+        if (
+            quote_text_updated
+            or location_type_updated
+            or location_value_updated
+            or note_updated
+            or tags_updated
+        ):
+            con.execute(
+                "UPDATE book_quotes "
+                "SET quote_text=?, location_type=?, location_value=?, note=?, tags=?, "
+                "updated_at=CURRENT_TIMESTAMP "
+                "WHERE id=? AND read_id=?",
+                (
+                    next_quote_text,
+                    next_loc_type,
+                    next_loc_value,
+                    next_note,
+                    next_tags_json,
+                    quote_id,
+                    read_id,
+                ),
+            )
+        if next_review_state is not None:
+            set_quote_review_state(con, quote_id, next_review_state)
         updated_row = dict(
             con.execute(
-                "SELECT id, read_id, quote_text, location_type, location_value, "
-                "note, tags, created_at, updated_at, last_surfaced_at "
+                f"SELECT {BOOK_QUOTE_SELECT_COLUMNS} "
                 "FROM book_quotes WHERE id=?",
                 (quote_id,),
             ).fetchone()
@@ -12989,6 +13513,7 @@ def search_book_quotes(
     q: str = "",
     read_id: int | None = None,
     tag: str = "",
+    review_state: str = "",
     limit: int = 50,
 ):
     """Search saved book quotes across the active profile's reading history."""
@@ -12996,6 +13521,11 @@ def search_book_quotes(
         raise HTTPException(400, "read_id must be a positive integer.")
     if limit < 1 or limit > 200:
         raise HTTPException(400, "limit must be between 1 and 200.")
+
+    try:
+        normalized_review_state = validate_quote_review_state_filter(review_state)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
     term = q.strip()
     normalized_tag = normalize_quote_tag(tag)
@@ -13011,6 +13541,12 @@ def search_book_quotes(
             "EXISTS (SELECT 1 FROM json_each(q.tags) WHERE LOWER(value) = ?)"
         )
         params.append(normalized_tag)
+
+    if normalized_review_state == "retired":
+        where_clauses.append("q.review_state IN ('mastered', 'archived')")
+    elif normalized_review_state:
+        where_clauses.append("q.review_state = ?")
+        params.append(normalized_review_state)
 
     if term:
         pattern = f"%{escape_like_pattern(term.casefold())}%"
@@ -13034,8 +13570,7 @@ def search_book_quotes(
         ).fetchone()
         total = int(total_row["total"]) if total_row else 0
         matched_rows = con.execute(
-            "SELECT q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
-            "q.note, q.tags, q.created_at, q.updated_at, q.last_surfaced_at, "
+            f"SELECT {BOOK_QUOTE_Q_SELECT_COLUMNS}, "
             "r.title AS book_title, r.author AS book_author "
             "FROM book_quotes q "
             "JOIN reads r ON r.id = q.read_id "
@@ -13065,6 +13600,8 @@ def list_book_quote_tags():
 class QuoteResurfaceAdvanceIn(BaseModel):
     exclude_id: int | None = None
     tag: str | None = None
+    quote_id: int | None = None
+    action: str | None = None
 
 
 @app.get("/api/quotes/resurface")
@@ -13072,22 +13609,19 @@ def resurface_book_quote(
     exclude_id: int | None = None,
     tag: str | None = None,
 ):
-    """Preview the next least-recently-surfaced saved quote without mutating state."""
+    """Preview the next due-first active saved quote without mutating state."""
     if exclude_id is not None and exclude_id <= 0:
         raise HTTPException(400, "exclude_id must be a positive integer.")
 
     normalized_tag = normalize_quote_tag(tag) if tag is not None else ""
     with connect() as con:
-        selected, total = select_resurfaced_quote(
+        result = select_resurfaced_quote_with_stats(
             con,
             exclude_id=exclude_id,
             tag=normalized_tag or None,
         )
 
-    return {
-        "quote": selected,
-        "total": total,
-    }
+    return result
 
 
 @app.post("/api/quotes/resurface")
@@ -13096,7 +13630,7 @@ def advance_resurfaced_book_quote(
     exclude_id: int | None = None,
     tag: str | None = None,
 ):
-    """Select the next saved quote in round-robin order and stamp it as surfaced."""
+    """Advance the resurfaced quote queue or record spaced-repetition feedback."""
     effective_exclude_id = (
         payload.exclude_id
         if payload is not None and payload.exclude_id is not None
@@ -13112,17 +13646,57 @@ def advance_resurfaced_book_quote(
     )
     normalized_tag = normalize_quote_tag(raw_tag) if raw_tag is not None else ""
 
+    raw_action = payload.action if payload is not None else None
+    raw_quote_id = payload.quote_id if payload is not None else None
+    has_action = raw_action is not None and str(raw_action).strip() != ""
+
+    if raw_quote_id is not None and not has_action:
+        raise HTTPException(400, "action is required when quote_id is provided.")
+
+    validated_action: str | None = None
+    if has_action:
+        try:
+            validated_action = validate_quote_review_action(raw_action)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if raw_quote_id is None or raw_quote_id <= 0:
+            raise HTTPException(
+                400,
+                "quote_id must be a positive integer when action is provided.",
+            )
+
     with transaction() as con:
-        selected, total = select_resurfaced_quote(
+        if validated_action is not None and raw_quote_id is not None:
+            reviewed_quote = apply_quote_review_action(
+                con,
+                raw_quote_id,
+                validated_action,
+            )
+            if reviewed_quote is None:
+                raise HTTPException(404, "Quote entry not found")
+            next_exclude_id = (
+                effective_exclude_id
+                if effective_exclude_id is not None
+                else raw_quote_id
+            )
+            result = select_resurfaced_quote_with_stats(
+                con,
+                exclude_id=next_exclude_id,
+                tag=normalized_tag or None,
+            )
+            result["reviewed_quote"] = reviewed_quote
+            return result
+
+        result = select_resurfaced_quote_with_stats(
             con,
             exclude_id=effective_exclude_id,
             tag=normalized_tag or None,
         )
+        selected = result["quote"]
         if selected is not None:
             mark_quote_surfaced(con, int(selected["id"]))
             refreshed = con.execute(
-                "SELECT q.id, q.read_id, q.quote_text, q.location_type, q.location_value, "
-                "q.note, q.tags, q.created_at, q.updated_at, q.last_surfaced_at, "
+                f"SELECT {BOOK_QUOTE_Q_SELECT_COLUMNS}, "
                 "r.title AS book_title, r.author AS book_author "
                 "FROM book_quotes q "
                 "JOIN reads r ON r.id = q.read_id "
@@ -13130,12 +13704,9 @@ def advance_resurfaced_book_quote(
                 (int(selected["id"]),),
             ).fetchone()
             if refreshed is not None:
-                selected = serialize_book_quote(dict(refreshed))
+                result["quote"] = serialize_book_quote(dict(refreshed))
 
-    return {
-        "quote": selected,
-        "total": total,
-    }
+    return result
 
 
 def _resolve_canonical_entity_key(
@@ -13774,6 +14345,9 @@ def delete_reading_history_entry(
         deleted_read_moods = parse_stored_moods(deleted_read.get("moods"))
         deleted_read_moods_json = serialize_moods_for_storage(deleted_read_moods)
         deleted_read_pace = normalize_pace(deleted_read.get("pace"))
+        deleted_read_custom_cover_url = user_safe_cover_url(
+            deleted_read.get("custom_cover_url")
+        )
         deleted_read_metadata_params = (
             deleted_read_tags_json,
             deleted_read_owned,
@@ -14511,6 +15085,10 @@ def delete_reading_history_entry(
                         scid,
                     ),
                 )
+            if deleted_read_custom_cover_url and not candidate_has_user_cover(con, scid):
+                _set_candidate_user_cover_in_connection(
+                    con, scid, deleted_read_custom_cover_url
+                )
         restored_candidates.extend(already_shortlisted_candidates)
         unmatched_candidate_ids: set[int] = set()
         for cand in unmatched_candidates:
@@ -14586,6 +15164,10 @@ def delete_reading_history_entry(
                         cid,
                         run_id=import_run_id,
                     )
+                    if deleted_read_custom_cover_url:
+                        _set_candidate_user_cover_in_connection(
+                            con, cid, deleted_read_custom_cover_url
+                        )
                 else:
                     next_status = "saved"
                     con.execute(
@@ -14651,6 +15233,10 @@ def delete_reading_history_entry(
                             "UPDATE recommendation_outcomes SET event_id=? WHERE id=?",
                             (int(saved_event["id"]), rebind_outcome_id),
                         )
+                    if deleted_read_custom_cover_url:
+                        _set_candidate_user_cover_in_connection(
+                            con, cid, deleted_read_custom_cover_url
+                        )
                 updated_candidate_ids.append(cid)
                 restored_candidates.append({"id": cid, "status": next_status})
             else:
@@ -14698,6 +15284,10 @@ def delete_reading_history_entry(
                     event_type="restore",
                     source="ui",
                 )
+                if deleted_read_custom_cover_url:
+                    _set_candidate_user_cover_in_connection(
+                        con, cid, deleted_read_custom_cover_url
+                    )
 
         if effective_target == "shortlist":
             shortlist_reconcile_ids = list(
@@ -14758,6 +15348,10 @@ def delete_reading_history_entry(
                             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                             (*deleted_read_metadata_params, cid),
                         )
+                        if deleted_read_custom_cover_url:
+                            _set_candidate_user_cover_in_connection(
+                                con, cid, deleted_read_custom_cover_url
+                            )
                     if final_status in {"recommended", "new", "saved", "imported"}:
                         restored_candidates.append({"id": cid, "status": final_status})
 
@@ -15177,6 +15771,8 @@ def _verified_read_metadata_for_scoring(
         "genres": read.get("rm_genres") or "[]",
         "setting_places": read.get("rm_setting_places") or "[]",
         "setting_periods": read.get("rm_setting_periods") or "[]",
+        "ddc": normalize_ddc(read.get("rm_ddc")),
+        "lcc": normalize_lcc(read.get("rm_lcc")),
         "cover_url": verified_cover_url,
         "catalog_confidence": 1.0,
     }
@@ -15711,17 +16307,40 @@ def _recommendation_identity_context(connection=None, *, read_index=None):
     projection = _candidate_quality_identity_projection(connection)
     shortlisted_index = _ShortlistIdentityIndex()
     visible_shortlist_ids: set[int] = set()
-    for item in fetch(
-        f"SELECT c.*,{projection} "
-        "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status IN ('saved','imported')"
-    ):
+    has_defer = has_candidate_defer_columns(connection)
+    today_iso = utc_today_iso()
+    held_series = held_series_list(connection=connection)
+    shortlist_rows = (
+        fetch(
+            f"SELECT c.*,{projection} "
+            "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "WHERE c.status IN ('saved','imported') "
+            "OR (c.status='maybe_later' AND c.defer_until IS NOT NULL "
+            "AND c.defer_until <= ? AND c.defer_return_status IN ('saved','imported'))",
+            (today_iso,),
+        )
+        if has_defer
+        else fetch(
+            f"SELECT c.*,{projection} "
+            "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "WHERE c.status IN ('saved','imported')"
+        )
+    )
+    if held_series and shortlist_rows:
+        _hydrate_recommendation_series_labels(
+            shortlist_rows,
+            connection=connection,
+            started_series=getattr(read_index, "started_series", None),
+        )
+    for item in shortlist_rows:
         projected = _projected_verified_identity_row(item)
         exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected)
         if read_index.matches(projected, candidate_keys=(exact_keys, prefix_keys)):
             continue
         shortlisted_index.add_keys(exact_keys, prefix_keys)
-        if item.get("id") is not None:
+        if item.get("id") is not None and not (
+            held_series and is_book_series_held(item, held_series)
+        ):
             visible_shortlist_ids.add(int(item["id"]))
     shortlisted_index.visible_shortlist_ids = frozenset(visible_shortlist_ids)
     return read_index, shortlisted_index
@@ -16795,7 +17414,14 @@ def _candidate_quality_setting_projection(con=None) -> str:
         cols = set()
     places_expr = "COALESCE(q.setting_places, '[]')" if "setting_places" in cols else "'[]'"
     periods_expr = "COALESCE(q.setting_periods, '[]')" if "setting_periods" in cols else "'[]'"
-    return f"{places_expr} AS setting_places,{periods_expr} AS setting_periods"
+    ddc_expr = "q.ddc" if "ddc" in cols else "NULL"
+    lcc_expr = "q.lcc" if "lcc" in cols else "NULL"
+    return (
+        f"{places_expr} AS setting_places,"
+        f"{periods_expr} AS setting_periods,"
+        f"{ddc_expr} AS work_ddc,"
+        f"{lcc_expr} AS work_lcc"
+    )
 
 
 def _saved_at_projection_sql(
@@ -16873,9 +17499,14 @@ def _eligible_recommendation_rows(
     )
     decision_statuses = {"rejected", "maybe_later", "dnf"}
     shortlist_statuses = {"saved", "imported"}
+    is_waiting_view = statuses == ("waiting",)
     is_decision_archive = statuses is not None and set(statuses).issubset(decision_statuses)
     is_shortlist_only = statuses is not None and set(statuses).issubset(shortlist_statuses)
-    if is_decision_archive or is_shortlist_only:
+    has_defer = has_candidate_defer_columns(connection)
+    today_iso = utc_today_iso()
+    held_series = held_series_list(connection=connection)
+    params: list[object] = []
+    if is_decision_archive or is_shortlist_only or is_waiting_view:
         clauses = []
     else:
         cs_enabled_clause = (
@@ -16887,16 +17518,40 @@ def _eligible_recommendation_rows(
             if has_candidate_sources_table(connection)
             else ""
         )
-        clauses = [
-            "c.status NOT IN ('rejected','maybe_later','dnf','checked')" if keep_digest_duplicates
-            else "c.status NOT IN ('rejected','maybe_later','dnf','hidden','checked')",
-            "(c.status IN ('saved','imported') OR q.quality_status='accepted')",
-            "("
-            "c.status IN ('saved','imported') "
-            f"OR COALESCE(s.enabled, 0)=1 {cs_enabled_clause}"
-            ")",
-        ]
-    params: list[object] = []
+        if has_defer:
+            active_status_guard = (
+                "(c.status NOT IN ('rejected','maybe_later','dnf','checked') "
+                "OR (c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until <= ?))"
+                if keep_digest_duplicates
+                else "(c.status NOT IN ('rejected','maybe_later','dnf','hidden','checked') "
+                "OR (c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until <= ?))"
+            )
+            params.append(today_iso)
+            shortlist_or_accepted = (
+                "(c.status IN ('saved','imported') "
+                "OR (c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until <= ? "
+                "AND c.defer_return_status IN ('saved','imported')) "
+                "OR q.quality_status='accepted')"
+            )
+            params.append(today_iso)
+            shortlist_or_enabled = (
+                "(c.status IN ('saved','imported') "
+                "OR (c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until <= ? "
+                "AND c.defer_return_status IN ('saved','imported')) "
+                f"OR COALESCE(s.enabled, 0)=1 {cs_enabled_clause})"
+            )
+            params.append(today_iso)
+            clauses = [active_status_guard, shortlist_or_accepted, shortlist_or_enabled]
+        else:
+            clauses = [
+                "c.status NOT IN ('rejected','maybe_later','dnf','checked')" if keep_digest_duplicates
+                else "c.status NOT IN ('rejected','maybe_later','dnf','hidden','checked')",
+                "(c.status IN ('saved','imported') OR q.quality_status='accepted')",
+                "("
+                "c.status IN ('saved','imported') "
+                f"OR COALESCE(s.enabled, 0)=1 {cs_enabled_clause}"
+                ")",
+            ]
     if clean_candidate_ids is not None:
         id_placeholders = ",".join("?" for _ in clean_candidate_ids)
         clauses.append(f"c.id IN ({id_placeholders})")
@@ -16913,7 +17568,27 @@ def _eligible_recommendation_rows(
         else:
             clauses.append("c.source_id=?")
             params.append(int(source_id))
-    if keep_digest_duplicates:
+    if is_waiting_view:
+        waiting_terms: list[str] = []
+        if has_defer:
+            waiting_terms.append(
+                "(c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until > ?)"
+            )
+            params.append(today_iso)
+        if held_series:
+            if has_defer:
+                waiting_terms.append(
+                    "(c.status IN ('saved','imported') OR ("
+                    "c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until <= ? "
+                    "AND c.defer_return_status IN ('saved','imported')))"
+                )
+                params.append(today_iso)
+            else:
+                waiting_terms.append("c.status IN ('saved','imported')")
+        if not waiting_terms:
+            return []
+        clauses.append("(" + " OR ".join(waiting_terms) + ")")
+    elif keep_digest_duplicates:
         clauses.append(
             """(c.status='recommended' OR (
                 c.status='hidden' AND c.score > 0
@@ -16927,8 +17602,30 @@ def _eligible_recommendation_rows(
     elif statuses:
         if not is_decision_archive:
             placeholders = ",".join("?" for _ in statuses)
-            clauses.append(f"c.status IN ({placeholders})")
-            params.extend(statuses)
+            if has_defer:
+                expired_targets: list[str] = []
+                if "recommended" in statuses:
+                    expired_targets.append(
+                        "COALESCE(NULLIF(c.defer_return_status, ''), 'recommended')='recommended'"
+                    )
+                if "saved" in statuses:
+                    expired_targets.append("c.defer_return_status='saved'")
+                if "imported" in statuses:
+                    expired_targets.append("c.defer_return_status='imported'")
+                if expired_targets:
+                    clauses.append(
+                        f"(c.status IN ({placeholders}) OR ("
+                        "c.status='maybe_later' AND c.defer_until IS NOT NULL AND c.defer_until <= ? "
+                        f"AND ({' OR '.join(expired_targets)})))"
+                    )
+                    params.extend(statuses)
+                    params.append(today_iso)
+                else:
+                    clauses.append(f"c.status IN ({placeholders})")
+                    params.extend(statuses)
+            else:
+                clauses.append(f"c.status IN ({placeholders})")
+                params.extend(statuses)
     projection = _candidate_quality_identity_projection(connection)
     saved_at_projection = (
         f"{_saved_at_projection_sql('c', include_librarr_imports=_has_librarr_imports_table(connection))} saved_at"
@@ -16967,13 +17664,31 @@ def _eligible_recommendation_rows(
         if connection is not None
         else rows(query, params)
     )
+    if has_defer:
+        for item in result:
+            if is_candidate_deferral_expired(
+                item.get("status"), item.get("defer_until"), today=today_iso
+            ):
+                item["status"] = (
+                    normalize_defer_return_status(item.get("defer_return_status"))
+                    or "recommended"
+                )
+                item["defer_until"] = None
+                item["defer_reason"] = None
+                item["defer_return_status"] = None
+            else:
+                item["defer_until"] = normalize_defer_until(item.get("defer_until"))
+                item["defer_reason"] = normalize_defer_reason(item.get("defer_reason"))
+                item["defer_return_status"] = normalize_defer_return_status(
+                    item.get("defer_return_status")
+                )
     if keep_digest_duplicates:
         for item in result:
             # Previously delivered duplicate editions remain actionable in Digest Review.
             item["status"] = "recommended"
     eligible_sources = (
         {}
-        if is_decision_archive or is_shortlist_only
+        if is_decision_archive or is_shortlist_only or is_waiting_view
         else resolve_eligible_candidate_sources(
             [
                 item
@@ -16984,7 +17699,7 @@ def _eligible_recommendation_rows(
             source_id=source_id,
         )
     )
-    if is_shortlist_only:
+    if is_shortlist_only or is_waiting_view:
         if identity_context is None:
             read_identity_index, _ = _load_recommendation_read_context(connection)
             shortlisted_index = WorkIdentityIndex()
@@ -17001,27 +17716,27 @@ def _eligible_recommendation_rows(
     visible_shortlist_ids = getattr(shortlisted_index, "visible_shortlist_ids", None)
     muted_keys = (
         frozenset()
-        if is_decision_archive or is_shortlist_only
+        if is_decision_archive or is_shortlist_only or is_waiting_view
         else muted_author_keys(connection=connection, private=private)
     )
     muted_series = (
         ()
-        if is_decision_archive or is_shortlist_only
+        if is_decision_archive or is_shortlist_only or is_waiting_view
         else muted_series_list(connection=connection, private=private)
     )
     muted_genres = (
         frozenset()
-        if is_decision_archive or is_shortlist_only
+        if is_decision_archive or is_shortlist_only or is_waiting_view
         else muted_genre_keys(connection=connection, private=private)
     )
     cw_terms = (
         ()
-        if is_decision_archive or not include_content_warnings
+        if is_decision_archive or is_waiting_view or not include_content_warnings
         else content_warning_terms_list(connection=connection, private=private)
     )
     cw_mode = (
         "flag"
-        if is_decision_archive or is_shortlist_only
+        if is_decision_archive or is_shortlist_only or is_waiting_view
         else content_warning_mode(connection=connection, private=private)
     )
     raw_started_series = (
@@ -17038,7 +17753,13 @@ def _eligible_recommendation_rows(
         eligibility_context["started_series"] = started_series
         eligibility_context["is_decision_archive"] = is_decision_archive
         eligibility_context["is_shortlist_only"] = is_shortlist_only
-    if muted_series and not is_decision_archive and not is_shortlist_only:
+    if held_series and (is_shortlist_only or is_waiting_view) and result:
+        _hydrate_recommendation_series_labels(
+            result,
+            connection=connection,
+            started_series=started_series,
+        )
+    if muted_series and not is_decision_archive and not is_shortlist_only and not is_waiting_view:
         mute_candidates = [
             item
             for item in result
@@ -17061,7 +17782,32 @@ def _eligible_recommendation_rows(
             item["saved_at"] = _normalize_saved_at_iso(item.get("saved_at"))
         else:
             item["saved_at"] = None
+        if is_waiting_view:
+            item_series_held = bool(held_series and is_book_series_held(item, held_series))
+            if item["status"] == "maybe_later" and item.get("defer_until"):
+                projected_item = _projected_verified_identity_row(item)
+                exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
+                if read_identity_index is not None and read_identity_index.matches(
+                    projected_item, candidate_keys=(exact_keys, prefix_keys)
+                ):
+                    continue
+                item["series_held"] = item_series_held
+                visible.append(item)
+            elif item["status"] in {"saved", "imported"} and item_series_held:
+                projected_item = _projected_verified_identity_row(item)
+                exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
+                if read_identity_index is not None and read_identity_index.matches(
+                    projected_item, candidate_keys=(exact_keys, prefix_keys)
+                ):
+                    continue
+                item["series_held"] = True
+                if not item.get("defer_reason"):
+                    item["defer_reason"] = "series_complete"
+                visible.append(item)
+            continue
         if item["status"] == "saved":
+            if held_series and is_book_series_held(item, held_series):
+                continue
             is_visible_shortlist = (
                 int(item["id"]) in visible_shortlist_ids
                 if visible_shortlist_ids is not None and item.get("id") is not None
@@ -17075,6 +17821,8 @@ def _eligible_recommendation_rows(
             continue
         if item["status"] == "imported":
             if include_imported:
+                if held_series and is_book_series_held(item, held_series):
+                    continue
                 is_visible_shortlist = (
                     int(item["id"]) in visible_shortlist_ids
                     if visible_shortlist_ids is not None and item.get("id") is not None
@@ -17185,6 +17933,18 @@ def _eligible_recommendation_rows(
                 item_copies = copies_by_cid.get(cid, []) if cid is not None else []
                 item["copies"] = item_copies
                 item["copy_count"] = len(item_copies)
+                work_ddc = normalize_ddc(item.get("work_ddc"))
+                work_lcc = normalize_lcc(item.get("work_lcc"))
+                effective_classification = resolve_effective_classification(
+                    item_copies,
+                    work_ddc=work_ddc,
+                    work_lcc=work_lcc,
+                )
+                item["work_ddc"] = work_ddc
+                item["work_lcc"] = work_lcc
+                item["ddc"] = effective_classification["ddc"]
+                item["lcc"] = effective_classification["lcc"]
+                item["call_number"] = effective_classification["call_number"]
                 item["components"] = (
                     components_by_cid.get(cid, []) if cid is not None else []
                 )
@@ -17226,6 +17986,9 @@ def _recommendation_rows(
     on_hold_only: bool = False,
     award: str | None = None,
     honor_level: str | None = None,
+    moods: Sequence[str] | None = None,
+    pace: str | None = None,
+    mood_strictness: str | None = None,
     sort: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
@@ -17308,6 +18071,20 @@ def _recommendation_rows(
     clean_on_hold_only = bool(on_hold_only)
     clean_award = _validate_award_query(award)
     clean_honor_level = _validate_honor_level_query(honor_level)
+    clean_moods = _validate_mood_query(moods)
+    clean_pace = _validate_pace_query(pace)
+    clean_mood_strictness = _validate_mood_strictness_query(mood_strictness)
+    effective_mood_strictness = _resolve_effective_mood_strictness(
+        clean_mood_strictness,
+        moods=clean_moods,
+        pace=clean_pace,
+    )
+    soft_mood_ranking_active = effective_mood_strictness != "exact" and bool(
+        clean_moods or clean_pace is not None or clean_length is not None
+    )
+    hard_length_filter = None if soft_mood_ranking_active else clean_length
+    hard_moods_filter = clean_moods if effective_mood_strictness == "exact" else None
+    hard_pace_filter = clean_pace if effective_mood_strictness == "exact" else None
     read_author_keys = (
         getattr(read_identity_index, "read_author_keys", None) or frozenset()
     )
@@ -17324,7 +18101,7 @@ def _recommendation_rows(
         or clean_published_after is not None
         or clean_published_before is not None
         or clean_release_status is not None
-        or clean_length is not None
+        or hard_length_filter is not None
         or clean_series_mode is not None
         or clean_author_familiarity is not None
         or clean_owned_only
@@ -17340,6 +18117,8 @@ def _recommendation_rows(
         or clean_on_hold_only
         or clean_award is not None
         or clean_honor_level is not None
+        or hard_moods_filter
+        or hard_pace_filter is not None
     )
     if has_filters:
         if clean_series_mode is not None or (search and search.strip()):
@@ -17378,7 +18157,7 @@ def _recommendation_rows(
                 published_after=clean_published_after,
                 published_before=clean_published_before,
                 release_status=clean_release_status,
-                length=clean_length,
+                length=hard_length_filter,
                 series_mode=clean_series_mode,
                 started_series=started_series,
                 author_familiarity=clean_author_familiarity,
@@ -17397,6 +18176,8 @@ def _recommendation_rows(
                 on_hold_only=clean_on_hold_only,
                 award=clean_award,
                 honor_level=clean_honor_level,
+                moods=hard_moods_filter,
+                pace=hard_pace_filter,
             )
         ]
     if (
@@ -17464,14 +18245,40 @@ def _recommendation_rows(
         else:
             visible = semantic_visible
     if clean_sort == "release_asc":
+        if soft_mood_ranking_active:
+            visible = rank_items_by_mood_pace_length(
+                visible,
+                selected_moods=clean_moods,
+                selected_pace=clean_pace,
+                selected_length=clean_length,
+                strictness=effective_mood_strictness,
+                preserve_order=True,
+            )
         visible.sort(key=release_date_sort_key)
     elif clean_sort == "contrast":
+        if soft_mood_ranking_active:
+            visible = rank_items_by_mood_pace_length(
+                visible,
+                selected_moods=clean_moods,
+                selected_pace=clean_pace,
+                selected_length=clean_length,
+                strictness=effective_mood_strictness,
+                preserve_order=True,
+            )
         rec_items = [item for item in visible if item.get("status") == "recommended"]
         other_items = [item for item in visible if item.get("status") != "recommended"]
         if rec_items:
             contrast_reads = _load_contrast_read_rows(connection)
             rec_items = rank_contrast_recommendations(rec_items, contrast_reads)
         visible = [*rec_items, *other_items]
+    elif soft_mood_ranking_active:
+        visible = rank_items_by_mood_pace_length(
+            visible,
+            selected_moods=clean_moods,
+            selected_pace=clean_pace,
+            selected_length=clean_length,
+            strictness=effective_mood_strictness,
+        )
     end = None if limit is None else offset + limit
     if page_summary is not None:
         page_summary["has_more"] = bool(end is not None and len(visible) > end)
@@ -17659,6 +18466,9 @@ def recommendation_list(
     on_hold_only: bool = False,
     award: str | None = None,
     honor_level: str | None = None,
+    moods: Sequence[str] | None = None,
+    pace: str | None = None,
+    mood_strictness: str | None = None,
     sort: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -17723,6 +18533,9 @@ def recommendation_list(
             on_hold_only=on_hold_only,
             award=award,
             honor_level=honor_level,
+            moods=moods,
+            pace=pace,
+            mood_strictness=mood_strictness,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -17762,6 +18575,9 @@ def recommendation_list(
                 on_hold_only=on_hold_only,
                 award=award,
                 honor_level=honor_level,
+                moods=moods,
+                pace=pace,
+                mood_strictness=mood_strictness,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 suppressed_shelf_index=suppressed_shelf_index,
@@ -17776,6 +18592,8 @@ def recommendation_list(
         statuses = (
             ("rejected", "maybe_later", "dnf")
             if status == "decisions"
+            else ("waiting",)
+            if status == "waiting"
             else ("saved", "imported")
             if status == "saved" and effective_include_imported
             else None if not status or status == "all" else (status,)
@@ -17814,6 +18632,9 @@ def recommendation_list(
             on_hold_only=on_hold_only,
             award=award,
             honor_level=honor_level,
+            moods=moods,
+            pace=pace,
+            mood_strictness=mood_strictness,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -17858,6 +18679,9 @@ def recommendation_list(
         )
         item["acquired_at"] = normalize_acquired_at(item.get("acquired_at"))
         item["purchase_price"] = normalize_purchase_price(item.get("purchase_price"))
+        item["replacement_value"] = normalize_replacement_value(
+            item.get("replacement_value")
+        )
         item["recommended_by"] = normalize_recommended_by(item.get("recommended_by"))
         item["copy_condition"] = normalize_copy_condition(item.get("copy_condition"))
         item["inventory_status"] = normalize_inventory_status(
@@ -17865,6 +18689,15 @@ def recommendation_list(
         )
         item["last_verified_at"] = normalize_last_verified_at(
             item.get("last_verified_at")
+        )
+        item["disposition_status"] = normalize_disposition_status(
+            item.get("disposition_status")
+        )
+        item["deaccessioned_at"] = normalize_deaccessioned_at(
+            item.get("deaccessioned_at")
+        )
+        item["disposal_proceeds"] = normalize_disposal_proceeds(
+            item.get("disposal_proceeds")
         )
         item.setdefault("active_loan", None)
         item.setdefault("awards", [])
@@ -17892,7 +18725,7 @@ def recommendation_list(
 @app.get("/api/recommendations")
 def recommendations(
     response: Response,
-    status: Annotated[Literal["recommended", "saved", "imported", "all", "decisions", "rejected", "maybe_later", "dnf"] | None, Query()] = None,
+    status: Annotated[Literal["recommended", "saved", "imported", "all", "decisions", "waiting", "rejected", "maybe_later", "dnf"] | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 100,
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
@@ -17922,6 +18755,9 @@ def recommendations(
     on_hold_only: Annotated[bool, Query()] = False,
     award: Annotated[str | None, Query(max_length=200)] = None,
     honor_level: Annotated[str | None, Query(max_length=32)] = None,
+    mood: Annotated[list[str] | None, Query()] = None,
+    pace: Annotated[str | None, Query(max_length=32)] = None,
+    mood_strictness: Annotated[str | None, Query(max_length=32)] = None,
     sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
@@ -17965,6 +18801,9 @@ def recommendations(
     clean_translator = normalize_contributor_credit(translator)
     clean_award = _validate_award_query(award)
     clean_honor_level = _validate_honor_level_query(honor_level)
+    clean_moods = _validate_mood_query(mood)
+    clean_pace = _validate_pace_query(pace)
+    clean_mood_strictness = _validate_mood_strictness_query(mood_strictness)
     clean_original_language = normalize_original_language(original_language)
     clean_country = normalize_country(country)
     clean_setting_place = str(setting_place or "").strip()[:80] or None
@@ -18014,6 +18853,9 @@ def recommendations(
             on_hold_only=on_hold_only,
             award=clean_award,
             honor_level=clean_honor_level,
+            moods=clean_moods,
+            pace=clean_pace,
+            mood_strictness=clean_mood_strictness,
             sort=clean_sort,
             include_imported=status in {"saved", "imported", "all"},
             page_summary=page_summary,
@@ -18055,6 +18897,96 @@ def recommendations(
             semantic_search_meta, ensure_ascii=True, separators=(",", ":")
         )
     return values
+
+
+def _extract_cover_url_from_provenance_payload(prov_payload: object) -> str:
+    if not isinstance(prov_payload, dict):
+        return ""
+    candidates: list[object] = [prov_payload.get("cover_url")]
+    nested_payload = prov_payload.get("payload")
+    if isinstance(nested_payload, dict):
+        candidates.append(nested_payload.get("cover_url"))
+    nested_field = prov_payload.get("field_provenance")
+    if isinstance(nested_field, dict):
+        candidates.append(nested_field.get("cover_url"))
+    for raw in candidates:
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if cleaned:
+                return cleaned
+    return ""
+
+
+def _read_candidate_user_previous_cover_url(con, candidate_id: int) -> str:
+    if not _table_exists(con, "metadata_field_provenance"):
+        return ""
+    rows_found = con.execute(
+        "SELECT source_payload FROM metadata_field_provenance "
+        "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url' AND provider='user' "
+        "ORDER BY verified_at DESC, id DESC",
+        (int(candidate_id),),
+    ).fetchall()
+    for row_item in rows_found:
+        try:
+            payload_obj = json.loads(str(row_item["source_payload"] or "{}"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            payload_obj = {}
+        if isinstance(payload_obj, dict):
+            prev = payload_obj.get("previous_cover_url")
+            if isinstance(prev, str) and prev.strip():
+                return prev.strip()
+    return ""
+
+
+def _set_candidate_user_cover_in_connection(
+    con,
+    candidate_id: int,
+    cover_url: str,
+    *,
+    prior_cover_url: str | None = None,
+    update_candidate_row: bool = True,
+) -> str:
+    cleaned_cover = user_safe_cover_url(cover_url)
+    if not cleaned_cover:
+        return ""
+    cid = int(candidate_id)
+    if _table_exists(con, "metadata_field_provenance"):
+        if candidate_has_user_cover(con, cid):
+            previous_cover = _read_candidate_user_previous_cover_url(con, cid)
+        else:
+            if prior_cover_url is None:
+                cand_row = con.execute(
+                    "SELECT cover_url FROM candidates WHERE id=?",
+                    (cid,),
+                ).fetchone()
+                raw_prior = cand_row["cover_url"] if cand_row is not None else ""
+            else:
+                raw_prior = prior_cover_url
+            previous_cover = str(raw_prior or "").strip()
+        prov_payload: dict[str, str] = {"cover_url": cleaned_cover}
+        if previous_cover:
+            prov_payload["previous_cover_url"] = previous_cover
+        verified_at = datetime.now(UTC).isoformat(timespec="microseconds")
+        con.execute(
+            """INSERT INTO metadata_field_provenance(
+                entity_type,entity_id,field,provider,provider_id,confidence,source_payload,verified_at
+            ) VALUES('candidate',?,'cover_url','user','manual',1.0,?,?)
+            ON CONFLICT(entity_type,entity_id,field,provider,provider_id) DO UPDATE SET
+                confidence=excluded.confidence,
+                source_payload=excluded.source_payload,
+                verified_at=excluded.verified_at""",
+            (
+                cid,
+                json.dumps(prov_payload, ensure_ascii=False, separators=(",", ":")),
+                verified_at,
+            ),
+        )
+    if update_candidate_row:
+        con.execute(
+            "UPDATE candidates SET cover_url=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (cleaned_cover, cid),
+        )
+    return cleaned_cover
 
 
 def _mark_candidate_read_in_connection(
@@ -18157,6 +19089,11 @@ def _mark_candidate_read_in_connection(
     )
     candidate_moods = parse_stored_moods(candidate_dict.get("moods"))
     candidate_pace = normalize_pace(candidate_dict.get("pace"))
+    candidate_custom_cover_url = (
+        user_safe_cover_url(candidate_dict.get("cover_url")) or None
+        if candidate_has_user_cover(con, int(candidate["id"]))
+        else None
+    )
     if not existing_is_real:
         target_source = "manual_history" if historical else "manual"
         target_rating = rating
@@ -18203,9 +19140,9 @@ def _mark_candidate_read_in_connection(
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
             "openlibrary_work_id,openlibrary_lookup_attempted_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,audio_minutes,content_warnings,"
-            "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace) "
+            "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace,custom_cover_url) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -18238,6 +19175,7 @@ def _mark_candidate_read_in_connection(
                 candidate_last_verified_at,
                 serialize_moods_for_storage(candidate_moods),
                 candidate_pace,
+                candidate_custom_cover_url,
             ),
         )
         read_row_id = int(cursor.lastrowid)
@@ -18374,9 +19312,13 @@ def _mark_candidate_read_in_connection(
         )
         target_moods = merge_moods(existing.get("moods"), candidate_moods)
         target_pace = normalize_pace(existing.get("pace")) or candidate_pace
+        existing_custom_cover_url = (
+            user_safe_cover_url(existing.get("custom_cover_url")) or None
+        )
+        target_custom_cover_url = existing_custom_cover_url or candidate_custom_cover_url
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, review_dimensions=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, content_warnings=?, "
-            "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, moods=?, pace=? WHERE id=?",
+            "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, moods=?, pace=?, custom_cover_url=? WHERE id=?",
             (
                 target_rating,
                 target_read_at,
@@ -18403,6 +19345,7 @@ def _mark_candidate_read_in_connection(
                 target_last_verified_at,
                 serialize_moods_for_storage(target_moods),
                 target_pace,
+                target_custom_cover_url,
                 read_row_id,
             ),
         )
@@ -18425,7 +19368,7 @@ def _mark_candidate_read_in_connection(
         transfer_summary_out.update(transfer_summary)
     read = con.execute(
         "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,audio_minutes,content_warnings,"
-        "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace "
+        "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace,custom_cover_url "
         "FROM reads WHERE id=?",
         (read_row_id,),
     ).fetchone()
@@ -18438,7 +19381,7 @@ def _mark_candidate_read_in_connection(
         )
         read = con.execute(
             "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,audio_minutes,content_warnings,"
-            "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace "
+            "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace,custom_cover_url "
             "FROM reads WHERE id=?",
             (read["id"],),
         ).fetchone()
@@ -18853,6 +19796,7 @@ def _apply_feedback(
         candidate = con.execute(
             "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, "
             "c.shortlist_position, c.dnf_reason, c.affects_taste, "
+            "c.defer_until, c.defer_reason, c.defer_return_status, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(q.flags_json, '[]') AS flags_json "
@@ -18864,21 +19808,73 @@ def _apply_feedback(
         ).fetchone()
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
-        previous_status = str(candidate["status"])
+        raw_previous_status = str(candidate["status"])
+        raw_prev_defer_until = normalize_defer_until(candidate["defer_until"])
+        raw_prev_defer_reason = normalize_defer_reason(candidate["defer_reason"])
+        raw_prev_defer_return_status = normalize_defer_return_status(
+            candidate["defer_return_status"]
+        )
+        was_expired_deferral = is_candidate_deferral_expired(
+            raw_previous_status, raw_prev_defer_until
+        )
+        if was_expired_deferral:
+            previous_status = raw_prev_defer_return_status or "recommended"
+            previous_defer_until: str | None = None
+            previous_defer_reason: str | None = None
+            previous_defer_return_status: str | None = None
+        else:
+            previous_status = raw_previous_status
+            previous_defer_until = raw_prev_defer_until
+            previous_defer_reason = raw_prev_defer_reason
+            previous_defer_return_status = raw_prev_defer_return_status
         previous_shortlist_position = _normalize_shortlist_position(
             candidate["shortlist_position"]
         )
+        next_defer_until: str | None = None
+        next_defer_reason: str | None = None
+        next_defer_return_status: str | None = None
+        if payload.action == "maybe_later":
+            next_defer_until = payload.defer_until
+            next_defer_reason = payload.defer_reason if next_defer_until else None
+            if next_defer_until is not None:
+                if previous_status in {"saved", "imported"}:
+                    next_defer_return_status = previous_status
+                elif (
+                    previous_status == "maybe_later"
+                    and previous_defer_return_status in {"saved", "imported"}
+                ):
+                    next_defer_return_status = previous_defer_return_status
+                else:
+                    next_defer_return_status = "recommended"
         if payload.action == "restore":
-            status = _resolve_restore_target_status(
-                candidate,
-                previous_status=previous_status,
-                con=con,
-            )
-        if status == previous_status and payload.action != "restore":
-            return {
+            if (
+                previous_status == "maybe_later"
+                and previous_defer_return_status in {"saved", "imported"}
+            ):
+                status = previous_defer_return_status
+            else:
+                status = _resolve_restore_target_status(
+                    candidate,
+                    previous_status=previous_status,
+                    con=con,
+                )
+        if (
+            status == previous_status
+            and payload.action != "restore"
+            and not was_expired_deferral
+            and next_defer_until == previous_defer_until
+            and next_defer_reason == previous_defer_reason
+            and next_defer_return_status == previous_defer_return_status
+        ):
+            noop_result: dict[str, Any] = {
                 "id": candidate_id,
                 "status": status,
             }
+            if payload.action == "maybe_later":
+                noop_result["defer_until"] = next_defer_until
+                noop_result["defer_reason"] = next_defer_reason
+                noop_result["defer_return_status"] = next_defer_return_status
+            return noop_result
         resolved_dnf_reason = (
             payload.dnf_reason if payload.action == "dnf" else None
         )
@@ -18890,15 +19886,30 @@ def _apply_feedback(
         stored_affects_taste = (
             int(resolved_affects_taste) if resolved_affects_taste is not None else None
         )
-        leaving_shortlist = previous_status in {"saved", "imported"} and status not in {
-            "saved",
-            "imported",
-        }
+        is_shortlist_snooze = (
+            previous_status in {"saved", "imported"}
+            and payload.action == "maybe_later"
+            and next_defer_until is not None
+        )
+        leaving_shortlist = (
+            previous_status in {"saved", "imported"}
+            and status not in {"saved", "imported"}
+            and not is_shortlist_snooze
+        )
         compacted_positions: list[dict[str, int]] | None = None
         if leaving_shortlist:
             con.execute(
-                "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (status, resolved_dnf_reason, stored_affects_taste, candidate_id),
+                "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,"
+                "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (
+                    status,
+                    resolved_dnf_reason,
+                    stored_affects_taste,
+                    next_defer_until,
+                    next_defer_reason,
+                    next_defer_return_status,
+                    candidate_id,
+                ),
             )
             cleared_prompt_ids = clear_unshortlisted_candidate_prompts_returning_ids(
                 con, candidate_id
@@ -18910,13 +19921,29 @@ def _apply_feedback(
             recorded_previous_shortlist_position = previous_shortlist_position
         else:
             con.execute(
-                "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (status, resolved_dnf_reason, stored_affects_taste, candidate_id),
+                "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,"
+                "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (
+                    status,
+                    resolved_dnf_reason,
+                    stored_affects_taste,
+                    next_defer_until,
+                    next_defer_reason,
+                    next_defer_return_status,
+                    candidate_id,
+                ),
             )
-            recorded_previous_shortlist_position = None
+            recorded_previous_shortlist_position = (
+                previous_shortlist_position if is_shortlist_snooze else None
+            )
             recorded_cleared_prompt_ids = None
         feedback_id = con.execute(
-            "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids,dnf_reason,affects_taste) VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO feedback("
+            "candidate_id,action,previous_status,previous_shortlist_position,"
+            "cleared_challenge_prompt_ids,dnf_reason,affects_taste,"
+            "defer_until,defer_reason,defer_return_status,"
+            "previous_defer_until,previous_defer_reason,previous_defer_return_status"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 candidate_id,
                 payload.action,
@@ -18925,6 +19952,12 @@ def _apply_feedback(
                 recorded_cleared_prompt_ids,
                 resolved_dnf_reason,
                 stored_affects_taste,
+                next_defer_until,
+                next_defer_reason,
+                next_defer_return_status,
+                previous_defer_until,
+                previous_defer_reason,
+                previous_defer_return_status,
             ),
         ).lastrowid
         if payload.action in {"maybe_later", "restore"}:
@@ -19034,6 +20067,10 @@ def _apply_feedback(
         "id": candidate_id,
         "status": status,
     }
+    if payload.action == "maybe_later" or previous_defer_until is not None:
+        result["defer_until"] = next_defer_until
+        result["defer_reason"] = next_defer_reason
+        result["defer_return_status"] = next_defer_return_status
     if payload.action == "dnf":
         result["dnf_reason"] = resolved_dnf_reason
         result["affects_taste"] = resolved_affects_taste
@@ -19260,21 +20297,17 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         next_cover_url = str(existing["cover_url"] or "")
         if cover_url_updated:
             if payload.cover_url is not None:
-                next_cover_url = payload.cover_url
-                con.execute(
-                    """INSERT INTO metadata_field_provenance(
-                        entity_type,entity_id,field,provider,provider_id,confidence,source_payload,verified_at
-                    ) VALUES('candidate',?,'cover_url','user','manual',1.0,?,CURRENT_TIMESTAMP)
-                    ON CONFLICT(entity_type,entity_id,field,provider,provider_id) DO UPDATE SET
-                        confidence=excluded.confidence,
-                        source_payload=excluded.source_payload,
-                        verified_at=CURRENT_TIMESTAMP""",
-                    (
-                        candidate_id,
-                        json.dumps({"cover_url": next_cover_url}, ensure_ascii=False, separators=(",", ":")),
-                    ),
+                next_cover_url = _set_candidate_user_cover_in_connection(
+                    con,
+                    candidate_id,
+                    payload.cover_url,
+                    prior_cover_url=next_cover_url,
+                    update_candidate_row=False,
                 )
             else:
+                previous_cover_snapshot = _read_candidate_user_previous_cover_url(
+                    con, candidate_id
+                )
                 con.execute(
                     "DELETE FROM metadata_field_provenance "
                     "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url' AND provider='user'",
@@ -19292,11 +20325,14 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
                         prov_payload = json.loads(str(prov_row["source_payload"] or "{}"))
                     except (TypeError, ValueError, json.JSONDecodeError):
                         prov_payload = {}
-                    if isinstance(prov_payload, dict):
-                        candidate_restored = str(prov_payload.get("cover_url") or "").strip()
-                        if candidate_restored:
-                            restored_cover = candidate_restored
-                            break
+                    candidate_restored = _extract_cover_url_from_provenance_payload(
+                        prov_payload
+                    )
+                    if candidate_restored:
+                        restored_cover = candidate_restored
+                        break
+                if not restored_cover and previous_cover_snapshot:
+                    restored_cover = previous_cover_snapshot
                 next_cover_url = restored_cover
         con.execute(
             "UPDATE candidates SET owned=?, book_format=?, moods=?, pace=?, narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, "
@@ -19750,17 +20786,60 @@ def delete_candidate_component(candidate_id: int, component_id: int):
     }
 
 
-def _candidate_copy_sync_summary(row: Mapping[str, Any]) -> dict[str, Any]:
+def _fetch_candidate_work_classification(
+    con, candidate_id: int
+) -> tuple[str | None, str | None]:
+    try:
+        cols = {
+            str(item["name"])
+            for item in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
+        }
+    except sqlite3.OperationalError:
+        return None, None
+    if "ddc" not in cols and "lcc" not in cols:
+        return None, None
+    ddc_expr = "ddc" if "ddc" in cols else "NULL AS ddc"
+    lcc_expr = "lcc" if "lcc" in cols else "NULL AS lcc"
+    q_row = con.execute(
+        f"SELECT {ddc_expr}, {lcc_expr} FROM candidate_quality WHERE candidate_id=?",
+        (candidate_id,),
+    ).fetchone()
+    if q_row is None:
+        return None, None
+    return normalize_ddc(q_row["ddc"]), normalize_lcc(q_row["lcc"])
+
+
+def _candidate_copy_sync_summary(
+    row: Mapping[str, Any],
+    *,
+    copies: Sequence[Mapping[str, Any]] = (),
+    work_ddc: str | None = None,
+    work_lcc: str | None = None,
+) -> dict[str, Any]:
+    effective = resolve_effective_classification(
+        copies,
+        work_ddc=work_ddc,
+        work_lcc=work_lcc,
+    )
     return {
         "owned": bool(row.get("owned")),
         "book_format": normalize_book_format(row.get("book_format")),
         "shelf_location": normalize_shelf_location(row.get("shelf_location")),
+        "work_ddc": normalize_ddc(work_ddc),
+        "work_lcc": normalize_lcc(work_lcc),
+        "ddc": effective["ddc"],
+        "lcc": effective["lcc"],
+        "call_number": effective["call_number"],
         "acquisition_source": normalize_acquisition_source(row.get("acquisition_source")),
         "acquired_at": normalize_acquired_at(row.get("acquired_at")),
         "purchase_price": normalize_purchase_price(row.get("purchase_price")),
+        "replacement_value": normalize_replacement_value(row.get("replacement_value")),
         "copy_condition": normalize_copy_condition(row.get("copy_condition")),
         "inventory_status": normalize_inventory_status(row.get("inventory_status")),
         "last_verified_at": normalize_last_verified_at(row.get("last_verified_at")),
+        "disposition_status": normalize_disposition_status(row.get("disposition_status")),
+        "deaccessioned_at": normalize_deaccessioned_at(row.get("deaccessioned_at")),
+        "disposal_proceeds": normalize_disposal_proceeds(row.get("disposal_proceeds")),
         "status": str(row.get("status") or ""),
     }
 
@@ -19778,11 +20857,22 @@ def list_candidate_copies(candidate_id: int):
         if not existing:
             raise HTTPException(404, "Candidate not found")
         copies = list_book_copies(con, candidate_id=candidate_id)
+        work_ddc, work_lcc = _fetch_candidate_work_classification(con, candidate_id)
         status = str(existing["status"] or "")
+    effective = resolve_effective_classification(
+        copies,
+        work_ddc=work_ddc,
+        work_lcc=work_lcc,
+    )
     return {
         "id": candidate_id,
         "copies": copies,
         "copy_count": len(copies),
+        "work_ddc": work_ddc,
+        "work_lcc": work_lcc,
+        "ddc": effective["ddc"],
+        "lcc": effective["lcc"],
+        "call_number": effective["call_number"],
         "status": status,
     }
 
@@ -19806,18 +20896,26 @@ def create_candidate_copy(candidate_id: int, payload: BookCopyIn):
                 book_format=payload.book_format,
                 isbn=payload.isbn,
                 shelf_location=payload.shelf_location,
+                ddc=payload.ddc,
+                lcc=payload.lcc,
+                call_number=payload.call_number,
                 acquisition_source=payload.acquisition_source,
                 acquired_at=payload.acquired_at,
                 purchase_price=payload.purchase_price,
+                replacement_value=payload.replacement_value,
                 copy_condition=payload.copy_condition,
                 inventory_status=payload.inventory_status,
                 last_verified_at=payload.last_verified_at,
+                disposition_status=payload.disposition_status,
+                deaccessioned_at=payload.deaccessioned_at,
+                disposal_proceeds=payload.disposal_proceeds,
                 note=payload.note or "",
                 is_primary=payload.is_primary,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         copies = list_book_copies(con, candidate_id=candidate_id)
+        work_ddc, work_lcc = _fetch_candidate_work_classification(con, candidate_id)
         refreshed = dict(
             con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
         )
@@ -19826,7 +20924,9 @@ def create_candidate_copy(candidate_id: int, payload: BookCopyIn):
         "copy": copy,
         "copies": copies,
         "copy_count": len(copies),
-        **_candidate_copy_sync_summary(refreshed),
+        **_candidate_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
@@ -19861,6 +20961,7 @@ def update_candidate_copy(candidate_id: int, copy_id: int, payload: BookCopyIn):
         if updated is None:
             raise HTTPException(404, "Copy not found")
         copies = list_book_copies(con, candidate_id=candidate_id)
+        work_ddc, work_lcc = _fetch_candidate_work_classification(con, candidate_id)
         refreshed = dict(
             con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
         )
@@ -19869,7 +20970,9 @@ def update_candidate_copy(candidate_id: int, copy_id: int, payload: BookCopyIn):
         "copy": updated,
         "copies": copies,
         "copy_count": len(copies),
-        **_candidate_copy_sync_summary(refreshed),
+        **_candidate_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
@@ -19888,10 +20991,14 @@ def promote_candidate_copy(candidate_id: int, copy_id: int):
         ).fetchone()
         if not existing:
             raise HTTPException(404, "Candidate not found")
-        promoted = promote_book_copy(con, copy_id, candidate_id=candidate_id)
+        try:
+            promoted = promote_book_copy(con, copy_id, candidate_id=candidate_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         if promoted is None:
             raise HTTPException(404, "Copy not found")
         copies = list_book_copies(con, candidate_id=candidate_id)
+        work_ddc, work_lcc = _fetch_candidate_work_classification(con, candidate_id)
         refreshed = dict(
             con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
         )
@@ -19900,7 +21007,9 @@ def promote_candidate_copy(candidate_id: int, copy_id: int):
         "copy": promoted,
         "copies": copies,
         "copy_count": len(copies),
-        **_candidate_copy_sync_summary(refreshed),
+        **_candidate_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
@@ -19923,6 +21032,7 @@ def delete_candidate_copy(candidate_id: int, copy_id: int):
         if not deleted:
             raise HTTPException(404, "Copy not found")
         copies = list_book_copies(con, candidate_id=candidate_id)
+        work_ddc, work_lcc = _fetch_candidate_work_classification(con, candidate_id)
         refreshed = dict(
             con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
         )
@@ -19931,15 +21041,23 @@ def delete_candidate_copy(candidate_id: int, copy_id: int):
         "deleted_id": copy_id,
         "copies": copies,
         "copy_count": len(copies),
-        **_candidate_copy_sync_summary(refreshed),
+        **_candidate_copy_sync_summary(
+            refreshed, copies=copies, work_ddc=work_ddc, work_lcc=work_lcc
+        ),
         "job_id": None,
     }
 
 
 def _compact_shortlist_positions_in_connection(con) -> list[dict[str, int]]:
+    ranked_where = (
+        "(status IN ('saved','imported') OR "
+        "(status='maybe_later' AND defer_return_status IN ('saved','imported') AND defer_until IS NOT NULL)) "
+        "AND shortlist_position IS NOT NULL"
+        if has_candidate_defer_columns(con)
+        else "status IN ('saved','imported') AND shortlist_position IS NOT NULL"
+    )
     ranked_rows = con.execute(
-        "SELECT id, shortlist_position FROM candidates "
-        "WHERE status IN ('saved','imported') AND shortlist_position IS NOT NULL "
+        f"SELECT id, shortlist_position FROM candidates WHERE {ranked_where} "
         "ORDER BY shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
     ).fetchall()
     positions: list[dict[str, int]] = []
@@ -19959,9 +21077,14 @@ def _set_shortlist_position_in_connection(
     candidate_id: int,
     target_position: int | None,
 ) -> tuple[int | None, list[dict[str, int]]]:
+    shortlist_where = (
+        "(status IN ('saved','imported') OR "
+        "(status='maybe_later' AND defer_return_status IN ('saved','imported') AND defer_until IS NOT NULL))"
+        if has_candidate_defer_columns(con)
+        else "status IN ('saved','imported')"
+    )
     shortlisted_rows = con.execute(
-        "SELECT id, shortlist_position FROM candidates "
-        "WHERE status IN ('saved','imported') "
+        f"SELECT id, shortlist_position FROM candidates WHERE {shortlist_where} "
         "ORDER BY CASE WHEN shortlist_position IS NULL THEN 1 ELSE 0 END, "
         "shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
     ).fetchall()
@@ -20020,16 +21143,27 @@ def update_candidate_shortlist_position(
     target_position = payload.shortlist_position
     with transaction() as con:
         existing = con.execute(
-            "SELECT id, status, shortlist_position FROM candidates WHERE id=?",
+            "SELECT id, status, shortlist_position, defer_until, defer_return_status FROM candidates WHERE id=?",
             (candidate_id,),
         ).fetchone()
         if not existing:
             raise HTTPException(404, "Candidate not found")
-        status = str(existing["status"] or "")
+        raw_status = str(existing["status"] or "")
+        status = effective_candidate_status(
+            raw_status,
+            existing["defer_until"],
+            existing["defer_return_status"],
+        )
         if status not in {"saved", "imported"}:
             raise HTTPException(
                 400,
                 "Only shortlisted books can be reordered.",
+            )
+        if raw_status == "maybe_later" and status in {"saved", "imported"}:
+            con.execute(
+                "UPDATE candidates SET status=?, defer_until=NULL, defer_reason=NULL, "
+                "defer_return_status=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (status, candidate_id),
             )
         final_position, positions = _set_shortlist_position_in_connection(
             con, candidate_id, target_position
@@ -20374,8 +21508,10 @@ def _undo_feedback_in_connection(
     _unhidden_ids_out: set[int] | None = None,
 ):
     decision = con.execute(
-        "SELECT id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids,undone_at FROM feedback "
-        "WHERE id=? AND candidate_id=?",
+        "SELECT id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids,undone_at,"
+        "defer_until,defer_reason,defer_return_status,"
+        "previous_defer_until,previous_defer_reason,previous_defer_return_status "
+        "FROM feedback WHERE id=? AND candidate_id=?",
         (decision_id, candidate_id),
     ).fetchone()
     if (
@@ -20398,6 +21534,7 @@ def _undo_feedback_in_connection(
         raise HTTPException(409, "Only the latest decision can be undone")
     current = con.execute(
         "SELECT c.status, c.shortlist_position, c.title, c.author, c.source_url, c.isbn13, c.isbn10, c.genres, "
+        "c.defer_until, c.defer_reason, c.defer_return_status, "
         "COALESCE(q.quality_status, 'pending') AS quality_status, "
         "COALESCE(q.flags_json, '[]') AS flags_json "
         "FROM candidates c "
@@ -20422,8 +21559,19 @@ def _undo_feedback_in_connection(
         "dnf": "dnf",
         "restore": "recommended",
     }[decision["action"]]
+    decision_prev_defer_until = normalize_defer_until(decision["previous_defer_until"])
+    decision_prev_defer_reason = normalize_defer_reason(decision["previous_defer_reason"])
+    decision_prev_defer_return_status = normalize_defer_return_status(
+        decision["previous_defer_return_status"]
+    )
+    decision_defer_return_status = normalize_defer_return_status(
+        decision["defer_return_status"]
+    )
     expected_statuses = (
-        {"recommended", "new"}
+        {"recommended", "new", "saved", "imported"}
+        if decision["action"] == "restore"
+        and decision_prev_defer_return_status in {"saved", "imported"}
+        else {"recommended", "new"}
         if decision["action"] == "restore"
         else {expected_status}
     )
@@ -20476,24 +21624,41 @@ def _undo_feedback_in_connection(
     stored_restored_affects_taste = (
         int(restored_affects_taste) if restored_affects_taste is not None else None
     )
-    leaving_shortlist = current_status in {"saved", "imported"} and previous_status not in {
-        "saved",
-        "imported",
-    }
-    returning_to_shortlist = current_status not in {
-        "saved",
-        "imported",
-    } and previous_status in {"saved", "imported"}
+    is_undoing_shortlist_snooze = (
+        decision["action"] == "maybe_later"
+        and decision_defer_return_status in {"saved", "imported"}
+        and previous_status in {"saved", "imported"}
+    )
+    is_undoing_shortlist_wake = (
+        decision["action"] == "restore"
+        and current_status in {"saved", "imported"}
+        and previous_status == "maybe_later"
+        and decision_prev_defer_return_status in {"saved", "imported"}
+    )
+    leaving_shortlist = (
+        current_status in {"saved", "imported"}
+        and previous_status not in {"saved", "imported"}
+        and not is_undoing_shortlist_wake
+    )
+    returning_to_shortlist = (
+        current_status not in {"saved", "imported"}
+        and previous_status in {"saved", "imported"}
+        and not is_undoing_shortlist_snooze
+    )
     restored_shortlist_position: int | None = current_shortlist_position
     compacted_positions: list[dict[str, int]] | None = None
     shortlist_position_changed = False
     if leaving_shortlist:
         con.execute(
-            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,"
+            "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (
                 previous_status,
                 restored_dnf_reason,
                 stored_restored_affects_taste,
+                decision_prev_defer_until,
+                decision_prev_defer_reason,
+                decision_prev_defer_return_status,
                 candidate_id,
             ),
         )
@@ -20503,8 +21668,15 @@ def _undo_feedback_in_connection(
         shortlist_position_changed = current_shortlist_position is not None
     elif returning_to_shortlist:
         con.execute(
-            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            (previous_status, candidate_id),
+            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,"
+            "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (
+                previous_status,
+                decision_prev_defer_until,
+                decision_prev_defer_reason,
+                decision_prev_defer_return_status,
+                candidate_id,
+            ),
         )
         cleared_prompt_ids = parse_cleared_challenge_prompt_ids(
             decision["cleared_challenge_prompt_ids"]
@@ -20523,11 +21695,15 @@ def _undo_feedback_in_connection(
             restored_shortlist_position = None
     else:
         con.execute(
-            "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,"
+            "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (
                 previous_status,
                 restored_dnf_reason,
                 stored_restored_affects_taste,
+                decision_prev_defer_until,
+                decision_prev_defer_reason,
+                decision_prev_defer_return_status,
                 candidate_id,
             ),
         )
@@ -20753,6 +21929,14 @@ def _undo_feedback_in_connection(
                 restored_dnf_reason = None
                 restored_affects_taste = None
     undo_result: dict[str, Any] = {"id": candidate_id, "status": final_status}
+    if (
+        decision_prev_defer_until is not None
+        or normalize_defer_until(decision["defer_until"]) is not None
+        or normalize_defer_until(current["defer_until"]) is not None
+    ):
+        undo_result["defer_until"] = decision_prev_defer_until
+        undo_result["defer_reason"] = decision_prev_defer_reason
+        undo_result["defer_return_status"] = decision_prev_defer_return_status
     if shortlist_position_changed:
         undo_result["shortlist_position"] = restored_shortlist_position
         undo_result["positions"] = compacted_positions or []
@@ -20811,7 +21995,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             con, exclude_quarantined=True
         )
         candidate = con.execute(
-            f"SELECT c.id,c.status,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.original_language,c.country,c.audio_minutes,c.content_warnings,"
+            f"SELECT c.id,c.status,c.title,c.author,c.cover_url,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.original_language,c.country,c.audio_minutes,c.content_warnings,"
             f"c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,c.recommended_by,"
             f"c.copy_condition,c.inventory_status,c.last_verified_at,c.moods,c.pace,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -25812,6 +26996,7 @@ def safe_settings(
         "muted_authors": muted_authors_list(connection=connection, private=private),
         "followed_authors": followed_authors_list(connection=connection, private=private),
         "muted_series": muted_series_list(connection=connection, private=private),
+        "held_series": held_series_list(connection=connection),
         "muted_genres": muted_genres_list(connection=connection, private=private),
         "content_warning_terms": content_warning_terms_list(
             connection=connection, private=private
@@ -26706,6 +27891,38 @@ def remove_muted_series(payload: MutedSeriesUnmuteIn):
     return {"removed": removed, "unmuted": removed_entry, "muted_series": updated}
 
 
+class HeldSeriesIn(BaseModel):
+    series: str = Field(min_length=1, max_length=256)
+    author: str | None = Field(default=None, max_length=256)
+    author_keys: list[str] | None = None
+
+
+class HeldSeriesReleaseIn(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+
+
+@app.post("/api/settings/held-series")
+def add_held_series(payload: HeldSeriesIn):
+    try:
+        entry, updated, added = hold_series(
+            payload.series,
+            author=payload.author,
+            author_keys=payload.author_keys,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"held": entry, "added": added, "held_series": updated}
+
+
+@app.post("/api/settings/held-series/release")
+def release_held_series(payload: HeldSeriesReleaseIn):
+    try:
+        removed_entry, updated, removed = unhold_series(payload.key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"removed": removed, "released": removed_entry, "held_series": updated}
+
+
 class MutedGenreIn(BaseModel):
     genre: str = Field(min_length=1, max_length=256)
 
@@ -27552,7 +28769,7 @@ def api_digest_preview():
 @api_v1.get("/recommendations")
 def api_recommendations(
     response: Response,
-    status: Annotated[Literal["recommended", "saved", "imported", "all", "decisions", "rejected", "maybe_later", "dnf"] | None, Query()] = None,
+    status: Annotated[Literal["recommended", "saved", "imported", "all", "decisions", "waiting", "rejected", "maybe_later", "dnf"] | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 100,
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,

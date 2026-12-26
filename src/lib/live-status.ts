@@ -183,7 +183,7 @@ export type RecommendationStatusInput = {
   shortlistTotalCount: number;
   totalDecisionCount: number;
   hasActiveFilter: boolean;
-  decisionFilter: "all" | "maybe_later" | "rejected" | "dnf" | "read";
+  decisionFilter: "all" | "waiting" | "maybe_later" | "rejected" | "dnf" | "read";
   digestVisible: boolean;
   digestRequested?: boolean;
   discoverHasMore: boolean;

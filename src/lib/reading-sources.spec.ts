@@ -18,6 +18,7 @@ describe("formatReadingSourceLabel", () => {
     expect(formatReadingSourceLabel("calibre_csv")).toBe(
       "Calibre CSV export",
     );
+    expect(formatReadingSourceLabel("calibre_db")).toBe("Calibre database");
     expect(formatReadingSourceLabel("openlibrary_csv")).toBe(
       "Open Library CSV export",
     );
@@ -32,6 +33,9 @@ describe("formatReadingSourceLabel", () => {
     );
     expect(formatReadingSourceLabel("fable_csv")).toBe("Fable CSV export");
     expect(formatReadingSourceLabel("custom_csv")).toBe("Custom CSV export");
+    expect(formatReadingSourceLabel("epub_metadata")).toBe(
+      "EPUB / OPF metadata",
+    );
     expect(formatReadingSourceLabel("goodreads_rss")).toBe(
       "Goodreads read shelf RSS",
     );
@@ -58,6 +62,7 @@ describe("formatReadingSourceLabel", () => {
     );
     expect(formatReadingSourceProvider("bookwyrm_csv")).toBe("BookWyrm");
     expect(formatReadingSourceProvider("calibre_csv")).toBe("Calibre");
+    expect(formatReadingSourceProvider("calibre_db")).toBe("Calibre");
     expect(formatReadingSourceProvider("openlibrary_csv")).toBe("Open Library");
     expect(formatReadingSourceProvider("openreads_csv")).toBe("OpenReads");
     expect(formatReadingSourceProvider("librarything_tsv")).toBe(
@@ -66,6 +71,7 @@ describe("formatReadingSourceLabel", () => {
     expect(formatReadingSourceProvider("hardcover_csv")).toBe("Hardcover");
     expect(formatReadingSourceProvider("fable_csv")).toBe("Fable");
     expect(formatReadingSourceProvider("custom_csv")).toBe("Custom CSV");
+    expect(formatReadingSourceProvider("epub_metadata")).toBe("EPUB / OPF");
     expect(formatReadingSourceProvider(undefined)).toBe("Goodreads");
   });
 });

@@ -11,6 +11,9 @@ import {
   normalizeBookQuoteText,
   parseBookQuoteLocation,
   parseBookQuoteNote,
+  parseBookQuoteReviewAction,
+  parseBookQuoteReviewState,
+  parseBookQuoteReviewStateFilter,
   parseBookQuoteTagInput,
   parseBookQuoteTags,
   parseBookQuoteText,
@@ -132,5 +135,28 @@ describe("reading-history-quotes helpers", () => {
     expect(
       parseEntityNote("n".repeat(MAX_ENTITY_NOTE_LENGTH + 1)).ok,
     ).toBe(false);
+  });
+
+  it("validates quote review states, filters, and spaced-repetition actions", () => {
+    expect(parseBookQuoteReviewState("Active")).toEqual({ ok: true, value: "active" });
+    expect(parseBookQuoteReviewState(" mastered ")).toEqual({ ok: true, value: "mastered" });
+    expect(parseBookQuoteReviewState("ARCHIVED")).toEqual({ ok: true, value: "archived" });
+    expect(parseBookQuoteReviewState("deleted").ok).toBe(false);
+    expect(parseBookQuoteReviewState(42).ok).toBe(false);
+
+    expect(parseBookQuoteReviewStateFilter(null)).toEqual({ ok: true, value: "" });
+    expect(parseBookQuoteReviewStateFilter("all")).toEqual({ ok: true, value: "" });
+    expect(parseBookQuoteReviewStateFilter("retired")).toEqual({ ok: true, value: "retired" });
+    expect(parseBookQuoteReviewStateFilter("Archived")).toEqual({ ok: true, value: "archived" });
+    expect(parseBookQuoteReviewStateFilter("bogus").ok).toBe(false);
+
+    for (const action of ["soon", "later", "someday", "master", "archive"] as const) {
+      expect(parseBookQuoteReviewAction(action.toUpperCase())).toEqual({
+        ok: true,
+        value: action,
+      });
+    }
+    expect(parseBookQuoteReviewAction("skip").ok).toBe(false);
+    expect(parseBookQuoteReviewAction(null).ok).toBe(false);
   });
 });

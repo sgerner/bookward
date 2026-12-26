@@ -25,6 +25,12 @@ import httpx
 from bs4 import BeautifulSoup
 
 from . import google_books_access
+from .call_numbers import (
+    extract_openlibrary_ddc,
+    extract_openlibrary_lcc,
+    normalize_ddc,
+    normalize_lcc,
+)
 from .catalog_guards import (
     catalog_derivative_subjects_conflict,
     catalog_language_allowed,
@@ -44,7 +50,11 @@ from .identity import (
 )
 from .isbn import canonical_isbn, isbn_parts
 from .security import safe_error_message
-from .subjects import extract_series_subjects, normalize_subjects
+from .subjects import (
+    extract_classification_subjects,
+    extract_series_subjects,
+    normalize_subjects,
+)
 
 OPEN_LIBRARY_SEARCH = "https://openlibrary.org/search.json"
 GOOGLE_BOOKS_SEARCH = "https://www.googleapis.com/books/v1/volumes"
@@ -795,7 +805,7 @@ async def _lookup_open_library_record(
         ("isbn" if isbn else "title"): isbn or query_title[:500],
         **({} if isbn else {"author": query_author[:300]}),
         "limit": 5,
-        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,place,time,isbn,isbn13,language,number_of_pages_median",
+        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,place,time,isbn,isbn13,language,number_of_pages_median,ddc,lcc",
     }
     try:
         if client is None:
@@ -875,6 +885,9 @@ async def _lookup_open_library_record(
             doc.get("time"), limit=METADATA_SETTING_PERIOD_LIMIT
         )
         series_tags = extract_series_subjects(doc.get("subject"))
+        subject_ddc, subject_lcc = extract_classification_subjects(doc.get("subject"))
+        doc_ddc = extract_openlibrary_ddc(doc.get("ddc")) or normalize_ddc(subject_ddc)
+        doc_lcc = extract_openlibrary_lcc(doc.get("lcc")) or normalize_lcc(subject_lcc)
         identifiers = _isbn_provenance_values(isbn, returned_isbns)
         doc_languages = sorted(catalog_language_codes(doc.get("language")))
         page_count = parse_page_count(doc.get("number_of_pages_median"))
@@ -898,6 +911,10 @@ async def _lookup_open_library_record(
             raw_payload["languages"] = doc_languages
         if series_tags:
             raw_payload["series_tags"] = series_tags
+        if doc_ddc:
+            raw_payload["ddc"] = doc_ddc
+        if doc_lcc:
+            raw_payload["lcc"] = doc_lcc
         if page_count is not None:
             raw_payload["page_count"] = page_count
         matched.append({
@@ -911,6 +928,8 @@ async def _lookup_open_library_record(
             "genres": genres,
             "setting_places": setting_places,
             "setting_periods": setting_periods,
+            "ddc": doc_ddc,
+            "lcc": doc_lcc,
             "page_count": page_count,
             "provider": "openlibrary",
             "provider_id": provider_id,
@@ -1588,6 +1607,18 @@ async def resolve_book_metadata(
     )
     if page_count_record:
         result["page_count"] = parse_page_count(page_count_record.get("page_count"))
+    ddc_record = next(
+        (record for record in records if normalize_ddc(record.get("ddc")) is not None),
+        None,
+    )
+    if ddc_record:
+        result["ddc"] = normalize_ddc(ddc_record.get("ddc"))
+    lcc_record = next(
+        (record for record in records if normalize_lcc(record.get("lcc")) is not None),
+        None,
+    )
+    if lcc_record:
+        result["lcc"] = normalize_lcc(lcc_record.get("lcc"))
 
     verified_title_record = None
     if title_is_blank and has_source_isbn:
@@ -1941,6 +1972,9 @@ async def resolve_openlibrary_work_metadata(
                 genres = _catalog_genres(raw_subjects, limit=METADATA_GENRE_LIMIT)
                 trace["rejected_derivative_subject_count"] = 0
             work_series_tags = extract_series_subjects(raw_subjects)
+            work_subject_ddc, work_subject_lcc = extract_classification_subjects(raw_subjects)
+            work_ddc = extract_openlibrary_ddc(payload.get("dewey_number")) or normalize_ddc(work_subject_ddc)
+            work_lcc = extract_openlibrary_lcc(payload.get("lc_classifications")) or normalize_lcc(work_subject_lcc)
             setting_places = normalize_setting_facets(
                 payload.get("subject_places"), limit=METADATA_SETTING_PLACE_LIMIT
             )
@@ -1968,6 +2002,8 @@ async def resolve_openlibrary_work_metadata(
                 "setting_periods": setting_periods,
                 "setting_periods_provider": "openlibrary" if setting_periods else "",
                 "setting_periods_provider_id": work_id if setting_periods else "",
+                "ddc": work_ddc,
+                "lcc": work_lcc,
                 "cover_url": cover_url,
                 "cover_provider": "openlibrary" if cover_url else "",
                 "cover_provider_id": work_id if cover_url else "",
@@ -2324,6 +2360,10 @@ def _merge_catalog_match(target: dict[str, object], incoming: dict[str, object])
         target["isbn10"] = incoming["isbn10"]
     if not target.get("openlibrary_work_id") and incoming.get("openlibrary_work_id"):
         target["openlibrary_work_id"] = incoming["openlibrary_work_id"]
+    if not target.get("ddc") and incoming.get("ddc"):
+        target["ddc"] = incoming["ddc"]
+    if not target.get("lcc") and incoming.get("lcc"):
+        target["lcc"] = incoming["lcc"]
     if target.get("author") == "Unknown author" and incoming.get("author") not in ("", "Unknown author"):
         target["author"] = incoming["author"]
 

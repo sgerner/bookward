@@ -9,6 +9,15 @@ import {
   MAX_AWARD_NAME_LENGTH,
   VALID_HONOR_LEVELS,
 } from "#lib/book-awards.js";
+import {
+  MOODS_VALUE_VALIDATION_MESSAGE,
+  MOOD_STRICTNESS_VALIDATION_MESSAGE,
+  PACE_VALIDATION_MESSAGE,
+  VALID_MOODS,
+  VALID_MOOD_STRICTNESS,
+  VALID_PACES,
+  normalizeMoods,
+} from "#lib/mood-pace.js";
 import { MAX_SETTING_FACET_LENGTH } from "#lib/setting-facets.js";
 import { z } from "zod";
 
@@ -53,6 +62,7 @@ const querySchema = z
         "decisions",
         "rejected",
         "maybe_later",
+        "waiting",
         "dnf",
       ])
       .default("recommended"),
@@ -155,6 +165,41 @@ const querySchema = z
       z
         .enum(VALID_HONOR_LEVELS, {
           message: AWARD_HONOR_LEVEL_VALIDATION_MESSAGE,
+        })
+        .optional(),
+    ),
+    mood: z
+      .array(
+        z.preprocess(
+          (value) =>
+            typeof value === "string" ? value.trim().toLowerCase() : value,
+          z.enum(VALID_MOODS, {
+            message: MOODS_VALUE_VALIDATION_MESSAGE,
+          }),
+        ),
+      )
+      .max(VALID_MOODS.length * 2)
+      .transform((values) => normalizeMoods(values))
+      .default([]),
+    pace: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.trim().toLowerCase() || undefined
+          : value,
+      z
+        .enum(VALID_PACES, {
+          message: PACE_VALIDATION_MESSAGE,
+        })
+        .optional(),
+    ),
+    mood_strictness: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.trim().toLowerCase() || undefined
+          : value,
+      z
+        .enum(VALID_MOOD_STRICTNESS, {
+          message: MOOD_STRICTNESS_VALIDATION_MESSAGE,
         })
         .optional(),
     ),
@@ -284,6 +329,7 @@ export const GET: RequestHandler = async ({ url }) => {
   const parsed = querySchema.safeParse({
     ...Object.fromEntries(url.searchParams),
     exclude_genre: url.searchParams.getAll("exclude_genre"),
+    mood: url.searchParams.getAll("mood"),
   });
   if (!parsed.success) {
     const specificIssue = parsed.error.issues.find(
@@ -298,6 +344,9 @@ export const GET: RequestHandler = async ({ url }) => {
         issue.path[0] === "on_hold_only" ||
         issue.path[0] === "award" ||
         issue.path[0] === "honor_level" ||
+        issue.path[0] === "mood" ||
+        issue.path[0] === "pace" ||
+        issue.path[0] === "mood_strictness" ||
         issue.path[0] === "sort",
     );
     return Response.json(
@@ -370,6 +419,15 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.honor_level) {
     params.set("honor_level", parsed.data.honor_level);
+  }
+  for (const moodSlug of parsed.data.mood) {
+    params.append("mood", moodSlug);
+  }
+  if (parsed.data.pace) {
+    params.set("pace", parsed.data.pace);
+  }
+  if (parsed.data.mood_strictness) {
+    params.set("mood_strictness", parsed.data.mood_strictness);
   }
   if (parsed.data.translated_only) {
     params.set("translated_only", "true");

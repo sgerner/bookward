@@ -94,6 +94,15 @@
     type ShortlistAgeBucketFilter,
   } from "#lib/shortlist-age.js";
   import {
+    addMonthsIso,
+    deferReasonSummary,
+    deferralPresets,
+    isBookDeferred,
+    utcTodayIso,
+    type DeferReason,
+  } from "#lib/deferrals.js";
+  import { canonicalSeriesKey } from "#lib/muted-series.js";
+  import {
     AUDIO_PLAYBACK_SPEED_PRESETS,
     DEFAULT_READING_SPEED_PREFERENCES,
     MAX_PAGES_PER_HOUR,
@@ -170,16 +179,25 @@
     type BookComponentInput,
   } from "#lib/book-components.js";
   import {
+    DEFAULT_MOOD_STRICTNESS,
     MOOD_OPTIONS,
+    MOOD_STRICTNESS_OPTIONS,
     PACE_OPTIONS,
+    formatMoodLabel,
+    formatPaceLabel,
     matchesMoodsAndPaceFilter,
+    moodStrictnessToSliderValue,
+    normalizeMoodStrictness,
     normalizeMoods,
     normalizePace,
     normalizePaceFilter,
+    scoreMoodPaceLength,
+    sliderValueToMoodStrictness,
     type BookMood,
     type BookMoodPaceMetadata,
     type BookPace,
     type BookPaceFilter,
+    type MoodStrictness,
   } from "#lib/mood-pace.js";
   import {
     COPY_CONDITION_LABELS,
@@ -1188,6 +1206,49 @@
         : "",
     ),
   );
+  let savedMoodStrictness = $state<MoodStrictness>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizeMoodStrictness(
+            initialUrlState.moodStrictness ?? initialUrlState.savedMoodStrictness,
+          )
+        : DEFAULT_MOOD_STRICTNESS,
+    ),
+  );
+  let discoverMoods = $state<BookMood[]>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizeMoods(initialUrlState.moods ?? initialUrlState.discoverMoods)
+        : [],
+    ),
+  );
+  let discoverPace = $state<BookPaceFilter>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizePaceFilter(
+            initialUrlState.pace ?? initialUrlState.discoverPace,
+          )
+        : "",
+    ),
+  );
+  let discoverMoodStrictness = $state<MoodStrictness>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizeMoodStrictness(
+            initialUrlState.moodStrictness ??
+              initialUrlState.discoverMoodStrictness,
+          )
+        : DEFAULT_MOOD_STRICTNESS,
+    ),
+  );
+  const discoverMoodsKey = $derived(discoverMoods.join(","));
+  const discoverEffectiveMoodStrictness = $derived<MoodStrictness | undefined>(
+    discoverMoods.length > 0 ||
+      discoverPace !== "" ||
+      discoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS
+      ? discoverMoodStrictness
+      : undefined,
+  );
   let savedShelfLocationFilter = $state("");
   let savedInventoryStatusFilter = $state<InventoryStatusFilter>("all");
   let savedCopyConditionFilter = $state("");
@@ -1418,6 +1479,29 @@
       : "score";
   const initialDiscoverSortKey =
     initialDiscoverSort !== "score" ? initialDiscoverSort : "";
+  const initialDiscoverMoods: BookMood[] =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? normalizeMoods(initialUrlState.moods ?? initialUrlState.discoverMoods)
+      : [];
+  const initialDiscoverPace: BookPaceFilter =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? normalizePaceFilter(
+          initialUrlState.pace ?? initialUrlState.discoverPace,
+        )
+      : "";
+  const initialDiscoverMoodStrictness: MoodStrictness =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? normalizeMoodStrictness(
+          initialUrlState.moodStrictness ??
+            initialUrlState.discoverMoodStrictness,
+        )
+      : DEFAULT_MOOD_STRICTNESS;
+  const initialDiscoverEffectiveMoodStrictness: MoodStrictness | undefined =
+    initialDiscoverMoods.length > 0 ||
+    initialDiscoverPace !== "" ||
+    initialDiscoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS
+      ? initialDiscoverMoodStrictness
+      : undefined;
   const initialHasDiscoverUrlFilter =
     initialDiscoverSearch !== "" ||
     initialDiscoverGenre !== "" ||
@@ -1430,6 +1514,9 @@
     initialDiscoverAuthorFamiliarityKey !== "" ||
     initialDiscoverReleaseStatusKey !== "" ||
     Boolean(initialUrlState.award || initialUrlState.honorLevel) ||
+    initialDiscoverMoods.length > 0 ||
+    initialDiscoverPace !== "" ||
+    initialDiscoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS ||
     initialDiscoverSortKey !== "";
   type DiscoverSliceFilterFields = {
     q?: string | null;
@@ -1451,6 +1538,9 @@
     translated_only?: boolean | null;
     original_language?: string | null;
     country?: string | null;
+    moods?: readonly BookMood[] | null;
+    pace?: BookPaceFilter | null;
+    mood_strictness?: MoodStrictness | null;
     sort?: DiscoverSort | null;
   };
   function buildDiscoverSliceFilterKey(slice: DiscoverSliceFilterFields): string {
@@ -1480,6 +1570,9 @@
       translatedOnly: slice.translated_only ?? false,
       originalLanguage: slice.original_language ?? "",
       country: slice.country ?? "",
+      moods: slice.moods ?? [],
+      pace: slice.pace ?? "",
+      moodStrictness: slice.mood_strictness ?? undefined,
       sortKey: sort !== "score" ? sort : "",
     });
   }
@@ -1503,6 +1596,9 @@
         translatedOnly: initialUrlState.translatedOnly ?? false,
         originalLanguage: initialUrlState.originalLanguage ?? "",
         country: initialUrlState.country ?? "",
+        moods: initialDiscoverMoods,
+        pace: initialDiscoverPace,
+        moodStrictness: initialDiscoverEffectiveMoodStrictness,
         sortKey: initialDiscoverSortKey,
       })
     : "";
@@ -1528,6 +1624,9 @@
       translatedOnly: initialUrlState.translatedOnly ?? false,
       originalLanguage: initialUrlState.originalLanguage ?? "",
       country: initialUrlState.country ?? "",
+      moods: initialDiscoverMoods,
+      pace: initialDiscoverPace,
+      moodStrictness: initialDiscoverEffectiveMoodStrictness,
       sortKey: initialDiscoverSortKey,
     });
     return buildDiscoverSliceFilterKey(slice) === expectedKey ? slice : null;
@@ -1699,9 +1798,15 @@
   let previousDiscoverFilterSettingPeriod = untrack(() =>
     discoverSettingPeriod.trim(),
   );
+  let previousDiscoverFilterMoodsKey = untrack(() => discoverMoodsKey);
+  let previousDiscoverFilterPace = untrack(() => discoverPace);
+  let previousDiscoverFilterMoodStrictness = untrack(
+    () => discoverMoodStrictness,
+  );
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   const initialDecisionApiStatus =
+    initialUrlState.decisionFilter === "waiting" ||
     initialUrlState.decisionFilter === "maybe_later" ||
     initialUrlState.decisionFilter === "rejected" ||
     initialUrlState.decisionFilter === "dnf"
@@ -2006,6 +2111,9 @@
     Record<number, { dnf_reason: DnfReason | null; affects_taste: boolean | null }>
   >({});
   let openDnfSelectorBookId = $state<number | null>(null);
+  let openDeferBookId = $state<number | null>(null);
+  let deferDraftDate = $state<string>("");
+  let deferDraftReason = $state<DeferReason>("date");
   let dnfDraftReason = $state<DnfReason | null>(null);
   let dnfDraftAffectsTaste = $state<boolean>(true);
   let dnfRevisitLaterOnly = $state(false);
@@ -2470,6 +2578,7 @@
       onHoldOnly?: boolean;
       moods?: readonly BookMood[];
       pace?: BookPaceFilter;
+      moodStrictness?: MoodStrictness;
     },
   ) {
     if (typeof window === "undefined") return;
@@ -2613,13 +2722,21 @@
         ? normalizeMoods(overrides.moods)
         : targetView === "saved"
           ? savedMoods
-          : [];
+          : discoverMoods;
     const nextPace =
       overrides && "pace" in overrides && overrides.pace !== undefined
         ? normalizePaceFilter(overrides.pace)
         : targetView === "saved"
           ? savedPace
-          : "";
+          : discoverPace;
+    const nextMoodStrictness =
+      overrides &&
+      "moodStrictness" in overrides &&
+      overrides.moodStrictness !== undefined
+        ? normalizeMoodStrictness(overrides.moodStrictness)
+        : targetView === "saved"
+          ? savedMoodStrictness
+          : discoverMoodStrictness;
     const currentLocation = new URL(window.location.href);
     const nextUrl = buildViewUrl(currentLocation, {
       view: targetView,
@@ -2650,8 +2767,9 @@
       bookFormat: targetView === "saved" ? nextBookFormat : "",
       onLoanOnly: targetView === "saved" ? nextOnLoanOnly : false,
       onHoldOnly: targetView === "saved" ? nextOnHoldOnly : false,
-      moods: targetView === "saved" ? nextMoods : [],
-      pace: targetView === "saved" ? nextPace : "",
+      moods: nextMoods,
+      pace: nextPace,
+      moodStrictness: nextMoodStrictness,
       translatedOnly:
         targetView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
       originalLanguage:
@@ -2938,6 +3056,31 @@
       : normalizeMoods([...savedMoods, mood]);
     savedMoods = nextMoods;
     syncViewFilterUrl("saved", { moods: nextMoods });
+  }
+  function setSavedMoodStrictness(value: MoodStrictness) {
+    const normalized = normalizeMoodStrictness(value);
+    savedMoodStrictness = normalized;
+    syncViewFilterUrl("saved", { moodStrictness: normalized });
+  }
+  function setDiscoverPace(value: BookPaceFilter) {
+    const normalized = normalizePaceFilter(value);
+    discoverPace = normalized;
+    syncViewFilterUrl("discover", { pace: normalized });
+  }
+  function toggleDiscoverPace(pace: BookPace) {
+    setDiscoverPace(discoverPace === pace ? "" : pace);
+  }
+  function toggleDiscoverMood(mood: BookMood) {
+    const nextMoods = discoverMoods.includes(mood)
+      ? discoverMoods.filter((entry) => entry !== mood)
+      : normalizeMoods([...discoverMoods, mood]);
+    discoverMoods = nextMoods;
+    syncViewFilterUrl("discover", { moods: nextMoods });
+  }
+  function setDiscoverMoodStrictness(value: MoodStrictness) {
+    const normalized = normalizeMoodStrictness(value);
+    discoverMoodStrictness = normalized;
+    syncViewFilterUrl("discover", { moodStrictness: normalized });
   }
   function updateReadingSpeedPreferences(patch: Partial<ReadingSpeedPreferences>) {
     readingSpeedPreferences = saveReadingSpeedPreferences(
@@ -4279,6 +4422,9 @@
     return book.source_filter_eligible !== false;
   }
   function isBookRestorable(book: PageBook) {
+    if (book.defer_return_status === "saved" || book.defer_return_status === "imported") {
+      return true;
+    }
     return (
       isBookSourceEnabled(book) &&
       isBookQualityAccepted(book) &&
@@ -4611,7 +4757,9 @@
           discoverOriginalLanguage.trim() !== "" ||
           discoverCountry.trim() !== "" ||
           discoverSettingPlace.trim() !== "" ||
-          discoverSettingPeriod.trim() !== "",
+          discoverSettingPeriod.trim() !== "" ||
+          discoverMoods.length > 0 ||
+          discoverPace !== "",
       ),
   );
   const activeDiscoverFilterKey = $derived(
@@ -4636,6 +4784,9 @@
       country: discoverCountry,
       settingPlace: discoverSettingPlace,
       settingPeriod: discoverSettingPeriod,
+      moods: discoverMoods,
+      pace: discoverPace,
+      moodStrictness: discoverEffectiveMoodStrictness,
       sortKey: discoverSort !== "score" ? discoverSort : "",
     }),
   );
@@ -4948,7 +5099,36 @@
       savedBooks.map((book) => book.recommended_by),
     ),
   );
+  function applyShortlistMoodPaceRanking(books: PageBook[]): PageBook[] {
+    if (savedMoods.length === 0 && savedPace === "") {
+      return books;
+    }
+    if (savedMoodStrictness === "exact") {
+      return books.filter((book) =>
+        matchesMoodsAndPaceFilter(book, savedMoods, savedPace),
+      );
+    }
+    const scored = books.map((book, index) => ({
+      book,
+      index,
+      soft: scoreMoodPaceLength(book, {
+        moods: savedMoods,
+        pace: savedPace,
+        length: savedLength,
+      }),
+    }));
+    const filtered =
+      savedMoodStrictness === "balanced"
+        ? scored.filter((entry) => entry.soft.passesBalanced)
+        : scored;
+    return filtered
+      .sort((a, b) => b.soft.score - a.soft.score || a.index - b.index)
+      .map((entry) => entry.book);
+  }
   const shortlistBooksBase = $derived.by(() => {
+    const useSoftMoodRanking =
+      (savedMoods.length > 0 || savedPace !== "") &&
+      savedMoodStrictness !== "exact";
     if (activeSavedSemanticKey !== "") {
       if (savedSemanticLoadedKey !== activeSavedSemanticKey) {
         return [];
@@ -4994,7 +5174,6 @@
         )
         .filter((book) =>
           matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
-          matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
           matchesShortlistAgeBucket(book.saved_at, savedAgeBucket) &&
           matchesTimeBudgetBucket(book, savedTimeBudget, readingSpeedPreferences) &&
           matchesWorldCoverageFilter(book, {
@@ -5006,57 +5185,60 @@
           matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
-        return reconciled;
+        return applyShortlistMoodPaceRanking(reconciled);
       }
-      return sortShortlistBooks(reconciled, shortlistSort);
+      return applyShortlistMoodPaceRanking(
+        sortShortlistBooks(reconciled, shortlistSort),
+      );
     }
-    return sortShortlistBooks(
-      savedBooks.filter(
-        (book) =>
-          matchesBookFilter(
-            book,
-            savedSearch,
-            savedGenre,
-            null,
-            savedExcludedGenres,
-            savedPublishedAfter,
-            savedPublishedBefore,
-            savedLength,
-            savedSeriesMode,
-            savedAuthorFamiliarity,
-            savedReleaseStatus,
-            savedSelectedTags,
-            savedOwnedOnly,
-            savedBookFormat,
-            savedOnLoanOnly,
-            savedTimeBudget,
-            readingSpeedPreferences,
-            savedOnHoldOnly,
-            savedAward,
-            savedHonorLevel,
-            savedExcludedTags,
-          ) &&
-          matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
-          matchesCopyConditionFilter(
-            book.copy_condition,
-            savedCopyConditionFilter,
-          ) &&
-          matchesMetadataFilter(
-            book.acquisition_source,
-            savedAcquisitionSourceFilter,
-          ) &&
-          matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
-          matchesMoodsAndPaceFilter(book, savedMoods, savedPace) &&
-          matchesShortlistAgeBucket(book.saved_at, savedAgeBucket) &&
-          matchesWorldCoverageFilter(book, {
-            translatedOnly: savedTranslatedOnly,
-            originalLanguage: savedOriginalLanguage,
-            country: savedCountry,
-          }) &&
-          matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
-          matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
+    return applyShortlistMoodPaceRanking(
+      sortShortlistBooks(
+        savedBooks.filter(
+          (book) =>
+            matchesBookFilter(
+              book,
+              savedSearch,
+              savedGenre,
+              null,
+              savedExcludedGenres,
+              savedPublishedAfter,
+              savedPublishedBefore,
+              useSoftMoodRanking ? "" : savedLength,
+              savedSeriesMode,
+              savedAuthorFamiliarity,
+              savedReleaseStatus,
+              savedSelectedTags,
+              savedOwnedOnly,
+              savedBookFormat,
+              savedOnLoanOnly,
+              savedTimeBudget,
+              readingSpeedPreferences,
+              savedOnHoldOnly,
+              savedAward,
+              savedHonorLevel,
+              savedExcludedTags,
+            ) &&
+            matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
+            matchesCopyConditionFilter(
+              book.copy_condition,
+              savedCopyConditionFilter,
+            ) &&
+            matchesMetadataFilter(
+              book.acquisition_source,
+              savedAcquisitionSourceFilter,
+            ) &&
+            matchesMetadataFilter(book.recommended_by, savedRecommendedByFilter) &&
+            matchesShortlistAgeBucket(book.saved_at, savedAgeBucket) &&
+            matchesWorldCoverageFilter(book, {
+              translatedOnly: savedTranslatedOnly,
+              originalLanguage: savedOriginalLanguage,
+              country: savedCountry,
+            }) &&
+            matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
+            matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
+        ),
+        shortlistSort,
       ),
-      shortlistSort,
     );
   });
   const shortlistCompletenessSummary = $derived(
@@ -6170,6 +6352,10 @@
       nextShelf.purchase_price = payload.purchase_price ?? null;
       touchedShelf = true;
     }
+    if ("replacement_value" in payload) {
+      nextShelf.replacement_value = payload.replacement_value ?? null;
+      touchedShelf = true;
+    }
     if ("copy_condition" in payload) {
       nextShelf.copy_condition = payload.copy_condition ?? null;
       touchedShelf = true;
@@ -6180,6 +6366,18 @@
     }
     if ("last_verified_at" in payload) {
       nextShelf.last_verified_at = payload.last_verified_at ?? null;
+      touchedShelf = true;
+    }
+    if ("disposition_status" in payload) {
+      nextShelf.disposition_status = payload.disposition_status ?? null;
+      touchedShelf = true;
+    }
+    if ("deaccessioned_at" in payload) {
+      nextShelf.deaccessioned_at = payload.deaccessioned_at ?? null;
+      touchedShelf = true;
+    }
+    if ("disposal_proceeds" in payload) {
+      nextShelf.disposal_proceeds = payload.disposal_proceeds ?? null;
       touchedShelf = true;
     }
     if (touchedShelf) {
@@ -6499,7 +6697,8 @@
         Boolean(decisionsSearch.trim() || decisionsGenre.trim())),
   );
   const activeDecisionApiStatus = $derived(
-    decisionFilter === "maybe_later" ||
+    decisionFilter === "waiting" ||
+      decisionFilter === "maybe_later" ||
       decisionFilter === "rejected" ||
       decisionFilter === "dnf"
       ? decisionFilter
@@ -6617,9 +6816,11 @@
       return unfilteredDecisionBooks.filter(matchesRevisitFilter);
     }
     const matchesDecisionStatus = (book: PageBook) =>
-      ["rejected", "maybe_later", "dnf"].includes(book.status) &&
-      (decisionFilter === "all" || book.status === decisionFilter) &&
-      matchesRevisitFilter(book);
+      decisionFilter === "waiting"
+        ? isBookDeferred(book)
+        : ["rejected", "maybe_later", "dnf"].includes(book.status) &&
+          (decisionFilter === "all" || book.status === decisionFilter) &&
+          matchesRevisitFilter(book);
     const matchesDecisionTab = (book: PageBook) =>
       matchesDecisionStatus(book) &&
       matchesBookFilter(book, decisionsSearch, decisionsGenre);
@@ -6990,6 +7191,9 @@
     discoverCountry = "";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
+    discoverMoods = [];
+    discoverPace = "";
+    discoverMoodStrictness = DEFAULT_MOOD_STRICTNESS;
     discoverSort = "score";
     discoverSourceId = null;
     similarToRead = null;
@@ -7117,6 +7321,7 @@
         savedOnHoldOnly ||
         savedMoods.length > 0 ||
         savedPace !== "" ||
+        savedMoodStrictness !== DEFAULT_MOOD_STRICTNESS ||
         savedLength !== "" ||
         savedTranslatedOnly ||
         savedOriginalLanguage !== "" ||
@@ -7142,6 +7347,7 @@
       savedOnHoldOnly = false;
       savedMoods = [];
       savedPace = "";
+      savedMoodStrictness = DEFAULT_MOOD_STRICTNESS;
       savedShelfLocationFilter = "";
       savedInventoryStatusFilter = "all";
       savedCopyConditionFilter = "";
@@ -7176,6 +7382,7 @@
           onHoldOnly: false,
           moods: [],
           pace: "",
+          moodStrictness: DEFAULT_MOOD_STRICTNESS,
         });
       }
       return;
@@ -7204,6 +7411,13 @@
     discoverCountry = "";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
+    const hadMoods = discoverMoods.length > 0;
+    const hadPace = discoverPace !== "";
+    const hadMoodStrictness =
+      discoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS;
+    discoverMoods = [];
+    discoverPace = "";
+    discoverMoodStrictness = DEFAULT_MOOD_STRICTNESS;
     const hadLength = discoverLength !== "";
     discoverLength = "";
     const hadExcluded = discoverExcludedGenres.length > 0;
@@ -7259,7 +7473,10 @@
       hadAward ||
       hadHonorLevel ||
       hadLength ||
-      hadWorld
+      hadWorld ||
+      hadMoods ||
+      hadPace ||
+      hadMoodStrictness
     ) {
       syncViewFilterUrl("discover", {
         searchQuery: "",
@@ -7273,6 +7490,9 @@
         seriesMode: "all",
         authorFamiliarity: "all",
         length: "",
+        moods: [],
+        pace: "",
+        moodStrictness: DEFAULT_MOOD_STRICTNESS,
       });
     }
   }
@@ -7624,8 +7844,10 @@
       bookFormat: activeView === "saved" ? savedBookFormat : "",
       onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
       onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
-      moods: activeView === "saved" ? savedMoods : [],
-      pace: activeView === "saved" ? savedPace : "",
+      moods: activeView === "saved" ? savedMoods : discoverMoods,
+      pace: activeView === "saved" ? savedPace : discoverPace,
+      moodStrictness:
+        activeView === "saved" ? savedMoodStrictness : discoverMoodStrictness,
       translatedOnly:
         activeView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
       originalLanguage:
@@ -8057,10 +8279,16 @@
         onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
         savedOnHoldOnly,
         onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
+        discoverMoods,
         savedMoods,
-        moods: activeView === "saved" ? savedMoods : [],
+        moods: activeView === "saved" ? savedMoods : discoverMoods,
+        discoverPace,
         savedPace,
-        pace: activeView === "saved" ? savedPace : "",
+        pace: activeView === "saved" ? savedPace : discoverPace,
+        discoverMoodStrictness,
+        savedMoodStrictness,
+        moodStrictness:
+          activeView === "saved" ? savedMoodStrictness : discoverMoodStrictness,
         discoverTranslatedOnly,
         savedTranslatedOnly,
         discoverOriginalLanguage,
@@ -8153,15 +8381,27 @@
       } else if (patch.onHoldOnly !== undefined) {
         savedOnHoldOnly = Boolean(patch.onHoldOnly);
       }
+      if (patch.discoverMoods !== undefined) {
+        discoverMoods = normalizeMoods(patch.discoverMoods);
+      }
       if (patch.savedMoods !== undefined) {
         savedMoods = normalizeMoods(patch.savedMoods);
-      } else if (patch.moods !== undefined) {
-        savedMoods = normalizeMoods(patch.moods);
+      }
+      if (patch.discoverPace !== undefined) {
+        discoverPace = normalizePaceFilter(patch.discoverPace);
       }
       if (patch.savedPace !== undefined) {
         savedPace = normalizePaceFilter(patch.savedPace);
-      } else if (patch.pace !== undefined) {
-        savedPace = normalizePaceFilter(patch.pace);
+      }
+      if (patch.discoverMoodStrictness !== undefined) {
+        discoverMoodStrictness = normalizeMoodStrictness(
+          patch.discoverMoodStrictness,
+        );
+      }
+      if (patch.savedMoodStrictness !== undefined) {
+        savedMoodStrictness = normalizeMoodStrictness(
+          patch.savedMoodStrictness,
+        );
       }
       if (patch.discoverTranslatedOnly !== undefined) {
         discoverTranslatedOnly = patch.discoverTranslatedOnly;
@@ -11190,9 +11430,21 @@
       openDnfSelectorBookId = null;
       return;
     }
+    openDeferBookId = null;
     openDnfSelectorBookId = bookId;
     dnfDraftReason = null;
     dnfDraftAffectsTaste = true;
+  }
+
+  function toggleDeferPicker(book: PageBook) {
+    if (openDeferBookId === book.id) {
+      openDeferBookId = null;
+      return;
+    }
+    openDnfSelectorBookId = null;
+    openDeferBookId = book.id;
+    deferDraftDate = book.defer_until ?? addMonthsIso(1);
+    deferDraftReason = book.defer_reason ?? "date";
   }
 
   function selectDnfDraftReason(reason: DnfReason) {
@@ -11722,6 +11974,9 @@
     if (openDnfSelectorBookId === id) {
       openDnfSelectorBookId = null;
     }
+    if (openDeferBookId === id) {
+      openDeferBookId = null;
+    }
     let optimisticDnfMeta:
       | { dnf_reason: DnfReason | null; affects_taste: boolean | null }
       | undefined;
@@ -12147,6 +12402,9 @@
       country: discoverCountry,
       settingPlace: discoverSettingPlace,
       settingPeriod: discoverSettingPeriod,
+      moods: discoverMoods,
+      pace: discoverPace,
+      moodStrictness: discoverEffectiveMoodStrictness,
       sort: discoverSort,
       digestRequested,
       digestVisible,
@@ -12187,7 +12445,10 @@
           discoverExcludedGenres,
           discoverPublishedAfter,
           discoverPublishedBefore,
-          discoverLength,
+          discoverEffectiveMoodStrictness &&
+            discoverEffectiveMoodStrictness !== "exact"
+            ? ""
+            : discoverLength,
           discoverSeriesMode,
           discoverAuthorFamiliarity,
           discoverReleaseStatus,
@@ -12208,7 +12469,10 @@
         matchesSettingPeriodFilter(
           candidate.setting_periods,
           discoverSettingPeriod,
-        ),
+        ) &&
+        (discoverMoodStrictness === "exact"
+          ? matchesMoodsAndPaceFilter(candidate, discoverMoods, discoverPace)
+          : true),
       queriedDecisionApiStatus: activeDecisionApiStatus,
       hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
       queriedDecisionMatcher: (candidate) =>
@@ -12295,6 +12559,9 @@
     selectedCountry = "",
     selectedSettingPlace = "",
     selectedSettingPeriod = "",
+    selectedMoods: readonly BookMood[] = [],
+    selectedPace: BookPaceFilter = "",
+    selectedMoodStrictness?: MoodStrictness,
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -12320,6 +12587,9 @@
       selectedCountry,
       selectedSettingPlace,
       selectedSettingPeriod,
+      selectedMoods,
+      selectedPace,
+      selectedMoodStrictness,
     );
   }
 
@@ -12961,6 +13231,10 @@
             ? savedAuthorFamiliarity
             : discoverAuthorFamiliarity,
         length: activeView === "saved" ? savedLength : discoverLength,
+        moods: activeView === "saved" ? savedMoods : discoverMoods,
+        pace: activeView === "saved" ? savedPace : discoverPace,
+        moodStrictness:
+          activeView === "saved" ? savedMoodStrictness : discoverMoodStrictness,
         clearDigestPeriod: true,
       });
       void goto(nextUrl, { shallow: true });
@@ -14141,6 +14415,11 @@
     const selectedCountry = discoverCountry.trim();
     const selectedSettingPlace = discoverSettingPlace.trim();
     const selectedSettingPeriod = discoverSettingPeriod.trim();
+    const selectedMoods = [...discoverMoods];
+    const selectedMoodsKey = discoverMoodsKey;
+    const selectedPace = discoverPace;
+    const selectedMoodStrictness = discoverMoodStrictness;
+    const effectiveMoodStrictness = discoverEffectiveMoodStrictness;
     const selectedSort = discoverSort;
     const selectedAward = discoverAward;
     const selectedHonorLevel = discoverHonorLevel;
@@ -14179,6 +14458,9 @@
       previousDiscoverFilterCountry = selectedCountry;
       previousDiscoverFilterSettingPlace = selectedSettingPlace;
       previousDiscoverFilterSettingPeriod = selectedSettingPeriod;
+      previousDiscoverFilterMoodsKey = selectedMoodsKey;
+      previousDiscoverFilterPace = selectedPace;
+      previousDiscoverFilterMoodStrictness = selectedMoodStrictness;
       if (!inDiscover && untrack(() => discoverRunRetryMode) === "pagination") {
         discoverLoading = false;
         discoverLoadError = "";
@@ -14249,6 +14531,10 @@
       previousDiscoverFilterSettingPlace !== selectedSettingPlace;
     const settingPeriodChanged =
       previousDiscoverFilterSettingPeriod !== selectedSettingPeriod;
+    const moodsChanged = previousDiscoverFilterMoodsKey !== selectedMoodsKey;
+    const paceChanged = previousDiscoverFilterPace !== selectedPace;
+    const moodStrictnessChanged =
+      previousDiscoverFilterMoodStrictness !== selectedMoodStrictness;
     previousDiscoverFilterSourceId = selectedSourceId;
     previousDiscoverFilterSimilarKey = selectedSimilarKey;
     previousDiscoverFilterExcludeKey = selectedExcludeKey;
@@ -14262,6 +14548,9 @@
     previousDiscoverFilterCountry = selectedCountry;
     previousDiscoverFilterSettingPlace = selectedSettingPlace;
     previousDiscoverFilterSettingPeriod = selectedSettingPeriod;
+    previousDiscoverFilterMoodsKey = selectedMoodsKey;
+    previousDiscoverFilterPace = selectedPace;
+    previousDiscoverFilterMoodStrictness = selectedMoodStrictness;
     if (discoverSession.getInFlightFilterKey() === key) return;
     if (loadedKey === key) {
       filteredDiscoverPending = false;
@@ -14282,6 +14571,9 @@
       translatedOnlyChanged ||
       settingPlaceChanged ||
       settingPeriodChanged ||
+      moodsChanged ||
+      paceChanged ||
+      moodStrictnessChanged ||
       (loadedKey === "" &&
         !searchQuery &&
         !selectedGenre &&
@@ -14301,6 +14593,8 @@
           selectedCountry !== "" ||
           selectedSettingPlace !== "" ||
           selectedSettingPeriod !== "" ||
+          selectedMoodsKey !== "" ||
+          selectedPace !== "" ||
           selectedSort !== "score"))
         ? 0
         : yearChanged
@@ -14331,6 +14625,9 @@
         selectedCountry,
         selectedSettingPlace,
         selectedSettingPeriod,
+        selectedMoods,
+        selectedPace,
+        effectiveMoodStrictness,
       );
       return;
     }
@@ -14360,6 +14657,9 @@
         selectedCountry,
         selectedSettingPlace,
         selectedSettingPeriod,
+        selectedMoods,
+        selectedPace,
+        effectiveMoodStrictness,
       );
     }, delay);
     return () => {
@@ -14538,6 +14838,9 @@
           discoverSort,
           seriesMode: discoverSeriesMode,
           authorFamiliarity: discoverAuthorFamiliarity,
+          moods: discoverMoods,
+          pace: discoverPace,
+          moodStrictness: discoverMoodStrictness,
           clearDigestPeriod: !digestMode,
         });
         if (nextUrl.href !== currentLocation.href) {
@@ -14840,6 +15143,7 @@
             savedOnHoldOnly ||
             savedMoods.length > 0 ||
             savedPace !== "" ||
+            savedMoodStrictness !== DEFAULT_MOOD_STRICTNESS ||
             savedShelfLocationFilter.trim() ||
             savedInventoryStatusFilter !== "all" ||
             savedCopyConditionFilter !== "" ||
@@ -14872,7 +15176,10 @@
             discoverOriginalLanguage.trim() !== "" ||
             discoverCountry.trim() !== "" ||
             discoverSettingPlace.trim() !== "" ||
-            discoverSettingPeriod.trim() !== "")),
+            discoverSettingPeriod.trim() !== "" ||
+            discoverMoods.length > 0 ||
+            discoverPace !== "" ||
+            discoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS)),
     );
   }
 
@@ -16021,6 +16328,56 @@
                   {/each}
                 </datalist>
         {/snippet}
+        {#snippet moodStrictnessSlider(
+          id: string,
+          value: MoodStrictness,
+          onChange: (next: MoodStrictness) => void,
+          scope: "discover" | "shortlist",
+        )}
+          {@const activeOption =
+            MOOD_STRICTNESS_OPTIONS.find((opt) => opt.value === value) ??
+            MOOD_STRICTNESS_OPTIONS[0]}
+          <div
+            data-mood-strictness-control={scope}
+            class="flex flex-col gap-1 text-xs text-surface-700-300 sm:min-w-56"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <label for={id} class="font-medium text-surface-800-200">
+                Strictness: <span class="text-primary-700-300">{activeOption.label}</span>
+              </label>
+              <span class="text-[11px] text-surface-600-400">
+                {activeOption.description}
+              </span>
+            </div>
+            <input
+              {id}
+              type="range"
+              min="0"
+              max="2"
+              step="1"
+              data-mood-strictness-slider={scope}
+              value={moodStrictnessToSliderValue(value)}
+              aria-valuetext={`${activeOption.label} — ${activeOption.description}`}
+              class="w-full cursor-pointer accent-primary-500"
+              oninput={(event) =>
+                onChange(
+                  sliderValueToMoodStrictness(
+                    Number(event.currentTarget.value),
+                  ),
+                )}
+            />
+            <div
+              class="flex items-center justify-between text-[11px] text-surface-600-400"
+              aria-hidden="true"
+            >
+              {#each MOOD_STRICTNESS_OPTIONS as opt (opt.value)}
+                <span class={opt.value === value ? "font-semibold text-primary-700-300" : ""}>
+                  {opt.label}
+                </span>
+              {/each}
+            </div>
+          </div>
+        {/snippet}
         {#snippet searchControls()}
           <div class={`flex min-w-0 w-full flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end ${view === "discover" ? "" : "xl:max-w-2xl"}`}>
                 {@render searchBox()}
@@ -16059,6 +16416,82 @@
                   <option value="release_asc">Soonest release</option>
                   <option value="contrast">Outside your comfort zone</option>
                 </LabeledSelect>
+                {@const activeDiscoverMoodPaceCount =
+                  discoverMoods.length + (discoverPace !== "" ? 1 : 0)}
+                <details
+                  data-discover-mood-pace-disclosure
+                  class="w-full rounded-lg border border-surface-300-700/60 bg-surface-100-900/40 px-3 py-1.5"
+                >
+                  <summary
+                    data-discover-mood-pace-summary
+                    class="focus-ring flex min-h-8 cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-surface-800-200"
+                  >
+                    <span class="flex items-center gap-2">
+                      <span>Mood &amp; Pace</span>
+                      {#if activeDiscoverMoodPaceCount > 0}
+                        <span class="badge badge-sm preset-filled-primary-500 tabular-nums">
+                          {activeDiscoverMoodPaceCount} active
+                        </span>
+                      {/if}
+                    </span>
+                    <ChevronDown size={15} aria-hidden="true" class="shrink-0 opacity-75" />
+                  </summary>
+                  <div class="mt-3 flex flex-col gap-3">
+                    <div
+                      role="group"
+                      aria-label="Filter recommendations by pace"
+                      data-discover-pace-filters
+                      class="flex flex-wrap items-center gap-1.5"
+                    >
+                      <span class="text-xs font-medium text-surface-700-300">Pace:</span>
+                      {#each PACE_OPTIONS as opt (opt.value)}
+                        <button
+                          type="button"
+                          data-discover-pace-pill={opt.value}
+                          aria-pressed={discoverPace === opt.value}
+                          class={`btn btn-xs btn-reflow min-h-9 border ${
+                            discoverPace === opt.value
+                              ? "border-primary-500/70 preset-filled-primary-500"
+                              : "border-surface-400-600/40 preset-tonal-surface"
+                          }`}
+                          onclick={() => toggleDiscoverPace(opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      {/each}
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Filter recommendations by mood"
+                      data-discover-mood-filters
+                      class="flex flex-wrap items-center gap-1.5"
+                    >
+                      <span class="text-xs font-medium text-surface-700-300">Moods:</span>
+                      {#each MOOD_OPTIONS as opt (opt.value)}
+                        {@const active = discoverMoods.includes(opt.value)}
+                        <button
+                          type="button"
+                          data-discover-mood-pill={opt.value}
+                          aria-pressed={active}
+                          class={`btn btn-xs btn-reflow min-h-9 border ${
+                            active
+                              ? "border-primary-500/70 preset-filled-primary-500"
+                              : "border-surface-400-600/40 preset-tonal-surface"
+                          }`}
+                          onclick={() => toggleDiscoverMood(opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      {/each}
+                    </div>
+                    {@render moodStrictnessSlider(
+                      "discover-mood-strictness",
+                      discoverMoodStrictness,
+                      setDiscoverMoodStrictness,
+                      "discover",
+                    )}
+                  </div>
+                </details>
               {/if}
           </div>
         {/snippet}
@@ -16220,6 +16653,9 @@
                   <option value="author">Author A–Z</option>
                   <option value="shortest">Shortest first</option>
                   <option value="longest">Longest first</option>
+                  <option value="ddc">Dewey (DDC)</option>
+                  <option value="lcc">Library of Congress (LCC)</option>
+                  <option value="call_number">Call number</option>
                 </LabeledSelect>
                 <button
                   type="button"
@@ -16615,6 +17051,17 @@
                       </button>
                     {/each}
                   </div>
+              </FilterSlot>
+              <FilterSlot
+                show={shortlistFilterShown("pace") || shortlistFilterShown("moods")}
+                class="w-full"
+              >
+                {@render moodStrictnessSlider(
+                  "shortlist-mood-strictness",
+                  savedMoodStrictness,
+                  setSavedMoodStrictness,
+                  "shortlist",
+                )}
               </FilterSlot>
               <FilterSlot show={shortlistFilterShown("missing")} class="w-full">
                 <div data-shortlist-metadata-audit class="flex flex-col gap-2 text-xs text-surface-700-300">
@@ -17073,15 +17520,20 @@
               options={[
                 { value: "all", label: "All" },
                 { value: "maybe_later", label: "Maybe later" },
+                { value: "waiting", label: "Waiting" },
                 { value: "rejected", label: "Passed" },
                 { value: "dnf", label: "Did not finish" },
                 { value: "read", label: `Read (${workspaceReadCount})` },
               ]}
               onSelect={(next) => selectDecisionFilter(next)}
             />
-            {#if decisionFilter === "maybe_later" || decisionFilter === "all"}
+            {#if decisionFilter === "waiting"}
               <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
-                <strong>Maybe later</strong> never expires — books set aside are permanently hidden from Discover and weekly digests until you shortlist, mark read, pass, or return them to Discover.
+                <strong>Waiting</strong> holds books snoozed until a future return date and shortlisted books in started series waiting to finish. Expired return dates resurface automatically in Discover or your Shortlist.
+              </p>
+            {:else if decisionFilter === "maybe_later" || decisionFilter === "all"}
+              <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
+                <strong>Maybe later</strong> without a return date never expires — add a return date to snooze a book in Waiting so it resurfaces automatically.
               </p>
             {:else if decisionFilter === "dnf"}
               <div class="mt-3 flex flex-wrap items-center gap-2.5">
@@ -17336,8 +17788,8 @@
             {@const isUpcomingRelease = isBookUpcomingRelease(book.published_on, book.published_kind, undefined, book.first_publication_year)}
             {@const pageCountLabel = (view === "discover" || view === "saved") && typeof book.page_count === "number" && book.page_count > 0 ? `${book.page_count} pages` : null}
             {@const savedWaitLabel = view === "saved" ? formatSavedWaitTime(book.saved_at) : null}
-            {@const decisionLabel = book.status === "maybe_later" ? "Maybe later" : book.status === "rejected" ? "Passed" : book.status === "dnf" ? "Did not finish" : "Read"}
-            {@const decisionVariant = book.status === "maybe_later" || book.status === "dnf" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success"}
+            {@const decisionLabel = book.series_held ? "Waiting" : book.status === "maybe_later" ? (book.defer_until ? "Waiting" : "Maybe later") : book.status === "rejected" ? "Passed" : book.status === "dnf" ? "Did not finish" : "Read"}
+            {@const decisionVariant = book.series_held || book.status === "maybe_later" || book.status === "dnf" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success"}
             {@const isPastDecision = book.status === "maybe_later" || book.status === "rejected" || book.status === "dnf"}
             {@const isContrastCard = view === "discover" && !digestVisible && discoverSort === "contrast" && book.status === "recommended"}
             {@const contrastChips = isContrastCard ? extractContrastChips(book.explanation) : []}
@@ -17398,6 +17850,16 @@
               {#snippet bookStatus()}
                   <span class="badge badge-sm preset-filled-primary-500 sm:hidden" title="Relative ranking score, not a probability or star rating">Rank {formattedRank}</span>
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
+                  {#if view === "decisions" && (book.series_held || (book.status === "maybe_later" && book.defer_until))}
+                    <span data-defer-badge={book.id} class="badge badge-sm preset-tonal-secondary">
+                      {deferReasonSummary(book.defer_until, book.defer_reason, book.series_held)}
+                    </span>
+                    <span data-defer-return-badge={book.id} class="badge badge-sm preset-tonal-surface">
+                      {book.series_held || book.defer_return_status === "saved" || book.defer_return_status === "imported"
+                        ? "Returns to Shortlist"
+                        : "Returns to Discover"}
+                    </span>
+                  {/if}
                   {#if view === "decisions" && book.status === "dnf"}
                     {@const dnfReasonLabel = formatDnfReasonLabel(book.dnf_reason)}
                     {#if dnfReasonLabel}
@@ -17592,6 +18054,40 @@
                       {/each}
                     </div>
                   {/if}
+                  {@render bookMatchedMoodBadges()}
+              {/snippet}
+              {#snippet bookMatchedMoodBadges()}
+                {#if view === "discover" || view === "saved"}
+                  {@const activeMoods = view === "saved" ? savedMoods : discoverMoods}
+                  {@const activePace = view === "saved" ? savedPace : discoverPace}
+                  {@const bookMoods = normalizeMoods(book.moods)}
+                  {@const bookPace = normalizePace(book.pace)}
+                  {@const matchedMoods = activeMoods.filter((m) => bookMoods.includes(m))}
+                  {@const matchedPace = activePace !== "" && bookPace === activePace}
+                  {#if matchedMoods.length > 0 || matchedPace}
+                    <div
+                      class="mt-1.5 flex flex-wrap items-center gap-1"
+                      data-matched-mood-badges={book.id}
+                    >
+                      {#each matchedMoods as mood (mood)}
+                        <span
+                          data-matched-mood-badge={mood}
+                          class="badge badge-sm border border-primary-500/60 preset-filled-primary-500 text-xs font-medium"
+                        >
+                          {formatMoodLabel(mood)}
+                        </span>
+                      {/each}
+                      {#if matchedPace && bookPace}
+                        <span
+                          data-matched-pace-badge={bookPace}
+                          class="badge badge-sm border border-primary-500/60 preset-tonal-primary text-xs font-medium"
+                        >
+                          {formatPaceLabel(bookPace)} pace
+                        </span>
+                      {/if}
+                    </div>
+                  {/if}
+                {/if}
               {/snippet}
               {#snippet bookWarnings()}
                 {#if (view === "discover" || view === "saved")}
@@ -17995,6 +18491,7 @@
                 {#if synopsisText}
                   <p class="line-clamp-2 text-sm leading-6 text-surface-800-200">{synopsisText}</p>
                 {/if}
+                {@render bookMatchedMoodBadges()}
                 {#if view === "saved" && (book.tags ?? []).length > 0}
                   <ul class="flex flex-wrap gap-1.5" aria-label={`Tags for ${book.title}`} data-book-card-tags={book.id}>
                     {#each book.tags ?? [] as tag (tag)}
@@ -18024,6 +18521,15 @@
                       aria-haspopup="dialog"
                       onclick={() => openBookDetails(book.id)}
                     ><SlidersHorizontal size={15} aria-hidden="true" /> Details</button>
+                    <button
+                      type="button"
+                      data-card-action="snooze"
+                      class={`btn btn-sm btn-reflow min-h-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                      aria-label={`Snooze ${book.title} until a later date`}
+                      aria-expanded={openDeferBookId === book.id}
+                      title="Snooze until a future date without losing your shortlist rank"
+                      onclick={() => toggleDeferPicker(book)}
+                    ><Clock size={15} aria-hidden="true" /> Snooze</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
@@ -18040,8 +18546,17 @@
                     </form>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`later-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="maybe_later" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="later" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Maybe later on ${book.title}`} title="Maybe later — never expires; hides from Discover and digests until you act on it in History" aria-busy={isPending(`later-${book.id}`)}>{#if isPending(`later-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Clock size={16} />{/if}</button>
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="maybe_later" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="later" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Maybe later on ${book.title}`} title="Maybe later — hides from Discover and digests; use Snooze to set a return date" aria-busy={isPending(`later-${book.id}`)}>{#if isPending(`later-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Clock size={16} />{/if}</button>
                     </form>
+                    <button
+                      type="button"
+                      data-card-action="snooze"
+                      class={`btn btn-sm btn-reflow min-h-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                      aria-label={`Snooze ${book.title} until a later date`}
+                      aria-expanded={openDeferBookId === book.id}
+                      title="Snooze until a future return date"
+                      onclick={() => toggleDeferPicker(book)}
+                    >Snooze</button>
                     <button
                       type="button"
                       data-card-action="details"
@@ -18270,11 +18785,30 @@
                       {/snippet}
                     </PopoverDialog>
                   {:else}
-                    {#if isPastDecision}
+                    {#if book.series_held && book.series_name}
+                      {@const heldSeriesKey = canonicalSeriesKey(book.series_name)}
+                      <form method="POST" action="?/releaseSeriesHold" use:enhance={setPending(`release-series-${book.id}`)}>
+                        <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                        <input type="hidden" name="key" value={heldSeriesKey} />
+                        <input type="hidden" name="name" value={book.series_name} />
+                        <button
+                          type="submit"
+                          data-card-action="wake-series"
+                          class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                          aria-label={`Wake ${book.title} by releasing hold on ${book.series_name}`}
+                          aria-disabled={isPending(`release-series-${book.id}`)}
+                          aria-busy={isPending(`release-series-${book.id}`)}
+                        >{#if isPending(`release-series-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Wake now</button>
+                      </form>
+                    {:else if isPastDecision}
+                    {@const isTimedDeferral = book.status === "maybe_later" && Boolean(book.defer_until)}
+                    {@const returnsToShortlist = isTimedDeferral && (book.defer_return_status === "saved" || book.defer_return_status === "imported")}
+                    {#if !returnsToShortlist}
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
                     </form>
+                    {/if}
                     <button
                       in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
                       type="button"
@@ -18286,8 +18820,18 @@
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} title={isBookRestorable(book) ? "Return to Discover" : disabledRestoreMessage(book)} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return</button>
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class={`btn btn-sm btn-reflow min-h-10 ${isTimedDeferral ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-label={isTimedDeferral ? `Wake ${book.title} now` : `Return to Discover: ${book.title}`} title={returnsToShortlist ? "Return to Shortlist now" : isBookRestorable(book) ? "Return to Discover" : disabledRestoreMessage(book)} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} {isTimedDeferral ? "Wake now" : "Return"}</button>
                     </form>
+                    {#if isTimedDeferral}
+                      <button
+                        type="button"
+                        data-card-action="reschedule"
+                        class={`btn btn-sm btn-reflow min-h-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                        aria-label={`Change return date for ${book.title}`}
+                        aria-expanded={openDeferBookId === book.id}
+                        onclick={() => toggleDeferPicker(book)}
+                      ><Clock size={15} aria-hidden="true" /> Change date</button>
+                    {/if}
                     {/if}
                     <button
                       type="button"
@@ -18299,6 +18843,71 @@
                     ><SlidersHorizontal size={15} aria-hidden="true" /> Details</button>
                   {/if}
                 </div>
+                {#if openDeferBookId === book.id}
+                  {@const presets = deferralPresets(book.published_on)}
+                  <form
+                    method="POST"
+                    action="?/decide"
+                    data-defer-picker={book.id}
+                    class="mt-2 flex flex-col gap-2.5 rounded-xl border border-surface-300-700/70 bg-surface-100-900/70 p-3"
+                    use:enhance={setPending(`later-${book.id}`, optimisticDecision)}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                    <input type="hidden" name="id" value={book.id} />
+                    <input type="hidden" name="status" value="maybe_later" />
+                    <input type="hidden" name="defer_reason" value={deferDraftReason} />
+                    {#if view === "discover" && book.recommendation_run_id}
+                      <input type="hidden" name="run_id" value={book.recommendation_run_id} />
+                    {/if}
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <span class="text-xs font-semibold text-surface-900-100">
+                        {book.defer_until ? "Change return date" : view === "saved" ? "Snooze from shortlist until" : "Return to Discover on"}
+                      </span>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5">
+                      {#each presets as preset (preset.key)}
+                        <button
+                          type="button"
+                          data-defer-preset={preset.key}
+                          aria-pressed={deferDraftDate === preset.deferUntil && deferDraftReason === preset.deferReason}
+                          class={`btn btn-xs min-h-8 ${deferDraftDate === preset.deferUntil && deferDraftReason === preset.deferReason ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                          onclick={() => {
+                            deferDraftDate = preset.deferUntil;
+                            deferDraftReason = preset.deferReason;
+                          }}
+                        >{preset.label}</button>
+                      {/each}
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2">
+                      <input
+                        type="date"
+                        name="defer_until"
+                        data-defer-date-input={book.id}
+                        min={utcTodayIso()}
+                        required
+                        aria-label={`Return date for ${book.title}`}
+                        class="input min-h-9 w-44 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface focus-ring"
+                        value={deferDraftDate}
+                        oninput={(event) => {
+                          deferDraftDate = event.currentTarget.value;
+                          deferDraftReason = "date";
+                        }}
+                      />
+                      <button
+                        type="submit"
+                        data-defer-submit={book.id}
+                        class="btn btn-sm btn-reflow min-h-9 preset-filled-primary-500"
+                        aria-disabled={isPending(`later-${book.id}`)}
+                        aria-busy={isPending(`later-${book.id}`)}
+                      >{book.defer_until ? "Update date" : "Snooze"}</button>
+                      <button
+                        type="button"
+                        class="btn btn-sm min-h-9 preset-tonal-surface"
+                        onclick={() => (openDeferBookId = null)}
+                      >Cancel</button>
+                    </div>
+                  </form>
+                {/if}
                 {#if librarrChunkError && librarrChunkErrorBook?.id === book.id && librarrConnected}
                   <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <InlineAlert size="sm" message={librarrChunkError} />
@@ -18752,9 +19361,13 @@
                       acquisitionSource={book.acquisition_source}
                       acquiredAt={book.acquired_at}
                       purchasePrice={book.purchase_price}
+                      replacementValue={book.replacement_value}
                       copyCondition={book.copy_condition}
                       inventoryStatus={book.inventory_status}
                       lastVerifiedAt={book.last_verified_at}
+                      dispositionStatus={book.disposition_status}
+                      deaccessionedAt={book.deaccessioned_at}
+                      disposalProceeds={book.disposal_proceeds}
                       activeLoan={book.active_loan}
                       shelfDatalistId="shortlist-shelf-locations"
                       sourceDatalistId="shortlist-acquisition-sources"
@@ -18765,6 +19378,11 @@
                       copyCount={book.copy_count ?? (book.copies?.length ?? 0)}
                       bookFormat={bookFormat || null}
                       isbn={book.isbn13 ?? book.isbn10 ?? null}
+                      workDdc={book.work_ddc ?? null}
+                      workLcc={book.work_lcc ?? null}
+                      effectiveDdc={book.ddc ?? null}
+                      effectiveLcc={book.lcc ?? null}
+                      effectiveCallNumber={book.call_number ?? null}
                       copiesPending={pendingBookCopyIds.has(book.id)}
                       copiesError={bookCopyErrors[book.id] ?? ""}
                       onCreateCopy={(input) => createBookCopy(book, input)}

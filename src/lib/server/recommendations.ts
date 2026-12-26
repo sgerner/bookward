@@ -14,12 +14,17 @@ import {
   normalizeAcquiredAt,
   normalizeAcquisitionSource,
   normalizeCopyCondition,
+  normalizeDeaccessionedAt,
+  normalizeDisposalProceeds,
+  normalizeDispositionStatus,
   normalizeInventoryStatus,
   normalizeLastVerifiedAt,
   normalizePurchasePrice,
   normalizeRecommendedBy,
+  normalizeReplacementValue,
   normalizeShelfLocation,
   type CopyCondition,
+  type DispositionStatus,
   type InventoryStatus,
 } from "#lib/shelf-acquisition.js";
 import {
@@ -27,6 +32,13 @@ import {
   normalizeDnfReason,
   type DnfReason,
 } from "#lib/dnf-reasons.js";
+import {
+  normalizeDeferReason,
+  normalizeDeferReturnStatus,
+  normalizeDeferUntil,
+  type DeferReason,
+  type DeferReturnStatus,
+} from "#lib/deferrals.js";
 import { normalizeBookLoan, type BookLoan } from "#lib/book-loans.js";
 import { normalizeBookAwards, type BookAward } from "#lib/book-awards.js";
 import {
@@ -34,6 +46,11 @@ import {
   type BookComponent,
 } from "#lib/book-components.js";
 import { normalizeBookCopies, type BookCopy } from "#lib/book-copies.js";
+import {
+  normalizeCallNumber,
+  normalizeDdc,
+  normalizeLcc,
+} from "#lib/call-numbers.js";
 import {
   normalizeMoods,
   normalizePace,
@@ -90,12 +107,21 @@ export type Recommendation = {
   setting_periods?: string[];
   audio_minutes?: number | null;
   shelf_location?: string | null;
+  work_ddc?: string | null;
+  work_lcc?: string | null;
+  ddc?: string | null;
+  lcc?: string | null;
+  call_number?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
+  replacement_value?: string | null;
   copy_condition?: CopyCondition | null;
   inventory_status?: InventoryStatus | null;
   last_verified_at?: string | null;
+  disposition_status?: DispositionStatus | null;
+  deaccessioned_at?: string | null;
+  disposal_proceeds?: string | null;
   recommended_by?: string | null;
   moods?: BookMood[];
   pace?: BookPace | null;
@@ -107,6 +133,10 @@ export type Recommendation = {
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
   affects_taste?: boolean | null;
+  defer_until?: string | null;
+  defer_reason?: DeferReason | null;
+  defer_return_status?: DeferReturnStatus | null;
+  series_held?: boolean;
 };
 
 export type PageBook = {
@@ -156,12 +186,21 @@ export type PageBook = {
   setting_periods: string[];
   audio_minutes: number | null;
   shelf_location: string | null;
+  work_ddc?: string | null;
+  work_lcc?: string | null;
+  ddc?: string | null;
+  lcc?: string | null;
+  call_number?: string | null;
   acquisition_source: string | null;
   acquired_at: string | null;
   purchase_price: string | null;
+  replacement_value?: string | null;
   copy_condition: CopyCondition | null;
   inventory_status: InventoryStatus | null;
   last_verified_at: string | null;
+  disposition_status?: DispositionStatus | null;
+  deaccessioned_at?: string | null;
+  disposal_proceeds?: string | null;
   recommended_by: string | null;
   moods: BookMood[];
   pace: BookPace | null;
@@ -174,6 +213,10 @@ export type PageBook = {
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
   affects_taste?: boolean | null;
+  defer_until?: string | null;
+  defer_reason?: DeferReason | null;
+  defer_return_status?: DeferReturnStatus | null;
+  series_held?: boolean;
 };
 
 const SERIES_TAG_PREFIX = /^series\s*:\s*/i;
@@ -625,12 +668,21 @@ export function toPageBook(book: Recommendation): PageBook {
     setting_periods: normalizeSettingFacets(book.setting_periods, MAX_SETTING_PERIODS),
     audio_minutes: normalizeAudioMinutes(book.audio_minutes),
     shelf_location: normalizeShelfLocation(book.shelf_location),
+    work_ddc: normalizeDdc(book.work_ddc),
+    work_lcc: normalizeLcc(book.work_lcc),
+    ddc: normalizeDdc(book.ddc),
+    lcc: normalizeLcc(book.lcc),
+    call_number: normalizeCallNumber(book.call_number),
     acquisition_source: normalizeAcquisitionSource(book.acquisition_source),
     acquired_at: normalizeAcquiredAt(book.acquired_at),
     purchase_price: normalizePurchasePrice(book.purchase_price),
+    replacement_value: normalizeReplacementValue(book.replacement_value),
     copy_condition: normalizeCopyCondition(book.copy_condition),
     inventory_status: normalizeInventoryStatus(book.inventory_status),
     last_verified_at: normalizeLastVerifiedAt(book.last_verified_at),
+    disposition_status: normalizeDispositionStatus(book.disposition_status),
+    deaccessioned_at: normalizeDeaccessionedAt(book.deaccessioned_at),
+    disposal_proceeds: normalizeDisposalProceeds(book.disposal_proceeds),
     recommended_by: normalizeRecommendedBy(book.recommended_by),
     moods: normalizeMoods(book.moods),
     pace: normalizePace(book.pace),
@@ -653,6 +705,16 @@ export function toPageBook(book: Recommendation): PageBook {
     ...(book.affects_taste !== undefined
       ? { affects_taste: normalizeDnfAffectsTaste(book.affects_taste) }
       : {}),
+    ...(book.defer_until !== undefined
+      ? { defer_until: normalizeDeferUntil(book.defer_until) }
+      : {}),
+    ...(book.defer_reason !== undefined
+      ? { defer_reason: normalizeDeferReason(book.defer_reason) }
+      : {}),
+    ...(book.defer_return_status !== undefined
+      ? { defer_return_status: normalizeDeferReturnStatus(book.defer_return_status) }
+      : {}),
+    ...(book.series_held === true ? { series_held: true } : {}),
   };
 }
 

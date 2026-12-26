@@ -194,6 +194,7 @@ describe("page actions", () => {
       "author",
       "awards",
       "book_format",
+      "call_number",
       "components",
       "content_warnings",
       "copies",
@@ -201,6 +202,10 @@ describe("page actions", () => {
       "copy_count",
       "country",
       "cover_url",
+      "ddc",
+      "deaccessioned_at",
+      "disposal_proceeds",
+      "disposition_status",
       "explanation",
       "first_publication_year",
       "genre_groups",
@@ -212,6 +217,7 @@ describe("page actions", () => {
       "isbn13",
       "known_author",
       "last_verified_at",
+      "lcc",
       "matched_content_warnings",
       "metadata_confidence",
       "moods",
@@ -228,6 +234,7 @@ describe("page actions", () => {
       "reason",
       "recommendation_run_id",
       "recommended_by",
+      "replacement_value",
       "score",
       "series_context",
       "series_continuation",
@@ -246,6 +253,8 @@ describe("page actions", () => {
       "tags",
       "title",
       "translator",
+      "work_ddc",
+      "work_lcc",
     ];
     const overview = {
           recommendation_run_id: "run-1234",
@@ -384,12 +393,21 @@ describe("page actions", () => {
         setting_places: [],
         setting_periods: [],
         shelf_location: null,
+        work_ddc: null,
+        work_lcc: null,
+        ddc: null,
+        lcc: null,
+        call_number: null,
         acquisition_source: null,
         acquired_at: null,
         purchase_price: null,
+        replacement_value: null,
         copy_condition: null,
         inventory_status: null,
         last_verified_at: null,
+        disposition_status: null,
+        deaccessioned_at: null,
+        disposal_proceeds: null,
           recommended_by: null,
           moods: [],
           pace: null,
@@ -448,12 +466,21 @@ describe("page actions", () => {
         setting_places: [],
         setting_periods: [],
         shelf_location: null,
+        work_ddc: null,
+        work_lcc: null,
+        ddc: null,
+        lcc: null,
+        call_number: null,
         acquisition_source: null,
         acquired_at: null,
         purchase_price: null,
+        replacement_value: null,
         copy_condition: null,
         inventory_status: null,
         last_verified_at: null,
+        disposition_status: null,
+        deaccessioned_at: null,
+        disposal_proceeds: null,
           recommended_by: null,
           moods: [],
           pace: null,
@@ -6343,6 +6370,25 @@ describe("page actions", () => {
     expect(emptyResult.data.message).toBe(
       "Choose a CSV or TSV library export.",
     );
+  });
+
+  it("rejects raw EPUB and OPF files before forwarding a library upload", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    for (const action of [actions.previewCsv!, actions.importCsv!]) {
+      for (const [name, type] of [
+        ["Book.EPUB", "application/octet-stream"],
+        ["metadata.opf", "text/xml"],
+        ["book.zip", "application/epub+zip"],
+        ["metadata.xml", "application/oebps-package+xml"],
+      ]) {
+        const body = new FormData();
+        body.set("file", new File(["book"], name, { type }));
+        const request = new Request("http://afterword.test", { method: "POST", body });
+        await expect(action({ request } as never)).resolves.toMatchObject({ status: 400 });
+      }
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("validates CSV size, catches 413 body errors, and preserves engine error statuses", async () => {
@@ -13114,6 +13160,32 @@ describe("page actions", () => {
       label: "Paused Speculative Feed",
     });
     expect(pausedSourceWithGenre.discover_source_slice).toBeNull();
+
+    // 5. Discover mood, pace, and mood_strictness URL params hydrate discover_filtered_slice
+    requestedPaths.length = 0;
+    const moodFiltered = (await load({
+      url: new URL(
+        "http://afterword.test/?mood=tense&mood=dark&pace=slow&mood_strictness=exact",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      discover_filtered_slice: Record<string, unknown> | null;
+      discover_source_slice: unknown;
+      discover_similar_slice: unknown;
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
+      "/api/recommendations?status=recommended&limit=24&offset=0&mood=dark&mood=tense&pace=slow&mood_strictness=exact",
+    ]);
+    expect(moodFiltered.discover_source_slice).toBeNull();
+    expect(moodFiltered.discover_similar_slice).toBeNull();
+    expect(moodFiltered.discover_filtered_slice).toMatchObject({
+      moods: ["dark", "tense"],
+      pace: "slow",
+      mood_strictness: "exact",
+      has_more: true,
+      recommendation_run_id: "run-unified-1",
+    });
   });
   it("saves and deletes filter presets via /api/settings/filter-presets and returns profile deltas", async () => {
     const engineCalls: Array<{ method: string; body: Record<string, unknown> }> = [];

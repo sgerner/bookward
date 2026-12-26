@@ -1846,3 +1846,78 @@ def test_export_library_markdown_zip_empty_profile_invalid_format_and_tenancy(
             assert zf_a.namelist() == []
         with zipfile.ZipFile(io.BytesIO(res_b.content), "r") as zf_b:
             assert zf_b.namelist() == ["reads/Profile B Exclusive.md"]
+
+
+def test_export_library_includes_replacement_value_and_disposition_across_formats(
+    database,
+) -> None:
+    headers = authenticated_headers()
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads "
+            "(title, author, rating, source, owned, book_format, purchase_price, "
+            "replacement_value, disposition_status, deaccessioned_at, disposal_proceeds) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Unhauled Edition",
+                "Jane Collector",
+                4.5,
+                "manual",
+                0,
+                "print",
+                "$24.00",
+                "=$65.00",
+                "sold",
+                "2026-04-12",
+                "+$14.00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, owned, book_format, replacement_value, normalized_key) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Insured Hardcover",
+                "Ada Writer",
+                "saved",
+                1,
+                "print",
+                "€35.00",
+                "insured hardcover::ada writer",
+            ),
+        )
+
+    with TestClient(app) as client:
+        csv_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert csv_res.status_code == 200
+        assert "Replacement Value" in LIBRARY_CSV_HEADERS
+        assert "Disposition Status" in LIBRARY_CSV_HEADERS
+        assert "Deaccessioned At" in LIBRARY_CSV_HEADERS
+        assert "Disposal Proceeds" in LIBRARY_CSV_HEADERS
+        by_title = {
+            row["Title"]: row for row in csv.DictReader(io.StringIO(csv_res.text))
+        }
+        assert by_title["Unhauled Edition"]["Replacement Value"] == "'=$65.00"
+        assert by_title["Unhauled Edition"]["Disposition Status"] == "sold"
+        assert by_title["Unhauled Edition"]["Deaccessioned At"] == "2026-04-12"
+        assert by_title["Unhauled Edition"]["Disposal Proceeds"] == "'+$14.00"
+        assert by_title["Insured Hardcover"]["Replacement Value"] == "€35.00"
+        assert by_title["Insured Hardcover"]["Disposition Status"] == ""
+
+        json_res = client.get("/api/export/library?format=json", headers=headers)
+        assert json_res.status_code == 200
+        payload = json_res.json()
+        reads_by_title = {item["title"]: item for item in payload["reads"]}
+        assert reads_by_title["Unhauled Edition"]["replacement_value"] == "=$65.00"
+        assert reads_by_title["Unhauled Edition"]["disposition_status"] == "sold"
+        assert reads_by_title["Unhauled Edition"]["deaccessioned_at"] == "2026-04-12"
+        assert reads_by_title["Unhauled Edition"]["disposal_proceeds"] == "+$14.00"
+
+        md_res = client.get("/api/export/library?format=markdown_zip", headers=headers)
+        assert md_res.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(md_res.content), "r") as zf:
+            note = zf.read("reads/Unhauled Edition.md").decode("utf-8")
+            assert 'replacement_value: "=$65.00"' in note
+            assert 'disposition_status: "sold"' in note
+            assert 'deaccessioned_at: "2026-04-12"' in note
+            assert 'disposal_proceeds: "+$14.00"' in note

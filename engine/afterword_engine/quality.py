@@ -42,6 +42,12 @@ from .catalog_guards import (
     catalog_language_codes,  # noqa: F401 - re-exported for callers/tests
     catalog_title_allowed,
 )
+from .call_numbers import (
+    extract_openlibrary_ddc,
+    extract_openlibrary_lcc,
+    normalize_ddc,
+    normalize_lcc,
+)
 from .catalog_ratings import parse_catalog_rating, rating_snapshot
 from .config import settings
 from .covers import (
@@ -72,6 +78,7 @@ from .database import (
     _CANDIDATE_SOURCE_PRIORITY_ORDER,
     connect,
     fenced_async,
+    has_candidate_defer_columns,
     persist_metadata_field_provenance,
     promote_enabled_checked_candidates,
     private_setting,
@@ -79,6 +86,7 @@ from .database import (
     rows,
     transaction,
     upsert_settings,
+    utc_today_iso,
     verify_connection_restore_fence,
     verify_restore_fence,
 )
@@ -114,7 +122,7 @@ from .jobs import (
     verify_active_job_claim,
 )
 from .security import safe_error_message
-from .subjects import extract_series_subjects
+from .subjects import extract_classification_subjects, extract_series_subjects
 from .tenancy import profile_database_path
 
 
@@ -615,6 +623,8 @@ def _provider_match(
     cover_url: str = "",
     genres: list[str] | None = None,
     series_tags: list[str] | None = None,
+    ddc: str | None = None,
+    lcc: str | None = None,
     page_count: int | None = None,
     rating_average: object = None,
     rating_count: object = None,
@@ -712,6 +722,8 @@ def _provider_match(
         "cover_url": cover_url,
         "genres": normalized_genres,
         "series_tags": normalized_series_tags,
+        "ddc": normalize_ddc(ddc),
+        "lcc": normalize_lcc(lcc),
         "page_count": parse_page_count(page_count),
         **(
             {"rating_average": rating_average, "rating_count": rating_count}
@@ -874,7 +886,7 @@ async def _open_library_match(
         "limit": CATALOG_LIMIT,
         "fields": (
             "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,"
-            "description,subject,isbn,isbn13,edition_key,language,number_of_pages_median"
+            "description,subject,isbn,isbn13,edition_key,language,number_of_pages_median,ddc,lcc"
             + (",ratings_average,ratings_count" if settings.community_ratings_enabled else "")
         ),
     }
@@ -952,6 +964,9 @@ async def _open_library_match(
         )
         genres = _catalog_genres(doc.get("subject"), limit=METADATA_GENRE_LIMIT)
         series_tags = extract_series_subjects(doc.get("subject"))
+        subject_ddc, subject_lcc = extract_classification_subjects(doc.get("subject"))
+        doc_ddc = extract_openlibrary_ddc(doc.get("ddc")) or normalize_ddc(subject_ddc)
+        doc_lcc = extract_openlibrary_lcc(doc.get("lcc")) or normalize_lcc(subject_lcc)
         page_count = parse_page_count(doc.get("number_of_pages_median"))
         source_payload: dict[str, Any] = {
             "key": provider_id,
@@ -967,6 +982,10 @@ async def _open_library_match(
         }
         if series_tags:
             source_payload["series_tags"] = series_tags
+        if doc_ddc:
+            source_payload["ddc"] = doc_ddc
+        if doc_lcc:
+            source_payload["lcc"] = doc_lcc
         if page_count is not None:
             source_payload["page_count"] = page_count
         match = _provider_match(
@@ -989,6 +1008,8 @@ async def _open_library_match(
             cover_url=safe_cover_url(cover),
             genres=genres,
             series_tags=series_tags,
+            ddc=doc_ddc,
+            lcc=doc_lcc,
             page_count=page_count,
             rating_average=doc.get("ratings_average"),
             rating_count=doc.get("ratings_count"),
@@ -1929,6 +1950,24 @@ async def resolve_catalog_match(
             if page_count_record
             else None
         )
+        ddc_record = next(
+            (
+                record
+                for record in eligible_genre_records
+                if normalize_ddc(record.get("ddc")) is not None
+            ),
+            None,
+        )
+        lcc_record = next(
+            (
+                record
+                for record in eligible_genre_records
+                if normalize_lcc(record.get("lcc")) is not None
+            ),
+            None,
+        )
+        resolved_ddc = normalize_ddc(ddc_record.get("ddc")) if ddc_record else None
+        resolved_lcc = normalize_lcc(lcc_record.get("lcc")) if lcc_record else None
 
         result = dict(identity_record)
         if primary_unavailable and result.get("provider") == "apple_books":
@@ -1940,6 +1979,8 @@ async def resolve_catalog_match(
             "isbn_verified": isbn_verified,
             "identifier_mismatch": identifier_mismatch,
             "page_count": resolved_page_count,
+            "ddc": resolved_ddc,
+            "lcc": resolved_lcc,
             "description": description,
             "description_kind": description_record.get("description_kind", "") if description_record else "",
             "description_source_field": description_record.get("description_source_field", "") if description_record else "",
@@ -3866,11 +3907,13 @@ def _store_result(
             candidate_id,quality_status,quality_score,flags_json,provider,provider_id,
             work_id,openlibrary_work_id,isbn13,isbn10,isbn_verified,title_match,author_match,
             audit_version,metadata_provider,metadata_provider_id,metadata_retry_status,
-            metadata_checked_at,metadata_version,catalog_rating,audited_at,updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+            metadata_checked_at,metadata_version,catalog_rating,ddc,lcc,audited_at,updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
         ON CONFLICT(candidate_id) DO UPDATE SET
             quality_status=excluded.quality_status,
             catalog_rating=excluded.catalog_rating,
+            ddc=COALESCE(excluded.ddc, candidate_quality.ddc),
+            lcc=COALESCE(excluded.lcc, candidate_quality.lcc),
             quality_score=excluded.quality_score,
             flags_json=excluded.flags_json,
             provider=excluded.provider,
@@ -3942,6 +3985,8 @@ def _store_result(
             initial_checked_at,
             initial_metadata_version,
             plan["catalog_rating"],
+            normalize_ddc(result.get("ddc")),
+            normalize_lcc(result.get("lcc")),
             audited_at,
             is_transient_outage,
             is_transient_outage,
@@ -4280,12 +4325,22 @@ def active_decision_identity_index(
         f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
         "ORDER BY f.id DESC LIMIT 1), 0) AS latest_feedback_id"
     )
+    has_defer = has_candidate_defer_columns(connection)
+    today_iso = utc_today_iso()
+    defer_select = ",c.defer_until" if has_defer else ""
+    maybe_later_clause = (
+        "(c.status='maybe_later' AND (c.defer_until IS NULL OR c.defer_until > ?))"
+        if has_defer
+        else "c.status='maybe_later'"
+    )
+    decision_params: tuple[object, ...] = (today_iso,) if has_defer else ()
     decision_rows = fetch(
-        "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.genres,c.status,"
+        "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.genres,c.status"
+        f"{defer_select},"
         f"{decision_projection},{latest_feedback_expr} "
         "FROM candidates c "
         "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status IN ('maybe_later', 'dnf') "
+        f"WHERE c.status='dnf' OR {maybe_later_clause} "
         "OR (c.status='rejected' AND ("
         "("
         "SELECT f.action FROM feedback f "
@@ -4300,7 +4355,8 @@ def active_decision_identity_index(
         "ORDER BY e.id DESC LIMIT 1"
         ")='reject'"
         ")"
-        "))"
+        "))",
+        decision_params,
     )
     if not decision_rows:
         return WorkIdentityIndex()

@@ -1741,6 +1741,56 @@
           {/if}
         </div>
 
+        <div
+          data-wrap-up-dewey-breakdown
+          class="rounded-xl border border-surface-300-700/40 bg-surface-50-950/60 p-3.5"
+        >
+          <div class="mb-2.5 flex flex-wrap items-baseline justify-between gap-2">
+            <h4 class="text-xs font-semibold text-surface-950-50">
+              Dewey Decimal (000–999) breakdown
+            </h4>
+            <p
+              class="text-[11px] text-surface-700-300 tabular-nums"
+              data-wrap-up-dewey-stats
+            >
+              {wrapUp.deweyBreakdown.classifiedCount.toLocaleString("en-US")} classified · {wrapUp.deweyBreakdown.unclassifiedCount.toLocaleString("en-US")} unclassified
+            </p>
+          </div>
+          {#if wrapUp.deweyBreakdown.classifiedCount > 0}
+            <div
+              class="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2"
+              data-wrap-up-dewey-classes
+            >
+              {#each wrapUp.deweyBreakdown.classes as bucket (bucket.code)}
+                <div class="space-y-1" data-wrap-up-dewey-class={bucket.code}>
+                  <div class="flex items-center justify-between gap-2 text-xs tabular-nums">
+                    <span class="min-w-0 truncate text-surface-800-200" title={`${bucket.range} · ${bucket.label}`}>
+                      <span class="font-mono text-[11px] text-surface-600-400">{bucket.code}</span>
+                      {" "}{bucket.shortLabel}
+                    </span>
+                    <span class="shrink-0 text-surface-700-300">
+                      {bucket.count.toLocaleString("en-US")}{#if bucket.count > 0}{" "}({bucket.percentage}%){/if}
+                    </span>
+                  </div>
+                  <div
+                    class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                    aria-hidden="true"
+                  >
+                    <div
+                      class={`h-full rounded-full transition-[width] motion-reduce:transition-none ${bucket.count > 0 ? "bg-primary-500/80" : "bg-surface-500/30"}`}
+                      style={`width: ${wrapUp.deweyBreakdown.maxClassCount > 0 ? ((bucket.count / wrapUp.deweyBreakdown.maxClassCount) * 100).toFixed(1) : "0.0"}%`}
+                    ></div>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {:else}
+            <p data-wrap-up-dewey-empty class="text-xs text-surface-700-300">
+              No Dewey Decimal classifications recorded for {wrapUp.year} yet ({wrapUp.deweyBreakdown.unclassifiedCount.toLocaleString("en-US")} unclassified {wrapUp.deweyBreakdown.unclassifiedCount === 1 ? "book" : "books"}).
+            </p>
+          {/if}
+        </div>
+
         <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
           <div
             data-wrap-up-highlights
