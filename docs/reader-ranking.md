@@ -240,9 +240,9 @@ with neither a work nor an author match, AUC went from 0.5483 to
 0.5698 (change interval +0.0081 to +0.0347). This older dataset
 supports a check of transfer across catalogs. It cannot test forecasting.
 
-### Optional embedding models
+### Initial embedding comparison
 
-The same ranking comparison at history 25 uses up to 600 readers per dataset
+Before adding the fallback for semantic models, we tested 25 prior ratings with up to 600 readers per dataset
 and model. Each row compares the old and new scoring rules using the same
 embeddings. The Qwen discovery check uses 120 candidates per reader.
 
@@ -265,6 +265,127 @@ including zero, but hits from new authors fell from 2.132 to 1.998 (change
 interval −0.217 to −0.048). The share of readers with any high-rated hit
 also fell, from 95.8% to 93.2%. A better rating prediction by itself does
 not guarantee broader discovery.
+
+### Confirmation on additional readers
+
+After the initial Qwen result, we tested a smaller author bonus and
+evidence from liked and disliked topics and title words on development
+and validation readers. We kept the embedding comparisons and withheld
+extra positive evidence when the nearest dislike was closer than the
+nearest like. Then we froze the change. Each row below uses the same
+1,200 further readers per catalog, with 25 prior ratings each. Discovery
+counts known hits in eight slots out of 120 candidates.
+
+| Catalog | Model | 4–5★ hits v4 → final | Change [95% CI] | Hits from new authors | 1–2★ hits | Change in low hits [95% CI] |
+| --- | --- | --- | --- | --- | --- | --- |
+| Goodbooks | Local | 2.275 → 3.052 | +0.777 [+0.666, +0.883] | 0.617 → 1.654 | 0.120 → 0.088 | -0.032 [-0.057, -0.007] |
+| Goodbooks | BGE-small | 2.356 → 2.993 | +0.637 [+0.528, +0.747] | 1.026 → 1.748 | 0.117 → 0.088 | -0.029 [-0.052, -0.006] |
+| Goodbooks | Qwen 4B | 2.737 → 3.073 | +0.336 [+0.229, +0.441] | 1.215 → 1.748 | 0.138 → 0.086 | -0.052 [-0.074, -0.030] |
+| Amazon | Local | 3.382 → 4.252 | +0.869 [+0.767, +0.968] | 1.558 → 2.020 | 0.116 → 0.163 | +0.048 [+0.024, +0.071] |
+| Amazon | BGE-small | 2.970 → 3.505 | +0.535 [+0.464, +0.608] | 2.167 → 2.290 | 0.146 → 0.165 | +0.019 [+0.001, +0.038] |
+| Amazon | Qwen 4B | 3.853 → 4.154 | +0.302 [+0.229, +0.371] | 2.543 → 2.509 | 0.164 → 0.177 | +0.013 [-0.006, +0.033] |
+
+| Catalog | Model | AUC readers | AUC v4 → final | Change [95% CI] | NDCG@8 v4 → final |
+| --- | --- | --- | --- | --- | --- |
+| Goodbooks | Local | 1122 | 0.5422 → 0.6808 | +0.1386 [+0.1257, +0.1511] | 0.6748 → 0.7613 |
+| Goodbooks | BGE-small | 1122 | 0.5686 → 0.6799 | +0.1113 [+0.1003, +0.1224] | 0.6809 → 0.7601 |
+| Goodbooks | Qwen 4B | 1122 | 0.5745 → 0.6800 | +0.1054 [+0.0938, +0.1165] | 0.6884 → 0.7614 |
+| Amazon | Local | 674 | 0.5432 → 0.5446 | +0.0013 [-0.0147, +0.0172] | 0.8243 → 0.8275 |
+| Amazon | BGE-small | 674 | 0.5238 → 0.5352 | +0.0114 [+0.0023, +0.0202] | 0.8199 → 0.8229 |
+| Amazon | Qwen 4B | 674 | 0.5306 → 0.5401 | +0.0094 [-0.0009, +0.0198] | 0.8260 → 0.8270 |
+
+The second test measures the effect of the fallback alone. Both columns
+use the same model, reader, reference and candidates. **Initial** uses the
+first embedding policy. **Final** adds the fallback. Goodbooks has almost
+complete direct coverage, so the change rarely applies.
+
+| Catalog | Model | 4–5★ hits initial → final | Change [95% CI] | New author hit change [95% CI] | AUC change [95% CI] |
+| --- | --- | --- | --- | --- | --- |
+| Goodbooks | BGE-small | 2.993 → 2.993 | +0.000 [+0.000, +0.000] | +0.000 [+0.000, +0.000] | -0.0001 [-0.0003, +0.0002] |
+| Goodbooks | Qwen 4B | 3.073 → 3.073 | +0.000 [+0.000, +0.000] | +0.000 [+0.000, +0.000] | -0.0001 [-0.0003, +0.0002] |
+| Amazon | BGE-small | 3.047 → 3.505 | +0.458 [+0.406, +0.513] | +0.168 [+0.117, +0.220] | +0.0003 [-0.0056, +0.0063] |
+| Amazon | Qwen 4B | 3.807 → 4.154 | +0.347 [+0.299, +0.398] | +0.064 [+0.019, +0.108] | -0.0031 [-0.0095, +0.0034] |
+
+On these Amazon readers, Qwen recovered 4.154 high ratings per eight
+picks, up from 3.853 with v4 and 3.807 with the initial policy. The
+fallback recovered an extra 0.064 hits from unfamiliar authors. Compared
+with v4 the difference for those authors was still slightly negative
+(−0.034, interval −0.096 to +0.031). The interval for the change in low
+ratings also included zero. Local and BGE-small both recovered more
+high ratings and more low ratings on Amazon.
+
+Direct matches covered 412 of 28,800 reviewed books on Amazon and
+28,689 on Goodbooks. On Amazon the AUC changes against v4 were uncertain
+for local and Qwen. Restricting the local comparison to the 25,403
+reviews with neither a work nor an author match, AUC went from 0.5489
+to 0.5386 (change interval −0.0278 to +0.0070). The gains in finding
+books readers later liked are clearer than the gains in distinguishing
+their ratings on this catalog.
+
+### Kindle Store with one cutoff for everyone
+
+With the local policy fixed, we restricted the candidate pool to titles
+reviewed in 2021. History stops before January 1, 2022 and all target
+reviews come from that date onward. The 96 alternatives per reader are
+drawn using 2021 frequencies. **Shuffled** breaks the link between each
+reader's books and their ratings while retaining the books and rating mix.
+
+| Measure | Readers | v4 | Shuffled | Combined | Change vs v4 [95% CI] | Change vs shuffled [95% CI] |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4–5★ hits | 2000 | 2.917 | 3.422 | 3.527 | +0.610 [+0.544, +0.678] | +0.104 [+0.053, +0.157] |
+| 1–2★ hits | 2000 | 0.072 | 0.084 | 0.074 | +0.003 [-0.011, +0.018] | -0.009 [-0.025, +0.005] |
+| New author 4–5★ | 2000 | 1.573 | 1.738 | 1.706 | +0.133 [+0.077, +0.193] | -0.033 [-0.073, +0.007] |
+| Any 4–5★ hit | 2000 | 0.905 | 0.926 | 0.938 | +0.032 [+0.020, +0.044] | +0.011 [+0.002, +0.021] |
+| AUC | 1018 | 0.5382 | 0.5319 | 0.5454 | +0.0071 [-0.0046, +0.0193] | +0.0135 [+0.0042, +0.0228] |
+
+Only 621 of 48,000 targets matched a reference work. The full scorer
+found 0.610 additional high ratings in eight slots compared with v4.
+It found 0.104 more than the shuffled control. The change in low ratings
+was uncertain. The actual ratings improved AUC over shuffling, but the
+interval against v4 included zero. When ranking only the 24 reviewed
+books, NDCG@8 rose from 0.8356 to 0.8419 (change interval +0.0031 to
++0.0097). This test supports better recovery of future favorites. It gives
+weaker evidence for predicting which rating a reader will assign.
+
+The sample is skewed toward generous ratings. Of the 2,000 readers,
+1,413 rated at least 23 of the prior 25 books highly. Only 100 gave high
+ratings to 12 or fewer. For that smaller group the difference in high-rated
+hits versus shuffling was uncertain. Readers with 13 to 22 high ratings
+saw the largest difference, +0.245 [+0.107, +0.388].
+
+### How much older history helps
+
+On Amazon, extending the history from the latest 25 to the latest 250 ratings
+increased known 4–5★ hits by 0.746 per eight results. It also improved
+ordering among later reviews. The first eight included fewer high-rated books by
+unfamiliar authors. The smaller 500-rating sample
+shows the same tradeoff. Results for one size may include readers in
+the other.
+
+| Prior ratings | Readers | Metric | v4 | Recent 25 | Full | Full vs v4 [95% CI] | Full vs recent [95% CI] |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 250 | 268 | 4–5★ hits | 3.179 | 3.623 | 4.369 | +1.190 [+1.004, +1.388] | +0.746 [+0.541, +0.948] |
+| 250 | 268 | 1–2★ hits | 0.157 | 0.164 | 0.142 | -0.015 [-0.067, +0.034] | -0.022 [-0.078, +0.030] |
+| 250 | 268 | New author 4–5★ | 0.843 | 1.440 | 0.907 | +0.063 [-0.078, +0.213] | -0.534 [-0.694, -0.381] |
+| 250 | 216 | AUC | 0.5366 | 0.5614 | 0.5989 | +0.0623 [+0.0366, +0.0877] | +0.0376 [+0.0116, +0.0651] |
+| 250 | 268 | Filtered 4–5★ | 1.284 | 2.011 | 1.884 | +0.601 [+0.414, +0.784] | -0.127 [-0.317, +0.063] |
+| 250 | 268 | Filtered 1–2★ | 0.097 | 0.127 | 0.056 | -0.041 [-0.093, +0.011] | -0.071 [-0.119, -0.026] |
+| 500 | 54 | 4–5★ hits | 3.833 | 3.648 | 4.889 | +1.056 [+0.592, +1.519] | +1.241 [+0.685, +1.778] |
+| 500 | 54 | 1–2★ hits | 0.074 | 0.056 | 0.056 | -0.019 [-0.111, +0.056] | +0.000 [-0.056, +0.056] |
+| 500 | 54 | New author 4–5★ | 0.796 | 1.296 | 0.556 | -0.241 [-0.556, +0.056] | -0.741 [-1.111, -0.388] |
+| 500 | 41 | AUC | 0.5548 | 0.5324 | 0.6156 | +0.0608 [-0.0002, +0.1189] | +0.0832 [+0.0149, +0.1490] |
+| 500 | 54 | Filtered 4–5★ | 1.315 | 1.944 | 1.870 | +0.556 [+0.167, +0.926] | -0.074 [-0.537, +0.370] |
+| 500 | 54 | Filtered 1–2★ | 0.093 | 0.074 | 0.056 | -0.037 [-0.130, +0.037] | -0.019 [-0.075, +0.037] |
+
+**Filtered** rows use Discover’s **Author → New authors** setting before
+the variety pass. At history 250 it increased the mean number of known
+high-rated books from unfamiliar authors from 0.907 in the unfiltered
+first eight to 1.884. This changes the question from finding any likely
+favorite to finding a favorite by a new author. Among filtered results,
+the full history beat v4 on high-rated hits. The most recent 25 ratings
+alone recovered slightly more high-rated books and more low-rated books
+than the full history. All arms filled eight slots in this simulation.
+A real pool may have fewer eligible titles.
 
 ### Find similar from one favorite
 
@@ -349,7 +470,7 @@ Values in the report are rounded to six decimals.
 
 ### Data, splits and limits
 
-The ranking policy was fixed before the test runs. Development
+The initial ranking policy was fixed before the first test runs. Development
 and validation used separate readers to compare alternatives. In validation,
 stronger penalties for gaps in series and indiscriminately adding topics to
 partly matched previews hurt some outcomes. The chosen policy rewards an
@@ -380,6 +501,51 @@ targets disjoint.
 | [Goodbooks-10k v1.0](https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0) | 0–15 | 51–66 | 102–152 | Use the first history plus 24 distinct works in the first 160 entries. All other buckets train the reference. [Source order is approximate](https://github.com/zygmuntz/goodbooks-10k/blob/master/README.md). There are no timestamps. |
 | [Amazon Reviews 2023, Books](https://amazon-reviews-2023.github.io/), Hou et al. | 0–50 | 51–101 | 102–255 | Sort chronologically. Within the earliest 240 events, use the last 24 eligible works with the immediately preceding history. Require the first target on or after January 1, 2018. Reject a split within one UTC day. No Amazon reader trains the reference. |
 
+**Confirmation.** The first Qwen result prompted further work on books
+outside the reference. We returned to development and validation data
+and fixed the additional embedding rule before scoring two further groups.
+The local hashing rule and reference stayed fixed. Goodbooks used the
+next 1,200 eligible readers after excluding the union of the four main
+samples and the 2,000 readers in the shuffled audit. Amazon used the
+[unfiltered Books ratings](https://amazon-reviews-2023.github.io/data_processing/0core.html).
+We removed every reader with 49 or more ratings in the filtered release
+across all partitions, sorted the remaining readers by the same hash and
+took the first 1,200 eligible histories. This supplements the test with
+less frequently reviewed books. Some readers may have contributed votes
+to the separate simulated catalog averages. No such averages enter the
+confirmation scores. The test uses identical pools across models within
+each catalog. The initial and final embedding rules differ only in the
+fallback for works without a direct match.
+
+**Long histories.** On the filtered Amazon test partition only, remove
+the 240-event cap and use 250 or 500 distinct prior works and the final
+24 distinct targets. Readers can recur from earlier tests. These outcomes
+are later than the earlier 240-event prefix. Use the same 2018 cutoff and
+whole-day boundary. The recent comparator hides older ratings only from
+the scorer. Every arm excludes the same history from candidates and uses
+the same full window to identify unfamiliar authors. We checked the
+existing New authors filter separately after seeing the initial results.
+This second pass on the same readers is exploratory.
+
+**Fixed inventory.** The [Kindle Store test](https://amazon-reviews-2023.github.io/data_processing/0core.html)
+uses the unfiltered category from the same Amazon release and a single
+January 1, 2022 UTC cutoff. We excluded every reader ID with at least 49
+Books ratings in either the 5-core or unfiltered release. We took up to
+2,000 eligible Kindle readers in hash order. This keeps earlier Amazon
+study participants out of the test. People with multiple accounts could
+still appear more than once.
+
+Only titles with at least one review in 2021 enter the Kindle candidate
+pool. Use the latest 25 distinct rated works before the cutoff as history.
+Hold out the first 24 distinct subsequent reviews of works in the pool.
+Sample 96 other eligible titles in proportion to their 2021 review counts.
+Exclude all known earlier works, including those outside the 25-rating
+window, and duplicate editions. This restricts the study to active backlist
+books and frequent reviewers. It avoids selecting alternatives according
+to future review counts. Titles, author fields, category tags and descriptions
+come from a later snapshot. Availability, prices and actual browsing choices
+on the cutoff date are unknown.
+
 We reserved [Book-Crossing](https://grouplens.org/datasets/book-crossing/)
 for an external test of title and author alone, after fixing the policy.
 Cai-Nicolas Ziegler collected the original data in 2004. See [Ziegler et al.,
@@ -395,7 +561,7 @@ a later dataset. These results measure how well preferences transfer in
 a random split. They cannot establish prospective performance in 2004.
 
 The Amazon review cutoff postdates the public reference release. Books
-published before the cutoff can still appear among the targets. All three
+published before the cutoff can still appear among the targets. All
 datasets favor prolific readers. Goodbooks also favors popular works. A common catalog and its tags can
 reflect later activity. The test split protects votes from training, while
 metadata is a static snapshot, with no point-in-time guarantee. The mixed
@@ -431,7 +597,14 @@ into `$GOODBOOKS` with `books.csv`, `ratings.csv`, `tags.csv` and
 `book_tags.csv` directly inside. Put the Amazon
 [5-core Books ratings](https://mcauleylab.ucsd.edu/public_datasets/data/amazon_2023/benchmark/5core/rating_only/Books.csv.gz)
 and [Books metadata](https://mcauleylab.ucsd.edu/public_datasets/data/amazon_2023/raw/meta_categories/meta_Books.jsonl.gz)
-in `$AMAZON` under their original compressed names. Put the Book-Crossing
+in `$AMAZON` under their original compressed names. Confirmation also needs
+[unfiltered Books ratings](https://mcauleylab.ucsd.edu/public_datasets/data/amazon_2023/benchmark/0core/rating_only/Books.csv.gz)
+at `$AMAZON/0core/Books.csv.gz`. The fixed-inventory test needs both Books
+rating files and the Kindle Store
+[ratings](https://mcauleylab.ucsd.edu/public_datasets/data/amazon_2023/benchmark/0core/rating_only/Kindle_Store.csv.gz)
+at `$AMAZON/0core/Kindle_Store.csv.gz` and
+[metadata](https://mcauleylab.ucsd.edu/public_datasets/data/amazon_2023/raw/meta_categories/meta_Kindle_Store.jsonl.gz)
+at `$AMAZON/meta_Kindle_Store.jsonl.gz`. Put the Book-Crossing
 `Books.csv` and `Ratings.csv` from the linked release in `$BOOKCROSSING`.
 Scripts verify file hashes. Use a new directory for `$OUT`. The optional
 semantic runs expect an existing FastEmbed cache of `BAAI/bge-small-en-v1.5` at `$BGE_CACHE` and
@@ -473,12 +646,27 @@ for data in goodbooks amazon; do
   reader_study "${source_args[@]}" --readers 2000 --history 25 \
     --reader-audit > "$OUT/$data-audit.json"
   reader_study "${source_args[@]}" --readers 600 --history 25 \
-    --qwen > "$OUT/$data-qwen-ranking.json"
+    --no-semantic-interests --qwen > "$OUT/$data-qwen-ranking.json"
   reader_study "${source_args[@]}" --readers 600 --history 25 \
-    --qwen --discovery > "$OUT/$data-qwen-discovery.json"
+    --no-semantic-interests --qwen --discovery > "$OUT/$data-qwen-discovery.json"
   reader_study "${source_args[@]}" --readers 600 --history 1 5 25 100 \
-    --bge-cache "$BGE_CACHE" > "$OUT/$data-semantic.json"
+    --no-semantic-interests --bge-cache "$BGE_CACHE" > "$OUT/$data-semantic.json"
+  for model in local bge qwen; do
+    model_args=()
+    if [[ "$model" == qwen ]]; then
+      model_args=(--qwen)
+    elif [[ "$model" == bge ]]; then
+      model_args=(--bge-cache "$BGE_CACHE")
+    fi
+    confirm=("${source_args[@]}" --readers 1200 --history 25 --confirmation "${model_args[@]}")
+    reader_study "${confirm[@]}" > "$OUT/$data-confirmation-$model-ranking.json"
+    reader_study "${confirm[@]}" --discovery > "$OUT/$data-confirmation-$model-discovery.json"
+  done
 done
+reader_study amazon "$AMAZON" --since-year 2018 --readers 1000 --history 250 500 \
+  --discovery --long-history > "$OUT/amazon-long.json"
+reader_study kindle "$AMAZON" --readers 2000 --history 25 > "$OUT/kindle-ranking.json"
+reader_study kindle "$AMAZON" --readers 2000 --history 25 --reader-audit > "$OUT/kindle-audit.json"
 reader_study bookcrossing "$BOOKCROSSING" --readers 2000 --history 25 \
   > "$OUT/bookcrossing-ranking.json"
 reader_study bookcrossing "$BOOKCROSSING" --readers 2000 --history 25 \
@@ -523,6 +711,12 @@ the comparison. Missing, erased and stale records cannot supply a score.
   of 20 runs, 200 labeled impressions, 20 positives and 20 negatives.
   Above those minimums the report gives paired AUC estimates, using confidence
   and inverse propensity weights with a propensity floor of 0.2.
+- To estimate uncertainty in the AUC change, the report resamples whole
+  recommendation runs 1,000 times with seed 2612. Each draw uses identical
+  books for v4 and v5. It gives a 95% percentile interval for v5 minus v4
+  and the number of draws with both outcome classes. If fewer than 95%
+  are usable, `delta_ci95` is null. Resampling runs does not account for
+  dependence across runs or generalization to other readers.
 
 The report contains no titles or identifiers. It describes one reader's
 observed choices among books already shown. It mixes dates and can reflect
