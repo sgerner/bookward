@@ -28,6 +28,7 @@ RATING_PRIOR_STRENGTH = 4.0
 CHOICE_PRIOR_STRENGTH = 4.0
 
 _WORD_RE = re.compile(r"[a-z0-9][a-z0-9'-]{1,}")
+_TOPIC_TOKEN_RE = re.compile(r"[a-z0-9]+")
 _STOP_WORDS = frozenset(
     "a an and as at by for from in into of on or the to with book books novel "
     "story stories volume part edition complete collected illustrated revised "
@@ -121,25 +122,31 @@ def _json_list(value: Any) -> list[Any]:
 
 def _topic(value: Any) -> str:
     topic = _clean(value, MAX_EVIDENCE_LABEL_CHARS).strip(" -,:;/.")
-    if not topic or topic.casefold() in _GENERIC_TOPICS:
+    if not topic or topic.casefold() in _GENERIC_TOPICS or not _normalized_tokens(topic):
         return ""
     return topic
 
 
+def _normalized_tokens(value: Any) -> tuple[str, ...]:
+    """Normalize lexical cues, dropping words that add little topic meaning."""
+    return tuple(
+        word
+        for word in _TOPIC_TOKEN_RE.findall(str(value or "").casefold())
+        if word not in _STOP_WORDS and word not in {"fiction", "literature", "general"}
+    )
+
+
 def _title_cues(value: Any) -> tuple[str, ...]:
-    """Use only generic words from a title when verified subjects are missing."""
-    tokens = [word for word in _WORD_RE.findall(str(value or "").casefold()) if word not in _STOP_WORDS]
-    return tuple(dict.fromkeys(tokens[:5]))
+    """Extract title cues without treating them as catalog subjects."""
+    return tuple(dict.fromkeys(_normalized_tokens(value)[:5]))
 
 
-def _topics(item: Mapping[str, Any], *, title_fallback: bool = True) -> tuple[str, ...]:
+def _topics(item: Mapping[str, Any]) -> tuple[str, ...]:
     raw = item.get("catalog_subjects")
     if not raw:
         raw = item.get("genres")
     topics = tuple(dict.fromkeys(filter(None, (_topic(value) for value in _json_list(raw)))))
-    if topics or not title_fallback:
-        return topics[:5]
-    return _title_cues(item.get("title"))
+    return topics[:5]
 
 
 def _evidence(item: Mapping[str, Any], kind: str, order: int) -> Evidence | None:
@@ -358,20 +365,31 @@ def _normalized_author(value: Any) -> str:
     return " ".join(str(value or "").casefold().split())
 
 
-def _candidate_terms(item: Mapping[str, Any]) -> set[str]:
-    terms = set(_title_cues(item.get("title")))
-    for topic in _topics(item, title_fallback=False):
-        terms.update(_WORD_RE.findall(topic.casefold()))
-    description = " ".join(_WORD_RE.findall(str(item.get("description") or "").casefold()))
-    terms.update(word for word in description.split() if word not in _STOP_WORDS)
-    return terms
+def _candidate_terms(item: Mapping[str, Any]) -> tuple[tuple[str, ...], ...]:
+    """Keep cue order so multiword topic matches require an exact phrase."""
+    sequences = [
+        _normalized_tokens(item.get("title")),
+        *(_normalized_tokens(topic) for topic in _topics(item)),
+        _normalized_tokens(item.get("description")),
+    ]
+    return tuple(sequence for sequence in sequences if sequence)
 
 
-def _topic_overlap(topics: Sequence[str], terms: set[str]) -> tuple[str, ...]:
+def _contains_phrase(sequence: Sequence[str], phrase: Sequence[str]) -> bool:
+    width = len(phrase)
+    return bool(width) and any(
+        tuple(sequence[index : index + width]) == tuple(phrase)
+        for index in range(len(sequence) - width + 1)
+    )
+
+
+def _topic_overlap(
+    topics: Sequence[str], terms: Sequence[Sequence[str]]
+) -> tuple[str, ...]:
     matched = []
     for topic in topics:
-        words = set(_WORD_RE.findall(topic.casefold()))
-        if topic.casefold() in " ".join(terms) or (words and words.intersection(terms)):
+        words = _normalized_tokens(topic)
+        if words and any(_contains_phrase(sequence, words) for sequence in terms):
             matched.append(topic)
     return tuple(matched)
 
@@ -392,6 +410,7 @@ def select_candidate_evidence(
 ) -> CandidateEvidence:
     """Select a few relevant precedents, using more context for unfamiliar items."""
     terms = _candidate_terms(candidate)
+    term_words = {word for sequence in terms for word in sequence}
     author = _normalized_author(candidate.get("author"))
     matched_topics = tuple(
         interest.label
@@ -402,7 +421,7 @@ def select_candidate_evidence(
     for evidence in (*profile.rated_evidence, *profile.decision_evidence):
         overlap = _topic_overlap(evidence.topics, terms)
         exact_author = bool(author and _normalized_author(evidence.author) == author)
-        cue_overlap = len(set(_title_cues(evidence.title)).intersection(terms))
+        cue_overlap = len(set(_title_cues(evidence.title)).intersection(term_words))
         score = 3.0 * len(overlap) + (4.0 if exact_author else 0.0) + min(cue_overlap, 2) * 0.35
         if score:
             relevant.append((score, evidence))
@@ -426,20 +445,49 @@ def select_candidate_evidence(
     if not profile.interests or profile.rated_count < 10:
         uncertainty = max(uncertainty, 0.85)
     limit = MAX_EVIDENCE_PER_BOOK if uncertainty >= 0.5 else 2
-    selected = [evidence for _, evidence in relevant[:limit]]
+    ranked = [evidence for _, evidence in relevant]
+    selected: list[Evidence] = []
+    # Preserve a positive and a negative precedent when both are relevant.
+    # Saved/rejected decisions count alongside high/low ratings here.
+    for predicate in (
+        lambda evidence: evidence.kind == "rating" and evidence.rating is not None and evidence.rating >= 4.0,
+        lambda evidence: evidence.kind == "rating" and evidence.rating is not None and evidence.rating <= 2.5,
+    ):
+        evidence = next((item for item in ranked if predicate(item)), None)
+        if evidence is not None and evidence not in selected:
+            selected.append(evidence)
+    positive_present = any(
+        (item.kind == "rating" and item.rating is not None and item.rating >= 4.0)
+        or (item.kind == "decision" and item.saved is True)
+        for item in selected
+    )
+    negative_present = any(
+        (item.kind == "rating" and item.rating is not None and item.rating <= 2.5)
+        or (item.kind == "decision" and item.saved is False)
+        for item in selected
+    )
     if len(selected) < min(2, limit):
-        fallback = sorted(
-            profile.rated_evidence,
-            key=lambda entry: (
-                0 if entry.rating and entry.rating >= 4 else 1,
-                -entry.order,
-            ),
-        )
-        for evidence in fallback:
-            if evidence not in selected:
-                selected.append(evidence)
-            if len(selected) >= limit:
+        decision_order = (False, True) if positive_present else (True, False)
+        for saved in decision_order:
+            if len(selected) >= min(2, limit):
                 break
+            if saved and positive_present or not saved and negative_present:
+                continue
+            evidence = next(
+                (
+                    item
+                    for item in ranked
+                    if item.kind == "decision" and item.saved is saved
+                ),
+                None,
+            )
+            if evidence is not None and evidence not in selected:
+                selected.append(evidence)
+    for evidence in ranked:
+        if evidence not in selected:
+            selected.append(evidence)
+        if len(selected) >= limit:
+            break
     lines = tuple(_format_evidence(entry) for entry in selected[:limit])
     return CandidateEvidence(lines, uncertainty, matched_topics)
 
@@ -447,24 +495,33 @@ def select_candidate_evidence(
 def context_for_books(
     profile: ReaderTasteProfile, books: Sequence[Mapping[str, Any]]
 ) -> tuple[CandidateEvidence, ...]:
-    """Allocate a strict shared prompt-context budget to uncertain books first."""
+    """Allocate a strict shared prompt-context budget evenly across books."""
     contexts = [select_candidate_evidence(profile, book) for book in books]
-    remaining = MAX_CONTEXT_CHARS
-    output: list[CandidateEvidence | None] = [None] * len(contexts)
-    order = sorted(range(len(contexts)), key=lambda index: (-contexts[index].uncertainty, index))
-    for index in order:
-        context = contexts[index]
-        lines = []
+    if not contexts:
+        return ()
+    # Give every candidate an equal slice before spending any unused room.
+    share, extra = divmod(MAX_CONTEXT_CHARS, len(contexts))
+    output: list[CandidateEvidence] = []
+    for index, context in enumerate(contexts):
+        allowance = share + (1 if index < extra else 0)
+        lines: list[str] = []
+        spent = 0
         for line in context.lines:
-            if len(line) + 1 > remaining:
-                break
-            lines.append(line)
-            remaining -= len(line) + 1
-        output[index] = CandidateEvidence(tuple(lines), context.uncertainty, context.matched_topics)
-    return tuple(item or CandidateEvidence((), 1.0, ()) for item in output)
+            cost = len(line) + 1
+            available = allowance - spent
+            if cost <= available:
+                lines.append(line)
+                spent += cost
+                continue
+            if not lines and available > 2:
+                lines.append(line[: available - 2].rstrip() + "…")
+                spent = available
+            break
+        output.append(CandidateEvidence(tuple(lines), context.uncertainty, context.matched_topics))
+    return tuple(output)
 
 
 def adaptive_output_tokens(contexts: Sequence[CandidateEvidence]) -> int:
     """Bound output allowance to JSON needs, with a little headroom for ambiguity."""
     ambiguous = sum(context.uncertainty >= 0.5 for context in contexts)
-    return max(256, min(16_000, 32 * len(contexts) + 12 * ambiguous + 256))
+    return min(16_000, 8_192 + 80 * len(contexts) + 12 * ambiguous)
