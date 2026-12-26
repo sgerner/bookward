@@ -47,6 +47,7 @@ from evaluate_historical_ratings import _auc
 from goodbooks_data import books as reference_books, edition_topics, partition, reader_key, verify_file
 
 TARGETS = 24
+DEFAULT_POOL = 120
 TOP = 8
 DAY_MS = 86_400_000
 AMAZON_MIN_REVIEWS = 49
@@ -181,7 +182,7 @@ def _amazon_catalog(path, wanted):
     return catalog
 
 
-def kindle(directory, limit):
+def kindle(directory, limit, *, pool_size=DEFAULT_POOL):
     """Independent test with a single inventory and cutoff for every reader."""
     ratings = "0core/Kindle_Store.csv.gz"
     metadata = "meta_Kindle_Store.jsonl.gz"
@@ -226,7 +227,7 @@ def kindle(directory, limit):
             # Exclude all known titles even though only the latest 25
             # ratings contribute to the score. No future frequency enters
             # the distribution of unjudged alternatives.
-            pools.append(_mixed_pool(early, target, catalog, population, rng))
+            pools.append(_mixed_pool(early, target, catalog, population, rng, extra=pool_size - TARGETS))
             samples.append((early[-25:], target))
             if len(samples) == limit:
                 break
@@ -588,8 +589,10 @@ def retrieve(samples, catalog, use_subjects, bootstrap, ease=None):
     }
 
 
-def _mixed_pool(history, target, catalog, population, rng, extra=96):
+def _mixed_pool(history, target, catalog, population, rng, extra=DEFAULT_POOL - TARGETS):
     """Add distinct, unjudged works sampled at their observed frequency."""
+    if extra < 1:
+        raise ValueError("A mixed pool needs at least one unjudged book")
     matcher = BookRowIdentityMatcher()
     for _, key, _ in (*history, *target):
         matcher.add(catalog[key])
@@ -608,7 +611,7 @@ def _mixed_pool(history, target, catalog, population, rng, extra=96):
                     return sorted(keys, key=reader_key)
         tried = set(draw)
         remaining = [k for k in remaining if k not in tried]
-    raise ValueError("Too few distinct works for the mixed pool. Increase --readers.")
+    raise ValueError("Too few distinct works for the mixed pool. Reduce --pool-size or increase --readers.")
 
 
 def _history_groups(rated):
@@ -630,11 +633,14 @@ def _shuffle_ratings(rated, rng):
 def mixed_ranking(
     samples, catalog, model, use_subjects, bootstrap, seed_count=None, proxy=None, *,
     audit=False, semantic_interests=True, compare_initial=False, long_history=False, pools=None,
+    pool_size=DEFAULT_POOL,
 ):
     """Compare Discover or Find similar in a wider pool of unjudged alternatives."""
     reference = load_book_reference()
     if not samples or reference is None:
         raise ValueError("Mixed ranking requires eligible readers and the book reference")
+    if pools is not None and (len(pools) != len(samples) or any(len(p) != pool_size for p in pools)):
+        raise ValueError("Expected one complete candidate pool per reader")
     population = [key for _, target in samples for _, key, _ in target]
     query_keys = set(population) if pools is None else {key for pool in pools for key in pool}
     vectors = _vectors(catalog, query_keys, query=True, model=model)
@@ -662,7 +668,10 @@ def mixed_ranking(
             anchor = np.stack([reads[k] for _, k, _ in favorites]).mean(axis=0)
             if not np.any(anchor):
                 continue
-        keys = _mixed_pool(history, target, catalog, population, rng) if pools is None else pools[i]
+        keys = (
+            _mixed_pool(history, target, catalog, population, rng, extra=pool_size - TARGETS)
+            if pools is None else pools[i]
+        )
         rated, candidates = _rows(history, [(None, k, None) for k in keys], catalog, use_subjects)
         profile = reader_profile(rated, history)
         query_vectors = np.stack([vectors[k] for k in keys])
@@ -764,7 +773,7 @@ def mixed_ranking(
     else:
         arms = ("v4", "combined")
     group = {
-        "readers": len(observations), "seeds": seed_count, "limit": TOP, "pool": TARGETS + 96,
+        "readers": len(observations), "seeds": seed_count, "limit": TOP, "pool": pool_size,
         "metrics": summarize(observations, bootstrap, arms),
     }
     if audit:
@@ -869,9 +878,13 @@ def main():
     tasks = parser.add_mutually_exclusive_group()
     tasks.add_argument("--retrieval", action="store_true", help="Compare full backlist retrieval")
     parser.add_argument("--compare-ease", action="store_true", help="Use full EASE instead of popularity")
-    tasks.add_argument("--discovery", action="store_true", help="Mix 24 rated and 96 unjudged books in Discover")
+    tasks.add_argument("--discovery", action="store_true", help="Mix rated and unjudged books in Discover")
     tasks.add_argument("--similar", type=int, metavar="N", help="Test local Find similar from N past favorites")
     tasks.add_argument("--reader-audit", action="store_true", help="Audit shuffled ratings on separate test readers")
+    parser.add_argument(
+        "--pool-size", type=int,
+        help=f"Books per reader for discovery, similarity or audit, including {TARGETS} rated (default {DEFAULT_POOL})",
+    )
     parser.add_argument(
         "--confirmation", action="store_true",
         help="Test on remaining Goodbooks readers or readers unique to the unfiltered Amazon study",
@@ -892,6 +905,10 @@ def main():
     args = parser.parse_args()
     if args.readers < 1 or args.bootstrap < 0 or min(args.history) < 1:
         parser.error("Invalid reader, history or bootstrap count")
+    if args.pool_size is None:
+        args.pool_size = DEFAULT_POOL
+    elif args.pool_size <= TARGETS or not (args.discovery or args.similar or args.reader_audit):
+        parser.error(f"--pool-size must exceed {TARGETS} and requires --discovery, --similar or --reader-audit")
     if args.dataset == "bookcrossing":
         if args.phase != "test":
             parser.error("Book-Crossing requires --phase test")
@@ -952,7 +969,7 @@ def main():
         )
     pools = None
     if args.dataset == "kindle":
-        kindle_samples, pools, catalog = kindle(args.directory, args.readers)
+        kindle_samples, pools, catalog = kindle(args.directory, args.readers, pool_size=args.pool_size)
     elif args.confirmation and args.dataset == "amazon":
         histories, catalog = amazon(args.directory, args.phase, confirmation=True)
     elif args.long_history:
@@ -1009,6 +1026,7 @@ def main():
                     samples, catalog, model, not args.no_read_subjects, args.bootstrap, args.similar, proxy,
                     audit=args.reader_audit, semantic_interests=not args.no_semantic_interests,
                     compare_initial=compare_initial, long_history=args.long_history, pools=pools,
+                    pool_size=args.pool_size,
                 )
             else:
                 group = evaluate(

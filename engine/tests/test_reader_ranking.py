@@ -132,6 +132,25 @@ def test_kindle_uses_prior_inventory_and_new_readers_only(tmp_path, monkeypatch)
         return pools
 
     assert sample(1) == sample(5)
+    samples, pools, catalog = study.kindle(tmp_path, 100, pool_size=48)
+    assert len(set(pools[0])) == 48
+    assert set(map(str, range(30, 54))) <= set(pools[0]) <= set(map(str, range(30, 150)))
+    with pytest.raises(ValueError, match="one complete candidate pool"):
+        study.mixed_ranking(samples, catalog, study.LocalHashingEmbedder(), True, 0, pools=pools)
+    result = study.mixed_ranking(
+        samples, catalog, study.LocalHashingEmbedder(), True, 0, audit=True, pools=pools, pool_size=48,
+    )
+    assert result["pool"] == 48
+    assert result["metrics"]["hits_4plus"]["combined"] <= 8
+
+
+def test_mixed_pool_size_requires_unjudged_books_and_a_mixed_task(monkeypatch, capsys):
+    for options in (["--pool-size", "24", "--discovery"], ["--pool-size", "1000"]):
+        monkeypatch.setattr(sys, "argv", ["study", "amazon", ".", *options])
+        with pytest.raises(SystemExit) as exit_info:
+            study.main()
+        assert exit_info.value.code == 2
+        assert "--pool-size must exceed" in capsys.readouterr().err
 
 
 def test_long_histories_use_later_targets_and_keep_the_recent_comparison_paired(tmp_path, monkeypatch):
@@ -405,6 +424,10 @@ def test_audit_preserves_books_and_labels_and_measures_history_groups_separately
     model = study.LocalHashingEmbedder()
     base = study.mixed_ranking(samples, catalog, model, True, 0)
     report = study.mixed_ranking(samples, catalog, model, True, 0, audit=True)
+    assert base["pool"] == report["pool"] == 120
+    only_one_unjudged = study.mixed_ranking(samples, catalog, model, True, 0, pool_size=25)
+    assert only_one_unjudged["pool"] == 25
+    assert only_one_unjudged["metrics"]["hits_4plus"]["combined"] >= 7
     assert {k: g["readers"] for k, g in report["cohorts"].items()} == {
         "likes_0_12": 1, "likes_13_22": 2, "likes_23_25": 3, "authors_1_17": 1, "authors_18_25": 5,
     }
