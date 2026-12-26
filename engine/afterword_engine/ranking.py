@@ -655,6 +655,7 @@ def rank_candidates_with_profile(
     reader_model: ReaderModel | None = None,
     open_catalog: OpenCatalog | None = None,
     reader_interests: bool = False,
+    exclude_store_labels: bool = False,
     replay_reference_signals: bool = False,
     skip_missing_vectors: bool = False,
     era_fit: Any = _UNSET,
@@ -1101,7 +1102,7 @@ def rank_candidates_with_profile(
                     use_interests=use_interests,
                     semantic=read_profile.semantic_interests,
                     stronger_dislike=negative_max > actual_positive_max,
-                    exclude_store_labels=reader_interests,
+                    exclude_store_labels=reader_interests or exclude_store_labels,
                 )
                 score += preference_points
                 if use_interests and interests is not None:

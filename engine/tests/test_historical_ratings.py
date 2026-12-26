@@ -85,7 +85,7 @@ def test_v6_holds_public_model_and_reference_until_release_and_reports_coverage(
     coverage = {}
     historical.replay(
         records, min_history=1, book_reference=reference, exact_words=True,
-        reader_model=model, open_catalog=catalog, policy="v6", coverage=coverage,
+        reader_model=model, open_catalog=catalog, policy="v6", coverage=coverage, retrospective_catalog=True,
     )
     assert observed == [(None, None), (None, None), (reference, model)]
     assert coverage["book_reference_work_match"].tolist() == [False, False, False, True]
@@ -93,6 +93,26 @@ def test_v6_holds_public_model_and_reference_until_release_and_reports_coverage(
     assert coverage["open_catalog_work_match"].tolist() == [False, False, True, True]
     assert coverage["reader_interest_adjustment"].tolist() == [False, True, True, True]
     assert coverage["reader_interest_catalog_evidence"].tolist() == [False, True, True, True]
+
+
+def test_catalog_transfer_before_build_is_explicit(monkeypatch):
+    records = [
+        (read_time(day), {"id": i, "title": f"Novel {i}", "author": f"Writer {i}", "rating": 4},
+         np.array([1.0, 0.0]))
+        for i, day in enumerate(("2020-01-01", "2026-12-25", "2026-12-26", "2026-12-27"))
+    ]
+    catalog = SimpleNamespace(match=lambda item: None)
+    seen = []
+
+    def score(history, vectors, query, query_vectors, **options):
+        seen.append(options["open_catalog"])
+        return [{**row, "score": 50} for row in query]
+
+    monkeypatch.setattr(historical, "rank_candidates", score)
+    coverage = {}
+    historical.replay(records, min_history=1, policy="v6", open_catalog=catalog, coverage=coverage)
+    assert seen == [None, None, catalog]
+    assert coverage["catalog_available"].tolist() == [False, False, False, True]
 
 
 def test_v5_policy_keeps_new_local_ranker_features_disabled(monkeypatch):
@@ -218,8 +238,11 @@ def test_raw_ranking_metrics_are_independent_of_negative_star_calibration(monkey
         lambda _scores, _ratings, _method: lambda values: -np.asarray(values),
     )
 
-    result = historical.evaluate(records)
+    result = historical.evaluate(records, open_catalog=SimpleNamespace(library=object()))
     assert result["policy"] == "v6"
+    assert result["local_features"]["catalog_available_targets"] == 0
+    assert not result["local_features"]["open_catalog"]
+    assert result["open_catalog_sha256"] is None and result["library_subjects_sha256"] is None
     assert result["coverage"]["all_scored"]["scored_targets"] == len(records)
     assert result["coverage"]["test"]["reader_model_adjustment"]["fraction"] == 0.0
     assert result["validation"]["models"]["current"]["linear"]["auc_four_or_five_stars"] == 0.0

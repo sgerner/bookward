@@ -117,7 +117,10 @@ def test_comparison_reproducible_and_cold_suppresses_all_direct_work_evidence():
     assert json.dumps(base, allow_nan=False) == json.dumps(report(), allow_nan=False)
     assert base["coverage"]["calibrated"] > 0
     controls = base["metrics"]["hits"]
-    for arm in ("v5", "model_only", "interests_only", "without_catalog", "without_lists", "shuffled"):
+    for arm in (
+        "v5", "model_only", "interests_only", "store_filter_only", "without_catalog", "without_library",
+        "direct_subjects", "without_lists", "uniform_ratings", "shuffled",
+    ):
         assert f"vs_{arm}" in controls
     for name in ("interest_slate", "vector_interest_slate"):
         assert base[name]["hits"]["v6"] == controls["v6"]

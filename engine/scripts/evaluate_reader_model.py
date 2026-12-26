@@ -21,7 +21,7 @@ from afterword_engine.discovery_slate import diversify_discovery_slate
 from afterword_engine.embeddings import LocalHashingEmbedder
 from afterword_engine.identity import BookRowIdentityMatcher, book_identity, book_row_author_identity_keys_readonly
 from afterword_engine.interest_coverage import rerank_interest_coverage, rerank_vector_interest_coverage
-from afterword_engine.open_catalog import CATALOG_SHA256, catalog_key, load_open_catalog
+from afterword_engine.open_catalog import CATALOG_SHA256, SUBJECTS_SHA256, catalog_key, load_open_catalog
 from afterword_engine.ranking import rank_candidates_with_profile
 from afterword_engine.read_profile import prepare_read_profile
 from afterword_engine.reader_model import MODEL_SHA256, load_reader_model
@@ -173,7 +173,7 @@ def compare(
     controls=False, cold=False, reference_percent=100, block_size=1,
 ):
     reference, model, metadata = load_book_reference(), load_reader_model(), load_open_catalog()
-    if not trials or reference is None or model is None or metadata is None:
+    if not trials or reference is None or model is None or metadata is None or metadata.library is None:
         raise ValueError("Trials and all pinned public references are required")
     if block_size < 1 or len(trials) % block_size:
         raise ValueError("Expected complete reader blocks")
@@ -181,6 +181,8 @@ def compare(
         raise ValueError("A cold trial cannot also mask part of the reference")
     reference = masked_reference(reference, reference_percent)
     no_lists = replace(metadata, links=metadata.links[:, :0])
+    no_library = replace(metadata, library=None)
+    no_inference = replace(metadata, library=replace(metadata.library, cue_keys=metadata.library.cue_keys[:0]))
     records, slices = [], defaultdict(list)
     rng = random.Random(8181)
     counts = Counter()
@@ -219,8 +221,12 @@ def compare(
         if controls:
             arms["model_only"] = rank(reader, reader_model=model)
             arms["interests_only"] = rank(reader, reader_interests=True, open_catalog=metadata)
+            arms["store_filter_only"] = rank(reader, exclude_store_labels=True)
             arms["without_catalog"] = rank(reader, **{**options, "open_catalog": None})
+            arms["without_library"] = rank(reader, **{**options, "open_catalog": no_library})
+            arms["direct_subjects"] = rank(reader, **{**options, "open_catalog": no_inference})
             arms["without_lists"] = rank(reader, **{**options, "open_catalog": no_lists})
+            arms["uniform_ratings"] = rank(profile([{**r, "rating": 4} for r in rated]), **options)
             arms["shuffled"] = rank(profile(_shuffle_ratings(rated, rng)), **options)
         arms["v6"] = rank(reader, **options)
         outside = {r["id"] for r in arms["v5"] if r.get("book_reference", {}).get("match") != "work"}
@@ -228,7 +234,17 @@ def compare(
         counts["outside_candidates"] += len(outside)
         counts["calibrated"] += sum("v5_points" in row.get("book_reference", {}) for row in arms["v6"])
         counts["interest_signals"] += sum("reader_interest" in row for row in arms["v6"])
-        counts["open_catalog"] += sum(metadata.match(row) is not None for row in candidates)
+        for candidate in candidates:
+            work = metadata.match(candidate)
+            if work:
+                counts["open_catalog"] += work.index is not None
+                counts["library_subjects"] += bool(work.library_topics)
+        counts["library_subject_signals"] += sum(
+            bool(row.get("reader_interest", {}).get("library")) for row in arms["v6"]
+        )
+        counts["inferred_subject_signals"] += sum(
+            bool(row.get("reader_interest", {}).get("inferred")) for row in arms["v6"]
+        )
         counts["open_catalog_signals"] += sum(
             bool(row.get("reader_interest", {}).get("catalog")) for row in arms["v6"]
         )
@@ -346,6 +362,7 @@ def main():
         "subjects": not args.no_read_subjects, "bootstrap": args.bootstrap,
         "inventory": args.inventory, "cold": args.cold, "reference_percent": 0 if args.cold else args.reference_percent,
         "reference": REFERENCE_SHA256, "reader_model": MODEL_SHA256, "catalog": CATALOG_SHA256,
+        "library_subjects": SUBJECTS_SHA256,
         **result,
     }, indent=2, allow_nan=False))
 

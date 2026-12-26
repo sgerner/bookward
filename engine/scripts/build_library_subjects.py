@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build a deterministic subject-only auxiliary index from SPL checkout metadata.
+"""Build a deterministic topic index from Seattle Public Library metadata.
 
-The output contains hashed work keys and hashed topic codes only. Checkout
-counts and monthly repetition are not retained or used as preference weights.
+The output has hashed lookup keys and topic codes, plus strengths of repeated
+topic associations. Neither checkout counts nor monthly repetition are used.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 import csv
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -21,6 +22,7 @@ import zipfile
 import numpy as np
 
 from afterword_engine.identity import book_identity
+from afterword_engine.lexical import title_terms
 from afterword_engine.open_catalog import catalog_key, topic_key
 
 SOURCE_SHA256 = "8ca3036ed886660b01e6b3c93bf376c2131e2c385d29347ea73199749195872e"
@@ -129,9 +131,60 @@ def _work_topic_scores(observations: list[tuple[str, ...]]) -> list[str]:
     return sorted(features, key=lambda subject: (-features[subject], subject))
 
 
-def _write_deterministic_npz(path: Path, *, keys: np.ndarray, labels: np.ndarray, topics: np.ndarray) -> None:
+def _topic_associations(works) -> dict[str, np.ndarray]:
+    """Select recurring author and title-word associations across distinct works."""
+    counts: Counter[str] = Counter()
+    together: defaultdict[str, Counter[int]] = defaultdict(Counter)
+    topics: Counter[int] = Counter()
+    total = 0
+    for identity, labels in works:
+        title, _, author = identity.partition("\x1f")
+        # Keep names and words in disjoint namespaces. A single surname
+        # provides too little evidence to identify the author.
+        sources = [f"word:{word}" for word in title_terms(title)]
+        if len(author) >= 6 and " " in author:
+            sources.append(f"author:{author}")
+        counts.update(sources)
+        for source in sources:
+            together[source].update(labels)
+        topics.update(labels)
+        total += 1
+
+    selected = {}
+    for source, count in counts.items():
+        author = source.startswith("author:")
+        if count < (3 if author else 6):
+            continue
+        pairs = []
+        for code, support in together[source].items():
+            if support < (3 if author else 5):
+                continue
+            # Require both high support for this source and a large lift
+            # above the marginal topic frequency. Shrink rare coincidences.
+            fraction = (support - 0.75) / (count + 2)
+            lift = fraction / (topics[code] / total + 0.003)
+            if fraction < (0.18 if author else 0.075) or lift <= (2.5 if author else 3.5):
+                continue
+            strength = math.sqrt(fraction * math.log(lift))
+            if round(strength, 4) >= (0.70 if author else 0.75):
+                pairs.append((strength, code))
+        if pairs:
+            key = catalog_key(source)
+            if key in selected:
+                raise ValueError("Subject association key collision")
+            selected[key] = sorted(pairs, key=lambda pair: (-pair[0], pair[1]))[:4]
+    keys = np.asarray(sorted(selected), dtype="<u8")
+    codes = np.zeros((4, len(keys)), dtype="<u2")
+    strengths = np.zeros_like(codes)
+    for column, key in enumerate(keys):
+        for row, (strength, code) in enumerate(selected[int(key)]):
+            codes[row, column] = code
+            strengths[row, column] = round(10_000 * min(1, round(strength, 4)))
+    return {"cue_keys": keys, "cue_labels": codes, "cue_weights": strengths}
+
+
+def _write_deterministic_npz(path: Path, **arrays: np.ndarray) -> None:
     """Write fixed-order .npy members with stable ZIP metadata and compression."""
-    arrays = (("keys", keys), ("labels", labels), ("topics", topics))
     created = False
     try:
         with path.open("xb") as target:
@@ -139,7 +192,7 @@ def _write_deterministic_npz(path: Path, *, keys: np.ndarray, labels: np.ndarray
             with zipfile.ZipFile(
                 target, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
             ) as archive:
-                for name, values in arrays:
+                for name, values in arrays.items():
                     member = zipfile.ZipInfo(f"{name}.npy", date_time=(1980, 1, 1, 0, 0, 0))
                     member.compress_type = zipfile.ZIP_DEFLATED
                     member.create_system = 3
@@ -279,14 +332,19 @@ def build_library_subjects(
                 codes = json.loads(encoded_codes)
                 labels[: len(codes), index] = codes
             topics = np.asarray(topic_hashes, dtype="<u8")
+            associations = _topic_associations(
+                (identity, json.loads(codes))
+                for identity, codes in database.execute("SELECT identity, labels FROM packed ORDER BY key")
+            )
 
-    _write_deterministic_npz(output_path, keys=keys, labels=labels, topics=topics)
+    _write_deterministic_npz(output_path, keys=keys, labels=labels, topics=topics, **associations)
     return {
         "source_rows": source_rows,
         "distinct_work_subject_pairs": unique_work_subject_pairs,
         "distinct_works_with_subjects": unique_work_subjects,
         "indexed_works": work_count,
         "topics": len(vocabulary),
+        "association_keys": len(associations["cue_keys"]),
         "source_sha256": source_digest,
         "output_bytes": output_path.stat().st_size,
     }

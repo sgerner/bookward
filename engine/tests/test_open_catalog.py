@@ -63,6 +63,52 @@ def test_catalog_size_aggregate_columns_and_entry_guards():
     }) is None
 
 
+def test_library_index_is_aggregate_readonly_and_cannot_supply_list_ids_or_override_conflicts():
+    catalog = load_open_catalog()
+    library = catalog.library
+    assert len(library.keys) == 366012
+    assert library.labels.shape == (366012, 6)
+    assert len(library.topic_codes) == 8194 and library.labels.max() < len(library.topic_codes)
+    assert np.all(library.keys[1:] > library.keys[:-1])
+    assert np.union1d(library.keys, catalog.keys).size == 932042
+    assert not library.keys.flags.writeable and not library.labels.flags.writeable
+    with np.load(open_catalog._SUBJECTS_PATH, allow_pickle=False) as archive:
+        assert set(archive) == {"keys", "labels", "topics", "cue_keys", "cue_labels", "cue_weights"}
+        assert all(archive[k].dtype.kind == "u" for k in archive)
+    book = {"title": "Pride and Prejudice", "author": "Jane Austen"}
+    work = catalog.match(book)
+    assert work.index is None and catalog_key("romance") in work.library_topics
+    assert replace(catalog, library=None).match(book) is None
+    assert not work.labels and not work.publisher and not work.length
+    assert catalog.match({
+        **book, "openlibrary_work_id": "OL31W", "quality_provider": "openlibrary", "quality_work_id": "OL32W",
+    }) is None
+    assert len(library.cue_keys) == 22756 and np.all(library.cue_keys[1:] > library.cue_keys[:-1])
+    assert library.cue_labels.shape == library.cue_weights.shape == (22756, 4)
+    assert 0 < library.cue_labels.max() < len(library.topic_codes)
+    assert np.array_equal(library.cue_labels != 0, library.cue_weights > 0)
+    assert not any(a.flags.writeable for a in (library.cue_keys, library.cue_labels, library.cue_weights))
+    assert not catalog.match(book, infer=True).inferred
+
+
+def test_catalog_degrades_safely_with_missing_or_corrupt_supplement(tmp_path, monkeypatch):
+    damaged = tmp_path / "wrong.npz"
+    monkeypatch.setattr(open_catalog, "_SUBJECTS_PATH", damaged)
+    try:
+        for data in (None, b"broken"):
+            if data:
+                damaged.write_bytes(data)
+            load_open_catalog.cache_clear()
+            catalog = load_open_catalog()
+            assert catalog.library is None
+            assert catalog.match({"title": "Emma", "author": "Jane Austen", "openlibrary_work_id": "OL66513W"})
+        monkeypatch.setattr(open_catalog, "_CATALOG_PATH", damaged)
+        load_open_catalog.cache_clear()
+        assert load_open_catalog() is None
+    finally:
+        load_open_catalog.cache_clear()
+
+
 def test_out_of_sample_identity_collision_search_checks_author_aliases_and_redirects(monkeypatch):
     names = {1: "Violet A. Blake", 2: "Violet A Blake"}
     rows = {
@@ -167,6 +213,34 @@ def test_interests_are_bounded_signed_and_abstain_on_negative_text_contradiction
     assert _rank(all_favorites, query).get("reader_interest", {}).get("points", 0) < positive["points"]
 
 
+def test_weak_cues_fill_missing_subjects_without_changing_work_identity_or_overriding_metadata():
+    catalog = load_open_catalog()
+    query = {"id": 40, "title": "A distant dragon", "author": "Example Writer"}
+    assert catalog.match(query) is None
+    inferred = catalog.match(query, infer=True)
+    assert inferred.index is None and not inferred.library_topics and not inferred.labels
+    assert catalog_key("fantasy") in dict(inferred.inferred)
+    reads = [_read(1, 5, ["Fantasy"]), _read(2, 1, ["Cooking"])]
+    match = _rank(reads, query, catalog=catalog)
+    assert match["reader_interest"]["inferred"]
+    assert any("Possible topic" in item for item in match["explanation"])
+    direct = _rank(reads, {**query, "genres": ["Fantasy"]}, catalog=catalog)
+    assert "inferred" not in direct["reader_interest"]
+    assert 0 < match["reader_interest"]["points"] < direct["reader_interest"]["points"]
+    assert "reader_interest" not in _rank(reads, {**query, "genres": ["Travel"]}, catalog=catalog)
+    assert "reader_interest" not in _rank(reads, query)
+    assert "reader_interest" not in _rank(reads, query, catalog=catalog, semantic=True)
+    unknown = {**query, "rating": 5}
+    query = {"id": 41, "title": "Spire", "author": "Other Writer", "genres": ["Fantasy"]}
+    signal = _rank([unknown, *reads], query, catalog=catalog)["reader_interest"]
+    assert signal["inferred"] and signal["library"]
+    # Removing the only inferred read must also remove its provenance.
+    target = {**query, "title": unknown["title"], "author": unknown["author"]}
+    scored = _rank([unknown, *reads], target, catalog=catalog, exclude=True)
+    assert scored["reader_interest"] == _rank(reads, target, catalog=catalog)["reader_interest"]
+    assert "inferred" not in scored["reader_interest"]
+
+
 def test_no_store_signal_or_conflicting_history_leak():
     store = ["Kindle eBooks", "Kindle Store"]
     reads = [_read(1, 5, store), _read(2, 4, store), _read(3, 1)]
@@ -200,19 +274,23 @@ def test_catalog_transfers_missing_subjects_with_no_live_lookup_or_identity_over
     assert "reader_interest" not in _rank(conflict, query, catalog=catalog)
 
 
-def test_archived_context_replays_without_catalog_and_restores_v5(monkeypatch):
+@pytest.mark.parametrize("book, subject, library", [
+    (("The Hobbit", "J.R.R. Tolkien", 5, "OL27482W"), "Fantasy", False),
+    (("Pride and Prejudice", "Jane Austen", 5, ""), "Romance", True),
+])
+def test_archived_context_replays_without_catalog_and_restores_v5(monkeypatch, book, subject, library):
     initialize()
     with transaction() as con:
         con.execute("DELETE FROM candidates")
         con.execute("DELETE FROM reads")
         con.executemany(
             "INSERT INTO reads(title,author,rating,openlibrary_work_id,source) VALUES(?,?,?,?,'test')",
-            [("The Hobbit", "J.R.R. Tolkien", 5, "OL27482W"), ("Another Book", "Someone Else", 1, "")],
+            [book, ("Another Book", "Someone Else", 1, "")],
         )
         source = con.execute("SELECT id FROM sources WHERE url='builtin://upcoming'").fetchone()[0]
         cid = con.execute(
             "INSERT INTO candidates(title,author,genres,status,normalized_key,source_id) "
-            "VALUES('Spire','Unrelated Person','[\"Fantasy\"]','new','spire',?)", (source,),
+            "VALUES('Spire','Unrelated Person',?,'new','spire',?)", (json.dumps([subject]), source),
         ).lastrowid
         con.execute("UPDATE candidate_quality SET quality_status='accepted',quality_score=1")
     assert asyncio.run(score_all(embedder=LocalHashingEmbedder())) == 1
@@ -222,6 +300,7 @@ def test_archived_context_replays_without_catalog_and_restores_v5(monkeypatch):
     decision = batch["decision"]
     assert decision["candidate_inputs"][0]["reader_interest"]["points"] > 0
     assert decision["policy"]["open_catalog_sha256"] == CATALOG_SHA256
+    assert decision["policy"]["library_subjects_sha256"] == (open_catalog.SUBJECTS_SHA256 if library else None)
     monkeypatch.setattr(settings, "community_ratings_enabled", False)
     monkeypatch.setattr(open_catalog, "load_open_catalog", lambda: pytest.fail("replay opened the catalog"))
     replay = replay_scoring_batch(batch, compare_v5=True)

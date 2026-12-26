@@ -26,7 +26,7 @@ from afterword_engine.book_reference import REFERENCE_SHA256, load_book_referenc
 from afterword_engine.discovery_slate import diversify_discovery_slate
 from afterword_engine.embeddings import LocalHashingEmbedder
 from afterword_engine.identity import book_row_author_identity_keys_readonly
-from afterword_engine.open_catalog import CATALOG_SHA256, load_open_catalog
+from afterword_engine.open_catalog import CATALOG_SHA256, SUBJECTS_SHA256, load_open_catalog
 from afterword_engine.ranking import rank_candidates_with_profile
 from afterword_engine.read_profile import prepare_read_profile
 from afterword_engine.reader_model import MODEL_SHA256, load_reader_model
@@ -210,9 +210,10 @@ def score(stage, *, chunk=16, bootstrap=2000):
                 subject_effects[name] = summarize(subject_pairs, bootstrap, ("without", "native"))
             report[str(n)] = {"readers": len(eligible), "author_scope": dict(author_counts),
                               "modes": modes, "history_subjects": subject_effects}
-    return {"scope": "Historical validation 5-core prolific readers; not fresh confirmation or causal evidence.",
+    return {"scope": "Retrospective 5-core validation with current catalog metadata, including later lists.",
             "reference_sha256": REFERENCE_SHA256, "reader_model_sha256": MODEL_SHA256,
             "open_catalog_sha256": CATALOG_SHA256, "chunk": chunk, "bootstrap": bootstrap,
+            "library_subjects_sha256": SUBJECTS_SHA256 if metadata.library is not None else None,
             "stage_counts": stage["counts"], "sizes": report}
 
 

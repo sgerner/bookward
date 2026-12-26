@@ -36,3 +36,28 @@ creators. It omits individual lists, creator identities, ratings, reading
 logs, cover art, descriptions and book text. The aggregate index provides
 metadata for matching books and makes no claims about rights in the books
 themselves. Rebuild it with `engine/scripts/build_open_catalog.py`.
+
+## Seattle Public Library
+
+`library-subjects-v1.npz` adapts [Seattle Public Library Checkouts (By Title),
+version 1](https://doi.org/10.5281/zenodo.15792698) by Melanie Walsh, Neel
+Gupta and David Christensen, published July 2, 2025 under [Creative Commons
+Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/).
+The original [City of Seattle data](https://data.seattle.gov/Community-and-Culture/Checkouts-by-Title/tmmm-ytt6/about_data)
+includes 2005–2016 contributions from *Making Visible the Invisible* by
+the studios of George Legrady.
+
+Bookward used only book, ebook and audiobook metadata dated April 2005
+through December 2019, normalized titles, authors and subjects, deduplicated
+records and retained a compact index of hashed identities and subject
+codes. It also stores weighted associations between subjects and recurring
+author names or title words across distinct books. These weak associations
+can suggest topics for works with no subject labels. Bookward discards
+circulation statistics and raw catalog text. Rebuild with
+`engine/scripts/build_library_subjects.py`.
+
+The data has been modified from its original City of Seattle source. The
+City and its Office of the Chief Technology Officer provide no warranty
+of accuracy, completeness, timeliness or fitness for a particular purpose.
+The data may change and use is at your own risk. See the
+[Seattle data terms](https://data.seattle.gov/stories/s/Data-Policy/6ukr-wvup/).

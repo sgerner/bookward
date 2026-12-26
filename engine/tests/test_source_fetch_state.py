@@ -276,6 +276,8 @@ def test_catalog_only_scores_are_invalidated_when_community_ratings_are_disabled
 
 
 def test_freshness_tracks_active_prompt_policy_and_available_optional_references(feed, scored, monkeypatch):
+    from dataclasses import replace
+
     from afterword_engine import llm_scoring, open_catalog, reader_model
 
     monkeypatch.setattr(settings, "community_ratings_enabled", True)
@@ -297,11 +299,16 @@ def test_freshness_tracks_active_prompt_policy_and_available_optional_references
     monkeypatch.setattr(reader_model, "configured_reader_model", lambda: None)
     assert not source_fetch_state.scores_are_fresh()
     scheduled_sync()
+    catalog = open_catalog.configured_open_catalog()
+    assert open_catalog.SUBJECTS_SHA256 in source_fetch_state._score_policy()
+    monkeypatch.setattr(open_catalog, "configured_open_catalog", lambda: replace(catalog, library=None))
+    assert not source_fetch_state.scores_are_fresh()
+    scheduled_sync()
     monkeypatch.setattr(open_catalog, "configured_open_catalog", lambda: None)
     assert not source_fetch_state.scores_are_fresh()
     scheduled_sync()
     assert source_fetch_state.scores_are_fresh()
-    assert len(scored) == 5
+    assert len(scored) == 6
 
 
 def test_failed_scoring_is_retried_by_the_next_sync(feed, scored, monkeypatch) -> None:

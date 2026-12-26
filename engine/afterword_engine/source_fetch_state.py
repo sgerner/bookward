@@ -116,7 +116,7 @@ def _score_policy() -> str:
     from .book_reference import REFERENCE_SHA256, configured_book_reference
     from .config import settings
     from .llm_scoring import configured_prediction_policy
-    from .open_catalog import CATALOG_SHA256, configured_open_catalog
+    from .open_catalog import CATALOG_SHA256, SUBJECTS_SHA256, configured_open_catalog
     from .reader_model import MODEL_SHA256, configured_reader_model
     from .scoring_evidence import SCORING_POLICY_VERSION
 
@@ -127,8 +127,10 @@ def _score_policy() -> str:
             versions.append(REFERENCE_SHA256)
             if configured_reader_model() is not None:
                 versions.append(MODEL_SHA256)
-        if configured_open_catalog() is not None:
+        if (catalog := configured_open_catalog()) is not None:
             versions.append(CATALOG_SHA256)
+            if catalog.library is not None:
+                versions.append(SUBJECTS_SHA256)
     return ":".join(versions)
 
 

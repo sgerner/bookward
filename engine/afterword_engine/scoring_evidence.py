@@ -436,11 +436,12 @@ def build_scoring_batch_evidence(
             )
         rated_read_snapshots = _TrackedList(rated_read_snapshots_list, state=raw_state)
         from .book_reference import REFERENCE_SHA256
-        from .open_catalog import CATALOG_SHA256
+        from .open_catalog import CATALOG_SHA256, SUBJECTS_SHA256
         from .reader_model import MODEL_SHA256
         has_reference = False
         has_calibration = False
         has_catalog = False
+        has_library = False
         candidate_snapshots_list: list[dict[str, Any]] = []
         for idx, item in enumerate(candidate_items):
             if in_worker and idx and idx % 64 == 0:
@@ -459,6 +460,7 @@ def build_scoring_batch_evidence(
                 has_calibration |= "v5_points" in signal
             if isinstance(interest, Mapping):
                 has_catalog |= interest.get("catalog") is True
+                has_library |= interest.get("library") is True
             candidate_snapshots_list.append(
                 _snapshot(item, CANDIDATE_FIELDS, state=raw_state)
             )
@@ -779,6 +781,7 @@ def build_scoring_batch_evidence(
                 "book_reference_sha256": REFERENCE_SHA256 if has_reference else None,
                 "reader_model_sha256": MODEL_SHA256 if has_calibration else None,
                 "open_catalog_sha256": CATALOG_SHA256 if has_catalog else None,
+                "library_subjects_sha256": SUBJECTS_SHA256 if has_library else None,
                 "runtime_code_id": lineage["runtime_code_id"],
                 "source_hashes": lineage["source_hashes"],
                 "deployment_build_id": deployment_build_id,

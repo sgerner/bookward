@@ -158,7 +158,7 @@ def test_build_is_sorted_subject_only_deduplicated_and_byte_deterministic(tmp_pa
     assert first["source_rows"] == 42
     assert second["source_rows"] == first["source_rows"] + 1
     with np.load(first_output, allow_pickle=False) as archive:
-        assert archive.files == ["keys", "labels", "topics"]
+        assert archive.files == ["keys", "labels", "topics", "cue_keys", "cue_labels", "cue_weights"]
         keys, labels, topics = archive["keys"], archive["labels"], archive["topics"]
         assert keys.dtype == np.dtype("<u8")
         assert labels.dtype == np.dtype("<u2")
@@ -217,3 +217,18 @@ def test_hash_collisions_are_rejected_before_output(monkeypatch, tmp_path, colli
     with pytest.raises(ValueError, match=match):
         builder.build_library_subjects(source, output, expected_source_sha256=_digest(source))
     assert not output.exists()
+
+def test_associations_require_several_distinct_books_and_lift_over_other_titles():
+    source = [(f"Volume {i}\x1fB. Writer {i}", [1]) for i in range(100)]
+    source.extend((f"Unicorn adventure {i}\x1fWillow Pool", [1, 2]) for i in range(8))
+    source.extend((f"Seahorse {i}\x1fBrief Series", [3]) for i in range(2))
+    values = builder._topic_associations(source)
+    other = builder._topic_associations(reversed(source))
+    assert all(np.array_equal(array, other[key]) for key, array in values.items())
+    keys = values["cue_keys"].tolist()
+    assert catalog_key("author:Willow Pool") in keys
+    assert catalog_key("word:unicorn") in keys
+    assert catalog_key("word:seahorse") not in keys
+    assert catalog_key("author:Brief Series") not in keys
+    assert set(values["cue_labels"].reshape(-1)) == {0, 2}
+    assert np.array_equal(values["cue_labels"] != 0, values["cue_weights"] > 0)
