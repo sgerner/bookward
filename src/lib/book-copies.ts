@@ -4,6 +4,14 @@ import {
   type BookFormat,
 } from "./book-format.js";
 import {
+  normalizeCallNumber,
+  normalizeDdc,
+  normalizeLcc,
+  parseCallNumberPayload,
+  parseDdcPayload,
+  parseLccPayload,
+} from "./call-numbers.js";
+import {
   normalizeAcquiredAt,
   normalizeAcquisitionSource,
   normalizeCopyCondition,
@@ -33,6 +41,9 @@ export type BookCopy = {
   book_format: BookFormat | null;
   isbn: string | null;
   shelf_location: string | null;
+  ddc: string | null;
+  lcc: string | null;
+  call_number: string | null;
   acquisition_source: string | null;
   acquired_at: string | null;
   purchase_price: string | null;
@@ -49,6 +60,9 @@ export type BookCopyInput = {
   book_format?: BookFormat | null;
   isbn?: string | null;
   shelf_location?: string | null;
+  ddc?: string | null;
+  lcc?: string | null;
+  call_number?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
@@ -63,6 +77,11 @@ export type BookCopySyncSummary = {
   book_format?: BookFormat | null;
   isbn?: string | null;
   shelf_location?: string | null;
+  work_ddc?: string | null;
+  work_lcc?: string | null;
+  ddc?: string | null;
+  lcc?: string | null;
+  call_number?: string | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
@@ -165,6 +184,21 @@ export function parseBookCopyPayload(
     if (!parsed.ok) return parsed;
     output.shelf_location = parsed.value;
   }
+  if ("ddc" in record && record.ddc !== undefined) {
+    const parsed = parseDdcPayload(record.ddc);
+    if (!parsed.ok) return parsed;
+    output.ddc = parsed.value;
+  }
+  if ("lcc" in record && record.lcc !== undefined) {
+    const parsed = parseLccPayload(record.lcc);
+    if (!parsed.ok) return parsed;
+    output.lcc = parsed.value;
+  }
+  if ("call_number" in record && record.call_number !== undefined) {
+    const parsed = parseCallNumberPayload(record.call_number);
+    if (!parsed.ok) return parsed;
+    output.call_number = parsed.value;
+  }
   if ("acquisition_source" in record && record.acquisition_source !== undefined) {
     const parsed = parseAcquisitionSourcePayload(record.acquisition_source);
     if (!parsed.ok) return parsed;
@@ -224,6 +258,9 @@ export function normalizeBookCopy(value: unknown): BookCopy | null {
     book_format: normalizeBookFormat(record.book_format),
     isbn: normalizeCopyIsbn(record.isbn),
     shelf_location: normalizeShelfLocation(record.shelf_location),
+    ddc: normalizeDdc(record.ddc),
+    lcc: normalizeLcc(record.lcc),
+    call_number: normalizeCallNumber(record.call_number),
     acquisition_source: normalizeAcquisitionSource(record.acquisition_source),
     acquired_at: normalizeAcquiredAt(record.acquired_at),
     purchase_price: normalizePurchasePrice(record.purchase_price),

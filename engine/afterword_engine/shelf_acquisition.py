@@ -68,10 +68,6 @@ _ISO_PREFIX_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$")
 SHELF_LOCATION_CSV_HEADERS: tuple[str, ...] = (
     "shelf location",
     "shelf_location",
-    "call number",
-    "call_number",
-    "call #",
-    "call#",
     "position",
     "bookcase",
     "location",

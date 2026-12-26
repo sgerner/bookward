@@ -22,8 +22,17 @@ from .book_components import (
     fetch_components_by_candidate_ids,
     fetch_components_by_read_ids,
 )
+from .book_copies import (
+    fetch_copies_by_candidate_ids,
+    fetch_copies_by_read_ids,
+)
 from .book_format import normalize_book_format
 from .book_quotes import format_quote_location, format_quotes_for_csv
+from .call_numbers import (
+    normalize_ddc,
+    normalize_lcc,
+    resolve_effective_classification,
+)
 from .database import (
     connect,
     fetch_book_quotes_map,
@@ -105,6 +114,9 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Copy Condition",
     "Inventory Status",
     "Last Verified At",
+    "DDC",
+    "LCC",
+    "Call Number",
     "Moods",
     "Pace",
     "Awards",
@@ -397,6 +409,25 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         read_components_map = (
             fetch_components_by_read_ids(con, read_ids) if read_ids else {}
         )
+        read_copies_map = (
+            fetch_copies_by_read_ids(con, read_ids) if read_ids else {}
+        )
+        read_work_class_map: dict[int, tuple[str | None, str | None]] = {}
+        if read_ids:
+            rm_cols = {
+                str(r[1])
+                for r in con.execute("PRAGMA table_info(read_metadata)").fetchall()
+            }
+            if "ddc" in rm_cols and "lcc" in rm_cols:
+                placeholders = ",".join("?" for _ in read_ids)
+                for mrow in con.execute(
+                    f"SELECT read_id, ddc, lcc FROM read_metadata WHERE read_id IN ({placeholders})",
+                    read_ids,
+                ).fetchall():
+                    read_work_class_map[int(mrow["read_id"])] = (
+                        normalize_ddc(mrow["ddc"]),
+                        normalize_lcc(mrow["lcc"]),
+                    )
 
         reads_payload: list[dict[str, Any]] = []
         for item in read_rows:
@@ -424,6 +455,12 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 }
                 for quote in raw_quotes
             ]
+            work_ddc, work_lcc = read_work_class_map.get(read_id, (None, None))
+            effective_class = resolve_effective_classification(
+                read_copies_map.get(read_id),
+                work_ddc=work_ddc,
+                work_lcc=work_lcc,
+            )
             reads_payload.append(
                 {
                     "title": str(item["title"] or ""),
@@ -467,6 +504,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "last_verified_at": normalize_last_verified_at(
                         item["last_verified_at"]
                     ),
+                    "ddc": effective_class["ddc"],
+                    "lcc": effective_class["lcc"],
+                    "call_number": effective_class["call_number"],
                     "created_at": str(item["created_at"] or ""),
                     "completions": completions,
                     "quotes": quotes,
@@ -512,57 +552,91 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             if shortlist_ids
             else {}
         )
+        shortlist_copies_map = (
+            fetch_copies_by_candidate_ids(con, shortlist_ids)
+            if shortlist_ids
+            else {}
+        )
+        cq_cols = {
+            str(r[1])
+            for r in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
+        }
+        has_cq_class = "ddc" in cq_cols and "lcc" in cq_cols
+        shortlist_work_class_map: dict[int, tuple[str | None, str | None]] = {}
+        if shortlist_ids and has_cq_class:
+            placeholders = ",".join("?" for _ in shortlist_ids)
+            for qrow in con.execute(
+                f"SELECT candidate_id, ddc, lcc FROM candidate_quality WHERE candidate_id IN ({placeholders})",
+                shortlist_ids,
+            ).fetchall():
+                shortlist_work_class_map[int(qrow["candidate_id"])] = (
+                    normalize_ddc(qrow["ddc"]),
+                    normalize_lcc(qrow["lcc"]),
+                )
 
-        shortlist_payload: list[dict[str, Any]] = [
-            {
-                "title": str(item["title"] or ""),
-                "author": str(item["author"] or ""),
-                "narrator": normalize_contributor_credit(item["narrator"]),
-                "translator": normalize_contributor_credit(item["translator"]),
-                "original_language": normalize_original_language(
-                    item["original_language"]
-                ),
-                "country": normalize_country(item["country"]),
-                "status": str(item["status"] or ""),
-                "note": str(item["note"] or ""),
-                "content_warnings": _clean_optional_str(item["content_warnings"]),
-                "tags": parse_stored_personal_tags(item["tags"]),
-                "page_count": _normalize_positive_int(item["page_count"]),
-                "audio_minutes": _normalize_positive_int(item["audio_minutes"]),
-                "release_date": _clean_optional_str(item["release_date"]),
-                "source_url": str(item["source_url"] or ""),
-                "shortlist_position": _normalize_positive_int(
-                    item["shortlist_position"]
-                ),
-                "isbn": _preferred_isbn(item["isbn13"], item["isbn10"]),
-                "owned": bool(item["owned"]),
-                "book_format": normalize_book_format(item["book_format"]),
-                "moods": parse_stored_moods(item["moods"]),
-                "pace": normalize_pace(item["pace"]),
-                "shelf_location": normalize_shelf_location(item["shelf_location"]),
-                "acquisition_source": normalize_acquisition_source(
-                    item["acquisition_source"]
-                ),
-                "acquired_at": normalize_acquired_at(item["acquired_at"]),
-                "purchase_price": normalize_purchase_price(item["purchase_price"]),
-                "recommended_by": normalize_recommended_by(item["recommended_by"]),
-                "copy_condition": normalize_copy_condition(item["copy_condition"]),
-                "inventory_status": normalize_inventory_status(item["inventory_status"]),
-                "last_verified_at": normalize_last_verified_at(item["last_verified_at"]),
-                "updated_at": str(item["updated_at"] or ""),
-                "lists": candidate_list_memberships.get(int(item["id"]), []),
-                "active_loan": _format_export_active_loan(
-                    shortlist_loans_map.get(int(item["id"]))
-                ),
-                "awards": _format_export_awards(
-                    shortlist_awards_map.get(int(item["id"]))
-                ),
-                "components": _format_export_components(
-                    shortlist_components_map.get(int(item["id"]))
-                ),
-            }
-            for item in shortlist_rows
-        ]
+        shortlist_payload: list[dict[str, Any]] = []
+        for item in shortlist_rows:
+            cid = int(item["id"])
+            sl_work_ddc, sl_work_lcc = shortlist_work_class_map.get(cid, (None, None))
+            sl_class = resolve_effective_classification(
+                shortlist_copies_map.get(cid),
+                work_ddc=sl_work_ddc,
+                work_lcc=sl_work_lcc,
+            )
+            shortlist_payload.append(
+                {
+                    "title": str(item["title"] or ""),
+                    "author": str(item["author"] or ""),
+                    "narrator": normalize_contributor_credit(item["narrator"]),
+                    "translator": normalize_contributor_credit(item["translator"]),
+                    "original_language": normalize_original_language(
+                        item["original_language"]
+                    ),
+                    "country": normalize_country(item["country"]),
+                    "status": str(item["status"] or ""),
+                    "note": str(item["note"] or ""),
+                    "content_warnings": _clean_optional_str(item["content_warnings"]),
+                    "tags": parse_stored_personal_tags(item["tags"]),
+                    "page_count": _normalize_positive_int(item["page_count"]),
+                    "audio_minutes": _normalize_positive_int(item["audio_minutes"]),
+                    "release_date": _clean_optional_str(item["release_date"]),
+                    "source_url": str(item["source_url"] or ""),
+                    "shortlist_position": _normalize_positive_int(
+                        item["shortlist_position"]
+                    ),
+                    "isbn": _preferred_isbn(item["isbn13"], item["isbn10"]),
+                    "owned": bool(item["owned"]),
+                    "book_format": normalize_book_format(item["book_format"]),
+                    "moods": parse_stored_moods(item["moods"]),
+                    "pace": normalize_pace(item["pace"]),
+                    "shelf_location": normalize_shelf_location(item["shelf_location"]),
+                    "acquisition_source": normalize_acquisition_source(
+                        item["acquisition_source"]
+                    ),
+                    "acquired_at": normalize_acquired_at(item["acquired_at"]),
+                    "purchase_price": normalize_purchase_price(item["purchase_price"]),
+                    "recommended_by": normalize_recommended_by(item["recommended_by"]),
+                    "copy_condition": normalize_copy_condition(item["copy_condition"]),
+                    "inventory_status": normalize_inventory_status(
+                        item["inventory_status"]
+                    ),
+                    "last_verified_at": normalize_last_verified_at(
+                        item["last_verified_at"]
+                    ),
+                    "ddc": sl_class["ddc"],
+                    "lcc": sl_class["lcc"],
+                    "call_number": sl_class["call_number"],
+                    "updated_at": str(item["updated_at"] or ""),
+                    "lists": candidate_list_memberships.get(cid, []),
+                    "active_loan": _format_export_active_loan(
+                        shortlist_loans_map.get(cid)
+                    ),
+                    "awards": _format_export_awards(shortlist_awards_map.get(cid)),
+                    "components": _format_export_components(
+                        shortlist_components_map.get(cid)
+                    ),
+                }
+            )
 
         decision_query = (
             "SELECT c.id, c.title, c.author, c.status, c.note, c.content_warnings, c.tags, c.page_count, c.audio_minutes, "
@@ -607,11 +681,32 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         decision_components_map = (
             fetch_components_by_candidate_ids(con, decision_ids) if decision_ids else {}
         )
+        decision_copies_map = (
+            fetch_copies_by_candidate_ids(con, decision_ids) if decision_ids else {}
+        )
+        decision_work_class_map: dict[int, tuple[str | None, str | None]] = {}
+        if decision_ids and has_cq_class:
+            placeholders = ",".join("?" for _ in decision_ids)
+            for qrow in con.execute(
+                f"SELECT candidate_id, ddc, lcc FROM candidate_quality WHERE candidate_id IN ({placeholders})",
+                decision_ids,
+            ).fetchall():
+                decision_work_class_map[int(qrow["candidate_id"])] = (
+                    normalize_ddc(qrow["ddc"]),
+                    normalize_lcc(qrow["lcc"]),
+                )
 
         decisions_payload: list[dict[str, Any]] = []
         for item in decision_rows:
             decision_status = str(item["status"] or "")
             is_dnf = decision_status == "dnf"
+            dcid = int(item["id"])
+            dec_work_ddc, dec_work_lcc = decision_work_class_map.get(dcid, (None, None))
+            dec_class = resolve_effective_classification(
+                decision_copies_map.get(dcid),
+                work_ddc=dec_work_ddc,
+                work_lcc=dec_work_lcc,
+            )
             decisions_payload.append(
                 {
                     "title": str(item["title"] or ""),
@@ -647,7 +742,10 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                         item["last_verified_at"]
                     ),
                     "decision_at": str(item["decision_at"] or ""),
-                    "lists": candidate_list_memberships.get(int(item["id"]), []),
+                    "lists": candidate_list_memberships.get(dcid, []),
+                    "ddc": dec_class["ddc"],
+                    "lcc": dec_class["lcc"],
+                    "call_number": dec_class["call_number"],
                     "content_warnings": _clean_optional_str(item["content_warnings"]),
                     "dnf_reason": (
                         normalize_dnf_reason(item["dnf_reason"]) if is_dnf else None
@@ -913,6 +1011,9 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("copy_condition") or "")),
                 neutralize_csv_cell(str(item.get("inventory_status") or "")),
                 neutralize_csv_cell(str(item.get("last_verified_at") or "")),
+                neutralize_csv_cell(str(item.get("ddc") or "")),
+                neutralize_csv_cell(str(item.get("lcc") or "")),
+                neutralize_csv_cell(str(item.get("call_number") or "")),
                 neutralize_csv_cell(", ".join(item.get("moods") or ())),
                 neutralize_csv_cell(str(item.get("pace") or "")),
                 neutralize_csv_cell(format_awards_for_csv(item.get("awards"))),
@@ -961,6 +1062,9 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("copy_condition") or "")),
                 neutralize_csv_cell(str(item.get("inventory_status") or "")),
                 neutralize_csv_cell(str(item.get("last_verified_at") or "")),
+                neutralize_csv_cell(str(item.get("ddc") or "")),
+                neutralize_csv_cell(str(item.get("lcc") or "")),
+                neutralize_csv_cell(str(item.get("call_number") or "")),
                 neutralize_csv_cell(", ".join(item.get("moods") or ())),
                 neutralize_csv_cell(str(item.get("pace") or "")),
                 neutralize_csv_cell(format_awards_for_csv(item.get("awards"))),
@@ -1014,6 +1118,9 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("copy_condition") or "")),
                 neutralize_csv_cell(str(item.get("inventory_status") or "")),
                 neutralize_csv_cell(str(item.get("last_verified_at") or "")),
+                neutralize_csv_cell(str(item.get("ddc") or "")),
+                neutralize_csv_cell(str(item.get("lcc") or "")),
+                neutralize_csv_cell(str(item.get("call_number") or "")),
                 neutralize_csv_cell(", ".join(item.get("moods") or ())),
                 neutralize_csv_cell(str(item.get("pace") or "")),
                 neutralize_csv_cell(format_awards_for_csv(item.get("awards"))),

@@ -3900,6 +3900,13 @@
         ...("shelf_location" in payload
           ? { shelf_location: payload.shelf_location ?? null }
           : {}),
+        ...("work_ddc" in payload ? { work_ddc: payload.work_ddc ?? null } : {}),
+        ...("work_lcc" in payload ? { work_lcc: payload.work_lcc ?? null } : {}),
+        ...("ddc" in payload ? { ddc: payload.ddc ?? null } : {}),
+        ...("lcc" in payload ? { lcc: payload.lcc ?? null } : {}),
+        ...("call_number" in payload
+          ? { call_number: payload.call_number ?? null }
+          : {}),
         ...("acquisition_source" in payload
           ? { acquisition_source: payload.acquisition_source ?? null }
           : {}),
@@ -7749,6 +7756,9 @@
         <option value="rating_low">Lowest rating</option>
         <option value="title">Title A–Z</option>
         <option value="author">Author A–Z</option>
+        <option value="ddc">Dewey (DDC)</option>
+        <option value="lcc">Library of Congress (LCC)</option>
+        <option value="call_number">Call number</option>
       </LabeledSelect>
     </div>
     <div class="mb-5 flex flex-wrap items-center gap-2">
@@ -9764,6 +9774,11 @@
                 copyCount={item.copy_count ?? (item.copies?.length ?? 0)}
                 bookFormat={readFormat || null}
                 isbn={item.isbn ?? null}
+                workDdc={item.work_ddc ?? null}
+                workLcc={item.work_lcc ?? null}
+                effectiveDdc={item.ddc ?? null}
+                effectiveLcc={item.lcc ?? null}
+                effectiveCallNumber={item.call_number ?? null}
                 copiesPending={pendingReadCopyIds.has(item.id)}
                 copiesError={readCopyErrors[item.id] ?? ""}
                 onCreateCopy={(input) => createReadCopy(item, input)}
