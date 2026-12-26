@@ -1,11 +1,14 @@
 import json
 from pathlib import Path
+import sqlite3
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from afterword_engine import llm_reranker
+from afterword_engine import pairwise_cache
 from afterword_engine.config import settings
+from afterword_engine.database import initialize
 
 
 def _candidates() -> list[dict[str, object]]:
@@ -163,6 +166,33 @@ def test_pairwise_apply_rejects_stale_order_and_over_gap_swaps() -> None:
     assert [item["id"] for item in unchanged] == [item["id"] for item in far_apart]
 
 
+def test_pairwise_local_request_caps_output_without_changing_other_modes(monkeypatch) -> None:
+    requests: list[dict[str, object]] = []
+
+    def fake_send(**kwargs):
+        requests.append(kwargs)
+        return {"comparisons": []}
+
+    monkeypatch.setattr(llm_reranker, "send_pinned_llm_json_request", fake_send)
+    messages = [{"role": "user", "content": "{}"}]
+    kind, comparisons = llm_reranker._dispatch_chat_completion_payload(
+        "http://localhost:11434",
+        "",
+        "qwen2.5:7b",
+        messages,
+        mode="ollama",
+        max_output_tokens=llm_reranker.PAIRWISE_MAX_OUTPUT_TOKENS,
+    )
+    assert kind == "pairwise" and not comparisons
+    assert requests[0]["json_body"]["options"]["num_predict"] == 768
+    assert requests[0]["fallback_json_body"]["options"]["num_predict"] == 768
+
+    llm_reranker._dispatch_chat_completion_payload(
+        "http://localhost:11434", "", "qwen2.5:7b", messages, mode="ollama"
+    )
+    assert "num_predict" not in requests[1]["json_body"]["options"]
+
+
 def test_pairwise_cache_ignores_score_jitter_and_uses_one_local_call(monkeypatch, tmp_path) -> None:
     llm_reranker.clear_llm_rerank_cache()
     monkeypatch.setattr(settings, "llm_pairwise_enabled", True)
@@ -234,6 +264,114 @@ def test_pairwise_cache_ignores_score_jitter_and_uses_one_local_call(monkeypatch
     llm_reranker.clear_llm_rerank_cache()
 
 
+def test_pairwise_durable_cache_writes_only_in_background_and_replays_after_restart(
+    monkeypatch, tmp_path
+) -> None:
+    llm_reranker.clear_llm_rerank_cache()
+    monkeypatch.setattr(settings, "db", str(tmp_path / "pairwise-durable.sqlite3"))
+    initialize(seed_demo=False)
+    monkeypatch.setattr(settings, "llm_pairwise_enabled", True)
+    monkeypatch.setattr(settings, "llm_rerank_enabled", True)
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "localhost")
+    candidates = _candidates()
+    reads = [{"title": "Enjoyed Novel", "author": "Reader Favorite", "rating": 5.0}]
+    calls: list[list[dict[str, str]]] = []
+
+    def fake_request(_url, _key, _model, _timeout, messages, *_args, **_kwargs):
+        calls.append(messages)
+        payload = json.loads(messages[1]["content"])
+        first_pair = payload["comparisons"][0]["comparison_id"].removesuffix("_forward")
+        decisions = []
+        for comparison in payload["comparisons"]:
+            choice = "uncertain"
+            if comparison["comparison_id"] == f"{first_pair}_forward":
+                choice = "B"
+            elif comparison["comparison_id"] == f"{first_pair}_reverse":
+                choice = "A"
+            decisions.append(
+                {"comparison_id": comparison["comparison_id"], "choice": choice, "reason": ""}
+            )
+        return "pairwise", decisions
+
+    class ImmediateExecutor:
+        @staticmethod
+        def submit(callback):
+            callback()
+
+    monkeypatch.setattr(llm_reranker, "_request_rerank_payload", fake_request)
+    db_path = tmp_path / "pairwise-durable.sqlite3"
+    original_store = pairwise_cache.store
+    attempted_stores: list[Path] = []
+
+    def observe_store(path, *args, **kwargs):
+        attempted_stores.append(Path(path))
+        return False
+
+    monkeypatch.setattr(pairwise_cache, "store", observe_store)
+    direct, direct_diag = llm_reranker.rerank_with_llm_sync(
+        reads,
+        candidates,
+        profile_id="pairwise-durable-test",
+        database_path=db_path,
+        mode="ollama",
+        api_url="http://localhost:11434",
+        api_key="",
+        model="qwen2.5:7b",
+        rerank_enabled=True,
+        allowed_hosts={"localhost"},
+    )
+    assert direct_diag["applied"] is True
+    assert not attempted_stores
+    with sqlite3.connect(db_path) as con:
+        assert con.execute("SELECT count(*) FROM llm_pairwise_cache").fetchone()[0] == 0
+
+    monkeypatch.setattr(pairwise_cache, "store", original_store)
+    monkeypatch.setattr(llm_reranker, "_BACKGROUND_RERANK_EXECUTOR", ImmediateExecutor())
+    llm_reranker.clear_llm_rerank_cache("pairwise-durable-test")
+    base_order, queued_diag = llm_reranker.rerank_with_llm_sync(
+        reads,
+        candidates,
+        profile_id="pairwise-durable-test",
+        database_path=db_path,
+        mode="ollama",
+        api_url="http://localhost:11434",
+        api_key="",
+        model="qwen2.5:7b",
+        rerank_enabled=True,
+        allowed_hosts={"localhost"},
+        background_on_miss=True,
+    )
+    assert queued_diag["queued"] is True
+    assert [item["id"] for item in base_order] == [item["id"] for item in candidates]
+    with sqlite3.connect(db_path) as con:
+        rows = con.execute(
+            "SELECT payload_json FROM llm_pairwise_cache"
+        ).fetchall()
+    assert len(rows) == 1
+    assert "Book " not in rows[0][0] and "Enjoyed Novel" not in rows[0][0]
+
+    llm_reranker.clear_llm_rerank_cache("pairwise-durable-test")
+    jittered = [
+        {**candidate, "score": float(candidate["score"]) + 0.1}
+        for candidate in candidates
+    ]
+    replayed, replay_diag = llm_reranker.rerank_with_llm_sync(
+        reads,
+        jittered,
+        profile_id="pairwise-durable-test",
+        database_path=db_path,
+        mode="ollama",
+        api_url="http://localhost:11434",
+        api_key="",
+        model="qwen2.5:7b",
+        rerank_enabled=True,
+        allowed_hosts={"localhost"},
+    )
+    assert replay_diag["durable_cached"] is True
+    assert len(calls) == 2
+    assert [item["id"] for item in replayed] != [item["id"] for item in jittered]
+
+
 def test_pairwise_fails_closed_outside_allowlisted_local_ollama(monkeypatch) -> None:
     monkeypatch.setattr(settings, "llm_pairwise_enabled", True)
     monkeypatch.setattr(settings, "llm_rerank_enabled", True)
@@ -261,10 +399,19 @@ def test_pairwise_fails_closed_outside_allowlisted_local_ollama(monkeypatch) -> 
     assert llm_reranker._pairwise_config_error(
         mode="ollama",
         api_url="http://localhost:11434",
+        api_key="",
         model="qwen-cloud",
         rerank_enabled=True,
         allowed_hosts={"localhost"},
     ) == "pairwise_cloud_model_blocked"
+    assert llm_reranker._pairwise_config_error(
+        mode="ollama",
+        api_url="http://localhost:11434",
+        api_key="unexpected-key",
+        model="qwen2.5:7b",
+        rerank_enabled=True,
+        allowed_hosts={"localhost"},
+    ) == "pairwise_api_key_not_allowed"
 
     unchanged, local_diag = llm_reranker.rerank_with_llm_sync(
         reads,

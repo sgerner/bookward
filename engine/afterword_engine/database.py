@@ -206,6 +206,7 @@ STRANDED_BOOK_COPIES_BACKFILL_MIGRATION_MARKER = (
 BOOK_COMPONENTS_MIGRATION_VERSION = 87
 PREDICTION_IDENTITY_MIGRATION_VERSION = 88
 CATALOG_RATING_MIGRATION_VERSION = 89
+LLM_PAIRWISE_CACHE_MIGRATION_VERSION = 90
 
 MAX_CONTRIBUTOR_CREDIT_LENGTH = 300
 MIN_AUDIO_MINUTES = 1
@@ -3235,6 +3236,24 @@ MIGRATIONS = [
         """
         ALTER TABLE candidate_quality ADD COLUMN catalog_rating TEXT
             CHECK(catalog_rating IS NULL OR json_valid(catalog_rating));
+        """,
+    ),
+    (
+        LLM_PAIRWISE_CACHE_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS llm_pairwise_cache (
+            cache_key TEXT PRIMARY KEY NOT NULL CHECK(
+                length(cache_key)=64 AND cache_key NOT GLOB '*[^0-9a-f]*'
+            ),
+            restore_epoch INTEGER NOT NULL CHECK(restore_epoch >= 0),
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL CHECK(expires_at > created_at),
+            payload_json TEXT NOT NULL CHECK(
+                length(payload_json) <= 2048 AND json_valid(payload_json)
+            )
+        );
+        CREATE INDEX IF NOT EXISTS idx_llm_pairwise_cache_expiry
+            ON llm_pairwise_cache(expires_at, created_at);
         """,
     ),
 ]
@@ -9835,7 +9854,7 @@ def erase_profile_database(
     from .decision_evidence import purge_recommendation_evidence
     from .llm_reranker import clear_llm_rerank_cache
 
-    clear_llm_rerank_cache(profile_id)
+    clear_llm_rerank_cache(profile_id, clear_durable=True)
     if profile_id != "legacy":
         db_path = profile_database_path(profile_id)
         lock = database_lock(db_path)
@@ -10097,7 +10116,7 @@ def reset_profile_history(
 
                 score_job_id = enqueue_job("score", dedupe=True)
             _restrict_database_files()
-    clear_llm_rerank_cache(selected)
+    clear_llm_rerank_cache(selected, clear_durable=True)
     return {
         "reset": True,
         "reads_removed": max(0, int(reads_removed)),

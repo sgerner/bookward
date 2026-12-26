@@ -47,6 +47,7 @@ from .identity import (
     book_row_exact_and_prefix_match_keys,
 )
 from .ranking import insert_ranked_explanation
+from . import pairwise_cache
 from .security import (
     PINNED_MAX_CONNECT_ATTEMPTS,
     is_retryable_connect_error,
@@ -89,6 +90,7 @@ MAX_DISLIKED_READS = 8
 PAIRWISE_VISIBLE_K = 8
 PAIRWISE_MAX_PAIRS = 4
 PAIRWISE_MAX_SCORE_GAP = 2.5
+PAIRWISE_MAX_OUTPUT_TOKENS = 768
 LLM_CIRCUIT_COOLDOWN_SECONDS = 300.0
 
 _KEY_FINGERPRINT_SALT = secrets.token_bytes(16)
@@ -891,8 +893,10 @@ def clear_circuit_breaker(profile_key: str | None = None) -> None:
         _CIRCUIT_BREAKER.pop(target, None)
 
 
-def clear_llm_rerank_cache(profile_id: str | None = None) -> None:
-    """Clear cached LLM rerank entries, cancel pending refreshes, and reset open circuit-breaker state."""
+def clear_llm_rerank_cache(
+    profile_id: str | None = None, *, clear_durable: bool = False
+) -> None:
+    """Clear in-memory rerank state and optionally purge durable pairwise outcomes."""
     with _RERANK_CACHE_LOCK:
         if profile_id is None:
             _RERANK_CACHE_BY_PROFILE.clear()
@@ -919,9 +923,7 @@ def clear_llm_rerank_cache(profile_id: str | None = None) -> None:
             for pending_key in [
                 key for key in _PENDING_RERANKS if key[0] in scopes
             ]:
-                cancelled = _PENDING_RERANKS.pop(pending_key, None)
-                if cancelled is not None:
-                    cancelled.set()
+                _PENDING_RERANKS.pop(pending_key).set()
     with _STATE_LOCK:
         if profile_id is None:
             _CIRCUIT_BREAKER.clear()
@@ -929,6 +931,12 @@ def clear_llm_rerank_cache(profile_id: str | None = None) -> None:
             prefix = f"{profile_id.strip()}::"
             for key in [k for k in _CIRCUIT_BREAKER if k.startswith(prefix)]:
                 _CIRCUIT_BREAKER.pop(key, None)
+    if clear_durable:
+        try:
+            pairwise_cache.clear(_resolve_cache_database_path(profile_id))
+        except Exception:
+            # Durable pairwise cache is optional; settings changes remain safe by key.
+            pass
 
 
 def clear_llm_rerank_state(
@@ -947,10 +955,10 @@ def clear_llm_rerank_state(
         _CIRCUIT_BREAKER.pop(target_breaker, None)
     if profile_key is None:
         active_profile = current_profile_id() or "legacy"
-        clear_llm_rerank_cache(active_profile)
+        clear_llm_rerank_cache(active_profile, clear_durable=True)
     else:
         profile_part = profile_key.split("::", 1)[0]
-        clear_llm_rerank_cache(profile_part)
+        clear_llm_rerank_cache(profile_part, clear_durable=True)
 
 
 def _safe_int(value: object, default: int = 0) -> int:
@@ -1971,6 +1979,23 @@ def apply_pairwise_order_swaps(
 _DEFAULT_PAIRWISE_PROMPT_DATA_FN = _build_pairwise_prompt_data
 
 
+def _pairwise_payload_envelope(
+    candidates: Sequence[Mapping[str, Any]],
+    pairs: Sequence[Mapping[str, Any]],
+    decisions: Sequence[Mapping[str, Any]],
+    *,
+    top_k: int,
+) -> list[dict[str, Any]]:
+    head_ids = [
+        _safe_int(candidate.get("id"), -1)
+        for candidate in candidates[: max(0, int(top_k))]
+    ]
+    return [
+        {"_pairwise_meta": {"head_ids": head_ids, "pairs": [dict(pair) for pair in pairs]}},
+        *[dict(decision) for decision in decisions if isinstance(decision, Mapping)],
+    ]
+
+
 def _prepare_rerank_slate(
     candidates: Sequence[dict[str, Any]], top_k: int
 ) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]], list[dict[str, Any]], dict[int, dict[str, Any]]]:
@@ -2836,6 +2861,7 @@ def _build_cache_key(
     database_path: str | Path | None = None,
     restore_epoch: int | None = None,
     scores_in_slate: bool = True,
+    candidate_content_in_slate: bool = True,
 ) -> str:
     slate_fp = [
         (
@@ -2845,8 +2871,11 @@ def _build_cache_key(
                 if scores_in_slate
                 else ()
             ),
-            str(c.get("title") or ""),
-            str(c.get("author") or ""),
+            *(
+                (str(c.get("title") or ""), str(c.get("author") or ""))
+                if candidate_content_in_slate
+                else ()
+            ),
         )
         for c in list(candidates)[: max(1, int(top_k))]
         if isinstance(c, Mapping) and c.get("id") is not None
@@ -2901,6 +2930,7 @@ def _build_cache_key(
         "top_k": int(top_k),
         "max_delta": round(float(max_delta), 4),
         "scores_in_slate": bool(scores_in_slate),
+        "candidate_content_in_slate": bool(candidate_content_in_slate),
         "messages": list(messages),
         "slate": slate_fp,
         "reads": reads_fp,
@@ -3509,11 +3539,18 @@ def _dispatch_chat_completion_payload(
     allowed_hosts: set[str] | None = None,
     mode: str = "",
     sanitize_payload_error: bool = False,
+    max_output_tokens: int | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     resolved_mode = normalize_llm_rerank_mode(mode, allow_blank=True)
     adapter = get_llm_reranker_adapter(resolved_mode, allow_blank=True)
     key = str(api_key or "").strip()
     strict_body, plain_body = adapter.build_chat_request_bodies(model=model, messages=messages)
+    if resolved_mode == "ollama" and max_output_tokens is not None:
+        output_cap = max(1, min(4096, int(max_output_tokens)))
+        for body in (strict_body, plain_body):
+            options = body.get("options")
+            if isinstance(options, dict):
+                options["num_predict"] = output_cap
     parsed = send_pinned_llm_json_request(
         method="POST",
         api_url=api_url,
@@ -3641,6 +3678,7 @@ def _pairwise_config_error(
     *,
     mode: str,
     api_url: str,
+    api_key: str,
     model: str,
     rerank_enabled: bool | None,
     allowed_hosts: set[str] | None,
@@ -3657,6 +3695,8 @@ def _pairwise_config_error(
         return "reranker_disabled"
     if normalize_llm_rerank_mode(mode, allow_blank=True) != "ollama":
         return "pairwise_requires_ollama"
+    if str(api_key or "").strip():
+        return "pairwise_api_key_not_allowed"
     model_id = str(model or "").strip().casefold()
     if model_id.endswith(("-cloud", ":cloud")):
         return "pairwise_cloud_model_blocked"
@@ -3734,6 +3774,7 @@ def _prepare_rerank_cache_lookup(
         config_error = _pairwise_config_error(
             mode=norm_mode,
             api_url=resolved_url,
+            api_key=key,
             model=chosen_model,
             rerank_enabled=rerank_enabled,
             allowed_hosts=allowed_hosts,
@@ -3809,6 +3850,7 @@ def _prepare_rerank_cache_lookup(
         database_path=db_path,
         restore_epoch=restore_epoch,
         scores_in_slate=not pairwise_mode,
+        candidate_content_in_slate=not pairwise_mode,
     )
     if epoch_current:
         cached_hit = _cache_get(scope, cache_key)
@@ -3825,6 +3867,50 @@ def _prepare_rerank_cache_lookup(
                     "restore_epoch": restore_epoch,
                 },
             ), None
+        if pairwise_mode and _recorded_db_restore_epoch(db_path) <= restore_epoch:
+            durable_payload = pairwise_cache.load(
+                db_path,
+                cache_key,
+                restore_epoch=restore_epoch,
+            )
+            if durable_payload is not None:
+                durable_decisions = pairwise_cache.decisions_for_pairs(
+                    pairwise_pairs, durable_payload
+                )
+                if durable_decisions is not None:
+                    durable_items = _pairwise_payload_envelope(
+                        safe_candidates,
+                        pairwise_pairs,
+                        durable_decisions,
+                        top_k=k,
+                    )
+                    reranked, diag = _apply_parsed_payload(
+                        safe_candidates,
+                        "pairwise",
+                        durable_items,
+                        top_k=k,
+                        max_delta=delta,
+                        cached=True,
+                    )
+                    if diag.get("applied") and _recorded_db_restore_epoch(db_path) <= restore_epoch:
+                        _cache_put(
+                            scope,
+                            cache_key,
+                            "pairwise",
+                            durable_items,
+                            db_path=db_path,
+                            expected_restore_epoch=restore_epoch,
+                        )
+                        return (
+                            reranked,
+                            {
+                                **diag,
+                                "cached": True,
+                                "durable_cached": True,
+                                "cache_key": cache_key,
+                                "restore_epoch": restore_epoch,
+                            },
+                        ), None
     if not strict_url_validation:
         return None, None
     return None, (
@@ -3938,12 +4024,14 @@ def _request_rerank_payload(
     messages: list[dict[str, str]],
     allowed_hosts: set[str] | None = None,
     mode: str = "",
+    max_output_tokens: int | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     provider_started = time.perf_counter()
     try:
         return _dispatch_chat_completion_payload(
             url, key, chosen_model, messages,
             timeout_seconds=timeout, allowed_hosts=allowed_hosts, mode=mode,
+            max_output_tokens=max_output_tokens,
         )
     finally:
         PERFORMANCE_LOGGER.info(
@@ -4005,6 +4093,11 @@ def rerank_with_llm_sync(
 
         def call_provider() -> tuple[str, list[dict[str, Any]]]:
             if norm_mode:
+                output_cap_kwargs = (
+                    {"max_output_tokens": PAIRWISE_MAX_OUTPUT_TOKENS}
+                    if pairwise_pairs
+                    else {}
+                )
                 kind, payload_items = _request_rerank_payload(
                     resolved_url,
                     key,
@@ -4013,6 +4106,7 @@ def rerank_with_llm_sync(
                     messages,
                     allowed_hosts,
                     norm_mode,
+                    **output_cap_kwargs,
                 )
             elif allowed_hosts is None:
                 kind, payload_items = _request_rerank_payload(
@@ -4030,14 +4124,12 @@ def rerank_with_llm_sync(
             if pairwise_pairs:
                 if kind != "pairwise":
                     raise ValueError("Pairwise reranker received a non-pairwise response")
-                head_ids = [
-                    _safe_int(candidate.get("id"), -1)
-                    for candidate in safe_candidates[: max(0, int(k))]
-                ]
-                return "pairwise", [
-                    {"_pairwise_meta": {"head_ids": head_ids, "pairs": pairwise_pairs}},
-                    *payload_items,
-                ]
+                return "pairwise", _pairwise_payload_envelope(
+                    safe_candidates,
+                    pairwise_pairs,
+                    payload_items,
+                    top_k=k,
+                )
             return kind, payload_items
 
         if background_on_miss:
@@ -4088,6 +4180,24 @@ def rerank_with_llm_sync(
                         )
                         if not stored:
                             return
+                        if kind == "pairwise" and pairwise_pairs:
+                            durable_outcomes = pairwise_cache.normalize_decisions(
+                                pairwise_pairs,
+                                payload_items[1:],
+                            )
+                            if (
+                                durable_outcomes["pairs"]
+                                and not cancelled.is_set()
+                                and _recorded_db_restore_epoch(db_path)
+                                <= expected_restore_epoch
+                            ):
+                                pairwise_cache.store(
+                                    db_path,
+                                    cache_key,
+                                    durable_outcomes,
+                                    restore_epoch=expected_restore_epoch,
+                                    cancelled=cancelled,
+                                )
                     if (
                         on_background_result is not None
                         and not cancelled.is_set()
