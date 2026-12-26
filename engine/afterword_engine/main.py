@@ -644,6 +644,7 @@ from .quality import (
     _projected_verified_identity_row,
     active_decision_identity_index,
     suppressed_shelf_identity_index,
+    with_read_candidate_isbns,
 )
 from . import llm_reranker
 from .llm_scoring import (
@@ -15596,7 +15597,8 @@ def _load_recommendation_read_context(connection=None):
         if "no such table: read_metadata" not in str(exc).casefold():
             raise
         read_metadata_rows = []
-    return _cached_recommendation_read_context(read_rows, read_metadata_rows)
+    index, projected = _cached_recommendation_read_context(read_rows, read_metadata_rows)
+    return with_read_candidate_isbns(index, connection), projected
 
 
 def _shortlist_matches_keys(
