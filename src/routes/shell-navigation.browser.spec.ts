@@ -7,6 +7,7 @@ import {
 
 describe("shell navigation, reactive $app/state, root layout mounting, chunk retries, and live reader ARIA primitives", () => {
   let session: CdpBrowserSession;
+  let bundle: Awaited<ReturnType<typeof compileSvelteClientBundle>>;
 
   beforeAll(async () => {
     const chunkFaultPlugin: Plugin = {
@@ -23,7 +24,7 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
       },
     };
 
-    const bundle = await compileSvelteClientBundle({
+    bundle = await compileSvelteClientBundle({
       entryFile: "src/routes/__virtual_shell_navigation_entry.svelte.ts",
       plugins: [chunkFaultPlugin],
       files: {
@@ -165,6 +166,7 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
                 last_delivery: null,
               },
               api_tokens: [],
+              muted_genres: [{ key: "fantasy", name: "Fantasy" }],
             },
             initialSourcesView: null,
             initialSettingsView: null,
@@ -687,6 +689,169 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
       });
     } finally {
       await profileSession.close();
+    }
+  });
+
+  it("routes Discover muted-genre and semantic-search Settings links to their target tabs and focuses each section", async () => {
+    const jumpSession = await CdpBrowserSession.launch(
+      {
+        width: 1280,
+        height: 900,
+      },
+      {
+        onRequest: (req) => {
+          const url = req.url;
+          if (url.pathname === "/api/recommendations") {
+            const isSemantic = url.searchParams.get("search_mode") === "semantic";
+            return {
+              status: 200,
+              body: JSON.stringify({
+                items: [],
+                has_more: false,
+                recommendation_run_id: "run-shell-1001",
+                ...(isSemantic
+                  ? {
+                      semantic_search: {
+                        requested_mode: "semantic",
+                        effective_mode: "literal",
+                        status: "fallback",
+                        reason: "unsupported_backend",
+                      },
+                    }
+                  : {}),
+              }),
+            };
+          }
+          return null;
+        },
+      },
+    );
+    try {
+      await jumpSession.loadBundle(bundle);
+      const result = await jumpSession.evaluate<{
+        mutedNoticeVisible: boolean;
+        mutedJump: {
+          activeView: string | null;
+          preferencesTabSelected: string | null;
+          libraryTabSelected: string | null;
+          mutedGenresHidden: boolean;
+          mutedGenresTabIndex: string | null;
+          activeElementId: string | null;
+        };
+        embeddingJump: {
+          activeView: string | null;
+          recommendationsTabSelected: string | null;
+          embeddingFormHidden: boolean;
+          embeddingTabIndex: string | null;
+          activeElementId: string | null;
+        };
+      }>(`(async () => {
+        await window.__goto("/?genre=Fantasy", { shallow: true });
+        window.__flush();
+        for (let i = 0; i < 40 && !document.querySelector("[data-muted-genre-filter-notice]"); i++) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        const notice = document.querySelector("[data-muted-genre-filter-notice]");
+        const mutedNoticeVisible = Boolean(notice);
+        const manageButton = Array.from(
+          notice?.parentElement?.querySelectorAll("button") ?? [],
+        ).find((btn) => btn.textContent?.includes("Manage in Settings"));
+        if (!(manageButton instanceof HTMLButtonElement)) {
+          throw new Error("Manage in Settings button not found in muted-genre warning banner");
+        }
+        manageButton.click();
+        for (
+          let i = 0;
+          i < 60 &&
+          (document.activeElement?.id !== "muted-genres-settings" ||
+            document.getElementById("settings-tab-preferences")?.getAttribute("aria-selected") !== "true");
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        const mutedSection = document.getElementById("muted-genres-settings");
+        const mutedJump = {
+          activeView: document.querySelector("[data-view]")?.getAttribute("data-view") ?? null,
+          preferencesTabSelected:
+            document.getElementById("settings-tab-preferences")?.getAttribute("aria-selected") ?? null,
+          libraryTabSelected:
+            document.getElementById("settings-tab-library")?.getAttribute("aria-selected") ?? null,
+          mutedGenresHidden: Boolean(mutedSection?.hidden),
+          mutedGenresTabIndex: mutedSection?.getAttribute("tabindex") ?? null,
+          activeElementId: document.activeElement?.id ?? null,
+        };
+
+        await window.__goto("/?view=saved", { shallow: true });
+        window.__flush();
+        for (let i = 0; i < 40 && !document.querySelector("[data-semantic-search-toggle]"); i++) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        const semanticToggle = document.querySelector("[data-semantic-search-toggle]");
+        if (!(semanticToggle instanceof HTMLButtonElement)) {
+          throw new Error("Semantic search toggle not found");
+        }
+        semanticToggle.click();
+        const searchInput = document.querySelector('input[aria-label="Search shortlist"]');
+        if (!(searchInput instanceof HTMLInputElement)) {
+          throw new Error("Shortlist search input not found");
+        }
+        searchInput.value = "space opera";
+        searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+        for (let i = 0; i < 120 && !document.querySelector("[data-semantic-settings-link]"); i++) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        const embeddingLink = document.querySelector("[data-semantic-settings-link]");
+        if (!(embeddingLink instanceof HTMLButtonElement)) {
+          throw new Error("Open Settings button not found in semantic search fallback notice");
+        }
+        embeddingLink.click();
+        for (
+          let i = 0;
+          i < 60 &&
+          (document.activeElement?.id !== "embedding-settings" ||
+            document.getElementById("settings-tab-recommendations")?.getAttribute("aria-selected") !== "true");
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        const embeddingForm = document.getElementById("embedding-settings");
+        const embeddingSection = embeddingForm?.closest("section");
+        const embeddingJump = {
+          activeView: document.querySelector("[data-view]")?.getAttribute("data-view") ?? null,
+          recommendationsTabSelected:
+            document.getElementById("settings-tab-recommendations")?.getAttribute("aria-selected") ?? null,
+          embeddingFormHidden: Boolean(embeddingForm?.hidden || embeddingSection?.hidden),
+          embeddingTabIndex: embeddingForm?.getAttribute("tabindex") ?? null,
+          activeElementId: document.activeElement?.id ?? null,
+        };
+
+        return {
+          mutedNoticeVisible,
+          mutedJump,
+          embeddingJump,
+        };
+      })()`);
+
+      expect(result).toEqual({
+        mutedNoticeVisible: true,
+        mutedJump: {
+          activeView: "settings",
+          preferencesTabSelected: "true",
+          libraryTabSelected: "false",
+          mutedGenresHidden: false,
+          mutedGenresTabIndex: "-1",
+          activeElementId: "muted-genres-settings",
+        },
+        embeddingJump: {
+          activeView: "settings",
+          recommendationsTabSelected: "true",
+          embeddingFormHidden: false,
+          embeddingTabIndex: "-1",
+          activeElementId: "embedding-settings",
+        },
+      });
+    } finally {
+      await jumpSession.close();
     }
   });
 
