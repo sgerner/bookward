@@ -517,6 +517,35 @@ def test_unusable_responses_are_paid_for_but_not_saved(library):
     assert spent() > 0
 
 
+def test_ambiguous_book_numbers_never_replace_another_prediction(library):
+    requests = []
+    # A boolean compares equal to the first book number in Python. Two
+    # predictions for book two conflict, while book three is unambiguous.
+    result = refresh(api(requests, [(True, 5), (2, 1), (3, 4.5), (2, 4)]))
+    assert result["scored"] == 1
+    assert rows("SELECT candidate_id,predicted_rating FROM predicted_ratings WHERE predicted_rating IS NOT NULL") == [
+        {"candidate_id": library["Gamma"], "predicted_rating": 4.5}
+    ]
+    assert refresh(api(requests, []))["skipped"] == "nothing_to_score"
+    assert len(requests) == 1
+
+
+def test_new_rating_without_decision_history_replaces_an_old_save_estimate(library, monkeypatch):
+    with transaction() as con:
+        con.executemany(
+            "INSERT INTO predicted_ratings(candidate_id,predicted_rating,save_chance,model,history_size) "
+            "VALUES(?,2.5,85,?,250)", [(i, MODEL) for i in library.values()],
+        )
+    monkeypatch.setattr(llm_scoring, "MIN_PENDING_BOOKS", 1)
+    requests = []
+    assert refresh(api(requests, [(1, 4.5)]))["scored"] == 1
+    assert "PAST DECISIONS" not in requests[0]["messages"][0]["content"][0]["text"]
+    saved = rows("SELECT predicted_rating,save_chance FROM predicted_ratings ORDER BY candidate_id")
+    assert saved[0] == {"predicted_rating": 4.5, "save_chance": None}
+    # Unanswered requests retain their previous paired estimates.
+    assert saved[1:] == [{"predicted_rating": 2.5, "save_chance": 85}] * 2
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [("anthropic_api_key", ""), ("llm_scoring_model", ""), ("llm_scoring_model", "other")],

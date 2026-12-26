@@ -193,22 +193,32 @@ def parse_predictions(
     text = "".join(block.text for block in response.content if block.type == "text")
     try:
         entries = json.loads(text)["ratings"]
-        predictions = {
-            int(books[entry["n"] - 1]["id"]): (
-                float(entry["rating"]),
-                float(entry["save"]),
-            )
-            for entry in entries
-            if 1 <= entry["n"] <= len(books)
-        }
+        if not isinstance(entries, list):
+            raise ValueError
     except (ValueError, KeyError, TypeError):
         LOGGER.warning("LLM scoring batch returned malformed predictions")
         return {}
-    return {
-        candidate_id: (rating, save)
-        for candidate_id, (rating, save) in predictions.items()
-        if 1 <= rating <= 5 and 0 <= save <= 100
-    }
+    # The schema alone cannot enforce unique book numbers. Ignore ambiguous
+    # positions without losing the usable predictions for the rest of a batch.
+    predictions: dict[int, tuple[float, float | None]] = {}
+    seen: set[int] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        number = entry.get("n")
+        if type(number) is not int or not 1 <= number <= len(books):
+            continue
+        candidate_id = int(books[number - 1]["id"])
+        if number in seen:
+            predictions.pop(candidate_id, None)
+            continue
+        seen.add(number)
+        rating, save = entry.get("rating"), entry.get("save")
+        if type(rating) not in (int, float) or type(save) not in (int, float):
+            continue
+        if 1 <= rating <= 5 and 0 <= save <= 100:
+            predictions[candidate_id] = (float(rating), float(save))
+    return predictions
 
 
 def usage_cost(model: str, usage: Any) -> float:
@@ -341,8 +351,10 @@ def _save_batch(
                 "ON CONFLICT(candidate_id) DO UPDATE SET "
                 "predicted_rating=COALESCE(excluded.predicted_rating,"
                 "CASE WHEN model=excluded.model THEN predicted_rating END),"
-                "save_chance=COALESCE(excluded.save_chance,"
-                "CASE WHEN model=excluded.model THEN save_chance END),model=excluded.model,"
+                # A new rating with no decision history is rating-only.
+                # Preserve the earlier pair only for an unanswered book.
+                "save_chance=CASE WHEN excluded.predicted_rating IS NOT NULL THEN excluded.save_chance "
+                "WHEN model=excluded.model THEN save_chance END,model=excluded.model,"
                 "history_size=excluded.history_size,scored_at=CURRENT_TIMESTAMP",
                 (rating, chance, model, history_size, book["id"], book["title"], book["author"]),
             )
