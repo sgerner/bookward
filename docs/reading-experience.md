@@ -71,3 +71,56 @@ They still contain private reader IDs and preference signals and must be
 protected and deleted with the associated evidence. The module does not persist
 any data. Changing the cue vocabulary or weights requires versioning replay
 artifacts and preserving the original policy.
+
+## Public Books and Kindle coverage check
+
+A follow-up measured the current extractor on the public Books and Kindle
+**development and validation** samples prepared by `stage.py`. It used every
+trial and the existing 40-book candidate pools. The command reads only the four
+named sample files and reports their SHA-256 digests; it does not read the test
+phase or contact a provider:
+
+```bash
+UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/evaluate_experience_coverage.py \
+  "$BW/samples" > "$OUT/experience-coverage.json"
+```
+
+Counts below are reader-work or candidate-pool occurrences, not distinct
+catalog works. `Trial.rows` supplies the served comparison: rated history
+subjects but no history descriptions, and candidate subjects and descriptions.
+The diagnostic adds available catalog descriptions to history; those descriptions
+are not guaranteed to have been available at the historical decision time. It
+is an upper-bound availability probe, not a valid historical deployment replay.
+The public samples do not contain direct reader mood, pace, review-dimension or
+DNF feedback for this test.
+
+| Sample | Readers | History descriptions / works, diagnostic | Candidate descriptions / candidates | Candidate subject cues | Candidate description cues | Diagnostic readers with a repeated history cue |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Books development | 131 | 1,084 / 1,310 | 4,099 / 5,240 | 0 | 6 | 1 |
+| Books validation | 172 | 1,378 / 1,720 | 5,316 / 6,880 | 0 | 4 | 0 |
+| Kindle development | 682 | 5,317 / 6,820 | 18,413 / 27,280 | 0 | 55 | 0 |
+| Kindle validation | 634 | 4,915 / 6,340 | 17,168 / 25,360 | 0 | 43 | 0 |
+
+There were **zero candidate-to-history cue matches and zero nonzero
+adjustments** in all four samples, in both modes; every candidate abstained.
+The diagnostic found history cues on 2, 2, 13 and 12 work occurrences
+respectively, but only the first sample contained any reader with two supported
+history occurrences of a cue. No reader had opposing signed feedback for the
+same cue. The supplied candidate subjects were present for 5,130, 6,728, 27,280
+and 25,360 occurrences respectively, yet none contained an accepted exact
+subject cue.
+
+The raw description phrase scan found 88, 109, 765 and 668 candidate
+occurrences respectively. Of those, 82, 105, 710 and 625 had no accepted
+**description-only** cue. Raw mutually conflicting phrase-family matches
+occurred in 0, 0, 3 and 3 occurrences. These are diagnostic pattern counts,
+not manually verified true or false descriptions: context, negation, quotations,
+ambiguity and the extractor's strict phrase rules can all affect acceptance.
+Catalog prose remains an unverified claim.
+
+The evidence is insufficient for a useful high/low-rating comparison: all
+adjustments were zero, including under the optimistic diagnostic enrichment.
+Keep the module off by default. These samples do not rule out value from direct
+reader fields or different verified sources, but further source-quality and
+coverage work is needed before a prospective or independent-reader utility
+study. Do not relax the extractor merely to improve these coverage counts.
