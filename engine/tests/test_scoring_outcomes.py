@@ -89,6 +89,25 @@ def test_intervals_use_paired_whole_runs_and_withhold_unstable_comparisons(monke
     assert concentrated == audit._summary(rows, {})
 
 
+def test_four_star_threshold_matches_live_and_reconstructed_fractional_ratings(monkeypatch):
+    from afterword_engine.learning import _read_label
+
+    ratings = [1, 2.5, 3, 3.5, 3.75, 4, 4.5, 5, None]
+    rows = [_row(i) for i in range(1, len(ratings) + 1)]
+    monkeypatch.setattr(audit, "load_decision_evidence", lambda con, run, **kw: _run(int(run.split("-")[-1])))
+    scores = {(i, f"private-key-{i}"): (30, 40) for i in range(1, len(rows) + 1)}
+    monkeypatch.setattr(audit, "_batch_scores", lambda *_: (scores, "missing"))
+    for make_label in (lambda value: _read_label({"rating": value}), audit.evaluation._read_label_from_value):
+        for row, rating in zip(rows, ratings, strict=True):
+            label, kind, confidence = make_label(rating)
+            row["observed_outcomes"] = [{
+                "label": label, "label_kind": kind, "confidence": confidence, "attributed_at": "2026-01-09",
+            }]
+        report = audit.compare(None, rows)["rating_4plus"]
+        assert report["positive_impressions"] == 3
+        assert report["negative_impressions"] == 5
+
+
 @pytest.mark.parametrize("problem", [
     "wrong_score", "wrong_identity", "missing_link", "stale", "different_model",
     "changed_rank", "damaged_run", "damaged_batch", "unknown_work",

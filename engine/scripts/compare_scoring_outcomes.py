@@ -142,8 +142,13 @@ def compare(con, rows):
             if facet == "save_vs_pass" and row["label"] == 0.5:
                 excluded[facet]["neutral"] += 1
                 continue
-            # Rating-neutral belongs to the lower class in the 4+ study.
-            row["label"] = int(row["label"] > 0.5)
+            # Live completion labels give partial credit for 3½ stars,
+            # while reconstructed records can call that neutral. Only a
+            # full positive label represents at least four stars in both.
+            if facet == "rating_4plus":
+                row["label"] = int(row["label"] == 1)
+            else:
+                row["label"] = int(row["label"] > 0.5)
             observations[row["run_id"]].append((facet, row))
 
     for batch_id, items in _linked_batches(con, observations, excluded).items():

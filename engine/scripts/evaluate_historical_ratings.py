@@ -243,7 +243,7 @@ def raw_ranking_metrics(ratings, scores):
         "auc_four_or_five_vs_one_to_three": _auc(high, scores),
         # Low preference means a low raw score, so reverse the score direction.
         "auc_one_or_two_vs_three_to_five": _auc(low, -scores),
-        # This sensitivity compares only clear high and low ratings, omitting 3★.
+        # Compare only clear high and low ratings, omitting the middle range.
         "auc_high_vs_low_excluding_neutral": _auc(high[non_neutral], scores[non_neutral]),
         "high_4_or_5_count": int(high.sum()),
         "low_1_or_2_count": int(low.sum()),
@@ -295,9 +295,9 @@ def evaluate(records, *, history_mode="expanding", min_history=100, exact_words=
         "cohort_definition": (
             "Top-20 and bottom-20 tail counts use order-invariant tie-aware expected slot weights; "
             "score deciles are ascending, equally sized rank cohorts where ties preserve input order. "
-            "High means 4–5 stars and low means 1–2 stars. The primary high AUC treats 1–3 stars "
-            "as negatives, the primary low AUC treats 3–5 stars as negatives, and the sensitivity "
-            "high-vs-low AUC omits 3-star books; high and low class counts are reported."
+            "High means at least 3.5 stars. Low means a positive rating of at most 2.5 stars. "
+            "Each primary AUC compares that group with all other ratings. The high-vs-low "
+            "sensitivity omits ratings strictly between 2.5 and 3.5. Field names retain whole-star labels."
         ),
     }
     protocol = (
