@@ -19,6 +19,7 @@ import {
 import {
   computeYearScopedSpending,
   type YearScopedSpendingSummary,
+  type SpendingSourceItem,
 } from "./book-spending.js";
 import {
   formatDnfReasonLabel,
@@ -72,6 +73,7 @@ export type WrapUpCompletionLike = {
 };
 
 export type WrapUpSourceItem = Omit<TasteSummarySourceItem, "completions"> &
+  Pick<SpendingSourceItem, "copies"> &
   ClassificationSourceItem & {
     id?: number;
     title: string;
