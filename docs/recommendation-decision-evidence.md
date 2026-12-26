@@ -21,20 +21,37 @@ projection used for exclusion, candidate-scoped `to_read_candidate_ids` and
 `to_read_candidate_sources` (recording only which scored candidates in that batch
 matched imported `to-read` shelves and which tracker providers supplied them,
 without copying raw shelf titles, authors, or ISBNs), candidate scorer inputs and
-vectors, runtime source hashes/dependency versions across all twenty ranking and
+vectors, runtime source hashes/dependency versions across 31 ranking and
 evidence modules, and both the pre-boost `base_score` and post-shelf `score` and
 explanations written by that job. A candidate row points to the batch that
 produced its current materialized score. Serving evidence checks that pointer
 against the stored score and book identity, and separately reports whether the
 candidate's serving-time embedding document still matches the original scorer
 input. A later description or genre edit can make inputs stale while the archived
-batch still reproduces the historical score. Archive loaders and replay helpers
-accept legacy schema v1, extended schema v2 full-pool, and compact stage-delta snapshots, and gate online explanation and post-clamp delta rules by archived `policy_version` (`v1`–`v3` legacy behavior versus `rating-kernel-recency-era-confidence-interaction-installation-slate-v4` post-clamp personalization rounding and `Reduced: LLM ...` caveat formatting) so historical runs verify with zero score or explanation drift. Scores without a
-valid complete batch link remain `unknown`, `incomplete`, or `partial`; a serving
-run is complete when its own online stages are replayable, regardless of older
-unlinked base scores. Runtime source hashes identify installed pipeline files
-when no deployment build ID is available; they are not a substitute for a build
-artifact.
+batch still reproduces the historical score.
+
+The base scoring policy `rank-candidates-rating-preferences-v5` records verified
+read subjects in `catalog_subjects`, the `exact_word_similarity` switch and the
+candidate's verified `catalog_rating` projection when available. A matched
+candidate also carries the `book_reference` match type and point adjustment.
+The policy records `book_reference_sha256` when a reference contributed.
+Replay uses those saved adjustments and recomputes personal features from the
+archived reads. A changed or disabled reference cannot alter the replay. V1
+through v4 scoring batches retain the earlier vector and identity behavior.
+The [offline comparison](reader-ranking.md#checking-outcomes-on-one-installation)
+checks v4 and v5 against the same subsequent ratings or save and pass decisions.
+It requires a verified v5 batch and a matching exposure.
+
+Serving remains a separate policy. Archive loaders support schema v1, v2
+full-pool snapshots and compact stage deltas. The archived `policy_version`
+selects the applicable personalization rounding and explanation rules.
+`rating-kernel-recency-era-confidence-interaction-installation-slate-v4`
+uses post-clamp rounding and identifies LLM reductions as caveats.
+Scores without a valid complete batch link remain `unknown`, `incomplete`, or
+`partial`. A serving run is complete when its own online stages are replayable,
+regardless of older unlinked base scores. Runtime source hashes identify
+installed pipeline files when no deployment build ID is available. Keep a
+build artifact for exact reproduction.
 
 Evidence is local to the profile database and may contain book descriptions,
 interaction history, and actual vector bytes. It does not copy unscored Goodreads
