@@ -4131,6 +4131,11 @@ def with_read_candidate_isbns(
     """Extend discovery filters without changing imported history or its metadata."""
     if not index.match_keys:
         return index
+    if connection is not None:
+        # Reduced audit snapshots can omit verification or mismatch evidence.
+        columns = {col[1] for col in connection.execute("PRAGMA table_info(candidate_quality)")}
+        if not {"isbn_verified", "flags_json", "isbn13", "isbn10"} <= columns:
+            return index
     # Goodreads widgets omit ISBNs. Only borrow verified identifiers from
     # catalog entries independently matched to a current read by title/author.
     sql = """
