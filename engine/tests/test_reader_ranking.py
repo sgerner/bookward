@@ -92,6 +92,48 @@ def test_amazon_confirmation_excludes_every_eligible_reader_in_the_filtered_rele
     assert {h[0][1] for h in histories} == set(catalog) == {"absent-0", "sparse-0"}
 
 
+def test_kindle_uses_prior_inventory_and_new_readers_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(study, "_verify_release", lambda *_: None)
+    (tmp_path / "0core").mkdir()
+    cutoff = 1640995200000
+
+    def reviews(path, rows):
+        with gzip.open(tmp_path / path, "wt", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["user_id", "parent_asin", "rating", "timestamp"])
+            writer.writerows(rows)
+
+    reviews("Books.csv.gz", [("filtered", i, 5, i) for i in range(49)])
+    reviews(study.AMAZON_UNFILTERED, [("raw", i, 5, i) for i in range(49)])
+    with gzip.open(tmp_path / "meta_Kindle_Store.jsonl.gz", "wt") as handle:
+        for i in range(151):
+            handle.write(json.dumps({
+                "parent_asin": str(i), "title": f"Work {i}", "author": {"name": f"Writer {i}"},
+            }) + "\n")
+
+    def sample(stars):
+        # Inventory contains 120 unseen titles and all 30 past reads.
+        # Title 150 has no review until after the cutoff.
+        rows = [("inventory", i, stars, cutoff - 100) for i in range(150)]
+        for reader in ("raw", "filtered", "fresh"):
+            rows.extend((reader, i, 4, cutoff - 30 + i) for i in range(30))
+            rows.append((reader, 150, stars, cutoff + 1))
+            rows.extend((reader, i, stars, cutoff + 2 * (i - 30)) for i in range(30, 54))
+        reviews("0core/Kindle_Store.csv.gz", rows)
+        samples, pools, catalog = study.kindle(tmp_path, 100)
+        assert len(samples) == len(pools) == 1
+        history, target = samples[0]
+        assert [k for _, k, _ in history] == list(map(str, range(5, 30)))
+        assert {k for _, k, _ in target} == set(map(str, range(30, 54)))
+        assert set(pools[0]) == set(map(str, range(30, 150)))
+        result = study.mixed_ranking(samples, catalog, study.LocalHashingEmbedder(), True, 0, audit=True, pools=pools)
+        assert result["readers"] == 1
+        assert result["metrics"]["list_size"]["shuffled"] == 8
+        return pools
+
+    assert sample(1) == sample(5)
+
+
 def test_long_histories_use_later_targets_and_keep_the_recent_comparison_paired(tmp_path, monkeypatch):
     monkeypatch.setattr(study, "_verify_release", lambda *_: None)
     monkeypatch.setattr(study, "amazon_phase", lambda _: "test")

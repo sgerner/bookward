@@ -123,9 +123,9 @@ def bookcrossing(directory, phase):
     return selected, catalog
 
 
-def _filtered_amazon_readers(directory):
+def _filtered_amazon_readers(directory, filename="Books.csv.gz"):
     """Every possible participant in an earlier ranking study, across all phases."""
-    with gzip.open(directory / "Books.csv.gz", "rt", encoding="utf-8", newline="") as handle:
+    with gzip.open(directory / filename, "rt", encoding="utf-8", newline="") as handle:
         rows = csv.reader(handle)
         next(rows)
         return {
@@ -158,8 +158,12 @@ def amazon(directory, phase, *, confirmation=False, long_history=False):
                 histories[identifier] = records[:240]
     selected = [histories[i] for i in sorted(histories, key=reader_key)]
     wanted = {key for history in selected for _, key, _ in history}
+    return selected, _amazon_catalog(directory / "meta_Books.jsonl.gz", wanted)
+
+
+def _amazon_catalog(path, wanted):
     catalog = {}
-    with gzip.open(directory / "meta_Books.jsonl.gz", "rt", encoding="utf-8") as handle:
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
         for line in handle:
             item = json.loads(line)
             key = item.get("parent_asin")
@@ -174,7 +178,59 @@ def amazon(directory, phase, *, confirmation=False, long_history=False):
                     "genres": normalize_subjects([x for x in item.get("categories") or [] if x != "Books"]),
                     "description": " ".join(str(s) for s in item.get("description") or [])[:600],
                 }
-    return selected, catalog
+    return catalog
+
+
+def kindle(directory, limit):
+    """Independent test with a single inventory and cutoff for every reader."""
+    ratings = "0core/Kindle_Store.csv.gz"
+    metadata = "meta_Kindle_Store.jsonl.gz"
+    _verify_release(directory, {
+        "Books.csv.gz": AMAZON_DIGESTS["Books.csv.gz"],
+        AMAZON_UNFILTERED: AMAZON_UNFILTERED_SHA256,
+        ratings: "ff546c451edfb403d10099912b816b11600e689a599621167d4847331fdc0a0d",
+        metadata: "743be77d95e16cc341e9b3a005325a89ec327e93ff86255b32232967d7f8a9ca",
+    })
+    previous = _filtered_amazon_readers(directory) | _filtered_amazon_readers(directory, AMAZON_UNFILTERED)
+    start = int(datetime(2021, 1, 1, tzinfo=UTC).timestamp() * 1000)
+    cutoff = int(datetime(2022, 1, 1, tzinfo=UTC).timestamp() * 1000)
+    frequency = Counter()
+    histories = {}
+    with gzip.open(directory / ratings, "rt", encoding="utf-8", newline="") as handle:
+        rows = csv.reader(handle)
+        next(rows)
+        for reader, group in groupby(rows, key=lambda r: r[0]):
+            records = []
+            prior = 0
+            for _, key, rating, stamp in group:
+                when = int(stamp)
+                if start <= when < cutoff:
+                    frequency[key] += 1
+                if reader not in previous:
+                    records.append((when, key, int(float(rating))))
+                    prior += when < cutoff
+            if prior >= 25 and len(records) - prior >= TARGETS:
+                histories[reader] = sorted(records)
+    wanted = set(frequency)
+    wanted.update(k for events in histories.values() for t, k, _ in events if t < cutoff)
+    catalog = _amazon_catalog(directory / metadata, wanted)
+    population = [k for k in frequency.elements() if k in catalog]
+    rng = random.Random(2612)
+    samples, pools = [], []
+    for reader in sorted(histories, key=reader_key):
+        distinct = _distinct_works(histories[reader], catalog)
+        early = [r for r in distinct if r[0] < cutoff]
+        later = [r for r in distinct if r[0] >= cutoff and r[1] in frequency][:TARGETS]
+        if len(early) >= 25 and len(later) == TARGETS:
+            target = sorted(later, key=lambda event: reader_key(event[1]))
+            # Exclude all known titles even though only the latest 25
+            # ratings contribute to the score. No future frequency enters
+            # the distribution of unjudged alternatives.
+            pools.append(_mixed_pool(early, target, catalog, population, rng))
+            samples.append((early[-25:], target))
+            if len(samples) == limit:
+                break
+    return samples, pools, catalog
 
 
 def catalog_proxy(directory, samples):
@@ -573,14 +629,15 @@ def _shuffle_ratings(rated, rng):
 
 def mixed_ranking(
     samples, catalog, model, use_subjects, bootstrap, seed_count=None, proxy=None, *,
-    audit=False, semantic_interests=True, compare_initial=False, long_history=False,
+    audit=False, semantic_interests=True, compare_initial=False, long_history=False, pools=None,
 ):
     """Compare Discover or Find similar in a wider pool of unjudged alternatives."""
     reference = load_book_reference()
     if not samples or reference is None:
         raise ValueError("Mixed ranking requires eligible readers and the book reference")
     population = [key for _, target in samples for _, key, _ in target]
-    vectors = _vectors(catalog, set(population), query=True, model=model)
+    query_keys = set(population) if pools is None else {key for pool in pools for key in pool}
+    vectors = _vectors(catalog, query_keys, query=True, model=model)
     reads = _vectors(
         catalog, {k for history, _ in samples for _, k, _ in history}, query=False, model=model,
     )
@@ -596,7 +653,7 @@ def mixed_ranking(
             semantic_interests=semantic_interests and not isinstance(model, LocalHashingEmbedder),
         )
 
-    for history, target in samples:
+    for i, (history, target) in enumerate(samples):
         if seed_count:
             favorites = [event for event in history if event[2] >= 4][-seed_count:]
             if len(favorites) < seed_count:
@@ -605,7 +662,7 @@ def mixed_ranking(
             anchor = np.stack([reads[k] for _, k, _ in favorites]).mean(axis=0)
             if not np.any(anchor):
                 continue
-        keys = _mixed_pool(history, target, catalog, population, rng)
+        keys = _mixed_pool(history, target, catalog, population, rng) if pools is None else pools[i]
         rated, candidates = _rows(history, [(None, k, None) for k in keys], catalog, use_subjects)
         profile = reader_profile(rated, history)
         query_vectors = np.stack([vectors[k] for k in keys])
@@ -802,7 +859,7 @@ def evaluate(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     loaders = {"goodbooks": goodbooks, "amazon": amazon, "bookcrossing": bookcrossing}
-    parser.add_argument("dataset", choices=loaders)
+    parser.add_argument("dataset", choices=[*loaders, "kindle"])
     parser.add_argument("directory", type=Path)
     parser.add_argument("--phase", choices=["development", "validation", "test"], default="development")
     parser.add_argument("--history", type=int, nargs="+", default=[5, 25, 100])
@@ -839,6 +896,10 @@ def main():
         if args.phase != "test":
             parser.error("Book-Crossing requires --phase test")
         args.no_read_subjects = True
+    if args.dataset == "kindle" and (
+        args.phase != "test" or args.history != [25] or args.confirmation or args.since_year is not None
+    ):
+        parser.error("Kindle requires --phase test --history 25 with its fixed January 2022 cutoff")
     if args.no_semantic_interests and not (args.bge_cache or args.qwen):
         parser.error("--no-semantic-interests requires --bge-cache or --qwen")
     if args.no_semantic_interests and args.confirmation:
@@ -889,7 +950,10 @@ def main():
             model_name="BAAI/bge-small-en-v1.5", cache_dir=str(args.bge_cache),
             local_files_only=True, threads=2,
         )
-    if args.confirmation and args.dataset == "amazon":
+    pools = None
+    if args.dataset == "kindle":
+        kindle_samples, pools, catalog = kindle(args.directory, args.readers)
+    elif args.confirmation and args.dataset == "amazon":
         histories, catalog = amazon(args.directory, args.phase, confirmation=True)
     elif args.long_history:
         histories, catalog = amazon(args.directory, args.phase, long_history=True)
@@ -913,10 +977,15 @@ def main():
         result["confirmation"] = True
     if args.long_history:
         result["long_history"] = True
+    if args.dataset == "kindle":
+        result["inventory_year"] = 2021
+        result["target_start"] = "2022-01-01"
     compare_initial = args.confirmation and bool(args.qwen or args.bge_cache)
     with threadpool_limits(limits=1):
         ease = full_ease(args.directory) if args.compare_ease else None
-        if args.confirmation and args.dataset == "goodbooks":
+        if args.dataset == "kindle":
+            groups = {25: kindle_samples}
+        elif args.confirmation and args.dataset == "goodbooks":
             # The earlier shuffled-ratings check used the first 2,000
             # eligible readers left after excluding all four main groups.
             remaining = audit_cases(histories, catalog, 2000 + args.readers, since, 3000)
@@ -939,7 +1008,7 @@ def main():
                 group = mixed_ranking(
                     samples, catalog, model, not args.no_read_subjects, args.bootstrap, args.similar, proxy,
                     audit=args.reader_audit, semantic_interests=not args.no_semantic_interests,
-                    compare_initial=compare_initial, long_history=args.long_history,
+                    compare_initial=compare_initial, long_history=args.long_history, pools=pools,
                 )
             else:
                 group = evaluate(
