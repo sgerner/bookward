@@ -627,4 +627,3 @@ def test_recommendations_api_soft_mood_pace_length_and_strictness(database) -> N
         )
         assert legacy_len_res.status_code == 200, legacy_len_res.text
         assert [item["title"] for item in legacy_len_res.json()] == ["Exact Match Book"]
-
