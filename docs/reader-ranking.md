@@ -13,6 +13,9 @@ you. The score is an ordering signal on a 0–100 scale.
   ratings across authors usually give a better starting point than a single
   favorite. Excluded reads stay out of the taste profile and remain known
   books for duplicate checks.
+- **Meet new authors.** In Discover, set **Author → New authors** to
+  keep your whole rating history while limiting results to unfamiliar
+  writers. This can help if well-liked authors dominate the list.
 - **Explore beyond your feeds.** In **Sources → Import → From ratings**,
   preview up to 20 older books. You need at least one rating of 3½ or higher
   and a connection to the reference through books, authors or topics. Select
