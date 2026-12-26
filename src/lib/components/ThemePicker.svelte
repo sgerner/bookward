@@ -147,7 +147,7 @@
 						aria-checked={radio.checked}
 						tabindex={radio.tabIndex}
 						data-active={radio.checked ? 'true' : 'false'}
-						class={`theme-picker-option focus-ring btn btn-reflow min-h-11 flex-col gap-1 px-2 ${radio.checked ? 'font-semibold preset-filled-primary-500' : 'font-normal preset-tonal-surface'}`}
+						class={`theme-picker-option focus-ring btn btn-reflow min-h-11 flex-col gap-1 px-2 ${radio.checked ? 'font-semibold preset-filled-secondary-500' : 'font-normal preset-tonal-surface'}`}
 						title={entry.description}
 						onclick={radio.select}
 					>
@@ -182,7 +182,7 @@
 						aria-checked={radio.checked}
 						tabindex={radio.tabIndex}
 						data-active={radio.checked ? 'true' : 'false'}
-						class={`theme-picker-option focus-ring flex min-h-11 min-w-0 items-center gap-2 rounded-container p-2 text-left text-sm transition-colors ${radio.checked ? 'preset-filled-primary-500' : 'preset-tonal-surface hover:preset-tonal-primary'}`}
+						class={`theme-picker-option focus-ring flex min-h-11 min-w-0 items-center gap-2 rounded-container p-2 text-left text-sm transition-colors ${radio.checked ? 'preset-filled-secondary-500' : 'preset-tonal-surface hover:preset-tonal-primary'}`}
 						aria-label={`Use ${entry.label} theme`}
 						onclick={radio.select}
 					>

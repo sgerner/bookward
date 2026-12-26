@@ -106,7 +106,7 @@
         {#each scoredDimensions as entry (entry.key)}
           <span
             data-review-dimension-badge={`history-${itemId}-${entry.key}`}
-            class="inline-flex min-h-7 max-w-full items-center gap-1 rounded-lg border border-primary-500/35 px-2 py-0.5 text-xs font-medium preset-tonal-primary"
+            class="inline-flex min-h-7 max-w-full items-center gap-1 rounded-container px-2 py-0.5 text-xs font-medium preset-tonal-primary"
           >
             <span class="opacity-80">{entry.label}:</span>
             <span>{formatReviewDimensionScore(entry.score)}★</span>
@@ -124,10 +124,10 @@
       aria-label={hasSavedScores
         ? `Edit review breakdown for ${bookTitle}`
         : `Add review breakdown for ${bookTitle}`}
-      class={`btn btn-xs btn-reflow min-h-9 border ${
+      class={`btn btn-xs btn-reflow min-h-9 ${
         editorOpen
-          ? "border-primary-500/60 preset-tonal-primary"
-          : "border-surface-400-600/40 preset-tonal-surface"
+          ? "preset-tonal-primary"
+          : "preset-tonal-surface"
       }`}
       onclick={() => (editorOpen ? closeEditor() : openEditor())}
     >
@@ -145,10 +145,10 @@
       novalidate
       aria-label={`Review breakdown for ${bookTitle}`}
       data-review-dimensions-form={`history-${itemId}`}
-      class="mt-2 grid w-full gap-3 rounded-xl border border-surface-300-700/50 bg-surface-100-900/60 p-3 text-xs"
+      class="mt-2 grid w-full gap-3 rounded-container bg-surface-500/10 p-3 text-xs"
       onsubmit={(event) => void handleSubmit(event)}
     >
-      <p class="text-[11px] leading-4 text-surface-600-400">
+      <p class="text-xs leading-4 text-surface-700-300">
         Score any dimensions on the quarter-star scale. Changing these does not alter your overall star rating.
       </p>
       <div class="grid gap-2.5">
@@ -156,7 +156,7 @@
           <div class="grid gap-1">
             <span
               id={`history-dim-${itemId}-${option.key}-label`}
-              class="text-[11px] font-semibold text-surface-800-200"
+              class="text-xs font-semibold text-surface-800-200"
             >
               {option.label}
             </span>
@@ -178,7 +178,7 @@
       {#if effectiveError}
         <p
           role="alert"
-          class="text-[11px] font-medium leading-4 text-error-600-400"
+          class="text-xs font-medium leading-4 text-error-700-300"
         >
           {effectiveError}
         </p>
@@ -190,7 +190,7 @@
             type="button"
             data-review-dimensions-clear={`history-${itemId}`}
             aria-disabled={pending}
-            class="btn btn-xs btn-reflow mr-auto min-h-9 border border-error-500/40 preset-tonal-error"
+            class="btn btn-xs btn-reflow mr-auto min-h-9 border-error-500/40 preset-tonal-error"
             onclick={() => void handleClearAll()}
           >
             Clear breakdown

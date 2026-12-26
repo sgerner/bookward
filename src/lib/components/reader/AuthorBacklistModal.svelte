@@ -609,7 +609,7 @@
   <div bind:this={modalContentEl} data-author-backlist-modal class="flex flex-col gap-4">
     <div class="flex items-start justify-between gap-3">
       <div class="min-w-0">
-        <p class="text-xs font-semibold uppercase tracking-[0.16em] text-surface-600-400">
+        <p class="text-xs font-semibold uppercase tracking-[0.16em] text-surface-700-300">
           Author backlist
         </p>
         <h2
@@ -781,12 +781,12 @@
         <section
           aria-labelledby="author-modal-note-heading"
           data-author-modal-note-section
-          class="rounded-xl border border-surface-300-700/50 bg-surface-50-950/60 p-3.5"
+          class="rounded-container bg-surface-500/10 p-3.5"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h3
               id="author-modal-note-heading"
-              class="text-xs font-semibold uppercase tracking-wide text-surface-700-300"
+              class="text-xs font-semibold text-surface-700-300"
             >
               Author note
             </h3>
@@ -890,7 +890,7 @@
           {:else}
             <p
               data-author-modal-note-empty
-              class="mt-1.5 text-xs text-surface-600-400"
+              class="mt-1.5 text-xs text-surface-700-300"
             >
               No personal note yet. Save reading order, lore reminders, or backlist priorities for {resolvedName}.
             </p>
@@ -930,7 +930,7 @@
           {#if summary.read.length > 0}
             <ul class="space-y-2">
               {#each summary.read as item (item.id)}
-                <li class="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-surface-300-700/40 bg-surface-50-950/60 p-3">
+                <li class="flex flex-wrap items-start justify-between gap-2 rounded-container bg-surface-500/10 p-3">
                   <div class="min-w-0 flex-1">
                     <p class="text-reflow text-sm font-medium text-surface-950-50">{item.title}</p>
                     <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
@@ -990,7 +990,7 @@
                 {@const releaseText = formatReleaseDate(book)}
                 <li
                   data-author-book-id={book.id}
-                  class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+                  class="flex flex-wrap items-center justify-between gap-2 rounded-container bg-surface-500/10 p-3"
                 >
                   <div class="min-w-0 flex-1">
                     <p class="text-reflow text-sm font-medium text-surface-950-50">{book.title}</p>
@@ -1066,7 +1066,7 @@
                 {@const releaseText = formatReleaseDate(book)}
                 <li
                   data-author-book-id={book.id}
-                  class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+                  class="flex flex-wrap items-center justify-between gap-2 rounded-container bg-surface-500/10 p-3"
                 >
                   <div class="min-w-0 flex-1">
                     <p class="text-reflow text-sm font-medium text-surface-950-50">{book.title}</p>
@@ -1187,7 +1187,7 @@
               {#each summary.past_decisions as book (book.id)}
                 <li
                   data-author-book-id={book.id}
-                  class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-surface-300-700/40 bg-surface-50-950/60 p-3"
+                  class="flex flex-wrap items-center justify-between gap-2 rounded-container bg-surface-500/10 p-3"
                 >
                   <div class="min-w-0 flex-1">
                     <p class="text-reflow text-sm font-medium text-surface-950-50">{book.title}</p>

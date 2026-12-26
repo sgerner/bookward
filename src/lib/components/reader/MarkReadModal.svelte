@@ -257,11 +257,11 @@
     </div>
     <div class="flex shrink-0 items-start justify-between gap-4 border-b border-surface-200-800/70 p-4 sm:gap-4 sm:px-6 sm:py-4">
       <div class="flex min-w-0 flex-1 flex-wrap items-center gap-3 sm:gap-3.5">
-        <span class="grid size-12 shrink-0 place-items-center rounded-2xl border border-primary-500/25 bg-primary-500/10 text-primary-600-400 shadow-inner shadow-primary-500/10">
+        <span class="grid size-12 shrink-0 place-items-center rounded-container bg-primary-500/10 text-primary-700-300 shadow-inner shadow-primary-500/10">
           <BookOpen size={22} />
         </span>
         <div class="min-w-0 flex-1 basis-[4.5rem]">
-          <p class="text-[0.68rem] font-semibold uppercase tracking-[0.22em] text-primary-600-400">Keep the story</p>
+          <p class="text-[0.68rem] font-semibold uppercase tracking-[0.22em] text-primary-700-300">Keep the story</p>
           <h2 id="mark-read-title" class="text-reflow mt-1 text-xl font-semibold leading-snug tracking-tight text-surface-950-50 sm:text-2xl">Mark Read: {book.title}</h2>
         </div>
       </div>
@@ -297,9 +297,9 @@
           value={serializedReviewDimensions}
         />
 
-        <div class="flex flex-wrap items-center gap-4 rounded-2xl border border-surface-200-800/80 bg-surface-950/5 p-3">
-          <div class="relative grid h-18 w-12 aspect-[2/3] shrink-0 place-items-center overflow-hidden rounded-xl border border-surface-200-800/80 bg-surface-900/40">
-            <BookOpen size={22} class="text-surface-600-400" aria-hidden="true" />
+        <div class="flex flex-wrap items-center gap-4 rounded-container bg-surface-950/5 p-3">
+          <div class="relative grid h-18 w-12 aspect-[2/3] shrink-0 place-items-center overflow-hidden rounded-container bg-surface-900/40">
+            <BookOpen size={22} class="text-surface-700-300" aria-hidden="true" />
             {#if book.cover_url}
               <img
                 src={book.cover_url}
@@ -315,7 +315,7 @@
             <p class="text-reflow text-lg font-semibold leading-snug text-surface-950-50">{book.title}</p>
             <p class="text-reflow mt-1 text-sm text-surface-700-300">{book.author}</p>
           </div>
-          <span class="ml-auto hidden size-9 shrink-0 place-items-center rounded-full bg-secondary-500/10 text-secondary-600-400 sm:grid" aria-hidden="true"><Check size={17} /></span>
+          <span class="ml-auto hidden size-9 shrink-0 place-items-center rounded-full bg-secondary-500/10 text-secondary-700-300 sm:grid" aria-hidden="true"><Check size={17} /></span>
         </div>
 
         <p id="mark-read-description" class="mt-4 text-sm leading-6 text-surface-700-300">
@@ -346,7 +346,7 @@
           class="mt-4 grid gap-2"
           labelClass="text-sm font-semibold text-surface-950-50"
           hint="Enter YYYY, YYYY-MM, or YYYY-MM-DD. Future dates are not allowed."
-          hintClass="text-xs text-surface-600-400"
+          hintClass="text-xs text-surface-700-300"
           error={readAtError}
           errorRole="alert"
         >
@@ -394,7 +394,7 @@
         <div class="mt-4">
           <div class="flex items-baseline justify-between gap-3">
             <p id="mark-read-rating-label" class="text-sm font-semibold text-surface-950-50">How did it stay with you?</p>
-            <span class="text-xs text-surface-600-400">Optional</span>
+            <span class="text-xs text-surface-700-300">Optional</span>
           </div>
           <StarRating
             bind:value={markReadRating}
@@ -404,7 +404,7 @@
           />
         </div>
 
-        <div class="mt-4 rounded-2xl border border-surface-200-800/80 bg-surface-950/5">
+        <div class="mt-4 rounded-container bg-surface-950/5">
           <button
             type="button"
             data-mark-read-rubric-toggle
@@ -417,7 +417,7 @@
             class="flex min-h-11 w-full items-center justify-between gap-3 rounded-2xl px-3.5 py-2.5 text-left text-sm font-semibold text-surface-950-50 transition-colors hover:bg-surface-950/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-500 motion-reduce:transition-none"
           >
             <span class="min-w-0 flex-1">Review breakdown</span>
-            <span class="flex shrink-0 items-center gap-2 text-xs font-normal text-surface-600-400">
+            <span class="flex shrink-0 items-center gap-2 text-xs font-normal text-surface-700-300">
               <span>
                 {scoredDimensionCount > 0
                   ? `${scoredDimensionCount} of 4 scored`
@@ -437,7 +437,7 @@
               data-mark-read-rubric-panel
               class="grid gap-3 border-t border-surface-200-800/70 px-3.5 py-3"
             >
-              <p class="text-xs leading-5 text-surface-600-400">
+              <p class="text-xs leading-5 text-surface-700-300">
                 Score any dimensions on the quarter-star scale. These are saved independently from your overall rating.
               </p>
               <div class="grid gap-2.5">
@@ -467,7 +467,7 @@
               {#if reviewDimensionsError}
                 <p
                   role="alert"
-                  class="text-xs font-medium leading-5 text-error-600-400"
+                  class="text-xs font-medium leading-5 text-error-700-300"
                 >
                   {reviewDimensionsError}
                 </p>
@@ -483,7 +483,7 @@
           class="mt-4 grid gap-2"
           labelClass="text-sm font-semibold text-surface-950-50"
           hint="Saved privately in your local reading history."
-          hintClass="text-xs text-surface-600-400"
+          hintClass="text-xs text-surface-700-300"
           error={reviewError}
           errorRole="alert"
         >

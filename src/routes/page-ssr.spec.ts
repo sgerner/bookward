@@ -592,9 +592,9 @@ describe("+page.svelte URL state & Read history initial render", () => {
     const expectedHeadings = [
       "Backup &amp; recovery",
       "Goodreads RSS",
-      "CSV or TSV library export",
+      "Import a CSV file",
       "Librarr",
-      "Embedding provider",
+      "How Bookward matches books",
       "Google Books API",
       "Catalog audit",
       "LLM reranker",
