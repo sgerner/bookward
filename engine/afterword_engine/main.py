@@ -245,6 +245,7 @@ from .database import (
     profile_restore_generation,
     purge_demo_reads,
     recompute_candidate_sources,
+    candidate_has_user_cover,
     reset_profile_history,
     row,
     rows,
@@ -13774,6 +13775,9 @@ def delete_reading_history_entry(
         deleted_read_moods = parse_stored_moods(deleted_read.get("moods"))
         deleted_read_moods_json = serialize_moods_for_storage(deleted_read_moods)
         deleted_read_pace = normalize_pace(deleted_read.get("pace"))
+        deleted_read_custom_cover_url = user_safe_cover_url(
+            deleted_read.get("custom_cover_url")
+        )
         deleted_read_metadata_params = (
             deleted_read_tags_json,
             deleted_read_owned,
@@ -14511,6 +14515,10 @@ def delete_reading_history_entry(
                         scid,
                     ),
                 )
+            if deleted_read_custom_cover_url and not candidate_has_user_cover(con, scid):
+                _set_candidate_user_cover_in_connection(
+                    con, scid, deleted_read_custom_cover_url
+                )
         restored_candidates.extend(already_shortlisted_candidates)
         unmatched_candidate_ids: set[int] = set()
         for cand in unmatched_candidates:
@@ -14586,6 +14594,10 @@ def delete_reading_history_entry(
                         cid,
                         run_id=import_run_id,
                     )
+                    if deleted_read_custom_cover_url:
+                        _set_candidate_user_cover_in_connection(
+                            con, cid, deleted_read_custom_cover_url
+                        )
                 else:
                     next_status = "saved"
                     con.execute(
@@ -14651,6 +14663,10 @@ def delete_reading_history_entry(
                             "UPDATE recommendation_outcomes SET event_id=? WHERE id=?",
                             (int(saved_event["id"]), rebind_outcome_id),
                         )
+                    if deleted_read_custom_cover_url:
+                        _set_candidate_user_cover_in_connection(
+                            con, cid, deleted_read_custom_cover_url
+                        )
                 updated_candidate_ids.append(cid)
                 restored_candidates.append({"id": cid, "status": next_status})
             else:
@@ -14698,6 +14714,10 @@ def delete_reading_history_entry(
                     event_type="restore",
                     source="ui",
                 )
+                if deleted_read_custom_cover_url:
+                    _set_candidate_user_cover_in_connection(
+                        con, cid, deleted_read_custom_cover_url
+                    )
 
         if effective_target == "shortlist":
             shortlist_reconcile_ids = list(
@@ -14758,6 +14778,10 @@ def delete_reading_history_entry(
                             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                             (*deleted_read_metadata_params, cid),
                         )
+                        if deleted_read_custom_cover_url:
+                            _set_candidate_user_cover_in_connection(
+                                con, cid, deleted_read_custom_cover_url
+                            )
                     if final_status in {"recommended", "new", "saved", "imported"}:
                         restored_candidates.append({"id": cid, "status": final_status})
 
@@ -18057,6 +18081,96 @@ def recommendations(
     return values
 
 
+def _extract_cover_url_from_provenance_payload(prov_payload: object) -> str:
+    if not isinstance(prov_payload, dict):
+        return ""
+    candidates: list[object] = [prov_payload.get("cover_url")]
+    nested_payload = prov_payload.get("payload")
+    if isinstance(nested_payload, dict):
+        candidates.append(nested_payload.get("cover_url"))
+    nested_field = prov_payload.get("field_provenance")
+    if isinstance(nested_field, dict):
+        candidates.append(nested_field.get("cover_url"))
+    for raw in candidates:
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if cleaned:
+                return cleaned
+    return ""
+
+
+def _read_candidate_user_previous_cover_url(con, candidate_id: int) -> str:
+    if not _table_exists(con, "metadata_field_provenance"):
+        return ""
+    rows_found = con.execute(
+        "SELECT source_payload FROM metadata_field_provenance "
+        "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url' AND provider='user' "
+        "ORDER BY verified_at DESC, id DESC",
+        (int(candidate_id),),
+    ).fetchall()
+    for row_item in rows_found:
+        try:
+            payload_obj = json.loads(str(row_item["source_payload"] or "{}"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            payload_obj = {}
+        if isinstance(payload_obj, dict):
+            prev = payload_obj.get("previous_cover_url")
+            if isinstance(prev, str) and prev.strip():
+                return prev.strip()
+    return ""
+
+
+def _set_candidate_user_cover_in_connection(
+    con,
+    candidate_id: int,
+    cover_url: str,
+    *,
+    prior_cover_url: str | None = None,
+    update_candidate_row: bool = True,
+) -> str:
+    cleaned_cover = user_safe_cover_url(cover_url)
+    if not cleaned_cover:
+        return ""
+    cid = int(candidate_id)
+    if _table_exists(con, "metadata_field_provenance"):
+        if candidate_has_user_cover(con, cid):
+            previous_cover = _read_candidate_user_previous_cover_url(con, cid)
+        else:
+            if prior_cover_url is None:
+                cand_row = con.execute(
+                    "SELECT cover_url FROM candidates WHERE id=?",
+                    (cid,),
+                ).fetchone()
+                raw_prior = cand_row["cover_url"] if cand_row is not None else ""
+            else:
+                raw_prior = prior_cover_url
+            previous_cover = str(raw_prior or "").strip()
+        prov_payload: dict[str, str] = {"cover_url": cleaned_cover}
+        if previous_cover:
+            prov_payload["previous_cover_url"] = previous_cover
+        verified_at = datetime.now(UTC).isoformat(timespec="microseconds")
+        con.execute(
+            """INSERT INTO metadata_field_provenance(
+                entity_type,entity_id,field,provider,provider_id,confidence,source_payload,verified_at
+            ) VALUES('candidate',?,'cover_url','user','manual',1.0,?,?)
+            ON CONFLICT(entity_type,entity_id,field,provider,provider_id) DO UPDATE SET
+                confidence=excluded.confidence,
+                source_payload=excluded.source_payload,
+                verified_at=excluded.verified_at""",
+            (
+                cid,
+                json.dumps(prov_payload, ensure_ascii=False, separators=(",", ":")),
+                verified_at,
+            ),
+        )
+    if update_candidate_row:
+        con.execute(
+            "UPDATE candidates SET cover_url=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (cleaned_cover, cid),
+        )
+    return cleaned_cover
+
+
 def _mark_candidate_read_in_connection(
     con,
     candidate,
@@ -18157,6 +18271,11 @@ def _mark_candidate_read_in_connection(
     )
     candidate_moods = parse_stored_moods(candidate_dict.get("moods"))
     candidate_pace = normalize_pace(candidate_dict.get("pace"))
+    candidate_custom_cover_url = (
+        user_safe_cover_url(candidate_dict.get("cover_url")) or None
+        if candidate_has_user_cover(con, int(candidate["id"]))
+        else None
+    )
     if not existing_is_real:
         target_source = "manual_history" if historical else "manual"
         target_rating = rating
@@ -18203,9 +18322,9 @@ def _mark_candidate_read_in_connection(
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
             "openlibrary_work_id,openlibrary_lookup_attempted_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,audio_minutes,content_warnings,"
-            "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace) "
+            "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace,custom_cover_url) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -18238,6 +18357,7 @@ def _mark_candidate_read_in_connection(
                 candidate_last_verified_at,
                 serialize_moods_for_storage(candidate_moods),
                 candidate_pace,
+                candidate_custom_cover_url,
             ),
         )
         read_row_id = int(cursor.lastrowid)
@@ -18374,9 +18494,13 @@ def _mark_candidate_read_in_connection(
         )
         target_moods = merge_moods(existing.get("moods"), candidate_moods)
         target_pace = normalize_pace(existing.get("pace")) or candidate_pace
+        existing_custom_cover_url = (
+            user_safe_cover_url(existing.get("custom_cover_url")) or None
+        )
+        target_custom_cover_url = existing_custom_cover_url or candidate_custom_cover_url
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, review_dimensions=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, content_warnings=?, "
-            "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, moods=?, pace=? WHERE id=?",
+            "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, moods=?, pace=?, custom_cover_url=? WHERE id=?",
             (
                 target_rating,
                 target_read_at,
@@ -18403,6 +18527,7 @@ def _mark_candidate_read_in_connection(
                 target_last_verified_at,
                 serialize_moods_for_storage(target_moods),
                 target_pace,
+                target_custom_cover_url,
                 read_row_id,
             ),
         )
@@ -18425,7 +18550,7 @@ def _mark_candidate_read_in_connection(
         transfer_summary_out.update(transfer_summary)
     read = con.execute(
         "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,audio_minutes,content_warnings,"
-        "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace "
+        "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace,custom_cover_url "
         "FROM reads WHERE id=?",
         (read_row_id,),
     ).fetchone()
@@ -18438,7 +18563,7 @@ def _mark_candidate_read_in_connection(
         )
         read = con.execute(
             "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,audio_minutes,content_warnings,"
-            "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace "
+            "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace,custom_cover_url "
             "FROM reads WHERE id=?",
             (read["id"],),
         ).fetchone()
@@ -19260,21 +19385,17 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         next_cover_url = str(existing["cover_url"] or "")
         if cover_url_updated:
             if payload.cover_url is not None:
-                next_cover_url = payload.cover_url
-                con.execute(
-                    """INSERT INTO metadata_field_provenance(
-                        entity_type,entity_id,field,provider,provider_id,confidence,source_payload,verified_at
-                    ) VALUES('candidate',?,'cover_url','user','manual',1.0,?,CURRENT_TIMESTAMP)
-                    ON CONFLICT(entity_type,entity_id,field,provider,provider_id) DO UPDATE SET
-                        confidence=excluded.confidence,
-                        source_payload=excluded.source_payload,
-                        verified_at=CURRENT_TIMESTAMP""",
-                    (
-                        candidate_id,
-                        json.dumps({"cover_url": next_cover_url}, ensure_ascii=False, separators=(",", ":")),
-                    ),
+                next_cover_url = _set_candidate_user_cover_in_connection(
+                    con,
+                    candidate_id,
+                    payload.cover_url,
+                    prior_cover_url=next_cover_url,
+                    update_candidate_row=False,
                 )
             else:
+                previous_cover_snapshot = _read_candidate_user_previous_cover_url(
+                    con, candidate_id
+                )
                 con.execute(
                     "DELETE FROM metadata_field_provenance "
                     "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url' AND provider='user'",
@@ -19292,11 +19413,14 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
                         prov_payload = json.loads(str(prov_row["source_payload"] or "{}"))
                     except (TypeError, ValueError, json.JSONDecodeError):
                         prov_payload = {}
-                    if isinstance(prov_payload, dict):
-                        candidate_restored = str(prov_payload.get("cover_url") or "").strip()
-                        if candidate_restored:
-                            restored_cover = candidate_restored
-                            break
+                    candidate_restored = _extract_cover_url_from_provenance_payload(
+                        prov_payload
+                    )
+                    if candidate_restored:
+                        restored_cover = candidate_restored
+                        break
+                if not restored_cover and previous_cover_snapshot:
+                    restored_cover = previous_cover_snapshot
                 next_cover_url = restored_cover
         con.execute(
             "UPDATE candidates SET owned=?, book_format=?, moods=?, pace=?, narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, "
@@ -20811,7 +20935,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             con, exclude_quarantined=True
         )
         candidate = con.execute(
-            f"SELECT c.id,c.status,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.original_language,c.country,c.audio_minutes,c.content_warnings,"
+            f"SELECT c.id,c.status,c.title,c.author,c.cover_url,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.original_language,c.country,c.audio_minutes,c.content_warnings,"
             f"c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,c.recommended_by,"
             f"c.copy_condition,c.inventory_status,c.last_verified_at,c.moods,c.pace,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "

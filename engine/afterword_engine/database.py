@@ -4478,16 +4478,34 @@ def persist_metadata_field_provenance(
             confidence = max(0.0, min(1.0, float(confidence)))
         except (TypeError, ValueError):
             confidence = float(default_confidence)
-        bounded = {
+        bounded: dict[str, object] = {
             "field": field,
             "field_provenance": source,
             "payload": source_payload,
             "fetched_at": provenance.get("fetched_at", "") if isinstance(provenance, dict) else "",
         }
+        cover_url_value = ""
+        if field == "cover_url":
+            cover_url_value = str(
+                item.get("cover_url")
+                or source.get("cover_url")
+                or (source_payload.get("cover_url") if isinstance(source_payload, dict) else "")
+                or ""
+            ).strip()
+            if cover_url_value:
+                bounded["cover_url"] = cover_url_value
         encoded = json.dumps(bounded, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         if len(encoded.encode("utf-8")) > METADATA_PROVENANCE_MAX_BYTES:
+            truncated_payload: dict[str, object] = {
+                "field": field,
+                "provider": provider,
+                "provider_id": provider_id,
+                "truncated": True,
+            }
+            if cover_url_value:
+                truncated_payload["cover_url"] = cover_url_value
             encoded = json.dumps(
-                {"field": field, "provider": provider, "provider_id": provider_id, "truncated": True},
+                truncated_payload,
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
