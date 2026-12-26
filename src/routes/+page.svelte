@@ -83,7 +83,6 @@
     type ShortlistFilterId,
   } from "#lib/shortlist-filters.js";
   import SavedViewsBar from "#lib/components/reader/SavedViewsBar.svelte";
-  import ShortlistInsightsCard from "#lib/components/reader/ShortlistInsightsCard.svelte";
   import {
     buildShortlistChecklistItems,
     copyChecklistMarkdown,
@@ -92,21 +91,22 @@
     formatShortlistFilterSummary,
   } from "#lib/printable-checklist.js";
   import {
-    computeShortlistInsights,
-    formatShortlistAgeBucketLabel,
+    SHORTLIST_AGE_BUCKET_DEFINITIONS,
     matchesShortlistAgeBucket,
     type ShortlistAgeBucketFilter,
-    type ShortlistAgeBucketKey,
-  } from "#lib/shortlist-insights.js";
+  } from "#lib/shortlist-age.js";
   import {
+    AUDIO_PLAYBACK_SPEED_PRESETS,
     DEFAULT_READING_SPEED_PREFERENCES,
-    formatTimeBudgetBucketLabel,
+    MAX_PAGES_PER_HOUR,
+    MIN_PAGES_PER_HOUR,
+    SHORTLIST_TIME_BUDGET_DEFINITIONS,
+    formatPlaybackSpeed,
     loadReadingSpeedPreferences,
     matchesTimeBudgetBucket,
     saveReadingSpeedPreferences,
     type ReadingSpeedPreferences,
     type ShortlistTimeBudgetFilter,
-    type ShortlistTimeBudgetKey,
   } from "#lib/reading-time.js";
   import {
     normalizeCustomLists,
@@ -1268,9 +1268,10 @@
   let detailsBookIndex = 0;
   let shortlistExportOpen = $state(false);
   let shortlistFilterMenuOpen = $state(false);
+  let shortlistSavedViewsOpen = $state(false);
   // Filters the reader chose to keep visible, remembered per profile.
   let pinnedShortlistFilters = $state<ShortlistFilterId[]>([]);
-  // Filters switched on by a link, saved view or insight stay visible until
+  // Filters switched on by a link or saved view stay visible until
   // cleared, so an input never disappears while someone is editing it.
   let usedShortlistFilters = $state<ShortlistFilterId[]>([]);
   const activeShortlistFilters = $derived.by(() => {
@@ -1287,6 +1288,8 @@
       setting: savedSettingPlace !== "" || savedSettingPeriod !== "",
       pace: savedPace !== "",
       moods: savedMoods.length > 0,
+      waiting: savedAgeBucket !== "",
+      finish: savedTimeBudget !== "",
       format: savedBookFormat !== "",
       availability: savedOwnedOnly || savedOnLoanOnly || savedOnHoldOnly,
       shelf:
@@ -1308,6 +1311,14 @@
   let readingSpeedPreferences = $state<ReadingSpeedPreferences>({
     ...DEFAULT_READING_SPEED_PREFERENCES,
   });
+  const audioSpeedOptions = $derived(
+    [
+      ...new Set<number>([
+        ...AUDIO_PLAYBACK_SPEED_PRESETS,
+        readingSpeedPreferences.audioPlaybackSpeed,
+      ]),
+    ].sort((a, b) => a - b),
+  );
   const readingSpeedProfileId = $derived(data.user?.profile_id);
   $effect(() => {
     readingSpeedPreferences = loadReadingSpeedPreferences(readingSpeedProfileId);
@@ -3027,32 +3038,9 @@
     savedMoods = nextMoods;
     syncViewFilterUrl("saved", { moods: nextMoods });
   }
-  function toggleSavedBookFormat(format: BookFormat) {
-    setSavedBookFormat(savedBookFormat === format ? "" : format);
-  }
-  function toggleSavedLength(length: Exclude<BookLengthBucket, "">) {
-    setLengthForView("saved", savedLength === length ? "" : length);
-  }
-  function toggleSavedGenre(genreName: string) {
-    const targetNorm = genreName.trim().toLowerCase();
-    if (savedGenre.trim().toLowerCase() === targetNorm) {
-      setGenreForView("saved", "");
-      return;
-    }
-    const canonical =
-      savedGenres.find((entry) => entry.toLowerCase() === targetNorm) ??
-      genreName;
-    setGenreForView("saved", canonical);
-  }
-  function toggleSavedAgeBucket(bucket: ShortlistAgeBucketKey) {
-    savedAgeBucket = savedAgeBucket === bucket ? "" : bucket;
-  }
-  function toggleSavedTimeBudget(bucket: ShortlistTimeBudgetKey) {
-    savedTimeBudget = savedTimeBudget === bucket ? "" : bucket;
-  }
-  function updateReadingSpeedPreferences(next: ReadingSpeedPreferences) {
+  function updateReadingSpeedPreferences(patch: Partial<ReadingSpeedPreferences>) {
     readingSpeedPreferences = saveReadingSpeedPreferences(
-      next,
+      { ...readingSpeedPreferences, ...patch },
       readingSpeedProfileId,
     );
   }
@@ -5071,11 +5059,6 @@
     collectDistinctMetadataValues(
       savedBooks.map((book) => book.recommended_by),
     ),
-  );
-  const shortlistInsights = $derived(
-    computeShortlistInsights(savedBooks, {
-      speedPreferences: readingSpeedPreferences,
-    }),
   );
   const shortlistBooksBase = $derived.by(() => {
     if (activeSavedSemanticKey !== "") {
@@ -7212,6 +7195,8 @@
       },
       pace: () => (savedPace = ""),
       moods: () => (savedMoods = []),
+      waiting: () => (savedAgeBucket = ""),
+      finish: () => (savedTimeBudget = ""),
       format: () => (savedBookFormat = ""),
       availability: () => {
         savedOwnedOnly = false;
@@ -17165,7 +17150,7 @@
           </div>
         {/snippet}
         {#snippet shortlistActions()}
-          <div class="flex min-w-0 flex-col gap-3 xl:max-w-2xl xl:items-end">
+          <div class="flex min-w-0 flex-col gap-3 xl:max-w-3xl xl:items-end">
             <div class="flex flex-wrap items-center gap-2">
                 <button
                   bind:this={pickOneButtonEl}
@@ -17220,6 +17205,21 @@
                 >
                   <ListOrdered size={15} aria-hidden="true" />
                   <span>{customLists.length > 0 ? `Lists (${customLists.length})` : "Lists"}</span>
+                </button>
+                <button
+                  type="button"
+                  data-shortlist-saved-views-toggle
+                  aria-expanded={shortlistSavedViewsOpen}
+                  aria-controls={shortlistSavedViewsOpen ? "shortlist-saved-views" : undefined}
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${shortlistSavedViewsOpen ? "preset-tonal-primary" : "preset-tonal-surface"}`}
+                  onclick={() => (shortlistSavedViewsOpen = !shortlistSavedViewsOpen)}
+                >
+                  <Bookmark size={15} aria-hidden="true" /> Saved views
+                  <ChevronDown
+                    size={15}
+                    aria-hidden="true"
+                    class={`transition-transform motion-reduce:transition-none ${shortlistSavedViewsOpen ? "rotate-180" : ""}`}
+                  />
                 </button>
                 <button
                   type="button"
@@ -17318,6 +17318,9 @@
         {/snippet}
         {#snippet shortlistFilters()}
           <div class="mb-5 flex min-w-0 flex-col gap-3 px-1 sm:px-0" data-shortlist-filters>
+            <FilterSlot show={shortlistSavedViewsOpen} id="shortlist-saved-views" class="[&>section]:mb-0">
+              {@render savedViews()}
+            </FilterSlot>
             <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
                 {@render searchBox()}
                 {@render genreFilter()}
@@ -17444,6 +17447,69 @@
               <FilterSlot show={shortlistFilterShown("origin")}>
                 <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
                 {@render originFilters()}
+                </div>
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("waiting")}>
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass={`select mt-1 min-h-11 w-full ${savedAgeBucket ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                  label="Time on shortlist"
+                  srLabel="filter"
+                  data-shortlist-waiting-filter
+                  bind:value={savedAgeBucket}
+                >
+                  <option value="">Any time</option>
+                  {#each SHORTLIST_AGE_BUCKET_DEFINITIONS as bucket (bucket.key)}
+                    <option value={bucket.key}>{bucket.label}</option>
+                  {/each}
+                </LabeledSelect>
+              </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("finish")}>
+                <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
+                  <LabeledSelect
+                    class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                    selectClass={`select mt-1 min-h-11 w-full ${savedTimeBudget ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                    label="Time to finish"
+                    srLabel="for shortlist"
+                    data-shortlist-finish-filter
+                    bind:value={savedTimeBudget}
+                  >
+                    <option value="">Any length of time</option>
+                    {#each SHORTLIST_TIME_BUDGET_DEFINITIONS as bucket (bucket.key)}
+                      <option value={bucket.key}>{bucket.label}</option>
+                    {/each}
+                  </LabeledSelect>
+                  <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-32">
+                    <span>Your pages per hour</span>
+                    <input
+                      type="number"
+                      inputmode="numeric"
+                      min={MIN_PAGES_PER_HOUR}
+                      max={MAX_PAGES_PER_HOUR}
+                      step="1"
+                      data-shortlist-pages-per-hour
+                      value={readingSpeedPreferences.pagesPerHour}
+                      onchange={(event) => {
+                        const input = event.currentTarget;
+                        if (input.value) {
+                          updateReadingSpeedPreferences({ pagesPerHour: input.valueAsNumber });
+                        }
+                        input.value = String(readingSpeedPreferences.pagesPerHour);
+                      }}
+                      class="input mt-1 min-h-11 w-full preset-tonal-surface"
+                    />
+                  </label>
+                  <LabeledSelect
+                    class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-32"
+                    label="Your audio speed"
+                    srLabel="for finish times"
+                    data-shortlist-audio-speed
+                    bind:value={() => String(readingSpeedPreferences.audioPlaybackSpeed), (next) => updateReadingSpeedPreferences({ audioPlaybackSpeed: Number(next) })}
+                  >
+                    {#each audioSpeedOptions as speed (speed)}
+                      <option value={String(speed)}>{formatPlaybackSpeed(speed)}</option>
+                    {/each}
+                  </LabeledSelect>
                 </div>
               </FilterSlot>
               <FilterSlot show={shortlistFilterShown("format")}>
@@ -17806,9 +17872,8 @@
               {@render savedViews()}
             </div>
           </div>
-        {:else}
-          {#if view === "saved"}{@render shortlistFilters()}{/if}
-          {@render savedViews()}
+        {:else if view === "saved"}
+          {@render shortlistFilters()}
         {/if}
         {#if view === "saved" && (savedSelectedTags.length > 0 || savedExcludedTags.length > 0)}
           <section
@@ -17852,63 +17917,6 @@
               onclick={clearSavedTagFilters}
             >{savedSelectedTags.length + savedExcludedTags.length > 1 ? "Clear tags" : "Clear tag"}</button>
           </section>
-        {/if}
-        {#if view === "saved" && savedAgeBucket}
-          <div
-            data-shortlist-active-age-bar
-            class="mb-4 flex flex-wrap items-center gap-3 px-1 text-sm text-surface-700-300 sm:px-0"
-          >
-            <p>
-              Showing {shortlistBooks.length} {shortlistBooks.length === 1 ? "book" : "books"} saved <span class="font-semibold text-surface-950-50">{formatShortlistAgeBucketLabel(savedAgeBucket)}</span>
-            </p>
-            <button
-              type="button"
-              data-clear-shortlist-age
-              class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-600-400 hover:underline"
-              onclick={() => (savedAgeBucket = "")}
-            >Clear age filter</button>
-          </div>
-        {/if}
-        {#if view === "saved" && savedTimeBudget}
-          <div
-            data-shortlist-active-time-budget-bar
-            class="mb-4 flex flex-wrap items-center gap-3 px-1 text-sm text-surface-700-300 sm:px-0"
-          >
-            <p>
-              Showing {shortlistBooks.length} {shortlistBooks.length === 1 ? "book" : "books"} estimated <span class="font-semibold text-surface-950-50">{formatTimeBudgetBucketLabel(savedTimeBudget)}</span>
-            </p>
-            <button
-              type="button"
-              data-clear-shortlist-time-budget
-              class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-600-400 hover:underline"
-              onclick={() => (savedTimeBudget = "")}
-            >Clear time filter</button>
-          </div>
-        {/if}
-        {#if view === "saved" && savedBooks.length > 0}
-          <ShortlistInsightsCard
-            summary={shortlistInsights}
-            {savedOwnedOnly}
-            {savedBookFormat}
-            {savedLength}
-            {savedGenre}
-            {savedMoods}
-            {savedPace}
-            {savedAgeBucket}
-            {savedTimeBudget}
-            speedPreferences={readingSpeedPreferences}
-            hasActiveFilters={viewHasFilter}
-            onToggleOwnedOnly={() => setSavedOwnedOnly(!savedOwnedOnly)}
-            onToggleFormat={toggleSavedBookFormat}
-            onToggleLength={toggleSavedLength}
-            onToggleGenre={toggleSavedGenre}
-            onTogglePace={toggleSavedPace}
-            onToggleMood={toggleSavedMood}
-            onToggleAgeBucket={toggleSavedAgeBucket}
-            onToggleTimeBudget={toggleSavedTimeBudget}
-            onChangeSpeedPreferences={updateReadingSpeedPreferences}
-            onClearFilters={() => clearFiltersForView("saved")}
-          />
         {/if}
         {#if view === "saved"}
           <datalist id="shortlist-tag-suggestions">
