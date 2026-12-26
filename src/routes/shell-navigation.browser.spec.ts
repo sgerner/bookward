@@ -420,7 +420,7 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
       await session.evaluate<string>(
         `document.querySelector('[aria-label="Filter history"] button[aria-pressed="true"]')?.textContent?.trim() ?? ""`,
       ),
-    ).toBe("Maybe later");
+    ).toBe("Waiting");
 
     // Open MarkReadModal from Shortlist (?view=saved) and verify its ToggleButtonGroup AX role/name/pressed state
     await session.evaluate(`(async () => {

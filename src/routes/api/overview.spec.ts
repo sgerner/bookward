@@ -323,7 +323,7 @@ describe("/api/overview endpoint", () => {
           ],
         },
       },
-      ...(["all", "maybe_later", "rejected", "read"] as const).map((filter) => ({
+      ...(["all", "waiting", "rejected", "read"] as const).map((filter) => ({
         query: `view=decisions&filter=${filter}`,
         expectedPath: `/api/overview?recommendation_limit=24&decision_limit=24&view=decisions&filter=${filter}&slice_only=true`,
         slicePayload: {
@@ -352,7 +352,7 @@ describe("/api/overview endpoint", () => {
               : [
                   makeEngineRecommendation(
                     31,
-                    filter === "maybe_later" ? "maybe_later" : "rejected",
+                    filter === "waiting" ? "maybe_later" : "rejected",
                     ["Thriller"],
                   ),
                 ],

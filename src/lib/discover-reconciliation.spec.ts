@@ -40,6 +40,7 @@ type TestBook = ReconcilableBook & {
   title: string;
   author: string;
   genres?: string[];
+  defer_until?: string | null;
 };
 
 type Deferred<T> = {
@@ -206,7 +207,7 @@ function createSessionHarness(options: {
     queriedDecisionApiStatus: "decisions" as
       | "decisions"
       | "rejected"
-      | "maybe_later",
+      | "waiting",
     hasLoadedQueriedDecisions: false,
     history: [] as Array<{
       id: number;
@@ -2199,6 +2200,7 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
       const fd = new FormData();
       fd.set("id", String(bookId));
       fd.set("status", status);
+      if (status === "maybe_later") fd.set("defer_until", "2199-01-01");
       fd.set("run_id", getActiveRunId());
       lastDecisionOutput = await simulatePendingAction({
         key: `decide-${bookId}`,
@@ -2501,18 +2503,18 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     expect(harness.state.unfilteredDiscoverOffset).toBe(17);
 
     harness.state.queriedDecisionBooks = [
-      makeBook(801, "maybe_later", ""),
-      makeBook(802, "maybe_later", ""),
+      { ...makeBook(801, "maybe_later", ""), defer_until: "2199-01-01" },
+      { ...makeBook(802, "maybe_later", ""), defer_until: "2199-01-01" },
     ];
     harness.state.queriedDecisionOffset = 2;
-    harness.state.queriedDecisionApiStatus = "maybe_later";
+    harness.state.queriedDecisionApiStatus = "waiting";
     harness.state.hasLoadedQueriedDecisions = true;
     const archiveSeq = harness.controller.beginReload();
     harness.commitDeltas([{ id: 801, status: "saved" }]);
     // Simulate stale archive page arriving with both 801 and 802 before reapplying deltas
     harness.state.queriedDecisionBooks = [
-      makeBook(801, "maybe_later", ""),
-      makeBook(802, "maybe_later", ""),
+      { ...makeBook(801, "maybe_later", ""), defer_until: "2199-01-01" },
+      { ...makeBook(802, "maybe_later", ""), defer_until: "2199-01-01" },
     ];
     harness.state.queriedDecisionOffset = 2;
     harness.controller.reapplyCommittedDeltasAfter(archiveSeq);

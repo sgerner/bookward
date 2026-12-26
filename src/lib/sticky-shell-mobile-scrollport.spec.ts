@@ -690,7 +690,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
           const lastArticle = articles[articles.length - 1];
           const lastBtns = Array.from(
             lastArticle.querySelectorAll(
-              'button[aria-label^="Shortlist:"], button[aria-label^="Pass on "], button[aria-label^="Maybe later on "], button[aria-controls^="read-menu-panel-"]',
+              'button[aria-label^="Shortlist:"], button[aria-label^="Pass on "], button[data-card-action="snooze"], button[aria-controls^="read-menu-panel-"]',
             ),
           );
           const bottomControlsReachable = lastBtns.length === 4 && lastBtns.every((b) => {

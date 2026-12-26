@@ -660,7 +660,7 @@ describe('split notification channels', () => {
 			undo_id: 302,
 			undo_label: 'restoring this book'
 		});
-		nav.selectDecisionFilter('maybe_later');
+		nav.selectDecisionFilter('waiting');
 		expect(channels.getState().undoBanner?.undo_id).toBe(302);
 
 		nav.goHome();

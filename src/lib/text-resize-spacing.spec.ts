@@ -1264,7 +1264,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
           );
           await cdp.eval(`(() => {
             document.body.style.overflow = 'auto';
-            const findBtn = document.querySelector('button[aria-label^="Find in Librarr:"]');
+            const findBtn = document.querySelector('button[aria-label^="Find:"]');
             findBtn.focus();
             findBtn.click();
           })()`);
@@ -1389,7 +1389,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
               wrappedForwardLabel,
               wrappedBackwardIsLastAdd,
               restoredOverflow: document.body.style.overflow,
-              restoredFocusStartsWithFind: (document.activeElement?.getAttribute('aria-label') ?? '').startsWith('Find in Librarr:'),
+              restoredFocusStartsWithFind: (document.activeElement?.getAttribute('aria-label') ?? '').startsWith('Find:'),
             };
           })()`);
 
@@ -1489,7 +1489,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             `window.__harness.mountRoute('home', { data: ${JSON.stringify(homeData)}, form: null }, { href: '${baseUrl}/' })`,
           );
           await cdp.eval(`(() => {
-            const findBtn = document.querySelector('button[aria-label^="Find in Librarr:"]');
+            const findBtn = document.querySelector('button[aria-label^="Find:"]');
             findBtn.click();
           })()`);
           for (let attempt = 0; attempt < 40; attempt++) {

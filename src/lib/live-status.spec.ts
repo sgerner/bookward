@@ -337,11 +337,11 @@ describe("status message formatters", () => {
         shortlistTotalCount: 0,
         totalDecisionCount: 4,
         hasActiveFilter: false,
-        decisionFilter: "maybe_later",
+        decisionFilter: "waiting",
         digestVisible: false,
         discoverHasMore: false,
       }),
-    ).toBe("No deferred books.");
+    ).toBe("No books are waiting.");
 
     expect(
       formatRecommendationStatus({
@@ -840,10 +840,10 @@ describe("status message formatters", () => {
       formatRecommendationStatus({
         ...base,
         view: "decisions",
-        decisionFilter: "maybe_later",
+        decisionFilter: "waiting",
         decisionsHasMore: true,
       }),
-    ).toBe("More deferred books are available.");
+    ).toBe("More waiting books are available.");
 
     expect(
       formatRecommendationStatus({
@@ -858,7 +858,7 @@ describe("status message formatters", () => {
       formatRecommendationStatus({
         ...base,
         view: "decisions",
-        decisionFilter: "maybe_later",
+        decisionFilter: "waiting",
         hasActiveFilter: true,
         decisionsHasMore: true,
       }),

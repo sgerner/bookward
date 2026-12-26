@@ -64,9 +64,9 @@ describe("deferrals helpers", () => {
   });
 
   it("identifies active deferrals and formats summaries", () => {
-    expect(isBookDeferred({ defer_until: "2026-06-01" })).toBe(true);
-    expect(isBookDeferred({ defer_until: null })).toBe(false);
-    expect(isBookDeferred({ series_held: true })).toBe(true);
+    expect(isBookDeferred({ status: "maybe_later" })).toBe(true);
+    expect(isBookDeferred({ status: "recommended" })).toBe(false);
+    expect(isBookDeferred({ status: "saved", series_held: true })).toBe(true);
     expect(formatDeferUntilLabel("2026-10-15")).toBe("Oct 15, 2026");
     expect(deferReasonSummary("2026-10-15", "release_date")).toBe(
       "Waiting for release (Oct 15, 2026)",

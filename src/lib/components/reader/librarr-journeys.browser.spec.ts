@@ -73,7 +73,7 @@ describe("LibrarrModal live SSE search, Retry keyboard focus retention, and part
               bind:this={openerEl}
               type="button"
               onclick={launchSearch}
-            >Find in Librarr: Children of Time</button>
+            >Find: Children of Time</button>
           </main>
 
           <LibrarrModal

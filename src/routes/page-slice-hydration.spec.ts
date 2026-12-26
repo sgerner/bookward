@@ -112,9 +112,11 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 						genres = ['Fantasy'],
 						score = 88,
 						recommendation_run_id,
+						defer_until = null,
 					}) {
 						return {
 							id,
+							defer_until,
 							recommendation_run_id:
 								recommendation_run_id !== undefined
 									? recommendation_run_id
@@ -405,7 +407,7 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 			'/api/recommendations?status=recommended&limit=8&offset=0&seed_run_id=run-12345678&search=piran',
 		]);
 
-		// Now verify the same guarantee in Past decisions hydrated from ?view=decisions&filter=maybe_later
+		// Now verify the same guarantee in Past decisions hydrated from ?view=decisions&filter=waiting
 		const decisionsResult = await session.evaluate<{
 			initialTitles: string[];
 			duringDebounceTitles: string[];
@@ -416,15 +418,15 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 			const h = window.__harness;
 			h.clearLogs();
 			const hydratedItems = [
-				h.makeBook({ id: 301, status: 'maybe_later', title: 'Deferred Archive One', genres: ['Fantasy'] }),
-				h.makeBook({ id: 302, status: 'maybe_later', title: 'Deferred Archive Two', genres: ['Fantasy'] }),
+				h.makeBook({ id: 301, status: 'maybe_later', defer_until: '2199-01-01', title: 'Deferred Archive One', genres: ['Fantasy'] }),
+				h.makeBook({ id: 302, status: 'maybe_later', defer_until: '2199-01-01', title: 'Deferred Archive Two', genres: ['Fantasy'] }),
 			];
-			h.mountScenario('/?view=decisions&filter=maybe_later', {
+			h.mountScenario('/?view=decisions&filter=waiting', {
 				decisions: [
 					h.makeBook({ id: 401, status: 'rejected', title: 'Overview Rejected Book', genres: ['History'] }),
 				],
 				decision_slice: {
-					status: 'maybe_later',
+					status: 'waiting',
 					items: hydratedItems,
 					has_more: true,
 				},
@@ -460,7 +462,7 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 		expect(decisionsResult.duringInFlightTitles).toEqual(['Deferred Archive One', 'Deferred Archive Two']);
 		expect(decisionsResult.afterResolvedTitles).toEqual(['Deferred Archive Two']);
 		expect(decisionsResult.fetchLog).toEqual([
-			'/api/recommendations?status=maybe_later&limit=24&offset=0&search=archive+two',
+			'/api/recommendations?status=waiting&limit=24&offset=0&search=archive+two',
 		]);
 	});
 
@@ -542,25 +544,25 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 				const discoverRefilledTitles = h.visibleCardTitles();
 				const discoverFetchLog = [...h.fetchLog];
 
-				// 2. Past decisions (Maybe later) page-one restore refill
+				// 2. Past decisions (Waiting) page-one restore refill
 				h.clearLogs();
 				window.__holdNextAction = true;
-				h.mountScenario('/?view=decisions&filter=maybe_later', {
+				h.mountScenario('/?view=decisions&filter=waiting', {
 					decision_slice: {
-						status: 'maybe_later',
-						items: [h.makeBook({ id: 601, status: 'maybe_later', title: 'Only Deferred Pick' })],
+						status: 'waiting',
+						items: [h.makeBook({ id: 601, status: 'maybe_later', defer_until: '2199-01-01', title: 'Only Deferred Pick' })],
 						has_more: true,
 					},
 				});
 				const resolveDecisionRefill = h.enqueueDeferredFetch();
-				const restoreButton = document.querySelector('button[aria-label="Return to Discover: Only Deferred Pick"]');
+				const restoreButton = document.querySelector('button[aria-label="Wake Only Deferred Pick now"]');
 				restoreButton.click();
 				await new Promise((r) => setTimeout(r, 15));
 
 				const decisionOptimisticHasLoadMore = [...document.querySelectorAll('button')].some((b) =>
 					b.textContent.includes('Load more decisions'),
 				);
-				const decisionOptimisticHasNoDeferred = document.body.textContent.includes('No deferred books');
+				const decisionOptimisticHasNoDeferred = document.body.textContent.includes('No books are waiting');
 				const decisionLiveDuringRefill = h.liveStatusTexts();
 
 				window.__holdNextAction = false;
@@ -568,7 +570,7 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 				await new Promise((r) => setTimeout(r, 25));
 
 				resolveDecisionRefill({
-					items: [h.makeBook({ id: 602, status: 'maybe_later', title: 'Second Page Deferred Pick' })],
+					items: [h.makeBook({ id: 602, status: 'maybe_later', defer_until: '2199-01-01', title: 'Second Page Deferred Pick' })],
 					has_more: false,
 					recommendation_run_id: '',
 				});
@@ -611,11 +613,11 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 		expect(refillResult.decisionOptimisticHasNoDeferred).toBe(false);
 		expect(
 			refillResult.decisionLiveDuringRefill.some((text) =>
-				text.toLowerCase().includes('no deferred'),
+				text.toLowerCase().includes('no books are waiting'),
 			),
 		).toBe(false);
 		expect(refillResult.decisionFetchLog).toEqual([
-			'/api/recommendations?status=maybe_later&limit=24&offset=0',
+			'/api/recommendations?status=waiting&limit=24&offset=0',
 		]);
 		expect(refillResult.decisionRefilledTitles).toEqual(['Second Page Deferred Pick']);
 	});
@@ -640,8 +642,8 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 				books: overviewBooks,
 				recommendations_has_more: true,
 				decisions: [
-					h.makeBook({ id: 801, status: 'maybe_later', title: 'Deferred Page One', genres: ['Fantasy'] }),
-					h.makeBook({ id: 802, status: 'maybe_later', title: 'Deferred Restored In Flight', genres: ['History'] }),
+					h.makeBook({ id: 801, status: 'maybe_later', defer_until: '2199-01-01', title: 'Deferred Page One', genres: ['Fantasy'] }),
+					h.makeBook({ id: 802, status: 'maybe_later', defer_until: '2199-01-01', title: 'Deferred Restored In Flight', genres: ['History'] }),
 				],
 				decisions_has_more: true,
 			});
@@ -669,22 +671,22 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 			const afterHomeGenreValue = genreSelect.value;
 			const afterHomeTitlesCount = h.visibleCardTitles().length;
 
-			// Navigate to History -> Maybe later (no-run archive fetch)
+			// Navigate to History -> Waiting (no-run archive fetch)
 			h.clearLogs();
-			const resolveMaybeLater = h.enqueueDeferredFetch();
+			const resolveWaiting = h.enqueueDeferredFetch();
 			const historyBtn = [...document.querySelectorAll('nav[aria-label="Primary navigation"] button')].find((b) =>
 				b.textContent.includes('History'),
 			);
 			historyBtn.click();
 			await new Promise((r) => setTimeout(r, 20));
-			const maybeLaterBtn = [...document.querySelectorAll('section[aria-label="History filters"] button')].find((b) =>
-				b.textContent.trim() === 'Maybe later',
+			const waitingBtn = [...document.querySelectorAll('section[aria-label="History filters"] button')].find((b) =>
+				b.textContent.trim() === 'Waiting',
 			);
-			maybeLaterBtn.click();
-			resolveMaybeLater({
+			waitingBtn.click();
+			resolveWaiting({
 				items: [
-					h.makeBook({ id: 801, status: 'maybe_later', title: 'Deferred Page One', genres: ['Fantasy'] }),
-					h.makeBook({ id: 802, status: 'maybe_later', title: 'Deferred Restored In Flight', genres: ['History'] }),
+					h.makeBook({ id: 801, status: 'maybe_later', defer_until: '2199-01-01', title: 'Deferred Page One', genres: ['Fantasy'] }),
+					h.makeBook({ id: 802, status: 'maybe_later', defer_until: '2199-01-01', title: 'Deferred Restored In Flight', genres: ['History'] }),
 				],
 				has_more: true,
 				recommendation_run_id: '',
@@ -709,8 +711,8 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 
 			resolveArchivePageTwo({
 				items: [
-					h.makeBook({ id: 802, status: 'maybe_later', title: 'Deferred Restored In Flight', genres: ['History'] }),
-					h.makeBook({ id: 803, status: 'maybe_later', title: 'Deferred Page Two', genres: ['Mystery'] }),
+					h.makeBook({ id: 802, status: 'maybe_later', defer_until: '2199-01-01', title: 'Deferred Restored In Flight', genres: ['History'] }),
+					h.makeBook({ id: 803, status: 'maybe_later', defer_until: '2199-01-01', title: 'Deferred Page Two', genres: ['Mystery'] }),
 				],
 				has_more: false,
 				recommendation_run_id: '',
@@ -745,8 +747,8 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 		expect(homeAndArchive.afterHomeGenreValue).toBe('');
 		expect(homeAndArchive.afterHomeTitlesCount).toBe(8);
 		expect(homeAndArchive.archiveFetchUrls).toEqual([
-			'/api/recommendations?status=maybe_later&limit=24&offset=0',
-			'/api/recommendations?status=maybe_later&limit=24&offset=2',
+			'/api/recommendations?status=waiting&limit=24&offset=0',
+			'/api/recommendations?status=waiting&limit=24&offset=2',
 		]);
 		expect(homeAndArchive.decisionsTitlesAfterStalePage).toEqual([
 			'Deferred Page One',
@@ -876,14 +878,14 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 
 				// 5) Defer SSR Pick 2, navigate to History -> Return to Discover -> navigate back to Discover and shortlist it:
 				//    its recommendation_run_id was cleared when it left Discover, so re-triaging does not blame run-ssr-0001!
-				document.querySelector('button[aria-label="Maybe later on SSR Pick 2"]').click();
+				document.querySelector('[data-book-card="902"] [data-card-action="snooze"]').click();
 				await new Promise((r) => setTimeout(r, 20));
 				const historyNav = [...document.querySelectorAll('nav[aria-label="Primary navigation"] button')].find((b) =>
 					b.textContent.includes('History'),
 				);
 				historyNav.click();
 				await new Promise((r) => setTimeout(r, 20));
-				document.querySelector('button[aria-label="Return to Discover: SSR Pick 2"]').click();
+				document.querySelector('[data-book-card="902"] [data-card-action="restore"]').click();
 				await new Promise((r) => setTimeout(r, 20));
 
 				// Check Shortlist view: non-Discover cards from mixed & zero-exposure pages have NO hidden run_id inputs

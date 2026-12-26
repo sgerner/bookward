@@ -408,7 +408,7 @@ def main(argv: list[str] | None = None) -> None:
                           const lastArticle = articles[articles.length - 1];
                           const lastBtns = Array.from(
                             lastArticle.querySelectorAll(
-                              'button[aria-label^="Shortlist:"], button[aria-label^="Pass on "], button[aria-label^="Maybe later on "], button[aria-controls^="read-menu-panel-"]'
+                              'button[aria-label^="Shortlist:"], button[aria-label^="Pass on "], button[data-card-action="snooze"], button[aria-controls^="read-menu-panel-"]'
                             )
                           );
                           const bottomControlsClearNav = lastBtns.length === 4 && lastBtns.every((b) => {
@@ -735,7 +735,7 @@ def main(argv: list[str] | None = None) -> None:
                     results["mark_read"] = mark_read_metrics
 
                     # 4. Librarr search modal at 320x256 + <select> Escape non-interception
-                    librarr_trigger = page.locator('button:has-text("Find in Librarr")').first
+                    librarr_trigger = page.locator('button[data-card-action="librarr"]').first
                     librarr_trigger.scroll_into_view_if_needed()
                     librarr_trigger.click()
                     page.wait_for_selector('dialog[open][aria-labelledby="librarr-search-title"]')
@@ -923,7 +923,7 @@ def main(argv: list[str] | None = None) -> None:
 
                     dpage.goto(f"{origin}/?view=saved", wait_until="domcontentloaded")
                     dpage.wait_for_timeout(200)
-                    dpage.locator('button:has-text("Find in Librarr")').first.click()
+                    dpage.locator('button[data-card-action="librarr"]').first.click()
                     dpage.wait_for_selector('dialog[open][aria-labelledby="librarr-search-title"]')
                     dpage.wait_for_timeout(150)
                     desktop_librarr = dpage.evaluate(

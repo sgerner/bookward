@@ -1013,7 +1013,7 @@ export type DiscoverSessionSlices<T extends ReconcilableBook> = {
   bookStatusOverrides?: Readonly<Record<number, string>>;
   pendingOverrideIds?: ReadonlySet<number>;
   activeFilterMatcher?: (book: T) => boolean;
-  queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later" | "waiting" | "dnf";
+  queriedDecisionApiStatus?: "decisions" | "rejected" | "waiting" | "dnf";
   hasLoadedQueriedDecisions?: boolean;
   queriedDecisionMatcher?: (book: T) => boolean;
 };
@@ -1203,7 +1203,7 @@ export function createDiscoverSessionController<
       hasLoadedActiveFilter?: boolean;
       activeFilterMatcher?: (book: T) => boolean;
       stripUnfilteredRunIds?: boolean;
-      queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later" | "waiting" | "dnf";
+      queriedDecisionApiStatus?: "decisions" | "rejected" | "waiting" | "dnf";
       hasLoadedQueriedDecisions?: boolean;
       queriedDecisionMatcher?: (book: T) => boolean;
     },

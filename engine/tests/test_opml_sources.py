@@ -1400,7 +1400,7 @@ def test_post_source_reactivates_paused_custom_feed_restores_eligibility_and_rej
             client.post(
                 f"/api/recommendations/{passed_id}/feedback",
                 headers=headers,
-                json={"action": "maybe_later"},
+                json={"action": "maybe_later", "defer_until": "2199-01-01"},
             ).status_code
             == 200
         )

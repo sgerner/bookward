@@ -5,7 +5,6 @@
     BookOpen,
     Bookmark,
     Calendar,
-    Clock,
     EyeOff,
     Filter,
     Pencil,
@@ -422,7 +421,7 @@
   }
 
   function formatPastDecisionStatus(status: string): string {
-    if (status === "maybe_later") return "Maybe later";
+    if (status === "maybe_later") return "Snoozed";
     if (status === "dnf") return "Did not finish";
     if (status === "rejected") return "Passed";
     return status;
@@ -1108,27 +1107,6 @@
                       >
                         <Bookmark size={13} aria-hidden="true" />
                         <span>Shortlist</span>
-                      </button>
-                    </form>
-                    <form
-                      method="POST"
-                      action="?/decide"
-                      use:enhance={enhanceDecision(`later-${book.id}`, book.id, book.status)}
-                    >
-                      <ProfileField {profileId} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} />
-                      <input type="hidden" name="status" value="maybe_later" />
-                      {#if book.recommendation_run_id}
-                        <input type="hidden" name="run_id" value={book.recommendation_run_id} />
-                      {/if}
-                      <button
-                        type="submit"
-                        class="btn btn-icon btn-xs focus-ring min-h-9 min-w-9 preset-tonal-surface"
-                        aria-label={`Maybe later on ${book.title}`}
-                        title="Maybe later"
-                        aria-busy={isPending?.(`later-${book.id}`) ?? false}
-                      >
-                        <Clock size={14} aria-hidden="true" />
                       </button>
                     </form>
                     <form
