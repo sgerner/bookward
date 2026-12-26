@@ -111,7 +111,7 @@ def test_arm_order_rotation_is_deterministic_and_balanced():
     assert orders[2] == ("taste_v2", "shuffled_taste_v2", "full_history")
 
 
-def test_local_prompt_runner_accepts_49152_without_weakening_byte_guard():
+def test_local_prompt_runner_accepts_32768_without_weakening_byte_guard():
     captured = {}
 
     def respond(request):
@@ -125,18 +125,18 @@ def test_local_prompt_runner_accepts_49152_without_weakening_byte_guard():
         )
 
     with httpx.Client(transport=httpx.MockTransport(respond), trust_env=False) as client:
-        ollama = prompts.LocalOllama(client, context_size=49152)
+        ollama = prompts.LocalOllama(client, context_size=32768)
         result = ollama.chat([{"role": "user", "content": "small"}], schema={}, max_tokens=16, seed=1)
     assert result.content == '{"ok":true}'
-    assert captured["options"]["num_ctx"] == 49152
+    assert captured["options"]["num_ctx"] == 32768
     assert prompts.MAX_CONTEXT_SIZE == 16384
-    assert prompts.SUPPORTED_CONTEXT_SIZES == (8192, 16384, 49152)
+    assert prompts.SUPPORTED_CONTEXT_SIZES == (8192, 16384, 32768)
 
     with httpx.Client(
         transport=httpx.MockTransport(lambda _request: pytest.fail("oversize request sent")),
         trust_env=False,
     ) as client:
-        result = prompts.LocalOllama(client, context_size=49152).chat(
+        result = prompts.LocalOllama(client, context_size=32768).chat(
             [{"role": "user", "content": "é" * 48_000}], schema={}, max_tokens=2048, seed=1
         )
     assert result.failure == "context_bound"
@@ -163,7 +163,7 @@ def test_locked_prompt_eval_accepts_explicit_context_without_changing_default(mo
     )
 
     class Model:
-        context_size = 49152
+        context_size = 32768
 
         @staticmethod
         def verify_model():
@@ -175,11 +175,11 @@ def test_locked_prompt_eval_accepts_explicit_context_without_changing_default(mo
         profiles=1,
         batch_size=20,
         seed=3,
-        context_size=49152,
+        context_size=32768,
         ollama=Model(),
     )
 
-    assert report["context_size"] == 49152
+    assert report["context_size"] == 32768
     assert prompts.MAX_CONTEXT_SIZE == 16384
 
 

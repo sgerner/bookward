@@ -46,7 +46,7 @@ PREDICTION_PROMPT_MODEL = "claude-sonnet-5-6"
 MAX_BATCH_SIZE = llm_scoring.BATCH_SIZE
 MIN_CONTEXT_SIZE = 8192
 MAX_CONTEXT_SIZE = 16384
-LARGE_CONTEXT_SIZE = 49152
+LARGE_CONTEXT_SIZE = 32768
 SUPPORTED_CONTEXT_SIZES = (MIN_CONTEXT_SIZE, MAX_CONTEXT_SIZE, LARGE_CONTEXT_SIZE)
 DEFAULT_BATCH_SIZE = 20
 MAX_ITEM_OUTPUT_TOKENS = 96
@@ -85,7 +85,7 @@ class LocalOllama:
         if url != OLLAMA_URL:
             raise ValueError("Only the pinned 127.0.0.1 Ollama endpoint is allowed")
         if context_size not in SUPPORTED_CONTEXT_SIZES:
-            raise ValueError("context_size must be 8192, 16384 or 49152")
+            raise ValueError("context_size must be 8192, 16384 or 32768")
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be finite and positive")
         self.url = OLLAMA_URL
@@ -1243,7 +1243,7 @@ def run_evaluation(
     if not 1 <= batch_size <= MAX_BATCH_SIZE:
         raise ValueError(f"batch_size must be between 1 and {MAX_BATCH_SIZE}")
     if context_size not in SUPPORTED_CONTEXT_SIZES:
-        raise ValueError("context_size must be 8192, 16384 or 49152")
+        raise ValueError("context_size must be 8192, 16384 or 32768")
     if ollama.context_size != context_size:
         raise ValueError("Ollama client context size does not match evaluation")
     model = ollama.verify_model()

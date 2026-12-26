@@ -555,7 +555,7 @@ def run_experiment(
     if phase not in {"development", "validation"} or bootstrap < 0 or skip < 0:
         raise ValueError("Invalid phase, bootstrap or skip")
     if ollama.context_size != LARGE_CONTEXT_SIZE:
-        raise ValueError("Prompt transfer requires the explicit 49152 context")
+        raise ValueError("Prompt transfer requires the explicit 32768 context")
     expected_history = 25 if dataset == "goodbooks" else 10
     expected_pool = GOODBOOKS_POOL if dataset == "goodbooks" else REVIEW_POOL
     expected_targets = GOODBOOKS_TARGETS if dataset == "goodbooks" else 8
