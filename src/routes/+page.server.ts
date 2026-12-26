@@ -24,6 +24,15 @@ import {
   type HonorLevelFilter,
 } from "#lib/book-awards.js";
 import {
+  DEFAULT_MOOD_STRICTNESS,
+  normalizeMoodStrictness,
+  normalizeMoods,
+  normalizePaceFilter,
+  type BookMood,
+  type BookPaceFilter,
+  type MoodStrictness,
+} from "#lib/mood-pace.js";
+import {
   normalizeReadingGoals,
   validateReadingGoalInput,
   type ReadingGoal,
@@ -697,6 +706,23 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedDiscoverSettingPeriod = isDiscoverFilterEligible
     ? (url.searchParams.get("setting_period")?.trim() ?? "").slice(0, MAX_SETTING_FACET_LENGTH)
     : "";
+  const requestedDiscoverMoods: BookMood[] = isDiscoverFilterEligible
+    ? normalizeMoods(
+        url.searchParams.getAll("mood").flatMap((entry) => entry.split(",")),
+      )
+    : [];
+  const requestedDiscoverPace: BookPaceFilter = isDiscoverFilterEligible
+    ? normalizePaceFilter(url.searchParams.get("pace"))
+    : "";
+  const requestedDiscoverMoodStrictness: MoodStrictness = isDiscoverFilterEligible
+    ? normalizeMoodStrictness(url.searchParams.get("mood_strictness"))
+    : DEFAULT_MOOD_STRICTNESS;
+  const requestedDiscoverEffectiveMoodStrictness: MoodStrictness | undefined =
+    requestedDiscoverMoods.length > 0 ||
+    requestedDiscoverPace !== "" ||
+    requestedDiscoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS
+      ? requestedDiscoverMoodStrictness
+      : undefined;
   const rawRequestedDiscoverSort: DiscoverSort = isDiscoverFilterEligible
     ? readDiscoverSort(url.searchParams.get("sort"))
     : "score";
@@ -723,6 +749,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     requestedDiscoverCountry !== "" ||
     requestedDiscoverSettingPlace !== "" ||
     requestedDiscoverSettingPeriod !== "" ||
+    requestedDiscoverMoods.length > 0 ||
+    requestedDiscoverPace !== "" ||
+    requestedDiscoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS ||
     requestedDiscoverSort !== "score";
   const discoverFilteredSliceRequest = hasRequestedDiscoverUrlFilter
     ? (() => {
@@ -805,6 +834,15 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         }
         if (requestedDiscoverSettingPeriod) {
           params.set("setting_period", requestedDiscoverSettingPeriod);
+        }
+        for (const mood of requestedDiscoverMoods) {
+          params.append("mood", mood);
+        }
+        if (requestedDiscoverPace) {
+          params.set("pace", requestedDiscoverPace);
+        }
+        if (requestedDiscoverEffectiveMoodStrictness) {
+          params.set("mood_strictness", requestedDiscoverEffectiveMoodStrictness);
         }
         if (requestedDiscoverSort !== "score") {
           params.set("sort", requestedDiscoverSort);
@@ -1069,6 +1107,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     country: string;
     setting_place: string;
     setting_period: string;
+    moods: BookMood[];
+    pace: BookPaceFilter;
+    mood_strictness?: MoodStrictness;
     sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
@@ -1109,6 +1150,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             country: requestedDiscoverCountry,
             setting_place: requestedDiscoverSettingPlace,
             setting_period: requestedDiscoverSettingPeriod,
+            moods: requestedDiscoverMoods,
+            pace: requestedDiscoverPace,
+            ...(requestedDiscoverEffectiveMoodStrictness
+              ? { mood_strictness: requestedDiscoverEffectiveMoodStrictness }
+              : {}),
             sort: requestedDiscoverSort,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
@@ -1148,6 +1194,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             country: requestedDiscoverCountry,
             setting_place: requestedDiscoverSettingPlace,
             setting_period: requestedDiscoverSettingPeriod,
+            moods: requestedDiscoverMoods,
+            pace: requestedDiscoverPace,
+            ...(requestedDiscoverEffectiveMoodStrictness
+              ? { mood_strictness: requestedDiscoverEffectiveMoodStrictness }
+              : {}),
             sort: requestedDiscoverSort,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
@@ -1190,6 +1241,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     country: string;
     setting_place: string;
     setting_period: string;
+    moods: BookMood[];
+    pace: BookPaceFilter;
+    mood_strictness?: MoodStrictness;
     sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
@@ -1222,6 +1276,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       country: requestedDiscoverCountry,
       setting_place: requestedDiscoverSettingPlace,
       setting_period: requestedDiscoverSettingPeriod,
+      moods: requestedDiscoverMoods,
+      pace: requestedDiscoverPace,
+      ...(requestedDiscoverEffectiveMoodStrictness
+        ? { mood_strictness: requestedDiscoverEffectiveMoodStrictness }
+        : {}),
       sort: requestedDiscoverSort,
       items: mappedSimilarSlice.items,
       has_more: mappedSimilarSlice.has_more,
@@ -1247,6 +1306,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     country: string;
     setting_place: string;
     setting_period: string;
+    moods: BookMood[];
+    pace: BookPaceFilter;
+    mood_strictness?: MoodStrictness;
     sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
@@ -1286,6 +1348,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       country: requestedDiscoverCountry,
       setting_place: requestedDiscoverSettingPlace,
       setting_period: requestedDiscoverSettingPeriod,
+      moods: requestedDiscoverMoods,
+      pace: requestedDiscoverPace,
+      ...(requestedDiscoverEffectiveMoodStrictness
+        ? { mood_strictness: requestedDiscoverEffectiveMoodStrictness }
+        : {}),
       sort: requestedDiscoverSort,
       items: mappedFilteredSlice.items,
       has_more: mappedFilteredSlice.has_more,
@@ -1309,6 +1376,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     country?: string;
     setting_place?: string;
     setting_period?: string;
+    moods?: BookMood[];
+    pace?: BookPaceFilter;
+    mood_strictness?: MoodStrictness;
     sort?: DiscoverSort;
     items: typeof books;
     has_more: boolean;

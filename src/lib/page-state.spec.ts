@@ -6440,3 +6440,261 @@ describe("award filter URL state", () => {
     });
   });
 });
+
+describe("mood, pace, and strictness URL persistence and navigation", () => {
+  it("round-trips moods, pace, and non-default strictness for both Discover and Saved and strips them on non-filterable views", () => {
+    const discoverUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      moods: ["tense", "dark", "tense"],
+      pace: "fast",
+      moodStrictness: "exact",
+    });
+    expect(discoverUrl.pathname + discoverUrl.search).toBe(
+      "/?mood=dark&mood=tense&pace=fast&mood_strictness=exact",
+    );
+    expect(readUrlViewState(discoverUrl)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      similarToList: null,
+      moods: ["dark", "tense"],
+      pace: "fast",
+      moodStrictness: "exact",
+    });
+
+    const savedUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      moods: ["hopeful"],
+      pace: "slow",
+      moodStrictness: "balanced",
+    });
+    expect(savedUrl.pathname + savedUrl.search).toBe(
+      "/?view=saved&mood=hopeful&pace=slow&mood_strictness=balanced",
+    );
+    expect(readUrlViewState(savedUrl)).toEqual({
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      similarToList: null,
+      moods: ["hopeful"],
+      pace: "slow",
+      moodStrictness: "balanced",
+    });
+
+    // Default flexible strictness is omitted from the URL and readUrlViewState output.
+    const defaultStrictnessUrl = buildViewUrl(discoverUrl, {
+      view: "discover",
+      moods: ["dark"],
+      pace: "",
+      moodStrictness: "flexible",
+    });
+    expect(defaultStrictnessUrl.pathname + defaultStrictnessUrl.search).toBe(
+      "/?mood=dark",
+    );
+    expect(readUrlViewState(defaultStrictnessUrl)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      similarToList: null,
+      moods: ["dark"],
+    });
+
+    // Digest mode and non-filterable views strip mood, pace, and mood_strictness.
+    const digestUrl = buildViewUrl(discoverUrl, {
+      view: "discover",
+      digestMode: true,
+      moods: ["dark"],
+      pace: "fast",
+      moodStrictness: "exact",
+    });
+    expect(digestUrl.pathname + digestUrl.search).toBe(
+      "/?view=discover&digest=1",
+    );
+    expect(
+      readUrlViewState(
+        new URL(
+          "http://bookward.test/?view=decisions&mood=dark&pace=fast&mood_strictness=exact",
+        ),
+      ),
+    ).toEqual({
+      view: "decisions",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      similarToList: null,
+    });
+
+    // Workspace reload URL preserves moods, pace, and strictness on both views.
+    const discoverReload = buildActiveWorkspaceReloadUrl({
+      baseUrl: new URL("http://bookward.test/"),
+      activeView: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      moods: ["dark"],
+      pace: "slow",
+      moodStrictness: "exact",
+    });
+    expect(discoverReload.pathname + discoverReload.search).toBe(
+      "/?mood=dark&pace=slow&mood_strictness=exact",
+    );
+    const savedReload = buildActiveWorkspaceReloadUrl({
+      baseUrl: new URL("http://bookward.test/"),
+      activeView: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      moods: ["funny"],
+      pace: "fast",
+      moodStrictness: "balanced",
+    });
+    expect(savedReload.pathname + savedReload.search).toBe(
+      "/?view=saved&mood=funny&pace=fast&mood_strictness=balanced",
+    );
+  });
+
+  it("keeps Discover and Saved mood/pace/strictness independent across view switching, back/forward, source selection, and goHome", () => {
+    const state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      similarToList: null,
+      discoverMoods: ["dark", "tense"],
+      discoverPace: "fast",
+      discoverMoodStrictness: "exact",
+      savedMoods: ["hopeful"],
+      savedPace: "slow",
+      savedMoodStrictness: "balanced",
+    };
+    let currentUrl = new URL(
+      "http://bookward.test/?mood=dark&mood=tense&pace=fast&mood_strictness=exact",
+    );
+    const pushedUrls: string[] = [];
+
+    const controller = createUrlNavigationController({
+      getState: () => state,
+      setState: (patch) => {
+        if (patch.view !== undefined) state.view = patch.view;
+        if (patch.decisionFilter !== undefined) {
+          state.decisionFilter = patch.decisionFilter;
+        }
+        if (patch.digestMode !== undefined) state.digestMode = patch.digestMode;
+        if (patch.discoverSourceId !== undefined) {
+          state.discoverSourceId = patch.discoverSourceId;
+        }
+        if (patch.similarToRead !== undefined) {
+          state.similarToRead = patch.similarToRead;
+        }
+        if (patch.similarToCandidate !== undefined) {
+          state.similarToCandidate = patch.similarToCandidate;
+        }
+        if (patch.similarToList !== undefined) {
+          state.similarToList = patch.similarToList;
+        }
+        if (patch.discoverMoods !== undefined) {
+          state.discoverMoods = [...patch.discoverMoods];
+        }
+        if (patch.savedMoods !== undefined) {
+          state.savedMoods = [...patch.savedMoods];
+        }
+        if (patch.discoverPace !== undefined) {
+          state.discoverPace = patch.discoverPace;
+        }
+        if (patch.savedPace !== undefined) {
+          state.savedPace = patch.savedPace;
+        }
+        if (patch.discoverMoodStrictness !== undefined) {
+          state.discoverMoodStrictness = patch.discoverMoodStrictness;
+        }
+        if (patch.savedMoodStrictness !== undefined) {
+          state.savedMoodStrictness = patch.savedMoodStrictness;
+        }
+      },
+      getCurrentLocationUrl: () => currentUrl,
+      pushUrl: (url) => {
+        currentUrl = url;
+        pushedUrls.push(url.pathname + url.search);
+      },
+      getDigestReviewRequested: () => false,
+    });
+
+    // Selecting a Discover source preserves Discover mood/pace/strictness in URL.
+    controller.selectDiscoverSource(7);
+    expect(pushedUrls.at(-1)).toBe(
+      "/?source=7&mood=dark&mood=tense&pace=fast&mood_strictness=exact",
+    );
+
+    // Selecting a Similar filter also preserves Discover mood/pace/strictness in URL.
+    controller.selectDiscoverSimilar({ entityType: "read", entityId: 42 });
+    expect(pushedUrls.at(-1)).toBe(
+      "/?source=7&similar_to_read=42&mood=dark&mood=tense&pace=fast&mood_strictness=exact",
+    );
+
+    // Switching to Saved writes Saved's independent filters without leaking Discover's.
+    controller.go("saved");
+    expect(pushedUrls.at(-1)).toBe(
+      "/?view=saved&mood=hopeful&pace=slow&mood_strictness=balanced",
+    );
+    expect(state.discoverMoods).toEqual(["dark", "tense"]);
+    expect(state.discoverPace).toBe("fast");
+    expect(state.discoverMoodStrictness).toBe("exact");
+
+    // Back/forward to a Saved URL with exact strictness updates only Saved state.
+    controller.syncFromUrl(
+      new URL(
+        "http://bookward.test/?view=saved&mood=funny&pace=medium&mood_strictness=exact",
+      ),
+    );
+    expect(state.savedMoods).toEqual(["funny"]);
+    expect(state.savedPace).toBe("medium");
+    expect(state.savedMoodStrictness).toBe("exact");
+    expect(state.discoverMoods).toEqual(["dark", "tense"]);
+    expect(state.discoverPace).toBe("fast");
+    expect(state.discoverMoodStrictness).toBe("exact");
+
+    // Back/forward to a cleared Discover URL resets Discover only and leaves Saved intact.
+    controller.syncFromUrl(new URL("http://bookward.test/"));
+    expect(state.view).toBe("discover");
+    expect(state.discoverMoods).toEqual([]);
+    expect(state.discoverPace).toBe("");
+    expect(state.discoverMoodStrictness).toBe("flexible");
+    expect(state.savedMoods).toEqual(["funny"]);
+    expect(state.savedPace).toBe("medium");
+    expect(state.savedMoodStrictness).toBe("exact");
+
+    // Forward back to filtered Discover URL restores Discover without touching Saved.
+    controller.syncFromUrl(
+      new URL(
+        "http://bookward.test/?mood=mysterious&pace=slow&mood_strictness=balanced",
+      ),
+    );
+    expect(state.discoverMoods).toEqual(["mysterious"]);
+    expect(state.discoverPace).toBe("slow");
+    expect(state.discoverMoodStrictness).toBe("balanced");
+    expect(state.savedMoods).toEqual(["funny"]);
+    expect(state.savedPace).toBe("medium");
+    expect(state.savedMoodStrictness).toBe("exact");
+
+    // goHome clears Discover mood/pace/strictness and leaves Saved untouched.
+    controller.goHome();
+    expect(pushedUrls.at(-1)).toBe("/");
+    expect(state.discoverMoods).toEqual([]);
+    expect(state.discoverPace).toBe("");
+    expect(state.discoverMoodStrictness).toBe("flexible");
+    expect(state.savedMoods).toEqual(["funny"]);
+    expect(state.savedPace).toBe("medium");
+    expect(state.savedMoodStrictness).toBe("exact");
+  });
+});

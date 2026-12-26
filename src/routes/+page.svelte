@@ -178,6 +178,7 @@
     formatPaceLabel,
     matchesMoodsAndPaceFilter,
     moodStrictnessToSliderValue,
+    normalizeMoodStrictness,
     normalizeMoods,
     normalizePace,
     normalizePaceFilter,
@@ -1196,10 +1197,41 @@
         : "",
     ),
   );
-  let savedMoodStrictness = $state<MoodStrictness>(DEFAULT_MOOD_STRICTNESS);
-  let discoverMoods = $state<BookMood[]>([]);
-  let discoverPace = $state<BookPaceFilter>("");
-  let discoverMoodStrictness = $state<MoodStrictness>(DEFAULT_MOOD_STRICTNESS);
+  let savedMoodStrictness = $state<MoodStrictness>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizeMoodStrictness(
+            initialUrlState.moodStrictness ?? initialUrlState.savedMoodStrictness,
+          )
+        : DEFAULT_MOOD_STRICTNESS,
+    ),
+  );
+  let discoverMoods = $state<BookMood[]>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizeMoods(initialUrlState.moods ?? initialUrlState.discoverMoods)
+        : [],
+    ),
+  );
+  let discoverPace = $state<BookPaceFilter>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizePaceFilter(
+            initialUrlState.pace ?? initialUrlState.discoverPace,
+          )
+        : "",
+    ),
+  );
+  let discoverMoodStrictness = $state<MoodStrictness>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizeMoodStrictness(
+            initialUrlState.moodStrictness ??
+              initialUrlState.discoverMoodStrictness,
+          )
+        : DEFAULT_MOOD_STRICTNESS,
+    ),
+  );
   const discoverMoodsKey = $derived(discoverMoods.join(","));
   const discoverEffectiveMoodStrictness = $derived<MoodStrictness | undefined>(
     discoverMoods.length > 0 ||
@@ -1438,6 +1470,29 @@
       : "score";
   const initialDiscoverSortKey =
     initialDiscoverSort !== "score" ? initialDiscoverSort : "";
+  const initialDiscoverMoods: BookMood[] =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? normalizeMoods(initialUrlState.moods ?? initialUrlState.discoverMoods)
+      : [];
+  const initialDiscoverPace: BookPaceFilter =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? normalizePaceFilter(
+          initialUrlState.pace ?? initialUrlState.discoverPace,
+        )
+      : "";
+  const initialDiscoverMoodStrictness: MoodStrictness =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? normalizeMoodStrictness(
+          initialUrlState.moodStrictness ??
+            initialUrlState.discoverMoodStrictness,
+        )
+      : DEFAULT_MOOD_STRICTNESS;
+  const initialDiscoverEffectiveMoodStrictness: MoodStrictness | undefined =
+    initialDiscoverMoods.length > 0 ||
+    initialDiscoverPace !== "" ||
+    initialDiscoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS
+      ? initialDiscoverMoodStrictness
+      : undefined;
   const initialHasDiscoverUrlFilter =
     initialDiscoverSearch !== "" ||
     initialDiscoverGenre !== "" ||
@@ -1450,6 +1505,9 @@
     initialDiscoverAuthorFamiliarityKey !== "" ||
     initialDiscoverReleaseStatusKey !== "" ||
     Boolean(initialUrlState.award || initialUrlState.honorLevel) ||
+    initialDiscoverMoods.length > 0 ||
+    initialDiscoverPace !== "" ||
+    initialDiscoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS ||
     initialDiscoverSortKey !== "";
   type DiscoverSliceFilterFields = {
     q?: string | null;
@@ -1471,6 +1529,9 @@
     translated_only?: boolean | null;
     original_language?: string | null;
     country?: string | null;
+    moods?: readonly BookMood[] | null;
+    pace?: BookPaceFilter | null;
+    mood_strictness?: MoodStrictness | null;
     sort?: DiscoverSort | null;
   };
   function buildDiscoverSliceFilterKey(slice: DiscoverSliceFilterFields): string {
@@ -1500,6 +1561,9 @@
       translatedOnly: slice.translated_only ?? false,
       originalLanguage: slice.original_language ?? "",
       country: slice.country ?? "",
+      moods: slice.moods ?? [],
+      pace: slice.pace ?? "",
+      moodStrictness: slice.mood_strictness ?? undefined,
       sortKey: sort !== "score" ? sort : "",
     });
   }
@@ -1523,6 +1587,9 @@
         translatedOnly: initialUrlState.translatedOnly ?? false,
         originalLanguage: initialUrlState.originalLanguage ?? "",
         country: initialUrlState.country ?? "",
+        moods: initialDiscoverMoods,
+        pace: initialDiscoverPace,
+        moodStrictness: initialDiscoverEffectiveMoodStrictness,
         sortKey: initialDiscoverSortKey,
       })
     : "";
@@ -1548,6 +1615,9 @@
       translatedOnly: initialUrlState.translatedOnly ?? false,
       originalLanguage: initialUrlState.originalLanguage ?? "",
       country: initialUrlState.country ?? "",
+      moods: initialDiscoverMoods,
+      pace: initialDiscoverPace,
+      moodStrictness: initialDiscoverEffectiveMoodStrictness,
       sortKey: initialDiscoverSortKey,
     });
     return buildDiscoverSliceFilterKey(slice) === expectedKey ? slice : null;
@@ -2495,6 +2565,7 @@
       onHoldOnly?: boolean;
       moods?: readonly BookMood[];
       pace?: BookPaceFilter;
+      moodStrictness?: MoodStrictness;
     },
   ) {
     if (typeof window === "undefined") return;
@@ -2638,13 +2709,21 @@
         ? normalizeMoods(overrides.moods)
         : targetView === "saved"
           ? savedMoods
-          : [];
+          : discoverMoods;
     const nextPace =
       overrides && "pace" in overrides && overrides.pace !== undefined
         ? normalizePaceFilter(overrides.pace)
         : targetView === "saved"
           ? savedPace
-          : "";
+          : discoverPace;
+    const nextMoodStrictness =
+      overrides &&
+      "moodStrictness" in overrides &&
+      overrides.moodStrictness !== undefined
+        ? normalizeMoodStrictness(overrides.moodStrictness)
+        : targetView === "saved"
+          ? savedMoodStrictness
+          : discoverMoodStrictness;
     const currentLocation = new URL(window.location.href);
     const nextUrl = buildViewUrl(currentLocation, {
       view: targetView,
@@ -2675,8 +2754,9 @@
       bookFormat: targetView === "saved" ? nextBookFormat : "",
       onLoanOnly: targetView === "saved" ? nextOnLoanOnly : false,
       onHoldOnly: targetView === "saved" ? nextOnHoldOnly : false,
-      moods: targetView === "saved" ? nextMoods : [],
-      pace: targetView === "saved" ? nextPace : "",
+      moods: nextMoods,
+      pace: nextPace,
+      moodStrictness: nextMoodStrictness,
       translatedOnly:
         targetView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
       originalLanguage:
@@ -2965,21 +3045,29 @@
     syncViewFilterUrl("saved", { moods: nextMoods });
   }
   function setSavedMoodStrictness(value: MoodStrictness) {
-    savedMoodStrictness = value;
+    const normalized = normalizeMoodStrictness(value);
+    savedMoodStrictness = normalized;
+    syncViewFilterUrl("saved", { moodStrictness: normalized });
   }
   function setDiscoverPace(value: BookPaceFilter) {
-    discoverPace = normalizePaceFilter(value);
+    const normalized = normalizePaceFilter(value);
+    discoverPace = normalized;
+    syncViewFilterUrl("discover", { pace: normalized });
   }
   function toggleDiscoverPace(pace: BookPace) {
     setDiscoverPace(discoverPace === pace ? "" : pace);
   }
   function toggleDiscoverMood(mood: BookMood) {
-    discoverMoods = discoverMoods.includes(mood)
+    const nextMoods = discoverMoods.includes(mood)
       ? discoverMoods.filter((entry) => entry !== mood)
       : normalizeMoods([...discoverMoods, mood]);
+    discoverMoods = nextMoods;
+    syncViewFilterUrl("discover", { moods: nextMoods });
   }
   function setDiscoverMoodStrictness(value: MoodStrictness) {
-    discoverMoodStrictness = value;
+    const normalized = normalizeMoodStrictness(value);
+    discoverMoodStrictness = normalized;
+    syncViewFilterUrl("discover", { moodStrictness: normalized });
   }
   function updateReadingSpeedPreferences(patch: Partial<ReadingSpeedPreferences>) {
     readingSpeedPreferences = saveReadingSpeedPreferences(
@@ -7198,6 +7286,7 @@
         savedOnHoldOnly ||
         savedMoods.length > 0 ||
         savedPace !== "" ||
+        savedMoodStrictness !== DEFAULT_MOOD_STRICTNESS ||
         savedLength !== "" ||
         savedTranslatedOnly ||
         savedOriginalLanguage !== "" ||
@@ -7258,6 +7347,7 @@
           onHoldOnly: false,
           moods: [],
           pace: "",
+          moodStrictness: DEFAULT_MOOD_STRICTNESS,
         });
       }
       return;
@@ -7286,6 +7376,10 @@
     discoverCountry = "";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
+    const hadMoods = discoverMoods.length > 0;
+    const hadPace = discoverPace !== "";
+    const hadMoodStrictness =
+      discoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS;
     discoverMoods = [];
     discoverPace = "";
     discoverMoodStrictness = DEFAULT_MOOD_STRICTNESS;
@@ -7344,7 +7438,10 @@
       hadAward ||
       hadHonorLevel ||
       hadLength ||
-      hadWorld
+      hadWorld ||
+      hadMoods ||
+      hadPace ||
+      hadMoodStrictness
     ) {
       syncViewFilterUrl("discover", {
         searchQuery: "",
@@ -7358,6 +7455,9 @@
         seriesMode: "all",
         authorFamiliarity: "all",
         length: "",
+        moods: [],
+        pace: "",
+        moodStrictness: DEFAULT_MOOD_STRICTNESS,
       });
     }
   }
@@ -7709,8 +7809,10 @@
       bookFormat: activeView === "saved" ? savedBookFormat : "",
       onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
       onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
-      moods: activeView === "saved" ? savedMoods : [],
-      pace: activeView === "saved" ? savedPace : "",
+      moods: activeView === "saved" ? savedMoods : discoverMoods,
+      pace: activeView === "saved" ? savedPace : discoverPace,
+      moodStrictness:
+        activeView === "saved" ? savedMoodStrictness : discoverMoodStrictness,
       translatedOnly:
         activeView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
       originalLanguage:
@@ -8142,10 +8244,16 @@
         onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
         savedOnHoldOnly,
         onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
+        discoverMoods,
         savedMoods,
-        moods: activeView === "saved" ? savedMoods : [],
+        moods: activeView === "saved" ? savedMoods : discoverMoods,
+        discoverPace,
         savedPace,
-        pace: activeView === "saved" ? savedPace : "",
+        pace: activeView === "saved" ? savedPace : discoverPace,
+        discoverMoodStrictness,
+        savedMoodStrictness,
+        moodStrictness:
+          activeView === "saved" ? savedMoodStrictness : discoverMoodStrictness,
         discoverTranslatedOnly,
         savedTranslatedOnly,
         discoverOriginalLanguage,
@@ -8238,15 +8346,27 @@
       } else if (patch.onHoldOnly !== undefined) {
         savedOnHoldOnly = Boolean(patch.onHoldOnly);
       }
+      if (patch.discoverMoods !== undefined) {
+        discoverMoods = normalizeMoods(patch.discoverMoods);
+      }
       if (patch.savedMoods !== undefined) {
         savedMoods = normalizeMoods(patch.savedMoods);
-      } else if (patch.moods !== undefined) {
-        savedMoods = normalizeMoods(patch.moods);
+      }
+      if (patch.discoverPace !== undefined) {
+        discoverPace = normalizePaceFilter(patch.discoverPace);
       }
       if (patch.savedPace !== undefined) {
         savedPace = normalizePaceFilter(patch.savedPace);
-      } else if (patch.pace !== undefined) {
-        savedPace = normalizePaceFilter(patch.pace);
+      }
+      if (patch.discoverMoodStrictness !== undefined) {
+        discoverMoodStrictness = normalizeMoodStrictness(
+          patch.discoverMoodStrictness,
+        );
+      }
+      if (patch.savedMoodStrictness !== undefined) {
+        savedMoodStrictness = normalizeMoodStrictness(
+          patch.savedMoodStrictness,
+        );
       }
       if (patch.discoverTranslatedOnly !== undefined) {
         discoverTranslatedOnly = patch.discoverTranslatedOnly;
@@ -13058,6 +13178,10 @@
             ? savedAuthorFamiliarity
             : discoverAuthorFamiliarity,
         length: activeView === "saved" ? savedLength : discoverLength,
+        moods: activeView === "saved" ? savedMoods : discoverMoods,
+        pace: activeView === "saved" ? savedPace : discoverPace,
+        moodStrictness:
+          activeView === "saved" ? savedMoodStrictness : discoverMoodStrictness,
         clearDigestPeriod: true,
       });
       void goto(nextUrl, { shallow: true });
@@ -14661,6 +14785,9 @@
           discoverSort,
           seriesMode: discoverSeriesMode,
           authorFamiliarity: discoverAuthorFamiliarity,
+          moods: discoverMoods,
+          pace: discoverPace,
+          moodStrictness: discoverMoodStrictness,
           clearDigestPeriod: !digestMode,
         });
         if (nextUrl.href !== currentLocation.href) {
@@ -14963,6 +15090,7 @@
             savedOnHoldOnly ||
             savedMoods.length > 0 ||
             savedPace !== "" ||
+            savedMoodStrictness !== DEFAULT_MOOD_STRICTNESS ||
             savedShelfLocationFilter.trim() ||
             savedInventoryStatusFilter !== "all" ||
             savedCopyConditionFilter !== "" ||
@@ -14995,7 +15123,10 @@
             discoverOriginalLanguage.trim() !== "" ||
             discoverCountry.trim() !== "" ||
             discoverSettingPlace.trim() !== "" ||
-            discoverSettingPeriod.trim() !== "")),
+            discoverSettingPeriod.trim() !== "" ||
+            discoverMoods.length > 0 ||
+            discoverPace !== "" ||
+            discoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS)),
     );
   }
 
