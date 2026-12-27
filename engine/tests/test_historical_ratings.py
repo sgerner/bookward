@@ -133,6 +133,41 @@ def test_v7_calibrates_topics_only_for_exact_local_words(monkeypatch):
         ]
 
 
+def test_v8_confidence_is_local_only_and_keeps_resource_release_gates(monkeypatch):
+    records = [
+        (read_time(day), {
+            "id": i, "title": f"Novel {i}", "author": f"Writer {i}", "rating": 4, "read_at": day,
+        }, np.array([1.0, 0.0]))
+        for i, day in enumerate(("2017-09-17", "2017-09-18", "2017-09-19", "2017-09-20"))
+    ]
+    reference, model, catalog = object(), object(), SimpleNamespace(match=lambda _item: None)
+    observed = []
+
+    def score(history, vectors, query, query_vectors, **options):
+        observed.append((options, options["book_reference"], options["reader_model"], options["open_catalog"]))
+        return [{**row, "score": 50} for row in query]
+
+    monkeypatch.setattr(historical, "rank_candidates", score)
+    for exact_words, semantic_interests, calibrated, threshold in (
+        (True, False, True, historical.LOCAL_CONFIDENCE_MIN_RATINGS),
+        (False, True, False, None),
+        (True, True, False, None),
+    ):
+        observed.clear()
+        historical.replay(
+            records, min_history=1, book_reference=reference, reader_model=model,
+            open_catalog=catalog, exact_words=exact_words,
+            semantic_interests=semantic_interests, policy="v8", retrospective_catalog=True,
+        )
+        assert [entry[0]["calibrated_topics"] for entry in observed] == [calibrated] * 3
+        assert [entry[0]["min_personal_ratings"] for entry in observed] == [threshold] * 3
+        assert [(entry[1], entry[2], entry[3]) for entry in observed] == [
+            (None, None, catalog),
+            (None, None, catalog),
+            (reference, model, catalog),
+        ]
+
+
 def test_catalog_transfer_before_build_is_explicit(monkeypatch):
     records = [
         (read_time(day), {"id": i, "title": f"Novel {i}", "author": f"Writer {i}", "rating": 4},
@@ -243,7 +278,7 @@ def test_cli_without_public_resources_never_loads_them(monkeypatch, capsys):
     assert captured["open_catalog"] is None
 
 
-def test_cli_defaults_to_v7_and_loads_the_same_resources_as_v6(monkeypatch, capsys):
+def test_cli_defaults_to_v8_and_loads_the_same_resources_as_v6(monkeypatch, capsys):
     reference, model, catalog = object(), object(), object()
     captured = {}
     monkeypatch.setattr(sys, "argv", ["evaluate_historical_ratings.py", "snapshot.json"])
@@ -265,8 +300,8 @@ def test_cli_defaults_to_v7_and_loads_the_same_resources_as_v6(monkeypatch, caps
 
     historical.main()
 
-    assert json.loads(capsys.readouterr().out)["policy"] == "v7"
-    assert captured["policy"] == "v7"
+    assert json.loads(capsys.readouterr().out)["policy"] == "v8"
+    assert captured["policy"] == "v8"
     assert captured["reader_model"] is model
     assert captured["open_catalog"] is catalog
     assert captured["exact_words"] is True
@@ -308,11 +343,12 @@ def test_raw_ranking_metrics_are_independent_of_negative_star_calibration(monkey
     )
 
     result = historical.evaluate(records, open_catalog=SimpleNamespace(library=object()))
-    assert result["policy"] == "v7"
+    assert result["policy"] == "v8"
     assert result["local_features"]["catalog_available_targets"] == 0
     assert not result["local_features"]["open_catalog"]
     assert not result["local_features"]["calibrated_topics"]
-    assert "v7" in result["score_definitions"]["current"]
+    assert "v8" in result["score_definitions"]["current"]
+    assert result["local_features"]["personal_confidence_min_ratings"] is None
     assert "exact local word matching" in result["score_definitions"]["current"]
     assert result["open_catalog_sha256"] is None and result["library_subjects_sha256"] is None
     assert result["coverage"]["all_scored"]["scored_targets"] == len(records)

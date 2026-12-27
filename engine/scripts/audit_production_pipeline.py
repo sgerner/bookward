@@ -40,6 +40,7 @@ from afterword_engine.interaction_personalization import (
     personalize_recommendations,
 )
 from afterword_engine.scoring import document, rank_candidates
+from afterword_engine.ranking import LOCAL_CONFIDENCE_MIN_RATINGS
 from afterword_engine.lexical import uses_local_words, uses_semantic_model
 from afterword_engine.book_reference import REFERENCE_SHA256, load_book_reference
 from afterword_engine.reader_model import MODEL_SHA256, load_reader_model
@@ -673,8 +674,9 @@ def _current_scoring_context(snapshot: Mapping[str, Any], backend: str, model: s
         "v5": "v5", "rank-candidates-rating-preferences-v5": "v5",
         "v6": "v6", "rank-candidates-reader-model-v6": "v6",
         "v7": "v7", "rank-candidates-topic-calibration-v7": "v7",
+        "v8": "v8", "rank-candidates-personal-confidence-v8": "v8",
     }
-    policy = known_policies.get(raw_policy, "v7") if isinstance(raw_policy, str) else "v7"
+    policy = known_policies.get(raw_policy, "v8") if isinstance(raw_policy, str) else "v8"
     policy_source = "snapshot_runtime" if isinstance(raw_policy, str) and raw_policy in known_policies else "current_policy_assumed"
     enabled = runtime.get("community_ratings_enabled")
     if not isinstance(enabled, bool):
@@ -683,7 +685,7 @@ def _current_scoring_context(snapshot: Mapping[str, Any], backend: str, model: s
     else:
         community_source = "snapshot_runtime"
     reference = load_book_reference() if enabled else None
-    interests = policy in {"v6", "v7"}
+    interests = policy in {"v6", "v7", "v8"}
     reader_model = load_reader_model() if enabled and interests else None
     catalog = load_open_catalog() if enabled and interests else None
     return {
@@ -777,7 +779,13 @@ def _rank_recomputed(
         book_reference=context["book_reference"], reader_model=context["reader_model"],
         open_catalog=context["open_catalog"], reader_interests=context["reader_interests"],
         calibrated_topics=(
-            context.get("policy") == "v7" and context["exact_words"] and not context["semantic_interests"]
+            context.get("policy") in {"v7", "v8"}
+            and context["exact_words"] and not context["semantic_interests"]
+        ),
+        min_personal_ratings=(
+            LOCAL_CONFIDENCE_MIN_RATINGS
+            if context.get("policy") == "v8" and context["exact_words"] and not context["semantic_interests"]
+            else None
         ),
     )
 
