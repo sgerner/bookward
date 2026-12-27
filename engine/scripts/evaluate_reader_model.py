@@ -242,7 +242,7 @@ def matched_summary(trials, heads, bootstrap, block_size):
 def compare(
     trials, catalog, reads, queries, *, local, bootstrap=2000, subjects=True,
     controls=False, cold=False, reference_percent=100, block_size=1, extended_judgments=False,
-    matched=False,
+    matched=False, compare_v7=False,
 ):
     reference, model, metadata = load_book_reference(), load_reader_model(), load_open_catalog()
     if not trials or reference is None or model is None or metadata is None or metadata.library is None:
@@ -318,6 +318,8 @@ def compare(
             arms["uniform_ratings"] = rank(profile([{**r, "rating": 4} for r in rated]), **options)
             arms["shuffled"] = rank(profile(_shuffle_ratings(rated, rng)), **options)
         arms["v6"] = rank(reader, **options)
+        if compare_v7:
+            arms["v7"] = rank(reader, **options, calibrated_topics=local)
         outside = {r["id"] for r in arms["v5"] if r.get("book_reference", {}).get("match") != "work"}
         counts["candidates"] += len(candidates)
         counts["outside_candidates"] += len(outside)
@@ -374,7 +376,8 @@ def compare(
         slices["many_authors" if len(seen) >= len(rated) * 0.75 else "repeat_authors"].append(record)
         slices["selective" if sum(r["rating"] >= 4 for r in rated) <= len(rated) / 2 else "mostly_high"].append(record)
 
-    names = tuple(arms)
+    # Preserve every original v6 comparison when requesting the v7 diagnostic.
+    names = tuple(name for name in arms if name != "v7")
     report = {
         "readers": len(records),
         "readers_per_resampling_unit": block_size,
@@ -383,6 +386,8 @@ def compare(
         "among_judged": judged_rates(records, bootstrap, names, block_size=block_size),
         "slices": {key: summarize(group, 0, ("v5", "v6")) for key, group in slices.items()},
     }
+    if compare_v7:
+        report["v7"] = _extended_summary(records, bootstrap, ("v5", "v6", "v7"), block_size)
     if matched:
         report["matched"] = matched_summary(trials, heads, bootstrap, block_size)
     if controls:
@@ -394,6 +399,8 @@ def compare(
             "metrics": _extended_summary(extended_records, bootstrap, names, block_size),
             "among_judged": judged_rates(extended_records, bootstrap, names, block_size=block_size),
         }
+        if compare_v7:
+            extended["v7"] = _extended_summary(extended_records, bootstrap, ("v5", "v6", "v7"), block_size)
         if controls:
             extended["interest_slate"] = _extended_summary(
                 extended_records, bootstrap, ("v6", "coverage"), block_size,
@@ -414,6 +421,7 @@ def main():
     parser.add_argument("--history", type=int)
     parser.add_argument("--bootstrap", type=int, default=2000)
     parser.add_argument("--controls", action="store_true")
+    parser.add_argument("--compare-v7", action="store_true", help="Also report the specific-topic policy")
     parser.add_argument("--extended-judgments", action="store_true",
                         help="Report additional later ratings joined to the frozen pools")
     coverage = parser.add_mutually_exclusive_group()
@@ -488,7 +496,7 @@ def main():
             bootstrap=args.bootstrap, subjects=not args.no_read_subjects, controls=args.controls, cold=args.cold,
             reference_percent=args.reference_percent,
             block_size=block_size, matched=args.inventory == "recent",
-            extended_judgments=args.extended_judgments,
+            extended_judgments=args.extended_judgments, compare_v7=args.compare_v7,
         )
     print(json.dumps({
         "dataset": args.dataset, "phase": args.phase, "embedding": name,

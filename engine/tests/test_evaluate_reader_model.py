@@ -115,6 +115,13 @@ def test_comparison_reproducible_and_cold_suppresses_all_direct_work_evidence():
 
     base = report()
     assert json.dumps(base, allow_nan=False) == json.dumps(report(), allow_nan=False)
+    comparison = report(compare_v7=True)
+    updated = comparison.pop("v7")
+    assert comparison == base
+    assert updated["hits"]["v6"] == base["metrics"]["hits"]["v6"]
+    assert "vs_v6" in updated["hits"]
+    semantic = evaluation.compare([trial], catalog, vectors, vectors, local=False, compare_v7=True, bootstrap=0)
+    assert semantic["v7"]["hits"]["vs_v6"]["delta"] == 0
     assert base["coverage"]["calibrated"] > 0
     controls = base["metrics"]["hits"]
     for arm in (
