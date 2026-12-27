@@ -58,12 +58,14 @@ from evaluate_reader_prompts import (
     OLLAMA_MODEL,
     OUTPUT_TOKEN_MARGIN,
     PREDICTION_PROMPT_MODEL,
+    TASTE_ARM,
     LocalOllama,
     _aggregate as aggregate_prompt_records,
     _checkpoint_record_key,
     _outcomes,
     append_checkpoint,
     deterministic_shuffled_history,
+    implementation_digest,
     prediction_output_schema,
     ranking_metrics,
     read_checkpoint,
@@ -75,7 +77,7 @@ from goodbooks_data import FILE_DIGESTS
 from reader_model_data import REVIEW_DIGESTS, Trial, goodbooks_trials, review_trials
 
 
-SCRIPT_POLICY = 3
+SCRIPT_POLICY = 4
 POOL_POLICY = "goodbooks-first-24-plus-76-seeded-unjudged-v1"
 REVIEW_POOL_POLICY = "reviews-first-8-plus-32-seeded-precutoff-inventory-v1"
 KINDLE_HISTORY_POLICY = "kindle-last-25-first-24-plus-16-peer-choices-v1"
@@ -217,11 +219,11 @@ def _call_prediction_arm(
     helper_arm = "full_history"
     if name == "taste_v2":
         profile = build_taste_profile(history, [])
-        helper_arm = "taste_v1"  # Reuse the locked prediction path with today's shared-context policy.
+        helper_arm = TASTE_ARM
     elif name == "shuffled_taste_v2":
         history = deterministic_shuffled_history(history, seed)
         profile = build_taste_profile(history, [])
-        helper_arm = "taste_v1"
+        helper_arm = TASTE_ARM
     elif name != "full_history":
         raise ValueError("Unknown prediction arm")
     return run_prediction_arm(
@@ -557,6 +559,10 @@ def _fingerprint(
         "open_catalog": CATALOG_SHA256,
         "library_subjects": SUBJECTS_SHA256,
         "script_policy": SCRIPT_POLICY,
+        "implementation": implementation_digest(
+            "evaluate_prompt_transfer.py", "evaluate_reader_model.py",
+            "evaluate_judged_transfer.py", "evaluate_long_discovery.py",
+        ),
     }
     return sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
@@ -821,6 +827,8 @@ def run_experiment(
         raise ValueError("Unknown transfer dataset")
     if not trials or not arms or len(set(arms)) != len(arms):
         raise ValueError("At least one trial and unique prediction arms are required")
+    if TASTE_ARM != "taste_v2":
+        raise ValueError("This study requires the taste-v2 prompt policy")
     if set(arms) - set(PREDICTION_ARMS):
         raise ValueError("Unsupported prediction arm")
     if phase not in {"development", "validation"} or bootstrap < 0 or skip < 0:
@@ -908,6 +916,8 @@ def run_experiment(
         {
             "dataset": dataset,
             "model": model,
+            "taste_policy": TASTE_POLICY_VERSION,
+            "fingerprint": fingerprint,
             "history_size": spec.history,
             "pool_size": spec.size,
             "source_pool_size": spec.source_size,

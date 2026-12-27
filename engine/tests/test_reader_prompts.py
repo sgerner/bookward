@@ -342,11 +342,11 @@ def test_paired_differences_exclude_unknown_judgements_only_for_that_metric():
     rows = [
         {
             "full_history": {"heldout_4plus_in_first8": 2, "auc_4plus_judged_only": 0.5},
-            "taste_v1": {"heldout_4plus_in_first8": 3, "auc_4plus_judged_only": auc},
+            evaluation.TASTE_ARM: {"heldout_4plus_in_first8": 3, "auc_4plus_judged_only": auc},
         }
         for auc in (None, 0.75)
     ]
-    stats = evaluation._paired_differences(rows)["taste_v1_vs_full_history"]
+    stats = evaluation._paired_differences(rows)[f"{evaluation.TASTE_ARM}_vs_full_history"]
     assert stats["heldout_4plus_in_first8"]["vs_full_history"]["ci95"] == [1, 1]
     assert stats["heldout_4plus_in_first8"]["readers"] == 2
     assert stats["auc_4plus_judged_only"]["readers"] == 1
@@ -459,6 +459,20 @@ def test_checkpoint_rejects_public_directory_and_symlink_at_start(tmp_path):
     with pytest.raises(ValueError, match="regular file"):
         evaluation.append_checkpoint(checkpoint, {})
     assert not checkpoint.exists()
+
+
+def test_prediction_policy_and_serving_code_bind_checkpoint(monkeypatch):
+    def fingerprint():
+        return evaluation._fingerprint("validation", 2612, 20, 16384, "model")
+
+    assert evaluation.TASTE_ARM == llm_scoring.TASTE_POLICY_VERSION.replace("-", "_")
+    saved = fingerprint()
+    assert saved == fingerprint()
+    with monkeypatch.context() as patch:
+        patch.setattr(llm_scoring, "TASTE_POLICY_VERSION", "new-policy")
+        assert saved != fingerprint()
+    monkeypatch.setattr(evaluation, "implementation_digest", lambda: "new-scorer")
+    assert saved != fingerprint()
 
 
 def test_checkpoint_rejects_incompatible_fingerprint(tmp_path):

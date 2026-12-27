@@ -1,7 +1,7 @@
 # Local reader-prompt evaluation
 
 `engine/scripts/evaluate_reader_prompts.py` compares full-history and
-`taste-v1` prediction prompts, a shuffled-rating control, and the selective
+compact taste prediction prompts, a shuffled-rating control, and the selective
 pairwise reranker. It uses pinned public Goodbooks-10k v1.0 files, only the
 development or validation partition, and one common pool of 120 candidates per
 reader. The CLI defaults to two development profiles and accepts any positive
@@ -39,6 +39,13 @@ missing counters as unknown. These counters do not establish billing savings.
 
 ## Fixed validation comparison
 
+The original study uses the frozen `taste-v1` evaluator and scorer in
+revision `a4e35ce1`. The current script uses the installed taste policy
+(`taste-v2`) and labels its results accordingly. Run the original revision
+in a separate checkout to reproduce the old comparison. Keep checkpoints
+separate between revisions. The shared table used in large batches is
+evaluated separately.
+
 Before opening validation results, fix the first 192 eligible validation
 readers, batch size 20, context 16,384 and seed 2612. Keep every selected
 reader, even on model failure. Compare the compact and full-history prompts
@@ -54,8 +61,9 @@ and no evidence of worse judged discrimination warrants a larger study.
 This local experiment cannot justify changing a hosted model's default.
 
 The evaluator uses only `http://127.0.0.1:11434`, with environment proxies and
-redirects disabled. Each request explicitly sets Ollama `num_ctx` to 8192 or
-16384. Before inference it checks that the installed `qwen3.5:9b` digest is
+redirects disabled. Each request explicitly sets Ollama `num_ctx`. The
+original comparison supports 8,192 and 16,384. The current evaluator also
+supports 32,768. Before inference it checks that the installed `qwen3.5:9b` digest is
 exactly `6488c96fa5faab64bb65cbd30d4289e20e6130ef535a93ef9a49f42eda893ea7`.
 It never pulls or changes a model. Every arm uses temperature zero and the
 same seed; Qwen thinking is disabled. Local Ollama inference has no provider
@@ -76,8 +84,9 @@ UV_PYTHON=3.12 TMPDIR="$scratch" uv run --project engine --locked \
 Larger runs can raise `--profiles`; profile count is intentionally not part of
 the checkpoint fingerprint, so a checkpoint can be extended incrementally.
 Keep phase, seed, batch size, context size, pinned data files and model digest
-unchanged to resume. A checkpoint with a different fingerprint is rejected
-instead of silently skipped. Validation uses its own phase fingerprint and
+unchanged to resume. The current fingerprint also covers the engine source
+and evaluation scripts. The evaluator rejects mismatched checkpoints.
+Validation uses its own phase fingerprint and
 never reads the test partition.
 
 The optional JSONL checkpoint contains only profile-numbered metrics, token

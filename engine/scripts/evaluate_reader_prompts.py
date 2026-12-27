@@ -28,7 +28,7 @@ ENGINE = Path(__file__).resolve().parents[1]
 SCRIPTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(SCRIPTS), str(ENGINE)]
 
-from afterword_engine.book_reference import load_book_reference
+from afterword_engine.book_reference import REFERENCE_SHA256, load_book_reference
 from afterword_engine.embeddings import LocalHashingEmbedder
 from afterword_engine.lexical import document
 from afterword_engine.read_profile import prepare_read_profile
@@ -43,6 +43,7 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 OLLAMA_MODEL = "qwen3.5:9b"
 OLLAMA_DIGEST = "6488c96fa5faab64bb65cbd30d4289e20e6130ef535a93ef9a49f42eda893ea7"
 PREDICTION_PROMPT_MODEL = "claude-sonnet-5-6"
+TASTE_ARM = llm_scoring.TASTE_POLICY_VERSION.replace("-", "_")
 MAX_BATCH_SIZE = llm_scoring.BATCH_SIZE
 MIN_CONTEXT_SIZE = 8192
 MAX_CONTEXT_SIZE = 16384
@@ -688,7 +689,7 @@ def run_prediction_arm(
     batch_size: int,
     taste_profile: llm_taste.ReaderTasteProfile | None = None,
 ) -> tuple[dict[int, tuple[float, float]], dict[str, Any], Counter[str]]:
-    if arm not in {"full_history", "taste_v1", "shuffled_ratings"}:
+    if arm not in {"full_history", TASTE_ARM, "shuffled_ratings"}:
         raise ValueError("Unknown prediction arm")
     predictions: dict[int, tuple[float, float]] = {}
     telemetry: list[dict[str, Any]] = []
@@ -697,7 +698,7 @@ def run_prediction_arm(
     for start in range(0, len(books), batch_size):
         batch = list(books[start : start + batch_size])
         _progress(f"arm={arm} batch={start // batch_size + 1}/{batch_count}")
-        profile = taste_profile if arm == "taste_v1" else None
+        profile = taste_profile if arm == TASTE_ARM else None
         request = llm_scoring.build_request(
             PREDICTION_PROMPT_MODEL,
             [dict(item) for item in history],
@@ -828,7 +829,7 @@ def evaluate_trial(
     historical_relevance = historical_relevance_metrics(profile, candidates, batch_size=batch_size)
     arm_histories = {
         "full_history": reads,
-        "taste_v1": reads,
+        TASTE_ARM: reads,
         "shuffled_ratings": deterministic_shuffled_history(reads, seed),
     }
     for arm, history in arm_histories.items():
@@ -839,7 +840,7 @@ def evaluate_trial(
             books=candidates,
             seed=seed,
             batch_size=batch_size,
-            taste_profile=profile if arm == "taste_v1" else None,
+            taste_profile=profile if arm == TASTE_ARM else None,
         )
         parsed = {cid: value[0] for cid, value in values.items()}
         arm_stats[arm] = stats
@@ -1047,6 +1048,22 @@ def append_checkpoint(path: Path, record: Mapping[str, Any]) -> None:
         os.close(descriptor)
 
 
+def implementation_digest(*additional_scripts: str) -> str:
+    """Prevent a resumed study from mixing different scorers or prompt builders."""
+    paths = [
+        *(ENGINE / "afterword_engine").glob("*.py"),
+        *(SCRIPTS / name for name in (
+            "evaluate_reader_prompts.py", "evaluate_reader_ranking.py", "reader_model_data.py",
+            "goodbooks_data.py", *additional_scripts,
+        )),
+    ]
+    digest = sha256()
+    for path in sorted(paths):
+        digest.update(path.relative_to(ENGINE).as_posix().encode() + b"\0")
+        digest.update(sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def _fingerprint(
     phase: str, seed: int, batch_size: int, context_size: int, digest: str
 ) -> str:
@@ -1064,7 +1081,10 @@ def _fingerprint(
         "prediction_schema_policy": 1,
         "model": OLLAMA_MODEL,
         "model_digest": digest,
-        "script_policy": 6,
+        "script_policy": 7,
+        "implementation": implementation_digest(),
+        "taste_policy": llm_scoring.TASTE_POLICY_VERSION,
+        "reference": REFERENCE_SHA256,
     }
     return sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
@@ -1202,11 +1222,11 @@ def _aggregate(records: Sequence[Mapping[str, Any]], phase: str) -> dict[str, An
 def _paired_differences(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Resample whole readers, keeping a common denominator within each contrast."""
     comparisons = [
-        ("full_history", "taste_v1"),
-        ("full_history_rating_plus_v5", "taste_v1_rating_plus_v5"),
+        ("full_history", TASTE_ARM),
+        ("full_history_rating_plus_v5", f"{TASTE_ARM}_rating_plus_v5"),
         ("shuffled_ratings", "full_history"),
         ("v5_local", "full_history_rating_plus_v5"),
-        ("v5_local", "taste_v1_rating_plus_v5"),
+        ("v5_local", f"{TASTE_ARM}_rating_plus_v5"),
         ("v5_local", "selective_adjacent_pairwise"),
     ]
     metrics = (
@@ -1280,6 +1300,8 @@ def run_evaluation(
         {
             "dataset": "Goodbooks-10k-v1",
             "model": model,
+            "taste_policy": llm_scoring.TASTE_POLICY_VERSION,
+            "fingerprint": fingerprint,
             "history_size": 25,
             "common_pool_size": 120,
             "batch_size": batch_size,
