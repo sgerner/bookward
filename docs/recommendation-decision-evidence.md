@@ -30,7 +30,14 @@ candidate's serving-time embedding document still matches the original scorer
 input. A later description or genre edit can make inputs stale while the archived
 batch still reproduces the historical score.
 
-The current policy `rank-candidates-short-semantic-history-v9` uses
+The current policy `rank-candidates-short-local-history-v10` adds a
+[short local history rule](short-history-results.md) at four to six
+ratings. Replay uses recorded availability of all four public reference
+files, even when the books in that batch matched none of them. Disabling
+the reference or losing a file keeps the v9 weights for this rule.
+Use `--policy v10` to compare verified v10 scores with v9.
+
+The earlier policy `rank-candidates-short-semantic-history-v9` uses
 [additional title and author evidence](semantic-transfer-results.md)
 only for FastEmbed with `BAAI/bge-small-en-v1.5` and 6–24 distinct
 rated works. Replay uses the recorded embedding target and archived

@@ -1,11 +1,18 @@
 """Short local histories, including the leave-one-work-out historical path."""
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from afterword_engine.ranking import _short_word_confirmation, rank_candidates_with_profile
+from afterword_engine.ranking import (
+    SHORT_LOCAL_HISTORY_THROUGH,
+    _short_word_confirmation,
+    rank_candidates,
+    rank_candidates_with_profile,
+    short_local_history_limit,
+)
 from afterword_engine.read_profile import prepare_read_profile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -36,6 +43,23 @@ def _compare(history, *, local=True, preferences=True, **fields):
     ]
 
 
+def _compare_production_cap(history, *, cap=SHORT_LOCAL_HISTORY_THROUGH, **fields):
+    profile = prepare_read_profile(history, [[1., 0.]] * len(history), exact_words=True)
+    candidate = {
+        "id": 80, "author": "Writer 0", "title": "Fallen Lanterns",
+        "catalog_confidence": 1.0, **fields,
+    }
+    return [
+        rank_candidates_with_profile(
+            profile, [candidate.copy()], np.array([[0., 1.]]), publication_era=False,
+            rating_preferences=True, reader_interests=True, calibrated_topics=True,
+            min_personal_ratings=10, short_local_history_through=limit,
+            exclude_candidate_identity=True,
+        )[0]["score"]
+        for limit in (None, cap)
+    ]
+
+
 @pytest.mark.parametrize("n", [1, 3, 4, 6, 7, 9, 10, 15])
 @pytest.mark.parametrize("stars", [1, 5])
 def test_only_eligible_local_histories_change(n, stars):
@@ -53,6 +77,55 @@ def test_only_eligible_local_histories_change(n, stars):
         _compare(reads, title="Antique Clocks", author="Other Person"),
     ):
         assert before == after
+
+
+@pytest.mark.parametrize("n", [3, 4, 6, 7, 9, 10])
+@pytest.mark.parametrize("stars", [1, 5])
+def test_production_cap_changes_only_four_to_six_distinct_local_works(n, stars):
+    base, capped = _compare_production_cap(_reads(n, stars))
+    if 4 <= n <= SHORT_LOCAL_HISTORY_THROUGH:
+        assert (capped - base) * (stars - 3) > 0
+    else:
+        assert capped == base
+
+
+def test_production_cap_is_gated_by_local_mode_and_full_reference_stack():
+    reference, model = object(), object()
+    catalog = SimpleNamespace(library=object())
+    assert short_local_history_limit(
+        local=True, book_reference=reference, reader_model=model, open_catalog=catalog,
+    ) == SHORT_LOCAL_HISTORY_THROUGH
+    assert short_local_history_limit(
+        local=False, book_reference=reference, reader_model=model, open_catalog=catalog,
+    ) is None
+    for missing in (
+        {"book_reference": None, "reader_model": model, "open_catalog": catalog},
+        {"book_reference": reference, "reader_model": None, "open_catalog": catalog},
+        {"book_reference": reference, "reader_model": model, "open_catalog": None},
+        {"book_reference": reference, "reader_model": model, "open_catalog": SimpleNamespace()},
+        {"book_reference": reference, "reader_model": model,
+         "open_catalog": SimpleNamespace(library=None)},
+    ):
+        assert short_local_history_limit(local=True, **missing) is None
+
+
+def test_rank_candidates_wrapper_forwards_production_cap():
+    history = _reads(4)
+    candidate = {"id": 80, "author": "Writer 0", "title": "Fallen Lanterns", "catalog_confidence": 1.0}
+    base = rank_candidates(
+        history, [[1., 0.]] * len(history), [candidate], [[0., 1.]],
+        publication_era=False, rating_preferences=True, reader_interests=True,
+        exact_words=True, calibrated_topics=True, min_personal_ratings=10,
+        exclude_candidate_identity=True,
+    )[0]["score"]
+    capped = rank_candidates(
+        history, [[1., 0.]] * len(history), [candidate], [[0., 1.]],
+        publication_era=False, rating_preferences=True, reader_interests=True,
+        exact_words=True, calibrated_topics=True, min_personal_ratings=10,
+        short_local_history_through=SHORT_LOCAL_HISTORY_THROUGH,
+        exclude_candidate_identity=True,
+    )[0]["score"]
+    assert capped > base
 
 
 def test_gate_and_similarity_ignore_excluded_duplicate_and_unrated_works():

@@ -26,6 +26,8 @@ from afterword_engine.ranking import rank_candidates
 from afterword_engine.scoring import SCORING_BATCH_SIZE, document, score_all
 from afterword_engine.scoring_evidence import (
     SCORING_BATCH_SCHEMA_VERSION,
+    V9_SCORING_POLICY_VERSION,
+    V10_SCORING_POLICY_VERSION,
     build_scoring_batch_evidence,
     load_scoring_batch,
     replay_scoring_batch,
@@ -70,6 +72,146 @@ def _candidate(con, title, author):
         (candidate_id,),
     )
     return int(candidate_id)
+
+
+def test_batch_ranker_uses_the_shared_local_reference_gate(monkeypatch):
+    from types import SimpleNamespace
+
+    from afterword_engine import scoring
+    from afterword_engine.read_profile import prepare_read_profile
+    from afterword_engine.ranking import SHORT_LOCAL_HISTORY_THROUGH
+
+    profile = prepare_read_profile(
+        [
+            {"id": 1, "title": "Distant Lanterns", "author": "Writer 0", "rating": 5},
+            {"id": 2, "title": "Atlas", "author": "Writer 1", "rating": 3},
+        ],
+        [[1.0, 0.0], [1.0, 0.0]],
+        exact_words=True,
+    )
+    reference, model = object(), object()
+    full_catalog = SimpleNamespace(library=object())
+    seen = []
+    monkeypatch.setattr(scoring, "verify_restore_fence", lambda **_kwargs: None)
+    monkeypatch.setattr(scoring, "configured_book_reference", lambda: reference)
+    monkeypatch.setattr(scoring, "configured_reader_model", lambda: model)
+    monkeypatch.setattr(scoring, "configured_open_catalog", lambda: full_catalog)
+    monkeypatch.setattr(scoring, "rank_candidates_with_profile", lambda *a, **kw: seen.append(kw) or [])
+
+    def call_stage():
+        candidate = {"id": 81, "title": "Fallen Lanterns", "author": "Other Writer"}
+        scoring._rank_scoring_candidates_stage(
+            [], [[1.0, 0.0]] * profile.size, [candidate], [candidate], [[0.0, 1.0]],
+            (profile, None), None, None,
+        )
+
+    monkeypatch.setattr(scoring.settings, "community_ratings_enabled", True)
+    call_stage()
+    assert seen[-1]["short_local_history_through"] == SHORT_LOCAL_HISTORY_THROUGH
+
+    for book_reference, reader_model, open_catalog in (
+        (None, model, full_catalog),
+        (reference, None, full_catalog),
+        (reference, model, None),
+        (reference, model, SimpleNamespace()),
+        (reference, model, SimpleNamespace(library=None)),
+    ):
+        monkeypatch.setattr(scoring, "configured_book_reference", lambda value=book_reference: value)
+        monkeypatch.setattr(scoring, "configured_reader_model", lambda value=reader_model: value)
+        monkeypatch.setattr(scoring, "configured_open_catalog", lambda value=open_catalog: value)
+        call_stage()
+        assert seen[-1]["short_local_history_through"] is None
+
+    monkeypatch.setattr(scoring.settings, "community_ratings_enabled", False)
+    monkeypatch.setattr(scoring, "configured_book_reference", lambda: reference)
+    monkeypatch.setattr(scoring, "configured_reader_model", lambda: model)
+    monkeypatch.setattr(scoring, "configured_open_catalog", lambda: full_catalog)
+    call_stage()
+    assert seen[-1]["short_local_history_through"] is None
+
+
+def test_short_local_history_replay_uses_only_archived_full_reference_coverage(database):
+    from afterword_engine.ranking import SHORT_LOCAL_HISTORY_THROUGH, rank_candidates_with_profile
+    from afterword_engine.read_profile import prepare_read_profile
+
+    reads = [
+        {"id": i, "title": "Distant Lanterns" if i == 1 else f"Atlas {i}",
+         "author": f"Writer {i}", "rating": 5 if i == 1 else 3}
+        for i in range(1, 5)
+    ]
+    candidates = [{
+        "id": 90, "title": "Fallen Lanterns", "author": "Other Writer",
+        "description": "A new journey", "genres": ["fiction"], "catalog_confidence": 1.0,
+    }]
+    read_vectors = [[1.0, 0.0]] * len(reads)
+    candidate_vectors = {90: [0.0, 1.0]}
+    full_availability = {
+        "enabled": True,
+        "book_reference_sha256": "a" * 64,
+        "reader_model_sha256": "b" * 64,
+        "open_catalog_sha256": "c" * 64,
+        "library_subjects_sha256": "d" * 64,
+    }
+
+    def make_archive(limit, availability, *, version=V10_SCORING_POLICY_VERSION):
+        profile = prepare_read_profile(reads, read_vectors, exact_words=True)
+        ranked = rank_candidates_with_profile(
+            profile, candidates, [candidate_vectors[90]], calibrated_topics=True,
+            min_personal_ratings=10, short_local_history_through=limit,
+            replay_reference_signals=True,
+        )
+        with connect() as con:
+            archive = build_scoring_batch_evidence(
+                con,
+                captured_at="2026-10-02T00:00:00+00:00",
+                read_history=reads,
+                rated_reads=reads,
+                candidates=candidates,
+                ranked=ranked,
+                read_vectors=read_vectors,
+                candidate_vectors=candidate_vectors,
+                backend="local",
+                model="test-local-hash-v1",
+                scoring_batch_size=64,
+                exact_word_similarity=True,
+                reference_availability=availability,
+            )
+        assert archive["capture_status"] == "complete"
+        archive["policy"]["version"] = version
+        return archive
+
+    full_archive = make_archive(SHORT_LOCAL_HISTORY_THROUGH, full_availability)
+    replay = replay_scoring_batch(
+        full_archive, compare_v4=True, compare_v5=True, compare_v6=True,
+        compare_v7=True, compare_v8=True, compare_v9=True,
+    )
+    assert replay["verification"]["matches_archived"] is True
+    archived_score = replay["candidate_outputs"][0]["base_score"]
+    assert replay["v9_base_scores"][90] != archived_score
+    assert replay["v8_base_scores"][90] == replay["v9_base_scores"][90]
+    assert {
+        "v4_base_scores", "v5_base_scores", "v6_base_scores", "v7_base_scores",
+        "v8_base_scores", "v9_base_scores",
+    }.issubset(replay)
+
+    # The same v10 code follows each archive's original availability and opt-in.
+    disabled = dict(full_availability, enabled=False)
+    for availability in (
+        disabled,
+        dict(full_availability, book_reference_sha256="invalid"),
+        {key: value for key, value in full_availability.items() if key != "library_subjects_sha256"},
+    ):
+        archive = make_archive(None, availability)
+        result = replay_scoring_batch(archive, compare_v9=True)
+        assert result["verification"]["matches_archived"] is True
+        assert result["v9_base_scores"][90] == result["candidate_outputs"][0]["base_score"]
+
+    # v9 archives stay on their original policy and never acquire the v10 rule.
+    old_archive = make_archive(None, full_availability, version=V9_SCORING_POLICY_VERSION)
+    old_replay = replay_scoring_batch(old_archive, compare_v8=True, compare_v9=True)
+    assert old_replay["verification"]["matches_archived"] is True
+    assert "v8_base_scores" in old_replay
+    assert "v9_base_scores" not in old_replay
 
 
 def _store_vector(con, entity_type, entity_id, item, vector):
@@ -2369,7 +2511,7 @@ def test_scoring_batch_replay_preserves_legacy_scoring_and_duplicate_read_semant
         ).fetchone()[0]
         current_loaded = load_scoring_batch(con, current_batch_id)
 
-    assert SCORING_POLICY_VERSION == "rank-candidates-short-semantic-history-v9"
+    assert SCORING_POLICY_VERSION == "rank-candidates-short-local-history-v10"
     assert current_loaded["decision"]["policy"]["version"] == SCORING_POLICY_VERSION
     current_out = current_loaded["decision"]["candidate_outputs"][0]
     assert "You rated a book by this author highly" in current_out["explanation"]
@@ -4647,8 +4789,8 @@ def test_private_outcome_report_uses_archived_scores_only(database, monkeypatch)
         con.execute("UPDATE candidates SET score=0,score_batch_id=NULL WHERE id=?", (cid,))
         con.execute("UPDATE reads SET rating=1")
     before = hashlib.sha256(path.read_bytes()).digest()
-    report = audit.report(path, policy="v9")
-    for previous in ("v5", "v6", "v7"):
+    report = audit.report(path, policy="v10")
+    for previous in ("v5", "v6", "v7", "v8", "v9"):
         assert audit.report(path, policy=previous)["save_vs_pass"]["excluded"] == {"other_policy": 1}
     assert hashlib.sha256(path.read_bytes()).digest() == before
     assert report["save_vs_pass"]["positive_impressions"] == 1, report
@@ -4659,5 +4801,5 @@ def test_private_outcome_report_uses_archived_scores_only(database, monkeypatch)
     assert run not in encoded and served["title"] not in encoded and served["author"] not in encoded
     with transaction() as con:
         purge_recommendation_evidence(con, run_ids=[run])
-    purged = audit.report(path, policy="v9")
+    purged = audit.report(path, policy="v10")
     assert purged["save_vs_pass"]["labeled_impressions"] == 0

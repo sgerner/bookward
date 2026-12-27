@@ -12,11 +12,11 @@ from afterword_engine.book_reference import ReaderProjection, load_book_referenc
 from afterword_engine.config import settings
 from afterword_engine.database import connect, initialize, transaction
 from afterword_engine.embeddings import LocalHashingEmbedder
-from afterword_engine.ranking import rank_candidates
+from afterword_engine.ranking import SHORT_LOCAL_HISTORY_THROUGH, rank_candidates
 from afterword_engine.reader_model import CalibratedReader, load_reader_model
 from afterword_engine.scoring import score_all, score_single_book
 from afterword_engine.scoring_evidence import (
-    V5_SCORING_POLICY_VERSION, V9_SCORING_POLICY_VERSION, load_scoring_batch, replay_scoring_batch,
+    V5_SCORING_POLICY_VERSION, V10_SCORING_POLICY_VERSION, load_scoring_batch, replay_scoring_batch,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -193,7 +193,7 @@ def test_current_replay_restores_v5_without_reloading_the_public_bundles(monkeyp
         batch = load_scoring_batch(con, row["score_batch_id"])
     assert batch["capture_status"] == "complete"
     decision = batch["decision"]
-    assert decision["policy"]["version"] == V9_SCORING_POLICY_VERSION
+    assert decision["policy"]["version"] == V10_SCORING_POLICY_VERSION
     assert decision["policy"]["reader_model_sha256"] == reader_model.MODEL_SHA256
     check = asyncio.run(score_single_book(
         title=query["title"], author=query["author"], enrich=False, embedder=embedder,
@@ -201,6 +201,10 @@ def test_current_replay_restores_v5_without_reloading_the_public_bundles(monkeyp
     assert check["score"] == row["score"]
     assert len(ranked_calls) == 2
     assert all(call["short_semantic_history"] is semantic for call in ranked_calls)
+    assert all(
+        call["short_local_history_through"] == (None if semantic else SHORT_LOCAL_HISTORY_THROUGH)
+        for call in ranked_calls
+    )
     q = decision["candidate_inputs"][0]
     vectors = {
         (r["entity_type"], r["entity_id"]): np.frombuffer(r["vector_bytes"], dtype="<f4")

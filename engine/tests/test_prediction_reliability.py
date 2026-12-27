@@ -129,8 +129,7 @@ def test_forward_holdout_is_frozen_temporal_and_distinct():
         reliability.evaluate_forward(train, train, POLICY)
 
 
-@pytest.mark.parametrize("version", [reliability.V6_SCORING_POLICY_VERSION, reliability.V7_SCORING_POLICY_VERSION,
-                                   reliability.V8_SCORING_POLICY_VERSION, reliability.V9_SCORING_POLICY_VERSION])
+@pytest.mark.parametrize("version", sorted(reliability.SCORING_POLICIES))
 def test_adapter_replays_exact_identity_and_excludes_ambiguous_rounding(monkeypatch, version):
     import sys
     from pathlib import Path
@@ -178,8 +177,7 @@ def test_adapter_replays_exact_identity_and_excludes_ambiguous_rounding(monkeypa
     assert adapter._batch_arms(None, "batch", version) == ({}, "replay_mismatch")
 
 
-@pytest.mark.parametrize("version", [reliability.V6_SCORING_POLICY_VERSION, reliability.V7_SCORING_POLICY_VERSION,
-                                   reliability.V8_SCORING_POLICY_VERSION, reliability.V9_SCORING_POLICY_VERSION])
+@pytest.mark.parametrize("version", sorted(reliability.SCORING_POLICIES))
 def test_full_evidence_reproducibly_fits_each_supported_version(version):
     policy, report = reliability.fit_policy(_snapshot(_rows(scoring_policy_version=version)), POLICY,
                                             scoring_policy_version=version)
@@ -188,8 +186,7 @@ def test_full_evidence_reproducibly_fits_each_supported_version(version):
     assert report["save"]["half"]["delta"] == pytest.approx(.4)
 
 
-@pytest.mark.parametrize("version", [reliability.V6_SCORING_POLICY_VERSION, reliability.V7_SCORING_POLICY_VERSION,
-                                   reliability.V8_SCORING_POLICY_VERSION, reliability.V9_SCORING_POLICY_VERSION])
+@pytest.mark.parametrize("version", sorted(reliability.SCORING_POLICIES))
 def test_versions_are_selected_separately_for_training_and_holdout(version):
     others = sorted(reliability.SCORING_POLICIES - {version})
     rows = _rows(scoring_policy_version=version)[:100] + [
@@ -198,7 +195,7 @@ def test_versions_are_selected_separately_for_training_and_holdout(version):
     assert policy.scoring_policy_version == version
     assert policy.save_factor == 1
     assert stats["save"]["eligible_works"] == 100
-    assert stats["save"]["excluded"]["other_or_missing_scoring_policy"] == 150
+    assert stats["save"]["excluded"]["other_or_missing_scoring_policy"] == 50 * len(others)
 
     later_args = {"scored": "2026-04-02T00:00:00Z", "shown": "2026-04-03T00:00:00Z",
                   "observed": "2026-04-04T00:00:00Z"}
@@ -209,7 +206,7 @@ def test_versions_are_selected_separately_for_training_and_holdout(version):
                                           POLICY, scoring_policy_version=version)
     assert report["scoring_policy_version"] == version
     assert report["holdout"]["save"]["eligible_works"] == 100
-    assert report["holdout"]["save"]["excluded"]["other_or_missing_scoring_policy"] == 150
+    assert report["holdout"]["save"]["excluded"]["other_or_missing_scoring_policy"] == 50 * len(others)
 
 
 def test_scoring_policy_defaults_to_current_and_rejects_unknown_versions():
@@ -227,6 +224,7 @@ def test_scoring_policy_defaults_to_current_and_rejects_unknown_versions():
     (["--scoring-policy", "v7"], reliability.V7_SCORING_POLICY_VERSION),
     (["--scoring-policy", "v8"], reliability.V8_SCORING_POLICY_VERSION),
     (["--scoring-policy", "v9"], reliability.V9_SCORING_POLICY_VERSION),
+    (["--scoring-policy", "v10"], reliability.V10_SCORING_POLICY_VERSION),
 ])
 def test_adapter_cli_selects_exact_policy(monkeypatch, capsys, option, version):
     import sys
