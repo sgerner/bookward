@@ -25,16 +25,22 @@ LOGGER = logging.getLogger(__name__)
 
 PROFILE_KEY_SETTING = "association_google_books_api_key"
 INSTALL_KEY_META = "google_books_api_key"
-# Trace status for a request skipped or refused for quota. It is deliberately
-# not one of the provider failure statuses.
+# Trace statuses for a request skipped or refused for quota or burst rate limits.
+# They are deliberately not provider failure statuses.
 PAUSED_STATUS = "quota_paused"
 PAUSED_RETRY_STATUS = "google_books_paused"
+SHORT_PAUSED_STATUS = "rate_limit_paused"
+SHORT_PAUSED_RETRY_STATUS = "google_books_rate_limited"
+PAUSED_STATUSES = frozenset({PAUSED_STATUS, SHORT_PAUSED_STATUS})
+PAUSED_RETRY_STATUSES = frozenset({PAUSED_RETRY_STATUS, SHORT_PAUSED_RETRY_STATUS})
+SHORT_PAUSE_RETRY_MINUTES = 15
 _QUOTA_TIMEZONE = ZoneInfo("America/Los_Angeles")
 _SHORT_PAUSE_SECONDS = 60
 _MAX_SHORT_PAUSE_SECONDS = 3600
 
 # Kept in memory only, by API key.
 _paused_until: dict[str, float] = {}
+_paused_status: dict[str, str] = {}
 
 
 # ``database`` and ``jobs`` import ``covers``, which imports this module, so
@@ -137,8 +143,17 @@ def available(api_key: str) -> bool:
     return bool(api_key) and _paused_until.get(api_key, 0) <= time.time()
 
 
+def pause_status(api_key: str) -> str:
+    """Return the active pause trace status for ``api_key``, or ``""`` when available."""
+
+    if not api_key or _paused_until.get(api_key, 0) <= time.time():
+        return ""
+    return _paused_status.get(api_key, PAUSED_STATUS)
+
+
 def reset_pauses() -> None:
     _paused_until.clear()
+    _paused_status.clear()
 
 
 def last_quota_reset(now: datetime | None = None) -> datetime:
@@ -146,6 +161,15 @@ def last_quota_reset(now: datetime | None = None) -> datetime:
 
     local = (now or datetime.now(UTC)).astimezone(_QUOTA_TIMEZONE)
     return local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+
+
+def short_pause_retry_before(now: datetime | None = None) -> datetime:
+    """Cutoff before which short-burst rate-limited lookups may be retried."""
+
+    reference_time = now or datetime.now(UTC)
+    if reference_time.tzinfo is None:
+        reference_time = reference_time.replace(tzinfo=UTC)
+    return reference_time - timedelta(minutes=SHORT_PAUSE_RETRY_MINUTES)
 
 
 def note_quota_response(api_key: str, response) -> bool:
@@ -159,27 +183,46 @@ def note_quota_response(api_key: str, response) -> bool:
     except Exception:
         detail = ""
     if status == 403 and not any(
-        marker in detail for marker in ("dailylimit", "ratelimit", "rate_limit", "quota")
+        marker in detail for marker in ("dailylimit", "daily limit", "ratelimit", "rate_limit", "quota")
     ):
         return False
     now = datetime.now(UTC)
-    if any(marker in detail for marker in ("per day", "perday", "dailylimit", "/d/")):
+    is_daily = any(
+        marker in detail
+        for marker in ("per day", "perday", "daily limit", "dailylimit", "/d/")
+    )
+    if is_daily:
         local = now.astimezone(_QUOTA_TIMEZONE)
         until = (local + timedelta(days=1)).replace(
             hour=0, minute=0, second=0, microsecond=0
         ).timestamp()
+        status_label = PAUSED_STATUS
     else:
         try:
             seconds = float(response.headers.get("retry-after", ""))
         except ValueError:
             seconds = _SHORT_PAUSE_SECONDS
         until = now.timestamp() + min(max(seconds, 1), _MAX_SHORT_PAUSE_SECONDS)
-    if available(api_key):
+        status_label = SHORT_PAUSED_STATUS
+    previous_until = _paused_until.get(api_key, 0)
+    was_paused = previous_until > time.time()
+    if not was_paused and bool(api_key):
         LOGGER.warning(
-            "Google Books quota reached; pausing requests for this key until %s",
+            "Google Books %s reached; pausing requests for this key until %s",
+            "quota" if is_daily else "rate limit",
             datetime.fromtimestamp(until, UTC).isoformat(timespec="seconds"),
         )
-    _paused_until[api_key] = max(until, _paused_until.get(api_key, 0))
+    if (
+        not was_paused
+        or until >= previous_until
+        or (is_daily and _paused_status.get(api_key) != PAUSED_STATUS)
+    ):
+        _paused_until[api_key] = max(until, previous_until)
+        _paused_status[api_key] = (
+            PAUSED_STATUS
+            if (is_daily or (was_paused and _paused_status.get(api_key) == PAUSED_STATUS))
+            else status_label
+        )
     return True
 
 
@@ -213,7 +256,8 @@ def clear_metadata_lockouts(con, *, retry_sparse: bool) -> bool:
             updated_at=CURRENT_TIMESTAMP
         WHERE metadata_checked_at IS NOT NULL
           AND metadata_retry_status IN (
-            'google_books_transient', 'google_books_error', 'google_books_paused'
+            'google_books_transient', 'google_books_error', 'google_books_paused',
+            'google_books_rate_limited'
           )
           AND candidate_id IN (
             SELECT id FROM candidates WHERE status!='rejected'
@@ -225,10 +269,15 @@ def clear_metadata_lockouts(con, *, retry_sparse: bool) -> bool:
             metadata_retry_status='',
             updated_at=CURRENT_TIMESTAMP
         WHERE quality_status='quarantine'
-          AND metadata_retry_status IN ('google_books_transient', 'google_books_error')
           AND (
-            flags_json LIKE '%catalog_provider_unavailable%'
-            OR flags_json LIKE '%catalog_provider_rate_limited%'
+            (
+              metadata_retry_status IN ('google_books_transient', 'google_books_error')
+              AND (
+                flags_json LIKE '%catalog_provider_unavailable%'
+                OR flags_json LIKE '%catalog_provider_rate_limited%'
+              )
+            )
+            OR metadata_retry_status IN ('google_books_paused', 'google_books_rate_limited')
           )
           AND candidate_id IN (
             SELECT id FROM candidates WHERE status!='rejected'
@@ -261,8 +310,8 @@ def clear_metadata_lockouts(con, *, retry_sparse: bool) -> bool:
               json_extract(value, '$.provider') AS provider,
               COALESCE(
                 json_extract(value, '$.status') IN (
-                  'credential_error', 'rate_limited', 'quota_paused', 'server_error',
-                  'request_error', 'timeout', 'provider_unavailable'
+                  'credential_error', 'rate_limited', 'quota_paused', 'rate_limit_paused',
+                  'server_error', 'request_error', 'timeout', 'provider_unavailable'
                 )
                 OR json_extract(value, '$.http_status') IN (400, 401, 403, 408, 429)
                 OR (

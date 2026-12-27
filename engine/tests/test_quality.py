@@ -1429,7 +1429,7 @@ def test_fetch_catalog_json_registers_trace_before_await_and_handles_json_edges(
         (_open_library_match, 429, {"error": "throttled"}, "rate_limited"),
         (_open_library_match, 403, {"error": "throttled"}, "credential_error"),
         (_open_library_match, 503, {"error": "throttled"}, "server_error"),
-        (_google_books_match, 429, {"error": "throttled"}, "quota_paused"),
+        (_google_books_match, 429, {"error": "throttled"}, "rate_limit_paused"),
         (
             _google_books_match,
             403,
@@ -1440,7 +1440,7 @@ def test_fetch_catalog_json_registers_trace_before_await_and_handles_json_edges(
                     "errors": [{"reason": "rateLimitExceeded"}],
                 }
             },
-            "quota_paused",
+            "rate_limit_paused",
         ),
         (
             _google_books_match,
@@ -1472,7 +1472,7 @@ def test_provider_match_rate_limit_status_sets(provider_fn, status_code, payload
             result = await provider_fn("A Book", "A Writer", client, trace=trace, **kwargs)
         assert result is None
         assert len(trace) == 1
-        if expected_status != "quota_paused":
+        if expected_status not in {"quota_paused", "rate_limit_paused"}:
             assert trace[0]["http_status"] == status_code
         assert trace[0]["status"] == expected_status
         assert "secret-google-key" not in json.dumps(trace)
