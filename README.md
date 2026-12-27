@@ -14,11 +14,11 @@ These screenshots use Bookward's bundled, sanitized demo catalog and default con
 
 ### Desktop
 
-![Bookward's Discover screen in dark Cerberus mode, featuring the top pick, ranked book cards with covers and metadata, glassmorphic filter panels, and one-row Librarr, shortlist, pass, and one-click snooze actions.](docs/screenshots/discover.png)
+![Bookward's Discover screen in dark Cerberus mode, featuring the top pick, ranked book cards with covers and metadata, a Search and filters control, and one-row shortlist, pass, and one-click snooze actions.](docs/screenshots/discover.png)
 
 ![Bookward's Sources screen in dark Cerberus mode, showing the bundled demo list, public feeds, refresh cadence, source controls, and add-source form.](docs/screenshots/sources.png)
 
-![Bookward's tabbed Settings screen in dark Cerberus mode, showing library imports, Librarr, embedding provider, and preferences.](docs/screenshots/settings.png)
+![Bookward's tabbed Settings screen in dark Cerberus mode, showing the section tabs and the Library tab's export options.](docs/screenshots/settings.png)
 
 ### Mobile
 
@@ -30,7 +30,7 @@ These screenshots use Bookward's bundled, sanitized demo catalog and default con
     <tr>
       <td><a href="docs/screenshots/discover-mobile.png"><img src="docs/screenshots/discover-mobile.png" alt="Bookward's Discover page on a mobile viewport, showing the featured top pick, ranked book cards, and bottom navigation." width="220"></a></td>
       <td><a href="docs/screenshots/sources-mobile.png"><img src="docs/screenshots/sources-mobile.png" alt="Bookward's Sources page on a mobile viewport, showing the source list and filters." width="220"></a></td>
-      <td><a href="docs/screenshots/settings-mobile.png"><img src="docs/screenshots/settings-mobile.png" alt="Bookward's Settings page on a mobile viewport, showing tabbed settings and library import." width="220"></a></td>
+      <td><a href="docs/screenshots/settings-mobile.png"><img src="docs/screenshots/settings-mobile.png" alt="Bookward's Settings page on a mobile viewport, showing the section tabs and library export options." width="220"></a></td>
     </tr>
   </tbody>
 </table>
