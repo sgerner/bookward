@@ -163,6 +163,11 @@ class ReadProfile:
     words: WordHistory | None = None
     semantic_interests: bool = False
 
+    @property
+    def uses_local_topics(self) -> bool:
+        """The joint title and subject rule was validated for exact word matching."""
+        return self.words is not None and not self.semantic_interests
+
     def __len__(self) -> int:
         return self.size
 

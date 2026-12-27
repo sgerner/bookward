@@ -174,6 +174,149 @@ def test_semantic_title_interest_survives_score_archive_and_policy_comparison(da
     assert not verify_scoring_batch_replay(before)["matches_archived"]
 
 
+def test_book_edits_during_embedding_cannot_inherit_scores_vectors_or_hidden_status(database):
+    _, _, _, keep_id = _create_production_shape(database)
+    with transaction() as con:
+        edit_id = _candidate(con, "Before Edit", "A. Author")
+        quality_id = _candidate(con, "Catalog Correction", "J. Johnson")
+        removed_id = _candidate(con, "Since Removed", "D. Author")
+        hidden_id = _candidate(con, "Reading Now", "Current Author")
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,title,author) "
+            "VALUES('currently-reading','Reading Now','Current Author')"
+        )
+
+    class ChangingEmbedder(_CachedEmbedder):
+        async def embed(self, texts):
+            # A refresh can update several rows in the same timestamp tick.
+            with transaction() as con:
+                con.execute("UPDATE candidates SET description='New synopsis' WHERE id=?", (edit_id,))
+                con.execute("UPDATE candidates SET note='Keep me' WHERE id=?", (keep_id,))
+                con.execute("UPDATE candidate_quality SET quality_score=1 WHERE candidate_id=?", (quality_id,))
+                con.execute("DELETE FROM candidates WHERE id IN (?, ?)", (removed_id, hidden_id))
+                con.execute(
+                    "INSERT INTO candidates(id,title,author,normalized_key) VALUES(?,?,?,?)",
+                    (hidden_id, "A Replacement", "Another Author", "replacement"),
+                )
+            return [[0.55, 0.45, 0.35] for _ in texts]
+
+    assert asyncio.run(score_all(embedder=ChangingEmbedder())) == 1
+    with connect() as con:
+        for cid in (edit_id, quality_id, hidden_id):
+            row = con.execute("SELECT status,score,score_batch_id FROM candidates WHERE id=?", (cid,)).fetchone()
+            assert tuple(row) == ("new", 0, None)
+        cached = {
+            row[0] for row in con.execute("SELECT entity_id FROM embeddings WHERE entity_type='candidate'")
+        }
+        assert cached == {keep_id, quality_id}
+        row = con.execute("SELECT status,note,score_batch_id FROM candidates WHERE id=?", (keep_id,)).fetchone()
+        assert row["status"] == "recommended" and row["note"] == "Keep me"
+        batch = load_scoring_batch(con, row["score_batch_id"])
+        assert [item["id"] for item in batch["decision"]["candidate_inputs"]] == [keep_id]
+        assert verify_scoring_batch_replay(batch)["matches_archived"]
+
+
+def test_history_edit_during_embedding_defers_publication_to_queued_rescore(database):
+    from afterword_engine.main import ReadingHistoryRatingIn, update_reading_history_rating
+    from afterword_engine.rebuild_scheduling import enqueue_followup_job
+
+    rated_id, _, _, eligible_id = _create_production_shape(database)
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with transaction() as con:
+        prior = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)).fetchone()[0]
+        added_id = _candidate(con, "Unscored Book", "S. Author")
+        queued_job_id = enqueue_followup_job("score", connection=con)
+
+    class EditingEmbedder(_CachedEmbedder):
+        async def embed(self, texts):
+            updated = update_reading_history_rating(
+                rated_id, ReadingHistoryRatingIn(rating=2)
+            )
+            assert updated["job_id"] == queued_job_id
+            return [[0.55, 0.45, 0.35] for _ in texts]
+
+    assert asyncio.run(score_all(embedder=EditingEmbedder())) == 0
+    with connect() as con:
+        assert con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)).fetchone()[0] == prior
+        assert con.execute("SELECT status FROM candidates WHERE id=?", (added_id,)).fetchone()[0] == "new"
+        assert con.execute("SELECT COUNT(*) FROM scoring_batches").fetchone()[0] == 1
+        queued = con.execute(
+            "SELECT id,status FROM jobs WHERE kind='score' AND status='queued'"
+        ).fetchone()
+        assert tuple(queued) == (queued_job_id, "queued")
+    # A job already queued at input capture is not a new invalidation.
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 2
+    with connect() as con:
+        current = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)).fetchone()[0]
+        assert current and current != prior
+        batch = load_scoring_batch(con, current)
+        assert batch["decision"]["input_selection"]["rated_read_ids"] == [rated_id]
+        assert batch["decision"]["rated_read_inputs"][0]["rating"] == 2
+        assert verify_scoring_batch_replay(batch)["matches_archived"]
+
+
+@pytest.mark.parametrize("kind", ["score", "sync"])
+def test_deferred_score_behind_rebuild_stays_stale_until_publish(database, monkeypatch, kind):
+    from afterword_engine import main, scoring, source_fetch_state
+    from afterword_engine.rebuild_scheduling import enqueue_followup_job, schedule_eager_rescore_if_needed
+
+    _, _, _, eligible_id = _create_production_shape(database)
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with transaction() as con:
+        source_fetch_state.mark_scores_fresh(con)
+        prior = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)).fetchone()[0]
+        added_id = _candidate(con, "Unscored Book", "S. Author")
+    rebuilds = []
+
+    class EditingEmbedder(_CachedEmbedder):
+        async def embed(self, texts):
+            with transaction() as con:
+                job_id = enqueue_followup_job("rebuild_embeddings", connection=con)
+                con.execute("UPDATE candidates SET status='saved' WHERE id=?", (eligible_id,))
+                assert schedule_eager_rescore_if_needed(connection=con) == job_id
+                rebuilds.append(job_id)
+            return [[0.55, 0.45, 0.35] for _ in texts]
+
+    monkeypatch.setattr(scoring, "get_embedder", lambda *args: EditingEmbedder())
+    monkeypatch.setattr(main, "queue_llm_scoring_if_needed", lambda: pytest.fail("stale predictions"))
+    monkeypatch.setattr(main, "queue_digest_if_due", lambda: pytest.fail("stale digest"))
+    if kind == "score":
+        result = asyncio.run(main.handle_job("score"))
+        assert result == {"scored": 0, "digest_job_id": None, "followup_job_id": rebuilds[0]}
+    else:
+        assert asyncio.run(main._score_all_for_current_settings()) == (0, True)
+    assert len(rebuilds) == 1
+    with transaction() as con:
+        assert con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)).fetchone()[0] == prior
+        assert con.execute("SELECT status FROM candidates WHERE id=?", (added_id,)).fetchone()[0] == "new"
+        assert not con.execute("SELECT 1 FROM jobs WHERE kind='score' AND status='queued'").fetchone()
+        con.execute("UPDATE jobs SET status='failed' WHERE id=?", (rebuilds[0],))
+    assert not source_fetch_state.scores_are_fresh()
+    assert source_fetch_state.stored_scores_need_new_policy()
+    main._queue_score_policy_upgrade()
+    with connect() as con:
+        assert con.execute("SELECT COUNT(*) FROM jobs WHERE kind='score' AND status='queued'").fetchone()[0] == 1
+
+
+def test_deduplicated_rescore_schedulers_advance_input_revision(database):
+    from afterword_engine.rebuild_scheduling import (
+        enqueue_followup_job,
+        schedule_eager_rescore_if_needed,
+        score_input_revision,
+    )
+
+    with transaction() as con:
+        first_id = enqueue_followup_job("score", connection=con)
+        first_revision = score_input_revision(con)
+        second_id = enqueue_followup_job("score", connection=con)
+        second_revision = score_input_revision(con)
+        eager_id = schedule_eager_rescore_if_needed(connection=con)
+        eager_revision = score_input_revision(con)
+
+    assert second_id == eager_id == first_id
+    assert first_revision < second_revision < eager_revision
+
+
 def test_scoring_job_archives_and_replays_actual_scored_inputs(database):
     rated_id, unrated_id, excluded_id, eligible_id = _create_production_shape(database)
     assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
@@ -418,6 +561,7 @@ def test_score_all_reuses_cached_vector_hashes_and_embedding_rows_with_lazy_fall
             backend=dec["policy"]["embedding_backend"],
             model=dec["policy"]["embedding_model"],
             scoring_batch_size=dec["policy"]["scoring_batch_size"],
+            reference_availability=dec["policy"]["reference_availability"],
             to_read_candidate_ids=dec["input_selection"]["to_read_candidate_ids"],
         )
         assert fallback["capture_status"] == "complete"
@@ -444,6 +588,7 @@ def test_score_all_reuses_cached_vector_hashes_and_embedding_rows_with_lazy_fall
             backend=dec["policy"]["embedding_backend"],
             model=dec["policy"]["embedding_model"],
             scoring_batch_size=dec["policy"]["scoring_batch_size"],
+            reference_availability=dec["policy"]["reference_availability"],
             to_read_candidate_ids=dec["input_selection"]["to_read_candidate_ids"],
             read_document_hashes={
                 int(rated_id): vectors_by_key[("read", int(rated_id))][
@@ -992,12 +1137,17 @@ def test_scoring_batch_archives_goodreads_shelves_and_replays_zero_drift(databas
         assert {
             "impression_fatigue.py",
             "llm_reranker.py",
+            "llm_taste.py",
+            "pairwise_cache.py",
+            "reader_model.py",
+            "reader_interests.py",
+            "open_catalog.py",
             "read_profile.py",
             "read_dates.py",
             "run_metadata.py",
             "evidence_archive.py",
         }.issubset(decision["policy"]["source_hashes"])
-        assert len(decision["policy"]["source_hashes"]) == 31
+        assert len(decision["policy"]["source_hashes"]) == 36
 
         outputs_by_id = {
             int(item["candidate_id"]): item for item in decision["candidate_outputs"]
@@ -2175,7 +2325,7 @@ def test_scoring_batch_replay_preserves_legacy_scoring_and_duplicate_read_semant
         ).fetchone()[0]
         current_loaded = load_scoring_batch(con, current_batch_id)
 
-    assert SCORING_POLICY_VERSION == "rank-candidates-rating-preferences-v5"
+    assert SCORING_POLICY_VERSION == "rank-candidates-topic-calibration-v7"
     assert current_loaded["decision"]["policy"]["version"] == SCORING_POLICY_VERSION
     current_out = current_loaded["decision"]["candidate_outputs"][0]
     assert "You rated a book by this author highly" in current_out["explanation"]
@@ -4453,7 +4603,9 @@ def test_private_outcome_report_uses_archived_scores_only(database, monkeypatch)
         con.execute("UPDATE candidates SET score=0,score_batch_id=NULL WHERE id=?", (cid,))
         con.execute("UPDATE reads SET rating=1")
     before = hashlib.sha256(path.read_bytes()).digest()
-    report = audit.report(path)
+    report = audit.report(path, policy="v7")
+    for previous in ("v5", "v6"):
+        assert audit.report(path, policy=previous)["save_vs_pass"]["excluded"] == {"other_policy": 1}
     assert hashlib.sha256(path.read_bytes()).digest() == before
     assert report["save_vs_pass"]["positive_impressions"] == 1, report
     assert report["save_vs_pass"]["excluded"] == {}
@@ -4463,5 +4615,5 @@ def test_private_outcome_report_uses_archived_scores_only(database, monkeypatch)
     assert run not in encoded and served["title"] not in encoded and served["author"] not in encoded
     with transaction() as con:
         purge_recommendation_evidence(con, run_ids=[run])
-    purged = audit.report(path)
+    purged = audit.report(path, policy="v7")
     assert purged["save_vs_pass"]["labeled_impressions"] == 0

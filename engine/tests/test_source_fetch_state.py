@@ -275,6 +275,42 @@ def test_catalog_only_scores_are_invalidated_when_community_ratings_are_disabled
     assert len(scored) == 2
 
 
+def test_freshness_tracks_active_prompt_policy_and_available_optional_references(feed, scored, monkeypatch):
+    from dataclasses import replace
+
+    from afterword_engine import llm_scoring, open_catalog, reader_model
+
+    monkeypatch.setattr(settings, "community_ratings_enabled", True)
+    monkeypatch.setattr(settings, "anthropic_api_key", "")
+    monkeypatch.setattr(settings, "llm_scoring_model", next(iter(llm_scoring.MODEL_PRICES)))
+    monkeypatch.setattr(settings, "llm_taste_enabled", False)
+    scheduled_sync()
+    assert source_fetch_state.scores_are_fresh()
+    monkeypatch.setattr(settings, "llm_taste_enabled", True)
+    assert source_fetch_state.scores_are_fresh()  # Inactive without a key.
+    monkeypatch.setattr(settings, "anthropic_api_key", "test-only")
+    assert not source_fetch_state.scores_are_fresh()
+    assert "test-only" not in source_fetch_state._score_policy()
+    scheduled_sync()
+    assert source_fetch_state.scores_are_fresh()
+    monkeypatch.setattr(settings, "llm_taste_enabled", False)
+    assert not source_fetch_state.scores_are_fresh()
+    scheduled_sync()
+    monkeypatch.setattr(reader_model, "configured_reader_model", lambda: None)
+    assert not source_fetch_state.scores_are_fresh()
+    scheduled_sync()
+    catalog = open_catalog.configured_open_catalog()
+    assert open_catalog.SUBJECTS_SHA256 in source_fetch_state._score_policy()
+    monkeypatch.setattr(open_catalog, "configured_open_catalog", lambda: replace(catalog, library=None))
+    assert not source_fetch_state.scores_are_fresh()
+    scheduled_sync()
+    monkeypatch.setattr(open_catalog, "configured_open_catalog", lambda: None)
+    assert not source_fetch_state.scores_are_fresh()
+    scheduled_sync()
+    assert source_fetch_state.scores_are_fresh()
+    assert len(scored) == 6
+
+
 def test_failed_scoring_is_retried_by_the_next_sync(feed, scored, monkeypatch) -> None:
     async def fail(*args, **kwargs):
         raise RuntimeError("scoring failed")
@@ -289,3 +325,91 @@ def test_failed_scoring_is_retried_by_the_next_sync(feed, scored, monkeypatch) -
     scheduled_sync()
 
     assert len(scored) == 2
+
+
+def test_edit_after_publication_cannot_mark_old_scores_fresh(feed, scored, monkeypatch):
+    from afterword_engine.rebuild_scheduling import schedule_eager_rescore_if_needed
+
+    jobs = []
+    monkeypatch.setattr(
+        "afterword_engine.main.queue_llm_scoring_if_needed",
+        lambda: jobs.append(schedule_eager_rescore_if_needed()),
+    )
+    monkeypatch.setattr("afterword_engine.main.queue_digest_if_due", lambda: pytest.fail("stale digest"))
+    result = asyncio.run(handle_job("score"))
+    assert scored == [1]
+    assert result == {"scored": 0, "digest_job_id": None, "followup_job_id": jobs[0]}
+    assert not source_fetch_state.scores_are_fresh()
+
+
+def test_rebuild_cannot_defer_to_itself_or_schedule_predictions_from_stale_scores(feed, monkeypatch):
+    from afterword_engine import main
+    from afterword_engine.rebuild_scheduling import schedule_eager_rescore_if_needed
+
+    pending = []
+
+    async def rebuild(*args):
+        pending.append(schedule_eager_rescore_if_needed())
+        return {"embeddings": 3, "scored": 0, "backend": "local", "model": "hashing-768"}
+
+    with transaction() as con:
+        con.execute("INSERT INTO jobs(id,kind,status) VALUES('current','rebuild_embeddings','running')")
+        source_fetch_state.mark_scores_fresh(con)
+    monkeypatch.setattr(main, "rebuild_all_embeddings", rebuild)
+    monkeypatch.setattr(main, "_prune_stale_embeddings", lambda *_: None)
+    monkeypatch.setattr(main, "queue_llm_scoring_if_needed", lambda: pytest.fail("stale predictions"))
+    result = asyncio.run(main.handle_job("rebuild_embeddings"))
+    assert result == {"embeddings": 3, "scored": 0, "followup_job_id": pending[0]}
+    assert rows("SELECT id FROM jobs WHERE kind='score' AND status='queued'") == [{"id": pending[0]}]
+    assert not source_fetch_state.scores_are_fresh()
+
+
+def test_new_policy_reconsiders_predictions_on_unchanged_scheduled_sync(feed, scored, monkeypatch):
+    from afterword_engine import llm_scoring
+
+    monkeypatch.setattr(settings, "anthropic_api_key", "test-only")
+    monkeypatch.setattr(settings, "llm_scoring_model", next(iter(llm_scoring.MODEL_PRICES)))
+    monkeypatch.setattr(settings, "llm_taste_enabled", False)
+    assert scheduled_sync()["scored"] == 2
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='recommended' WHERE source_id=?", (source()["id"],))
+        con.executemany(
+            "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, 4, 'test')",
+            [(f"Read {i}", f"Author {i}") for i in range(llm_scoring.MIN_RATED_READS)],
+        )
+    assert not rows("SELECT id FROM jobs WHERE kind='llm_scores'")
+    monkeypatch.setattr(settings, "llm_taste_enabled", True)
+    assert scheduled_sync()["scored"] == 2
+    jobs = rows("SELECT id FROM jobs WHERE kind='llm_scores' AND status='queued'")
+    assert len(jobs) == 1
+    assert source_fetch_state.scores_are_fresh()
+    assert scheduled_sync()["scored"] == 0
+    assert rows("SELECT id FROM jobs WHERE kind='llm_scores'") == jobs
+
+
+def test_changed_policy_rescores_a_shortlist_without_due_sources_once(feed, scored, monkeypatch):
+    from afterword_engine.main import _queue_score_policy_upgrade
+
+    monkeypatch.setattr(settings, "community_ratings_enabled", True)
+    monkeypatch.setattr(settings, "anthropic_api_key", "")
+    _queue_score_policy_upgrade()
+    assert not rows("SELECT id FROM jobs WHERE kind='score'")
+    assert scheduled_sync()["scored"] == 2
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved', score=64")
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("UPDATE settings SET value='2000-01-01' WHERE key='scores_refreshed_at'")
+    assert not source_fetch_state.scores_are_fresh()
+    assert not source_fetch_state.stored_scores_need_new_policy()
+    monkeypatch.setattr(settings, "community_ratings_enabled", False)
+    assert source_fetch_state.stored_scores_need_new_policy()
+    _queue_score_policy_upgrade()
+    _queue_score_policy_upgrade()
+    jobs = rows("SELECT id FROM jobs WHERE kind='score' AND status='queued'")
+    assert len(jobs) == 1
+    assert asyncio.run(handle_job("score"))["scored"] == 2
+    assert not source_fetch_state.stored_scores_need_new_policy()
+    assert not rows("SELECT id FROM jobs WHERE kind='llm_scores'")
+    with transaction() as con:
+        con.execute("DELETE FROM settings WHERE key='scores_refreshed_policy'")
+    assert source_fetch_state.stored_scores_need_new_policy()

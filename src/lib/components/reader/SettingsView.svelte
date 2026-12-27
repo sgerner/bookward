@@ -104,6 +104,7 @@
   import {
     applyLlmRerankFormOverrides,
     llmCardStatus,
+    pairwiseSettingsIssue,
     resetLlmRerankOverrides,
     selectLlmCatalogProvider,
   } from "#lib/llm-rerank-ui.js";
@@ -1505,6 +1506,7 @@
   const llmRerank = $derived(
     profile.llm_rerank ?? {
       enabled: false,
+      pairwise_enabled: false,
       mode: "",
       provider: "",
       api_url: "https://api.openai.com/v1/chat/completions",
@@ -1552,6 +1554,16 @@
     );
     return Boolean(targetEndpoint && targetEndpoint === savedEndpoint);
   });
+  const pairwiseIssue = $derived(
+    llmRerank.pairwise_enabled
+      ? pairwiseSettingsIssue({
+          mode: llmMode,
+          model: llmModel,
+          apiUrl: llmApiUrl,
+          hasApiKey: Boolean(llmApiKeyDraft.trim()) || canReuseSavedLlmKey,
+        })
+      : null,
+  );
   const llmStatus = $derived(
     llmCardStatus({
       enabled: llmEnabled,
@@ -4746,16 +4758,33 @@
         >
       </div>
     </div>
-    <p class="text-sm leading-6 text-surface-700-300">
-      Optionally rerank top recommendations locally with native Ollama or an OpenAI-compatible server (no API key needed), or connect a cloud provider via
-      <a
-        class="inline-flex min-h-6 items-center font-medium text-primary-700-300 underline underline-offset-2"
-        href="https://models.dev"
-        target="_blank"
-        rel="noopener noreferrer"
-        >models.dev</a
-      >.
-    </p>
+    <StatusRegion
+      message={pairwiseIssue}
+      paused={activeView !== "settings" || visibleTab !== "recommendations"}
+    />
+    {#if llmRerank.pairwise_enabled}
+      <p class="text-sm leading-6 text-surface-700-300">
+        Pairwise reranking makes short comparisons between close recommendations.
+        It requires Ollama mode, a local model, no API key, and a local endpoint allowed by the server.
+      </p>
+      {#if pairwiseIssue}
+        <p class="mt-3 break-words border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6">
+          These settings are incompatible with pairwise reranking. {pairwiseIssue}
+          Until then, Bookward keeps the original order.
+        </p>
+      {/if}
+    {:else}
+      <p class="text-sm leading-6 text-surface-700-300">
+        Optionally rerank top recommendations locally with native Ollama or an OpenAI-compatible server (no API key needed), or connect a cloud provider via
+        <a
+          class="inline-flex min-h-6 items-center font-medium text-primary-700-300 underline underline-offset-2"
+          href="https://models.dev"
+          target="_blank"
+          rel="noopener noreferrer"
+          >models.dev</a
+        >.
+      </p>
+    {/if}
     {#if llmRerank.last_success_at && !llmStatus.degraded}
       <p class="mt-2 break-words text-xs text-surface-700-300">
         Last verified (UTC): {llmRerank.last_success_at}

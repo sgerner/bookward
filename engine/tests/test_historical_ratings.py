@@ -1,7 +1,9 @@
 """Historical star-rating replay must hide each target day's books."""
 
 import importlib.util
+import json
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 
 import numpy as np
@@ -44,7 +46,7 @@ def test_replay_excludes_same_day_targets_from_history(monkeypatch):
     np.testing.assert_array_equal(prior_median[1:], [2.0, 2.0])
 
 
-def test_historical_scoring_uses_exact_words_but_no_reference_before_its_release(monkeypatch):
+def test_v6_holds_public_model_and_reference_until_release_and_reports_coverage(monkeypatch):
     dates = ["2017-09-17", "2017-09-18", "2017-09-19", "2017-09-20"]
     records = [
         (read_time(day), {
@@ -54,17 +56,221 @@ def test_historical_scoring_uses_exact_words_but_no_reference_before_its_release
     ]
     observed = []
     reference = object()
+    model = object()
+    catalog = SimpleNamespace(
+        match=lambda item: object() if item["id"] in {2, 3} else None
+    )
 
-    def score(history, vectors, query, query_vectors, *, book_reference, exact_words, semantic_interests):
+    def score(
+        history, vectors, query, query_vectors, *, book_reference, exact_words,
+        semantic_interests, reader_model, open_catalog, reader_interests, calibrated_topics,
+    ):
         assert exact_words and not semantic_interests
+        assert reader_interests
+        assert not calibrated_topics
+        assert open_catalog is catalog
         assert all("rating" in row and "read_at" in row for row in history)
         assert all("rating" not in row and "read_at" not in row for row in query)
-        observed.append(book_reference)
+        observed.append((book_reference, reader_model))
+        result = []
+        for row in query:
+            scored = {**row, "score": 50, "reader_interest": {"points": 1, "catalog": True}}
+            if book_reference is not None:
+                scored["book_reference"] = {
+                    "match": "work", "points": 1, "v5_points": 0.5,
+                }
+            result.append(scored)
+        return result
+
+    monkeypatch.setattr(historical, "rank_candidates", score)
+    coverage = {}
+    historical.replay(
+        records, min_history=1, book_reference=reference, exact_words=True,
+        reader_model=model, open_catalog=catalog, policy="v6", coverage=coverage, retrospective_catalog=True,
+    )
+    assert observed == [(None, None), (None, None), (reference, model)]
+    assert coverage["book_reference_work_match"].tolist() == [False, False, False, True]
+    assert coverage["reader_model_adjustment"].tolist() == [False, False, False, True]
+    assert coverage["open_catalog_work_match"].tolist() == [False, False, True, True]
+    assert coverage["reader_interest_adjustment"].tolist() == [False, True, True, True]
+    assert coverage["reader_interest_catalog_evidence"].tolist() == [False, True, True, True]
+
+
+def test_v7_calibrates_topics_only_for_exact_local_words(monkeypatch):
+    records = [
+        (read_time(day), {
+            "id": i, "title": f"Novel {i}", "author": f"Writer {i}", "rating": 4, "read_at": day,
+        }, np.array([1.0, 0.0]))
+        for i, day in enumerate(("2017-09-17", "2017-09-18", "2017-09-19", "2017-09-20"))
+    ]
+    reference, model, catalog = object(), object(), SimpleNamespace(match=lambda _item: None)
+    observed = []
+
+    def score(
+        history, vectors, query, query_vectors, *, book_reference, exact_words,
+        semantic_interests, reader_model, open_catalog, reader_interests, calibrated_topics,
+    ):
+        observed.append((book_reference, reader_model, open_catalog, calibrated_topics))
         return [{**row, "score": 50} for row in query]
 
     monkeypatch.setattr(historical, "rank_candidates", score)
-    historical.replay(records, min_history=1, book_reference=reference, exact_words=True)
-    assert observed == [None, None, reference]
+    for exact_words, semantic_interests, expected in (
+        (True, False, True),
+        (False, True, False),
+        (True, True, False),
+    ):
+        observed.clear()
+        historical.replay(
+            records, min_history=1, book_reference=reference, reader_model=model,
+            open_catalog=catalog, exact_words=exact_words,
+            semantic_interests=semantic_interests, policy="v7", retrospective_catalog=True,
+        )
+        assert [entry[3] for entry in observed] == [expected] * 3
+        assert observed == [
+            (None, None, catalog, expected),
+            (None, None, catalog, expected),
+            (reference, model, catalog, expected),
+        ]
+
+
+def test_catalog_transfer_before_build_is_explicit(monkeypatch):
+    records = [
+        (read_time(day), {"id": i, "title": f"Novel {i}", "author": f"Writer {i}", "rating": 4},
+         np.array([1.0, 0.0]))
+        for i, day in enumerate(("2020-01-01", "2026-12-25", "2026-12-26", "2026-12-27"))
+    ]
+    catalog = SimpleNamespace(match=lambda item: None)
+    seen = []
+
+    def score(history, vectors, query, query_vectors, **options):
+        seen.append(options["open_catalog"])
+        return [{**row, "score": 50} for row in query]
+
+    monkeypatch.setattr(historical, "rank_candidates", score)
+    coverage = {}
+    historical.replay(records, min_history=1, policy="v6", open_catalog=catalog, coverage=coverage)
+    assert seen == [None, None, catalog]
+    assert coverage["catalog_available"].tolist() == [False, False, False, True]
+
+
+def test_v5_policy_keeps_new_local_ranker_features_disabled(monkeypatch):
+    records = [
+        (read_time(day), {"id": i, "title": f"Novel {i}", "author": f"Writer {i}", "rating": 4}, np.array([1.0, 0.0]))
+        for i, day in enumerate(("2020-01-01", "2020-01-02", "2020-01-03"))
+    ]
+    observed = []
+
+    def score(history, vectors, query, query_vectors, **options):
+        observed.append(options)
+        return [{**row, "score": 50} for row in query]
+
+    monkeypatch.setattr(historical, "rank_candidates", score)
+    historical.replay(
+        records, min_history=1, policy="v5", reader_model=object(), open_catalog=object(),
+    )
+
+    assert observed
+    assert all("reader_model" not in options for options in observed)
+    assert all("open_catalog" not in options for options in observed)
+    assert all("reader_interests" not in options for options in observed)
+    assert all("calibrated_topics" not in options for options in observed)
+
+
+def test_cli_v5_keeps_its_reference_without_loading_v6_resources(monkeypatch, capsys):
+    reference = object()
+    captured = {}
+    monkeypatch.setattr(sys, "argv", ["evaluate_historical_ratings.py", "snapshot.json", "--policy", "v5"])
+    monkeypatch.setattr(historical, "load_corpus", lambda _path: {"offline": True})
+    monkeypatch.setattr(
+        historical, "prepare",
+        lambda data, backend, model, min_history: ([], ("ollama", "cached-model"), {}),
+    )
+    monkeypatch.setattr(historical, "configured_book_reference", lambda: reference)
+    monkeypatch.setattr(
+        historical, "configured_reader_model",
+        lambda: (_ for _ in ()).throw(AssertionError("v5 must not load the reader model")),
+    )
+    monkeypatch.setattr(
+        historical, "configured_open_catalog",
+        lambda: (_ for _ in ()).throw(AssertionError("v5 must not load the Open Library catalog")),
+    )
+    monkeypatch.setattr(historical, "uses_local_words", lambda *_pair: False)
+    monkeypatch.setattr(historical, "uses_semantic_model", lambda *_pair: False)
+
+    def evaluate(records, **options):
+        captured.update(options)
+        return {"policy": options["policy"]}
+
+    monkeypatch.setattr(historical, "evaluate", evaluate)
+    historical.main()
+
+    assert json.loads(capsys.readouterr().out) == {"backend": "ollama", "model": "cached-model", "works": 0, "excluded": {}, "policy": "v5"}
+    assert captured["policy"] == "v5"
+    assert captured["book_reference"] is reference
+    assert "reader_model" not in captured
+    assert "open_catalog" not in captured
+
+
+def test_cli_without_public_resources_never_loads_them(monkeypatch, capsys):
+    captured = {}
+    monkeypatch.setattr(
+        sys, "argv",
+        ["evaluate_historical_ratings.py", "snapshot.json", "--policy", "v6", "--without-community-ratings"],
+    )
+    monkeypatch.setattr(historical, "load_corpus", lambda _path: {"offline": True})
+    monkeypatch.setattr(
+        historical, "prepare",
+        lambda data, backend, model, min_history: ([], ("ollama", "cached-model"), {}),
+    )
+    for name in ("configured_book_reference", "configured_reader_model", "configured_open_catalog"):
+        monkeypatch.setattr(
+            historical, name,
+            lambda: (_ for _ in ()).throw(AssertionError("disabled public resource was loaded")),
+        )
+    monkeypatch.setattr(historical, "uses_local_words", lambda *_pair: False)
+    monkeypatch.setattr(historical, "uses_semantic_model", lambda *_pair: False)
+    monkeypatch.setattr(
+        historical,
+        "evaluate",
+        lambda records, **options: captured.update(options) or {"policy": options["policy"]},
+    )
+
+    historical.main()
+
+    assert json.loads(capsys.readouterr().out)["policy"] == "v6"
+    assert captured["book_reference"] is None
+    assert captured["reader_model"] is None
+    assert captured["open_catalog"] is None
+
+
+def test_cli_defaults_to_v7_and_loads_the_same_resources_as_v6(monkeypatch, capsys):
+    reference, model, catalog = object(), object(), object()
+    captured = {}
+    monkeypatch.setattr(sys, "argv", ["evaluate_historical_ratings.py", "snapshot.json"])
+    monkeypatch.setattr(historical, "load_corpus", lambda _path: {"offline": True})
+    monkeypatch.setattr(
+        historical, "prepare",
+        lambda data, backend, model, min_history: ([], ("local", "hashing-768"), {}),
+    )
+    monkeypatch.setattr(historical, "configured_book_reference", lambda: reference)
+    monkeypatch.setattr(historical, "configured_reader_model", lambda: model)
+    monkeypatch.setattr(historical, "configured_open_catalog", lambda: catalog)
+    monkeypatch.setattr(historical, "uses_local_words", lambda *_pair: True)
+    monkeypatch.setattr(historical, "uses_semantic_model", lambda *_pair: False)
+    monkeypatch.setattr(
+        historical,
+        "evaluate",
+        lambda records, **options: captured.update(options) or {"policy": options["policy"]},
+    )
+
+    historical.main()
+
+    assert json.loads(capsys.readouterr().out)["policy"] == "v7"
+    assert captured["policy"] == "v7"
+    assert captured["reader_model"] is model
+    assert captured["open_catalog"] is catalog
+    assert captured["exact_words"] is True
+    assert captured["semantic_interests"] is False
 
 
 def test_star_metrics_preserve_five_point_error():
@@ -101,7 +307,16 @@ def test_raw_ranking_metrics_are_independent_of_negative_star_calibration(monkey
         lambda _scores, _ratings, _method: lambda values: -np.asarray(values),
     )
 
-    result = historical.evaluate(records)
+    result = historical.evaluate(records, open_catalog=SimpleNamespace(library=object()))
+    assert result["policy"] == "v7"
+    assert result["local_features"]["catalog_available_targets"] == 0
+    assert not result["local_features"]["open_catalog"]
+    assert not result["local_features"]["calibrated_topics"]
+    assert "v7" in result["score_definitions"]["current"]
+    assert "exact local word matching" in result["score_definitions"]["current"]
+    assert result["open_catalog_sha256"] is None and result["library_subjects_sha256"] is None
+    assert result["coverage"]["all_scored"]["scored_targets"] == len(records)
+    assert result["coverage"]["test"]["reader_model_adjustment"]["fraction"] == 0.0
     assert result["validation"]["models"]["current"]["linear"]["auc_four_or_five_stars"] == 0.0
     assert result["raw_ranking"]["validation"]["current"][
         "auc_four_or_five_vs_one_to_three"

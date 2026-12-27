@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { pairwiseSettingsIssue } from "./llm-rerank-ui.js";
 import {
   checkLlmRerankOfflineCompatibility,
   isLocalOrPrivateLlmHostname,
@@ -7,6 +8,18 @@ import {
 } from "./llm-rerank.js";
 
 describe("llm-rerank helpers", () => {
+  it("identifies visible pairwise configuration problems without assuming server allowlists", () => {
+    const local = { mode: "ollama", model: "qwen:7b", hasApiKey: false, apiUrl: "http://ollama:11434" };
+    expect(pairwiseSettingsIssue(local)).toBeNull();
+    expect(pairwiseSettingsIssue({ ...local, mode: "cloud" })).toContain("Ollama");
+    expect(pairwiseSettingsIssue({ ...local, hasApiKey: true })).toContain("API key");
+    expect(pairwiseSettingsIssue({ ...local, model: "  QWEN:CLOUD  " })).toContain("cloud model");
+    expect(pairwiseSettingsIssue({ ...local, model: "model-cloud" })).toContain("cloud model");
+    expect(pairwiseSettingsIssue({ ...local, model: " " })).toContain("local model");
+    expect(pairwiseSettingsIssue({ ...local, apiUrl: "https://example.com" })).toContain("local Ollama endpoint");
+    expect(pairwiseSettingsIssue({ ...local, apiUrl: "not a URL" })).toContain("valid local");
+    expect(pairwiseSettingsIssue({ ...local, apiUrl: "http://llm.internal" })).toBeNull();
+  });
   it("parses valid modes and rejects unknown mode values", () => {
     expect(parseLlmRerankMode("ollama")).toBe("ollama");
     expect(parseLlmRerankMode("  OpenAI-Compatible ")).toBe("openai-compatible");

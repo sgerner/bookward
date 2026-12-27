@@ -10,15 +10,29 @@ uv run python scripts/evaluate_historical_ratings.py /path/to/private-snapshot.j
   --backend ollama --model qwen3-embedding:4b
 ```
 
-The current formula uses [v5 reader preferences](reader-ranking.md) and the
-text comparison for the selected backend and model. With community ratings
-enabled, the bundled reference is eligible only for targets read after its
-[September 19, 2017 release](https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0).
-Use `--without-community-ratings` to omit the reference throughout. The
-report identifies the reference digest, cutoff and active text features.
-It omits present-day catalog enrichment, source weights, paid predictions
-and later decisions. Here `earlier` means the original formula before
-neighborhood scoring. For v4 and v5 on the same exposed books, use the
+The default `--policy v6` evaluates the current local ranker. It adds reader
+calibration from Goodbooks, distinguishes repeat authors from isolated likes
+and can draw on Open Library and Seattle Public Library for subject evidence.
+The public rating reference and reader model are withheld through the
+[September 19, 2017 dataset release](https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0).
+They are eligible only for later target days. Reader history and reader
+interests use strictly earlier-day reads, with all reads from a target day
+hidden together. By default, both library indexes are withheld through their
+December 26, 2026 build date. The report counts eligible targets under
+`local_features.catalog_available_targets` and omits the index digests
+when that count is zero. Availability alone does not mean a book matched.
+Use `--retrospective-catalog` to test today's catalog on older decisions.
+This sensitivity check may include subjects and lists added after the
+reader finished a book. Use `--policy v5` to reproduce the earlier base
+policy with its own reader preferences. Use
+`--without-community-ratings` to omit the public reference, reader model and
+library indexes even when enabled in the engine. The report records the
+selected policy, resource digests, release cutoff, active local features and
+split-level coverage. Both policies use cached read embeddings and make no
+embedding or scoring provider calls. They omit source weights, paid
+predictions and later save and pass decisions. Here `earlier` means the
+original formula before neighborhood scoring. For v4 and v5 on the same
+exposed books, use the
 [scoring outcomes comparison](reader-ranking.md#checking-outcomes-on-one-installation).
 
 The replay splits distinct dated rated works chronologically at whole-day 60/20/20 boundaries. The first period supplies expanding-history calibration examples. The second selects the formula and linear or isotonic star calibration by mean absolute error. The final period reports star MAE/RMSE, Spearman correlation, graded NDCG@20 and AUC. A prior-history mean and median are reference predictors. The median can minimize star error while carrying no useful book ordering, so read error and ranking metrics together.
@@ -26,6 +40,12 @@ The replay splits distinct dated rated works chronologically at whole-day 60/20/
 The `raw_ranking` section reports the uncalibrated scorer's Spearman correlation, graded NDCG@20, high-rating AUC and low-rating AUC (with the score direction reversed). **Fractional ratings matter.** The historical replay retains whole-star field names but counts 3½ stars and above as high, and positive ratings up to 2½ as low. Each primary AUC compares one group with the rest. A separate high-versus-low AUC excludes the middle range. The [impression comparison](reader-ranking.md#checking-outcomes-on-one-installation) uses a stricter four-star threshold.
 
 The report also counts high ratings in the top 20 and low ratings in the bottom 20 and summarizes ascending score deciles. AUC is undefined when either class is absent. The top and bottom counts share tied slots. Deciles preserve input order for ties. Equal scores do not establish a preference between tied books. The legacy `validation` and `test` sections retain metrics on calibrated predictions for compatibility. A linear calibration can learn a negative slope, and isotonic calibration can create ties, so use `raw_ranking` for ordering quality.
+
+The `coverage` section reports scored targets and, for each chronological split,
+the counts and fractions with an exact public-reference match, a reader-model
+adjustment, an Open Library work match, a reader-interest adjustment and
+reader-interest evidence that used Open Library catalog data. A configured
+resource can have low target coverage even when it is loaded successfully.
 
 Replay assumes that each eventual rating was available on the book's read date. Imports and rating updates do not retain a reliable historical rating-availability timestamp, so this is a retrospective assumption, not a reconstruction of what the engine knew then. The held-out block is a synthetic group of books selected by the reader, not an actual recommendation slate. These diagnostics cannot establish live recommendation benefit or generalize to other readers.
 

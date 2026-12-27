@@ -5849,6 +5849,7 @@ describe("page actions", () => {
         digest: {},
         llm_rerank: {
           enabled: true,
+          pairwise_enabled: true,
           provider: "openai",
           api_url: "https://api.openai.com/v1/chat/completions",
           model: "gpt-4o-mini",
@@ -5887,6 +5888,7 @@ describe("page actions", () => {
 
     expect(result.profile.llm_rerank).toMatchObject({
       enabled: true,
+      pairwise_enabled: true,
       last_status: "failed",
       last_error: "HTTP 401: Incorrect API key [redacted]",
       last_attempt_at: "2026-11-21T20:00:00+00:00",
@@ -5970,6 +5972,7 @@ describe("page actions", () => {
         profile: {
           llm_rerank: {
             enabled: true,
+            pairwise_enabled: false,
             mode: "",
             provider: "openai",
             api_url: "https://api.openai.com/v1/chat/completions",
@@ -10152,6 +10155,7 @@ describe("page actions", () => {
         profile: {
           llm_rerank: {
             enabled: true,
+            pairwise_enabled: false,
             mode: "ollama",
             provider: "ollama",
             api_url: "http://ollama:11434",
@@ -10211,6 +10215,7 @@ describe("page actions", () => {
         profile: {
           llm_rerank: {
             enabled: true,
+            pairwise_enabled: false,
             mode: "openai-compatible",
             provider: "openai-compatible",
             api_url: "http://vllm:8000/v1",
