@@ -142,7 +142,9 @@ from .database import (
     RestoreEpochError,
     _CANDIDATE_SOURCE_PRIORITY_ORDER,
     bind_request_restore_epoch,
+    candidate_defer_return_sql,
     candidate_has_user_cover,
+    candidate_on_shortlist_sql,
     candidate_without_user_links_sql,
     database_lock,
     demote_orphaned_recommended_candidates,
@@ -5822,6 +5824,7 @@ def transition_matching_shortlist_candidates_to_read(
     quality_projection = candidate_quality_identity_projection(
         con, exclude_quarantined=True
     )
+    shortlist_where = candidate_on_shortlist_sql(con, "c")
     shortlisted = [
         dict(row)
         for row in con.execute(
@@ -5830,7 +5833,7 @@ def transition_matching_shortlist_candidates_to_read(
             f"c.copy_condition,c.inventory_status,c.last_verified_at,c.moods,c.pace,c.audio_minutes,{quality_projection} "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-            "WHERE c.status IN ('saved','imported') "
+            f"WHERE {shortlist_where} "
             "ORDER BY c.id"
         ).fetchall()
     ]
@@ -6019,11 +6022,17 @@ def transition_matching_shortlist_candidates_to_read(
                 and read_id not in custom_cover_url_by_read_id
             ):
                 custom_cover_url_by_read_id[read_id] = candidate_custom_cover_url
+    defer_clear_sql = (
+        "defer_until=NULL,defer_reason=NULL,defer_return_status=NULL,"
+        if candidate_defer_return_sql(con) != "NULL"
+        else ""
+    )
     for start in range(0, len(matched_ids), 400):
         chunk = matched_ids[start : start + 400]
         placeholders = ",".join("?" for _ in chunk)
         con.execute(
-            f"UPDATE candidates SET status='read',shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
+            f"UPDATE candidates SET status='read',shortlist_position=NULL,{defer_clear_sql}"
+            f"updated_at=CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
             chunk,
         )
     if transfer_links and link_target_read_id_by_candidate_id:
@@ -6251,9 +6260,10 @@ def transition_matching_shortlist_candidates_to_read(
                     ),
                 )
     if matched_ids:
+        ranked_where = candidate_on_shortlist_sql(con, "")
         ranked_rows = con.execute(
             "SELECT id, shortlist_position FROM candidates "
-            "WHERE status IN ('saved','imported') AND shortlist_position IS NOT NULL "
+            f"WHERE {ranked_where} AND shortlist_position IS NOT NULL "
             "ORDER BY shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
         ).fetchall()
         for expected_pos, ranked_row in enumerate(ranked_rows, start=1):
