@@ -6087,7 +6087,7 @@
                       {/if}
                       <strong class="font-medium text-surface-950-50">{deadline.title}</strong>{#if deadline.author}{" — "}{deadline.author}{/if}
                     </span>
-                    <span class="shrink-0 text-xs text-surface-700-300 tabular-nums">
+                    <span class="min-w-0 break-words text-xs text-surface-700-300 tabular-nums">
                       {digestDeadlineKindLabel(deadline)} · {deadline.date}{#if deadline.counterparty}{` · ${deadline.counterparty}`}{/if}
                     </span>
                   </li>
