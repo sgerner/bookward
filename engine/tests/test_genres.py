@@ -1,6 +1,7 @@
 import pytest
 
 from afterword_engine.genres import genre_groups
+from afterword_engine.main import _distinct_genres
 from afterword_engine.recommendation_filters import _matches_recommendation_filter
 
 
@@ -53,3 +54,55 @@ def test_filter_reads_subjects_past_the_displayed_eight():
     assert _matches_recommendation_filter(
         {"genres": subjects[:8], "_raw_genres": subjects}, genre="group:Fantasy"
     )
+
+
+def test_distinct_genres_prefers_precomputed_groups_then_raw_genres_then_json_genres():
+    truncated_subjects = ["Fiction"] + [f"subject {index}" for index in range(1, 8)]
+    full_subjects = [*truncated_subjects, "Science fiction"]
+
+    assert _distinct_genres(
+        [
+            {
+                "genres": truncated_subjects,
+                "_raw_genres": full_subjects,
+                "genre_groups": ["group:Science fiction"],
+            }
+        ]
+    ) == ["group:Science fiction"]
+
+    # An empty precomputed list is authoritative and does not fall back to truncated genres.
+    assert (
+        _distinct_genres(
+            [
+                {
+                    "genres": truncated_subjects,
+                    "_raw_genres": full_subjects,
+                    "genre_groups": [],
+                }
+            ]
+        )
+        == []
+    )
+
+    # Without precomputed genre_groups, _raw_genres is used when it is a list.
+    assert _distinct_genres(
+        [
+            {
+                "genres": truncated_subjects,
+                "_raw_genres": full_subjects,
+            }
+        ]
+    ) == ["group:Science fiction"]
+
+    # Non-list _raw_genres and raw DB rows without _raw_genres fall back to parsed JSON genres.
+    assert _distinct_genres(
+        [
+            {
+                "genres": '["Fiction", "Mystery"]',
+                "_raw_genres": "not-a-list",
+            },
+            {
+                "genres": '["History"]',
+            },
+        ]
+    ) == ["group:History", "group:Mystery & thriller"]
