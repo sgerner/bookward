@@ -203,3 +203,25 @@ candidate. That is the minimum for both primary samples. Keep v7 behavior
 for shorter histories. This restriction leaves the evaluated primary,
 long and external comparisons intact. The cold results measure what
 would have happened had the change been extended to shorter histories.
+
+## Does the change depend on who is reading?
+
+An additional diagnostic, specified after validation, holds each
+reader's inventory, ordering of tied inputs and target reviews fixed.
+Run with `--condition history-controls --max-blocks 256` for each
+primary Amazon group and phase. Take the same 256 blocks as the other
+controls, then look for a nonzero cyclic shift of the 16 histories in
+each block. Try the 15 shifts in pseudorandom order with seed 2741.
+Every borrowed history must end on a UTC day before the reader's first
+target. Reject shifts that place an earlier book, including a matching
+edition, into that reader's pool. Skip blocks without a compatible shift.
+Each history in a retained group appears once in each condition.
+
+Subtract each result with another reader's history from the corresponding
+result with the correct history. Repeat with the correct books and
+shuffled earlier stars on those retained groups. Report how the difference
+changes from v7 to the challenger using 2,000 paired draws of whole blocks.
+A history-independent change in hit count contributes zero to the first
+comparison. The second asks how much the star assignments contribute
+beyond knowing which books someone read. Neither control can promote a
+policy. These are the same readers as in the primary comparisons.

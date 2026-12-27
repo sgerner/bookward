@@ -1,5 +1,6 @@
 """Checks for sparse metadata ranking and independent public review groups."""
 from pathlib import Path
+import random
 import sys
 
 import pytest
@@ -188,6 +189,7 @@ def test_decision_requires_both_satisfaction_and_discovery_checks():
     assert study.decision(report, "long", "native", max_blocks=256)["role"] == "diagnostic"
     assert study.decision(report, "kindle", "masked", max_blocks=250)["role"] == "diagnostic"
     assert study.decision(report, "kindle", "masked", max_blocks=256)["role"] == "safety"
+    assert study.decision({}, "kindle", "history-controls", max_blocks=256) == {"role": "diagnostic"}
     report["metrics"]["auc"] = measure(-0.005)
     assert study.decision(report, "books", "native")["failed"] == ["preference"]
     assert study.decision(report, "long", "native")["status"] == "pass"
@@ -197,3 +199,37 @@ def test_decision_requires_both_satisfaction_and_discovery_checks():
     report["metrics"]["auc"]["vs_v7"]["draws"] = 0
     assert study.decision(report, "kindle", "native")["status"] == "insufficient support"
     assert study.decision(report, "kindle", "shuffled") == {"role": "diagnostic"}
+
+
+def test_history_controls_keep_inventory_and_never_reuse_an_own_history():
+    histories, catalog = _group(data.BLOCK, 18)
+    trials, _ = data.prepare(histories, catalog, "books")
+    peers = study._swap_block(trials, catalog, random.Random(42))
+    assert sorted(t.history for t in peers) == sorted(t.history for t in trials)
+    for own, other in zip(trials, peers, strict=True):
+        assert own.history != other.history
+        assert own.pool == other.pool and own.target == other.target
+        study._trial_inputs(other, catalog, "native", 0)
+    result = study.history_controls(trials, catalog, 20)
+    assert result["blocks"] == 1 and result["skipped_blocks"] == 0
+    for key in ("other_reader", "shuffled_stars"):
+        assert result[key]["auc"]["readers"] == data.BLOCK
+        assert result[key]["hits"]["vs_v7"]["draws"] == 20
+        assert "new_author_hits" not in result[key]
+
+
+@pytest.mark.parametrize("collision", ["same_day", "same_book"])
+def test_incompatible_histories_cannot_be_used_as_controls(collision):
+    histories, catalog = _group(data.BLOCK, 18)
+    trials, _ = data.prepare(histories, catalog, "books")
+    stamp, key, stars = trials[0].history[-1]
+    if collision == "same_day":
+        trials[0].history[-1] = (stamp + data.DAY_MS, key, stars)
+    else:
+        for trial in trials[1:]:
+            catalog[trial.pool[-1]] = dict(catalog[key])
+    assert study._swap_block(trials, catalog, random.Random(42)) == []
+    with pytest.raises(ValueError, match="No complete groups"):
+        study.history_controls(trials, catalog, 20)
+    with pytest.raises(ValueError, match="complete inventory"):
+        study.history_controls(trials[1:], catalog, 20)

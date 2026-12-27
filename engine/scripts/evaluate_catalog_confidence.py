@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 from afterword_engine.book_reference import REFERENCE_SHA256, load_book_reference
 from afterword_engine.discovery_slate import diversify_discovery_slate
 from afterword_engine.embeddings import LocalHashingEmbedder
-from afterword_engine.identity import book_row_author_identity_keys_readonly
+from afterword_engine.identity import BookRowIdentityMatcher, book_row_author_identity_keys_readonly
 from afterword_engine.open_catalog import CATALOG_SHA256, SUBJECTS_SHA256, load_open_catalog
 from afterword_engine.ranking import rank_candidates_with_profile
 from afterword_engine.read_profile import prepare_read_profile
@@ -27,7 +27,7 @@ from afterword_engine.reader_model import MODEL_SHA256, load_reader_model
 from catalog_confidence_data import BLOCK, COHORTS, COLD_BLOCK, load
 from evaluate_reader_model import _check_rows, _extended_summary, _measures, judged_rates
 from evaluate_reader_ranking import AMAZON_DIGESTS, BOOKCROSSING_DIGESTS, DAY_MS, _shuffle_ratings, _vectors
-from reader_model_data import CUTOFF, PHASES, REVIEW_DIGESTS
+from reader_model_data import CUTOFF, PHASES, REVIEW_DIGESTS, Trial
 
 CONDITIONS = ("native", "masked", "sparse", "shuffled", "no-reference", "single")
 ARMS = ("v7", "challenger")
@@ -167,9 +167,61 @@ def select(trials, group, max_blocks):
     return [r for start in starts for r in trials[start:start + size]]
 
 
+def _swap_block(block, catalog, rng):
+    """Each reader keeps the same pool and labels. Use each other history once."""
+    if len(block) != BLOCK:
+        raise ValueError("Expected a complete inventory block")
+    pools = [BookRowIdentityMatcher(catalog[k] for k in t.pool) for t in block]
+    cutoff = [min(when for when, _, _ in t.target) // DAY_MS for t in block]
+    for shift in rng.sample(range(1, BLOCK), BLOCK - 1):
+        peers = block[shift:] + block[:shift]
+        if all(
+            when // DAY_MS < cutoff[i] and not pools[i].matches(catalog[key])
+            for i, peer in enumerate(peers) for when, key, _ in peer.history
+        ):
+            return [
+                Trial(p.history, t.target, t.pool)
+                for p, t in zip(peers, block, strict=True)
+            ]
+    return []
+
+
+def history_controls(trials, catalog, bootstrap):
+    """Estimate what changes when only the prior reader or their stars are wrong."""
+    rng = random.Random(SEED)
+    original, swapped = [], []
+    for i in range(0, len(trials), BLOCK):
+        block = trials[i:i + BLOCK]
+        peers = _swap_block(block, catalog, rng)
+        if peers:
+            original.extend(block)
+            swapped.extend(peers)
+    if not original:
+        raise ValueError("No complete groups with compatible histories")
+    native, _ = evaluate(original, catalog, "native")
+    result = {
+        "readers": len(original), "blocks": len(original) // BLOCK,
+        "skipped_blocks": (len(trials) - len(original)) // BLOCK,
+    }
+    # Use only measures defined by fixed outcomes. A 'new author' for one
+    # reader can be a familiar author under the swapped history.
+    measures = ("hits", "low", "net_hits", "judged", "observed_low", "auc", "avoid_low_auc")
+    for key, sample, condition in (("other_reader", swapped, "native"), ("shuffled_stars", original, "shuffled")):
+        control, _ = evaluate(sample, catalog, condition)
+        changes = []
+        for real, other in zip(native, control, strict=True):
+            changes.append({arm: {
+                m: (real[arm][m] - other[arm][m]
+                    if real[arm][m] is not None and other[arm][m] is not None else None)
+                for m in measures
+            } for arm in ARMS})
+        result[key] = _extended_summary(changes, bootstrap, ARMS, BLOCK)
+    return result
+
+
 def decision(report, group, condition, *, max_blocks=0):
     """One cell of the predeclared decision. An unavailable bound cannot pass."""
-    if condition in {"shuffled", "single"}:
+    if condition in {"shuffled", "single", "history-controls"}:
         return {"role": "diagnostic"}
     if condition == "native":
         if max_blocks:
@@ -217,7 +269,7 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--group", choices=COHORTS, required=True)
     parser.add_argument("--phase", choices=PHASES, required=True)
-    parser.add_argument("--condition", choices=CONDITIONS, default="native")
+    parser.add_argument("--condition", choices=(*CONDITIONS, "history-controls"), default="native")
     parser.add_argument("--max-blocks", type=int, default=0)
     parser.add_argument("--bootstrap", type=int, default=2000)
     args = parser.parse_args()
@@ -225,10 +277,15 @@ def main():
         parser.error("Counts cannot be negative")
     if args.condition == "single" and not args.group.startswith("cold-"):
         parser.error("One-book histories are only evaluated for the cold populations")
+    if args.condition == "history-controls" and args.group not in {"books", "kindle"}:
+        parser.error("History controls require one of the primary Amazon groups")
     trials, catalog, sampling = load(args.directory, args.group, args.phase)
     trials = select(trials, args.group, args.max_blocks)
-    records, counts = evaluate(trials, catalog, args.condition, timed=args.group != "crossing")
-    summary = summarize(records, counts, args.group, args.bootstrap)
+    if args.condition == "history-controls":
+        summary = history_controls(trials, catalog, args.bootstrap)
+    else:
+        records, counts = evaluate(trials, catalog, args.condition, timed=args.group != "crossing")
+        summary = summarize(records, counts, args.group, args.bootstrap)
     releases = BOOKCROSSING_DIGESTS if args.group == "crossing" else {**AMAZON_DIGESTS, **REVIEW_DIGESTS}
     print(json.dumps({
         "phase": args.phase, "group": args.group, "condition": args.condition, "sampling": sampling,
