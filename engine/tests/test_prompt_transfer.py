@@ -287,6 +287,20 @@ def test_prediction_batch_summary_keeps_partial_ids_and_reports_coverage():
     assert none_valid["missing_or_invalid_predictions"] == 4
 
 
+def test_matched_accuracy_excludes_unrated_books_and_different_partial_responses():
+    outcomes = {1: 3.0, 2: 5.0, 3: 1.0}
+    forecasts = {
+        "full_history": {1: 3.0, 2: 1.5, 4: 4.0},
+        "taste_v2": {1: 2.5, 3: 1.0, 4: 2.0},
+        "shuffled_taste_v2": {1: 4.5, 4: 3.0},
+    }
+    assert transfer._matched_errors(outcomes, forecasts) == (
+        1, {"full_history": 0.0, "taste_v2": 0.5, "shuffled_taste_v2": 1.5}
+    )
+    forecasts["taste_v2"] = {}
+    assert transfer._matched_errors(outcomes, forecasts) == (0, dict.fromkeys(forecasts))
+
+
 def test_selected_input_digest_is_deterministic_and_covers_metadata():
     trial = _review_trial()
     catalog = _catalog(trial)
@@ -377,6 +391,13 @@ def test_large_pool_runs_one_shared_prompt_batch_per_rotated_arm(monkeypatch):
         record["arms"]["v6_no_llm"]
     )
     assert record["prediction_quality"]["taste_v2"]["prediction_mae_judged"] is not None
+    assert record["matched_judged_count"] == 8
+    paired = transfer._aggregate([{**record, "phase": "development"}], phase="development", bootstrap=4)
+    assert paired["matched_judged_count"] == 8
+    assert paired["profiles_with_matches"] == 1
+    contrast = paired["paired_differences"]["v6_taste_v2_full_vs_v6_full_history_full"]
+    assert contrast["prediction_mae_matched"]["readers"] == 1
+    assert "prediction_mae_judged" not in contrast
 
 
 def test_paired_aggregate_uses_common_profiles_and_bootstrap_pairs():

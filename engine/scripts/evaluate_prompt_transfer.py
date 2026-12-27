@@ -77,7 +77,7 @@ from goodbooks_data import FILE_DIGESTS
 from reader_model_data import REVIEW_DIGESTS, Trial, goodbooks_trials, review_trials
 
 
-SCRIPT_POLICY = 4
+SCRIPT_POLICY = 5
 POOL_POLICY = "goodbooks-first-24-plus-76-seeded-unjudged-v1"
 REVIEW_POOL_POLICY = "reviews-first-8-plus-32-seeded-precutoff-inventory-v1"
 KINDLE_HISTORY_POLICY = "kindle-last-25-first-24-plus-16-peer-choices-v1"
@@ -313,6 +313,17 @@ def _slate_metrics(
     return _measures(slate, ranked, outcomes, new_authors, outside_reference)
 
 
+def _matched_errors(
+    outcomes: Mapping[int, float], forecasts: Mapping[str, Mapping[int, float]]
+) -> tuple[int, dict[str, float | None]]:
+    """Compare star errors on the same judged books, even after partial responses."""
+    common = sorted(set(outcomes).intersection(*forecasts.values()))
+    return len(common), {
+        name: math.fsum(abs(values[i] - outcomes[i]) for i in common) / len(common) if common else None
+        for name, values in forecasts.items()
+    }
+
+
 def evaluate_trial(
     ollama: LocalOllama,
     trial: Trial,
@@ -387,6 +398,7 @@ def evaluate_trial(
         ),
     }
     prediction_metrics: dict[str, dict[str, float | int | None]] = {}
+    forecasts: dict[str, dict[int, float]] = {}
     prediction_batches: dict[str, dict[str, Any]] = {}
     call_stats: dict[str, dict[str, Any]] = {}
     diagnostics: dict[str, dict[str, int]] = {}
@@ -407,6 +419,7 @@ def evaluate_trial(
             values, parse_failures, len(candidates)
         )
         rating_values = {candidate_id: value[0] for candidate_id, value in values.items()}
+        forecasts[name] = rating_values
         prediction_metrics[name] = {
             key: value
             for key, value in ranking_metrics(
@@ -433,7 +446,6 @@ def evaluate_trial(
             metrics[arm_name] = _slate_metrics(
                 ranked, vector_map, outcomes, new_authors, outside_reference
             )
-            metrics[arm_name].update(prediction_metrics[name])
         if name == "full_history":
             adjusted = _with_rating_adjustment(candidates, values, 1.0)
             ranked = _rank(
@@ -448,11 +460,23 @@ def evaluate_trial(
             metrics["v5_full_history_full"] = _slate_metrics(
                 ranked, vector_map, outcomes, new_authors, outside_reference
             )
-            metrics["v5_full_history_full"].update(prediction_metrics[name])
+    # Do not feed each arm's own (possibly different) MAE denominator
+    # into a paired test. Retain those raw MAEs as descriptive diagnostics.
+    matched, errors = _matched_errors(outcomes, forecasts)
+    for name, error in errors.items():
+        prediction_metrics[name]["prediction_mae_matched"] = error
+        paired_quality = {
+            k: v for k, v in prediction_metrics[name].items() if k != "prediction_mae_judged"
+        }
+        for strength in ("half", "full"):
+            metrics[f"v6_{name}_{strength}"].update(paired_quality)
+        if name == "full_history":
+            metrics["v5_full_history_full"].update(paired_quality)
     return {
         "profile_number": profile_number,
         "pool_size": len(candidates),
         "judged_pool_size": len(outcomes),
+        "matched_judged_count": matched,
         "arms": metrics,
         "prediction_quality": prediction_metrics,
         "prediction_batches": prediction_batches,
@@ -581,6 +605,7 @@ def _validate_checkpoint_record(
     judged_pool_size: int,
 ) -> None:
     """Reject matching-fingerprint checkpoint rows that are semantically incomplete."""
+    matched = record.get("matched_judged_count")
     if (
         record.get("fingerprint") != fingerprint
         or record.get("phase") != phase
@@ -588,6 +613,8 @@ def _validate_checkpoint_record(
         or record.get("profile_digest") != profile_digest
         or record.get("pool_size") != pool_size
         or record.get("judged_pool_size") != judged_pool_size
+        or type(matched) is not int
+        or not 0 <= matched <= judged_pool_size
     ):
         raise ValueError(
             f"Checkpoint record identity or counts are invalid for profile {profile_number}"
@@ -653,6 +680,7 @@ def _validate_checkpoint_record(
             not isinstance(quality_row, Mapping)
             or not {
                 "prediction_mae_judged",
+                "prediction_mae_matched",
                 "prediction_coverage_pool",
                 "prediction_coverage_judged",
             } <= set(quality_row)
@@ -681,6 +709,16 @@ def _validate_checkpoint_record(
         valid = batch.get("valid_predictions")
         expected = batch.get("expected_predictions")
         missing = batch.get("missing_or_invalid_predictions")
+        error = quality_row["prediction_mae_matched"]
+        if (
+            (matched == 0 and error is not None)
+            or (matched > 0 and (type(error) not in (float, int) or not 0 <= error <= 5))
+            or any(
+                metrics[f"v6_{name}_{strength}"].get("prediction_mae_matched", -1) != error
+                for strength in ("full", "half")
+            )
+        ):
+            raise ValueError(f"Invalid matched prediction error for profile {profile_number}")
         if (
             expected != pool_size
             or type(valid) is not int
@@ -691,6 +729,8 @@ def _validate_checkpoint_record(
             or not isinstance(batch.get("coverage"), (int, float))
             or not isinstance(quality_row.get("prediction_coverage_pool"), (int, float))
             or not isinstance(quality_row.get("prediction_coverage_judged"), (int, float))
+            or not 0 <= quality_row["prediction_coverage_judged"] <= 1
+            or not matched <= round(quality_row["prediction_coverage_judged"] * judged_pool_size) <= valid
             or not math.isclose(batch["coverage"], valid / expected)
             or not math.isclose(
                 float(quality_row["prediction_coverage_pool"]), valid / expected
@@ -798,6 +838,8 @@ def _aggregate(
     return {
         "phase": phase,
         "profiles_completed": len(records),
+        "matched_judged_count": sum(record.get("matched_judged_count", 0) for record in records),
+        "profiles_with_matches": sum(record.get("matched_judged_count", 0) > 0 for record in records),
         "arms": metrics,
         "prediction_quality": quality,
         "prediction_batches": batch_summaries,
