@@ -77,7 +77,7 @@ from goodbooks_data import FILE_DIGESTS
 from reader_model_data import REVIEW_DIGESTS, Trial, goodbooks_trials, review_trials
 
 
-SCRIPT_POLICY = 5
+SCRIPT_POLICY = 6
 POOL_POLICY = "goodbooks-first-24-plus-76-seeded-unjudged-v1"
 REVIEW_POOL_POLICY = "reviews-first-8-plus-32-seeded-precutoff-inventory-v1"
 KINDLE_HISTORY_POLICY = "kindle-last-25-first-24-plus-16-peer-choices-v1"
@@ -88,6 +88,7 @@ GOODBOOKS_TARGETS = 24
 GOODBOOKS_SOURCE_POOL = 120
 GOODBOOKS_POOL = 100
 REVIEW_POOL = 40
+READER_POLICIES = ("v6", "v7")
 PREDICTION_ARMS = ("full_history", "taste_v2", "shuffled_taste_v2")
 
 
@@ -237,28 +238,6 @@ def _call_prediction_arm(
     )
 
 
-def _rank(
-    profile: Any,
-    candidates: Sequence[dict[str, Any]],
-    candidate_vectors: np.ndarray,
-    *,
-    reference: Any,
-    reader_model: Any,
-    open_catalog: Any,
-    v6: bool,
-) -> list[dict[str, Any]]:
-    return rank_candidates_with_profile(
-        profile,
-        [dict(candidate) for candidate in candidates],
-        candidate_vectors,
-        publication_era=False,
-        book_reference=reference,
-        reader_model=reader_model if v6 else None,
-        reader_interests=v6,
-        open_catalog=open_catalog if v6 else None,
-    )
-
-
 def _with_rating_adjustment(
     candidates: Sequence[Mapping[str, Any]],
     predictions: Mapping[int, tuple[float, float]],
@@ -366,24 +345,18 @@ def evaluate_trial(
     reader_profile = prepare_read_profile(
         rated, read_vectors, exact_words=True, semantic_interests=False
     )
-    v5_ranked = _rank(
-        reader_profile,
-        candidates,
-        candidate_vectors,
-        reference=reference,
-        reader_model=None,
-        open_catalog=None,
-        v6=False,
-    )
-    v6_ranked = _rank(
-        reader_profile,
-        candidates,
-        candidate_vectors,
-        reference=reference,
-        reader_model=reader_model,
-        open_catalog=open_catalog,
-        v6=True,
-    )
+
+    def rank(rows, policy):
+        return rank_candidates_with_profile(
+            reader_profile, [dict(item) for item in rows], candidate_vectors,
+            publication_era=False, book_reference=reference,
+            reader_model=reader_model if policy in READER_POLICIES else None,
+            reader_interests=policy in READER_POLICIES,
+            open_catalog=open_catalog if policy in READER_POLICIES else None,
+            calibrated_topics=policy == "v7",
+        )
+
+    v5_ranked = rank(candidates, "v5")
     outside_reference = {
         int(row["id"])
         for row in v5_ranked
@@ -393,10 +366,11 @@ def evaluate_trial(
         "v5_no_llm": _slate_metrics(
             v5_ranked, vector_map, outcomes, new_authors, outside_reference
         ),
-        "v6_no_llm": _slate_metrics(
-            v6_ranked, vector_map, outcomes, new_authors, outside_reference
-        ),
     }
+    for policy in READER_POLICIES:
+        metrics[f"{policy}_no_llm"] = _slate_metrics(
+            rank(candidates, policy), vector_map, outcomes, new_authors, outside_reference
+        )
     prediction_metrics: dict[str, dict[str, float | int | None]] = {}
     forecasts: dict[str, dict[int, float]] = {}
     prediction_batches: dict[str, dict[str, Any]] = {}
@@ -433,33 +407,13 @@ def evaluate_trial(
         }
         for strength, label in ((0.5, "half"), (1.0, "full")):
             adjusted = _with_rating_adjustment(candidates, values, strength)
-            ranked = _rank(
-                reader_profile,
-                adjusted,
-                candidate_vectors,
-                reference=reference,
-                reader_model=reader_model,
-                open_catalog=open_catalog,
-                v6=True,
-            )
-            arm_name = f"v6_{name}_{label}"
-            metrics[arm_name] = _slate_metrics(
-                ranked, vector_map, outcomes, new_authors, outside_reference
-            )
-        if name == "full_history":
-            adjusted = _with_rating_adjustment(candidates, values, 1.0)
-            ranked = _rank(
-                reader_profile,
-                adjusted,
-                candidate_vectors,
-                reference=reference,
-                reader_model=None,
-                open_catalog=None,
-                v6=False,
-            )
-            metrics["v5_full_history_full"] = _slate_metrics(
-                ranked, vector_map, outcomes, new_authors, outside_reference
-            )
+            policies = READER_POLICIES
+            if name == "full_history" and strength == 1:
+                policies = (*policies, "v5")
+            for policy in policies:
+                metrics[f"{policy}_{name}_{label}"] = _slate_metrics(
+                    rank(adjusted, policy), vector_map, outcomes, new_authors, outside_reference
+                )
     # Do not feed each arm's own (possibly different) MAE denominator
     # into a paired test. Retain those raw MAEs as descriptive diagnostics.
     matched, errors = _matched_errors(outcomes, forecasts)
@@ -468,8 +422,9 @@ def evaluate_trial(
         paired_quality = {
             k: v for k, v in prediction_metrics[name].items() if k != "prediction_mae_judged"
         }
-        for strength in ("half", "full"):
-            metrics[f"v6_{name}_{strength}"].update(paired_quality)
+        for policy in READER_POLICIES:
+            for strength in ("half", "full"):
+                metrics[f"{policy}_{name}_{strength}"].update(paired_quality)
         if name == "full_history":
             metrics["v5_full_history_full"].update(paired_quality)
     return {
@@ -620,11 +575,11 @@ def _validate_checkpoint_record(
             f"Checkpoint record identity or counts are invalid for profile {profile_number}"
         )
 
-    expected_metric_arms = {"v5_no_llm", "v6_no_llm"}
-    for name in arms:
-        expected_metric_arms.update(
-            {f"v6_{name}_half", f"v6_{name}_full"}
-        )
+    expected_metric_arms = {"v5_no_llm"}
+    for policy in READER_POLICIES:
+        expected_metric_arms.add(f"{policy}_no_llm")
+        for name in arms:
+            expected_metric_arms.update({f"{policy}_{name}_half", f"{policy}_{name}_full"})
     if "full_history" in arms:
         expected_metric_arms.add("v5_full_history_full")
     metrics = record.get("arms")
@@ -714,7 +669,8 @@ def _validate_checkpoint_record(
             (matched == 0 and error is not None)
             or (matched > 0 and (type(error) not in (float, int) or not 0 <= error <= 5))
             or any(
-                metrics[f"v6_{name}_{strength}"].get("prediction_mae_matched", -1) != error
+                metrics[f"{policy}_{name}_{strength}"].get("prediction_mae_matched", -1) != error
+                for policy in READER_POLICIES
                 for strength in ("full", "half")
             )
         ):
@@ -780,19 +736,18 @@ def _aggregate(
                 summary[name].setdefault(key, None)
 
     paired: dict[str, Any] = {}
-    pairs = [
-        ("v6_no_llm", name)
-        for name in arm_names
-        if name.startswith("v6_") and name != "v6_no_llm"
-    ]
-    for strength in ("half", "full"):
-        full = f"v6_full_history_{strength}"
-        taste = f"v6_taste_v2_{strength}"
-        shuffled = f"v6_shuffled_taste_v2_{strength}"
-        if full in arm_names and taste in arm_names:
-            pairs.append((full, taste))
-        if taste in arm_names and shuffled in arm_names:
-            pairs.append((shuffled, taste))
+    pairs = []
+    for policy in READER_POLICIES:
+        base = f"{policy}_no_llm"
+        pairs.extend((base, name) for name in arm_names if name.startswith(f"{policy}_") and name != base)
+        for strength in ("half", "full"):
+            full = f"{policy}_full_history_{strength}"
+            taste = f"{policy}_taste_v2_{strength}"
+            shuffled = f"{policy}_shuffled_taste_v2_{strength}"
+            if full in arm_names and taste in arm_names:
+                pairs.append((full, taste))
+            if taste in arm_names and shuffled in arm_names:
+                pairs.append((shuffled, taste))
     if "v5_no_llm" in arm_names and "v5_full_history_full" in arm_names:
         pairs.append(("v5_no_llm", "v5_full_history_full"))
     arm_records = [record.get("arms", {}) for record in records]

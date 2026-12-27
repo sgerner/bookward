@@ -384,6 +384,8 @@ def test_large_pool_runs_one_shared_prompt_batch_per_rotated_arm(monkeypatch):
     assert "v6_no_llm" in record["arms"]
     assert "v6_taste_v2_half" in record["arms"]
     assert "v6_taste_v2_full" in record["arms"]
+    assert "v7_taste_v2_full" in record["arms"]
+    assert record["arms"]["v7_no_llm"] == record["arms"]["v6_no_llm"]
     assert "v5_no_llm" in record["arms"]
     assert "v5_full_history_full" in record["arms"]
     assert record["arms"]["v6_no_llm"]["auc"] is not None
@@ -398,6 +400,8 @@ def test_large_pool_runs_one_shared_prompt_batch_per_rotated_arm(monkeypatch):
     contrast = paired["paired_differences"]["v6_taste_v2_full_vs_v6_full_history_full"]
     assert contrast["prediction_mae_matched"]["readers"] == 1
     assert "prediction_mae_judged" not in contrast
+    topic_contrast = paired["paired_differences"]["v7_taste_v2_full_vs_v7_full_history_full"]
+    assert topic_contrast["prediction_mae_matched"]["readers"] == 1
 
 
 def test_paired_aggregate_uses_common_profiles_and_bootstrap_pairs():
