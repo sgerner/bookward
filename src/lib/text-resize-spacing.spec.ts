@@ -1854,6 +1854,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
               headerBottom: number;
               mobileNavHeight: number;
               toastTop: number;
+              toastRightGap: number;
               toastBottom: number;
               toastHeight: number;
               scrollPaddingTop: number;
@@ -1876,6 +1877,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
                 headerBottom: hr.bottom,
                 mobileNavHeight: nr.height,
                 toastTop: tr.top,
+                toastRightGap: document.documentElement.clientWidth - tr.right,
                 toastBottom: tr.bottom,
                 toastHeight: tr.height,
                 scrollPaddingTop: parseFloat(rootCs.scrollPaddingTop) || 0,
@@ -1892,20 +1894,24 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
               expect(metrics.scrollPaddingBottom, `${label} demoted scrollPaddingBottom`).toBe(0);
             } else {
               expect(
+                metrics.toastBottom,
+                `${label} toast anchored above mobile nav`,
+              ).toBeLessThanOrEqual(height - metrics.mobileNavHeight - 8);
+              expect(
                 metrics.toastTop,
-                `${label} toast anchored below live header`,
+                `${label} toast stays below live header`,
               ).toBeGreaterThanOrEqual(metrics.headerBottom + 8);
+              expect(metrics.toastRightGap, `${label} toast sits at the right edge`).toBeLessThanOrEqual(32);
               expect(
                 metrics.scrollPaddingTop,
-                `${label} scrollPaddingTop clears header + active toast`,
-              ).toBeGreaterThanOrEqual(metrics.toastBottom + 12);
-              if (width < 768) {
-                expect(
-                  metrics.scrollPaddingBottom,
-                  `${label} scrollPaddingBottom clears mobile nav`,
-                ).toBeGreaterThanOrEqual(metrics.mobileNavHeight + 12);
-              } else {
-                expect(metrics.scrollPaddingBottom, `${label} desktop scrollPaddingBottom`).toBe(0);
+                `${label} scrollPaddingTop clears header`,
+              ).toBeGreaterThanOrEqual(metrics.headerBottom + 12);
+              expect(
+                metrics.scrollPaddingBottom,
+                `${label} scrollPaddingBottom clears mobile nav + active toast`,
+              ).toBeGreaterThanOrEqual(height - metrics.toastTop + 12);
+              if (fontPct === 100 && width >= 375) {
+                expect(metrics.toastHeight, `${label} toast stays compact`).toBeLessThanOrEqual(90);
               }
             }
           }
@@ -2480,10 +2486,14 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             const librarrJump = await cdp.eval<{
               immediateActiveId: string;
               immediateHeadingTop: number;
-              immediateToastBottom: number;
+              immediateHeaderBottom: number;
+              immediateHeadingBottom: number;
+              immediateToastTop: number;
               backupExpanded: boolean;
               settledHeadingTop: number;
-              settledToastBottom: number;
+              settledHeaderBottom: number;
+              settledHeadingBottom: number;
+              settledToastTop: number;
             }>(`(async () => {
               document.querySelector('[data-card-action="details"]').click();
               for (let i = 0; i < 100 && !document.querySelector('[data-book-details]'); i++) {
@@ -2501,7 +2511,9 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
               const immediateToast = document.querySelector('[data-sticky-toast-stack]');
               const immediateActiveId = document.activeElement?.id ?? '';
               const immediateHeadingTop = immediateHeading.getBoundingClientRect().top;
-              const immediateToastBottom = immediateToast.getBoundingClientRect().bottom;
+              const immediateHeaderBottom = document.querySelector('header').getBoundingClientRect().bottom;
+              const immediateHeadingBottom = immediateHeading.getBoundingClientRect().bottom;
+              const immediateToastTop = immediateToast.getBoundingClientRect().top;
 
               for (let i = 0; i < 40; i++) {
                 if (document.querySelector('select[name="backupId"]')) break;
@@ -2513,25 +2525,37 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
               return {
                 immediateActiveId,
                 immediateHeadingTop,
-                immediateToastBottom,
+                immediateHeaderBottom,
+                immediateHeadingBottom,
+                immediateToastTop,
                 backupExpanded: Boolean(document.querySelector('select[name="backupId"]')),
                 settledHeadingTop: settledHeading.getBoundingClientRect().top,
-                settledToastBottom: settledToast.getBoundingClientRect().bottom,
+                settledHeaderBottom: document.querySelector('header').getBoundingClientRect().bottom,
+                settledHeadingBottom: settledHeading.getBoundingClientRect().bottom,
+                settledToastTop: settledToast.getBoundingClientRect().top,
               };
             })()`);
             expect(librarrJump.immediateActiveId).toBe("librarr-settings");
+            expect(librarrJump.immediateHeaderBottom).toBeGreaterThan(0);
             expect(librarrJump.immediateHeadingTop).toBeGreaterThanOrEqual(
-              librarrJump.immediateToastBottom,
+              librarrJump.immediateHeaderBottom,
+            );
+            expect(librarrJump.immediateHeadingBottom).toBeLessThanOrEqual(
+              librarrJump.immediateToastTop,
             );
             expect(librarrJump.backupExpanded).toBe(true);
+            expect(librarrJump.settledHeaderBottom).toBeGreaterThan(0);
             expect(librarrJump.settledHeadingTop).toBeGreaterThanOrEqual(
-              librarrJump.settledToastBottom,
+              librarrJump.settledHeaderBottom,
+            );
+            expect(librarrJump.settledHeadingBottom).toBeLessThanOrEqual(
+              librarrJump.settledToastTop,
             );
 
-            // Programmatic focus({ preventScroll: true }) jumps on Discover with a visible toast clear both top toast and mobile bottom nav
+            // Programmatic focus({ preventScroll: true }) jumps on Discover with a visible toast clear both the toast and mobile bottom nav
             const programmaticFocusJumps = await cdp.eval<{
-              afterTopJumpTop: number;
-              toastBottom: number;
+              afterToastJumpBottom: number;
+              toastTop: number;
               afterBottomJumpBottom: number;
               navTop: number;
             }>(`(async () => {
@@ -2558,8 +2582,8 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
               if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
               passBtn.focus({ preventScroll: true });
               await new Promise((r) => requestAnimationFrame(r));
-              const afterTopJumpTop = passBtn.getBoundingClientRect().top;
-              const afterTopToastBottom = toast.getBoundingClientRect().bottom;
+              const afterToastJumpBottom = passBtn.getBoundingClientRect().bottom;
+              const toastTop = toast.getBoundingClientRect().top;
 
               // Position passBtn tucked behind mobile bottom <nav>, then blur + focus({ preventScroll: true })
               const currentRect = passBtn.getBoundingClientRect();
@@ -2571,14 +2595,14 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
               await new Promise((r) => requestAnimationFrame(r));
 
               return {
-                afterTopJumpTop,
-                toastBottom: afterTopToastBottom,
+                afterToastJumpBottom,
+                toastTop,
                 afterBottomJumpBottom: passBtn.getBoundingClientRect().bottom,
                 navTop: nav.getBoundingClientRect().top,
               };
             })()`);
-            expect(programmaticFocusJumps.afterTopJumpTop).toBeGreaterThanOrEqual(
-              programmaticFocusJumps.toastBottom - 0.5,
+            expect(programmaticFocusJumps.afterToastJumpBottom).toBeLessThanOrEqual(
+              programmaticFocusJumps.toastTop + 0.5,
             );
             expect(programmaticFocusJumps.afterBottomJumpBottom).toBeLessThanOrEqual(
               programmaticFocusJumps.navTop + 0.5,

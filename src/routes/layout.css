@@ -64,15 +64,20 @@ html:has([data-sticky-shell]) {
 	}
 }
 
+/* Reserve room so the last controls can scroll clear of a toast. */
+[data-sticky-shell] > #main-content {
+	padding-bottom: var(--sticky-shell-toast-clearance, 0px);
+}
+
 [data-sticky-shell] #main-content {
 	scroll-padding-top: var(--sticky-shell-main-scroll-padding-top, 1rem);
 	scroll-padding-bottom: var(--sticky-shell-main-scroll-padding-bottom, 1rem);
 }
 
 [data-sticky-shell] [data-sticky-toast-stack] {
-	top: var(
-		--sticky-shell-toast-top,
-		calc(4.75rem + env(safe-area-inset-top, 0px))
+	bottom: var(
+		--sticky-shell-toast-bottom,
+		calc(5rem + env(safe-area-inset-bottom, 0px))
 	);
 }
 

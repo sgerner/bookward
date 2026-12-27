@@ -2,7 +2,7 @@ import { motionScrollBehavior, type MatchMediaTarget } from './motion.js';
 
 export const MIN_CLEAR_VIEWPORT_HEIGHT_PX = 160;
 export const SHORT_VIEWPORT_MEDIA_QUERY = '(max-height: 20rem)';
-export const TOAST_HEADER_GAP_PX = 12;
+export const TOAST_EDGE_GAP_PX = 12;
 export const SCROLL_PADDING_BUFFER_PX = 15;
 export const INNER_SCROLLPORT_MIN_PADDING_PX = 16;
 
@@ -11,7 +11,8 @@ export const ROOT_SCROLL_PADDING_TOP_VAR = '--sticky-shell-scroll-padding-top';
 export const ROOT_SCROLL_PADDING_BOTTOM_VAR = '--sticky-shell-scroll-padding-bottom';
 export const MAIN_SCROLL_PADDING_TOP_VAR = '--sticky-shell-main-scroll-padding-top';
 export const MAIN_SCROLL_PADDING_BOTTOM_VAR = '--sticky-shell-main-scroll-padding-bottom';
-export const SHELL_TOAST_TOP_VAR = '--sticky-shell-toast-top';
+export const SHELL_TOAST_BOTTOM_VAR = '--sticky-shell-toast-bottom';
+export const SHELL_TOAST_CLEARANCE_VAR = '--sticky-shell-toast-clearance';
 export const SHELL_HEADER_BOTTOM_VAR = '--sticky-shell-header-bottom';
 export const SHELL_NAV_TOP_VAR = '--sticky-shell-nav-top';
 export const SHELL_SWITCH_SCROLL_MARGIN_VAR = '--sticky-shell-switch-scroll-margin';
@@ -36,7 +37,8 @@ export type StickyShellMetrics = {
 	clearViewportHeight: number;
 	scrollPaddingTopPx: number;
 	scrollPaddingBottomPx: number;
-	toastTopPx: number;
+	/** Gap between the viewport bottom and the toast stack. */
+	toastOffsetPx: number;
 };
 
 export type InnerScrollportMeasurement = {
@@ -62,8 +64,6 @@ export type StickyShellSnapshot = {
 	mobileNavTop: number;
 	toastActive: boolean;
 	toastHeight: number;
-	toastTopPx: number;
-	toastBottomPx: number;
 	scrollPaddingTopPx: number;
 	scrollPaddingBottomPx: number;
 	mainScrollPaddingTopPx: number;
@@ -147,7 +147,7 @@ export function computeStickyShellMetrics(
 	const headerHeight = Math.max(0, input.headerHeight);
 	const mobileNavHeight = Math.max(0, input.mobileNavHeight);
 	const toastHeight = input.toastActive ? Math.max(0, input.toastHeight) : 0;
-	const toastAllowance = toastHeight > 0 ? TOAST_HEADER_GAP_PX + toastHeight : 0;
+	const toastAllowance = toastHeight > 0 ? TOAST_EDGE_GAP_PX + toastHeight : 0;
 	const clearViewportHeight =
 		input.viewportHeight - (headerHeight + mobileNavHeight + toastAllowance);
 
@@ -157,26 +157,26 @@ export function computeStickyShellMetrics(
 			clearViewportHeight,
 			scrollPaddingTopPx: 0,
 			scrollPaddingBottomPx: 0,
-			toastTopPx: 0,
+			toastOffsetPx: 0,
 		};
 	}
 
-	const toastTopPx = Math.ceil(headerHeight + TOAST_HEADER_GAP_PX);
+	const toastOffsetPx = Math.ceil(mobileNavHeight + TOAST_EDGE_GAP_PX);
 	const scrollPaddingTopPx =
-		toastHeight > 0
-			? toastTopPx + Math.ceil(toastHeight) + SCROLL_PADDING_BUFFER_PX
-			: headerHeight > 0
-				? Math.ceil(headerHeight) + SCROLL_PADDING_BUFFER_PX
-				: 0;
+		headerHeight > 0 ? Math.ceil(headerHeight) + SCROLL_PADDING_BUFFER_PX : 0;
 	const scrollPaddingBottomPx =
-		mobileNavHeight > 0 ? Math.ceil(mobileNavHeight) + SCROLL_PADDING_BUFFER_PX : 0;
+		toastHeight > 0
+			? toastOffsetPx + Math.ceil(toastHeight) + SCROLL_PADDING_BUFFER_PX
+			: mobileNavHeight > 0
+				? Math.ceil(mobileNavHeight) + SCROLL_PADDING_BUFFER_PX
+				: 0;
 
 	return {
 		demoted: false,
 		clearViewportHeight,
 		scrollPaddingTopPx,
 		scrollPaddingBottomPx,
-		toastTopPx,
+		toastOffsetPx,
 	};
 }
 
@@ -377,14 +377,18 @@ function resolveFocusedMainElement(params: {
 		: (active as HTMLElement);
 }
 
+function overlapsHorizontally(a: DOMRect, b: DOMRect): boolean {
+	return Math.min(a.right + 4, b.right) > Math.max(a.left - 4, b.left);
+}
+
 function ensureFocusedMainElementClear(params: {
 	focusedMainEl: HTMLElement;
 	mainEl: HTMLElement | null;
+	toastStackEl: HTMLElement | null;
 	metrics: StickyShellMetrics;
 	innerPadding: InnerScrollportPadding | null;
 	headerHeight: number;
 	mobileNavHeight: number;
-	toastActive: boolean;
 	toastHeight: number;
 	viewportHeight: number;
 	allowOffscreenFocusJump: boolean;
@@ -392,11 +396,11 @@ function ensureFocusedMainElementClear(params: {
 	const {
 		focusedMainEl,
 		mainEl,
+		toastStackEl,
 		metrics,
 		innerPadding,
 		headerHeight,
 		mobileNavHeight,
-		toastActive,
 		toastHeight,
 		viewportHeight,
 		allowOffscreenFocusJump,
@@ -409,10 +413,17 @@ function ensureFocusedMainElementClear(params: {
 	const wasOnScreen = focusRect.bottom > 0 && focusRect.top < viewportHeight;
 	if (!wasOnScreen && !allowOffscreenFocusJump) return;
 
-	const topObstructionBottom =
-		toastActive && toastHeight > 0
-			? metrics.toastTopPx + Math.ceil(toastHeight)
-			: Math.ceil(headerHeight);
+	// The toast only fills the right corner, so controls beside it need no scrolling.
+	const behindToast =
+		toastHeight > 0 &&
+		toastStackEl !== null &&
+		overlapsHorizontally(focusRect, toastStackEl.getBoundingClientRect());
+	const topObstructionBottom = Math.ceil(headerHeight);
+	const bottomObstructionTop =
+		viewportHeight -
+		(behindToast
+			? metrics.toastOffsetPx + Math.ceil(toastHeight)
+			: Math.ceil(mobileNavHeight));
 
 	if (mainEl && innerPadding && isScrollableElement(mainEl)) {
 		const mainRect = mainEl.getBoundingClientRect();
@@ -420,11 +431,8 @@ function ensureFocusedMainElementClear(params: {
 		const maxScrollTop = Math.max(0, (mainEl.scrollHeight ?? 0) - (mainEl.clientHeight ?? 0));
 		const effectiveTopObstruction = Math.max(mainRect.top, topObstructionBottom);
 		const targetClearTop = mainRect.top + innerPadding.scrollPaddingTopPx;
-		const bottomLimit = Math.min(
-			mainRect.bottom,
-			mobileNavHeight > 0 ? viewportHeight - Math.ceil(mobileNavHeight) : viewportHeight,
-		);
-		const targetClearBottom = bottomLimit - innerPadding.scrollPaddingBottomPx;
+		const bottomLimit = Math.min(mainRect.bottom, bottomObstructionTop);
+		const targetClearBottom = bottomLimit - SCROLL_PADDING_BUFFER_PX;
 
 		if (focusRect.top < effectiveTopObstruction && scrollTop > 0) {
 			const delta = Math.max(-scrollTop, Math.floor(focusRect.top - targetClearTop));
@@ -451,11 +459,10 @@ function ensureFocusedMainElementClear(params: {
 		return;
 	}
 
-	const hasBottomObstruction = mobileNavHeight > 0 || focusRect.top >= viewportHeight;
-	const bottomObstructionTop =
-		mobileNavHeight > 0 ? viewportHeight - Math.ceil(mobileNavHeight) : viewportHeight;
-	const targetClearBottom = viewportHeight - metrics.scrollPaddingBottomPx;
+	const hasBottomObstruction =
+		behindToast || mobileNavHeight > 0 || focusRect.top >= viewportHeight;
 	if (hasBottomObstruction && focusRect.bottom > bottomObstructionTop) {
+		const targetClearBottom = bottomObstructionTop - SCROLL_PADDING_BUFFER_PX;
 		const maxDownward = Math.max(0, Math.floor(focusRect.top - targetClearTop));
 		const neededDownward = Math.ceil(focusRect.bottom - targetClearBottom);
 		const delta = Math.min(maxDownward, neededDownward);
@@ -465,7 +472,8 @@ function ensureFocusedMainElementClear(params: {
 	}
 }
 
-function computeEffectiveToastTopPx(params: {
+/** Lifts the toast off a focused control that scrolling could not clear. */
+function computeEffectiveToastOffsetPx(params: {
 	shellNode: HTMLElement;
 	headerEl: HTMLElement | null;
 	mobileNavEl: HTMLElement | null;
@@ -473,7 +481,7 @@ function computeEffectiveToastTopPx(params: {
 	toastHeight: number;
 	metrics: StickyShellMetrics;
 	viewportHeight: number;
-	mobileNavHeight: number;
+	headerHeight: number;
 }): number {
 	const {
 		shellNode,
@@ -483,10 +491,11 @@ function computeEffectiveToastTopPx(params: {
 		toastHeight,
 		metrics,
 		viewportHeight,
-		mobileNavHeight,
+		headerHeight,
 	} = params;
+	const restingOffset = metrics.toastOffsetPx;
 	if (metrics.demoted || !isElementRendered(toastStackEl) || toastHeight <= 0) {
-		return metrics.toastTopPx;
+		return restingOffset;
 	}
 	const visualActive = resolveFocusedMainElement({
 		shellNode,
@@ -494,9 +503,7 @@ function computeEffectiveToastTopPx(params: {
 		mobileNavEl,
 		toastStackEl,
 	});
-	if (!visualActive) {
-		return metrics.toastTopPx;
-	}
+	if (!visualActive) return restingOffset;
 
 	const activeRect = visualActive.getBoundingClientRect();
 	const toastRect = toastStackEl.getBoundingClientRect();
@@ -506,33 +513,19 @@ function computeEffectiveToastTopPx(params: {
 		toastRect.width <= 0 ||
 		toastRect.height <= 0
 	) {
-		return metrics.toastTopPx;
+		return restingOffset;
 	}
 
-	const restingTop = metrics.toastTopPx;
 	const toastHeightPx = Math.ceil(toastHeight);
-	const restingBottom = restingTop + toastHeightPx;
-	const overlapsX =
-		Math.min(activeRect.right + 4, toastRect.right) >
-		Math.max(activeRect.left - 4, toastRect.left);
+	const restingBottom = viewportHeight - restingOffset;
+	const restingTop = restingBottom - toastHeightPx;
 	const overlapsY =
-		Math.min(activeRect.bottom + 4, restingBottom) >
-		Math.max(activeRect.top - 4, restingTop);
+		Math.min(activeRect.bottom + 4, restingBottom) > Math.max(activeRect.top - 4, restingTop);
+	if (!overlapsY || !overlapsHorizontally(activeRect, toastRect)) return restingOffset;
 
-	if (!overlapsX || !overlapsY) {
-		return restingTop;
-	}
-
-	const belowTop = Math.ceil(activeRect.bottom + TOAST_HEADER_GAP_PX);
-	const maxBottom = viewportHeight - Math.ceil(mobileNavHeight) - 8;
-	if (belowTop + toastHeightPx <= maxBottom) {
-		return belowTop;
-	}
-	const aboveTop = Math.floor(activeRect.top - TOAST_HEADER_GAP_PX - toastHeightPx);
-	if (aboveTop >= restingTop) {
-		return aboveTop;
-	}
-	return belowTop < maxBottom - 24 ? belowTop : restingTop;
+	const aboveBottom = Math.floor(activeRect.top - TOAST_EDGE_GAP_PX);
+	const fitsBelowHeader = aboveBottom - toastHeightPx >= headerHeight + 8;
+	return fitsBelowHeader ? viewportHeight - aboveBottom : restingOffset;
 }
 
 export function syncStickyShell(target?: Element | Document | null): StickyShellSnapshot | null {
@@ -591,8 +584,6 @@ export function subscribeStickyShell(
 			mobileNavTop: viewportHeight,
 			toastActive: false,
 			toastHeight: 0,
-			toastTopPx: metrics.toastTopPx,
-			toastBottomPx: metrics.toastTopPx,
 			scrollPaddingTopPx: metrics.scrollPaddingTopPx,
 			scrollPaddingBottomPx: metrics.scrollPaddingBottomPx,
 			mainScrollPaddingTopPx: 0,
@@ -680,7 +671,8 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 
 	const clearManagedStyles = () => {
 		node.removeAttribute(STICKY_DEMOTED_ATTR);
-		node.style.removeProperty(SHELL_TOAST_TOP_VAR);
+		node.style.removeProperty(SHELL_TOAST_BOTTOM_VAR);
+		node.style.removeProperty(SHELL_TOAST_CLEARANCE_VAR);
 		node.style.removeProperty(SHELL_HEADER_BOTTOM_VAR);
 		node.style.removeProperty(SHELL_NAV_TOP_VAR);
 		node.style.removeProperty(SHELL_SWITCH_SCROLL_MARGIN_VAR);
@@ -704,7 +696,7 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 	let previousDemoted = false;
 	let previousScrollPaddingTopPx = 0;
 	let previousScrollPaddingBottomPx = 0;
-	let previousMainScrollPaddingTopPx = 0;
+	let previousMainScrollPaddingBottomPx = 0;
 
 	const reconcileObservedElements = (params: {
 		headerEl: HTMLElement | null;
@@ -783,9 +775,10 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 			previousDemoted = true;
 			previousScrollPaddingTopPx = 0;
 			previousScrollPaddingBottomPx = 0;
-			previousMainScrollPaddingTopPx = 0;
+			previousMainScrollPaddingBottomPx = 0;
 			node.setAttribute(STICKY_DEMOTED_ATTR, 'true');
-			node.style.removeProperty(SHELL_TOAST_TOP_VAR);
+			node.style.removeProperty(SHELL_TOAST_BOTTOM_VAR);
+			node.style.removeProperty(SHELL_TOAST_CLEARANCE_VAR);
 			node.style.setProperty(SHELL_HEADER_BOTTOM_VAR, '0px');
 			node.style.setProperty(SHELL_NAV_TOP_VAR, `${Math.round(viewportHeight)}px`);
 			node.style.setProperty(SHELL_SWITCH_SCROLL_MARGIN_VAR, '0px');
@@ -803,8 +796,6 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 				mobileNavTop: viewportHeight,
 				toastActive,
 				toastHeight,
-				toastTopPx: 0,
-				toastBottomPx: 0,
 				scrollPaddingTopPx: 0,
 				scrollPaddingBottomPx: 0,
 				mainScrollPaddingTopPx: 0,
@@ -825,10 +816,6 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 				: viewportHeight;
 
 		const mainIsScrollport = isScrollableElement(mainEl);
-		const topObstructionBottom =
-			toastActive && toastHeight > 0
-				? metrics.toastTopPx + Math.ceil(toastHeight)
-				: Math.ceil(headerHeight);
 		let innerPadding: InnerScrollportPadding | null = null;
 		if (mainEl && mainIsScrollport && typeof mainEl.getBoundingClientRect === 'function') {
 			const mainRect = mainEl.getBoundingClientRect();
@@ -838,14 +825,16 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 					? getComputedStyle(mobileNavEl)
 					: null;
 			const bottomObstructionTop =
-				mobileNavHeight > 0 && navStyle?.position !== 'static'
-					? mobileNavTop
-					: mainRect.bottom;
+				toastHeight > 0
+					? viewportHeight - metrics.toastOffsetPx - Math.ceil(toastHeight)
+					: mobileNavHeight > 0 && navStyle?.position !== 'static'
+						? mobileNavTop
+						: mainRect.bottom;
 			innerPadding = computeInnerScrollportPadding({
 				scrollportTop: mainRect.top,
 				scrollportBottom: mainRect.bottom,
 				scrollportHeight: mainHeight,
-				topObstructionBottom,
+				topObstructionBottom: Math.ceil(headerHeight),
 				bottomObstructionTop,
 				demoted: false,
 			});
@@ -855,7 +844,8 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 			previousDemoted ||
 			metrics.scrollPaddingTopPx > previousScrollPaddingTopPx ||
 			metrics.scrollPaddingBottomPx > previousScrollPaddingBottomPx ||
-			(innerPadding !== null && innerPadding.scrollPaddingTopPx > previousMainScrollPaddingTopPx);
+			(innerPadding !== null &&
+				innerPadding.scrollPaddingBottomPx > previousMainScrollPaddingBottomPx);
 		const shouldKeepFocusedMainClear =
 			!suppressFocusAutoScroll && (focusEventPending || clearanceGrew);
 		const focusedMainEl = shouldKeepFocusedMainClear
@@ -870,9 +860,13 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 		previousDemoted = false;
 		previousScrollPaddingTopPx = metrics.scrollPaddingTopPx;
 		previousScrollPaddingBottomPx = metrics.scrollPaddingBottomPx;
-		previousMainScrollPaddingTopPx = innerPadding?.scrollPaddingTopPx ?? 0;
+		previousMainScrollPaddingBottomPx = innerPadding?.scrollPaddingBottomPx ?? 0;
 
 		node.removeAttribute(STICKY_DEMOTED_ATTR);
+		node.style.setProperty(
+			SHELL_TOAST_CLEARANCE_VAR,
+			toastHeight > 0 ? `${TOAST_EDGE_GAP_PX + Math.ceil(toastHeight)}px` : '0px',
+		);
 		node.style.setProperty(SHELL_HEADER_BOTTOM_VAR, `${Math.ceil(headerBottom)}px`);
 		node.style.setProperty(SHELL_NAV_TOP_VAR, `${Math.floor(mobileNavTop)}px`);
 		node.style.setProperty(SHELL_SWITCH_SCROLL_MARGIN_VAR, '0px');
@@ -905,18 +899,18 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 			ensureFocusedMainElementClear({
 				focusedMainEl,
 				mainEl,
+				toastStackEl,
 				metrics,
 				innerPadding,
 				headerHeight,
 				mobileNavHeight,
-				toastActive,
 				toastHeight,
 				viewportHeight,
 				allowOffscreenFocusJump: focusEventPending,
 			});
 		}
 
-		const effectiveToastTopPx = computeEffectiveToastTopPx({
+		const toastOffsetPx = computeEffectiveToastOffsetPx({
 			shellNode: node,
 			headerEl,
 			mobileNavEl,
@@ -924,12 +918,15 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 			toastHeight,
 			metrics,
 			viewportHeight,
-			mobileNavHeight,
+			headerHeight,
 		});
 
 		node.style.setProperty(
-			SHELL_TOAST_TOP_VAR,
-			`calc(${effectiveToastTopPx}px + env(safe-area-inset-top, 0px))`,
+			SHELL_TOAST_BOTTOM_VAR,
+			// The mobile nav's measured height already includes the safe area.
+			mobileNavHeight > 0
+				? `${toastOffsetPx}px`
+				: `calc(${toastOffsetPx}px + env(safe-area-inset-bottom, 0px))`,
 		);
 
 		const snapshot: StickyShellSnapshot = {
@@ -941,11 +938,6 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 			mobileNavTop,
 			toastActive,
 			toastHeight,
-			toastTopPx: effectiveToastTopPx,
-			toastBottomPx:
-				toastActive && toastHeight > 0
-					? effectiveToastTopPx + Math.ceil(toastHeight)
-					: effectiveToastTopPx,
 			scrollPaddingTopPx: metrics.scrollPaddingTopPx,
 			scrollPaddingBottomPx: metrics.scrollPaddingBottomPx,
 			mainScrollPaddingTopPx: innerPadding?.scrollPaddingTopPx ?? 0,
