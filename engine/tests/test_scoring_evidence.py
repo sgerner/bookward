@@ -255,6 +255,49 @@ def test_history_edit_during_embedding_defers_publication_to_queued_rescore(data
         assert verify_scoring_batch_replay(batch)["matches_archived"]
 
 
+@pytest.mark.parametrize("kind", ["score", "sync"])
+def test_deferred_score_behind_rebuild_stays_stale_until_publish(database, monkeypatch, kind):
+    from afterword_engine import main, scoring, source_fetch_state
+    from afterword_engine.rebuild_scheduling import enqueue_followup_job, schedule_eager_rescore_if_needed
+
+    _, _, _, eligible_id = _create_production_shape(database)
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with transaction() as con:
+        source_fetch_state.mark_scores_fresh(con)
+        prior = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)).fetchone()[0]
+        added_id = _candidate(con, "Unscored Book", "S. Author")
+    rebuilds = []
+
+    class EditingEmbedder(_CachedEmbedder):
+        async def embed(self, texts):
+            with transaction() as con:
+                job_id = enqueue_followup_job("rebuild_embeddings", connection=con)
+                con.execute("UPDATE candidates SET status='saved' WHERE id=?", (eligible_id,))
+                assert schedule_eager_rescore_if_needed(connection=con) == job_id
+                rebuilds.append(job_id)
+            return [[0.55, 0.45, 0.35] for _ in texts]
+
+    monkeypatch.setattr(scoring, "get_embedder", lambda *args: EditingEmbedder())
+    monkeypatch.setattr(main, "queue_llm_scoring_if_needed", lambda: pytest.fail("stale predictions"))
+    monkeypatch.setattr(main, "queue_digest_if_due", lambda: pytest.fail("stale digest"))
+    if kind == "score":
+        result = asyncio.run(main.handle_job("score"))
+        assert result == {"scored": 0, "digest_job_id": None, "followup_job_id": rebuilds[0]}
+    else:
+        assert asyncio.run(main._score_all_for_current_settings()) == (0, True)
+    assert len(rebuilds) == 1
+    with transaction() as con:
+        assert con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)).fetchone()[0] == prior
+        assert con.execute("SELECT status FROM candidates WHERE id=?", (added_id,)).fetchone()[0] == "new"
+        assert not con.execute("SELECT 1 FROM jobs WHERE kind='score' AND status='queued'").fetchone()
+        con.execute("UPDATE jobs SET status='failed' WHERE id=?", (rebuilds[0],))
+    assert not source_fetch_state.scores_are_fresh()
+    assert source_fetch_state.stored_scores_need_new_policy()
+    main._queue_score_policy_upgrade()
+    with connect() as con:
+        assert con.execute("SELECT COUNT(*) FROM jobs WHERE kind='score' AND status='queued'").fetchone()[0] == 1
+
+
 def test_deduplicated_rescore_schedulers_advance_input_revision(database):
     from afterword_engine.rebuild_scheduling import (
         enqueue_followup_job,

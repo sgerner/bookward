@@ -414,6 +414,7 @@ from .rebuild_scheduling import (
     queued_score_job_id,
     schedule_eager_rescore_if_needed,
     schedule_embedding_rebuild_for_target_change,
+    score_input_revision,
     should_schedule_embedding_rebuild,
 )
 from .maintenance import set_storage_retention_enabled
@@ -2209,7 +2210,7 @@ async def _score_all_for_current_settings() -> tuple[int, bool]:
     fresh_config = await asyncio.to_thread(private_settings)
     fresh_fence = embedding_target_fence_from_settings(fresh_config)
     # Stays stale if scoring fails or is superseded, so the next sync retries.
-    await asyncio.to_thread(_set_scores_fresh, False)
+    revision = await run_fenced_write_stage(_begin_current_scores)
     try:
         with embedding_target_fence_scope(fresh_fence):
             scored = await score_all(
@@ -2220,8 +2221,8 @@ async def _score_all_for_current_settings() -> tuple[int, bool]:
             )
     except EmbeddingTargetSupersededError:
         return 0, True
-    followup = await run_fenced_write_stage(_finish_current_scores, scored)
-    return scored, bool(followup)
+    followup = await run_fenced_write_stage(_finish_current_scores, scored, revision)
+    return (0, True) if followup else (scored, False)
 
 
 def _quality_statuses() -> list[tuple[int, str]]:
@@ -2233,24 +2234,29 @@ def _quality_statuses() -> list[tuple[int, str]]:
     ]
 
 
-def _set_scores_fresh(fresh: bool) -> None:
+def _begin_current_scores() -> int:
     with transaction() as con:
-        if fresh:
-            source_fetch_state.mark_scores_fresh(con)
-        else:
-            source_fetch_state.mark_scores_stale(con)
+        source_fetch_state.mark_scores_stale(con)
+        return score_input_revision(con)
 
 
-def _finish_current_scores(scored: int) -> str | None:
-    # Source sync and explicit score jobs must both schedule any missing,
-    # opted-in predictions. Leave the freshness marker unset on failure.
-    if not scored:
-        with connect() as con:
+def _finish_current_scores(scored: int, revision: int) -> str | None:
+    # A shelf edit can reuse a queued embedding rebuild. There may be no
+    # separate score job when publication has deferred to that rebuild.
+    with connect() as con:
+        changed = score_input_revision(con) != revision
+        if not changed and not scored:
             if followup := queued_score_job_id(con):
                 return followup
-    queue_llm_scoring_if_needed()
-    _set_scores_fresh(True)
-    return None
+    if not changed:
+        queue_llm_scoring_if_needed()
+        # Check again under the write lock. An edit can also arrive between
+        # publishing the batch and scheduling its missing predictions.
+        with transaction() as con:
+            if score_input_revision(con) == revision:
+                source_fetch_state.mark_scores_fresh(con)
+                return None
+    return ensure_superseded_job_followup("score")
 
 
 def _queue_score_policy_upgrade() -> None:
@@ -2393,6 +2399,7 @@ async def handle_job(kind: str):
             }
         return {"embeddings": rebuild_result["embeddings"], "scored": rebuild_result["scored"]}
     if kind == "score":
+        revision = await run_fenced_write_stage(_begin_current_scores)
         try:
             with embedding_target_fence_scope(embedding_fence):
                 scored = await score_all(
@@ -2411,7 +2418,7 @@ async def handle_job(kind: str):
                 "skipped": "superseded_embedding_target",
                 "followup_job_id": followup_job_id,
             }
-        followup = await run_fenced_write_stage(_finish_current_scores, scored)
+        followup = await run_fenced_write_stage(_finish_current_scores, scored, revision)
         if followup:
             return {"scored": 0, "digest_job_id": None, "followup_job_id": followup}
         digest_job_id = await run_fenced_write_stage(queue_digest_if_due)

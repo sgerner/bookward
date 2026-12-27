@@ -327,6 +327,21 @@ def test_failed_scoring_is_retried_by_the_next_sync(feed, scored, monkeypatch) -
     assert len(scored) == 2
 
 
+def test_edit_after_publication_cannot_mark_old_scores_fresh(feed, scored, monkeypatch):
+    from afterword_engine.rebuild_scheduling import schedule_eager_rescore_if_needed
+
+    jobs = []
+    monkeypatch.setattr(
+        "afterword_engine.main.queue_llm_scoring_if_needed",
+        lambda: jobs.append(schedule_eager_rescore_if_needed()),
+    )
+    monkeypatch.setattr("afterword_engine.main.queue_digest_if_due", lambda: pytest.fail("stale digest"))
+    result = asyncio.run(handle_job("score"))
+    assert scored == [1]
+    assert result == {"scored": 0, "digest_job_id": None, "followup_job_id": jobs[0]}
+    assert not source_fetch_state.scores_are_fresh()
+
+
 def test_new_policy_reconsiders_predictions_on_unchanged_scheduled_sync(feed, scored, monkeypatch):
     from afterword_engine import llm_scoring
 
