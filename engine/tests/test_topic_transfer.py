@@ -134,6 +134,21 @@ def test_joint_support_requires_a_real_subject_and_a_title_word_in_the_same_book
     assert subset._joint_support("Golden", ["romance"], (), ratings[[1, 0]]) < 0
 
 
+@pytest.mark.parametrize(("rating", "label"), [(5, "highly"), (1, "poorly")])
+def test_shared_genre_subtitle_is_only_a_word_match(rating, label):
+    book = {"title": "Midnight Lake: A Cozy Mystery", "genres": ["Mystery"]}
+    rows = [
+        {"title": "Green Hill: A Cozy Mystery", "genres": ["Mystery"], "rating": rating},
+        *({"title": f"Voyage {i}", "genres": ["Adventure"], "rating": 3} for i in range(39)),
+    ]
+    prefs, ratings = _preferences(rows)
+    points, reason = prefs.adjustment(
+        book, ratings, float(ratings.mean()), (), (), use_interests=True, calibrated=True
+    )
+    assert points * (rating - 3) > 0
+    assert f"topic and a title word with a book you rated {label}" in reason
+
+
 def test_short_history_and_community_matches_keep_the_existing_rule():
     book = {"title": "Silent Shore", "genres": ["Mystery"]}
     rows = [{"title": f"Silent Ponds {i}", "genres": ["Mystery"], "rating": 4} for i in range(40)]

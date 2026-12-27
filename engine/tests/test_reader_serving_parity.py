@@ -260,7 +260,7 @@ def test_local_topic_policy_replays_with_and_without_the_joint_rule(monkeypatch)
     replay = replay_scoring_batch(batch, compare_v6=True)
     assert replay["verification"]["matches_archived"]
     current = replay["candidate_outputs"][0]
-    assert any("title and topic" in text for text in current["explanation"])
+    assert any("topic and a title word" in text for text in current["explanation"])
 
     vectors = {
         (v["entity_type"], v["entity_id"]): np.frombuffer(v["vector_bytes"], dtype="<f4")

@@ -225,13 +225,46 @@ targets was +0.0022 [−0.0042, +0.0091]. As on Kindle, the evidence for
 benefit is clearest when earlier books have catalog subjects and the task
 includes finding likely choices.
 
+## Checking full libraries
+
+The app uses all eligible ratings. A follow-up at `eee7c6f7` repeated
+the Kindle comparison with `--full-history`, both with and without
+`--no-read-subjects`. This is a sensitivity analysis on the same
+readers. The original decision used the 250-book cap.
+
+Across all 8,832 pages with history subjects, the change from v6 was
++0.0765 high [+0.0626, +0.0909], +0.0023 low [−0.0009, +0.0053] and
++0.0206 high by new authors [+0.0076, +0.0333]. With history subjects
+hidden it was +0.0063 high [+0.0008, +0.0121] and +0.0010 low
+[−0.0002, +0.0024].
+
+Only **424 readers** had more than 250 earlier books. The longest
+history contained 1,238. With subjects available, v7 recovered five
+more high-rated books overall and 21 more high-rated books by new
+authors in this group. The number of low-rated books was unchanged.
+The two AUC metrics use only readers with both classes.
+
+| Full histories above 250, with subjects | Readers | Change from v6 [95% interval] |
+| --- | ---: | ---: |
+| High per eight | 424 | +0.0118 [−0.0157, +0.0402] |
+| Low per eight | 424 | 0.0000 [−0.0067, +0.0072] |
+| High by new authors per eight | 424 | +0.0495 [+0.0239, +0.0775] |
+| High AUC | 167 | −0.0020 [−0.0073, +0.0034] |
+| Avoid-low AUC | 58 | −0.0070 [−0.0131, −0.0020] |
+
+Among the 58 readers with both low and higher ratings, discrimination
+against low ratings weakened even with subjects hidden (−0.0036
+[−0.0075, −0.0002]). With hidden subjects those 424 pages gained one
+high and one low hit. These small subgroups and the number of diagnostics
+make it hard to generalize. In particular, the overall result gives
+little assurance that v7 can flag disappointments in a large library.
+
 ## What ships
 
 **V7 applies the fixed rule only to the local exact-word scorer.** It uses
 the same four bundled files. Direct ratings, titles and verified subjects
 still work with the community reference disabled. The rule uses all usable
-history in the app. The main comparisons used at most 250 earlier books,
-so extrapolating to very large libraries is less certain.
+history in the app.
 
 On BGE-small the change in high hits was +0.0625 on 768 validation
 readers. It was +0.0417 [−0.0052, +0.0847] on 768 test readers, with

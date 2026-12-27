@@ -258,8 +258,8 @@ class RatingPreferences:
         elif abs(subject_points) > max(abs(series_points), abs(author_points)) and subject_points * points > 0:
             if abs(interest_points) > abs(relative_points) and joint_reason:
                 reason = (
-                    "The title and topic match a book you rated highly"
-                    if points > 0 else "Reduced: the title and topic match a book you rated poorly"
+                    "Shares a topic and a title word with a book you rated highly"
+                    if points > 0 else "Reduced: shares a topic and a title word with a book you rated poorly"
                 )
             elif abs(interest_points) > abs(relative_points):
                 _, label = max(
