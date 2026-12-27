@@ -693,8 +693,10 @@ from .quality import (
 from . import llm_reranker
 from .llm_scoring import (
     JOB_KIND as LLM_SCORING_JOB_KIND,
+    queue_due_llm_scoring_retry,
     queue_llm_scoring_if_needed,
     refresh_llm_scores,
+    safe_llm_scoring_settings,
 )
 from .llm_reranker import (
     apply_llm_rerank_adjustments,
@@ -754,6 +756,7 @@ SOURCE_SYNC_MIN_HOURS = 0
 SOURCE_SYNC_MAX_HOURS = 720
 SOURCE_SYNC_ERROR_RETRY_SECONDS = 6 * 60 * 60
 GOODREADS_RSS_MAX_ATTEMPTS = 3
+GOODREADS_RSS_RETRY_COOLDOWN_SECONDS = 15 * 60
 SCHEDULER_INITIAL_DELAY_SECONDS = 5
 SCHEDULER_POLL_SECONDS = 60
 LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS = 20.0
@@ -1591,6 +1594,7 @@ def _poll_source_schedule_for_profile(
             enqueue_job("sync_due", dedupe=True)
         if check_enrichment_retries:
             _queue_due_enrichment_retries()
+        queue_due_llm_scoring_retry()
 
     _run_with_profile_scheduler_fence(profile_id, _poll)
 
@@ -1675,7 +1679,7 @@ def queue_goodreads_rss_if_due(current_time=None):
             # Status list and created_at range keep this once-a-minute poll on
             # idx_jobs_queue instead of reading every job row.
             scheduled = con.execute(
-                "SELECT id,status,attempts FROM jobs "
+                "SELECT id,status,attempts,finished_at FROM jobs "
                 "WHERE status IN ('queued','running','complete','failed') "
                 "AND created_at>=? AND created_at<? AND kind='goodreads_rss' "
                 "ORDER BY created_at DESC, rowid DESC LIMIT 1",
@@ -1689,6 +1693,19 @@ def queue_goodreads_rss_if_due(current_time=None):
                 if scheduled["status"] == "failed":
                     if int(scheduled["attempts"] or 0) >= GOODREADS_RSS_MAX_ATTEMPTS:
                         return None
+                    finished_at = scheduled["finished_at"]
+                    if finished_at:
+                        try:
+                            finished = datetime.fromisoformat(str(finished_at))
+                        except ValueError:
+                            pass
+                        else:
+                            if finished.tzinfo is None:
+                                finished = finished.replace(tzinfo=UTC)
+                            if now - finished < timedelta(
+                                seconds=GOODREADS_RSS_RETRY_COOLDOWN_SECONDS
+                            ):
+                                return None
                     updated = con.execute(
                         "UPDATE jobs SET status='queued',error=NULL,finished_at=NULL "
                         "WHERE id=? AND status='failed' AND attempts<?",
@@ -2235,7 +2252,7 @@ def _quality_statuses() -> list[tuple[int, str]]:
 
 
 def _begin_current_scores() -> int:
-    with transaction() as con:
+    with fenced_write_transaction() as con:
         source_fetch_state.mark_scores_stale(con)
         return score_input_revision(con)
 
@@ -2252,11 +2269,14 @@ def _finish_current_scores(scored: int, revision: int) -> str | None:
         queue_llm_scoring_if_needed()
         # Check again under the write lock. An edit can also arrive between
         # publishing the batch and scheduling its missing predictions.
-        with transaction() as con:
+        with fenced_write_transaction() as con:
             if score_input_revision(con) == revision:
                 source_fetch_state.mark_scores_fresh(con)
                 return None
-    return ensure_superseded_job_followup("score")
+    # An in-progress rebuild may itself be finishing here. Only a queued
+    # rebuild or score job can take responsibility for newer inputs.
+    with fenced_write_transaction() as con:
+        return schedule_eager_rescore_if_needed(connection=con)
 
 
 def _queue_score_policy_upgrade() -> None:
@@ -2372,6 +2392,7 @@ async def handle_job(kind: str):
         # Embedding vectors are model-specific. Rebuild the selected provider's
         # set first, then remove incompatible vectors only after success so an
         # unavailable remote provider cannot erase the previous cache.
+        revision = await run_fenced_write_stage(_begin_current_scores)
         rebuild_result: dict[str, Any] | None = None
         try:
             with embedding_target_fence_scope(embedding_fence):
@@ -2397,6 +2418,11 @@ async def handle_job(kind: str):
                 "skipped": "superseded_embedding_target",
                 "followup_job_id": followup_job_id,
             }
+        followup = await run_fenced_write_stage(
+            _finish_current_scores, rebuild_result["scored"], revision
+        )
+        if followup:
+            return {"embeddings": rebuild_result["embeddings"], "scored": 0, "followup_job_id": followup}
         return {"embeddings": rebuild_result["embeddings"], "scored": rebuild_result["scored"]}
     if kind == "score":
         revision = await run_fenced_write_stage(_begin_current_scores)
@@ -2758,6 +2784,9 @@ async def handle_job(kind: str):
             and await asyncio.to_thread(source_fetch_state.scores_are_fresh)
         ):
             scored, score_superseded = 0, False
+            # Even when an unchanged sync can reuse fresh local scores,
+            # the weekly threshold for a small prediction batch can expire.
+            await run_fenced_write_stage(queue_llm_scoring_if_needed)
         else:
             scored, score_superseded = await _score_all_for_current_settings()
         digest_job_id = (
@@ -6929,7 +6958,15 @@ def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
 
     groups: set[str] = set()
     for item in items:
-        groups.update(genre_groups(_parse_json_list(item.get("genres"))))
+        item_groups = item.get("genre_groups")
+        if item_groups is None:
+            raw_subjects = item.get("_raw_genres")
+            item_groups = genre_groups(
+                raw_subjects
+                if isinstance(raw_subjects, list)
+                else _parse_json_list(item.get("genres"))
+            )
+        groups.update(item_groups)
     return sorted(groups)
 
 
@@ -26964,6 +27001,7 @@ def safe_settings(
         "digest": digest,
         "associations": safe_association_settings(connection, private),
         "llm_rerank": safe_llm_rerank_settings(connection, private),
+        "llm_scoring": safe_llm_scoring_settings(connection, private),
         "muted_authors": muted_authors_list(connection=connection, private=private),
         "followed_authors": followed_authors_list(connection=connection, private=private),
         "muted_series": muted_series_list(connection=connection, private=private),

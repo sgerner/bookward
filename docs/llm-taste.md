@@ -32,6 +32,14 @@ a completed request. A timed-out request can still be billed, so its reservation
 is retained. An incomplete response is logged with token counts, excluding the
 reader's prompt and response.
 
+Bookward checks for missing predictions after scoring, after rebuilding
+embeddings and on scheduled syncs even if the sources have not changed.
+It waits for a current score batch if an edit superseded scoring. For
+transient provider failures the scheduler can retry after 15 minutes,
+one hour and four hours. Each attempt reserves its own budget. After
+the third retry, ordinary triggers wait at least four hours after the
+last failure. The provider SDK's own retries are disabled.
+
 For either prompt the engine reserves the full output ceiling and estimates
 input conservatively from UTF-8 bytes, including the schema, extra framing
 space and a cache miss. A large history can therefore pause a run near the

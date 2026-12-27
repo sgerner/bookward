@@ -15,7 +15,7 @@ import lzma
 import sqlite3
 import time
 import zlib
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any
 
 from . import evidence_archive
@@ -30,6 +30,7 @@ SCORING_ARCHIVE_GROUP_RAW_BYTES = 200 * 1024 * 1024
 SCORING_ARCHIVE_KEEP_NEWEST = 20
 # Pause between per-batch deletes so that waiting writers get the write lock.
 SCORING_ARCHIVE_DELETE_PAUSE_SECONDS = 0.2
+_DELETE_PAUSE_SLICE_SECONDS = 0.02
 # 16 MiB covers the preceding batch (about 8 MB); 32 MiB compresses no better
 # and costs another 120 MB of memory.
 _LZMA_FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 3, "dict_size": 16 * 1024 * 1024}]
@@ -106,6 +107,8 @@ def _read_batch(connection, batch_id: str) -> tuple[sqlite3.Row, bytes, dict[str
     row = connection.execute(
         f"SELECT {_BATCH_COLUMNS},payload FROM scoring_batches WHERE id=?", (batch_id,)
     ).fetchone()
+    if row is None:
+        raise LookupError(f"Scoring batch {batch_id} is no longer live")
     raw = b""
     if row["capture_status"] == "complete":
         raw = zlib.decompress(row["payload"])
@@ -156,13 +159,40 @@ def _segments(compressed: bytes, sizes: Iterable[int]) -> Iterator[bytes]:
         yield b"".join(parts)
 
 
-def _delete_archived_live_rows() -> int:
+def _never_stop() -> bool:
+    return False
+
+
+def _sleep_interruptible(seconds: float, should_stop: Callable[[], bool]) -> bool:
+    """Sleep up to `seconds`, returning False early if `should_stop()` triggers."""
+
+    if should_stop():
+        return False
+    if seconds <= 0:
+        time.sleep(0)
+        return not should_stop()
+    deadline = time.monotonic() + seconds
+    while True:
+        if should_stop():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return True
+        time.sleep(min(_DELETE_PAUSE_SLICE_SECONDS, remaining))
+
+
+def _delete_archived_live_rows(
+    should_stop: Callable[[], bool] | None = None,
+) -> int:
     """Delete the live copy of archived batches, one short transaction each.
 
     Until its turn a batch exists in both places, with identical content, so a
     crash loses nothing and the next pass carries on from here.
     """
 
+    stop_check = _never_stop if should_stop is None else should_stop
+    if stop_check():
+        return 0
     unreferenced = f"NOT ({_REFERENCED_SQL.format(id='scoring_batches.id')})"
     con = connect()
     try:
@@ -178,6 +208,8 @@ def _delete_archived_live_rows() -> int:
         con.close()
     deleted = 0
     for batch_id in pending:
+        if stop_check():
+            return deleted
         with transaction() as con:
             # Zeroing every freed page costs seconds per batch on a large file,
             # and the caller shrinks the file, which discards those pages.
@@ -187,72 +219,99 @@ def _delete_archived_live_rows() -> int:
                 f"(SELECT batch_id FROM scoring_batch_archived) AND {unreferenced}",
                 (batch_id,),
             ).rowcount
-        time.sleep(SCORING_ARCHIVE_DELETE_PAUSE_SECONDS)
+        if not _sleep_interruptible(SCORING_ARCHIVE_DELETE_PAUSE_SECONDS, stop_check):
+            return deleted
     return deleted
 
 
-def pack_next_group() -> int:
+def pack_next_group(should_stop: Callable[[], bool] | None = None) -> int:
     """Move one group of old batches into an archive; return how many moved.
 
     Compression happens outside any write lock. One transaction stores the
     verified archive; the live rows are then deleted batch by batch.
     """
 
+    stop_check = _never_stop if should_stop is None else should_stop
+    if stop_check():
+        return 0
     # Finish a group that an earlier crash or restart interrupted.
-    finished = _delete_archived_live_rows()
+    finished = _delete_archived_live_rows(stop_check)
+    if stop_check():
+        return finished
     damaged: set[str] = set()
-    con = connect()
-    try:
-        while True:
+    while True:
+        if stop_check():
+            return finished
+        con = connect()
+        try:
             group = _next_group(con, damaged)
-            if not group:
+        finally:
+            con.close()
+        if not group:
+            return finished
+        members: list[tuple[Any, ...]] = []
+        keys: dict[tuple[str, int], int] = {}
+        shelf: dict[tuple[Any, ...], int] = {}
+        vectors: set[str] = set()
+        compressor = lzma.LZMACompressor(format=lzma.FORMAT_XZ, filters=_LZMA_FILTERS)
+        parts: list[bytes] = []
+        offset = raw_total = 0
+        for position, batch_id in enumerate(group):
+            if stop_check():
                 return finished
-            members: list[tuple[Any, ...]] = []
-            keys: dict[tuple[str, int], int] = {}
-            shelf: dict[tuple[Any, ...], int] = {}
-            vectors: set[str] = set()
-            compressor = lzma.LZMACompressor(format=lzma.FORMAT_XZ, filters=_LZMA_FILTERS)
-            parts: list[bytes] = []
-            offset = raw_total = 0
-            for position, batch_id in enumerate(group):
-                try:
-                    row, raw, links = _read_batch(con, batch_id)
-                except (ValueError, zlib.error):
-                    # Leave a damaged batch as it is rather than rewrite or lose it.
-                    LOGGER.warning("Damaged scoring batch %s stays uncompressed", batch_id)
-                    damaged.add(batch_id)
-                    break
-                if members and raw_total + len(raw) > SCORING_ARCHIVE_GROUP_RAW_BYTES:
-                    break
-                raw_total += len(raw)
-                segment = raw + json.dumps(links, separators=(",", ":")).encode()
-                parts.append(compressor.compress(segment))
-                members.append(
-                    (batch_id, position, *tuple(row)[:-1], offset, len(segment),
-                     hashlib.sha256(segment).hexdigest())
-                )
-                offset += len(segment)
-                bit = 1 << position
-                entities = [("candidate", item[0]) for item in links["candidates"]]
-                entities += [("read", item[0]) for item in links["reads"]]
-                entities += [(item[0], item[1]) for item in links["vectors"]]
-                for key in entities:
-                    keys[key] = keys.get(key, 0) | bit
-                for item in links["shelf"]:
-                    shelf[tuple(item)] = shelf.get(tuple(item), 0) | bit
-                vectors.update(item[2] for item in links["vectors"])
-            if not damaged.intersection(group):
+            con = connect()
+            try:
+                row, raw, links = _read_batch(con, batch_id)
+            except LookupError:
+                return finished
+            except (ValueError, zlib.error):
+                # Leave a damaged batch as it is rather than rewrite or lose it.
+                LOGGER.warning("Damaged scoring batch %s stays uncompressed", batch_id)
+                damaged.add(batch_id)
                 break
-    finally:
-        con.close()
+            finally:
+                con.close()
+            if stop_check():
+                return finished
+            if members and raw_total + len(raw) > SCORING_ARCHIVE_GROUP_RAW_BYTES:
+                break
+            raw_total += len(raw)
+            segment = raw + json.dumps(links, separators=(",", ":")).encode()
+            parts.append(compressor.compress(segment))
+            members.append(
+                (batch_id, position, *tuple(row)[:-1], offset, len(segment),
+                 hashlib.sha256(segment).hexdigest())
+            )
+            offset += len(segment)
+            bit = 1 << position
+            entities = [("candidate", item[0]) for item in links["candidates"]]
+            entities += [("read", item[0]) for item in links["reads"]]
+            entities += [(item[0], item[1]) for item in links["vectors"]]
+            for key in entities:
+                keys[key] = keys.get(key, 0) | bit
+            for item in links["shelf"]:
+                shelf[tuple(item)] = shelf.get(tuple(item), 0) | bit
+            vectors.update(item[2] for item in links["vectors"])
+            if stop_check():
+                return finished
+        if not damaged.intersection(group):
+            break
+    if stop_check():
+        return finished
     group = group[: len(members)]
     parts.append(compressor.flush())
     compressed = b"".join(parts)
     del parts, compressor
+    if stop_check():
+        return finished
     for member, segment in zip(members, _segments(compressed, [m[-2] for m in members])):
+        if stop_check():
+            return finished
         if hashlib.sha256(segment).hexdigest() != member[-1]:
             raise ValueError("Scoring batch archive failed verification")
 
+    if stop_check():
+        return finished
     # What the archive and its index rows occupy, for the evidence budget.
     stored_bytes = (
         len(compressed)
@@ -262,6 +321,8 @@ def pack_next_group() -> int:
         + sum(2 * len(match[1]) + 80 for match in shelf)
     )
     with transaction() as con:
+        if stop_check():
+            return finished
         # Erasure, a new reference or another worker may have changed the group.
         if _next_group(con, damaged)[: len(group)] != group:
             return finished
@@ -291,7 +352,7 @@ def pack_next_group() -> int:
             "VALUES(?,?,?,?,?,?)",
             [(*match, archive_id, mask) for match, mask in shelf.items()],
         )
-    _delete_archived_live_rows()
+    _delete_archived_live_rows(stop_check)
     return len(group)
 
 

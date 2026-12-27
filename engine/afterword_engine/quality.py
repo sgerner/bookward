@@ -1039,17 +1039,20 @@ async def _google_books_match(
     if not google_books_api_key:
         return None
 
-    def _paused_trace() -> dict[str, Any]:
+    def _paused_trace(status: str | None = None) -> dict[str, Any]:
         return {
             "provider": "google_books",
             "fetched_at": _utc_now(),
             "query_kind": "isbn" if isbn else "title_author",
-            "status": google_books_access.PAUSED_STATUS,
+            "status": status
+            or google_books_access.pause_status(google_books_api_key)
+            or google_books_access.PAUSED_STATUS,
         }
 
-    if not google_books_access.available(google_books_api_key):
+    active_pause = google_books_access.pause_status(google_books_api_key)
+    if active_pause:
         if trace is not None:
-            trace.append(_paused_trace())
+            trace.append(_paused_trace(active_pause))
         return None
     query_title = _title_for_catalog_query(title) or title
     params = {
@@ -2629,12 +2632,15 @@ def _attach_catalog_provenance_flags(
 
 
 def _paused_before_reset_sql(now: datetime | None = None) -> str:
-    """Rows looked up while the Google key was paused, before the latest quota reset."""
+    """Rows looked up while the Google key was paused and now past their retry cutoff."""
 
     reset = google_books_access.last_quota_reset(now).isoformat(timespec="seconds")
+    short_cutoff = google_books_access.short_pause_retry_before(now).isoformat(timespec="seconds")
     return (
-        f"(q.metadata_retry_status='{google_books_access.PAUSED_RETRY_STATUS}' "
-        f"AND julianday(COALESCE(q.audited_at,q.updated_at))<julianday('{reset}'))"
+        f"((q.metadata_retry_status='{google_books_access.PAUSED_RETRY_STATUS}' "
+        f"AND julianday(COALESCE(q.audited_at,q.updated_at))<julianday('{reset}')) "
+        f"OR (q.metadata_retry_status='{google_books_access.SHORT_PAUSED_RETRY_STATUS}' "
+        f"AND julianday(COALESCE(q.audited_at,q.updated_at))<=julianday('{short_cutoff}')))"
     )
 
 
@@ -3702,13 +3708,25 @@ def _google_books_outage_retry_status(
     return retry_status
 
 
-def _google_books_was_paused(result: Mapping[str, Any]) -> bool:
+def _google_books_paused_retry_status(result: Mapping[str, Any]) -> str:
     provenance = result.get("metadata_provenance")
     traces = provenance.get("fetch_trace") if isinstance(provenance, dict) else None
-    return isinstance(traces, list) and any(
-        isinstance(trace, dict) and trace.get("status") == google_books_access.PAUSED_STATUS
-        for trace in traces
-    )
+    if not isinstance(traces, list):
+        return ""
+    short_paused = False
+    for trace in traces:
+        if not isinstance(trace, dict):
+            continue
+        status = trace.get("status")
+        if status == google_books_access.PAUSED_STATUS:
+            return google_books_access.PAUSED_RETRY_STATUS
+        if status == google_books_access.SHORT_PAUSED_STATUS:
+            short_paused = True
+    return google_books_access.SHORT_PAUSED_RETRY_STATUS if short_paused else ""
+
+
+def _google_books_was_paused(result: Mapping[str, Any]) -> bool:
+    return bool(_google_books_paused_retry_status(result))
 
 
 def _store_result(
@@ -3725,9 +3743,9 @@ def _store_result(
     audited_at = _utc_audit_timestamp()
 
     if plan["branch"] == "preserve_accepted_outage":
-        preserved_retry_status = _google_books_outage_retry_status(result, flags) or (
-            google_books_access.PAUSED_RETRY_STATUS if _google_books_was_paused(result) else ""
-        )
+        preserved_retry_status = _google_books_outage_retry_status(
+            result, flags
+        ) or _google_books_paused_retry_status(result)
         con.execute(
             """UPDATE candidate_quality SET
                 flags_json=?,
@@ -3759,11 +3777,7 @@ def _store_result(
         status = plan["effective_status"]
         quarantine_retry_status = (
             _google_books_outage_retry_status(result, flags)
-            or (
-                google_books_access.PAUSED_RETRY_STATUS
-                if _google_books_was_paused(result)
-                else ""
-            )
+            or _google_books_paused_retry_status(result)
             if status == "quarantine"
             else ""
         )
@@ -3905,9 +3919,7 @@ def _store_result(
         _google_books_outage_retry_status(result, flags)
         if is_transient_outage
         else ""
-    ) or (
-        google_books_access.PAUSED_RETRY_STATUS if _google_books_was_paused(result) else ""
-    )
+    ) or _google_books_paused_retry_status(result)
     initial_checked_at = None if is_transient_outage else audited_at
     initial_metadata_version = (
         "" if is_transient_outage else METADATA_NORMALIZATION_VERSION
@@ -3960,7 +3972,7 @@ def _store_result(
             metadata_provider_id=excluded.metadata_provider_id,
             metadata_retry_status=CASE
                 WHEN excluded.metadata_retry_status!='' THEN excluded.metadata_retry_status
-                WHEN ?=0 AND candidate_quality.metadata_retry_status IN ('google_books_transient','google_books_error','google_books_paused') THEN ''
+                WHEN ?=0 AND candidate_quality.metadata_retry_status IN ('google_books_transient','google_books_error','google_books_paused','google_books_rate_limited') THEN ''
                 ELSE candidate_quality.metadata_retry_status
             END,
             metadata_checked_at=CASE

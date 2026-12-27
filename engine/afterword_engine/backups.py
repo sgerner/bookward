@@ -3052,7 +3052,7 @@ def run_scheduled_maintenance(*, now: datetime | None = None) -> dict:
     return maintenance
 
 
-def _compact_after_archiving() -> None:
+def _compact_after_archiving(*, stop: Any = None) -> None:
     """Shrink a file that cannot vacuum incrementally, once the backlog is archived.
 
     Databases created before incremental vacuum keep freed pages forever. When
@@ -3060,7 +3060,22 @@ def _compact_after_archiving() -> None:
     switches the database to incremental vacuum so this does not happen again.
     """
 
+    live_path = profile_database_path()
+    if is_database_deleted(live_path):
+        raise ProfileDeletedError("Profile has been deleted")
+    lock = database_lock(live_path)
+    if (
+        not live_path.is_file()
+        or live_path.is_symlink()
+        or _backup_stop_requested(stop)
+        or lock.is_locked()
+        or _has_restore_journal()
+        or _recovery_hold_value() is not None
+    ):
+        return
     with connect() as con:
+        if not scoring_archive.has_archive_tables(con):
+            return
         pragma = lambda name: int(con.execute(f"PRAGMA {name}").fetchone()[0] or 0)
         free = pragma("freelist_count")
         if (
@@ -3072,32 +3087,57 @@ def _compact_after_archiving() -> None:
             return
     # Compaction refuses without this much room; wait quietly rather than log an
     # error on every poll. The freed pages are reused in the meantime.
-    live_path = profile_database_path()
     file_bytes = _file_size(live_path) + _file_size(Path(f"{live_path}-wal"))
     if shutil.disk_usage(live_path.parent).free < file_bytes * 2:
         return
-    compact_database()
+    if (
+        _backup_stop_requested(stop)
+        or lock.is_locked()
+        or _has_restore_journal()
+        or _recovery_hold_value() is not None
+    ):
+        return
+    try:
+        compact_database()
+    except BackupError as exc:
+        if str(exc) == PROFILE_COMPACT_LOCK_BUSY_ERROR:
+            return
+        raise
 
 
-def run_scoring_archive_step() -> int:
+def run_scoring_archive_step(*, stop: Any = None, compact: bool = True) -> int:
     """Compress one group of old scoring batches, then shrink the file."""
 
     live_path = profile_database_path()
-    if is_database_deleted(live_path):
+    lock = database_lock(live_path)
+    if is_database_deleted(live_path) or lock.is_deleted:
         raise ProfileDeletedError("Profile has been deleted")
-    if not live_path.is_file() or live_path.is_symlink() or _has_restore_journal():
+
+    def should_stop() -> bool:
+        return (
+            _backup_stop_requested(stop)
+            or lock.is_locked()
+            or _has_restore_journal()
+        )
+
+    if not live_path.is_file() or live_path.is_symlink() or should_stop():
         return 0
     with connect() as con:
         if not scoring_archive.has_archive_tables(con):
             return 0
-    archived = scoring_archive.pack_next_group()
+    archived = scoring_archive.pack_next_group(should_stop=should_stop)
     if not archived:
-        _compact_after_archiving()
+        if compact and not should_stop():
+            _compact_after_archiving(stop=stop)
         return 0
     for _ in range(INCREMENTAL_VACUUM_MAX_STEPS):
+        if should_stop():
+            return archived
         reclaimed = _reclaim_incremental_pages_step(live_path)
         if reclaimed < INCREMENTAL_VACUUM_STEP_PAGES:
             break
+    if should_stop():
+        return archived
     _checkpoint_wal_unlocked(live_path, mode="PASSIVE")
     return archived
 
@@ -4640,6 +4680,7 @@ def _run_scheduled_profile_backup(
         if _has_restore_journal() or lock.is_locked():
             return None
         interval_enabled = backup_interval_hours() > 0
+        should_compact_after_archiving = False
         with lock.scheduler_guard() as can_schedule:
             if (
                 not can_schedule
@@ -4648,11 +4689,11 @@ def _run_scheduled_profile_backup(
                 or lock.is_locked()
             ):
                 return None
-            profile_hold = _recovery_hold_value() if interval_enabled else None
+            profile_hold = _recovery_hold_value()
             if isinstance(profile_hold, str):
                 LOGGER.warning(
                     "Scheduled Bookward backup skipped for profile %s while recovery hold is active; "
-                    "new profile data is not backed up until the recovery hold is released",
+                    "its maintenance and new backups are paused until the recovery hold is released",
                     profile_id,
                 )
                 return None
@@ -4675,12 +4716,28 @@ def _run_scheduled_profile_backup(
             try:
                 # One group per poll keeps a large backlog from crowding out requests.
                 if not _backup_stop_requested(stop):
-                    run_scoring_archive_step()
+                    archived = run_scoring_archive_step(stop=stop, compact=False)
+                    should_compact_after_archiving = (
+                        archived == 0
+                        and not _backup_stop_requested(stop)
+                        and not lock.is_locked()
+                        and not _has_restore_journal()
+                    )
             except ProfileDeletedError:
                 raise
             except Exception:
                 LOGGER.exception(
                     "Compressing old scoring evidence failed for profile %s",
+                    profile_id,
+                )
+        if should_compact_after_archiving and not _backup_stop_requested(stop):
+            try:
+                _compact_after_archiving(stop=stop)
+            except ProfileDeletedError:
+                raise
+            except Exception:
+                LOGGER.exception(
+                    "Compacting storage after scoring archive failed for profile %s",
                     profile_id,
                 )
         if not interval_enabled or _backup_stop_requested(stop):

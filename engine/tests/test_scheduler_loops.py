@@ -284,3 +284,24 @@ def test_scheduler_loops_skip_deleted_and_epoch_errors_and_preserve_log_prefixes
         f"{expected_prefix} could not enumerate profiles",
         f"{expected_prefix} failed for profile broken-p",
     ]
+
+
+def test_source_scheduler_loop_polls_due_llm_scoring_retries_per_profile(
+    scheduler_env: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner_pid, reader_pid = scheduler_env
+    llm_retry_checks: list[str] = []
+
+    monkeypatch.setattr(main_module, "source_sync_is_due", lambda: False)
+    monkeypatch.setattr(main_module, "_queue_due_enrichment_retries", lambda: {})
+    monkeypatch.setattr(
+        main_module,
+        "queue_due_llm_scoring_retry",
+        lambda: llm_retry_checks.append(current_profile_id() or "") or None,
+    )
+
+    main_module._poll_source_schedule_for_profile(owner_pid, False)
+    main_module._poll_source_schedule_for_profile(reader_pid, False)
+
+    assert llm_retry_checks == [owner_pid, reader_pid]
+

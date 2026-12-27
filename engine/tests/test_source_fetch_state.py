@@ -342,6 +342,28 @@ def test_edit_after_publication_cannot_mark_old_scores_fresh(feed, scored, monke
     assert not source_fetch_state.scores_are_fresh()
 
 
+def test_rebuild_cannot_defer_to_itself_or_schedule_predictions_from_stale_scores(feed, monkeypatch):
+    from afterword_engine import main
+    from afterword_engine.rebuild_scheduling import schedule_eager_rescore_if_needed
+
+    pending = []
+
+    async def rebuild(*args):
+        pending.append(schedule_eager_rescore_if_needed())
+        return {"embeddings": 3, "scored": 0, "backend": "local", "model": "hashing-768"}
+
+    with transaction() as con:
+        con.execute("INSERT INTO jobs(id,kind,status) VALUES('current','rebuild_embeddings','running')")
+        source_fetch_state.mark_scores_fresh(con)
+    monkeypatch.setattr(main, "rebuild_all_embeddings", rebuild)
+    monkeypatch.setattr(main, "_prune_stale_embeddings", lambda *_: None)
+    monkeypatch.setattr(main, "queue_llm_scoring_if_needed", lambda: pytest.fail("stale predictions"))
+    result = asyncio.run(main.handle_job("rebuild_embeddings"))
+    assert result == {"embeddings": 3, "scored": 0, "followup_job_id": pending[0]}
+    assert rows("SELECT id FROM jobs WHERE kind='score' AND status='queued'") == [{"id": pending[0]}]
+    assert not source_fetch_state.scores_are_fresh()
+
+
 def test_new_policy_reconsiders_predictions_on_unchanged_scheduled_sync(feed, scored, monkeypatch):
     from afterword_engine import llm_scoring
 

@@ -11,17 +11,19 @@ across all profiles stops at ``llm_scoring_monthly_budget_usd``.
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 import json
 import logging
 import re
+import sqlite3
 from typing import Any
 
 import anthropic
 import httpx2
 
 from .config import settings
-from .database import is_on_shortlist, rows
+from .database import is_on_shortlist, rows, scheduler_fenced, transaction, upsert_settings
 from .event_reversals import feedback_active_sql
 from .llm_taste import (
     ReaderTasteProfile,
@@ -43,6 +45,18 @@ from .profiles import auth_connect
 LOGGER = logging.getLogger(__name__)
 
 JOB_KIND = "llm_scores"
+LAST_STATUS_SETTING_KEY = "llm_scoring_last_status"
+LAST_ERROR_SETTING_KEY = "llm_scoring_last_error"
+LAST_ATTEMPT_AT_SETTING_KEY = "llm_scoring_last_attempt_at"
+LAST_SUCCESS_AT_SETTING_KEY = "llm_scoring_last_success_at"
+RETRY_COUNT_SETTING_KEY = "llm_scoring_retry_count"
+NEXT_RETRY_AT_SETTING_KEY = "llm_scoring_next_retry_at"
+MAX_AUTO_RETRIES = 3
+RETRY_BACKOFF_SECONDS: tuple[int, ...] = (
+    15 * 60,
+    60 * 60,
+    4 * 60 * 60,
+)
 # Standard Claude API USD per million (input, output) tokens. Check the
 # model-specific cache rates too when adding a model or changing the TTL.
 # https://platform.claude.com/docs/en/about-claude/pricing
@@ -354,8 +368,28 @@ def _maximum_cost(request: dict[str, Any]) -> float:
     ) / 1_000_000
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
 def _month() -> str:
-    return datetime.now(UTC).strftime("%Y-%m")
+    return _utc_now().strftime("%Y-%m")
+
+
+def current_month_spend(month: str | None = None) -> float:
+    """Return this month's recorded shared LLM spend in USD."""
+    target_month = month or _month()
+    try:
+        with auth_connect() as con:
+            row = con.execute(
+                "SELECT usd FROM llm_spend WHERE month=?",
+                (target_month,),
+            ).fetchone()
+    except sqlite3.OperationalError:
+        return 0.0
+    if row is None or row[0] is None:
+        return 0.0
+    return round(float(row[0]), 4)
 
 
 def reserve_spend(month: str, amount: float) -> bool:
@@ -477,10 +511,110 @@ def _pending_books(history_size: int, model: str) -> list[dict[str, Any]]:
     return [] if ran_recently else pending
 
 
+def _parse_iso_datetime(raw: object) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _parse_retry_count(raw: object) -> int:
+    try:
+        value = int(str(raw or "0").strip() or "0")
+    except ValueError:
+        return 0
+    return max(0, value)
+
+
+def _load_llm_scoring_settings(connection: Any = None) -> dict[str, str]:
+    query = "SELECT key, value FROM settings WHERE key GLOB 'llm_scoring_*'"
+    if connection is not None:
+        items = connection.execute(query).fetchall()
+        return {str(item[0]): str(item[1] or "") for item in items}
+    return {str(item["key"]): str(item["value"] or "") for item in rows(query)}
+
+
+def safe_llm_scoring_settings(
+    connection: Any = None,
+    private: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Return read-only Claude scoring configuration, spend, status, and retry state."""
+    stored = (
+        private
+        if private is not None
+        else _load_llm_scoring_settings(connection)
+    )
+    return {
+        "enabled": scoring_enabled(),
+        "model": str(settings.llm_scoring_model or ""),
+        "api_key_set": bool(settings.anthropic_api_key.strip()),
+        "monthly_budget_usd": float(settings.llm_scoring_monthly_budget_usd),
+        "month_spend_usd": current_month_spend(),
+        "last_status": str(stored.get(LAST_STATUS_SETTING_KEY, "") or ""),
+        "last_error": str(stored.get(LAST_ERROR_SETTING_KEY, "") or ""),
+        "last_attempt_at": str(stored.get(LAST_ATTEMPT_AT_SETTING_KEY, "") or ""),
+        "last_success_at": str(stored.get(LAST_SUCCESS_AT_SETTING_KEY, "") or ""),
+        "retry_count": _parse_retry_count(stored.get(RETRY_COUNT_SETTING_KEY)),
+        "max_retries": MAX_AUTO_RETRIES,
+        "next_retry_at": str(stored.get(NEXT_RETRY_AT_SETTING_KEY, "") or ""),
+    }
+
+
+def _held_after_failure() -> bool:
+    """Keep ordinary triggers from making a possibly billed attempt too soon.
+
+    A scheduled retry waits for its time. Once the retries are used up, attempts
+    are spaced by the longest backoff. An unreadable timestamp does not hold.
+    """
+    stored = _load_llm_scoring_settings()
+    until = _parse_iso_datetime(stored.get(NEXT_RETRY_AT_SETTING_KEY))
+    if until is None and _parse_retry_count(stored.get(RETRY_COUNT_SETTING_KEY)) >= MAX_AUTO_RETRIES:
+        last = _parse_iso_datetime(stored.get(LAST_ATTEMPT_AT_SETTING_KEY))
+        if last is not None:
+            until = last + timedelta(seconds=RETRY_BACKOFF_SECONDS[-1])
+    return until is not None and _utc_now() < until
+
+
 def queue_llm_scoring_if_needed() -> str | None:
-    if not scoring_enabled() or not _load_work(settings.llm_scoring_model)[2]:
+    if (
+        not scoring_enabled()
+        or _held_after_failure()
+        or not _load_work(settings.llm_scoring_model)[2]
+    ):
         return None
     return enqueue_job(JOB_KIND, dedupe=True)
+
+
+@scheduler_fenced()
+def queue_due_llm_scoring_retry() -> str | None:
+    """Queue a deduplicated llm_scores retry once a scheduled backoff elapses."""
+    if not scoring_enabled():
+        return None
+    stored = _load_llm_scoring_settings()
+    due_at = _parse_iso_datetime(stored.get(NEXT_RETRY_AT_SETTING_KEY))
+    if due_at is None or _utc_now() < due_at:
+        return None
+    if rows(
+        "SELECT 1 FROM jobs WHERE kind=? AND status IN ('queued','running') LIMIT 1",
+        (JOB_KIND,),
+    ):
+        return None
+    if not _load_work(settings.llm_scoring_model)[2]:
+        with transaction() as con:
+            upsert_settings(
+                {NEXT_RETRY_AT_SETTING_KEY: "", LAST_STATUS_SETTING_KEY: "failed"},
+                connection=con,
+            )
+        return None
+    with transaction() as con:
+        upsert_settings({NEXT_RETRY_AT_SETTING_KEY: ""}, connection=con)
+        return enqueue_job(JOB_KIND, dedupe=True, connection=con)
 
 
 def _save_batch(
@@ -553,6 +687,66 @@ def _is_pre_transmission_error(error: anthropic.APIConnectionError) -> bool:
     return isinstance(error.__cause__, PRE_TRANSMISSION_ERRORS)
 
 
+def _is_transient_error(error: Exception) -> bool:
+    """Classify Anthropic failures into transient (retryable) vs permanent."""
+    if isinstance(error, anthropic.APIStatusError):
+        return error.status_code == 429 or 500 <= error.status_code <= 599
+    if isinstance(error, anthropic.APIConnectionError):
+        return True
+    return False
+
+
+def _record_llm_scoring_success() -> None:
+    now_iso = _utc_now().isoformat(timespec="seconds")
+    updates = {
+        LAST_STATUS_SETTING_KEY: "succeeded",
+        LAST_ERROR_SETTING_KEY: "",
+        LAST_ATTEMPT_AT_SETTING_KEY: now_iso,
+        LAST_SUCCESS_AT_SETTING_KEY: now_iso,
+        RETRY_COUNT_SETTING_KEY: "0",
+        NEXT_RETRY_AT_SETTING_KEY: "",
+    }
+    with fenced_write_transaction() as con:
+        upsert_settings(updates, connection=con)
+
+
+def _record_llm_scoring_budget_pause() -> None:
+    # Nothing was sent, so the last error and the retry count stand.
+    with fenced_write_transaction() as con:
+        upsert_settings({LAST_STATUS_SETTING_KEY: "monthly_budget_reached"}, connection=con)
+
+
+def _record_llm_scoring_failure(error_message: str, *, transient: bool) -> None:
+    now = _utc_now()
+    now_iso = now.isoformat(timespec="seconds")
+    with fenced_write_transaction() as con:
+        stored = _load_llm_scoring_settings(con)
+        current_retries = _parse_retry_count(stored.get(RETRY_COUNT_SETTING_KEY))
+        if transient and current_retries < MAX_AUTO_RETRIES:
+            delay_seconds = RETRY_BACKOFF_SECONDS[
+                min(current_retries, len(RETRY_BACKOFF_SECONDS) - 1)
+            ]
+            next_retry_iso = (now + timedelta(seconds=delay_seconds)).isoformat(
+                timespec="seconds"
+            )
+            updates = {
+                LAST_STATUS_SETTING_KEY: "retry_scheduled",
+                LAST_ERROR_SETTING_KEY: error_message,
+                LAST_ATTEMPT_AT_SETTING_KEY: now_iso,
+                RETRY_COUNT_SETTING_KEY: str(current_retries + 1),
+                NEXT_RETRY_AT_SETTING_KEY: next_retry_iso,
+            }
+        else:
+            updates = {
+                LAST_STATUS_SETTING_KEY: "failed",
+                LAST_ERROR_SETTING_KEY: error_message,
+                LAST_ATTEMPT_AT_SETTING_KEY: now_iso,
+                RETRY_COUNT_SETTING_KEY: str(current_retries) if transient else "0",
+                NEXT_RETRY_AT_SETTING_KEY: "",
+            }
+        upsert_settings(updates, connection=con)
+
+
 async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
     """Score pending books, save them, and queue one re-rank when any were saved."""
     if not scoring_enabled():
@@ -567,6 +761,7 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
     prediction_model = _prediction_model(model, taste_profile is not None)
 
     result: dict[str, Any] = {"scored": 0, "usd": 0.0}
+    batches_succeeded = 0
     async with client or anthropic.AsyncAnthropic(
         api_key=settings.anthropic_api_key.strip(),
         timeout=300.0,
@@ -590,9 +785,13 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
                 # Rejected requests are not billed.
                 await asyncio.to_thread(adjust_spend, month, -reserved)
                 LOGGER.warning("LLM scoring request failed: HTTP %s", error.status_code)
-                raise RuntimeError(
-                    f"LLM scoring request failed: HTTP {error.status_code}"
-                ) from None
+                message = f"LLM scoring request failed: HTTP {error.status_code}"
+                await run_fenced_write_stage(
+                    _record_llm_scoring_failure,
+                    message,
+                    transient=_is_transient_error(error),
+                )
+                raise RuntimeError(message) from None
             except anthropic.APIConnectionError as error:
                 cause = error.__cause__
                 cause_name = type(cause).__name__ if cause is not None else type(error).__name__
@@ -603,24 +802,41 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
                         "LLM scoring request failed before reaching API (%s); reservation refunded",
                         cause_name,
                     )
-                    raise RuntimeError(
-                        "LLM scoring request failed: connection error before request was sent"
-                    ) from None
+                    message = "LLM scoring request failed: connection error before request was sent"
+                    await run_fenced_write_stage(
+                        _record_llm_scoring_failure,
+                        message,
+                        transient=_is_transient_error(error),
+                    )
+                    raise RuntimeError(message) from None
                 # A timed-out or dropped request may still be billed, so keep the reservation.
                 if isinstance(error, anthropic.APITimeoutError):
                     LOGGER.warning(
                         "LLM scoring request timed out (%s); budget reservation kept",
                         cause_name,
                     )
-                    raise RuntimeError("LLM scoring request failed: timeout") from None
+                    message = "LLM scoring request failed: timeout"
+                    await run_fenced_write_stage(
+                        _record_llm_scoring_failure,
+                        message,
+                        transient=_is_transient_error(error),
+                    )
+                    raise RuntimeError(message) from None
                 LOGGER.warning(
                     "LLM scoring request failed (%s); budget reservation kept",
                     cause_name,
                 )
-                raise RuntimeError("LLM scoring request failed: connection error") from None
+                message = "LLM scoring request failed: connection error"
+                await run_fenced_write_stage(
+                    _record_llm_scoring_failure,
+                    message,
+                    transient=_is_transient_error(error),
+                )
+                raise RuntimeError(message) from None
             cost = usage_cost(model, response.usage)
             await asyncio.to_thread(adjust_spend, month, cost - reserved)
             result["usd"] += cost
+            batches_succeeded += 1
             predictions = parse_predictions(response, books)
             if not decisions:
                 # Without decisions to learn from, only the rating is meaningful.
@@ -636,6 +852,10 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
             if score_job_id:
                 result["score_job_id"] = score_job_id
     result["usd"] = round(result["usd"], 6)
+    if batches_succeeded > 0:
+        await run_fenced_write_stage(_record_llm_scoring_success)
+    elif result.get("skipped") == "monthly_budget_reached":
+        await run_fenced_write_stage(_record_llm_scoring_budget_pause)
     return result
 
 

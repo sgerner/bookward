@@ -869,7 +869,7 @@ def test_google_books_rate_limit_is_explicit_in_fetch_trace():
         trace for trace in metadata["metadata_provenance"]["fetch_trace"]
         if trace["provider"] == "google_books"
     )
-    assert google_trace["status"] == "quota_paused"
+    assert google_trace["status"] == "rate_limit_paused"
     assert "quota exceeded" not in json.dumps(metadata["metadata_provenance"])
 
 
@@ -903,7 +903,7 @@ def test_quality_does_not_flag_an_outage_when_google_refuses_for_quota():
         item for item in result["metadata_provenance"]["fetch_trace"]
         if item["provider"] == "google_books"
     )
-    assert trace["status"] == "quota_paused"
+    assert trace["status"] == "rate_limit_paused"
 
 
 def _fallback_test_query(request):
@@ -2207,11 +2207,11 @@ def test_concurrent_lookup_preserves_surviving_provider_when_other_fails(
         else "http_error"
     )
     if failing_provider == "google_books" and failure_mode == "http_429":
-        expected_failure_status = "quota_paused"
+        expected_failure_status = "rate_limit_paused"
     expected_audit_failure_status = expected_failure_status
     expected_audit_flags = (
         []
-        if expected_failure_status == "quota_paused"
+        if expected_failure_status == "rate_limit_paused"
         else ["catalog_provider_rate_limited", "catalog_provider_unavailable"]
         if failure_mode == "http_429"
         else ["catalog_provider_unavailable"]
@@ -2283,7 +2283,7 @@ def test_concurrent_lookup_preserves_surviving_provider_when_other_fails(
     audit_result, skipped_followup = asyncio.run(run_audit())
     assert audit_result["quality_status"] == "accepted"
     assert audit_result["provider"] == expected_survivor
-    paused = expected_failure_status == "quota_paused"
+    paused = expected_failure_status == "rate_limit_paused"
     assert audit_result["provider_lookup_unavailable"] is not paused
     assert audit_result["flags"] == expected_audit_flags
     audit_traces = audit_result["metadata_provenance"]["fetch_trace"]
