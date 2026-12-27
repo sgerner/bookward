@@ -387,7 +387,8 @@ def _without_trailing_series_noun(text: str) -> str:
 SeriesVolumeRole = Literal["core", "novella", "omnibus"]
 MAX_SERIES_GAP_VOLUME = 100
 
-_SERIES_RANGE_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)$")
+# Three digits at most, so a trailing year ("Book 3 - 1984") is not a range end.
+_SERIES_RANGE_RE = re.compile(r"^(\d{1,3}(?:\.\d+)?)\s*[-–—]\s*(\d{1,3}(?:\.\d+)?)$")
 
 
 def _normalize_single_series_number(text: str) -> str | None:
@@ -668,6 +669,9 @@ def _extract_series_info(title: str) -> SeriesTitleInfo:
         if not base_raw or not volume:
             continue
         raw_unit = (groups.get("unit") or "#").strip().casefold().rstrip(".")
+        # A plural unit only introduces a range: "Best Books 2020" is a title.
+        if raw_unit in {"books", "vols", "volumes"} and "-" not in volume:
+            continue
         unit = "vol" if raw_unit.startswith("vol") else "book" if raw_unit.startswith("book") else "#"
         series_clean = "" if canonical_part(series_raw) in _GENERIC_SERIES_PLACEHOLDERS else series_raw
         matches_base = _series_matches_base_title(base_raw, series_raw if kind != "bare" else "")
@@ -737,7 +741,8 @@ def format_series_name(raw_name: object) -> str:
 
 _SERIES_KEY_VOLUME_SUFFIX_RE = re.compile(
     r"\s*(?:#\s*[0-9]+(?:\.[0-9]+)?(?:-[0-9]+(?:\.[0-9]+)?)?|"
-    r"(?:books?|vols?\.?|volumes?|part)\s+[0-9ivxlcdm]+(?:\.[0-9]+)?(?:-[0-9]+(?:\.[0-9]+)?)?)\s*$",
+    r"(?:book|vol\.?|volume|part)\s+[0-9ivxlcdm]+(?:\.[0-9]+)?(?:-[0-9]+(?:\.[0-9]+)?)?|"
+    r"(?:books|vols\.?|volumes)\s+[0-9]+(?:\.[0-9]+)?-[0-9]+(?:\.[0-9]+)?)\s*$",
     re.IGNORECASE,
 )
 _GENERIC_VOLUME_ONLY_RE = re.compile(

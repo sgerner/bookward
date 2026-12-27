@@ -743,6 +743,7 @@ from .identity import (
     derive_series_label,
     derive_series_metadata,
     derive_series_metadata_from_label,
+    expand_series_volume_core_numbers,
     is_series_key_muted,
     match_candidates_by_read_id,
     read_metadata_identity_hash,
@@ -11539,6 +11540,19 @@ def reading_history_started_series():
             started_series.entries.keys(),
         )
 
+        # Reads excluded from recommendations were still read, so they are not gaps.
+        excluded_volumes: dict[str, set[int]] = {}
+        for row in connection.execute(
+            "SELECT title FROM reads WHERE exclude_from_recommendations = 1"
+        ):
+            meta = derive_series_metadata(row["title"])
+            series_key = canonical_series_key(
+                meta.series_name, series_label=meta.series_label
+            )
+            excluded_volumes.setdefault(series_key, set()).update(
+                expand_series_volume_core_numbers(meta.series_volume)
+            )
+
         results: list[dict[str, Any]] = []
         for series_key, entry in started_series.entries.items():
             counts_for_series = author_counts.get(series_key, {})
@@ -11575,7 +11589,15 @@ def reading_history_started_series():
                                 (vol_key, bucket_rank, cand)
                             )
                 if higher_volume_candidates:
-                    higher_volume_candidates.sort(key=lambda item: (item[0], item[1]))
+                    # At the same end volume, suggest the single book over an omnibus.
+                    higher_volume_candidates.sort(
+                        key=lambda item: (
+                            item[0][:2],
+                            classify_series_volume(item[2].get("series_volume"))
+                            == "omnibus",
+                            item[1],
+                        )
+                    )
                     chosen = higher_volume_candidates[0][2]
                 elif any_volume_candidates:
                     any_volume_candidates.sort(key=lambda item: (item[0], item[1]))
@@ -11608,7 +11630,11 @@ def reading_history_started_series():
                     "author": primary_author,
                     "read_volumes": sorted_volumes,
                     "latest_volume": latest_volume,
-                    "missing_volumes": list(entry.missing_volumes),
+                    "missing_volumes": [
+                        volume
+                        for volume in entry.missing_volumes
+                        if int(volume) not in excluded_volumes.get(series_key, ())
+                    ],
                     "entries": ordered_entries,
                     "read_count": read_counts.get(series_key, 0),
                     "discover_count": discover_counts.get(series_key, 0),

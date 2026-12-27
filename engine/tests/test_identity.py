@@ -4414,3 +4414,19 @@ def test_started_series_index_missing_volumes():
 
 
 
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Best Books 2020",
+        "The Top Books 100",
+        "A Life in Books 1950-1960",
+        "Dune, Book 3 - 1984",
+        "History Vol. 1914-1918",
+    ],
+)
+def test_years_and_plural_titles_are_not_series_volumes(title: str) -> None:
+    from afterword_engine.identity import derive_series_metadata
+
+    assert derive_series_metadata(title).series_volume is None
