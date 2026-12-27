@@ -18528,7 +18528,13 @@
                 </div>
                 {@render bookWarnings()}
                 {#if synopsisText}
-                  <p class={`text-surface-800-200 ${isTopPick ? "line-clamp-4 max-w-prose text-base leading-7" : "line-clamp-2 text-sm leading-6"}`}>{synopsisText}</p>
+                  {#if isTopPick}
+                    <p class="line-clamp-4 max-w-prose text-base leading-7 text-surface-800-200">{synopsisText}</p>
+                  {:else}
+                    <div class="synopsis-fill min-h-12 flex-1">
+                      <p class="line-clamp-2 text-sm leading-6 text-surface-800-200">{synopsisText}</p>
+                    </div>
+                  {/if}
                 {/if}
                 {#if topPickReasons.length > 0}
                   <div class="max-w-prose" data-top-pick-reasons>
@@ -18547,7 +18553,7 @@
                   </ul>
                 {/if}
                 <div class="@container mt-auto">
-                <div class="flex flex-wrap items-center gap-1.5 pt-1">
+                <div class="flex flex-wrap items-center gap-1.5">
                   {#if view === "saved"}
                     <button
                       in:fly={{ y: 8, duration: motionDuration(180) }}
@@ -20386,3 +20392,52 @@
     />
   {/if}
 </div>
+
+<style>
+  /* Two lines set the card's height; any spare height shows more, 1.5rem per line. */
+  .synopsis-fill {
+    container-type: size;
+  }
+
+  @container (min-height: 4.5rem) {
+    .synopsis-fill > p {
+      -webkit-line-clamp: 3;
+      line-clamp: 3;
+    }
+  }
+
+  @container (min-height: 6rem) {
+    .synopsis-fill > p {
+      -webkit-line-clamp: 4;
+      line-clamp: 4;
+    }
+  }
+
+  @container (min-height: 7.5rem) {
+    .synopsis-fill > p {
+      -webkit-line-clamp: 5;
+      line-clamp: 5;
+    }
+  }
+
+  @container (min-height: 9rem) {
+    .synopsis-fill > p {
+      -webkit-line-clamp: 6;
+      line-clamp: 6;
+    }
+  }
+
+  @container (min-height: 10.5rem) {
+    .synopsis-fill > p {
+      -webkit-line-clamp: 7;
+      line-clamp: 7;
+    }
+  }
+
+  @container (min-height: 12rem) {
+    .synopsis-fill > p {
+      -webkit-line-clamp: 8;
+      line-clamp: 8;
+    }
+  }
+</style>
