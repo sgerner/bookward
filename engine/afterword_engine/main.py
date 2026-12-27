@@ -11542,10 +11542,10 @@ def reading_history_started_series():
 
         # Reads excluded from recommendations were still read, so they are not gaps.
         excluded_volumes: dict[str, set[int]] = {}
-        for row in connection.execute(
+        for excluded_read in connection.execute(
             "SELECT title FROM reads WHERE exclude_from_recommendations = 1"
         ):
-            meta = derive_series_metadata(row["title"])
+            meta = derive_series_metadata(excluded_read["title"])
             series_key = canonical_series_key(
                 meta.series_name, series_label=meta.series_label
             )
