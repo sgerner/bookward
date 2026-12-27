@@ -4,7 +4,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv export --locked --offline --no-dev --format requirements.txt --no-annotate --no-header --no-emit-project -o requirements.txt \
     && uv export --locked --offline --only-group build --format requirements.txt --no-annotate --no-header -o build-requirements.txt
 
-FROM --platform=$BUILDPLATFORM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS build
+FROM --platform=$BUILDPLATFORM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS build
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY --from=export /app/build-requirements.txt ./
@@ -13,7 +13,7 @@ COPY pyproject.toml ./
 COPY afterword_engine ./afterword_engine
 RUN pip wheel --no-cache-dir --no-deps --no-build-isolation --no-index --wheel-dir /wheels .
 
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 AFTERWORD_DB=/data/afterword.db AFTERWORD_BACKUP_DIR=/backups OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 WORKDIR /app
 RUN apt-get update \
