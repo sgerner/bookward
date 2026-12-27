@@ -37,6 +37,7 @@ EARLY = int(datetime(2017, 1, 1, tzinfo=UTC).timestamp() * 1000)
 BOOKS_CUTOFF = int(datetime(2018, 1, 1, tzinfo=UTC).timestamp() * 1000)
 CUTS = {"earlier": EARLY, "recent": START, "active": V5_CUTOFF}
 BLOCK = 16
+HISTORY_LIMIT = 250
 SEED = 2612
 
 
@@ -164,7 +165,9 @@ def sample_blocks(trials, limit):
     return [trial for start in starts for trial in trials[start:start + BLOCK]]
 
 
-def evaluate_trial(trial, catalog, reads, queries, reference, model, metadata, *, subjects, semantic=False):
+def evaluate_trial(
+    trial, catalog, reads, queries, reference, model, metadata, *, subjects, semantic=False, full_history=False,
+):
     full, candidates = trial.rows(catalog, subjects=subjects)
     _check_rows(full, candidates)
     keys = {k: cid for cid, k in enumerate(trial.pool, 1)}
@@ -177,9 +180,9 @@ def evaluate_trial(trial, catalog, reads, queries, reference, model, metadata, *
         raise ValueError("Invalid target ratings")
     known = set().union(*(book_row_author_identity_keys_readonly(r) for r in full))
     new = {r["id"] for r in candidates if not book_row_author_identity_keys_readonly(r) & known}
-    rated = full[-250:]
+    rated = full if full_history else full[-HISTORY_LIMIT:]
     profile = prepare_read_profile(
-        rated, [reads[k] for _, k, _ in trial.history[-250:]],
+        rated, [reads[k] for _, k, _ in trial.history[-len(rated):]],
         exact_words=not semantic, semantic_interests=semantic,
     )
     mat = np.stack([queries[k] for k in trial.pool])
@@ -216,7 +219,7 @@ def evaluate_trial(trial, catalog, reads, queries, reference, model, metadata, *
     )
 
 
-def evaluate(trials, catalog, *, subjects=True, embedder=None, chunk=16):
+def evaluate(trials, catalog, *, subjects=True, embedder=None, chunk=16, full_history=False):
     ref, model, metadata = load_book_reference(), load_reader_model(), load_open_catalog()
     if ref is None or model is None or metadata is None or metadata.library is None:
         raise ValueError("All four pinned references are required")
@@ -225,14 +228,16 @@ def evaluate(trials, catalog, *, subjects=True, embedder=None, chunk=16):
     records, totals = [], Counter()
     embedder = embedder or LocalHashingEmbedder()
     semantic = not isinstance(embedder, LocalHashingEmbedder)
+    window = slice(None) if full_history else slice(-HISTORY_LIMIT, None)
     with threadpool_limits(limits=1):
         for start in range(0, len(trials), chunk):
             group = trials[start:start + chunk]
-            rv = _vectors(catalog, (k for t in group for _, k, _ in t.history[-250:]), query=False, model=embedder)
+            rv = _vectors(catalog, (k for t in group for _, k, _ in t.history[window]), query=False, model=embedder)
             cv = _vectors(catalog, (k for t in group for k in t.pool), query=True, model=embedder)
             for trial in group:
                 report, counts = evaluate_trial(
                     trial, catalog, rv, cv, ref, model, metadata, subjects=subjects, semantic=semantic,
+                    full_history=full_history,
                 )
                 records.append(report)
                 totals.update(counts)
@@ -249,12 +254,30 @@ def summarize_groups(records, totals, bootstrap):
     }
 
 
+def long_history_summary(records, lengths, bootstrap):
+    """Keep the original inventory blocks intact when restricting to long histories."""
+    count = sum(n > HISTORY_LIMIT for n in lengths)
+    if not count:
+        return {"readers": 0}
+    blank = {name: dict.fromkeys(metrics) for name, metrics in records[0].items()}
+    masked = [
+        row if size > HISTORY_LIMIT else blank
+        for row, size in zip(records, lengths, strict=True)
+    ]
+    return {
+        "readers": count,
+        "max_history": max(lengths),
+        "metrics": _extended_summary(masked, bootstrap, tuple(records[0]), BLOCK),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--phase", choices=PHASES, required=True)
     parser.add_argument("--books", action="store_true", help="Use a separate unfiltered Books transfer sample")
     parser.add_argument("--no-read-subjects", action="store_true")
+    parser.add_argument("--full-history", action="store_true", help="Repeat without the 250-book history limit")
     parser.add_argument("--bootstrap", type=int, default=2000)
     parser.add_argument("--max-blocks", type=int, default=0, help="Sample up to this many blocks per cohort")
     models = parser.add_mutually_exclusive_group()
@@ -272,13 +295,16 @@ def main():
         name = "BAAI/bge-small-en-v1.5"
         embedder = TextEmbedding(model_name=name, cache_dir=str(args.bge_cache), local_files_only=True, threads=2)
     inputs, catalog = collect(args.directory, (args.phase,), books=args.books)
-    groups, combined, totals = {}, [], Counter()
+    groups, combined, totals, lengths = {}, [], Counter(), []
     for key in (("books",) if args.books else CUTS):
         trials, counts = prepare(inputs[args.phase, key], catalog, key)
         trials = sample_blocks(trials, args.max_blocks)
-        records, coverage = evaluate(trials, catalog, subjects=not args.no_read_subjects, embedder=embedder)
+        records, coverage = evaluate(
+            trials, catalog, subjects=not args.no_read_subjects, embedder=embedder, full_history=args.full_history,
+        )
         groups[key] = {"sampling": counts, **summarize_groups(records, coverage, args.bootstrap)}
         combined.extend(records)
+        lengths.extend(len(t.history) for t in trials)
         totals.update(coverage)
     digests = dict(REVIEW_DIGESTS)
     if args.books:
@@ -290,6 +316,8 @@ def main():
         "reference": REFERENCE_SHA256,
         "reader_model": MODEL_SHA256, "catalog": CATALOG_SHA256, "library_subjects": SUBJECTS_SHA256,
         "groups": groups, "pooled": summarize_groups(combined, totals, args.bootstrap),
+        **({"full_history_over_250": long_history_summary(combined, lengths, args.bootstrap)}
+           if args.full_history else {}),
     }, indent=2, allow_nan=False))
 
 

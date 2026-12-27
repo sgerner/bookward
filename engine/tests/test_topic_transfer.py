@@ -101,6 +101,18 @@ def test_embedding_subsample_preserves_inventory_groups():
         study.sample_blocks(labels[1:], 3)
 
 
+def test_long_history_intervals_keep_short_readers_out_of_the_denominator():
+    lengths = [25, 251] + [250] * (study.BLOCK - 2)
+    records = [
+        {"v6": {"hits": 2}, "calibrated": {"hits": 4 if n > 250 else 0}}
+        for n in lengths
+    ]
+    report = study.long_history_summary(records, lengths, 20)
+    assert report["readers"] == 1 and report["max_history"] == 251
+    assert report["metrics"]["hits"]["vs_v6"]["ci95"] == [2.0, 2.0]
+    assert study.long_history_summary(records, [250] * study.BLOCK, 20) == {"readers": 0}
+
+
 def _preferences(rows):
     ratings = np.array([row["rating"] for row in rows], dtype=float)
     return RatingPreferences.from_reads(rows, ratings, title_interests=True), ratings
