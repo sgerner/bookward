@@ -111,7 +111,9 @@ selected pairs, triggering 128 swaps. Only 29 of those 240 had two
 unequal observed ratings. The higher-rated book won 15 times. For
 random pairs, the counts were 220 of 768 consistent and two of three
 correct. This is too little evidence to establish preference accuracy.
-The model saw both orders together.
+The model saw both orders together. A later
+[pair-order study](pair-order-study.md) tested separate calls on 192
+other readers and a fully judged inventory.
 
 | Pair selection | A | B | Uncertain | Missing | Truncated requests |
 | --- | ---: | ---: | ---: | ---: | ---: |

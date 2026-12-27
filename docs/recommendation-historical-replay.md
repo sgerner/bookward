@@ -10,7 +10,10 @@ uv run python scripts/evaluate_historical_ratings.py /path/to/private-snapshot.j
   --backend ollama --model qwen3-embedding:4b
 ```
 
-The default `--policy v8` evaluates the current local ranker. It includes the
+The default `--policy v9` evaluates the current ranker. It adds
+[short-history evidence](semantic-transfer-results.md) for FastEmbed
+with `BAAI/bge-small-en-v1.5` and 6–24 distinct usable ratings. Select
+`--policy v8` for the earlier policy. Both include the
 v6 reader calibration, author and reader-interest features, and v7's calibrated
 topic and author adjustments for exact local word matching. For that local
 word path, v8 applies personal confidence only when at least 10 distinct usable

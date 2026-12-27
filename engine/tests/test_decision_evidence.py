@@ -1329,7 +1329,17 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
         }
         _set_embeddings(con, [first, second, third], vectors)
 
-        # Record 4 distinct unacted visible days within the last 10 days on `first` -> penalty 4.5.
+        # One of the four days was visible on a now-superseded source row.
+        # Only the survivor's aggregate count is needed for exact replay.
+        duplicate = _candidate(con, "Earlier Listing", first["author"])
+        con.execute(
+            "UPDATE candidates SET title=?, status='hidden' WHERE id=?",
+            (first["title"], duplicate["id"]),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', flags_json=? WHERE candidate_id=?",
+            (json.dumps(["duplicate_identity"]), duplicate["id"]),
+        )
         now_utc = datetime.now().astimezone()
         for day_offset in (1, 2, 3, 4):
             day_iso = (
@@ -1348,7 +1358,7 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
             con.execute(
                 "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
                 "VALUES(?,?,1,82.0,1.0,?,?)",
-                (hist_run, first["id"], day_iso, day_iso),
+                (hist_run, (duplicate if day_offset == 4 else first)["id"], day_iso, day_iso),
             )
 
         con.executemany(
@@ -1532,6 +1542,10 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
     assert [item["explanation"] for item in replayed["pools"]["served"]] == [
         item["explanation"] for item in served
     ]
+
+    # Previous runs stored the same per-candidate aggregate with v4 semantics.
+    decision["policy"]["version"] = "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
+    assert replay_decision_evidence(record)["verification"]["matches_archived"]
 
     # Verify candidate privacy purge clears the extended v2 run and restores zero budget.
     with transaction() as con:
@@ -3907,7 +3921,7 @@ def test_replay_decision_evidence_legacy_v3_and_v4_explanation_and_post_clamp_pa
     legacy_v3 = "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
     assert (
         decision_evidence_module.POLICY_VERSION
-        == "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
+        == "rating-kernel-recency-era-confidence-interaction-installation-slate-v5"
     )
 
     with transaction() as con:

@@ -16,6 +16,10 @@ import numpy as np
 from .subjects import normalize_subjects
 
 
+SHORT_SEMANTIC_BACKEND = "fastembed"
+SHORT_SEMANTIC_MODEL = "BAAI/bge-small-en-v1.5"
+
+
 def document(item):
     # Read embeddings already exist in production with this exact representation.
     # Keep it stable so adding cleaner candidate subjects does not invalidate the
@@ -57,6 +61,16 @@ def uses_semantic_model(backend: object, model: object) -> bool:
 
 def vectors_use_semantic_model(vectors: object) -> bool:
     return uses_semantic_model(
+        getattr(vectors, "embedding_backend", None), getattr(vectors, "embedding_model", None)
+    )
+
+
+def uses_short_semantic_model(backend: object, model: object) -> bool:
+    return backend == SHORT_SEMANTIC_BACKEND and model == SHORT_SEMANTIC_MODEL
+
+
+def vectors_use_short_semantic_model(vectors: object) -> bool:
+    return uses_short_semantic_model(
         getattr(vectors, "embedding_backend", None), getattr(vectors, "embedding_model", None)
     )
 

@@ -387,9 +387,9 @@ def test_new_policy_reconsiders_predictions_on_unchanged_scheduled_sync(feed, sc
     assert rows("SELECT id FROM jobs WHERE kind='llm_scores'") == jobs
 
 
-def test_v7_marker_requires_one_rescore_after_upgrade(feed, scored, monkeypatch):
+def test_v8_marker_requires_one_rescore_after_upgrade(feed, scored, monkeypatch):
     from afterword_engine.main import _queue_score_policy_upgrade
-    from afterword_engine.scoring_evidence import V7_SCORING_POLICY_VERSION, V8_SCORING_POLICY_VERSION
+    from afterword_engine.scoring_evidence import V8_SCORING_POLICY_VERSION, V9_SCORING_POLICY_VERSION
 
     monkeypatch.setattr(settings, "anthropic_api_key", "")
     assert scheduled_sync()["scored"] == 2
@@ -398,7 +398,7 @@ def test_v7_marker_requires_one_rescore_after_upgrade(feed, scored, monkeypatch)
         con.execute("UPDATE candidates SET status='recommended', score=64")
         con.execute(
             "UPDATE settings SET value=replace(value,?,?) WHERE key='scores_refreshed_policy'",
-            (V8_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION),
+            (V9_SCORING_POLICY_VERSION, V8_SCORING_POLICY_VERSION),
         )
     assert not source_fetch_state.scores_are_fresh()
     assert source_fetch_state.stored_scores_need_new_policy()

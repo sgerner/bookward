@@ -49,7 +49,7 @@ def test_recommendation_responses_create_ranked_run_and_impressions(database):
         (run_id,),
     )
     assert run["policy"] == "rating-neighborhood"
-    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
+    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v5"
     assert run["candidate_count"] == len(recommendations)
     assert impressions["count"] == len(recommendations)
     assert row(
@@ -148,7 +148,7 @@ def test_confident_existing_actions_reorder_live_results_before_page_limit(datab
     assert recommendations[0]["score"] > recommendations[1]["score"]
     run = row("SELECT policy_version,metadata FROM recommendation_runs WHERE id=?", (run_id,))
     metadata = json.loads(run["metadata"])["interaction_learning"]
-    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
+    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v5"
     assert metadata["mode"] == "confidence_gated_live"
     assert metadata["applied"] is True
     assert metadata["observed_books"] == 12
@@ -7227,7 +7227,7 @@ def test_learning_digest_and_evaluation_share_identical_reversal_semantics(datab
         assert save_a > 0
 
 
-def test_decision_v4_and_v3_archive_replay_and_scoring_v8(database):
+def test_decision_v4_and_v3_archive_replay_and_scoring_v9(database):
     from afterword_engine.decision_evidence import (
         POLICY_VERSION as DECISION_POLICY_VERSION,
         verify_decision_evidence_replay,
@@ -7244,10 +7244,10 @@ def test_decision_v4_and_v3_archive_replay_and_scoring_v8(database):
 
     assert (
         DECISION_POLICY_VERSION
-        == "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
+        == "rating-kernel-recency-era-confidence-interaction-installation-slate-v5"
     )
     assert SLATE_POLICY_VERSION == "discovery-slate-v4"
-    assert SCORING_POLICY_VERSION == "rank-candidates-personal-confidence-v8"
+    assert SCORING_POLICY_VERSION == "rank-candidates-short-semantic-history-v9"
 
     class FakeEmbedder:
         name, model = "test", "lineage-v4-check"

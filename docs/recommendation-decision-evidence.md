@@ -30,7 +30,14 @@ candidate's serving-time embedding document still matches the original scorer
 input. A later description or genre edit can make inputs stale while the archived
 batch still reproduces the historical score.
 
-The current policy `rank-candidates-personal-confidence-v8` gives
+The current policy `rank-candidates-short-semantic-history-v9` uses
+[additional title and author evidence](semantic-transfer-results.md)
+only for FastEmbed with `BAAI/bge-small-en-v1.5` and 6–24 distinct
+rated works. Replay uses the recorded embedding target and archived
+evidence. The policy marker prevents this change from affecting older
+batches. Use `--policy v9` to compare with v8 after verifying replay.
+
+The earlier policy `rank-candidates-personal-confidence-v8` gives
 [direct rating evidence](sparse-catalog-study.md) more weight when
 the identity of a book is stronger than its description. Replay uses
 the archived local exact-word flags, identity confidence, metadata and
@@ -78,8 +85,11 @@ It requires a verified v5 batch and a matching exposure.
 Serving remains a separate policy. Archive loaders support schema v1, v2
 full-pool snapshots and compact stage deltas. The archived `policy_version`
 selects the applicable personalization rounding and explanation rules.
-`rating-kernel-recency-era-confidence-interaction-installation-slate-v4`
-uses post-clamp rounding and identifies LLM reductions as caveats.
+Composite policy v4 introduced post-clamp rounding and identifies LLM reductions as caveats.
+The current policy, `rating-kernel-recency-era-confidence-interaction-installation-slate-v5`,
+keeps those rules. Its visible-day count can also include an accepted
+listing hidden as a duplicate. Both versions replay the archived counts
+directly. No alias list or additional browsing history is needed.
 Scores without a valid complete batch link remain `unknown`, `incomplete`, or
 `partial`. A serving run is complete when its own online stages are replayable,
 regardless of older unlinked base scores. Runtime source hashes identify

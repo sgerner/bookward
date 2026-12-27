@@ -1460,6 +1460,7 @@ def rank_candidates(
     reader_interests: bool = False,
     calibrated_topics: bool = False,
     min_personal_ratings: int | None = None,
+    short_semantic_history: bool = False,
     read_profile: ReadProfile | None = None,
     exact_words: bool | None = None,
     semantic_interests: bool | None = None,
@@ -1555,6 +1556,7 @@ def rank_candidates(
         reader_interests=reader_interests,
         calibrated_topics=calibrated_topics,
         min_personal_ratings=min_personal_ratings,
+        short_semantic_history=short_semantic_history,
         skip_missing_vectors=skip_missing_vectors,
         era_fit=era_fit,
     )
