@@ -79,6 +79,7 @@ from .covers import (
 from .database import (
     _verify_active_write_context,
     _CANDIDATE_SOURCE_PRIORITY_ORDER,
+    candidate_on_shortlist_sql,
     connect,
     fenced_async,
     persist_metadata_field_provenance,
@@ -4547,13 +4548,14 @@ def recover_stale_hidden_candidates(
     read_index = with_read_candidate_isbns(read_index, con)
 
     shortlist_projection = _quality_identity_projection(con, include_flags=True)
+    shortlist_where = candidate_on_shortlist_sql(con, "c")
     shortlisted_index = WorkIdentityIndex()
     for srow in con.execute(
         f"""SELECT c.title,c.author,c.isbn13,c.isbn10,c.source_url,
         {shortlist_projection}
         FROM candidates c
         LEFT JOIN candidate_quality q ON q.candidate_id=c.id
-        WHERE c.status IN ('saved','imported')"""
+        WHERE {shortlist_where}"""
     ).fetchall():
         projected_srow = _projected_verified_identity_row(srow)
         s_keys = book_row_exact_and_prefix_match_keys(projected_srow)
@@ -5001,6 +5003,7 @@ def _dedupe_and_hide(
                 quality_flag_updates.append((next_flags, cid))
 
     shortlist_projection = _quality_identity_projection(con, include_flags=True)
+    shortlist_where = candidate_on_shortlist_sql(con, "c")
     shortlisted_index = WorkIdentityIndex()
     for srow_idx, srow in enumerate(
         con.execute(
@@ -5008,7 +5011,7 @@ def _dedupe_and_hide(
             {shortlist_projection}
             FROM candidates c
             LEFT JOIN candidate_quality q ON q.candidate_id=c.id
-            WHERE c.status IN ('saved','imported')"""
+            WHERE {shortlist_where}"""
         ).fetchall()
     ):
         _dedupe_checkpoint(srow_idx)

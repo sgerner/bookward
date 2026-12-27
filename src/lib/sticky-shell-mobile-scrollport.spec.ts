@@ -752,16 +752,20 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
           const stepCheck = await cdp.evaluate<{
             inMain: boolean;
             activeTop: number;
+            activeBottom: number;
+            bannerTop: number;
             bannerBottom: number;
           }>(`(() => {
             const main = document.getElementById('main-content');
             const active = document.activeElement;
             const banner = document.querySelector('[aria-label^="Decision undo notification"]');
-            const ar = active ? active.getBoundingClientRect() : { top: 0 };
-            const br = banner ? banner.getBoundingClientRect() : { bottom: 0 };
+            const ar = active ? active.getBoundingClientRect() : { top: 0, bottom: 0 };
+            const br = banner ? banner.getBoundingClientRect() : { top: 0, bottom: 0 };
             return {
               inMain: Boolean(active && main.contains(active)),
               activeTop: Math.round(ar.top * 10) / 10,
+              activeBottom: Math.round(ar.bottom * 10) / 10,
+              bannerTop: Math.round(br.top * 10) / 10,
               bannerBottom: Math.round(br.bottom * 10) / 10,
             };
           })()`);
@@ -771,7 +775,10 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
         }
         expect(shiftTabClearance.length).toBeGreaterThanOrEqual(4);
         for (const item of shiftTabClearance) {
-          expect(item.activeTop).toBeGreaterThanOrEqual(item.bannerBottom - 0.5);
+          expect(item.bannerBottom).toBeGreaterThan(0);
+          const clear =
+            item.activeBottom <= item.bannerTop + 0.5 || item.activeTop >= item.bannerBottom - 0.5;
+          expect(clear, JSON.stringify(item)).toBe(true);
         }
 
         // 3. Verify switching views via mobile <nav> resets #main-content.scrollTop, and goToLibrarrSettings clears undoBanner
@@ -854,9 +861,9 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
           const hasTransient = Boolean(document.querySelector('[aria-label="Action error notification"]'));
           return {
             hasBothBanners: hasUndo && hasTransient,
-            mainPadding: parseFloat(getComputedStyle(main).scrollPaddingTop),
+            mainPadding: parseFloat(getComputedStyle(main).scrollPaddingBottom),
             halfMainHeight: Math.floor(main.clientHeight * 0.5),
-            docPadding: parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop),
+            docPadding: parseFloat(getComputedStyle(document.documentElement).scrollPaddingBottom),
             halfDocHeight: Math.floor(window.innerHeight * 0.5),
           };
         })()`);

@@ -9584,4 +9584,425 @@ def test_send_pinned_llm_json_request_enforces_shared_deadline_across_redirects(
     assert dns_calls == 1
 
 
+def test_seed_run_id_replays_archived_pairwise_swaps_across_eviction_fallback_stale_and_fencing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fastapi.testclient import TestClient
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import (
+        connect,
+        initialize,
+        profile_database_path,
+        row,
+        transaction,
+    )
+    from afterword_engine.tenancy import profile_scope
+
+    reranker_module.clear_llm_rerank_state(clear_all=True)
+    monkeypatch.setattr(settings, "db", str(tmp_path / "pairwise-pinned.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(settings, "llm_pairwise_enabled", True)
+    monkeypatch.setattr(settings, "llm_rerank_enabled", True)
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "localhost")
+    monkeypatch.setattr(settings, "llm_rerank_mode", "ollama")
+    monkeypatch.setattr(settings, "llm_rerank_api_url", "http://localhost:11434")
+    monkeypatch.setattr(settings, "llm_rerank_api_key", "")
+    monkeypatch.setattr(settings, "llm_rerank_model", "qwen2.5:7b")
+    monkeypatch.setattr(settings, "llm_rerank_top_k", 12)
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    profiles.initialize_auth()
+    owner = profiles.create_first_admin("owner", "owner-password-with-enough-length")
+    owner_session, _ = profiles.create_session(owner["id"])
+    owner_session_2, _ = profiles.create_session(owner["id"])
+
+    candidate_ids: list[int] = []
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Hyperion','Dan Simmons',5.0,'2026-10-01','test')"
+            )
+            source_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+            con.execute("UPDATE sources SET enabled=1 WHERE id=?", (source_id,))
+            for idx in range(24):
+                score = round(90.0 - (idx * 0.08), 2)
+                cur = con.execute(
+                    "INSERT INTO candidates(title,author,score,status,source_id,normalized_key,genres,explanation) "
+                    "VALUES(?,?,?,'recommended',?,?,?,?)",
+                    (
+                        f"Chronicle {idx:02d} Atlas",
+                        f"Author {idx:02d}",
+                        score,
+                        source_id,
+                        f"pairwise-pin-cand-{idx:02d}",
+                        json.dumps(["Science Fiction"]),
+                        json.dumps(["From the default source"]),
+                    ),
+                )
+                cid = int(cur.lastrowid)
+                candidate_ids.append(cid)
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                    "VALUES(?, 'accepted', 0.9)",
+                    (cid,),
+                )
+
+    boundary_first_title = "Chronicle 07 Atlas"
+    boundary_second_title = "Chronicle 08 Atlas"
+    boundary_first_id = candidate_ids[7]
+    boundary_second_id = candidate_ids[8]
+
+    def fake_pairwise_request(_url, _key, _model, _timeout, messages, *_args, **_kwargs):
+        payload = json.loads(messages[1]["content"])
+        decisions = []
+        for comparison in payload["comparisons"]:
+            title_a = comparison["A"]["title"]
+            title_b = comparison["B"]["title"]
+            if {title_a, title_b} == {boundary_first_title, boundary_second_title}:
+                choice = "A" if title_a == boundary_second_title else "B"
+                decisions.append(
+                    {
+                        "comparison_id": comparison["comparison_id"],
+                        "choice": choice,
+                        "reason": "Better thematic fit at page boundary",
+                    }
+                )
+            else:
+                decisions.append(
+                    {
+                        "comparison_id": comparison["comparison_id"],
+                        "choice": "uncertain",
+                        "reason": "",
+                    }
+                )
+        return "pairwise", decisions
+
+    monkeypatch.setattr(reranker_module, "_request_rerank_payload", fake_pairwise_request)
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(
+        reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor()
+    )
+
+    try:
+        with TestClient(
+            main_module.app, headers={"x-bookward-session": owner_session}
+        ) as client:
+            # 1. Cold page 1 queues background pairwise rerank; warm page 1 swaps rank 8 and rank 9.
+            cold_p1 = client.get(
+                "/api/recommendations",
+                params={"status": "recommended", "limit": 8, "offset": 0},
+            )
+            assert cold_p1.status_code == 200
+            assert len(futures) == 1
+            futures[0].result(timeout=5.0)
+
+            warm_p1 = client.get(
+                "/api/recommendations",
+                params={"status": "recommended", "limit": 8, "offset": 0},
+            )
+            assert warm_p1.status_code == 200
+            warm_seed_run = warm_p1.headers["X-Bookward-Recommendation-Run"]
+            warm_p1_ids = [item["id"] for item in warm_p1.json()]
+            assert boundary_second_id in warm_p1_ids
+            assert boundary_first_id not in warm_p1_ids
+
+            with profile_scope("legacy"):
+                seed_meta = json.loads(
+                    row(
+                        "SELECT metadata FROM recommendation_runs WHERE id=?",
+                        (warm_seed_run,),
+                    )["metadata"]
+                )
+            assert seed_meta["llm_rerank"]["applied"] is True
+            assert seed_meta["llm_rerank"]["mode"] == "pairwise"
+
+            # 2. Cache eviction + rerank disabled: Page 2 and chained Page 3 replay from decision_evidence.
+            reranker_module.clear_llm_rerank_cache("legacy")
+            monkeypatch.setattr(settings, "llm_rerank_enabled", False)
+
+            disabled_p2 = client.get(
+                "/api/recommendations",
+                params={
+                    "status": "recommended",
+                    "limit": 8,
+                    "offset": 8,
+                    "seed_run_id": warm_seed_run,
+                },
+            )
+            assert disabled_p2.status_code == 200
+            disabled_p2_run = disabled_p2.headers["X-Bookward-Recommendation-Run"]
+            disabled_p2_ids = [item["id"] for item in disabled_p2.json()]
+            assert boundary_first_id in disabled_p2_ids
+            assert boundary_second_id not in disabled_p2_ids
+
+            disabled_p3 = client.get(
+                "/api/recommendations",
+                params={
+                    "status": "recommended",
+                    "limit": 8,
+                    "offset": 16,
+                    "seed_run_id": disabled_p2_run,
+                },
+            )
+            assert disabled_p3.status_code == 200
+            disabled_p3_ids = [item["id"] for item in disabled_p3.json()]
+            combined_disabled = warm_p1_ids + disabled_p2_ids + disabled_p3_ids
+            assert len(combined_disabled) == len(set(combined_disabled)) == 24
+            assert set(combined_disabled) == set(candidate_ids)
+
+            with profile_scope("legacy"):
+                p2_meta = json.loads(
+                    row(
+                        "SELECT metadata FROM recommendation_runs WHERE id=?",
+                        (disabled_p2_run,),
+                    )["metadata"]
+                )
+            assert p2_meta["interaction_learning"]["llm_rerank"]["applied"] is True
+            assert p2_meta["interaction_learning"]["llm_rerank"]["mode"] == "pairwise"
+
+            # 3. Cross-session ownership fencing (rerank disabled): another session cannot replay warm_seed_run.
+            wrong_session_disabled = TestClient(
+                main_module.app, headers={"x-bookward-session": owner_session_2}
+            ).get(
+                "/api/recommendations",
+                params={
+                    "status": "recommended",
+                    "limit": 8,
+                    "offset": 8,
+                    "seed_run_id": warm_seed_run,
+                },
+            )
+            assert wrong_session_disabled.status_code == 200
+            assert boundary_second_id in [
+                item["id"] for item in wrong_session_disabled.json()
+            ]
+            with profile_scope("legacy"):
+                wrong_sess_disabled_meta = json.loads(
+                    row(
+                        "SELECT metadata FROM recommendation_runs WHERE id=?",
+                        (
+                            wrong_session_disabled.headers[
+                                "X-Bookward-Recommendation-Run"
+                            ],
+                        ),
+                    )["metadata"]
+                )
+            assert (
+                wrong_sess_disabled_meta["interaction_learning"].get("llm_rerank")
+                is None
+            )
+
+            # 4. Cache eviction after a new read: pinned continuation still replays archived pairwise swap.
+            monkeypatch.setattr(settings, "llm_rerank_enabled", True)
+            with profile_scope("legacy"):
+                with transaction() as con:
+                    con.execute(
+                        "INSERT INTO reads(title,author,rating,read_at,source) "
+                        "VALUES('Dune','Frank Herbert',5.0,'2026-10-02','test')"
+                    )
+            reranker_module.clear_llm_rerank_cache("legacy")
+            after_read_p2 = client.get(
+                "/api/recommendations",
+                params={
+                    "status": "recommended",
+                    "limit": 8,
+                    "offset": 8,
+                    "seed_run_id": warm_seed_run,
+                },
+            )
+            assert after_read_p2.status_code == 200
+            after_read_p2_ids = [item["id"] for item in after_read_p2.json()]
+            assert boundary_first_id in after_read_p2_ids
+            assert boundary_second_id not in after_read_p2_ids
+            assert len(set(warm_p1_ids + after_read_p2_ids)) == 16
+
+            # Cross-session fencing with rerank enabled after new read: live cache misses and seed_run_id is fenced.
+            wrong_session_res = TestClient(
+                main_module.app, headers={"x-bookward-session": owner_session_2}
+            ).get(
+                "/api/recommendations",
+                params={
+                    "status": "recommended",
+                    "limit": 8,
+                    "offset": 16,
+                    "seed_run_id": warm_seed_run,
+                },
+            )
+            assert wrong_session_res.status_code == 200
+            with profile_scope("legacy"):
+                wrong_sess_meta = json.loads(
+                    row(
+                        "SELECT metadata FROM recommendation_runs WHERE id=?",
+                        (wrong_session_res.headers["X-Bookward-Recommendation-Run"],),
+                    )["metadata"]
+                )
+            assert (
+                wrong_sess_meta["interaction_learning"]["llm_rerank"]["reason"]
+                == "skipped_offset"
+            )
+
+            # 5. Inline payload fallback when decision_evidence capture is incomplete.
+            orig_build_evidence = main_module.build_decision_evidence
+
+            def incomplete_evidence(*args, **kwargs):
+                return {
+                    "schema_version": main_module.EVIDENCE_SCHEMA_VERSION,
+                    "capture_status": "incomplete",
+                    "reason": "test_incomplete_capture",
+                }
+
+            monkeypatch.setattr(main_module, "build_decision_evidence", incomplete_evidence)
+            inline_cold = client.get(
+                "/api/recommendations",
+                params={"status": "recommended", "limit": 8, "offset": 0},
+            )
+            assert inline_cold.status_code == 200
+            futures[-1].result(timeout=5.0)
+
+            inline_warm_p1 = client.get(
+                "/api/recommendations",
+                params={"status": "recommended", "limit": 8, "offset": 0},
+            )
+            assert inline_warm_p1.status_code == 200
+            inline_seed_run = inline_warm_p1.headers["X-Bookward-Recommendation-Run"]
+            inline_p1_ids = [item["id"] for item in inline_warm_p1.json()]
+            assert boundary_second_id in inline_p1_ids
+            assert boundary_first_id not in inline_p1_ids
+
+            with profile_scope("legacy"):
+                inline_meta = json.loads(
+                    row(
+                        "SELECT metadata FROM recommendation_runs WHERE id=?",
+                        (inline_seed_run,),
+                    )["metadata"]
+                )
+            inline_payload = inline_meta["llm_rerank"]["payload"]
+            assert inline_payload["kind"] == "pairwise"
+            assert isinstance(inline_payload["items"], list)
+            assert isinstance(inline_payload["expected_head_ids"], list)
+            assert (
+                0.0
+                <= float(inline_payload["max_score_gap"])
+                <= reranker_module.PAIRWISE_MAX_SCORE_GAP
+            )
+
+            monkeypatch.setattr(main_module, "build_decision_evidence", orig_build_evidence)
+            reranker_module.clear_llm_rerank_cache("legacy")
+            monkeypatch.setattr(settings, "llm_rerank_enabled", False)
+
+            inline_p2 = client.get(
+                "/api/recommendations",
+                params={
+                    "status": "recommended",
+                    "limit": 8,
+                    "offset": 8,
+                    "seed_run_id": inline_seed_run,
+                },
+            )
+            assert inline_p2.status_code == 200
+            inline_p2_ids = [item["id"] for item in inline_p2.json()]
+            assert boundary_first_id in inline_p2_ids
+            assert boundary_second_id not in inline_p2_ids
+            assert len(set(inline_p1_ids + inline_p2_ids)) == 16
+
+            # 6. Archived diagnostics with applied=False returns None from _replay_owned_seed_rerank.
+            with profile_scope("legacy"):
+                run_session_id = row(
+                    "SELECT session_id FROM recommendation_runs WHERE id=?",
+                    (warm_seed_run,),
+                )["session_id"]
+                legacy_db_path = profile_database_path()
+                with connect() as con:
+                    seed_state = main_module._resolve_seed_rerank_state(
+                        con,
+                        offset=8,
+                        profile_id="legacy",
+                        session_id=run_session_id,
+                        seed_run_id=warm_seed_run,
+                        llm_profile_id="legacy",
+                        llm_database_path=legacy_db_path,
+                    )
+                    assert seed_state is not None
+                    orig_load = main_module.load_decision_evidence
+                    monkeypatch.setattr(
+                        main_module,
+                        "load_decision_evidence",
+                        lambda *a, **kw: {
+                            "capture_status": "complete",
+                            "decision": {
+                                "stage_inputs": {
+                                    "llm_rerank": {
+                                        "mode": "pairwise",
+                                        "settings": {"top_k": 12, "max_delta": 1.5},
+                                        "pairwise_swaps": [],
+                                        "pairwise_expected_head_ids": candidate_ids[:12],
+                                        "diagnostics": {
+                                            "applied": False,
+                                            "reason": "pairwise_no_op",
+                                            "max_score_gap": 1.5,
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                    )
+                    replayed_unapplied = main_module._replay_owned_seed_rerank(
+                        con,
+                        [{"id": cid, "score": 90.0 - idx * 0.08} for idx, cid in enumerate(candidate_ids)],
+                        seed_state,
+                        caller_profile_id="legacy",
+                        caller_session_id=run_session_id,
+                        llm_profile_id="legacy",
+                        llm_database_path=legacy_db_path,
+                    )
+                    monkeypatch.setattr(main_module, "load_decision_evidence", orig_load)
+                    assert replayed_unapplied is None
+
+            # 7. Stale head order before Page 2 triggers seed_rerank_unavailable.
+            with profile_scope("legacy"):
+                with transaction() as con:
+                    con.execute(
+                        "UPDATE candidates SET score=? WHERE id=?",
+                        (99.5, candidate_ids[15]),
+                    )
+            reranker_module.clear_llm_rerank_cache("legacy")
+            stale_p2 = client.get(
+                "/api/recommendations",
+                params={
+                    "status": "recommended",
+                    "limit": 8,
+                    "offset": 8,
+                    "seed_run_id": warm_seed_run,
+                },
+            )
+            assert stale_p2.status_code == 200
+            with profile_scope("legacy"):
+                stale_meta = json.loads(
+                    row(
+                        "SELECT metadata FROM recommendation_runs WHERE id=?",
+                        (stale_p2.headers["X-Bookward-Recommendation-Run"],),
+                    )["metadata"]
+                )
+            assert stale_meta["interaction_learning"]["llm_rerank"] == {
+                "applied": False,
+                "reason": "seed_rerank_unavailable",
+            }
+    finally:
+        reranker_module.clear_llm_rerank_state(clear_all=True)
+
+
+
 

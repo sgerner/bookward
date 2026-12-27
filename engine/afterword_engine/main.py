@@ -712,8 +712,10 @@ from .llm_scoring import (
     safe_llm_scoring_settings,
 )
 from .llm_reranker import (
+    PAIRWISE_MAX_SCORE_GAP,
     apply_llm_rerank_adjustments,
     apply_llm_rerank_order,
+    apply_pairwise_order_swaps,
     clear_llm_rerank_cache,
     is_custom_llm_endpoint,
     rerank_with_llm_sync as _default_rerank_with_llm_sync,
@@ -7605,7 +7607,7 @@ def _extract_owned_seed_rerank_state(
         raw_cache_key if re.fullmatch(r"[0-9a-f]{64}", raw_cache_key) else ""
     )
     raw_mode = str(raw_rerank.get("mode") or "").strip()
-    mode = raw_mode if raw_mode in {"adjustments", "listwise"} else ""
+    mode = raw_mode if raw_mode in {"adjustments", "listwise", "pairwise"} else ""
     raw_top_k = raw_rerank.get("top_k")
     top_k = (
         int(raw_top_k)
@@ -7789,6 +7791,18 @@ def _resolve_seed_rerank_state(
     )
 
 
+def _clamp_pairwise_max_score_gap(raw_gap: Any) -> float:
+    if isinstance(raw_gap, bool):
+        return PAIRWISE_MAX_SCORE_GAP
+    try:
+        parsed_gap = float(raw_gap)
+    except (TypeError, ValueError, OverflowError):
+        return PAIRWISE_MAX_SCORE_GAP
+    if not math.isfinite(parsed_gap):
+        return PAIRWISE_MAX_SCORE_GAP
+    return max(0.0, min(PAIRWISE_MAX_SCORE_GAP, parsed_gap))
+
+
 def _replay_owned_seed_rerank(
     connection,
     candidates: Sequence[dict[str, Any]],
@@ -7841,7 +7855,9 @@ def _replay_owned_seed_rerank(
         top_k_val: int,
         max_delta_val: float,
         legacy_explanations: bool = False,
-    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        expected_head_ids: Sequence[int] | None = None,
+        max_score_gap_val: Any = PAIRWISE_MAX_SCORE_GAP,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
         if kind == "adjustments":
             reranked, diag = apply_llm_rerank_adjustments(
                 candidates,
@@ -7850,6 +7866,17 @@ def _replay_owned_seed_rerank(
                 max_delta=max_delta_val,
                 **({"legacy_explanations": True} if legacy_explanations else {}),
             )
+        elif kind == "pairwise":
+            pairwise_gap = _clamp_pairwise_max_score_gap(max_score_gap_val)
+            reranked, diag = apply_pairwise_order_swaps(
+                candidates,
+                items,
+                expected_head_ids=list(expected_head_ids or []),
+                top_k=top_k_val,
+                max_score_gap=pairwise_gap,
+            )
+            if not bool(diag.get("applied", False)):
+                return None
         else:
             reranked, diag = apply_llm_rerank_order(
                 candidates,
@@ -7918,11 +7945,41 @@ def _replay_owned_seed_rerank(
             if isinstance(llm_stage, Mapping) and llm_stage.get("mode") in {
                 "adjustments",
                 "listwise",
+                "pairwise",
             }:
                 stage_cfg = llm_stage.get("settings") or {}
                 stage_top_k = int(stage_cfg.get("top_k", seed_top_k))
                 stage_max_delta = float(stage_cfg.get("max_delta", seed_max_delta))
                 stage_mode = str(llm_stage["mode"])
+                if stage_mode == "pairwise":
+                    archived_diagnostics = llm_stage.get("diagnostics") or {}
+                    if not isinstance(archived_diagnostics, Mapping) or not bool(
+                        archived_diagnostics.get("applied", False)
+                    ):
+                        return None
+                    raw_expected_head_ids = llm_stage.get("pairwise_expected_head_ids")
+                    if not isinstance(raw_expected_head_ids, list):
+                        return None
+                    raw_swaps = llm_stage.get("pairwise_swaps")
+                    stage_swaps = (
+                        [
+                            dict(entry)
+                            for entry in raw_swaps
+                            if isinstance(entry, Mapping)
+                        ]
+                        if isinstance(raw_swaps, list)
+                        else []
+                    )
+                    return _apply_stage_payload(
+                        "pairwise",
+                        stage_swaps,
+                        top_k_val=stage_top_k,
+                        max_delta_val=stage_max_delta,
+                        expected_head_ids=list(raw_expected_head_ids),
+                        max_score_gap_val=archived_diagnostics.get(
+                            "max_score_gap", PAIRWISE_MAX_SCORE_GAP
+                        ),
+                    )
                 stage_items = list(
                     llm_stage.get(
                         "adjustments" if stage_mode == "adjustments" else "rankings"
@@ -7949,6 +8006,22 @@ def _replay_owned_seed_rerank(
                 [dict(entry) for entry in items if isinstance(entry, Mapping)],
                 top_k_val=seed_top_k,
                 max_delta_val=seed_max_delta,
+            )
+        expected_head_ids = inline_payload.get("expected_head_ids")
+        if (
+            kind == "pairwise"
+            and isinstance(items, list)
+            and isinstance(expected_head_ids, list)
+        ):
+            return _apply_stage_payload(
+                "pairwise",
+                [dict(entry) for entry in items if isinstance(entry, Mapping)],
+                top_k_val=seed_top_k,
+                max_delta_val=seed_max_delta,
+                expected_head_ids=list(expected_head_ids),
+                max_score_gap_val=inline_payload.get(
+                    "max_score_gap", PAIRWISE_MAX_SCORE_GAP
+                ),
             )
     return None
 
@@ -9883,7 +9956,7 @@ def _complete_tracked_recommendations(
             }
             if applied_rerank:
                 mode_val = str(diag_source.get("mode") or "")
-                if mode_val in {"adjustments", "listwise"}:
+                if mode_val in {"adjustments", "listwise", "pairwise"}:
                     llm_rerank_state["mode"] = mode_val
                 llm_rerank_state["top_k"] = int(
                     diag_source.get("top_k", prepared.get("top_k", settings.llm_rerank_top_k))
@@ -9905,6 +9978,21 @@ def _complete_tracked_recommendations(
                         llm_rerank_state["payload"] = {
                             "kind": "listwise",
                             "items": list(diag_source["rankings"]),
+                        }
+                    elif (
+                        mode_val == "pairwise"
+                        and isinstance(diag_source.get("swaps"), list)
+                        and isinstance(diag_source.get("expected_head_ids"), list)
+                    ):
+                        llm_rerank_state["payload"] = {
+                            "kind": "pairwise",
+                            "items": list(diag_source["swaps"]),
+                            "expected_head_ids": list(diag_source["expected_head_ids"]),
+                            "max_score_gap": _clamp_pairwise_max_score_gap(
+                                diag_source.get(
+                                    "max_score_gap", PAIRWISE_MAX_SCORE_GAP
+                                )
+                            ),
                         }
     except Exception:
         llm_rerank_state = None
