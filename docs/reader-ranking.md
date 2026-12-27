@@ -134,7 +134,7 @@ reader liked a book. The [interest scorer](../engine/afterword_engine/reader_int
 looks for supporting or conflicting ratings in the reader's own history.
 It excludes broad store labels such as Kindle Store from topic preferences.
 
-See the [v6 evaluation](reader-model-study.md) for the comparison with v5,
+See the [v6 results](reader-model-results.md) for the comparison with v5,
 the [factor study](factor-comparison.md) for alternative algorithms, and
 the [retrieval study](rating-pick-retrieval-study.md) for why **From ratings**
 keeps its existing selection method. Hosted [taste profiles](llm-taste.md)
@@ -142,6 +142,13 @@ and local [pairwise comparisons](pairwise-reranking.md) are separate opt-in
 experiments.
 
 ## Evaluation on held-out readers
+
+With 25 prior ratings on 2,332 new Goodbooks readers, v6 found **3.31
+books rated four or five stars** in the first eight, up from 3.04 with
+v5. On shorter Amazon histories, v6 recovered more highly rated books
+and sometimes more low-rated ones too. The [full results](reader-model-results.md)
+cover both outcomes. A [test with identical pools](recent-discovery.md)
+checks how much of the benefit is specific to the reader.
 
 The following sections document the **earlier v4 to v5 study**. In these
 tables “new” and “combined” refer to v5. The v6 evaluation uses additional

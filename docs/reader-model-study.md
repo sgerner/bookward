@@ -6,6 +6,10 @@ This plan separates the next set of ranking changes from the v5 evaluations in
 within every comparison. No personal Bookward account supplies training
 examples or model-selection labels.
 
+See the [results and reproduction commands](reader-model-results.md) for
+the completed comparison and the [identical-inventory study](recent-discovery.md)
+for a separate test of how much the list depends on the reader.
+
 ## Reader partitions and evidence
 
 * Fit the collaborative reference only on the existing Goodbooks training
