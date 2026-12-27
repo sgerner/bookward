@@ -131,7 +131,11 @@ outcomes and do not use rationales as evaluation labels. The prompt includes
 the same reader-specific history used by the existing grounded reranker, and it
 excludes active decisions about works present in the slate.
 
-Run the focused offline coverage with:
+In a [local public-data trial](reader-prompt-evaluation.md#pair-checks-and-request-cost)
+the 128 swaps added two highly rated books across 192 pages. The interval
+included both improvements and losses. Selective comparisons stay opt-in.
+
+Run the focused offline tests with the following command.
 
 ```bash
 UV_PYTHON=3.12 uv run --project engine --locked pytest -q \

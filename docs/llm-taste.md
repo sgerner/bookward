@@ -71,6 +71,7 @@ UV_PYTHON=3.12 uv run --project engine --locked pytest -q \
 ```
 
 These tests cover prompt bounds, rating contrasts, counterexamples, policy
-separation and spending reservations. The [local prompt evaluation](reader-prompt-evaluation.md)
-uses public histories and a different model. Its results cannot establish a
-quality gain for a hosted provider.
+separation and spending reservations. The [20-book evaluation](reader-prompt-evaluation.md)
+and [shared table comparison](prompt-transfer.md) use public histories
+and a different local model. Their results cannot establish a quality
+gain for a hosted provider.
