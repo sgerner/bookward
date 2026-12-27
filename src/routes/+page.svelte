@@ -1009,14 +1009,18 @@
     contributorModalOpener = null;
   }
 
+  // Close the profile before Book Details, so focus steps back through both
+  // openers instead of being lost with the chip that opened the profile.
+  function leaveContributorProfile(next: () => void) {
+    flushSync(closeContributorProfileModal);
+    leaveBookDetails(next);
+  }
+
   function filterContributorInView(
     target: "discover" | "saved" | "decisions" | "history",
     contributorName: string,
   ) {
-    if (detailsBookId !== null) {
-      closeBookDetails();
-    }
-    filterAuthorInView(target, contributorName);
+    leaveContributorProfile(() => filterAuthorInView(target, contributorName));
   }
 
   function filterAuthorInView(
@@ -20618,18 +20622,16 @@
       {announceActionError}
       onFilterCurrentTab={
         activeView === "discover" || activeView === "saved" || activeView === "decisions"
-          ? (contributorName) => {
-              if (detailsBookId !== null) {
-                closeBookDetails();
-              }
-              if (
-                activeView === "discover" ||
-                activeView === "saved" ||
-                activeView === "decisions"
-              ) {
-                setSearchForView(activeView, contributorName);
-              }
-            }
+          ? (contributorName) =>
+              leaveContributorProfile(() => {
+                if (
+                  activeView === "discover" ||
+                  activeView === "saved" ||
+                  activeView === "decisions"
+                ) {
+                  setSearchForView(activeView, contributorName);
+                }
+              })
           : undefined
       }
       onFilterInView={filterContributorInView}

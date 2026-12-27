@@ -65,15 +65,15 @@ def _insert_candidate(
     return candidate_id
 
 
-def test_migration_96_rebuilds_entity_notes_preserving_existing_rows(monkeypatch):
-    """Upgrading from v95 to v96 keeps existing author/series notes and allows narrator/translator."""
+def test_migration_100_rebuilds_entity_notes_preserving_existing_rows(monkeypatch):
+    """Upgrading to v100 keeps existing author/series notes and allows narrator/translator."""
     full_migrations = list(MIGRATIONS)
-    pre_96 = [
+    pre_100 = [
         item
         for item in full_migrations
         if item[0] < CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION
     ]
-    monkeypatch.setattr(db_module, "MIGRATIONS", pre_96)
+    monkeypatch.setattr(db_module, "MIGRATIONS", pre_100)
     initialize(seed_demo=False)
 
     with connect() as con:

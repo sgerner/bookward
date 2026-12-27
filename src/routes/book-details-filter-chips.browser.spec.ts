@@ -391,6 +391,27 @@ describe("BookDetailsModal bookFacts filter chips close modal and apply filters"
     await session?.close();
   });
 
+  it("returns focus to the card after filtering from a contributor profile opened in Book Details", async () => {
+    await mountView("discover");
+    const trigger = `document.querySelector('article[data-book-card="101"] [data-card-action="details"]')`;
+    await session.evaluate(`${trigger}.focus()`);
+    await openBookDetails(101);
+    await session.evaluate(`document.querySelector('[data-book-details="101"] [data-narrator-profile]').click()`);
+    await waitForCondition(
+      `document.querySelector('[data-contributor-modal-filter-tab]') !== null`,
+      "Narrator ContributorProfileModal opened",
+    );
+    await session.evaluate(`document.querySelector('[data-contributor-modal-filter-tab]').click()`);
+    await waitForCondition(
+      `document.querySelector('dialog[open]') === null`,
+      "Both dialogs closed",
+    );
+    await waitForCondition(
+      `document.activeElement === ${trigger}`,
+      "Focus returned to the card",
+    );
+  });
+
   it("opens contributor modal from narrator/translator chips and filters Discover when using modal filter or setting chips", async () => {
     // 1. Narrator chip opens ContributorProfileModal, and Filter current tab filters Discover
     await mountView("discover");

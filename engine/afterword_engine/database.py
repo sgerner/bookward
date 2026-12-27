@@ -3607,7 +3607,7 @@ MIGRATIONS = [
     (
         CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION,
         """
-        CREATE TABLE entity_notes_v96 (
+        CREATE TABLE entity_notes_v100 (
             id INTEGER PRIMARY KEY,
             entity_type TEXT NOT NULL CHECK (entity_type IN ('author', 'series', 'narrator', 'translator')),
             entity_key TEXT NOT NULL,
@@ -3617,14 +3617,14 @@ MIGRATIONS = [
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(entity_type, entity_key)
         );
-        INSERT INTO entity_notes_v96 (
+        INSERT INTO entity_notes_v100 (
             id, entity_type, entity_key, display_name, note, created_at, updated_at
         )
         SELECT
             id, entity_type, entity_key, display_name, note, created_at, updated_at
         FROM entity_notes;
         DROP TABLE entity_notes;
-        ALTER TABLE entity_notes_v96 RENAME TO entity_notes;
+        ALTER TABLE entity_notes_v100 RENAME TO entity_notes;
         CREATE INDEX IF NOT EXISTS idx_entity_notes_type_key
             ON entity_notes(entity_type, entity_key);
         """,
