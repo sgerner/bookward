@@ -4413,4 +4413,23 @@ def test_started_series_index_missing_volumes():
     assert index.entries["year saga"].missing_volumes == ()
 
 
+def test_book_identity_preserves_omnibus_volume_ranges():
+    from afterword_engine.identity import book_identity
+
+    assert (
+        book_identity("Harry Potter Boxset (Harry Potter, #1-7)", "J.K. Rowling")
+        == "harry potter boxset harry potter 1 7\x1fjk rowling"
+    )
+    assert (
+        book_identity("Harry Potter Boxset (Harry Potter, #1-7)", "J.K. Rowling")
+        != book_identity("Harry Potter Boxset (Harry Potter, #1-3)", "J.K. Rowling")
+    )
+    assert (
+        book_identity(
+            "The Lord of the Rings (The Lord of the Rings, #1-3)", "J.R.R. Tolkien"
+        )
+        == "the lord of the rings the lord of the rings 1 3\x1fjrr tolkien"
+    )
+
+
 

@@ -555,7 +555,7 @@ def _strip_parenthetical_series(value: str) -> str:
     series_raw = (match.group("series") or "").strip()
     num_raw = match.group("hash_num") or match.group("unit_num") or ""
     volume = _normalize_series_number(num_raw)
-    if not base_raw or not volume:
+    if not base_raw or not volume or "-" in volume:
         return value
     if volume != "1" and _series_matches_base_title(base_raw, series_raw):
         return value
@@ -569,7 +569,7 @@ def _strip_audio_series(value: str) -> str:
     base_raw = (match.group("base") or "").strip()
     series_raw = (match.group("series") or "").strip()
     volume = _normalize_series_number(match.group("num"))
-    if not base_raw or not volume:
+    if not base_raw or not volume or "-" in volume:
         return value
     if volume != "1" and _series_matches_base_title(base_raw, series_raw):
         return value
@@ -583,7 +583,7 @@ def _strip_colon_book_of_series(value: str) -> str:
     base_raw = (match.group("base") or "").strip()
     volume = _normalize_series_number(match.group("num"))
     series_raw = (match.group("series") or "").strip()
-    if not base_raw or not canonical_part(series_raw) or not volume:
+    if not base_raw or not canonical_part(series_raw) or not volume or "-" in volume:
         return value
     if volume != "1" and _series_matches_base_title(base_raw, series_raw):
         return value
@@ -1241,6 +1241,7 @@ def _book_catalog_title_identity_key(value: str) -> str:
     if (
         series_info.volume
         and series_info.volume != "1"
+        and series_info.volume_role != "omnibus"
         and series_info.base_matches_series
     ):
         base_canon = canonical_part(_title_without_format_suffix(series_info.base_title))
