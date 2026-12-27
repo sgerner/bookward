@@ -3,8 +3,8 @@
 This offline experiment asks whether reducing a saved LLM prediction's contribution
 improves the ordering of observed outcomes for one profile. It is not enabled in
 ranking and does not establish a causal effect. No model calls or writes to the
-source snapshot occur. The adapter defaults to verified v8 scoring batches and
-can also analyze verified v6 and v7 batches. Each run selects one version and excludes
+source snapshot occur. The adapter defaults to verified v9 scoring batches and
+can also analyze verified v6, v7 and v8 batches. Each run selects one version and excludes
 all others. Existing archives without a verified `prediction_policy`
 are excluded; a current prediction table cannot establish which model or prompt
 produced an earlier impression. The archived policy is the exact provider/model
@@ -20,10 +20,9 @@ UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/evaluate_p
 
 The backup is copied into a private temporary directory and removed afterward;
 a nonempty WAL is rejected. Keep the snapshot and output private. Reports contain
-aggregate counts and metrics, not book names or identifiers. To reproduce a v6
-or v7 analysis, add `--scoring-policy v6` or `--scoring-policy v7`. The report
-records the selected full scoring policy identifier; the default is
-`--scoring-policy v8`.
+aggregate counts and metrics, not book names or identifiers. To reproduce an
+earlier analysis, set `--scoring-policy` to v6, v7 or v8. The report
+records the full policy identifier. The default is `--scoring-policy v9`.
 
 The adapter reconstructs outcomes separately as of each exclusive cutoff, checks
 the original exposure, identity, input freshness and scoring batch, and requires
@@ -74,8 +73,8 @@ reconstructed at the snapshot cutoff, including reversals. Reconstructing from
 current labels and merely filtering timestamps leaks future information. The
 pure API rejects inconsistent action labels, nonfinite values and observations
 without the selected scoring-policy identifier. Its `scoring_policy_version`
-keyword defaults to v8; pass `V6_SCORING_POLICY_VERSION` or
-`V7_SCORING_POLICY_VERSION` explicitly to reproduce the corresponding earlier
+keyword defaults to v9. Pass `V6_SCORING_POLICY_VERSION`,
+`V7_SCORING_POLICY_VERSION` or `V8_SCORING_POLICY_VERSION` explicitly to reproduce the corresponding earlier
 fitting or forward evaluation. It still trusts the caller to verify
 that identifier and the underlying exposure and replay against the archive.
 Before any serving integration, capture and version the policy ID, cutoff, fitting data

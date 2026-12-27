@@ -283,15 +283,15 @@ def test_actual_scoring_archive_can_be_replayed_for_ablations(tmp_path):
     with connect() as con:
         batch = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (candidate,)).fetchone()[0]
         archive = audit.load_scoring_batch(con, batch)
-        assert archive["decision"]["policy"]["version"] == audit.V8_SCORING_POLICY_VERSION
+        assert archive["decision"]["policy"]["version"] == audit.V9_SCORING_POLICY_VERSION
         scores, _ = audit._batch_scores(con, batch)
     result = next(iter(scores.values()))
-    assert result["neither"] == result["v8"]
-    assert "v7" in result and "v6" not in result
+    assert result["neither"] == result["v9"]
+    assert "v8" in result and "v7" not in result and "v6" not in result
     assert not result["rating_available"] and not result["save_available"]
 
 
-def test_served_v8_and_legacy_archives_have_the_right_counterfactuals(tmp_path, monkeypatch):
+def test_served_v9_and_legacy_archives_have_the_right_counterfactuals(tmp_path, monkeypatch):
     import asyncio
     import copy
 
@@ -301,7 +301,7 @@ def test_served_v8_and_legacy_archives_have_the_right_counterfactuals(tmp_path, 
     from afterword_engine.config import settings
     from afterword_engine.database import connect, initialize, transaction
     from afterword_engine.embeddings import LocalHashingEmbedder
-    from afterword_engine.ranking import rank_candidates
+    from afterword_engine.ranking import LOCAL_CONFIDENCE_MIN_RATINGS, rank_candidates
     from afterword_engine.scoring import score_all
 
     monkeypatch.setattr(settings, "db", str(tmp_path / "scoring.sqlite"))
@@ -341,12 +341,12 @@ def test_served_v8_and_legacy_archives_have_the_right_counterfactuals(tmp_path, 
         scores, _ = audit._batch_scores(con, batch_id)
 
     decision = archive["decision"]
-    assert decision["policy"]["version"] == audit.V8_SCORING_POLICY_VERSION
+    assert decision["policy"]["version"] == audit.V9_SCORING_POLICY_VERSION
     current = next(iter(scores.values()))
-    assert current["v8"] == decision["candidate_outputs"][0]["base_score"]
+    assert current["v9"] == decision["candidate_outputs"][0]["base_score"]
     assert current["rating_available"] and current["save_available"]
-    assert current["neither"] < current["rating_only"] < current["v8"]
-    assert current["neither"] < current["save_only"] < current["v8"]
+    assert current["neither"] < current["rating_only"] < current["v9"]
+    assert current["neither"] < current["save_only"] < current["v9"]
     vectors = {(v["entity_type"], v["entity_id"]): np.frombuffer(v["vector_bytes"], dtype="<f4")
                for v in decision["vectors"]}
     previous = rank_candidates(
@@ -358,8 +358,15 @@ def test_served_v8_and_legacy_archives_have_the_right_counterfactuals(tmp_path, 
         decision["candidate_inputs"], [vectors["candidate", candidate]], exact_words=True, reader_interests=True,
         calibrated_topics=True,
     )[0]
-    assert current["v7"] == v7_actual["score"]
-    assert current["v7"] != current["v8"]
+    assert current["v8"] == rank_candidates(
+        decision["rated_read_inputs"],
+        [vectors["read", item["id"]] for item in decision["rated_read_inputs"]],
+        decision["candidate_inputs"], [vectors["candidate", candidate]],
+        exact_words=True, reader_interests=True, calibrated_topics=True,
+        min_personal_ratings=LOCAL_CONFIDENCE_MIN_RATINGS,
+    )[0]["score"]
+    assert current["v8"] != previous["score"]
+    assert current["v8"] == current["v9"]
     damaged = copy.deepcopy(archive)
     damaged["decision"]["candidate_outputs"][0]["base_score"] += 1
     monkeypatch.setattr(audit, "load_scoring_batch", lambda *_: damaged)

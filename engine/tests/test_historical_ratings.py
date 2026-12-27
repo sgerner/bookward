@@ -278,7 +278,7 @@ def test_cli_without_public_resources_never_loads_them(monkeypatch, capsys):
     assert captured["open_catalog"] is None
 
 
-def test_cli_defaults_to_v8_and_loads_the_same_resources_as_v6(monkeypatch, capsys):
+def test_cli_defaults_to_v9_and_loads_the_same_resources_as_v6(monkeypatch, capsys):
     reference, model, catalog = object(), object(), object()
     captured = {}
     monkeypatch.setattr(sys, "argv", ["evaluate_historical_ratings.py", "snapshot.json"])
@@ -300,12 +300,40 @@ def test_cli_defaults_to_v8_and_loads_the_same_resources_as_v6(monkeypatch, caps
 
     historical.main()
 
-    assert json.loads(capsys.readouterr().out)["policy"] == "v8"
-    assert captured["policy"] == "v8"
+    assert json.loads(capsys.readouterr().out)["policy"] == "v9"
+    assert captured["policy"] == "v9"
     assert captured["reader_model"] is model
     assert captured["open_catalog"] is catalog
     assert captured["exact_words"] is True
     assert captured["semantic_interests"] is False
+    assert captured["embedding_pair"] == ("local", "hashing-768")
+
+
+def test_historical_short_semantic_uses_only_the_studied_vectors(monkeypatch):
+    records = [
+        (read_time(day), {"id": i, "title": f"Book {i}", "author": f"Writer {i}", "rating": 4},
+         np.array([1.0, 0.0]))
+        for i, day in enumerate(("2021-01-01", "2021-01-02", "2021-01-03", "2021-01-04"))
+    ]
+    seen = []
+
+    def score(history, vectors, query, query_vectors, **options):
+        seen.append(options.get("short_semantic_history", False))
+        return [{**row, "score": 50} for row in query]
+
+    monkeypatch.setattr(historical, "rank_candidates", score)
+    model = "BAAI/bge-small-en-v1.5"
+    for policy, backend, name, enabled in (
+        ("v9", "fastembed", model, True),
+        ("v9", "ollama", model, False),
+        ("v9", "fastembed", "other", False),
+        ("v8", "fastembed", model, False),
+    ):
+        seen.clear()
+        historical.replay(
+            records, min_history=1, policy=policy, semantic_interests=True, embedding_pair=(backend, name)
+        )
+        assert seen == [enabled] * 3
 
 
 def test_star_metrics_preserve_five_point_error():
@@ -343,11 +371,11 @@ def test_raw_ranking_metrics_are_independent_of_negative_star_calibration(monkey
     )
 
     result = historical.evaluate(records, open_catalog=SimpleNamespace(library=object()))
-    assert result["policy"] == "v8"
+    assert result["policy"] == "v9"
     assert result["local_features"]["catalog_available_targets"] == 0
     assert not result["local_features"]["open_catalog"]
     assert not result["local_features"]["calibrated_topics"]
-    assert "v8" in result["score_definitions"]["current"]
+    assert "v9" in result["score_definitions"]["current"]
     assert result["local_features"]["personal_confidence_min_ratings"] is None
     assert "exact local word matching" in result["score_definitions"]["current"]
     assert result["open_catalog_sha256"] is None and result["library_subjects_sha256"] is None

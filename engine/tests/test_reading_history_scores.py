@@ -47,6 +47,28 @@ def _seed_reads(count: int, *, rating: int = 5, prefix: str = "History Book"):
         )
 
 
+def test_history_score_ranker_enables_short_semantic_history(monkeypatch):
+    from afterword_engine.read_profile import prepare_read_profile
+
+    seen = {}
+    monkeypatch.setattr(main, "rank_candidates_with_profile", lambda *args, **kwargs: seen.update(kwargs) or [])
+    monkeypatch.setattr(main, "configured_book_reference", lambda: None)
+    monkeypatch.setattr(main, "configured_reader_model", lambda: None)
+    monkeypatch.setattr(main, "configured_open_catalog", lambda: None)
+    profile = prepare_read_profile(
+        [{"id": 1, "title": "A Favorite", "author": "Writer", "rating": 5}],
+        [[1.0, 0.0]], semantic_interests=True,
+    )
+
+    result = main._rank_and_format_reading_history_scores(
+        [{"id": 1}], profile, [{"id": -1, "title": "Favorite Poems", "author": "Poet"}],
+        [[0.0, 1.0]], short_semantic_history=True,
+    )
+
+    assert seen["short_semantic_history"] is True
+    assert result[0]["algorithm_score"] == 50.0
+
+
 def test_reading_history_scores_endpoint_accepts_200_limit_and_rejects_above_cap(database):
     _seed_reads(10)
     with TestClient(main.app) as client:

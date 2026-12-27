@@ -1,4 +1,5 @@
 import asyncio
+from copy import deepcopy
 import hashlib
 import json
 import zlib
@@ -146,17 +147,37 @@ def _served_candidate(con, candidate_id):
     )
 
 
-def test_semantic_title_interest_survives_score_archive_and_policy_comparison(database):
+@pytest.mark.parametrize(
+    ("backend", "model", "adjustment_applies"),
+    [
+        ("fastembed", "BAAI/bge-small-en-v1.5", True),
+        ("ollama", "qwen3-embedding:0.6b", False),
+    ],
+)
+def test_semantic_title_interest_survives_score_archive_and_policy_comparison(
+    database, backend, model, adjustment_applies,
+):
+    model_id = model
+
     class SemanticEmbedder(_CachedEmbedder):
-        name = "ollama"
+        name = backend
+        model = model_id
 
     _create_production_shape(database)
     with transaction() as con:
         # Share a title term with the favorite, without sharing an author.
+        for index in range(5):
+            read_id = con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES(?,?,3,'fixture')",
+                (f"Unrelated Book {index}", f"Unrelated Writer {index}"),
+            ).lastrowid
+            read = dict(con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone())
+            _store_vector(con, "read", read_id, read, [1, 0, 0])
         candidate_id = _candidate(con, "Favorite Poems", "Example Poet")
         _store_vector(con, "candidate", candidate_id, _served_candidate(con, candidate_id), [0, 1, 0])
-        con.execute("UPDATE settings SET value='ollama' WHERE key='embedding_backend'")
-        con.execute("UPDATE embeddings SET backend='ollama'")
+        con.execute("UPDATE settings SET value=? WHERE key='embedding_backend'", (backend,))
+        con.execute("UPDATE settings SET value=? WHERE key='embedding_model'", (model,))
+        con.execute("UPDATE embeddings SET backend=?,model=?", (backend, model))
     assert asyncio.run(score_all(embedder=SemanticEmbedder())) == 2
     with connect() as con:
         batch_id = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (candidate_id,)).fetchone()[0]
@@ -165,10 +186,33 @@ def test_semantic_title_interest_survives_score_archive_and_policy_comparison(da
     policy = decision["policy"]
     assert policy["semantic_interests"] is True
     assert policy["exact_word_similarity"] is False
+    assert policy["embedding_backend"] == backend
+    assert policy["embedding_model"] == model
     assert verify_scoring_batch_replay(batch)["matches_archived"]
-    replay = replay_scoring_batch(batch, compare_v4=True)
+    replay = replay_scoring_batch(batch, compare_v4=True, compare_v8=True)
     scores = {item["candidate_id"]: item["base_score"] for item in replay["candidate_outputs"]}
     assert scores[candidate_id] > replay["v4_base_scores"][candidate_id]
+    if adjustment_applies:
+        assert scores[candidate_id] > replay["v8_base_scores"][candidate_id]
+    else:
+        assert scores[candidate_id] == replay["v8_base_scores"][candidate_id]
+
+    # The v8 archive path stays exact and does not inherit the new semantic rule.
+    v8_decision = deepcopy(decision)
+    v8_decision["policy"]["version"] = "rank-candidates-personal-confidence-v8"
+    for output in v8_decision["candidate_outputs"]:
+        output["base_score"] = replay["v8_base_scores"][int(output["candidate_id"])]
+        output["score"] = output["base_score"]
+    assert verify_scoring_batch_replay(v8_decision)["matches_archived"]
+
+    if adjustment_applies:
+        wrong_vector_pair = deepcopy(decision)
+        for source_key in ("_vector_artifacts", "vectors"):
+            for vector in wrong_vector_pair.get(source_key) or ():
+                if vector.get("entity_type") == "read":
+                    vector["model"] = "qwen3-embedding:0.6b"
+                    break
+        assert not verify_scoring_batch_replay(wrong_vector_pair)["matches_archived"]
     # A recording without the flag must not silently use today's default.
     before = {**decision, "policy": {k: v for k, v in policy.items() if k != "semantic_interests"}}
     assert not verify_scoring_batch_replay(before)["matches_archived"]
@@ -2325,7 +2369,7 @@ def test_scoring_batch_replay_preserves_legacy_scoring_and_duplicate_read_semant
         ).fetchone()[0]
         current_loaded = load_scoring_batch(con, current_batch_id)
 
-    assert SCORING_POLICY_VERSION == "rank-candidates-personal-confidence-v8"
+    assert SCORING_POLICY_VERSION == "rank-candidates-short-semantic-history-v9"
     assert current_loaded["decision"]["policy"]["version"] == SCORING_POLICY_VERSION
     current_out = current_loaded["decision"]["candidate_outputs"][0]
     assert "You rated a book by this author highly" in current_out["explanation"]
@@ -4603,7 +4647,7 @@ def test_private_outcome_report_uses_archived_scores_only(database, monkeypatch)
         con.execute("UPDATE candidates SET score=0,score_batch_id=NULL WHERE id=?", (cid,))
         con.execute("UPDATE reads SET rating=1")
     before = hashlib.sha256(path.read_bytes()).digest()
-    report = audit.report(path, policy="v8")
+    report = audit.report(path, policy="v9")
     for previous in ("v5", "v6", "v7"):
         assert audit.report(path, policy=previous)["save_vs_pass"]["excluded"] == {"other_policy": 1}
     assert hashlib.sha256(path.read_bytes()).digest() == before
@@ -4615,5 +4659,5 @@ def test_private_outcome_report_uses_archived_scores_only(database, monkeypatch)
     assert run not in encoded and served["title"] not in encoded and served["author"] not in encoded
     with transaction() as con:
         purge_recommendation_evidence(con, run_ids=[run])
-    purged = audit.report(path, policy="v8")
+    purged = audit.report(path, policy="v9")
     assert purged["save_vs_pass"]["labeled_impressions"] == 0
