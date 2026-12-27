@@ -618,47 +618,37 @@ describe("book-spending", () => {
         },
       ];
 
-      // Include a duplicate of loan 101, a lent loan, a hold loan, and one standalone borrowed loan
-      const borrowedLoans: BookLoan[] = [
-        makeLoan({ id: 101, read_id: 1, direction: "borrowed" }),
-        makeLoan({ id: 105, read_id: null, candidate_id: null, direction: "borrowed" }),
-        makeLoan({ id: 106, read_id: null, candidate_id: null, direction: "lent" }),
-        makeLoan({ id: 107, read_id: null, candidate_id: null, direction: "hold" }),
-      ];
-
       const analytics = computeBookSpendingAnalytics(readItems, {
         shortlistItems,
         shortlistLoaded: true,
-        borrowedLoans,
         referenceDate: "2026-12-19",
       });
 
-      // Counted items (6 total):
-      // 1) id 1 (ebook, $15 default) via active_loan — NOT double-counted by Libby source or borrowedLoans[0]
+      // Counted items (5 total):
+      // 1) id 1 (ebook, $15 default) via active_loan — NOT double-counted by Libby source
       // 2) id 2 (audiobook, $25 default) via Hoopla source
       // 3) id 3 (ebook, €21.50 explicit replacement_value) via OverDrive source
       // 4) id 4 (unspecified -> print, $18 default) via Public Library source
       // 5) id 21 (print, $18 default) via active_loan
-      // 6) standalone loan 105 (unspecified -> print, $18 default) via borrowedLoans
-      // Excluded: id 5 (owned: true), id 6 (lent), id 20 (hold), loan 106 (lent), loan 107 (hold)
-      expect(analytics.librarySavings.borrowedCount).toBe(6);
-      expect(analytics.librarySavings.activeLoanCount).toBe(3);
+      // Excluded: id 5 (owned: true), id 6 (lent), id 20 (hold)
+      expect(analytics.librarySavings.borrowedCount).toBe(5);
+      expect(analytics.librarySavings.activeLoanCount).toBe(2);
       expect(analytics.librarySavings.librarySourceCount).toBe(3);
       expect(analytics.librarySavings.explicitValueCount).toBe(1);
-      expect(analytics.librarySavings.estimatedValueCount).toBe(5);
+      expect(analytics.librarySavings.estimatedValueCount).toBe(4);
       expect(analytics.librarySavings.byFormat).toEqual({
-        print: 3,
+        print: 2,
         ebook: 2,
         audiobook: 1,
       });
-      // USD: $15 + $25 + $18 + $18 + $18 = $94.00; EUR: €21.50 (kept isolated)
+      // USD: $15 + $25 + $18 + $18 = $76.00; EUR: €21.50 (kept isolated)
       expect(
         analytics.librarySavings.totalsByCurrency.map((c) => [
           c.currencyKey,
           c.amount,
         ]),
       ).toEqual([
-        ["USD", 94],
+        ["USD", 76],
         ["EUR", 21.5],
       ]);
 
@@ -666,20 +656,38 @@ describe("book-spending", () => {
       const custom = computeBookSpendingAnalytics(readItems, {
         shortlistItems,
         shortlistLoaded: true,
-        borrowedLoans,
         referenceDate: "2026-12-19",
         defaultRetailValues: { print: 20, ebook: 12, audiobook: 30 },
       });
-      // USD: 12 + 30 + 20 + 20 + 20 = 102
+      // USD: 12 + 30 + 20 + 20 = 82
       expect(
         custom.librarySavings.totalsByCurrency.map((c) => [
           c.currencyKey,
           c.amount,
         ]),
       ).toEqual([
-        ["USD", 102],
+        ["USD", 82],
         ["EUR", 21.5],
       ]);
+    });
+
+    it("does not count bought or once-owned library sale books as borrowed", () => {
+      const analytics = computeBookSpendingAnalytics([
+        {
+          id: 1,
+          owned: false,
+          acquisition_source: "Library book sale",
+          purchase_price: "$2",
+        },
+        {
+          id: 2,
+          owned: false,
+          acquisition_source: "Library sale",
+          disposition_status: "donated",
+        },
+      ]);
+
+      expect(analytics.librarySavings.borrowedCount).toBe(0);
     });
 
     it("computes owned-shelf utilization, unread shelf age across YYYY/YYYY-MM/YYYY-MM-DD dates, and cost per finished owned book", () => {

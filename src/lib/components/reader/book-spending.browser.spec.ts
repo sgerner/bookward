@@ -319,6 +319,7 @@ describe("ReadingHistoryPanel spending & acquisition analytics in Chromium", () 
     // Exhalation is owned: false, book_format: "print", acquisition_source: "Library" -> $18.00 default
     expect(metrics.savingsUsd).toBe("$18.00");
     expect(metrics.savingsBreakdown).toContain("1 borrowed book");
+    expect(metrics.savingsBreakdown).toContain("1 valued at default prices");
     expect(metrics.savingsNote).toContain("active borrowed loans");
 
     // 3 owned finished (ids 1, 2, 4) + 2 owned unread (ids 501, 502) = 5 total -> 60% finished
