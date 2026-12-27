@@ -6899,7 +6899,15 @@ def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
 
     groups: set[str] = set()
     for item in items:
-        groups.update(genre_groups(_parse_json_list(item.get("genres"))))
+        item_groups = item.get("genre_groups")
+        if item_groups is None:
+            raw_subjects = item.get("_raw_genres")
+            item_groups = genre_groups(
+                raw_subjects
+                if isinstance(raw_subjects, list)
+                else _parse_json_list(item.get("genres"))
+            )
+        groups.update(item_groups)
     return sorted(groups)
 
 
